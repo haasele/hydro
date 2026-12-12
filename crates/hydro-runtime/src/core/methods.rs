@@ -519,13 +519,36 @@ pub(crate) fn call(
                 ));
             };
             let roots = crate::heap::root_values(&args);
-            let result = call(
-                receiver,
-                method.as_ptr(),
-                method.len(),
-                rest.len(),
-                rest.as_ptr(),
-            );
+            // CPython's unbound slot is the native descriptor: `list.append`
+            // always runs list's implementation, even when the receiver is a
+            // subclass that overrides `append`. Forwarding through `call`
+            // would re-enter the override (`super().append` recursion).
+            let result = match type_name {
+                "list" | "tuple" | "set" | "frozenset" => {
+                    container_method(type_name, receiver, &method, rest)
+                }
+                "dict" => dict_method(receiver, &method, rest),
+                "str" => {
+                    let text = value::as_str(receiver).unwrap_or_default().to_string();
+                    str_method(receiver, text, &method, rest)
+                }
+                "bytes" => {
+                    let bytes = value::as_bytes(receiver)
+                        .map(|bytes| bytes.to_vec())
+                        .unwrap_or_default();
+                    bytes_method(receiver, bytes, &method, rest)
+                }
+                "bytearray" => bytearray_method(receiver, &method, rest),
+                "range" => range_method(receiver, &method, rest),
+                "memoryview" => memoryview_method(receiver, &method, rest),
+                _ => call(
+                    receiver,
+                    method.as_ptr(),
+                    method.len(),
+                    rest.len(),
+                    rest.as_ptr(),
+                ),
+            };
             crate::heap::release_roots(roots);
             return result;
         }
@@ -759,6 +782,60 @@ fn super_receiver_class(object: i64, start: i64) -> Option<i64> {
     Some(value::type_class(object))
 }
 
+/// Resolves a `super()` attribute that belongs to a native base type.
+///
+/// Class namespaces only record their own entries, so a subclass of a builtin
+/// container (`class L(list)`) has no `append` entry anywhere in its MRO even
+/// though `L().append` works. `super().append` must therefore dispatch through
+/// the native type's slot. Returns a callable with the receiver already
+/// applied, suitable for both the attribute and the direct-call paths.
+fn super_native_method(state: &value::SuperState, attr: &str) -> Option<i64> {
+    if state.object == NONE {
+        return None;
+    }
+    let owner = super_owner(state.object, state.class)?;
+    let mro = value::class_mro(owner);
+    let position = if mro.first().copied() == Some(state.class) {
+        1
+    } else {
+        mro.iter()
+            .position(|&class| class == state.class)
+            .map(|index| index + 1)?
+    };
+    for &ancestor in mro.get(position.min(mro.len())..).unwrap_or(&[]) {
+        let Some(name) = value::class_display_name(ancestor) else {
+            continue;
+        };
+        // Only a genuine native type counts: a user class that happens to be
+        // named `list` is not the builtin container.
+        if value::native_class(name) != ancestor {
+            continue;
+        }
+        if !builtin_type_method_names(name).is_some_and(|names| names.contains(&attr)) {
+            continue;
+        }
+        // Resolve the unbound slot exactly as the source spelling `list.append`
+        // does (a native class id canonicalizes through the builtin value),
+        // then bind the instance as the first argument.
+        let Some(builtin) = hydro_ir::Builtin::from_name(name) else {
+            continue;
+        };
+        let spelling = value::builtin_function_new(builtin);
+        let spelling_roots = crate::heap::root_values(&[spelling]);
+        let unbound = getattr(spelling, attr.as_ptr(), attr.len());
+        crate::heap::release_roots(spelling_roots);
+        if exc::pending() {
+            exc::clear();
+            continue;
+        }
+        let roots = crate::heap::root_values(&[unbound]);
+        let bound = value::partial_new(unbound, vec![state.object]);
+        crate::heap::release_roots(roots);
+        return Some(bound);
+    }
+    None
+}
+
 /// Calls `super(...).name(...)` through the proxy's MRO position.
 fn super_method(proxy: i64, method: &str, args: &[i64]) -> i64 {
     let Some(state) = value::as_super(proxy) else {
@@ -769,6 +846,12 @@ fn super_method(proxy: i64, method: &str, args: &[i64]) -> i64 {
     };
     let Some((entry_owner, entry)) = value::class_lookup_after_owner(owner, state.class, method)
     else {
+        if let Some(callable) = super_native_method(state, method) {
+            let roots = crate::heap::root_values(&[callable]);
+            let result = crate::builtins::call(callable, args.len(), args.as_ptr());
+            crate::heap::release_roots(roots);
+            return result;
+        }
         if std::env::var_os("HYDRO_DEBUG_SUPER").is_some() {
             let mro: Vec<&str> = value::class_mro(owner)
                 .iter()
@@ -806,6 +889,11 @@ fn super_getattr(proxy: i64, attr: &str) -> Option<i64> {
     }
     let owner = super_owner(state.object, state.class)?;
     let entry = value::class_lookup_after(owner, state.class, attr);
+    if entry.is_none() {
+        if let Some(callable) = super_native_method(state, attr) {
+            return Some(callable);
+        }
+    }
     if entry.is_none() && std::env::var_os("HYDRO_DEBUG_SUPER").is_some() {
         let mro: Vec<&str> = value::class_mro(owner)
             .iter()
@@ -3158,6 +3246,18 @@ pub(crate) fn call_kw(
             return std_stream_method(obj, &method, &args);
         }
         return keywords.reject("TextIOWrapper", &method);
+    }
+    // `lock.acquire(blocking=True, timeout=-1)`: bind the two named slots.
+    if value::as_lock(obj).is_some() {
+        if method == "acquire" {
+            if let Err(err) =
+                keywords.bind("lock", "acquire", &["blocking", "timeout"], 0, &mut args)
+            {
+                return err;
+            }
+            return lock_method(obj, "acquire", &args);
+        }
+        return keywords.reject("lock", &method);
     }
     // `queue.Queue.put(item, block=True, timeout=None)` and
     // `get(block=True, timeout=None)` bind their named slots.
@@ -6445,7 +6545,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         return match attr {
             "real" => obj,
             "imag" => value::float_new(0.0),
-            "__round__" | "__getnewargs__" | "conjugate" | "is_integer" => {
+            "__round__" | "__getnewargs__" | "conjugate" | "is_integer" | "hex" | "__float__" => {
                 value::bound_method_new(obj, attr.to_string())
             }
             _ => attribute_error(obj, attr),
@@ -13980,13 +14080,38 @@ fn lock_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             NONE
         }
         "acquire" => {
-            if let Some(err) = check_arity("lock", method, args.len(), 0, 1) {
+            if let Some(err) = check_arity("lock", method, args.len(), 0, 2) {
                 return err;
             }
             // CPython's default is blocking; any truthy value means blocking,
-            // which is what `lock.acquire(False)` relies on.
-            let blocking = args.first().copied().map(value::truthy).unwrap_or(true);
-            value::bool_value(lock.acquire(blocking))
+            // which is what `lock.acquire(False)` relies on. A trailing `None`
+            // slot is how an omitted `blocking` keyword reaches us, so it keeps
+            // the default rather than reading as false. `timeout` is an
+            // optional number of seconds; a negative value means "no timeout".
+            let blocking = match args.first().copied() {
+                None | Some(NONE) => true,
+                Some(v) => value::truthy(v),
+            };
+            let timeout = match args.get(1).copied() {
+                None => None,
+                Some(v) => match value::num_of(v) {
+                    Some(value::Num::Int(n)) => Some(n as f64),
+                    Some(value::Num::Float(f)) => Some(f),
+                    None => {
+                        return type_error(format!(
+                            "'timeout' must be a number, not {}",
+                            value::type_name(v)
+                        ))
+                    }
+                },
+            };
+            if !blocking && timeout.is_some() {
+                return exc::raise_with_message(
+                    VALUE_ERROR,
+                    "can't specify a timeout for a non-blocking call",
+                );
+            }
+            value::bool_value(lock.acquire_timed(blocking, timeout))
         }
         "release" => {
             if let Some(err) = check_arity("lock", method, args.len(), 0, 0) {

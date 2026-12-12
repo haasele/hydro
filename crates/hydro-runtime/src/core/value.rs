@@ -813,21 +813,27 @@ impl LockState {
     /// Acquires the lock. With `blocking == false` a single attempt is made.
     /// Returns whether the lock is now held (always `true` when blocking).
     pub(crate) fn acquire(&self, blocking: bool) -> bool {
+        self.acquire_timed(blocking, None)
+    }
+
+    /// Acquires the lock with an optional timeout, mirroring
+    /// `lock.acquire(blocking=True, timeout=-1)`.
+    ///
+    /// A negative or absent timeout blocks indefinitely. A zero timeout is a
+    /// single non-blocking attempt. Otherwise the caller waits at most
+    /// `timeout` seconds and returns `false` when it expires.
+    pub(crate) fn acquire_timed(&self, blocking: bool, timeout: Option<f64>) -> bool {
+        let deadline = match (blocking, timeout) {
+            (false, _) => return self.acquire_once(false),
+            (true, Some(seconds)) if seconds >= 0.0 => {
+                if seconds == 0.0 {
+                    return self.acquire_once(false);
+                }
+                Some(Instant::now() + Duration::from_secs_f64(seconds))
+            }
+            _ => None,
+        };
         let me = crate::heap::current_thread_id();
-        if !blocking {
-            let mut inner = self.inner();
-            if !inner.held {
-                inner.held = true;
-                inner.owner = me;
-                inner.depth = 1;
-                return true;
-            }
-            if self.reentrant && inner.owner == me {
-                inner.depth += 1;
-                return true;
-            }
-            return false;
-        }
         // Fast path: an uncontended acquisition takes no park round-trip.
         {
             let mut inner = self.inner();
@@ -856,10 +862,24 @@ impl LockState {
                 crate::heap::blocking_leave();
                 return true;
             }
-            inner = self
-                .released
-                .wait(inner)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner = match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        drop(inner);
+                        crate::heap::blocking_leave();
+                        return false;
+                    }
+                    self.released
+                        .wait_timeout(inner, deadline - now)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0
+                }
+                None => self
+                    .released
+                    .wait(inner)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            };
         }
         inner.held = true;
         inner.owner = me;
@@ -867,6 +887,24 @@ impl LockState {
         drop(inner);
         crate::heap::blocking_leave();
         true
+    }
+
+    /// One non-blocking acquisition attempt, used by [`acquire_timed`].
+    fn acquire_once(&self, blocking: bool) -> bool {
+        debug_assert!(!blocking);
+        let me = crate::heap::current_thread_id();
+        let mut inner = self.inner();
+        if !inner.held {
+            inner.held = true;
+            inner.owner = me;
+            inner.depth = 1;
+            return true;
+        }
+        if self.reentrant && inner.owner == me {
+            inner.depth += 1;
+            return true;
+        }
+        false
     }
 
     /// Releases the lock; `false` means it was not held (or, for an `RLock`,

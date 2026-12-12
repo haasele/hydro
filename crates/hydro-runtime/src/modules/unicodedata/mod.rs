@@ -29,6 +29,9 @@
 //! No input can panic; type/length/value errors report a pending exception and
 //! return `None`.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use hydro_ir::MethodKind;
 
 use super::ModuleDef;
@@ -400,15 +403,48 @@ fn lookup_name(text: &str) -> Option<char> {
     lookup_name_in(&V16, text)
 }
 
-fn lookup_name_in(db: &'static Tables, text: &str) -> Option<char> {
-    let upper = text.to_uppercase();
-    if upper.starts_with("HANGUL SYLLABLE ") {
+/// Reverse name table for one database: name → code point.
+///
+/// `db.names` is ordered by code point, so a name query is otherwise a linear
+/// scan over the whole table. The map is built once per database and is the
+/// last resort in [`lookup_name_in`].
+fn name_index(db: &'static Tables) -> &'static HashMap<&'static str, u32> {
+    static V16_INDEX: OnceLock<HashMap<&'static str, u32>> = OnceLock::new();
+    static V32_INDEX: OnceLock<HashMap<&'static str, u32>> = OnceLock::new();
+    let slot = if std::ptr::eq(db, &V32) {
+        &V32_INDEX
+    } else {
+        &V16_INDEX
+    };
+    slot.get_or_init(|| db.names.iter().map(|&(cp, name)| (name, cp)).collect())
+}
+
+/// Reverse map for the algorithmic Hangul syllable names: the name suffix
+/// (without `HANGUL SYLLABLE `) → code point. Avoids the quadratic scan over
+/// every syllable that a per-character inverse lookup would otherwise do.
+fn hangul_index() -> &'static HashMap<String, u32> {
+    static INDEX: OnceLock<HashMap<String, u32>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut index = HashMap::with_capacity(11172);
         for cp in 0xAC00..=0xD7A3u32 {
-            if hangul_name(cp).as_deref() == Some(upper.as_str()) {
-                return char::from_u32(cp);
+            if let Some(name) = hangul_name(cp) {
+                if let Some(suffix) = name.strip_prefix("HANGUL SYLLABLE ") {
+                    index.insert(suffix.to_string(), cp);
+                }
             }
         }
-        return None;
+        index
+    })
+}
+
+fn lookup_name_in(db: &'static Tables, text: &str) -> Option<char> {
+    const HANGUL_PREFIX: &str = "HANGUL SYLLABLE ";
+    let upper = text.to_uppercase();
+    if let Some(suffix) = upper.strip_prefix(HANGUL_PREFIX) {
+        return hangul_index()
+            .get(suffix)
+            .copied()
+            .and_then(char::from_u32);
     }
     for (prefix, ranges) in [
         ("CJK UNIFIED IDEOGRAPH-", db.cjk_unified),
@@ -430,10 +466,10 @@ fn lookup_name_in(db: &'static Tables, text: &str) -> Option<char> {
             return None;
         }
     }
-    db.names
-        .iter()
-        .find(|(_, name)| *name == upper.as_str())
-        .and_then(|&(cp, _)| char::from_u32(cp))
+    name_index(db)
+        .get(upper.as_str())
+        .copied()
+        .and_then(char::from_u32)
 }
 
 pub(crate) fn numeric_entry(cp: u32) -> Option<(i8, i8, i64, i64)> {

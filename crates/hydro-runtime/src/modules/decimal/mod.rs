@@ -74,8 +74,16 @@ const IS_INFINITE: &str = "_decimal_is_infinite";
 const IS_ZERO: &str = "_decimal_is_zero";
 const IS_SIGNED: &str = "_decimal_is_signed";
 const TO_INTEGRAL: &str = "_decimal_to_integral_value";
+const FLOAT: &str = "_decimal_float";
 const FROM_FLOAT: &str = "_decimal_from_float";
 const HASH: &str = "_decimal_hash";
+// `Context` arithmetic methods run the shared Decimal operation while the
+// receiver is the thread's active context (CPython's `Context.multiply(...)`).
+const CONTEXT_ADD: &str = "_decimal_context_add";
+const CONTEXT_SUBTRACT: &str = "_decimal_context_subtract";
+const CONTEXT_MULTIPLY: &str = "_decimal_context_multiply";
+const CONTEXT_DIVIDE: &str = "_decimal_context_divide";
+const CONTEXT_COMPARE: &str = "_decimal_context_compare";
 
 // Context entry points.
 const CONTEXT_INIT: &str = "_context_init";
@@ -678,6 +686,11 @@ fn decimal_class() -> i64 {
             hydro_ir::MethodKind::Normal,
         ),
         (
+            "__float__".to_string(),
+            native(FLOAT, 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
             "add".to_string(),
             native(ADD, 2),
             hydro_ir::MethodKind::Normal,
@@ -895,6 +908,31 @@ fn context_class() -> i64 {
             native(CONTEXT_COPY, 1),
             hydro_ir::MethodKind::Normal,
         ),
+        (
+            "add".to_string(),
+            native(CONTEXT_ADD, 3),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "subtract".to_string(),
+            native(CONTEXT_SUBTRACT, 3),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "multiply".to_string(),
+            native(CONTEXT_MULTIPLY, 3),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "divide".to_string(),
+            native(CONTEXT_DIVIDE, 3),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "compare".to_string(),
+            native(CONTEXT_COMPARE, 3),
+            hydro_ir::MethodKind::Normal,
+        ),
     ];
     let class = value::class_new_full("Context".to_string(), NONE, methods, Vec::new());
     crate::core::globals::registry_set("decimal.Context", class);
@@ -927,6 +965,90 @@ fn localcontext_class() -> i64 {
     class
 }
 
+/// The nine Decimal signals, in CPython's `_signals` order.
+const SIGNALS: [&str; 9] = [
+    "Clamped",
+    "DivisionByZero",
+    "Inexact",
+    "Overflow",
+    "Rounded",
+    "Underflow",
+    "InvalidOperation",
+    "Subnormal",
+    "FloatOperation",
+];
+
+/// The scalar "context attributes" copied when a context is cloned.
+const CONTEXT_SCALARS: [&str; 6] = ["prec", "rounding", "Emin", "Emax", "capitals", "clamp"];
+
+/// One signal's exception class (cached in the registry).
+fn signal_class(name: &str) -> i64 {
+    match name {
+        "Clamped" => exception_class("Clamped", ARITHMETIC_ERROR),
+        "DivisionByZero" => exception_class("DivisionByZero", ZERO_DIVISION_ERROR),
+        "Inexact" => exception_class("Inexact", ARITHMETIC_ERROR),
+        "Overflow" => exception_class("Overflow", OVERFLOW_ERROR),
+        "Rounded" => exception_class("Rounded", ARITHMETIC_ERROR),
+        "Underflow" => exception_class("Underflow", ARITHMETIC_ERROR),
+        "InvalidOperation" => exception_class("InvalidOperation", ARITHMETIC_ERROR),
+        "Subnormal" => exception_class("Subnormal", ARITHMETIC_ERROR),
+        "FloatOperation" => float_operation_class(),
+        _ => exception_class("DecimalException", ARITHMETIC_ERROR),
+    }
+}
+
+/// Builds a signal dictionary. With `default_traps` the CPython default trap
+/// set (`DivisionByZero`, `Overflow`, `InvalidOperation`) is enabled; otherwise
+/// every signal is clear.
+fn signal_dict(default_traps: bool) -> i64 {
+    let classes: Vec<i64> = SIGNALS.iter().map(|name| signal_class(name)).collect();
+    let roots = crate::heap::root_values(&classes);
+    let pairs = SIGNALS
+        .iter()
+        .zip(classes.iter())
+        .map(|(name, &class)| {
+            let on = default_traps
+                && matches!(*name, "DivisionByZero" | "Overflow" | "InvalidOperation");
+            (class, if on { value::TRUE } else { value::FALSE })
+        })
+        .collect();
+    let dict = value::dict_new(pairs);
+    crate::heap::release_roots(roots);
+    dict
+}
+
+/// A fresh dictionary with the same signal keys and values as `dict`.
+fn copy_signal_dict(dict: i64) -> i64 {
+    match value::as_dict(dict) {
+        Some(pairs) => value::dict_new(pairs.to_vec()),
+        None => value::dict_new(Vec::new()),
+    }
+}
+
+/// Reads one signal's state from a signal dictionary.
+fn signal_state(dict: i64, name: &str) -> Option<bool> {
+    let key = signal_class(name);
+    value::as_dict(dict)?
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| value::truthy(*v))
+}
+
+/// Sets one signal's state in a signal dictionary.
+fn set_signal_state(dict: i64, name: &str, on: bool) {
+    let key = signal_class(name);
+    if value::as_dict(dict).is_some_and(|pairs| pairs.iter().any(|(k, _)| *k == key)) {
+        if let Some(mut pairs) = value::dict_pairs_mut(dict) {
+            container::dict_insert_barrier(
+                dict,
+                &mut *pairs,
+                key,
+                if on { value::TRUE } else { value::FALSE },
+            );
+        }
+    }
+}
+
 /// Installs the default attributes every context carries.
 fn write_default_context(instance: i64) {
     set_attr(instance, "prec", encode(DEFAULT_PREC));
@@ -939,19 +1061,55 @@ fn write_default_context(instance: i64) {
     set_attr(instance, "Emax", encode(999_999));
     set_attr(instance, "capitals", encode(1));
     set_attr(instance, "clamp", encode(0));
-    set_attr(instance, "flags", value::dict_new(Vec::new()));
-    set_attr(instance, "traps", value::dict_new(Vec::new()));
+    set_attr(instance, "flags", signal_dict(false));
+    set_attr(instance, "traps", signal_dict(true));
 }
 
+/// Gives a new thread's context the default context's scalar settings and
+/// traps, leaving its flags clear (CPython: "new contexts are copies of
+/// DefaultContext").
+fn inherit_default_context(instance: i64) {
+    let Some(default) = crate::core::globals::registry_get("decimal.default_context") else {
+        return;
+    };
+    if default == instance {
+        return;
+    }
+    for name in CONTEXT_SCALARS {
+        if let Some(item) = value::instance_attr(default, name) {
+            set_attr(instance, name, item);
+        }
+    }
+    if let Some(traps) = value::instance_attr(default, "traps") {
+        set_attr(instance, "traps", copy_signal_dict(traps));
+    }
+}
+
+fn active_context_key() -> String {
+    format!(
+        "decimal.active_context.{}",
+        crate::heap::current_thread_id()
+    )
+}
+
+/// The calling thread's decimal context, created from `DefaultContext` on
+/// first use. Contexts are thread-local, exactly like CPython's.
 fn active_context() -> i64 {
-    if let Some(context) = crate::core::globals::registry_get("decimal.active_context") {
+    let key = active_context_key();
+    if let Some(context) = crate::core::globals::registry_get(&key) {
         return context;
     }
     let class = context_class();
     let context = value::instance_new(class);
     write_default_context(context);
-    crate::core::globals::registry_set("decimal.active_context", context);
+    inherit_default_context(context);
+    crate::core::globals::registry_set(&key, context);
     context
+}
+
+/// Installs `context` as the calling thread's active context.
+fn set_active_context(context: i64) {
+    crate::core::globals::registry_set(&active_context_key(), context);
 }
 
 fn context_prec() -> usize {
@@ -969,6 +1127,60 @@ fn context_rounding() -> Rounding {
         .and_then(value::as_str)
         .unwrap_or("ROUND_HALF_EVEN");
     parse_rounding(name)
+}
+
+fn context_emax() -> i64 {
+    value::instance_attr(active_context(), "Emax")
+        .and_then(value::as_integer)
+        .unwrap_or(999_999)
+}
+
+fn context_emin() -> i64 {
+    value::instance_attr(active_context(), "Emin")
+        .and_then(value::as_integer)
+        .unwrap_or(-999_999)
+}
+
+/// Whether the active context traps `name` (falling back to CPython's default
+/// trap set when the dictionary lacks the key).
+fn trap_enabled(name: &str) -> bool {
+    value::instance_attr(active_context(), "traps")
+        .and_then(|dict| signal_state(dict, name))
+        .unwrap_or(matches!(
+            name,
+            "DivisionByZero" | "Overflow" | "InvalidOperation"
+        ))
+}
+
+/// Records a signal in the active context. Returns the raised exception value
+/// when the signal is trapped, or `None` when the caller should substitute a
+/// result (CPython's untrapped behaviour).
+fn signal(name: &str, message: &str) -> Option<i64> {
+    if let Some(flags) = value::instance_attr(active_context(), "flags") {
+        set_signal_state(flags, name, true);
+    }
+    if trap_enabled(name) {
+        Some(raise_signal(name, message))
+    } else {
+        None
+    }
+}
+
+/// Raises the module exception class that represents `name`.
+fn raise_signal(name: &str, message: &str) -> i64 {
+    let class = signal_class(name);
+    let message = value::str_alloc(message.to_string());
+    let roots = crate::heap::root_values(&[message, class]);
+    let instance = crate::builtins::call(class, 1, &message as *const i64);
+    if exc::pending() {
+        crate::heap::release_roots(roots);
+        return NONE;
+    }
+    let instance_roots = crate::heap::root_values(&[instance]);
+    let result = exc::raise_value(instance);
+    crate::heap::release_roots(instance_roots);
+    crate::heap::release_roots(roots);
+    result
 }
 
 fn context_init(args: &[i64]) -> i64 {
@@ -990,80 +1202,62 @@ fn context_init(args: &[i64]) -> i64 {
 }
 
 fn localcontext_init(args: &[i64]) -> i64 {
-    set_attr(
-        args[0],
-        "_local_context",
-        args.get(1).copied().unwrap_or(NONE),
-    );
+    let source = match args.get(1).copied() {
+        Some(item) if item != NONE => item,
+        _ => active_context(),
+    };
+    set_attr(args[0], "_local_context", context_copy_value(source));
     NONE
 }
 
-fn context_snapshot(context: i64) -> Vec<(&'static str, i64)> {
-    const NAMES: [&str; 8] = [
-        "prec", "rounding", "Emin", "Emax", "capitals", "clamp", "flags", "traps",
-    ];
-    NAMES
-        .iter()
-        .filter_map(|&name| value::instance_attr(context, name).map(|item| (name, item)))
-        .collect()
-}
-
-fn copy_context_from(source: i64, target: i64) {
-    if value::as_instance(source).is_none() {
-        return;
+/// A deep copy of `source`: its scalar settings plus fresh `flags`/`traps`
+/// dictionaries. Matches CPython's `Context.copy()` / `_ContextManager`.
+fn context_copy_value(source: i64) -> i64 {
+    let class = context_class();
+    let copy = value::instance_new(class);
+    write_default_context(copy);
+    if value::as_instance(source).is_some() {
+        for name in CONTEXT_SCALARS {
+            if let Some(item) = value::instance_attr(source, name) {
+                set_attr(copy, name, item);
+            }
+        }
+        for name in ["flags", "traps"] {
+            if let Some(dict) = value::instance_attr(source, name) {
+                set_attr(copy, name, copy_signal_dict(dict));
+            }
+        }
     }
-    for (name, item) in context_snapshot(source) {
-        set_attr(target, name, item);
-    }
+    copy
 }
 
 fn context_enter(args: &[i64]) -> i64 {
     let manager = args[0];
-    let active = active_context();
-    let saved = context_snapshot(active);
-    for (index, (name, item)) in saved.iter().enumerate() {
-        set_attr(manager, &format!("_saved_{index}"), *item);
-        set_attr(
-            manager,
-            &format!("_saved_name_{index}"),
-            value::str_alloc(name.to_string()),
-        );
+    let saved = active_context();
+    let Some(target) = value::instance_attr(manager, "_local_context") else {
+        return saved;
+    };
+    if target == NONE || target == saved {
+        return saved;
     }
-    set_attr(manager, "_saved_count", encode(saved.len() as i64));
-    set_attr(manager, "_saved_active", value::TRUE);
-    if let Some(context) = value::instance_attr(manager, "_local_context") {
-        if context != NONE {
-            copy_context_from(context, active);
-        }
-    }
-    active
+    set_attr(manager, "_saved_context", saved);
+    set_active_context(target);
+    target
 }
 
 fn context_exit(args: &[i64]) -> i64 {
     let manager = args[0];
-    let Some(count) = value::instance_attr(manager, "_saved_count").and_then(value::as_integer)
-    else {
-        return NONE;
-    };
-    let active = active_context();
-    for index in 0..count.max(0) as usize {
-        let name = value::instance_attr(manager, &format!("_saved_name_{index}"))
-            .and_then(value::as_str)
-            .map(str::to_string);
-        let item = value::instance_attr(manager, &format!("_saved_{index}"));
-        if let (Some(name), Some(item)) = (name, item) {
-            set_attr(active, &name, item);
+    if let Some(saved) = value::instance_attr(manager, "_saved_context") {
+        if saved != NONE {
+            set_active_context(saved);
         }
+        set_attr(manager, "_saved_context", NONE);
     }
     NONE
 }
 
 fn context_copy(args: &[i64]) -> i64 {
-    let class = context_class();
-    let copy = value::instance_new(class);
-    write_default_context(copy);
-    copy_context_from(args[0], copy);
-    copy
+    context_copy_value(args[0])
 }
 
 fn getcontext(_args: &[i64]) -> i64 {
@@ -1074,15 +1268,21 @@ fn setcontext(args: &[i64]) -> i64 {
     if value::as_instance(args[0]).is_none() {
         return type_error("setcontext() requires a Context instance");
     }
-    copy_context_from(args[0], active_context());
+    set_active_context(args[0]);
     NONE
 }
 
 fn localcontext(args: &[i64]) -> i64 {
     let class = localcontext_class();
     let manager = value::instance_new(class);
-    let context = args.first().copied().unwrap_or(NONE);
-    set_attr(manager, "_local_context", context);
+    let source = args
+        .first()
+        .copied()
+        .filter(|item| *item != NONE)
+        .unwrap_or_else(active_context);
+    // Copy at construction (CPython's `_ContextManager.__init__`) so later
+    // mutations of the active context are invisible inside the block.
+    set_attr(manager, "_local_context", context_copy_value(source));
     manager
 }
 
@@ -1317,10 +1517,10 @@ fn add_dec(a: &Dec, b: &Dec) -> Result<Dec, i64> {
     }
     if a.is_infinite() || b.is_infinite() {
         if a.is_infinite() && b.is_infinite() && a.sign != b.sign {
-            return Err(exc::raise_with_message(
-                ARITHMETIC_ERROR,
-                "InvalidOperation: Infinity - Infinity",
-            ));
+            if let Some(error) = signal("InvalidOperation", "Infinity - Infinity") {
+                return Err(error);
+            }
+            return Ok(Dec::nan(false));
         }
         return Ok(Dec::inf(if a.is_infinite() { a.sign } else { b.sign }));
     }
@@ -1333,10 +1533,25 @@ fn add_dec(a: &Dec, b: &Dec) -> Result<Dec, i64> {
     } else {
         sum.sign() == Sign::Minus
     };
+    let rounded = digit_count(&sum) > context_prec();
     let (coeff, exp) = round_parts(sum, common, context_prec(), context_rounding(), false);
     let mut result = Dec::from_bigint(coeff, exp);
     if result.is_zero() {
         result.sign = sign;
+    }
+    if result.is_finite() && result.adjusted() > context_emax() {
+        if let Some(error) = signal("Overflow", "above Emax") {
+            return Err(error);
+        }
+        return Ok(Dec::inf(sign));
+    }
+    if rounded {
+        if let Some(error) = signal("Inexact", "inexact") {
+            return Err(error);
+        }
+        if let Some(error) = signal("Rounded", "rounded") {
+            return Err(error);
+        }
     }
     Ok(result)
 }
@@ -1363,10 +1578,10 @@ fn mul_dec(a: &Dec, b: &Dec) -> Result<Dec, i64> {
     let sign = a.sign != b.sign;
     if a.is_infinite() || b.is_infinite() {
         if a.is_zero() || b.is_zero() {
-            return Err(exc::raise_with_message(
-                ARITHMETIC_ERROR,
-                "InvalidOperation: 0 * Infinity",
-            ));
+            if let Some(error) = signal("InvalidOperation", "0 * Infinity") {
+                return Err(error);
+            }
+            return Ok(Dec::nan(false));
         }
         return Ok(Dec::inf(sign));
     }
@@ -1374,10 +1589,32 @@ fn mul_dec(a: &Dec, b: &Dec) -> Result<Dec, i64> {
     let exponent = i32::try_from(exponent)
         .map_err(|_| exc::raise_with_message(OVERFLOW_ERROR, "decimal exponent is out of range"))?;
     let product = a.coefficient_signed() * b.coefficient_signed();
+    let rounded = digit_count(&product) > context_prec();
     let (coeff, exp) = round_parts(product, exponent, context_prec(), context_rounding(), false);
     let mut result = Dec::from_bigint(coeff, exp);
     if result.is_zero() {
         result.sign = sign;
+    }
+    if result.is_finite() && result.adjusted() > context_emax() {
+        if let Some(error) = signal("Overflow", "above Emax") {
+            return Err(error);
+        }
+        return Ok(Dec::inf(sign));
+    }
+    if result.is_finite() && !result.is_zero() && result.adjusted() < context_emin() {
+        if let Some(error) = signal("Underflow", "below Emin") {
+            return Err(error);
+        }
+        if let Some(error) = signal("Subnormal", "subnormal") {
+            return Err(error);
+        }
+    } else if rounded {
+        if let Some(error) = signal("Inexact", "inexact") {
+            return Err(error);
+        }
+        if let Some(error) = signal("Rounded", "rounded") {
+            return Err(error);
+        }
     }
     Ok(result)
 }
@@ -1389,10 +1626,10 @@ fn div_dec(a: &Dec, b: &Dec) -> Result<Dec, i64> {
     let sign = a.sign != b.sign;
     if a.is_infinite() {
         if b.is_infinite() {
-            return Err(exc::raise_with_message(
-                ARITHMETIC_ERROR,
-                "InvalidOperation: Infinity / Infinity",
-            ));
+            if let Some(error) = signal("InvalidOperation", "Infinity / Infinity") {
+                return Err(error);
+            }
+            return Ok(Dec::nan(false));
         }
         return Ok(Dec::inf(sign));
     }
@@ -1401,15 +1638,15 @@ fn div_dec(a: &Dec, b: &Dec) -> Result<Dec, i64> {
     }
     if b.is_zero() {
         if a.is_zero() {
-            return Err(exc::raise_with_message(
-                ARITHMETIC_ERROR,
-                "InvalidOperation: 0 / 0",
-            ));
+            if let Some(error) = signal("InvalidOperation", "0 / 0") {
+                return Err(error);
+            }
+            return Ok(Dec::nan(false));
         }
-        return Err(exc::raise_with_message(
-            ZERO_DIVISION_ERROR,
-            "DivisionByZero: division by zero",
-        ));
+        if let Some(error) = signal("DivisionByZero", "division by zero") {
+            return Err(error);
+        }
+        return Ok(Dec::inf(sign));
     }
     if a.is_zero() {
         let exponent = i64::from(a.exp) - i64::from(b.exp);
@@ -1480,6 +1717,28 @@ fn div_dec(a: &Dec, b: &Dec) -> Result<Dec, i64> {
     }
     let mut result = Dec::from_bigint(if sign { -magnitude } else { magnitude }, exp);
     result.sign = sign;
+    if inexact {
+        if let Some(error) = signal("Inexact", "inexact") {
+            return Err(error);
+        }
+        if let Some(error) = signal("Rounded", "rounded") {
+            return Err(error);
+        }
+    }
+    if result.is_finite() && result.adjusted() > context_emax() {
+        if let Some(error) = signal("Overflow", "above Emax") {
+            return Err(error);
+        }
+        return Ok(Dec::inf(sign));
+    }
+    if result.is_finite() && !result.is_zero() && result.adjusted() < context_emin() && inexact {
+        if let Some(error) = signal("Underflow", "below Emin") {
+            return Err(error);
+        }
+        if let Some(error) = signal("Subnormal", "subnormal") {
+            return Err(error);
+        }
+    }
     Ok(result)
 }
 
@@ -1608,6 +1867,13 @@ fn compare_method(args: &[i64]) -> i64 {
         Ok(dec) => dec,
         Err(error) => return error,
     };
+    // A signaling NaN takes precedence over the comparison and raises
+    // InvalidOperation when trapped, exactly like CPython's `compare`.
+    if left.special == SNAN || right.special == SNAN {
+        if let Some(error) = signal("InvalidOperation", "comparison with NaN") {
+            return error;
+        }
+    }
     match cmp_dec(&left, &right) {
         None => dec_instance(&Dec::nan(false)),
         Some(order) => {
@@ -1667,6 +1933,33 @@ fn to_integral(args: &[i64]) -> i64 {
         result = -result;
     }
     dec_instance(&Dec::from_bigint(result, 0))
+}
+
+/// `Decimal.__float__`: the nearest binary float, matching CPython's
+/// `dec_float`.
+///
+/// Finite values are rendered to their exact decimal spelling and parsed back,
+/// which is correctly rounded (including overflow to infinity and underflow to
+/// zero, with the sign preserved). NaN keeps its sign and a signaling NaN
+/// raises `ValueError`, as CPython does.
+fn decimal_float(args: &[i64]) -> i64 {
+    let dec = match read_dec(args[0]) {
+        Ok(dec) => dec,
+        Err(error) => return error,
+    };
+    match dec.special {
+        SNAN => exc::raise_with_message(VALUE_ERROR, "cannot convert signaling NaN to float"),
+        NAN => value::float_new(if dec.sign { -f64::NAN } else { f64::NAN }),
+        INF => value::float_new(if dec.sign {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        }),
+        _ => match render(&dec).parse::<f64>() {
+            Ok(result) => value::float_new(result),
+            Err(_) => exc::raise_with_message(OVERFLOW_ERROR, "cannot convert Decimal to float"),
+        },
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -1732,6 +2025,27 @@ fn adjusted(args: &[i64]) -> i64 {
 // Dispatch
 // -------------------------------------------------------------------------
 
+/// Runs a Decimal operation with the receiver as the active context.
+///
+/// CPython's `Context.add/subtract/multiply/divide/compare` use the same
+/// arithmetic slots as the `Decimal` operators, but under the receiver's
+/// precision and trap set rather than the thread's current context.
+fn context_arithmetic(args: &[i64], operation: &str) -> i64 {
+    let Some(&context) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Context method requires a receiver");
+    };
+    if value::as_instance(context).is_none() {
+        return exc::raise_with_message(TYPE_ERROR, "Context method requires a receiver");
+    }
+    let roots = crate::heap::root_values(args);
+    let saved = active_context();
+    set_active_context(context);
+    let result = call(operation, &args[1..]);
+    set_active_context(saved);
+    crate::heap::release_roots(roots);
+    result
+}
+
 /// Dispatches a native `decimal`/`_decimal` function.
 pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     match function {
@@ -1756,6 +2070,11 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         ABS => unary(args, absolute),
         QUANTIZE => quantize(args),
         COMPARE => compare_method(args),
+        CONTEXT_ADD => context_arithmetic(args, ADD),
+        CONTEXT_SUBTRACT => context_arithmetic(args, SUB),
+        CONTEXT_MULTIPLY => context_arithmetic(args, MUL),
+        CONTEXT_DIVIDE => context_arithmetic(args, DIV),
+        CONTEXT_COMPARE => context_arithmetic(args, COMPARE),
         COPY_ABS => unary(args, absolute),
         COPY_NEGATE => unary(args, negate),
         COPY_SIGN => copy_sign(args),
@@ -1768,6 +2087,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         IS_ZERO => predicate(args, |dec| dec.is_zero()),
         IS_SIGNED => predicate(args, |dec| dec.sign),
         TO_INTEGRAL => to_integral(args),
+        FLOAT => decimal_float(args),
         FROM_FLOAT => from_float(args),
         "getcontext" => getcontext(args),
         "setcontext" => setcontext(args),
