@@ -2790,7 +2790,15 @@ pub(crate) fn call_kw(
                     return builtins::call_kw(bound, args.len(), args.as_ptr(), kwargc, kw_argv);
                 }
             }
-            _ => {}
+            _ => {
+                // `type.__prepare__` has no Python signature, so the arms
+                // above skip it, but it accepts (and ignores) the class
+                // header keywords. `types.prepare_class` calls it with
+                // `metaclass=`/arbitrary names that CPython discards.
+                if method == "__prepare__" {
+                    return type_class_method(obj, "__prepare__", &args, &keywords.items);
+                }
+            }
         }
         return keywords.reject("class", &method);
     }

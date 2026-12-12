@@ -5517,11 +5517,20 @@ impl Interp {
     }
 
     fn exec_import_from(&mut self, node: &ast::StmtImportFrom) -> ExecResult {
-        let Some(module_name) = &node.module else {
-            return Err(raise_tag(
-                ExcKind::SyntaxError,
-                "relative import with no known parent package",
-            ));
+        // `ImportFrom.level` is the numeric count of leading dots; zero is an
+        // absolute import and must not be mistaken for a relative one.
+        let level = node.level.as_ref().map(|level| level.to_u32()).unwrap_or(0) as i64;
+        // `from . import x` carries no module name; the runtime importer
+        // resolves the empty spelling against the caller's `__package__`.
+        let module_name: String = match &node.module {
+            Some(name) => name.to_string(),
+            None if level > 0 => String::new(),
+            None => {
+                return Err(raise_tag(
+                    ExcKind::SyntaxError,
+                    "relative import with no known parent package",
+                ))
+            }
         };
         let mut from_items = Vec::with_capacity(node.names.len());
         for alias in &node.names {
@@ -5533,9 +5542,6 @@ impl Interp {
         self.roots.push(fromlist);
         let name_value = value::str_alloc(module_name.to_string());
         self.roots.push(name_value);
-        // `ImportFrom.level` is the numeric count of leading dots; zero is an
-        // absolute import and must not be mistaken for a relative one.
-        let level = node.level.as_ref().map(|level| level.to_u32()).unwrap_or(0) as i64;
         let level_value = ops::int_result(level);
         let args = [name_value, self.globals, self.locals, fromlist, level_value];
         let module = modules::builtins::import_from_core(&args);
@@ -5578,7 +5584,9 @@ impl Interp {
                     .iter()
                     .find(|(name, _)| name == "__all__")
                     .map(|(_, value)| *value);
-                let names: Vec<String> = if let Some(items) = all.and_then(value::as_list) {
+                let names: Vec<String> = if let Some(items) =
+                    all.and_then(|set| value::as_list(set).or_else(|| value::as_tuple(set)))
+                {
                     items
                         .iter()
                         .filter_map(|item| value::as_str(*item).map(str::to_string))
