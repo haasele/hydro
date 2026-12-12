@@ -677,7 +677,7 @@ fn qp_encode(data: &[u8], quotetabs: bool, istext: bool, header: bool) -> Vec<u8
                 out.push(b'\n');
                 linelen = 0;
             }
-            out.push(byte);
+            out.push(if header && byte == b' ' { b'_' } else { byte });
             index += 1;
             linelen += 1;
         }
