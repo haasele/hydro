@@ -791,6 +791,6 @@ fn method_keywords_reject_unknown_and_duplicate_names() {
 
     let random = module("random", "Random", &[]);
     assert_no_error();
-    method_kw(random, "seed", &[], &[("a", int(1))]);
+    method_kw(random, "seed", &[], &[("nope", int(1))]);
     expect_error(TYPE_ERROR);
 }

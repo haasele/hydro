@@ -1750,6 +1750,7 @@ module threading
   fn _threadbase_run min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn stack_size min=0 max=1 ret=Int params=[] dynamic_keywords=false
   fn settrace min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn setprofile min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn _register_atexit min=1 max=18446744073709551615 ret=None params=["func"] dynamic_keywords=true
   const local ty=Any
   const BrokenBarrierError ty=Any

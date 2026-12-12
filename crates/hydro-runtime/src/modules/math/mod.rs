@@ -67,7 +67,10 @@ fn isqrt_bigint(n: &BigInt) -> BigInt {
 fn math_call(function: &str, args: &[i64]) -> i64 {
     match function {
         "sqrt" => match number(args[0]) {
-            Ok(x) if x < 0.0 => domain_error(),
+            Ok(x) if x < 0.0 => exc::raise_with_message(
+                VALUE_ERROR,
+                &format!("expected a nonnegative input, got {x:?}"),
+            ),
             Ok(x) => value::float_new(x.sqrt()),
             Err(err) => err,
         },
@@ -313,7 +316,10 @@ fn math_call(function: &str, args: &[i64]) -> i64 {
         "asin" | "acos" => match number(args[0]) {
             Ok(x) => {
                 if !x.is_nan() && !(-1.0..=1.0).contains(&x) {
-                    domain_error()
+                    exc::raise_with_message(
+                        VALUE_ERROR,
+                        &format!("expected a number in range from -1 up to 1, got {x:?}"),
+                    )
                 } else if function == "asin" {
                     value::float_new(x.asin())
                 } else {
@@ -366,7 +372,9 @@ fn math_call(function: &str, args: &[i64]) -> i64 {
         // raises `ValueError: math domain error`, NaN propagates and infinity
         // maps to infinity.
         "log" | "log10" | "log2" => match number(args[0]) {
-            Ok(x) if !x.is_nan() && x <= 0.0 => domain_error(),
+            Ok(x) if !x.is_nan() && x <= 0.0 => {
+                exc::raise_with_message(VALUE_ERROR, "expected a positive input")
+            }
             Ok(x) => {
                 let mut result = match function {
                     "log" => x.ln(),
@@ -676,7 +684,10 @@ fn math_bigint_arg(value_arg: i64) -> Result<BigInt, i64> {
         Some(n) => Ok(n.clone()),
         None => Err(exc::raise_with_message(
             TYPE_ERROR,
-            "math function argument must be an integer",
+            &format!(
+                "'{}' object cannot be interpreted as an integer",
+                value::type_name(value_arg)
+            ),
         )),
     }
 }
@@ -734,21 +745,48 @@ fn math_dist(left: i64, right: i64) -> i64 {
 }
 
 fn math_sumprod(left: i64, right: i64) -> i64 {
-    let left = match math_float_items(left) {
-        Ok(items) => items,
-        Err(err) => return err,
-    };
-    let right = match math_float_items(right) {
-        Ok(items) => items,
-        Err(err) => return err,
-    };
-    if left.len() != right.len() {
-        return exc::raise_with_message(
-            VALUE_ERROR,
-            "sumprod() requires inputs of the same length",
-        );
+    // `sumprod` uses the number protocol, not `float()`: integer inputs keep
+    // an exact integer sum, while a float anywhere promotes the result.
+    let left = iter::iter_new(left);
+    if failed() {
+        return NONE;
     }
-    value::float_new(left.iter().zip(&right).map(|(a, b)| a * b).sum())
+    let right = iter::iter_new(right);
+    if failed() {
+        return NONE;
+    }
+    let mut total = ops::int_result(0);
+    loop {
+        let mut a = NONE;
+        let mut b = NONE;
+        let left_status = iter::iter_next(left, &mut a);
+        if failed() {
+            return NONE;
+        }
+        let right_status = iter::iter_next(right, &mut b);
+        if failed() {
+            return NONE;
+        }
+        match (left_status, right_status) {
+            (0, 0) => break,
+            (0, _) | (_, 0) => {
+                return exc::raise_with_message(
+                    VALUE_ERROR,
+                    "Inputs are not the same length",
+                )
+            }
+            _ => {}
+        }
+        let product = ops::binop(ops::OP_MUL, a, b);
+        if failed() {
+            return NONE;
+        }
+        total = ops::binop(ops::OP_ADD, total, product);
+        if failed() {
+            return NONE;
+        }
+    }
+    total
 }
 
 /// `math.prod(iterable, *, start=1)`: multiplies every element into `start`

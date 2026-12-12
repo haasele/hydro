@@ -461,6 +461,28 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         },
     ),
     (
+        "BytesIO.__iter__",
+        stdlib::FunctionSpec {
+            name: "BytesIO.__iter__",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BytesIO.__next__",
+        stdlib::FunctionSpec {
+            name: "BytesIO.__next__",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Bytes,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
         "TextIOWrapper.read",
         stdlib::FunctionSpec {
             name: "TextIOWrapper.read",

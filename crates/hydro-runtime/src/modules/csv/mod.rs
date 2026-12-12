@@ -441,10 +441,7 @@ fn csv_dialect_from(target: i64) -> Result<CsvDialect, i64> {
 
 pub(crate) fn csv_call(function: &str, args: &[i64]) -> i64 {
     match function {
-        "reader" => match args.get(1) {
-            Some(&dialect) => csv_reader_with(args[0], Some(dialect), &[], false, "csv.reader"),
-            None => crate::csv::reader_new(args[0]),
-        },
+        "reader" => csv_reader_with(args[0], args.get(1).copied(), &[], false),
         // `writer(file, dialect='excel', **fmtparams)`: the positional shape
         // also accepts the dialect, like CPython's `_csv.writer`.
         "writer" => {
@@ -453,12 +450,7 @@ pub(crate) fn csv_call(function: &str, args: &[i64]) -> i64 {
             };
             csv_writer_with(file, args.get(1).copied(), &[], "csv.writer")
         }
-        "DictReader" => match args.get(1) {
-            Some(&dialect) => {
-                csv_reader_with(args[0], Some(dialect), &[], true, "csv.DictReader")
-            }
-            None => crate::csv::dict_reader_new(args[0]),
-        },
+        "DictReader" => csv_reader_with(args[0], args.get(1).copied(), &[], true),
         // `DictWriter(f, fieldnames, restval='', extrasaction='raise',
         // dialect='excel', **kwds)`.
         "DictWriter" => {
@@ -545,7 +537,7 @@ pub(crate) fn csv_call_kw(function: &str, args: &[i64], keywords: &[(String, i64
                     fmtparams.push((name.clone(), *item));
                 }
             }
-            csv_reader_with(file, dialect, &fmtparams, dict_mode, function_name)
+            csv_reader_with(file, dialect, &fmtparams, dict_mode)
         }
         // `csv.writer(file, dialect='excel', **fmtparams)`: the dialect may be
         // named or positional and every other name is a format parameter
@@ -642,14 +634,7 @@ fn csv_reader_with(
     dialect: Option<i64>,
     fmtparams: &[(String, i64)],
     dict_mode: bool,
-    function: &str,
 ) -> i64 {
-    let Some(state) = value::as_file(file) else {
-        return csv_type_error(format!(
-            "{function}() argument 1 must be a file object, not {}",
-            value::type_name(file)
-        ));
-    };
     let mut dialect = match dialect {
         Some(target) => match csv_dialect_from(target) {
             Ok(dialect) => dialect,
@@ -662,9 +647,45 @@ fn csv_reader_with(
             return error;
         }
     }
-    let content = match state.read(None) {
-        Ok(content) => content,
-        Err(error) => return value::raise_file_error(error),
+    // `csv.reader` accepts a native file or any iterable of strings (the
+    // `io.StringIO` case). The whole document is materialised, so a file-like
+    // object is read through `read()` and everything else is joined from its
+    // lines.
+    let content = if let Some(state) = value::as_file(file) {
+        match state.read(None) {
+            Ok(content) => content,
+            Err(error) => return value::raise_file_error(error),
+        }
+    } else {
+        let iterator = crate::iter::iter_of(file);
+        if exc::pending() {
+            return NONE;
+        }
+        let roots = heap::root_values(&[iterator]);
+        let mut text = String::new();
+        loop {
+            let mut item = NONE;
+            let status = crate::iter::iter_next(iterator, &mut item);
+            if exc::pending() {
+                heap::release_roots(roots);
+                return NONE;
+            }
+            if status == 0 {
+                break;
+            }
+            match value::as_str(item) {
+                Some(line) => text.push_str(line),
+                None => {
+                    heap::release_roots(roots);
+                    return csv_type_error(format!(
+                        "iterator should return strings, not {} (the file should be opened in text mode)",
+                        value::type_name(item)
+                    ));
+                }
+            }
+        }
+        heap::release_roots(roots);
+        text
     };
     let mut rows = match csv_parse_rows(&content, &dialect) {
         Ok(rows) => rows,

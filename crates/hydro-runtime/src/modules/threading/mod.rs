@@ -93,6 +93,10 @@ fn threading_call(function: &str, args: &[i64]) -> i64 {
             NONE
         },
         "excepthook" | "__excepthook__" => threading_excepthook(args),
+        // The trace/profile hooks are importable but inert: the runtime has
+        // no per-line trace callback machinery. CPython stores them and
+        // returns `None`.
+        "settrace" | "setprofile" => NONE,
         // `Barrier` is a class value (see `barrier_class`), so a module call
         // constructs through the class and runs the native `__init__`.
         "Barrier" => crate::builtins::call(barrier_class(), args.len(), args.as_ptr()),

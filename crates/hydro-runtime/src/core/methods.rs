@@ -3012,6 +3012,11 @@ pub(crate) fn call_kw(
         }
         return keywords.reject("class", &method);
     }
+    // `random.Random` generators are a dedicated value kind (not class
+    // instances), so their keyword calls are bound by the module dispatcher.
+    if value::as_random(obj).is_some() {
+        return crate::modules::random_method_kw(obj, &method, &args, &keywords.items);
+    }
     if value::as_instance(obj).is_some() {
         // Generated user methods carry full parameter metadata and a uniform
         // full-argv trampoline. Bind all parameter kinds (including
@@ -5980,12 +5985,29 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     if value::as_thread(obj).is_some() {
         return thread_attr(obj, attr);
     }
-    if value::as_queue(obj).is_some() {
+    if value::as_random(obj).is_some() {
+        if crate::modules::random::random_has_method(attr) {
+            return value::bound_method_new(obj, attr.to_string());
+        }
+        return attribute_error(obj, attr);
+    }
+    if let Some(queue) = value::as_queue(obj) {
         if matches!(
             attr,
-            "put" | "put_nowait" | "get" | "get_nowait" | "qsize" | "empty" | "full"
+            "put"
+                | "put_nowait"
+                | "get"
+                | "get_nowait"
+                | "qsize"
+                | "empty"
+                | "full"
+                | "task_done"
+                | "join"
         ) {
             return value::bound_method_new(obj, attr.to_string());
+        }
+        if attr == "unfinished_tasks" {
+            return ops::int_result(queue.unfinished_tasks() as i64);
         }
         return attribute_error(obj, attr);
     }
@@ -14799,6 +14821,23 @@ fn queue_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 return err;
             }
             value::bool_value(queue.full())
+        }
+        "task_done" => {
+            if let Some(err) = check_arity("Queue", method, args.len(), 0, 0) {
+                return err;
+            }
+            if queue.task_done() {
+                NONE
+            } else {
+                exc::raise_with_message(VALUE_ERROR, "task_done() called too many times")
+            }
+        }
+        "join" => {
+            if let Some(err) = check_arity("Queue", method, args.len(), 0, 0) {
+                return err;
+            }
+            queue.join();
+            NONE
         }
         _ => attribute_error(obj, method),
     }

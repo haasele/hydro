@@ -133,9 +133,11 @@ pub static THREADING: ModuleSpec = ModuleSpec {
         // an argument, sets it and returns the previous value. `size` must be
         // `0` or at least `PTHREAD_STACK_MIN`.
         f("stack_size", 0, 1, Type::Int),
-        // `threading.settrace(func)`: install the per-thread trace hook. It
-        // exists for imports; Hydro has no trace callback machinery.
+        // `threading.settrace(func)`/`setprofile(func)`: install the
+        // per-thread trace/profile hooks. They exist for imports; Hydro has
+        // no trace callback machinery.
         f("settrace", 1, 1, Type::None),
+        f("setprofile", 1, 1, Type::None),
         // `_register_atexit(func, *arg, **kwargs)`: CPython's internal
         // pre-shutdown callback registration.
         kw_dynamic("_register_atexit", 1, usize::MAX, Type::None, &["func"]),

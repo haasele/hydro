@@ -14,6 +14,20 @@ fn queue_call(function: &str, args: &[i64]) -> i64 {
             Ok(maxsize) => value::queue_new(maxsize),
             Err(err) => err,
         },
+        // `LifoQueue(maxsize=0)`/`PriorityQueue(maxsize=0)`: the same queue
+        // object with a different dequeue order.
+        "LifoQueue" => match crate::modules::_thread::maxsize_argument(
+            crate::modules::_thread::optional(args, 0),
+        ) {
+            Ok(maxsize) => value::queue_new_kind(value::QueueKind::Lifo, maxsize),
+            Err(err) => err,
+        },
+        "PriorityQueue" => match crate::modules::_thread::maxsize_argument(
+            crate::modules::_thread::optional(args, 0),
+        ) {
+            Ok(maxsize) => value::queue_new_kind(value::QueueKind::Priority, maxsize),
+            Err(err) => err,
+        },
         // `SimpleQueue()`: CPython's unbounded FIFO. It shares the queue
         // object, condition variables and blocking `get` timeout of `Queue`;
         // capacity `0` is the unbounded marker, so `put` never waits for room

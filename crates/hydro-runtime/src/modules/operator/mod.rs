@@ -290,6 +290,11 @@ fn operator_call(function: &str, args: &[i64]) -> i64 {
         "and_" => Some(ops::OP_BIT_AND),
         "or_" => Some(ops::OP_BIT_OR),
         "xor" => Some(ops::OP_BIT_XOR),
+        "lshift" => Some(ops::OP_SHL),
+        "rshift" => Some(ops::OP_SHR),
+        // `concat(a, b)` is `a + b`; `iconcat` is the in-place spelling.
+        "concat" => Some(ops::OP_ADD),
+        "matmul" => Some(ops::OP_MATMUL),
         _ => None,
     };
     if let Some(op) = binary {
@@ -304,6 +309,28 @@ fn operator_call(function: &str, args: &[i64]) -> i64 {
             );
         }
         return ops::binop(op, args[0], args[1]);
+    }
+    // The in-place spellings dispatch `__i<op>__` first, then fall back to the
+    // binary protocol, exactly like the `a <op>= b` statement.
+    let inplace = match function {
+        "iadd" => Some(ops::OP_ADD),
+        "iand" => Some(ops::OP_BIT_AND),
+        "ifloordiv" => Some(ops::OP_FLOOR_DIV),
+        "ilshift" => Some(ops::OP_SHL),
+        "imatmul" => Some(ops::OP_MATMUL_INPLACE),
+        "imod" => Some(ops::OP_MOD),
+        "imul" => Some(ops::OP_MUL),
+        "ior" => Some(ops::OP_BIT_OR),
+        "ipow" => Some(ops::OP_POW),
+        "irshift" => Some(ops::OP_SHR),
+        "isub" => Some(ops::OP_SUB),
+        "itruediv" => Some(ops::OP_DIV),
+        "ixor" => Some(ops::OP_BIT_XOR),
+        "iconcat" => Some(ops::OP_ADD),
+        _ => None,
+    };
+    if let Some(op) = inplace {
+        return ops::inplace_binop(op, args[0], args[1]);
     }
     match function {
         "neg" => ops::unop(ops::OP_NEG, args[0]),
