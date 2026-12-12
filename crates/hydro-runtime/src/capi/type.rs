@@ -805,6 +805,63 @@ pub(crate) static mut SEQITER_TYPE: TypeObject = TypeObject::builtin(
     PY_TPFLAGS_IMMUTABLETYPE,
 );
 
+/// `PyGen_Type`, the type object of generator objects. Extensions such as
+/// lxml compare `Py_TYPE` results against it.
+#[export_name = "PyGen_Type"]
+pub(crate) static mut GEN_TYPE: TypeObject = TypeObject::builtin(
+    c"generator".as_ptr(),
+    TypeRole::Shim,
+    PY_TPFLAGS_IMMUTABLETYPE,
+);
+
+/// `PyCoro_Type`, the type object of coroutine objects.
+#[export_name = "PyCoro_Type"]
+pub(crate) static mut CORO_TYPE: TypeObject = TypeObject::builtin(
+    c"coroutine".as_ptr(),
+    TypeRole::Shim,
+    PY_TPFLAGS_IMMUTABLETYPE,
+);
+
+/// `PyAsyncGen_Type`, the type object of asynchronous generator objects.
+#[export_name = "PyAsyncGen_Type"]
+pub(crate) static mut ASYNC_GEN_TYPE: TypeObject = TypeObject::builtin(
+    c"async_generator".as_ptr(),
+    TypeRole::Shim,
+    PY_TPFLAGS_IMMUTABLETYPE,
+);
+
+/// `PyContext_Type`, the type of `contextvars.copy_context()` results.
+#[export_name = "PyContext_Type"]
+pub(crate) static mut CONTEXT_TYPE: TypeObject = TypeObject::builtin(
+    c"contextvars.Context".as_ptr(),
+    TypeRole::Shim,
+    PY_TPFLAGS_IMMUTABLETYPE,
+);
+
+/// `PyDictKeys_Type`, the view type `dict.keys()` returns.
+#[export_name = "PyDictKeys_Type"]
+pub(crate) static mut DICT_KEYS_TYPE: TypeObject = TypeObject::builtin(
+    c"dict_keys".as_ptr(),
+    TypeRole::Shim,
+    PY_TPFLAGS_IMMUTABLETYPE,
+);
+
+/// `PyDictValues_Type`, the view type `dict.values()` returns.
+#[export_name = "PyDictValues_Type"]
+pub(crate) static mut DICT_VALUES_TYPE: TypeObject = TypeObject::builtin(
+    c"dict_values".as_ptr(),
+    TypeRole::Shim,
+    PY_TPFLAGS_IMMUTABLETYPE,
+);
+
+/// `PyDictItems_Type`, the view type `dict.items()` returns.
+#[export_name = "PyDictItems_Type"]
+pub(crate) static mut DICT_ITEMS_TYPE: TypeObject = TypeObject::builtin(
+    c"dict_items".as_ptr(),
+    TypeRole::Shim,
+    PY_TPFLAGS_IMMUTABLETYPE,
+);
+
 /// `contextvars.ContextVar`, created by `PyContextVar_New`.
 pub(crate) static mut CONTEXT_VAR_TYPE: TypeObject = TypeObject::builtin(
     c"contextvars.ContextVar".as_ptr(),
@@ -892,7 +949,7 @@ pub(crate) fn datetime_capi_type_for(value: i64) -> Option<*mut TypeObject> {
 }
 
 /// Every static builtin type, used to patch the metatype link.
-fn builtin_type_pointers() -> [*mut TypeObject; 47] {
+fn builtin_type_pointers() -> [*mut TypeObject; 54] {
     [
         ptr::addr_of_mut!(TYPE_TYPE),
         ptr::addr_of_mut!(OBJECT_TYPE),
@@ -932,6 +989,13 @@ fn builtin_type_pointers() -> [*mut TypeObject; 47] {
         ptr::addr_of_mut!(TRACEBACK_TYPE),
         ptr::addr_of_mut!(GENERIC_ALIAS_TYPE),
         ptr::addr_of_mut!(SEQITER_TYPE),
+        ptr::addr_of_mut!(GEN_TYPE),
+        ptr::addr_of_mut!(CORO_TYPE),
+        ptr::addr_of_mut!(ASYNC_GEN_TYPE),
+        ptr::addr_of_mut!(CONTEXT_TYPE),
+        ptr::addr_of_mut!(DICT_KEYS_TYPE),
+        ptr::addr_of_mut!(DICT_VALUES_TYPE),
+        ptr::addr_of_mut!(DICT_ITEMS_TYPE),
         ptr::addr_of_mut!(CONTEXT_VAR_TYPE),
         ptr::addr_of_mut!(CONTEXT_TOKEN_TYPE),
         ptr::addr_of_mut!(HYDRO_TYPE),

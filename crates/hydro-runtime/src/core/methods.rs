@@ -24586,7 +24586,7 @@ mod tests {
         );
         assert_eq!(signature(value::item_getter_new(vec![int(0)])), "(obj, /)");
         assert_eq!(
-            signature(value::method_caller_new("upper".to_string())),
+            signature(value::method_caller_new("upper".to_string(), Vec::new())),
             "(obj, /)"
         );
         // A native function without a registered text signature keeps

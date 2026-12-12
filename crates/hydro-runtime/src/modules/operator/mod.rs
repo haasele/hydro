@@ -247,7 +247,7 @@ fn operator_call(function: &str, args: &[i64]) -> i64 {
                     ),
                 );
             };
-            return value::method_caller_new(name.to_string());
+            return value::method_caller_new(name.to_string(), args[1..].to_vec());
         }
         "index" => return operator_index(args[0]),
         "_compare_digest" => return operator_compare_digest(args[0], args[1]),

@@ -1638,10 +1638,24 @@ impl<'a> Checker<'a> {
     /// and a return annotation on it states what the raising function would
     /// have returned rather than a value it is missing.
     fn is_raise_only_body(body: &[HStmt]) -> bool {
-        matches!(
-            Self::body_without_docstring(body),
-            [stmt] if matches!(stmt.kind, HStmtKind::Raise { .. })
-        )
+        match Self::body_without_docstring(body).last() {
+            Some(stmt) => match &stmt.kind {
+                HStmtKind::Raise { .. } => true,
+                // Both branches empty-branch guarded: the `if` cannot fall
+                // through when each alternative raises.
+                HStmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    !else_body.is_empty()
+                        && Self::is_raise_only_body(then_body)
+                        && Self::is_raise_only_body(else_body)
+                }
+                _ => false,
+            },
+            None => false,
+        }
     }
 
     /// Check a statement list, applying the narrowing each `assert`

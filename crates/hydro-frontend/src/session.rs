@@ -417,6 +417,14 @@ impl SessionCompiler {
                     .map(|(module, _)| module.clone())
                     .collect(),
             );
+            lowerer.set_conditional_from_imports(
+                unit.conditional_from
+                    .iter()
+                    .filter_map(|(module, member)| {
+                        member.as_ref().map(|member| format!("{module}.{member}"))
+                    })
+                    .collect(),
+            );
             // Modules whose body the loader ordered after this unit (a
             // reversed package/submodule cycle): their import bindings move to
             // an extra initializer segment.

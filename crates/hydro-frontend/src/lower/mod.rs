@@ -2621,6 +2621,10 @@ pub struct Lowerer<'a> {
     /// when lowering a single source file without the loader, where every
     /// nested import is treated as deferred.
     deferred_modules: HashSet<String>,
+    /// `module.member` pairs from module-level control flow whose member is not
+    /// a loadable submodule. The branch may not run, so an unexported member
+    /// binds a runtime import stub instead of a compile error.
+    conditional_from: HashSet<String>,
     /// User modules whose module body initializes *after* this unit. The
     /// loader reverses a package/submodule cycle only when the package's
     /// module-level import of the submodule binds values it does not read
@@ -3327,6 +3331,7 @@ impl<'a> Lowerer<'a> {
             collecting_optional_try: false,
             top_level_imports: HashSet::new(),
             deferred_modules: HashSet::new(),
+            conditional_from: HashSet::new(),
             initializer_deferred_modules: HashSet::new(),
             deferred_initializer_stores: Vec::new(),
             collect_initializer_segment: false,
@@ -3597,6 +3602,14 @@ impl<'a> Lowerer<'a> {
         self.deferred_modules = modules;
     }
 
+    /// Records `from <module> import <member>` pairs written inside
+    /// module-level control flow whose member is not a loadable submodule.
+    /// Their unexported names bind a runtime import stub, because the branch
+    /// may not execute on this host.
+    pub fn set_conditional_from_imports(&mut self, pairs: HashSet<String>) {
+        self.conditional_from = pairs;
+    }
+
     /// Names the modules whose initializer the loader orders *after* this
     /// unit (a reversed package/submodule cycle). Module-level
     /// `from module import name` bindings are published by an extra
@@ -3645,7 +3658,11 @@ impl<'a> Lowerer<'a> {
         if self.may_defer_at(module, nested) {
             return true;
         }
-        nested && self.may_defer(&format!("{module}.{member}"))
+        let full = format!("{module}.{member}");
+        if self.conditional_from.contains(&full) {
+            return true;
+        }
+        nested && self.may_defer(&full)
     }
 
     /// Records the runtime stub of a nested `from <module> import <member>`.

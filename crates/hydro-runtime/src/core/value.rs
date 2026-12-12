@@ -309,8 +309,9 @@ pub(crate) enum FunctionBody {
     /// are Hydro values and are traced as GC edges.
     ItemGetter { keys: Vec<i64> },
     /// `operator.methodcaller`: invokes the named method on its first
-    /// argument, forwarding any further arguments.
-    MethodCaller { name: String },
+    /// argument, forwarding the stored and call-site arguments. The stored
+    /// values are traced as GC edges.
+    MethodCaller { name: String, args: Vec<i64> },
     /// `functools.partial`: calls `function` with `args` prepended to the
     /// arguments of each call and binds `keywords` by parameter name. The
     /// values of `args` and `keywords` are traced as GC edges.
@@ -11134,12 +11135,13 @@ pub(crate) fn item_getter_new(keys: Vec<i64>) -> i64 {
     )
 }
 
-/// Allocates an `operator.methodcaller` callable for `name`.
-pub(crate) fn method_caller_new(name: String) -> i64 {
+/// Allocates an `operator.methodcaller` callable for `name` with `args` bound
+/// ahead of the receiver's call-site arguments.
+pub(crate) fn method_caller_new(name: String, args: Vec<i64>) -> i64 {
     alloc(
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {
-            body: FunctionBody::MethodCaller { name },
+            body: FunctionBody::MethodCaller { name, args },
             arity: 1,
             name: "methodcaller".to_string(),
             flags: 0,

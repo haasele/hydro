@@ -707,6 +707,165 @@ pub unsafe extern "C" fn PyUnicode_DecodeUTF8(
     }
 }
 
+/// `PyUnicode_DecodeUTF32`: decodes UTF-32 bytes.
+///
+/// `byteorder` follows CPython's protocol: `NULL` means native endianness with
+/// no byte-order mark handling; on entry `0` means detect and consume a UTF-32
+/// BOM and report the chosen order (`1` big-endian, `-1` little-endian); any
+/// other value selects the given order and consumes no BOM.
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_DecodeUTF32(
+    string: *const c_char,
+    length: isize,
+    errors: *const c_char,
+    byteorder: *mut c_int,
+) -> *mut ShimObject {
+    let mut big_endian = cfg!(target_endian = "big");
+    let mut detect_bom = false;
+    if !byteorder.is_null() {
+        // SAFETY: the caller passes a readable `int` when the pointer is set.
+        let order = unsafe { *byteorder };
+        if order == 0 {
+            detect_bom = true;
+        } else {
+            big_endian = order > 0;
+        }
+    }
+    let size = if length == -1 {
+        if string.is_null() {
+            return interned().empty_str as *mut ShimObject;
+        }
+        // A negative size names a NUL-terminated UTF-32 byte buffer.
+        4 * unsafe { libc_strlen32(string) }
+    } else if length < 0 || (length as usize) > isize::MAX as usize - 88 {
+        set_error("MemoryError: cannot allocate the decoded string");
+        return ptr::null_mut();
+    } else {
+        length as usize
+    };
+    if size == 0 {
+        return interned().empty_str as *mut ShimObject;
+    }
+    if string.is_null() {
+        bad_internal_call();
+        return ptr::null_mut();
+    }
+    // SAFETY: the caller supplies `size` readable bytes.
+    let mut data = unsafe { std::slice::from_raw_parts(string as *const u8, size) };
+    if detect_bom {
+        if data.len() >= 4 && data[..4] == [0x00, 0x00, 0xFE, 0xFF] {
+            big_endian = true;
+            data = &data[4..];
+        } else if data.len() >= 4 && data[..4] == [0xFF, 0xFE, 0x00, 0x00] {
+            big_endian = false;
+            data = &data[4..];
+        }
+        if !byteorder.is_null() {
+            // SAFETY: checked above.
+            unsafe { *byteorder = if big_endian { 1 } else { -1 } };
+        }
+    }
+    let codec = if big_endian { "utf-32-be" } else { "utf-32-le" };
+    let handler = utf8_handler(errors);
+    let mut units = Vec::new();
+    if units.try_reserve_exact(data.len() / 4 + 1).is_err() {
+        set_error("MemoryError: cannot allocate the decoded string");
+        return ptr::null_mut();
+    }
+    let mut position = 0usize;
+    while position < data.len() {
+        if data.len() - position < 4 {
+            match handler {
+                Utf8Handler::Ignore => break,
+                Utf8Handler::Replace => {
+                    units.push(char::REPLACEMENT_CHARACTER as u32);
+                    break;
+                }
+                Utf8Handler::Unknown(name) => {
+                    set_error(format!("LookupError: unknown error handler name '{name}'"));
+                    return ptr::null_mut();
+                }
+                Utf8Handler::DecodeUnsupported => {
+                    set_error(
+                        "TypeError: don't know how to handle UnicodeDecodeError in error callback",
+                    );
+                    return ptr::null_mut();
+                }
+                _ => {
+                    set_error(format!(
+                        "UnicodeDecodeError: '{codec}' codec can't decode bytes in position \
+                         {position}-{}: truncated data",
+                        data.len() - 1
+                    ));
+                    return ptr::null_mut();
+                }
+            }
+        }
+        let bytes = [
+            data[position],
+            data[position + 1],
+            data[position + 2],
+            data[position + 3],
+        ];
+        let code = if big_endian {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        };
+        if code > 0x10FFFF || (0xD800..=0xDFFF).contains(&code) {
+            match handler {
+                Utf8Handler::Ignore => {}
+                Utf8Handler::Replace => units.push(char::REPLACEMENT_CHARACTER as u32),
+                Utf8Handler::SurrogatePass if (0xD800..=0xDFFF).contains(&code) => {
+                    units.push(code);
+                }
+                Utf8Handler::Unknown(name) => {
+                    set_error(format!("LookupError: unknown error handler name '{name}'"));
+                    return ptr::null_mut();
+                }
+                Utf8Handler::DecodeUnsupported => {
+                    set_error(
+                        "TypeError: don't know how to handle UnicodeDecodeError in error callback",
+                    );
+                    return ptr::null_mut();
+                }
+                _ => {
+                    set_error(format!(
+                        "UnicodeDecodeError: '{codec}' codec can't decode bytes in position \
+                         {position}-{}: code point not in range(0x110000)",
+                        position + 3
+                    ));
+                    return ptr::null_mut();
+                }
+            }
+        } else {
+            units.push(code);
+        }
+        position += 4;
+    }
+    new_unicode_from_units(&units)
+}
+
+/// Length in UTF-32 code units of a NUL-terminated byte buffer.
+///
+/// A code unit only terminates the string when all four of its bytes are zero,
+/// matching CPython's `strlen(s) / 4` scan for a negative size.
+unsafe fn libc_strlen32(string: *const c_char) -> usize {
+    let mut units = 0usize;
+    loop {
+        let mut zero = true;
+        for offset in 0..4 {
+            if unsafe { *string.add(units * 4 + offset) } != 0 {
+                zero = false;
+            }
+        }
+        if zero {
+            return units;
+        }
+        units += 1;
+    }
+}
+
 /// `PyUnicode_DecodeLocale`: decodes a NUL-terminated locale-encoded string.
 ///
 /// The shim's locale encoding is UTF-8. The error handler is validated before

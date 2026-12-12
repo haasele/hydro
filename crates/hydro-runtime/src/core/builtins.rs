@@ -2600,20 +2600,31 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
         FunctionBody::Builtin(builtin) => call_builtin_traced(*builtin, function, argc, argv),
         FunctionBody::AttributeGetter { names } => attribute_getter_call(names, argc, argv),
         FunctionBody::ItemGetter { keys } => item_getter_call(keys, argc, argv),
-        FunctionBody::MethodCaller { name } => {
+        FunctionBody::MethodCaller { name, args: bound } => {
             if argc == 0 || argv.is_null() {
                 return exc::raise_with_message(
                     TYPE_ERROR,
                     "methodcaller() takes at least one argument (0 given)",
                 );
             }
-            methods::call(
+            // The stored arguments run after the receiver and before the
+            // call-site arguments, exactly like CPython's tuple splice.
+            let mut call_args = Vec::with_capacity(bound.len() + argc - 1);
+            call_args.extend_from_slice(bound);
+            // SAFETY: NULL checked above; the ABI contract makes
+            // `argv..argv+argc` readable.
+            call_args
+                .extend_from_slice(unsafe { std::slice::from_raw_parts(argv.add(1), argc - 1) });
+            let roots = crate::heap::root_values(&call_args);
+            let result = methods::call(
                 unsafe { *argv },
                 name.as_ptr(),
                 name.len(),
-                argc - 1,
-                unsafe { argv.add(1) },
-            )
+                call_args.len(),
+                call_args.as_ptr(),
+            );
+            crate::heap::release_roots(roots);
+            result
         }
         FunctionBody::Partial {
             function: inner,

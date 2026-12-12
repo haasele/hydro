@@ -5201,6 +5201,11 @@ unsafe fn trace(addr: usize) {
                                 mark_value(key);
                             }
                         }
+                        FunctionBody::MethodCaller { args, .. } => {
+                            for &arg in args {
+                                mark_value(arg);
+                            }
+                        }
                         FunctionBody::Partial {
                             function: inner,
                             args,
@@ -5240,7 +5245,6 @@ unsafe fn trace(addr: usize) {
                             }
                         }
                         FunctionBody::AttributeGetter { .. }
-                        | FunctionBody::MethodCaller { .. }
                         | FunctionBody::Identity
                         | FunctionBody::Native { .. }
                         | FunctionBody::Builtin(_)
