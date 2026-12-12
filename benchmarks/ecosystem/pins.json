@@ -132,5 +132,1019 @@
         "tests/test_serialize.py"
       ]
     }
-  ]
+  ],
+  "apps": {
+    "schema": 1,
+    "source": "https://hugovk.dev/top-pypi-packages/",
+    "source_json": "https://hugovk.github.io/top-pypi-packages/top-pypi-packages.min.json",
+    "ranking_date": "2026-12-01",
+    "python": "3.14.9",
+    "site_packages": ".hydro/ecosystem/site",
+    "packages": [
+      {
+        "rank": 1,
+        "name": "boto3",
+        "version": "1.43.117",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "boto3-1.43.117.dist-info",
+        "dist_info_record_sha256": "8a25bdd13c862bdd567e5cef0c4c6647d12f1a7c4fbceb557e1228b229ff3c30",
+        "wheel_sha256": "a5b6cd7e67653987fcf0e212187c16f7b58af2ae192e368f7212ddab7c05b25d"
+      },
+      {
+        "rank": 2,
+        "name": "packaging",
+        "version": "26.4",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "packaging-26.4.dist-info",
+        "dist_info_record_sha256": "f126cfa5a988ba4ff9640e4bf3fd39c0f42fc05a83924b1cbd8e0e81fc2b0a55",
+        "wheel_sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"
+      },
+      {
+        "rank": 3,
+        "name": "typing-extensions",
+        "version": "4.16.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "typing_extensions-4.16.0.dist-info",
+        "dist_info_record_sha256": "9e07fea845cac76293d927afa7157a14ecba39b318bc8af236b8de530b7656c1",
+        "wheel_sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8"
+      },
+      {
+        "rank": 4,
+        "name": "certifi",
+        "version": "2026.11.20",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "certifi-2026.11.20.dist-info",
+        "dist_info_record_sha256": "fbcdea6ad41d5b47929700292094404e208ffc707b7f59d318e9a1cdcfb0c0d0",
+        "wheel_sha256": "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f"
+      },
+      {
+        "rank": 5,
+        "name": "idna",
+        "version": "3.22",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "idna-3.22.dist-info",
+        "dist_info_record_sha256": "cfa35ab4a7d30103459a9b721f4f9d21a08fd633a75cc2c3ca1fb7c92e78eb63",
+        "wheel_sha256": "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4"
+      },
+      {
+        "rank": 6,
+        "name": "urllib3",
+        "version": "2.8.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "urllib3-2.8.0.dist-info",
+        "dist_info_record_sha256": "1753d325c8936a612ecdc947e686ade56b21f591fbb7518330cb0f2f7619c330",
+        "wheel_sha256": "0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3"
+      },
+      {
+        "rank": 7,
+        "name": "charset-normalizer",
+        "version": "3.5.3",
+        "kind": "native",
+        "status": null,
+        "dist_info": "charset_normalizer-3.5.3.dist-info",
+        "dist_info_record_sha256": "b74db53b6ddd58ae1595cbb42752b762280ff4b97c21eeda163ad0339f666a0c",
+        "wheel_sha256": "ee9de080e8d6221bbe4ba2667367b1cee0f47a53f60ffc5e431b698cd2f2b214"
+      },
+      {
+        "rank": 8,
+        "name": "requests",
+        "version": "2.34.2",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "requests-2.34.2.dist-info",
+        "dist_info_record_sha256": "fc8c5216d0e865d815bd04cc240b5adc5d56f6c3dbe9aef3b4ea3b83d735bdfe",
+        "wheel_sha256": "2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0"
+      },
+      {
+        "rank": 9,
+        "name": "cryptography",
+        "version": "51.0.1",
+        "kind": "native",
+        "status": null,
+        "dist_info": "cryptography-51.0.1.dist-info",
+        "dist_info_record_sha256": "70e0464b7b91ca46b8433bb3e3e6aaf13b156c4c57d789b6593ea5db0c082554",
+        "wheel_sha256": "752469503cefd78c5bf8a3fce5891c33e7a8599ea24975baf3a1625c965b72cc"
+      },
+      {
+        "rank": 10,
+        "name": "pyyaml",
+        "version": "6.0.4",
+        "kind": "native",
+        "status": null,
+        "dist_info": "pyyaml-6.0.4.dist-info",
+        "dist_info_record_sha256": "2c9dc04ca2f5dd2975bb7da972fc10252ee0f3879d9029b4382c317f82d5abd4",
+        "wheel_sha256": "c604dc2613c417130479cdd6e55c2faa691b6365aa82b3dafddfcecc2eaf1ac7"
+      },
+      {
+        "rank": 11,
+        "name": "pluggy",
+        "version": "1.7.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "pluggy-1.7.0.dist-info",
+        "dist_info_record_sha256": "bab7152cdb6aaa818c2be8786237e032b04022f00e928d71e8dc732b768d6e6d",
+        "wheel_sha256": "7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec"
+      },
+      {
+        "rank": 12,
+        "name": "cffi",
+        "version": "2.1.1",
+        "kind": "native",
+        "status": null,
+        "dist_info": "cffi-2.1.1.dist-info",
+        "dist_info_record_sha256": "8b71730426b5b2e892f5d9d400684f6e8a38580d9992f83b5ac4db6029270c8c",
+        "wheel_sha256": "b0431303acaea1089ad4b3e9ce4e6518193def1118d4073ca848635ee4ea2e96"
+      },
+      {
+        "rank": 13,
+        "name": "python-dateutil",
+        "version": "2.9.0.post0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "python_dateutil-2.9.0.post0.dist-info",
+        "dist_info_record_sha256": "e15e868a50b9c4e71df17b31369843617780146ac5adb1bbfdcced0ebe501824",
+        "wheel_sha256": "a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427"
+      },
+      {
+        "rank": 14,
+        "name": "pycparser",
+        "version": "3.12",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "pycparser-3.12.dist-info",
+        "dist_info_record_sha256": "82e22bb4a55fcfb3e999c69dcbf31cadd864bfdb818b530dbef6e4d9528bb1f7",
+        "wheel_sha256": "a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e"
+      },
+      {
+        "rank": 15,
+        "name": "pygments",
+        "version": "2.21.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "pygments-2.21.0.dist-info",
+        "dist_info_record_sha256": "71076ce1077c47dc82d4f954c3e0447a62fe52300ce7f2b7cb92bcefb5e26135",
+        "wheel_sha256": "2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9"
+      },
+      {
+        "rank": 16,
+        "name": "pydantic",
+        "version": "2.14.4",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "pydantic-2.14.4.dist-info",
+        "dist_info_record_sha256": "2895cd5a7abc4cef227f8f4b4a0463638f3b38933070dd22f965d95f14ad2d8b",
+        "wheel_sha256": "653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc"
+      },
+      {
+        "rank": 17,
+        "name": "pydantic-core",
+        "version": "2.50.5",
+        "kind": "native",
+        "status": null,
+        "dist_info": "pydantic_core-2.50.5.dist-info",
+        "dist_info_record_sha256": "263235a4b9a7b2ef0a213855d92710668f51bcc326de62d62fb25c6301408e6c",
+        "wheel_sha256": "88b543705849d0c59343f97c38296dbf59eb7b3c9565bd4fe1ed638ba38da5ed"
+      },
+      {
+        "rank": 18,
+        "name": "numpy",
+        "version": "2.5.5",
+        "kind": "native",
+        "status": null,
+        "dist_info": "numpy-2.5.5.dist-info",
+        "dist_info_record_sha256": "14e3cd6760cd747c64b91406dff1aa057351b65d7d93e021e680e0823131c045",
+        "wheel_sha256": "c48960d420e90cf305cb1fde0d4e6082cc90512cda87a9acf0b6e04e91cf4abe"
+      },
+      {
+        "rank": 19,
+        "name": "click",
+        "version": "8.5.1",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "click-8.5.1.dist-info",
+        "dist_info_record_sha256": "9e724411879c4a1987f62c7c6e7efc34631c3618884d2133d783b729f2423421",
+        "wheel_sha256": "8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37"
+      },
+      {
+        "rank": 20,
+        "name": "setuptools",
+        "version": "84.2.1",
+        "kind": "pure",
+        "status": "not_testable_offline",
+        "dist_info": "setuptools-84.2.1.dist-info",
+        "dist_info_record_sha256": "03f770e022ed5af62052917e3441590b97d7f58ee66e514c343861cc38866d47",
+        "wheel_sha256": "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2",
+        "detail": "build-backend internals; exercised by Tea packaging, not a runtime application"
+      },
+      {
+        "rank": 21,
+        "name": "anyio",
+        "version": "4.16.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "anyio-4.16.0.dist-info",
+        "dist_info_record_sha256": "fda338359b5d1126af3ddc05d36f3a9198dee39985d716374435e4b70f23488e",
+        "wheel_sha256": "c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026"
+      },
+      {
+        "rank": 22,
+        "name": "typing-inspection",
+        "version": "0.4.5",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "typing_inspection-0.4.5.dist-info",
+        "dist_info_record_sha256": "8fdad294a7b5fa8c5e09bf85e4f22f9b3e140611b46e8a4d71d551cffde6e0fb",
+        "wheel_sha256": "bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39"
+      },
+      {
+        "rank": 23,
+        "name": "annotated-types",
+        "version": "0.8.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "annotated_types-0.8.0.dist-info",
+        "dist_info_record_sha256": "8191d3aa1ac93480688819b4db2385606219a3f7a453b85e086646134ded4f96",
+        "wheel_sha256": "f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0"
+      },
+      {
+        "rank": 24,
+        "name": "pytest",
+        "version": "9.2.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "pytest-9.2.0.dist-info",
+        "dist_info_record_sha256": "39e9029a75adf89b42db5f6d038b350a9dd58dbf64d8bb343e3678ef85a6dd79",
+        "wheel_sha256": "07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588"
+      },
+      {
+        "rank": 25,
+        "name": "h11",
+        "version": "0.16.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "h11-0.16.0.dist-info",
+        "dist_info_record_sha256": "3779e13c17d8e21c769ed9ee8780af123cc3f8656185f5f8d3af258ff5639b3e",
+        "wheel_sha256": "63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86"
+      },
+      {
+        "rank": 26,
+        "name": "iniconfig",
+        "version": "2.3.1",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "iniconfig-2.3.1.dist-info",
+        "dist_info_record_sha256": "0000f3396bc6bfd4ddf9c29d9a1f4c099b1b18479ef23a3a6548278c7cf9f48d",
+        "wheel_sha256": "9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7"
+      },
+      {
+        "rank": 27,
+        "name": "botocore",
+        "version": "1.43.117",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "botocore-1.43.117.dist-info",
+        "dist_info_record_sha256": "609b0822bdf95c0cb6e759347142f3f78c9b22f41c1768d88619267c0a8d9b2a",
+        "wheel_sha256": "5920ef9b3002e1361846549078549d9154a6e0004c22853c01ce7b279d05d495"
+      },
+      {
+        "rank": 28,
+        "name": "six",
+        "version": "1.17.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "six-1.17.0.dist-info",
+        "dist_info_record_sha256": "d16e50f347969b1e1919fb0c88bac4b9c644f5305bcfcfb00f72b646dbd4065d",
+        "wheel_sha256": "4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274"
+      },
+      {
+        "rank": 29,
+        "name": "attrs",
+        "version": "26.1.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "attrs-26.1.0.dist-info",
+        "dist_info_record_sha256": "6b0b326d4b4ee0fac27909ac7cbb066fc4bdf8e93d87031e27e770db059e5a04",
+        "wheel_sha256": "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309"
+      },
+      {
+        "rank": 30,
+        "name": "markupsafe",
+        "version": "3.0.4",
+        "kind": "native",
+        "status": null,
+        "dist_info": "markupsafe-3.0.4.dist-info",
+        "dist_info_record_sha256": "a1e57bb83795cef88cba1ff57c77342ad497abd02fe56ffa9db7601bd0c159f0",
+        "wheel_sha256": "a8e9f292fcda89b324f2f5c91d13f1424a153e40fc2756f38ee23b15835ff300"
+      },
+      {
+        "rank": 31,
+        "name": "httpx",
+        "version": "0.29.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "httpx-0.29.0.dist-info",
+        "dist_info_record_sha256": "52999f00840e7e2df17763f537a0552e2a0c0ad3f9a8d2b555f7971c0673162b",
+        "wheel_sha256": "6734dcf742ced6e8018e45d3f9f7728975b6b3e1085a24f3e2c056069d858bd1"
+      },
+      {
+        "rank": 32,
+        "name": "httpcore",
+        "version": "1.0.9",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "httpcore-1.0.9.dist-info",
+        "dist_info_record_sha256": "67cb4644d84fef1df8c5a0862c57c3380eff058a153bac7a4ba2722779982554",
+        "wheel_sha256": "2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55"
+      },
+      {
+        "rank": 33,
+        "name": "protobuf",
+        "version": "7.37.0",
+        "kind": "native",
+        "status": null,
+        "dist_info": "protobuf-7.37.0.dist-info",
+        "dist_info_record_sha256": "fb84c30d24f269c8cc715a2c018926c2affceaee916b6c139459cc14738ea437",
+        "wheel_sha256": "34913c332e903b77d163aa93648243d050ad93687dae8fdd4ea88a0a88911e6f"
+      },
+      {
+        "rank": 34,
+        "name": "python-dotenv",
+        "version": "1.2.4",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "python_dotenv-1.2.4.dist-info",
+        "dist_info_record_sha256": "e6838385723dd9136f993198c5e454f0ac03b9d46a39818c6080792f4e38ed04",
+        "wheel_sha256": "42269a8a5b3fd54ffa6f3d84b18abed50064717576b4ecf03dc4a55d8aa04fdc"
+      },
+      {
+        "rank": 35,
+        "name": "pyjwt",
+        "version": "2.15.1",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "pyjwt-2.15.1.dist-info",
+        "dist_info_record_sha256": "c38214546c80b4d215bee801e57689a2a8b1f1e6afdbbb8d57b6c43db557f17e",
+        "wheel_sha256": "42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193"
+      },
+      {
+        "rank": 36,
+        "name": "s3transfer",
+        "version": "0.19.3",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "s3transfer-0.19.3.dist-info",
+        "dist_info_record_sha256": "0ff3ca0af3a1d60f278934833d13593ee6eb0f059ef64a3913bb8a5457659cd7",
+        "wheel_sha256": "24eb7535804306355e31c952a90022bf5b2f9d760f9a11062c7493a217c08553"
+      },
+      {
+        "rank": 37,
+        "name": "opentelemetry-api",
+        "version": "1.46.1",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "opentelemetry_api-1.46.1.dist-info",
+        "dist_info_record_sha256": "6f1806b4bbec5d303108e6663e5bb9552f90d5e3dab13a3056a67de86102ac44",
+        "wheel_sha256": "d1250d198381c8e55dc42239e073a9c413cd4149281419971ab766f9e8e2e4b5"
+      },
+      {
+        "rank": 38,
+        "name": "tzdata",
+        "version": "2026.6",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "tzdata-2026.6.dist-info",
+        "dist_info_record_sha256": "7264b3a15cf0a62ca4fe8429e35ae78fe380d58878647cefc95c42f19210ad1e",
+        "wheel_sha256": "0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec"
+      },
+      {
+        "rank": 39,
+        "name": "starlette",
+        "version": "1.10.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "starlette-1.10.0.dist-info",
+        "dist_info_record_sha256": "fa6d54e7815751037f984e8968733d3739d344ad7ecc30104d90d6650fc67ff7",
+        "wheel_sha256": "478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4"
+      },
+      {
+        "rank": 40,
+        "name": "pandas",
+        "version": "3.1.2",
+        "kind": "native",
+        "status": null,
+        "dist_info": "pandas-3.1.2.dist-info",
+        "dist_info_record_sha256": "bf275a2470dcccd1473fbe4112f7c2576549fbed1ac3a0887672d8d0c66f1395",
+        "wheel_sha256": "e197a15ffe7a712afedbbf28cd3d4149bbf1f08a2bfad48c86141fcf22ec5d01"
+      },
+      {
+        "rank": 41,
+        "name": "pillow",
+        "version": "13.0.0",
+        "kind": "native",
+        "status": null,
+        "dist_info": "pillow-13.0.0.dist-info",
+        "dist_info_record_sha256": "425c570a8b33d9af760478d1e91deb4ac999995ff499418026752f818cd24330",
+        "wheel_sha256": "e91c2b1cbeae768c98752e67e717e283d68dae45717b41f2d91eaee648e37b7d"
+      },
+      {
+        "rank": 42,
+        "name": "jinja2",
+        "version": "3.1.6",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "jinja2-3.1.6.dist-info",
+        "dist_info_record_sha256": "4551b3fb657b85a9f01e961c0f8a235da65d758149b619400211964b3ac02bdc",
+        "wheel_sha256": "85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67"
+      },
+      {
+        "rank": 43,
+        "name": "uvicorn",
+        "version": "0.56.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "uvicorn-0.56.0.dist-info",
+        "dist_info_record_sha256": "d3b20002e7f04ca7d667312cc4fc2b45c5d60ac63fb831f27f9b0650e45c9d36",
+        "wheel_sha256": "978b4f27e7959078085df9213cc290aa1e3eb03de47dbee9dc3522dbd861827d"
+      },
+      {
+        "rank": 44,
+        "name": "rpds-py",
+        "version": "2026.9.1",
+        "kind": "native",
+        "status": null,
+        "dist_info": "rpds_py-2026.9.1.dist-info",
+        "dist_info_record_sha256": "a800904334d01eb6c5ab3e3c232809f3b8eab7c8225917da7ac251771e5baf54",
+        "wheel_sha256": "eac2f5dbafd585dfe31f86a23ebf0d3ba480a9d49ebc87947267b5608d4ea0cd"
+      },
+      {
+        "rank": 45,
+        "name": "jsonschema",
+        "version": "4.26.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "jsonschema-4.26.0.dist-info",
+        "dist_info_record_sha256": "c96019920e8ed0008903eee518bd519b85bf22490adf38835ce1f3679c903b3e",
+        "wheel_sha256": "d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce"
+      },
+      {
+        "rank": 46,
+        "name": "platformdirs",
+        "version": "4.14.10",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "platformdirs-4.14.10.dist-info",
+        "dist_info_record_sha256": "198ef37600362a205c603cd60c4d5dccee2d47e930598e7096e0d9aabd04de1d",
+        "wheel_sha256": "07e98f10d92bf06a67da3ed7c0ddaf972b44d2325294e42e63bf7ac56eb98207"
+      },
+      {
+        "rank": 47,
+        "name": "referencing",
+        "version": "0.37.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "referencing-0.37.0.dist-info",
+        "dist_info_record_sha256": "d7ecf9906a4a4ea4837d16e324e344f9f00b328570cf695a96a8de46b8766982",
+        "wheel_sha256": "381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231"
+      },
+      {
+        "rank": 48,
+        "name": "jsonschema-specifications",
+        "version": "2025.9.1",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "jsonschema_specifications-2025.9.1.dist-info",
+        "dist_info_record_sha256": "0b1047ee6c7d5d7c242b642d689820f4572860ecf7886b2074f821ed85cbe7b6",
+        "wheel_sha256": "98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe"
+      },
+      {
+        "rank": 49,
+        "name": "pathspec",
+        "version": "1.1.1",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "pathspec-1.1.1.dist-info",
+        "dist_info_record_sha256": "f9531bc29d0c741f02f975537a1bcc4c0aa091c2b1a7d2cbf4bcb31a6316eaf4",
+        "wheel_sha256": "a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189"
+      },
+      {
+        "rank": 50,
+        "name": "filelock",
+        "version": "4.5.1",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "filelock-4.5.1.dist-info",
+        "dist_info_record_sha256": "d0eae221c0dae04d70cd96ff87310a6fe7accc75ee6805402deb37a31a3d11aa",
+        "wheel_sha256": "45cc800b5371a30a688357e39462584ea36dfacc1409aa6e9fc384de395922aa"
+      },
+      {
+        "rank": 51,
+        "name": "jmespath",
+        "version": "1.1.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "jmespath-1.1.0.dist-info",
+        "dist_info_record_sha256": "5a837a9ca210d573928c7b24f8860a84a8451e8b7c956dd96a27eb0d115fb4f9",
+        "wheel_sha256": "a5663118de4908c91729bea0acadca56526eb2698e83de10cd116ae0f4e97c64"
+      },
+      {
+        "rank": 52,
+        "name": "markdown-it-py",
+        "version": "4.3.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "markdown_it_py-4.3.0.dist-info",
+        "dist_info_record_sha256": "22f1c411686af6fd57b27dd7d239ce8a404b3468ed592d7998e1212a9cb4c2ca",
+        "wheel_sha256": "7aa1511a46c39138de78d9eba92ce47e63124d8003fc98b3a351909e04239efa"
+      },
+      {
+        "rank": 53,
+        "name": "pip",
+        "version": "26.3.1",
+        "kind": "pure",
+        "status": "not_testable_offline",
+        "dist_info": "pip-26.3.1.dist-info",
+        "dist_info_record_sha256": "7a20d1ea49ae17a18b56ab34f2358181209834d3dbdcc376de13519b3c0c59d7",
+        "wheel_sha256": "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb",
+        "detail": "installer CLI: exercising it offline needs an index and build toolchain; no importable application surface"
+      },
+      {
+        "rank": 54,
+        "name": "tomlkit",
+        "version": "0.15.3",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "tomlkit-0.15.3.dist-info",
+        "dist_info_record_sha256": "9e3c7a7addb652f193ed0215c7c17b317bfed8bef2596b9c78786a2e0fa5ae02",
+        "wheel_sha256": "a83ce6de3b648e68dd9b50aabadad749ba823eb58b1d026f3c0a283c4767a9c1"
+      },
+      {
+        "rank": 55,
+        "name": "rich",
+        "version": "15.0.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "rich-15.0.0.dist-info",
+        "dist_info_record_sha256": "1b725253b1bd316b53169a3a0b35d03d6c81bad9009ddae73d8645fb3cd3f292",
+        "wheel_sha256": "33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb"
+      },
+      {
+        "rank": 56,
+        "name": "fsspec",
+        "version": "2026.9.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "fsspec-2026.9.0.dist-info",
+        "dist_info_record_sha256": "f7b3713c1750221155b0601147f3b68a24f11e342dca818b5fd551f5ef88a74b",
+        "wheel_sha256": "8dd6e646e99ea382bd85f97a45e6b526a442d79423a7dc673f1e2756d05fcb5f"
+      },
+      {
+        "rank": 57,
+        "name": "mdurl",
+        "version": "0.1.2",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "mdurl-0.1.2.dist-info",
+        "dist_info_record_sha256": "9a1b05128e711beabd7684e116fcf408ce8cff7ef10e7e8b359b248924fe529c",
+        "wheel_sha256": "84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8"
+      },
+      {
+        "rank": 58,
+        "name": "annotated-doc",
+        "version": "0.0.7",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "annotated_doc-0.0.7.dist-info",
+        "dist_info_record_sha256": "9c1648f7f89ef014acdcad707c95df47f5b1b26c966b4026080f09a9355946c1",
+        "wheel_sha256": "6bc31bbbec6dfaaedc1676dbc11dbda96fe22a2b5c400e9ebad113fec44a9dc6"
+      },
+      {
+        "rank": 59,
+        "name": "multidict",
+        "version": "7.2.1",
+        "kind": "native",
+        "status": null,
+        "dist_info": "multidict-7.2.1.dist-info",
+        "dist_info_record_sha256": "efb5b4090926e35690a2a35187ec63a8f1caa33243c7ddbbf908e9d9ca3b972f",
+        "wheel_sha256": "822a7fcd33f6922b650e1b26594f09d53c5d011fe655fea7ded27b2728ce2a1b"
+      },
+      {
+        "rank": 60,
+        "name": "aiobotocore",
+        "version": "3.10.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "aiobotocore-3.10.0.dist-info",
+        "dist_info_record_sha256": "c3f955de9913b35d719da1bf6041eba1c91aefaa2c28125fde871fbf7ca03e1d",
+        "wheel_sha256": "de0ccbcb82b6b0009f1b6667f48442e9d0432f9b8bfe6172fa51777cbea89d03"
+      },
+      {
+        "rank": 61,
+        "name": "yarl",
+        "version": "1.25.1",
+        "kind": "native",
+        "status": null,
+        "dist_info": "yarl-1.25.1.dist-info",
+        "dist_info_record_sha256": "9b2dae95095bc6cbd28663a8fd909e5bac873daae0e7f1ee710a5a6c2dbf7dfd",
+        "wheel_sha256": "30eec96e8a91bd588ce897c9543f6d5d8d34b28fbcba28a4dedf20ebeae9fe57"
+      },
+      {
+        "rank": 62,
+        "name": "aiohttp",
+        "version": "3.14.5",
+        "kind": "native",
+        "status": null,
+        "dist_info": "aiohttp-3.14.5.dist-info",
+        "dist_info_record_sha256": "7682343ea55b123bd6040ca8c81630a2e4a07ea31752a192eee60500ade762e4",
+        "wheel_sha256": "94684b879ac1d71e4238850c99b62dc1b28d9086b156a2555f082010b85a865c"
+      },
+      {
+        "rank": 63,
+        "name": "fastapi",
+        "version": "0.168.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "fastapi-0.168.0.dist-info",
+        "dist_info_record_sha256": "0ea2a49e6890753d0ae3e8b1f739385eaa999e9ccd289f95d16a9216e7a18f7f",
+        "wheel_sha256": "9f16e57ab409c564c4e344bc40630150a37777f68166e83cac170ec23617bc98"
+      },
+      {
+        "rank": 64,
+        "name": "websockets",
+        "version": "17.4",
+        "kind": "native",
+        "status": null,
+        "dist_info": "websockets-17.4.dist-info",
+        "dist_info_record_sha256": "887d4df65337c13845d1f6e4dc96e8d4da0de60fdfd161de472c3eeeff0f0f9b",
+        "wheel_sha256": "ef03fb4b3685df0ed9dc6a074a090f030345cad2c23c61818da3e08e693a9caa"
+      },
+      {
+        "rank": 65,
+        "name": "propcache",
+        "version": "0.5.4",
+        "kind": "native",
+        "status": null,
+        "dist_info": "propcache-0.5.4.dist-info",
+        "dist_info_record_sha256": "6f7d6dc79677725899d325b9c044a19b787490086e76ac25344401ab62793e76",
+        "wheel_sha256": "cc07876cfb079b6f6f36d21ce75784ad6c2c6b563eeac0ed26c2fa2669b85df9"
+      },
+      {
+        "rank": 66,
+        "name": "python-multipart",
+        "version": "0.0.34",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "python_multipart-0.0.34.dist-info",
+        "dist_info_record_sha256": "b1f85c892d9cbc7ab2a3da98ca4763bb59e8c8cb1ce07c08d71d302674d1cd6b",
+        "wheel_sha256": "ebacd224bd686eee2f9aa1066a657affe07435a185834e05e5235e2e59173e91"
+      },
+      {
+        "rank": 67,
+        "name": "frozenlist",
+        "version": "1.8.0",
+        "kind": "native",
+        "status": null,
+        "dist_info": "frozenlist-1.8.0.dist-info",
+        "dist_info_record_sha256": "fc076d25db70ab874f85c767256863fd044b85de191d7b95a270342e2366ef55",
+        "wheel_sha256": "cba69cb73723c3f329622e34bdbf5ce1f80c21c290ff04256cff1cd3c2036ed2"
+      },
+      {
+        "rank": 68,
+        "name": "sniffio",
+        "version": "1.3.1",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "sniffio-1.3.1.dist-info",
+        "dist_info_record_sha256": "e6c97953661def7ab6dac78f83c86f31e622bee38ff55ea508cb04e1a604d4ff",
+        "wheel_sha256": "2f6da418d1f1e0fddd844478f41680e794e6051915791a034ff65e5f100525a2"
+      },
+      {
+        "rank": 69,
+        "name": "pydantic-settings",
+        "version": "2.16.4",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "pydantic_settings-2.16.4.dist-info",
+        "dist_info_record_sha256": "283896d7bd6b82faad8b2d42918583ea35ccddb5b31362c00900cdb93c395eee",
+        "wheel_sha256": "4847e7bee4579e8cc3c74beb22e462807270811e6aaadb4d07271a481e9daa75"
+      },
+      {
+        "rank": 70,
+        "name": "aiosignal",
+        "version": "1.4.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "aiosignal-1.4.0.dist-info",
+        "dist_info_record_sha256": "b9a6cd07dac78298d856613e8140b7da26b20506ed07747802bd513bf9b3ea35",
+        "wheel_sha256": "053243f8b92b990551949e63930a839ff0cf0b0ebbe0597b0f3fb19e1a0fe82e"
+      },
+      {
+        "rank": 71,
+        "name": "aiohappyeyeballs",
+        "version": "2.7.1",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "aiohappyeyeballs-2.7.1.dist-info",
+        "dist_info_record_sha256": "14263431f101aad85e690b74756640a356c3f311654f0db92305c7fd5fcfa75c",
+        "wheel_sha256": "9243213661e29250eb41368e5daa826fc017156c3b8a11440826b2e3ed376472"
+      },
+      {
+        "rank": 72,
+        "name": "googleapis-common-protos",
+        "version": "1.76.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "googleapis_common_protos-1.76.0.dist-info",
+        "dist_info_record_sha256": "7eee15c971abf2dc3cb06dee34363ed40e8ecb542272fe2e018e90051526a22c",
+        "wheel_sha256": "59e13344a9f3651aa201a03e2bee815a3bf43a4baf1f9ff8a9b62a840ce25fac"
+      },
+      {
+        "rank": 73,
+        "name": "tqdm",
+        "version": "4.70.1",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "tqdm-4.70.1.dist-info",
+        "dist_info_record_sha256": "e5ed529c3fcccd7a5e8246dde489449d6dc052bbbbc398ef6fd038c908b95552",
+        "wheel_sha256": "c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73"
+      },
+      {
+        "rank": 74,
+        "name": "pyasn1",
+        "version": "0.6.5",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "pyasn1-0.6.5.dist-info",
+        "dist_info_record_sha256": "7ded0744d957f30dfe462cacc9539e921aaf421377dfc195e9224e77bfd51def",
+        "wheel_sha256": "4017b0fce125096b8573b39c989fdb1a4b19cf761e683398184550fea0e66587"
+      },
+      {
+        "rank": 75,
+        "name": "pytz",
+        "version": "2026.6",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "pytz-2026.6.dist-info",
+        "dist_info_record_sha256": "9ac9c5626ec6f64645358ca2677b23cccdc4b7b70d659b7e7cf39cce0b12bc28",
+        "wheel_sha256": "7fed3fee8fd6bd4a2b7b75a8d56021d0624127bf69bd5691f115db929ac570b3"
+      },
+      {
+        "rank": 76,
+        "name": "httpx2",
+        "version": "2.18.1",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "httpx2-2.18.1.dist-info",
+        "dist_info_record_sha256": "fe89a72e28494a82c6fdb1cdbc78c593921922d32a71eb58102814240a32a73d",
+        "wheel_sha256": "72412b3d2491b60287ed0d261b197e3b1b884212a2054925cc486a8f3d878372"
+      },
+      {
+        "rank": 77,
+        "name": "truststore",
+        "version": "0.10.5",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "truststore-0.10.5.dist-info",
+        "dist_info_record_sha256": "df0d4a94db9cbfa77b6659d958093e75f9b139d3eec5c73f55b91541e5de0a5f",
+        "wheel_sha256": "9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c"
+      },
+      {
+        "rank": 78,
+        "name": "httpcore2",
+        "version": "2.18.1",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "httpcore2-2.18.1.dist-info",
+        "dist_info_record_sha256": "b7e123ee96a77219dc65b739e249e86585b1e5c1f72246bddf8ddfc08dd16dd5",
+        "wheel_sha256": "7efa2a2bb6ee1c499859276252e65083b7ac434f9781a96c9a6d7178b9eec252"
+      },
+      {
+        "rank": 79,
+        "name": "wrapt",
+        "version": "2.5.2",
+        "kind": "native",
+        "status": null,
+        "dist_info": "wrapt-2.5.2.dist-info",
+        "dist_info_record_sha256": "4da83408b7d3d946bf4cbfa97349a08d4c14e70afb5f61ad5f606308f61fafb4",
+        "wheel_sha256": "59b7e6d1dea7c3f38bab21954f587499c27c16ea537058eee4add6e4da1780ea"
+      },
+      {
+        "rank": 80,
+        "name": "ruff",
+        "version": "0.17.7",
+        "kind": "pure",
+        "status": "not_testable_offline",
+        "dist_info": "ruff-0.17.7.dist-info",
+        "dist_info_record_sha256": "e04d10510b18a36d7b0cebd580b77143e791c82871eb0a2bed67f3baeae31450",
+        "wheel_sha256": null,
+        "detail": "Rust CLI wheel with no Python import surface"
+      },
+      {
+        "rank": 81,
+        "name": "google-auth",
+        "version": "2.63.5",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "google_auth-2.63.5.dist-info",
+        "dist_info_record_sha256": "9b659bc2fe4d82189eccac9c229e5e43cf9dbebaa86288975979a9ac0093df7c",
+        "wheel_sha256": "f3f9ca7647419e331d8e3683f4347afc0ef55e7d1f7e7d350de3291fa8dfaf42"
+      },
+      {
+        "rank": 82,
+        "name": "lxml",
+        "version": "6.2.1",
+        "kind": "native",
+        "status": null,
+        "dist_info": "lxml-6.2.1.dist-info",
+        "dist_info_record_sha256": "421fb8c177d01840b0bf5d90c6e8c507b111c2a2f667834834340dcba50ef228",
+        "wheel_sha256": "585fc40de519e0c54dc0cb6f187cbfe73668b81bd1c9a42e7210437b6bb4fe7e"
+      },
+      {
+        "rank": 83,
+        "name": "trove-classifiers",
+        "version": "2026.9.21.13",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "trove_classifiers-2026.9.21.13.dist-info",
+        "dist_info_record_sha256": "b4073349fcb8d222d3d36dae7f3ec0da80105d4ac05bdca048b6a22a6d32cefd",
+        "wheel_sha256": "8b1ff4f9c191b1040b71c37f1e445ab99732911e3cd91de52838453a854d7a17"
+      },
+      {
+        "rank": 84,
+        "name": "jiter",
+        "version": "0.19.0",
+        "kind": "native",
+        "status": null,
+        "dist_info": "jiter-0.19.0.dist-info",
+        "dist_info_record_sha256": "41bf76deacad3871bbd4797c8cc2072b4406316f694d72b5f5de08cc37827ac1",
+        "wheel_sha256": "def1f12b5cef4f53c30ec89d1644c6c5500b343f1ec5e9ac8010dad8c0a41d7b"
+      },
+      {
+        "rank": 85,
+        "name": "sqlalchemy",
+        "version": "2.1.10",
+        "kind": "native",
+        "status": null,
+        "dist_info": "sqlalchemy-2.1.10.dist-info",
+        "dist_info_record_sha256": "e83e0221e924b54db098ad02509c2f21c6fbc0170c3509d534aa45e1f562c480",
+        "wheel_sha256": "26beedca7a67ecaac3fd3337e407c1af653a384e46584e00474d37a7548170c9"
+      },
+      {
+        "rank": 86,
+        "name": "scipy",
+        "version": "1.18.1",
+        "kind": "native",
+        "status": null,
+        "dist_info": "scipy-1.18.1.dist-info",
+        "dist_info_record_sha256": "2fd252925f3c01779650a1db576b08b592d49619274638397090c6fc0c94cd06",
+        "wheel_sha256": "ac0333bdf38309aa3dcbe7e3fa7ea29e7a2c37c6ea306a757b700ded8e4596ad"
+      },
+      {
+        "rank": 87,
+        "name": "tenacity",
+        "version": "9.2.1",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "tenacity-9.2.1.dist-info",
+        "dist_info_record_sha256": "785b805d4f6503c91678815902fb0e900df8ba3fa6a070993493441b4aee2936",
+        "wheel_sha256": "9e56f17539296baab7beabb08b92f6ee3d7be92d8be72d763360677c2ad6580e"
+      },
+      {
+        "rank": 88,
+        "name": "hatchling",
+        "version": "1.33.0",
+        "kind": "pure",
+        "status": "not_testable_offline",
+        "dist_info": "hatchling-1.33.0.dist-info",
+        "dist_info_record_sha256": "f19e5ef68af9054d227e7017f8dc49860ec5148bb36c0831be4c9f296a2de15b",
+        "wheel_sha256": "415290b84f464d2884303fca8974d38e7b85579069fab02a15db0828fbb1446d",
+        "detail": "build-backend internals; no runtime application surface"
+      },
+      {
+        "rank": 89,
+        "name": "pyarrow",
+        "version": "26.0.1",
+        "kind": "native",
+        "status": null,
+        "dist_info": "pyarrow-26.0.1.dist-info",
+        "dist_info_record_sha256": "b7bc64a3343fe4f280a013bb9d51029abc87edfc2301e374af61c3ab5ca952cb",
+        "wheel_sha256": "7ae48ab53610b85e004b03bccff593fbdf22186d0ab48ed42c90797915dac814"
+      },
+      {
+        "rank": 90,
+        "name": "greenlet",
+        "version": "3.5.6",
+        "kind": "native",
+        "status": null,
+        "dist_info": "greenlet-3.5.6.dist-info",
+        "dist_info_record_sha256": "c8b3009ba3454af2386f53f5d15eaf160578b3aaa9790f6dad8fc94c4163555d",
+        "wheel_sha256": "9a09d59bef1db94f384b5bcc2d523694d338f3df6b757aeeaf7baca5d0c0be88"
+      },
+      {
+        "rank": 91,
+        "name": "regex",
+        "version": "2026.12.10",
+        "kind": "native",
+        "status": null,
+        "dist_info": "regex-2026.12.10.dist-info",
+        "dist_info_record_sha256": "9e3a4c2d8456dae1f81bec4dc4ab2b47f2e7b381538d27d87e1e309914d612fb",
+        "wheel_sha256": "a8343c877f150cca57609fd3801fbeee0760d9b879512581794cfa13bdffd181"
+      },
+      {
+        "rank": 92,
+        "name": "pyparsing",
+        "version": "3.3.3",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "pyparsing-3.3.3.dist-info",
+        "dist_info_record_sha256": "dbc82867d6a4a3b935f9a9f3f2c876e3056dfffb104e1c8b3a3117d90aa21ad3",
+        "wheel_sha256": "ece8c00a69cf01b45d0b1dedabb469c90d8caf996d4fda40f147627a122849a4"
+      },
+      {
+        "rank": 93,
+        "name": "psutil",
+        "version": "7.2.2",
+        "kind": "native",
+        "status": null,
+        "dist_info": "psutil-7.2.2.dist-info",
+        "dist_info_record_sha256": "2af7e87b12ad6542c1eaaf20a299c109fa09b9dc5d69faf745219bd61e8cfca6",
+        "wheel_sha256": "1fa4ecf83bcdf6e6c8f4449aff98eefb5d0604bf88cb883d7da3d8d2d909546a"
+      },
+      {
+        "rank": 94,
+        "name": "pyasn1-modules",
+        "version": "0.4.2",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "pyasn1_modules-0.4.2.dist-info",
+        "dist_info_record_sha256": "6645737688eada1bc4448276028ef35d5a1132cf61f292667af044f0d8703b24",
+        "wheel_sha256": "29253a9207ce32b64c3ac6600edc75368f98473906e8fd1043bd6b5b1de2c14a"
+      },
+      {
+        "rank": 95,
+        "name": "zipp",
+        "version": "4.1.2",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "zipp-4.1.2.dist-info",
+        "dist_info_record_sha256": "a20f0343c48c6776c03fdb6394f826a6a97f8aff95858cf553a88d3e320572a7",
+        "wheel_sha256": "b30cb6cd253122169c47de245ca24a86bac2a5d3802ba15bf7ba6414eb9e144d"
+      },
+      {
+        "rank": 96,
+        "name": "openai",
+        "version": "3.68.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "openai-3.68.0.dist-info",
+        "dist_info_record_sha256": "35412b416a59d37df6a1bbee703c3a682c157e5c1f2348741770d0304f3df055",
+        "wheel_sha256": "02f47b83d2cb76bc9b6717a41910d142ab5e99c5e1eeed66b1577bcb09f400aa"
+      },
+      {
+        "rank": 97,
+        "name": "watchfiles",
+        "version": "1.3.0",
+        "kind": "native",
+        "status": null,
+        "dist_info": "watchfiles-1.3.0.dist-info",
+        "dist_info_record_sha256": "b82321c1c5efe903c93e7477ddcc489416f02309561d7d474dec6953de9b956e",
+        "wheel_sha256": "ca39661934749df580d89f3dde266f2af7c6968f4c21c72ce2dc387d299e6aa7"
+      },
+      {
+        "rank": 98,
+        "name": "grpcio-status",
+        "version": "1.86.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "grpcio_status-1.86.0.dist-info",
+        "dist_info_record_sha256": "1647c9f716af9f36865181c4d9e47ba371f89fe169515c178cab09b1d4e4b883",
+        "wheel_sha256": "e3610b6908dd5e691dd1fc208124974d584be573db427fb59f374954289c10ef"
+      },
+      {
+        "rank": 99,
+        "name": "importlib-metadata",
+        "version": "10.2.0",
+        "kind": "pure",
+        "status": null,
+        "dist_info": "importlib_metadata-10.2.0.dist-info",
+        "dist_info_record_sha256": "1fd91156c5a16deff99b301b21102195e1e66566c2816c4f0cdfb981cf027774",
+        "wheel_sha256": "c7a4bf1c7479601f6b8e437cfc14f4f77028ba62a8f34ae95cd93d9774dfba51"
+      },
+      {
+        "rank": 100,
+        "name": "grpcio",
+        "version": "1.86.0",
+        "kind": "native",
+        "status": null,
+        "dist_info": "grpcio-1.86.0.dist-info",
+        "dist_info_record_sha256": "5a119baca5b90d89c1865d6d7a97dd052dabab737110a22e888f5d192bfa14a4",
+        "wheel_sha256": "3eab914117329874ce1b1906c64046d5059ac86a04679198ec9313571fd1a37d"
+      }
+    ]
+  }
 }

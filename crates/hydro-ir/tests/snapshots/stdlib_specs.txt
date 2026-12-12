@@ -667,6 +667,7 @@ module sys
   fn get_int_max_str_digits min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn set_int_max_str_digits min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn is_remote_debug_enabled min=0 max=0 ret=Bool params=[] dynamic_keywords=false
+  fn is_finalizing min=0 max=0 ret=Bool params=[] dynamic_keywords=false
   fn unraisablehook min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn getswitchinterval min=0 max=0 ret=Float params=[] dynamic_keywords=false
   fn setswitchinterval min=1 max=1 ret=None params=[] dynamic_keywords=false
@@ -1736,6 +1737,7 @@ module threading
   const local ty=Any
   const BrokenBarrierError ty=Any
   const _dangling ty=List
+  const TIMEOUT_MAX ty=Float
 module queue
   fn Queue min=0 max=1 ret=Any params=["maxsize"] dynamic_keywords=false
   fn SimpleQueue min=0 max=0 ret=Any params=[] dynamic_keywords=false
@@ -3768,6 +3770,7 @@ module importlib.metadata
   const MetadataPathFinder ty=Any
 module importlib.resources
   fn files min=1 max=1 ret=Any params=["package"] dynamic_keywords=false
+  fn as_file min=1 max=1 ret=Any params=["path"] dynamic_keywords=false
   fn _traversable_init min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn _traversable_joinpath min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
   fn _traversable_read_text min=1 max=3 ret=Str params=[] dynamic_keywords=false

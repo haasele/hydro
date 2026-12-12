@@ -10,6 +10,10 @@ pub static IMPORTLIB_RESOURCES: ModuleSpec = ModuleSpec {
     name: "importlib.resources",
     functions: &[
         kw("files", 1, 1, Type::Any, &["package"]),
+        // `as_file(path)`: a context manager yielding a filesystem path. For
+        // Hydro's filesystem-backed Traversable the Traversable itself is the
+        // context manager (`__enter__` yields its path).
+        kw("as_file", 1, 1, Type::Any, &["path"]),
         f("_traversable_init", 2, 2, Type::None),
         f("_traversable_joinpath", 1, usize::MAX, Type::Any),
         f("_traversable_read_text", 1, 3, Type::Str),

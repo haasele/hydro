@@ -1903,6 +1903,110 @@ fn static_literal_bool_branch(test: &ast::Expr) -> Option<bool> {
     None
 }
 
+/// Truth value of a `sys.version_info` guard under the pinned target.
+///
+/// Supports `==`, `!=`, `<`, `<=`, `>`, `>=` against a 1-3 element int tuple,
+/// with `not` and `and`/`or` combinations. The comparison is lexicographic,
+/// exactly like Python's tuple ordering, because the target is padded with
+/// zeros.
+fn static_version_info_condition(test: &ast::Expr) -> Option<bool> {
+    match test {
+        ast::Expr::UnaryOp(unary) if matches!(unary.op, ast::UnaryOp::Not) => {
+            static_version_info_condition(&unary.operand).map(|value| !value)
+        }
+        ast::Expr::BoolOp(boolean) => {
+            let mut values = Vec::with_capacity(boolean.values.len());
+            for value in &boolean.values {
+                values.push(static_version_info_condition(value));
+            }
+            match boolean.op {
+                ast::BoolOp::And => {
+                    if values.contains(&Some(false)) {
+                        Some(false)
+                    } else if values.iter().all(|value| *value == Some(true)) {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                }
+                ast::BoolOp::Or => {
+                    if values.contains(&Some(true)) {
+                        Some(true)
+                    } else if values.iter().all(|value| *value == Some(false)) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+        ast::Expr::Compare(compare) => {
+            if compare.ops.len() != 1 || compare.comparators.len() != 1 {
+                return None;
+            }
+            let mut op = compare.ops[0];
+            let left = &*compare.left;
+            let right = &compare.comparators[0];
+            let mut operand = if is_version_info_expr(left) {
+                version_tuple(right)?
+            } else if is_version_info_expr(right) {
+                // `(3, 11) <= sys.version_info` is `sys.version_info >= (3, 11)`.
+                op = match op {
+                    ast::CmpOp::Lt => ast::CmpOp::Gt,
+                    ast::CmpOp::LtE => ast::CmpOp::GtE,
+                    ast::CmpOp::Gt => ast::CmpOp::Lt,
+                    ast::CmpOp::GtE => ast::CmpOp::LtE,
+                    other => other,
+                };
+                version_tuple(left)?
+            } else {
+                return None;
+            };
+            if operand.len() < 3 {
+                operand.resize(3, 0);
+            }
+            let target = hydro_ir::compat::PYTHON_VERSION;
+            let other = (operand[0], operand[1], operand[2]);
+            Some(match op {
+                ast::CmpOp::Eq => target == other,
+                ast::CmpOp::NotEq => target != other,
+                ast::CmpOp::Lt => target < other,
+                ast::CmpOp::LtE => target <= other,
+                ast::CmpOp::Gt => target > other,
+                ast::CmpOp::GtE => target >= other,
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Normalizes `(3)`, `(3, 11)` and `(3, 11, 5)` to a component vector.
+fn version_tuple(expr: &ast::Expr) -> Option<Vec<u32>> {
+    let ast::Expr::Tuple(tuple) = expr else {
+        return None;
+    };
+    let mut parts = Vec::with_capacity(tuple.elts.len());
+    for element in &tuple.elts {
+        let ast::Expr::Constant(constant) = element else {
+            return None;
+        };
+        let ast::Constant::Int(value) = &constant.value else {
+            return None;
+        };
+        parts.push(u32::try_from(value.clone()).ok()?);
+    }
+    (!parts.is_empty() && parts.len() <= 3).then_some(parts)
+}
+
+fn is_version_info_expr(expr: &ast::Expr) -> bool {
+    let ast::Expr::Attribute(attribute) = expr else {
+        return false;
+    };
+    attribute.attr.as_str() == "version_info"
+        && matches!(&*attribute.value, ast::Expr::Name(name) if name.id.as_str() == "sys")
+}
+
 /// Truth value of a guard decided by the host platform alone.
 ///
 /// Every shape names `sys.platform` or `os.name` directly and compares it
@@ -5967,13 +6071,20 @@ impl<'a> Lowerer<'a> {
     /// error; it is reported here and binds nothing, before any module lookup
     /// could produce a misleading diagnostic.
     fn collect_nested_imports(&mut self, stmts: &[ast::Stmt], root: bool, scope: ImportScope) {
+        // A module-level `try` body (and a loop/`with` body reached through
+        // one) binds its imports as module globals when the statement runs.
+        // Only function and class bodies are truly "nested": their imports
+        // bind locals. Treating module-scope optional imports as top-level
+        // keeps names like `platformdirs._runtime.geteuid` (bound in a
+        // `try: from os import geteuid` fallback) in the module's export table.
+        let nested = scope != ImportScope::Module;
         for stmt in stmts {
             match stmt {
                 ast::Stmt::Import(s) => {
                     if !root {
                         let statement = u32::from(s.range.start()) as usize;
                         for alias in &s.names {
-                            self.collect_import(alias, true, scope, statement);
+                            self.collect_import(alias, nested, scope, statement);
                         }
                     }
                 }
@@ -5997,7 +6108,7 @@ impl<'a> Lowerer<'a> {
                             );
                             continue;
                         }
-                        self.collect_import_from(s, true, scope);
+                        self.collect_import_from(s, nested, scope);
                     }
                 }
                 ast::Stmt::FunctionDef(s) => {
@@ -6087,6 +6198,8 @@ impl<'a> Lowerer<'a> {
         orelse: &[ast::Stmt],
     ) {
         let runs = if let Some(runs) = static_platform_condition(test) {
+            runs
+        } else if let Some(runs) = static_version_info_condition(test) {
             runs
         } else if let ast::Expr::Constant(constant) = test {
             match &constant.value {

@@ -149,5 +149,7 @@ pub static THREADING: ModuleSpec = ModuleSpec {
         // weak set for introspection. Hydro exposes a list holding the main
         // thread, which is what `list(threading._dangling)` iterates.
         c("_dangling", Type::List),
+        // `threading.TIMEOUT_MAX`: the largest accepted blocking timeout.
+        c("TIMEOUT_MAX", Type::Float),
     ],
 };
