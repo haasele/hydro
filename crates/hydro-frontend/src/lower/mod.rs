@@ -11678,6 +11678,80 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// Binds a plain `import <module>` inside a function as a local value.
+    ///
+    /// Collection resolves the name through the compile-time module tables, so
+    /// a read normally links straight to the module value. When the same
+    /// spelling is also a function local, however — `try: import gzip` /
+    /// `except ImportError: gzip = None` makes `gzip` local — every read goes
+    /// through the local slot (see [`Self::expr`]), so the statement must store
+    /// the module there or the slot stays unbound. A `global` declaration
+    /// publishes into the module namespace instead.
+    fn lower_function_import(
+        &mut self,
+        s: &ast::StmtImport,
+        fs: &mut FuncState,
+        line: u32,
+        col: u32,
+    ) -> Option<HStmt> {
+        let mut body = Vec::new();
+        for alias in &s.names {
+            let binding = import_binding(alias);
+            if !fs.is_global(&binding) && fs.lookup(&binding).is_none() {
+                continue;
+            }
+            let value = if let Some(module) = self.user_module_aliases.get(&binding).cloned() {
+                self.module_ref_expr(&module, line, col)
+            } else if let Some(module) = self.module_aliases.get(&binding).copied() {
+                self.module_ref_expr(module.name, line, col)
+            } else if let Some(deferred) = self.deferred_imports.get(&binding).cloned() {
+                self.deferred_import_expr(
+                    &deferred.module,
+                    deferred.member.as_deref(),
+                    deferred.path.as_deref(),
+                    line,
+                    col,
+                )
+            } else {
+                continue;
+            };
+            if fs.is_global(&binding) {
+                self.used_globals.insert(binding.clone());
+                body.push(HStmt {
+                    kind: HStmtKind::GlobalSet {
+                        module: self.dunder_name.clone(),
+                        name: binding,
+                        value,
+                    },
+                    line,
+                    col,
+                });
+                continue;
+            }
+            let local = self.walrus_local(fs, &binding);
+            body.push(HStmt {
+                kind: HStmtKind::Assign {
+                    target: local,
+                    value,
+                },
+                line,
+                col,
+            });
+        }
+        if body.is_empty() {
+            return None;
+        }
+        Some(HStmt {
+            kind: HStmtKind::If {
+                cond: self.bool_const(true, line, col),
+                then_body: body,
+                else_body: Vec::new(),
+            },
+            line,
+            col,
+        })
+    }
+
     fn lower_stmt(&mut self, stmt: &ast::Stmt, fs: &mut FuncState) -> Option<HStmt> {
         let (line, col) = self.span(stmt.range());
         let kind = match stmt {
@@ -12261,7 +12335,7 @@ impl<'a> Lowerer<'a> {
                     return self.lower_optional_import(statement, fs, line, col);
                 }
                 if !fs.is_module {
-                    return None;
+                    return self.lower_function_import(s, fs, line, col);
                 }
                 return self.lower_session_import(s, fs, line, col);
             }
@@ -16806,6 +16880,11 @@ impl<'a> Lowerer<'a> {
                         rebound.push(*local);
                     }
                 }
+            }
+            // A deletion re-seeds its slot with the module's unbound sentinel,
+            // so the module body must publish it before this function runs.
+            if !rebound.is_empty() {
+                self.needs_unbound_sentinel = true;
             }
             out.push(HStmt {
                 kind: HStmtKind::Delete { targets },
