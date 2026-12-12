@@ -89,6 +89,8 @@ def render(cpython: dict, stdlib: dict, modules: dict | None = None, packages: d
         layer_rows.append(
             row(f"    {name}", layer["ok"], layer["total"], 168 + index * 30)
         )
+    module_pass, module_total = behaviour_counts(modules)
+    package_pass, package_total = behaviour_counts(packages)
     svg_rows = [
         row(
             "CPython 3.14.9 Lib/test (relevant)",
@@ -98,8 +100,14 @@ def render(cpython: dict, stdlib: dict, modules: dict | None = None, packages: d
             True,
         ),
         row("Stdlib modules importable", counts["ok"], counts["total"], 72, True),
-        row("Stdlib modules run (tests/modules)", *behaviour_counts(modules), 102, True),
-        row("PyPI top-100 apps run (tests/packages)", *behaviour_counts(packages), 132, True),
+        row(
+            f"Stdlib modules run ({module_total} have tests)",
+            module_pass,
+            counts["total"],
+            102,
+            True,
+        ),
+        row(f"PyPI top-100 apps run ({package_total} testable)", package_pass, package_total, 132, True),
         *layer_rows,
     ]
     date = str(cpython.get("meta", {}).get("date") or stdlib["meta"]["date"])[:10]
