@@ -3413,6 +3413,7 @@ fn exception_type(exception: i64) -> i64 {
 /// failure is swallowed: an unraisable report must never become the outcome of
 /// the finalizer/callback that produced it.
 pub(crate) fn report_unraisable(exception: i64, object: i64, err_msg: &str) {
+    crate::core::fiber::note_unraisable_report();
     // The values below outlive the pending slot: root them before clearing.
     let roots = crate::heap::root_values(&[exception, object]);
     let _ = clear();
