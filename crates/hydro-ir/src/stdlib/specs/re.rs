@@ -7,17 +7,37 @@ pub(crate) static RE_MODULE_FUNCTIONS: [FunctionSpec; 17] = [
         // `findall(pattern, string, flags=0)`: the optional trailing flags
         // argument is positional (`re.search(pat, text, re.I)`), which the
         // runtime forwards to the regex builder.
-        f("search", 2, 3, Type::Any),
-        f("match", 2, 3, Type::Any),
-        f("fullmatch", 2, 3, Type::Any),
-        f("findall", 2, 3, Type::List),
+        kw("search", 2, 3, Type::Any, &["pattern", "string", "flags"]),
+        kw("match", 2, 3, Type::Any, &["pattern", "string", "flags"]),
+        kw("fullmatch", 2, 3, Type::Any, &["pattern", "string", "flags"]),
+        kw("findall", 2, 3, Type::List, &["pattern", "string", "flags"]),
         // `sub(pattern, repl, string, count=0, flags=0)`: the result is the
         // same kind as the input string, so a bytes pattern/subject returns
         // bytes. The static table has no overload channel, so the return is
-        // dynamic (the runtime returns `bytes` for bytes patterns).
-        f("sub", 3, 6, Type::Any),
-        f("subn", 3, 6, Type::Tuple),
-        f("split", 2, 5, Type::List),
+        // dynamic (the runtime returns `bytes` for bytes patterns). Every
+        // documented parameter is keyword-bindable (`mdurl` passes
+        // `flags=re.IGNORECASE`).
+        kw(
+            "sub",
+            3,
+            6,
+            Type::Any,
+            &["pattern", "repl", "string", "count", "flags"],
+        ),
+        kw(
+            "subn",
+            3,
+            6,
+            Type::Tuple,
+            &["pattern", "repl", "string", "count", "flags"],
+        ),
+        kw(
+            "split",
+            2,
+            5,
+            Type::List,
+            &["pattern", "string", "maxsplit", "flags"],
+        ),
         f("purge", 0, 0, Type::None),
         f("escape", 1, 1, Type::Any),
         // `compile(pattern, flags=0)`; the runtime forwards the flags to the
@@ -25,7 +45,7 @@ pub(crate) static RE_MODULE_FUNCTIONS: [FunctionSpec; 17] = [
         // The six-argument form is the private `_sre.compile(pattern, flags,
         // code, groups, groupindex, indexgroup)` slot, reached through the
         // `_sre` alias; the runtime validates it separately.
-        f("compile", 1, 6, Type::Any),
+        kw("compile", 1, 6, Type::Any, &["pattern", "flags"]),
         f("_compile", 2, 2, Type::Any),
         // The private `_sre` helpers exercised by `test_re.test_case_helpers`
         // and `test_sre_template_invalid_group_index`.

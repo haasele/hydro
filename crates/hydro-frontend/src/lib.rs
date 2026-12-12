@@ -1015,6 +1015,43 @@ impl ModuleLoader {
         }
     }
 
+    /// Probes a `pkg.name` submodule inside a module-level conditional block.
+    ///
+    /// The branch may not run on this host (`if WINDOWS:` in `psutil`), so a
+    /// target that resolves but cannot compile must not fail the program: the
+    /// load is rolled back and the caller keeps a deferred runtime stub, which
+    /// is only reached if the branch actually executes. An unconditional
+    /// probe keeps the ordinary hard-failure semantics.
+    fn probe_submodule_conditional(
+        &mut self,
+        name: &str,
+        importer_dir: &Path,
+        module_root: &Path,
+        scan: &mut ImportScan,
+        conditional: bool,
+    ) -> Option<usize> {
+        if !conditional {
+            return self.probe_submodule(name, importer_dir, module_root, scan);
+        }
+        let units_before = self.units.len();
+        let diags_before = self.diags.len();
+        let loaded_before: Vec<PathBuf> = self.loaded.keys().cloned().collect();
+        let names_before: Vec<String> = self.by_name.keys().cloned().collect();
+        let namespaces_before = self.namespaces.clone();
+        let failed_before = self.failed.clone();
+        let probed = self.probe_submodule(name, importer_dir, module_root, scan);
+        if probed.is_none() && self.diags.len() > diags_before {
+            self.diags.truncate(diags_before);
+            self.units.truncate(units_before);
+            self.loaded.retain(|path, _| loaded_before.contains(path));
+            self.by_name
+                .retain(|existing, _| names_before.contains(existing));
+            self.namespaces = namespaces_before;
+            self.failed = failed_before;
+        }
+        probed
+    }
+
     /// Whether `from` (transitively) depends on `to` in the current unit graph.
     fn depends_on(&self, from: usize, to: usize) -> bool {
         let mut pending = vec![from];
@@ -2382,7 +2419,13 @@ impl ModuleLoader {
                             continue;
                         }
                         let full = format!("{module_name}.{}", alias.name);
-                        if let Some(index) = self.probe_submodule(&full, importer_dir, root, scan) {
+                        if let Some(index) = self.probe_submodule_conditional(
+                            &full,
+                            importer_dir,
+                            root,
+                            scan,
+                            conditional,
+                        ) {
                             if !scan.deps.contains(&index) {
                                 scan.deps.push(index);
                             }
@@ -2798,6 +2841,12 @@ impl ModuleLoader {
             lower::ExtensionLookup::Missing => {}
         }
 
+        let units_before = self.units.len();
+        let diags_before = self.diags.len();
+        let loaded_before: Vec<PathBuf> = self.loaded.keys().cloned().collect();
+        let names_before: Vec<String> = self.by_name.keys().cloned().collect();
+        let namespaces_before = self.namespaces.clone();
+        let failed_before = self.failed.clone();
         match self.load_named(name, importer_dir, module_root) {
             NamedLoad::Loaded(loaded) => {
                 for index in loaded {
@@ -2806,7 +2855,23 @@ impl ModuleLoader {
                     }
                 }
             }
-            NamedLoad::Failed => scan.failed = true,
+            NamedLoad::Failed => {
+                if conditional {
+                    // A branch that may not run must not reject the program:
+                    // roll the failed load back and defer the import to the
+                    // runtime stub, which only the executing branch reaches.
+                    self.diags.truncate(diags_before);
+                    self.units.truncate(units_before);
+                    self.loaded.retain(|path, _| loaded_before.contains(path));
+                    self.by_name
+                        .retain(|existing, _| names_before.contains(existing));
+                    self.namespaces = namespaces_before;
+                    self.failed = failed_before;
+                    scan.record_deferred(name, None);
+                    return;
+                }
+                scan.failed = true;
+            }
             // The module is initializing right now: an ancestor package, or a
             // module reached through a true import cycle. No second unit is
             // created; members are read late from its global table once the
@@ -3176,6 +3241,10 @@ fn preloadable_body_stmt(stmt: &ast::Stmt, name: &str) -> bool {
 fn vendored_native_submodule(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
         "unittest.mock" => Some(("unittest/mock.py", "unittest")),
+        // The native `html` module covers `escape`/`unescape`; the parser and
+        // the HTML5 entity table are the vendored pure-Python children.
+        "html.entities" => Some(("html/entities.py", "html")),
+        "html.parser" => Some(("html/parser.py", "html")),
         _ => None,
     }
 }
