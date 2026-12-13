@@ -153,8 +153,6 @@ struct Runtime {
     binop: FuncId,
     /// `str == str` / `str != str` for operands statically typed `str`: native
     /// text equality without the generic operator dispatch.
-    str_eq: FuncId,
-    str_ne: FuncId,
     /// Augmented-assignment operator: tries the left operand's `__i<op>__`
     /// method before falling back to [`Self::binop`].
     inplace_binop: FuncId,
@@ -391,8 +389,6 @@ impl Runtime {
                 Some(i64t),
             )?,
             binop: declare_runtime(module, "hydro_binop", &[i32t, i64t, i64t], Some(i64t))?,
-            str_eq: declare_runtime(module, "hydro_str_eq", &[i64t, i64t], Some(i64t))?,
-            str_ne: declare_runtime(module, "hydro_str_ne", &[i64t, i64t], Some(i64t))?,
             inplace_binop: declare_runtime(
                 module,
                 "hydro_inplace_binop",
