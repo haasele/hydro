@@ -1769,7 +1769,8 @@ impl ModuleLoader {
         // third-party module merely because a never-called function names it
         // would break CPython's lazy-import semantics.
         let trusted = is_bundled_stdlib_path(&final_module.path)
-            || (is_pythonpath_path(&final_module.path) && !is_site_package_path(&final_module.path));
+            || (is_pythonpath_path(&final_module.path)
+                && !is_site_package_path(&final_module.path));
         let Ok(source) = fs::read_to_string(&final_module.path) else {
             return false;
         };
