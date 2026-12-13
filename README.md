@@ -196,6 +196,15 @@ tea new/init/check/test/fmt/lint/clean/gc/doctor/completions/help
 See the Tea repository for the complete command reference, flavor storage
 (`.tea/flavors/<name>.json`), merge semantics and AOT profile use.
 
+## Hydro Semantics (opt-in, in design)
+
+An optional second semantics mode (`--use-hydro-semantics` or `semantics = "hydro"` in
+`hydro.toml`) that fixes where code lives: functions in `composables/` (auto-discovered, no
+imports), types in `models/`, calls in `executors/`, orchestration in `connectors/`, interfaces in
+`api/`, with a native `run` construct and compiler-enforced layer rules, dependency graphs and
+source-origin maps. The default mode is unchanged. Design and status:
+[`docs/HYDRO_SEMANTICS.md`](docs/HYDRO_SEMANTICS.md) (not implemented yet).
+
 ## Language and Stdlib Scope
 
 **Values and operators**
