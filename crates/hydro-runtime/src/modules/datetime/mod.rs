@@ -93,6 +93,7 @@ const TIMESTAMP_METHOD: &str = "_datetime_timestamp";
 const ASTIMEZONE_METHOD: &str = "_datetime_astimezone";
 const WEEKDAY_METHOD: &str = "_datetime_weekday";
 const ISOWEEKDAY_METHOD: &str = "_datetime_isoweekday";
+const TIMETUPLE_METHOD: &str = "_datetime_timetuple";
 const TOORDINAL_METHOD: &str = "_datetime_toordinal";
 const TOTAL_SECONDS_METHOD: &str = "_datetime_total_seconds";
 const REPLACE_METHOD: &str = "_datetime_replace";
@@ -471,6 +472,7 @@ fn date_class() -> i64 {
         entry("isoformat", ISOFORMAT_METHOD, 1, MethodKind::Normal),
         entry("weekday", WEEKDAY_METHOD, 1, MethodKind::Normal),
         entry("isoweekday", ISOWEEKDAY_METHOD, 1, MethodKind::Normal),
+        entry("timetuple", TIMETUPLE_METHOD, 1, MethodKind::Normal),
         entry("toordinal", TOORDINAL_METHOD, 1, MethodKind::Normal),
         entry("replace", REPLACE_METHOD, 1, MethodKind::Normal),
         entry("today", DATE_TODAY_METHOD, 0, MethodKind::Staticmethod),
@@ -629,6 +631,7 @@ fn datetime_class() -> i64 {
         entry("astimezone", ASTIMEZONE_METHOD, 2, MethodKind::Normal),
         entry("weekday", WEEKDAY_METHOD, 1, MethodKind::Normal),
         entry("isoweekday", ISOWEEKDAY_METHOD, 1, MethodKind::Normal),
+        entry("timetuple", TIMETUPLE_METHOD, 1, MethodKind::Normal),
         entry("toordinal", TOORDINAL_METHOD, 1, MethodKind::Normal),
         entry("replace", REPLACE_METHOD, 1, MethodKind::Normal),
         entry("utcoffset", UTCOFFSET_METHOD, 1, MethodKind::Normal),
@@ -3460,6 +3463,33 @@ fn isoweekday_method(args: &[i64]) -> i64 {
     }
 }
 
+/// `date.timetuple()`/`datetime.timetuple()`: CPython's 9-field time tuple
+/// `(year, month, day, hour, minute, second, weekday, yday, dst)`.
+fn timetuple_method(args: &[i64]) -> i64 {
+    let Some(receiver) = args.first().copied() else {
+        return arity_error("timetuple", "exactly 1", args.len());
+    };
+    if args.len() > 1 {
+        return arity_error("timetuple", "exactly 1", args.len());
+    }
+    let Some(parts) = parts_of(receiver) else {
+        return type_error("timetuple() receiver is not a date or datetime object");
+    };
+    let weekday = i64::from(iso_weekday(parts.year, parts.month, parts.day)) - 1;
+    let yday = i64::from(day_of_year(&parts));
+    value::tuple_new(vec![
+        encode(parts.year),
+        encode(i64::from(parts.month)),
+        encode(i64::from(parts.day)),
+        encode(i64::from(parts.hour)),
+        encode(i64::from(parts.minute)),
+        encode(i64::from(parts.second)),
+        encode(weekday),
+        encode(yday),
+        encode(-1),
+    ])
+}
+
 fn toordinal_method(args: &[i64]) -> i64 {
     let Some(receiver) = args.first().copied() else {
         return arity_error("toordinal", "exactly 1", args.len());
@@ -3846,6 +3876,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         ASTIMEZONE_METHOD => astimezone_method(args),
         WEEKDAY_METHOD => weekday_method(args),
         ISOWEEKDAY_METHOD => isoweekday_method(args),
+        TIMETUPLE_METHOD => timetuple_method(args),
         TOORDINAL_METHOD => toordinal_method(args),
         TOTAL_SECONDS_METHOD => total_seconds_method(args),
         UTCOFFSET_METHOD => zone_method(args, "utcoffset"),

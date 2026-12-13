@@ -254,9 +254,9 @@ struct Runtime {
     class_new: FuncId,
     /// Class creation with several bases and/or an explicit metaclass.
     class_new_multi: FuncId,
-    /// Allocates an instance without calling `__init__` (class-call lowering
-    /// invokes the concrete initializer itself).
-    instance_new: FuncId,
+    /// Allocates the pre-`__init__` instance of the class-call fast path,
+    /// installing the payload a native container/scalar base supplies.
+    instance_alloc: FuncId,
     /// Routes a dynamic `**mapping` into class-constructor slots.
     bind_class_kwargs: FuncId,
     /// Hidden ABI: the cached native class object of a built-in exception.
@@ -727,7 +727,14 @@ impl Runtime {
                 &[ptr, ptr, i64t, ptr, ptr, ptr, ptr, ptr, ptr, ptr],
                 Some(i64t),
             )?,
-            instance_new: declare_runtime(module, "hydro_instance_new", &[i64t], Some(i64t))?,
+            // `argc`/`fixed_count` are pointer-width (`size_t`); `vararg_index`
+            // is an `int64_t` (`-1` when the initializer has no `*args`).
+            instance_alloc: declare_runtime(
+                module,
+                "hydro_instance_alloc",
+                &[i64t, ptr, ptr, ptr, i64t],
+                Some(i64t),
+            )?,
             // `name_len`/`base_count`/`method_count`/`attr_count` are
             // pointer-width; `bases_ptr` points at `base_count` class values
             // and `metaclass` is the tagged class value or `None`.
@@ -7971,11 +7978,23 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let class_value = self.lower_expr(class)?;
         let class_holder = self.temp_var()?;
         self.define_var(class_holder, class_value)?;
-        let class_value = self.builder.use_var(class_holder);
-        let instance = self.call_rt(self.runtime.instance_new, &[class_value])?;
-        self.emit_exc_check()?;
-        let instance_holder = self.temp_var()?;
-        self.define_var(instance_holder, instance)?;
+
+        // `type.__call__` allocates the instance before `__init__` runs, and a
+        // native container/scalar base seeds its payload from the constructor
+        // operands during that allocation. The bound slots mirror the
+        // initializer's parameters after `self`; the fixed positional slots
+        // followed by the expanded `*args` tuple are the operands the base's
+        // allocator receives (keyword-only and `**kwargs` slots are not
+        // positional operands).
+        let params = &function.params[1..];
+        let fixed_count = params
+            .iter()
+            .take_while(|param| param.kind.is_positional())
+            .count();
+        let vararg_index = params
+            .iter()
+            .position(|param| param.kind == ParamKind::VarArg)
+            .map_or(-1, |index| index as i64);
 
         if let Some(mapping) = dynamic_kwargs {
             // Evaluate the arguments into rooted scratch slots first: the
@@ -8040,13 +8059,30 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     class_len,
                 ],
             )?;
+            self.emit_exc_check()?;
+
+            let argc_value = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
+            let fixed_value = self.builder.ins().iconst(self.ptr_ty, fixed_count as i64);
+            let vararg_value = self.builder.ins().iconst(types::I64, vararg_index);
+            let class_value = self.builder.use_var(class_holder);
+            let instance = self.call_rt(
+                self.runtime.instance_alloc,
+                &[
+                    class_value,
+                    argc_value,
+                    slots_ptr,
+                    fixed_value,
+                    vararg_value,
+                ],
+            )?;
+            self.emit_exc_check()?;
+            let instance_holder = self.temp_var()?;
+            self.define_var(instance_holder, instance)?;
             self.close_scope(slots_scope);
             self.scratch_release(mark)?;
-            self.emit_exc_check()?;
 
             let mut values = Vec::with_capacity(args.len() + 1);
             values.push(self.builder.use_var(instance_holder));
-            let slots_ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
             for index in 0..args.len() {
                 let value = self.builder.ins().load(
                     types::I64,
@@ -8075,13 +8111,39 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         }
 
         let mark = self.scratch_mark();
-        let mut values = Vec::with_capacity(args.len() + 1);
-        values.push(self.builder.use_var(instance_holder));
+        let mut arg_values = Vec::with_capacity(args.len());
         for arg in args {
             let value = self.lower_expr(arg)?;
             self.scratch_push(value)?;
-            values.push(value);
+            arg_values.push(value);
         }
+        let slot = self.stack_array_slot(args.len(), "class constructor arguments")?;
+        for (index, value) in arg_values.iter().enumerate() {
+            self.builder
+                .ins()
+                .stack_store(*value, slot, (index * 8) as i32);
+        }
+        let slots_ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+        let argc_value = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
+        let fixed_value = self.builder.ins().iconst(self.ptr_ty, fixed_count as i64);
+        let vararg_value = self.builder.ins().iconst(types::I64, vararg_index);
+        let class_value = self.builder.use_var(class_holder);
+        let instance = self.call_rt(
+            self.runtime.instance_alloc,
+            &[
+                class_value,
+                argc_value,
+                slots_ptr,
+                fixed_value,
+                vararg_value,
+            ],
+        )?;
+        self.emit_exc_check()?;
+        let instance_holder = self.temp_var()?;
+        self.define_var(instance_holder, instance)?;
+        let mut values = Vec::with_capacity(args.len() + 1);
+        values.push(self.builder.use_var(instance_holder));
+        values.extend(arg_values.iter().copied());
         let target = *self.symbols.get(&init).ok_or_else(|| {
             CodegenError::new(format!("class initializer {init} was not declared"))
         })?;
@@ -8095,6 +8157,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .ok_or_else(|| {
                 CodegenError::new("internal error: class initializer returned no value")
             })?;
+        self.clear_stack_array(slot, args.len())?;
         self.scratch_release(mark)?;
         self.emit_exc_check()?;
         Ok(self.builder.use_var(instance_holder))

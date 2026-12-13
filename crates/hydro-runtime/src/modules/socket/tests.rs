@@ -725,8 +725,9 @@ fn stdlib_context_matches_cpython_defaults() {
     assert_eq!(context_get(verified, "check_hostname"), value::TRUE);
     assert!(context_bool(verified, "_default_roots", false));
 
-    // The CLIENT_AUTH purpose selects the server protocol, which this
-    // runtime reports as unsupported when wrapping.
+    // The CLIENT_AUTH purpose selects the server protocol. A server context
+    // can serve, but only after `load_cert_chain()` supplied a certificate
+    // and key; wrapping without one reports the missing chain.
     let purposes = ssl_constant("Purpose");
     let client_auth =
         crate::methods::getattr(purposes, b"CLIENT_AUTH".as_ptr(), "CLIENT_AUTH".len());
@@ -750,7 +751,7 @@ fn stdlib_context_matches_cpython_defaults() {
     let wrapped = ssl_call("_ssl_context_wrap_socket", &[server_context, socket, NONE]);
     assert_eq!(wrapped, NONE);
     assert_eq!(exc::pending_tag(), OS_ERROR as i64);
-    assert!(context_error_message().contains("server-side TLS is not supported"));
+    assert!(context_error_message().contains("no certificate chain"));
     exc::clear();
     let _ = method(socket, "close", &[]);
 

@@ -689,6 +689,24 @@ pub extern "C" fn hydro_instance_new(class: i64) -> i64 {
     value::instance_new(class)
 }
 
+/// Allocates the pre-`__init__` instance of a generated class-constructor
+/// call, installing the payload a native container/scalar base supplies.
+///
+/// `argv` holds the bound `__init__` parameter slots after `self`;
+/// `fixed_count` positional slots are passed to the builtin allocator followed
+/// by the expanded `*args` tuple at `vararg_index` (`-1` when the initializer
+/// has no varargs).
+#[no_mangle]
+pub extern "C" fn hydro_instance_alloc(
+    class: i64,
+    argc: usize,
+    argv: *const i64,
+    fixed_count: usize,
+    vararg_index: i64,
+) -> i64 {
+    crate::core::builtins::instance_alloc_from_slots(class, argc, argv, fixed_count, vararg_index)
+}
+
 /// Returns the built-in exception class object for `tag` as a first-class
 /// value (`x = ValueError`, `class E(Exception):`).
 ///

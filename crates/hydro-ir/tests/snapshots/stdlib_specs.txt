@@ -2426,8 +2426,7 @@ module selectors
 module ssl
   fn SSLContext min=0 max=1 ret=Any params=[] dynamic_keywords=true
   fn create_default_context min=0 max=4 ret=Any params=[] dynamic_keywords=true
-  fn wrap_socket min=0 max=2 ret=Any params=[] dynamic_keywords=true
-  fn _ssl_context_wrap_socket min=2 max=3 ret=Any params=[] dynamic_keywords=false
+  fn _ssl_context_wrap_socket min=2 max=4 ret=Any params=[] dynamic_keywords=false
   fn _ssl_context_load_verify_locations min=1 max=4 ret=Any params=[] dynamic_keywords=false
   fn _ssl_context_load_cert_chain min=2 max=4 ret=Any params=[] dynamic_keywords=false
   fn _create_stdlib_context min=0 max=9 ret=Any params=[] dynamic_keywords=true
@@ -2498,8 +2497,7 @@ module ssl
 module _ssl
   fn SSLContext min=0 max=1 ret=Any params=[] dynamic_keywords=true
   fn create_default_context min=0 max=4 ret=Any params=[] dynamic_keywords=true
-  fn wrap_socket min=0 max=2 ret=Any params=[] dynamic_keywords=true
-  fn _ssl_context_wrap_socket min=2 max=3 ret=Any params=[] dynamic_keywords=false
+  fn _ssl_context_wrap_socket min=2 max=4 ret=Any params=[] dynamic_keywords=false
   fn _ssl_context_load_verify_locations min=1 max=4 ret=Any params=[] dynamic_keywords=false
   fn _ssl_context_load_cert_chain min=2 max=4 ret=Any params=[] dynamic_keywords=false
   fn _create_stdlib_context min=0 max=9 ret=Any params=[] dynamic_keywords=true
@@ -3033,6 +3031,7 @@ module datetime
   fn _datetime_astimezone min=1 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_weekday min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn _datetime_isoweekday min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn _datetime_timetuple min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _datetime_toordinal min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn _datetime_total_seconds min=1 max=1 ret=Float params=[] dynamic_keywords=false
   fn _datetime_replace min=1 max=1 ret=Any params=[] dynamic_keywords=true
@@ -5001,6 +5000,7 @@ module _datetime
   fn _datetime_astimezone min=1 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_weekday min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn _datetime_isoweekday min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn _datetime_timetuple min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _datetime_toordinal min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn _datetime_total_seconds min=1 max=1 ret=Float params=[] dynamic_keywords=false
   fn _datetime_replace min=1 max=1 ret=Any params=[] dynamic_keywords=true

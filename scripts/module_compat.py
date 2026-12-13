@@ -50,6 +50,7 @@ from typing import Iterable
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 MODULES_DIR = ROOT / "tests" / "modules"
+DATA_DIR = MODULES_DIR / "data"
 REPORT_JSON = MODULES_DIR / "report.json"
 REPORT_MD = MODULES_DIR / "report.md"
 CACHE_PATH = MODULES_DIR / ".oracle-cache.json"
@@ -314,7 +315,13 @@ def run_program(program: Path, cpython: Path, tea: Path, timeout: float,
         workdir = Path(tmp)
         script = workdir / "program.py"
         shutil.copyfile(program, script)
+        # Programs run from a private temp directory, so a committed data
+        # directory (the TLS test certificate) is copied beside them and its
+        # location exported to both the oracle and Hydro.
+        if DATA_DIR.is_dir():
+            shutil.copytree(DATA_DIR, workdir / "data")
         env = make_env()
+        env["HYDRO_MODULE_DATA"] = str(workdir / "data")
 
         oracle = None
         entry = cache.get("entries", {}).get(key)
