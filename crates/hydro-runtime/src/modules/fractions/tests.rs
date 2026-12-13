@@ -52,6 +52,35 @@ fn ratio_of(value: i64) -> Ratio {
 }
 
 #[test]
+fn round_and_divmod_follow_cpython() {
+    exc::init();
+    let fraction = |n: i64, d: i64| call("Fraction", &[int(n), int(d)]);
+
+    // `round(f)` returns an int, half-to-even.
+    assert_eq!(value::as_integer(call(ROUND, &[fraction(-1, 10)])), Some(0));
+    assert_eq!(value::as_integer(call(ROUND, &[fraction(-5, 10)])), Some(0));
+    assert_eq!(value::as_integer(call(ROUND, &[fraction(-15, 10)])), Some(-2));
+    assert_eq!(value::as_integer(call(ROUND, &[fraction(-7, 10)])), Some(-1));
+
+    // With ndigits the result is a Fraction rounded half-to-even.
+    let rounded = ratio_of(call(ROUND, &[fraction(-150, 1), int(-2)]));
+    assert_eq!(rounded.num, BigInt::from(-200));
+    assert_eq!(rounded.den, BigInt::from(1));
+    let rounded = ratio_of(call(ROUND, &[fraction(-25, 100), int(1)]));
+    assert_eq!(rounded.num, BigInt::from(-1));
+    assert_eq!(rounded.den, BigInt::from(5));
+
+    // `divmod(a, b)` is `(a // b, a % b)`.
+    let pair = call(DIVMOD, &[fraction(7, 3), fraction(3, 2)]);
+    let items = value::as_tuple(pair).expect("divmod tuple");
+    assert_eq!(value::as_integer(items[0]), Some(1));
+    let remainder = ratio_of(items[1]);
+    assert_eq!(remainder.num, BigInt::from(5));
+    assert_eq!(remainder.den, BigInt::from(6));
+    assert!(!exc::pending());
+}
+
+#[test]
 fn constructors_are_reachable_classmethods() {
     exc::init();
     let class = fraction_class();

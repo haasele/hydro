@@ -1573,12 +1573,24 @@ pub(crate) fn mark_iterable_coroutine(value: i64) {
 /// `CO_ITERABLE_COROUTINE`/`CO_COROUTINE` flag in the function's attribute
 /// dictionary; fiber creation copies it for generator functions.
 pub(crate) fn function_is_coroutine_marked(function: i64) -> bool {
-    value::function_attribute(function, COROUTINE_FUNCTION_MARKER).is_some_and(value::truthy)
+    if value::function_attribute(function, COROUTINE_FUNCTION_MARKER).is_some_and(value::truthy) {
+        return true;
+    }
+    // `types.coroutine` on a generator function rewrites the function's
+    // `__code__` with CPython's `CO_ITERABLE_COROUTINE` bit instead of using
+    // the attribute marker (so `inspect.iscoroutinefunction` stays False).
+    // The derived fiber must still be awaitable, so accept that code flag too.
+    value::function_materialised_code_flags(function)
+        .is_some_and(|flags| flags & CO_ITERABLE_COROUTINE != 0)
 }
 
 /// Marker attribute `types.coroutine` writes (mirrors the inspect module's
 /// `COROUTINE_FUNCTION_MARKER`).
 const COROUTINE_FUNCTION_MARKER: &str = "__hydro_coroutine_function__";
+
+/// CPython `CO_ITERABLE_COROUTINE`: set on a generator function's code by
+/// `types.coroutine` to make the generators it produces awaitable.
+const CO_ITERABLE_COROUTINE: u32 = 0x100;
 
 /// `generator.gi_yieldfrom`: the iterator the generator is currently
 /// delegating to, or `None`.

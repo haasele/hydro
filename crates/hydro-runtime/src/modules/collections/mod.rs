@@ -887,10 +887,15 @@ pub(crate) fn userdict_class() -> i64 {
     if let Some(cached) = globals::registry_get(KEY) {
         return cached;
     }
+    // Root each native function as it is allocated; the `methods` vector is
+    // invisible to the collector until the class owns it (see
+    // [`userstring_class`]).
+    let roots = heap::root_values(&[]);
     let mut methods: Vec<(String, i64, MethodKind)> = Vec::with_capacity(18);
     // `__init__(self, dict=None, /, **kwargs)` needs a real signature so the
     // class call path binds its keyword entries and the positional-only dict.
     let init = value::native_function_new("collections", "UserDict.__init__", usize::MAX);
+    heap::root_values(std::slice::from_ref(&init));
     value::function_set_signature(
         init,
         vec![
@@ -961,6 +966,7 @@ pub(crate) fn userdict_class() -> i64 {
             _ => unreachable!(),
         };
         let function = value::native_function_new("collections", qualified, arity);
+        heap::root_values(std::slice::from_ref(&function));
         match name {
             "__repr__" => repr_attr_signature(
                 function,
@@ -1000,6 +1006,7 @@ pub(crate) fn userdict_class() -> i64 {
         methods.push((name.to_string(), function, MethodKind::Normal));
     }
     let fromkeys = value::native_function_new("collections", "UserDict.fromkeys", 3);
+    heap::root_values(std::slice::from_ref(&fromkeys));
     value::function_set_signature(
         fromkeys,
         vec![
@@ -1023,10 +1030,6 @@ pub(crate) fn userdict_class() -> i64 {
     value::function_set_full_entry(fromkeys, userdict_fromkeys_entry as *const () as usize);
     methods.push(("fromkeys".to_string(), fromkeys, MethodKind::Classmethod));
     let repr_attrs = take_repr(&mut methods);
-    let method_values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
-    let method_roots = heap::root_values(&method_values);
-    let repr_values: Vec<i64> = repr_attrs.iter().map(|(_, function)| *function).collect();
-    let repr_roots = heap::root_values(&repr_values);
     let base = crate::modules::collections_abc::constant("MutableMapping");
     let base_roots = heap::root_values(&[base]);
     let class = value::class_new_full("UserDict".to_string(), base, methods, repr_attrs);
@@ -1034,8 +1037,7 @@ pub(crate) fn userdict_class() -> i64 {
     globals::registry_set(KEY, class);
     heap::release_roots(class_roots);
     heap::release_roots(base_roots);
-    heap::release_roots(repr_roots);
-    heap::release_roots(method_roots);
+    heap::release_roots(roots);
     class
 }
 
@@ -1575,12 +1577,17 @@ pub(crate) fn userlist_class() -> i64 {
     if let Some(cached) = globals::registry_get(KEY) {
         return cached;
     }
+    // Root each native function as it is allocated; the `methods` vector is
+    // invisible to the collector until the class owns it (see
+    // [`userstring_class`]).
+    let roots = heap::root_values(&[]);
     let mut methods: Vec<(String, i64, MethodKind)> = Vec::with_capacity(30);
     // `__init__` carries a real signature: the class-call path uses the
     // method binder (native functions without a signature would be routed
     // through the central spec table, which does not declare internal
     // `UserList.__init__` names).
     let init = value::native_function_new("collections", "UserList.__init__", usize::MAX);
+    heap::root_values(std::slice::from_ref(&init));
     value::function_set_signature(
         init,
         vec![
@@ -1634,17 +1641,15 @@ pub(crate) fn userlist_class() -> i64 {
         ("sort", 3),
         ("extend", 2),
     ] {
-        let function = value::native_function_new("collections", userlist_native_name(name), arity);
+        let function =
+            value::native_function_new("collections", userlist_native_name(name), arity);
+        heap::root_values(std::slice::from_ref(&function));
         if name == "__repr__" {
             repr_attr_signature(function, userlist_repr_entry as *const () as usize);
         }
         methods.push((name.to_string(), function, MethodKind::Normal));
     }
     let repr_attrs = take_repr(&mut methods);
-    let method_values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
-    let method_roots = heap::root_values(&method_values);
-    let repr_values: Vec<i64> = repr_attrs.iter().map(|(_, function)| *function).collect();
-    let repr_roots = heap::root_values(&repr_values);
     let base = crate::modules::collections_abc::constant("MutableSequence");
     let base_roots = heap::root_values(&[base]);
     let class = value::class_new_full("UserList".to_string(), base, methods, repr_attrs);
@@ -1652,8 +1657,7 @@ pub(crate) fn userlist_class() -> i64 {
     globals::registry_set(KEY, class);
     heap::release_roots(class_roots);
     heap::release_roots(base_roots);
-    heap::release_roots(repr_roots);
-    heap::release_roots(method_roots);
+    heap::release_roots(roots);
     class
 }
 
@@ -1962,10 +1966,17 @@ pub(crate) fn userstring_class() -> i64 {
     if let Some(cached) = globals::registry_get(KEY) {
         return cached;
     }
+    // Each native function is rooted as soon as it is allocated: the `methods`
+    // vector lives on the Rust heap, which the collector does not scan, so a
+    // GC cycle during this long loop would free — and later reuse — the
+    // functions accumulated so far. Releasing `roots` drops them again once
+    // the class owns them.
+    let roots = heap::root_values(&[]);
     let mut methods: Vec<(String, i64, MethodKind)> = Vec::with_capacity(32);
     // Same reason as `UserList.__init__`: a declared signature keeps class
     // construction on the method-binder path.
     let init = value::native_function_new("collections", "UserString.__init__", usize::MAX);
+    heap::root_values(std::slice::from_ref(&init));
     value::function_set_signature(
         init,
         vec![
@@ -1988,6 +1999,7 @@ pub(crate) fn userstring_class() -> i64 {
     // unhashable. The signature/trampoline pair sends `hash(x)` through the
     // method binder instead of the module dispatcher.
     let hash = value::native_function_new("collections", "UserString.__hash__", 1);
+    heap::root_values(std::slice::from_ref(&hash));
     value::function_set_signature(
         hash,
         vec![ParamMeta {
@@ -2011,26 +2023,22 @@ pub(crate) fn userstring_class() -> i64 {
         ("__mul__", 2),
         ("__rmul__", 2),
     ] {
-        methods.push((
-            name.to_string(),
-            value::native_function_new("collections", userstring_native_name(name), arity),
-            MethodKind::Normal,
-        ));
+        let function =
+            value::native_function_new("collections", userstring_native_name(name), arity);
+        heap::root_values(std::slice::from_ref(&function));
+        methods.push((name.to_string(), function, MethodKind::Normal));
     }
     for name in USERSTRING_DELEGATED {
-        methods.push((
-            (*name).to_string(),
-            value::native_function_new("collections", userstring_delegated_name(name), 4),
-            MethodKind::Normal,
-        ));
+        let function =
+            value::native_function_new("collections", userstring_delegated_name(name), 4);
+        heap::root_values(std::slice::from_ref(&function));
+        methods.push(((*name).to_string(), function, MethodKind::Normal));
     }
-    let method_values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
-    let method_roots = heap::root_values(&method_values);
     let class = value::class_new_full("UserString".to_string(), NONE, methods, Vec::new());
     let class_roots = heap::root_values(std::slice::from_ref(&class));
     globals::registry_set(KEY, class);
     heap::release_roots(class_roots);
-    heap::release_roots(method_roots);
+    heap::release_roots(roots);
     class
 }
 

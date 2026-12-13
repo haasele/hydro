@@ -10233,11 +10233,22 @@ pub(crate) fn round_value(value: i64, ndigits: i64) -> i64 {
     if let Some(f) = value::as_float(value) {
         return round_float(f, digits);
     }
+    // Generic delegation to the type's `__round__` slot, like CPython's
+    // `PyNumber_Round`. `round(x)`/`round(x, None)` pass no ndigits and
+    // `round(x, n)` passes it. An instance attribute named `__round__` is
+    // deliberately ignored: `instance_method_call` consults the class only.
+    let args = [value, ndigits];
+    let count = if ndigits == NONE { 1 } else { 2 };
+    if let Some(result) = ops::instance_method_call(value, "__round__", &args[..count]) {
+        if exc::pending() || result != value::NOT_IMPLEMENTED {
+            return result;
+        }
+    }
     exc::raise_with_message(
         TYPE_ERROR,
         &format!(
             "type {} doesn't define __round__ method",
-            value::type_name(value)
+            value::type_name_of(value)
         ),
     )
 }
@@ -14167,6 +14178,49 @@ mod tests {
         exc::init();
         assert_eq!(round_value(int(1), string("2")), NONE);
         assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    }
+
+    #[test]
+    fn round_delegates_to_the_type_round_slot() {
+        extern "C" fn round_probe(_argv: *const i64) -> i64 {
+            int(42)
+        }
+        extern "C" fn round_ndigits_probe(argv: *const i64) -> i64 {
+            // SAFETY: binder passes `self` then `ndigits`.
+            unsafe { *argv.add(1) }
+        }
+        exc::init();
+        let no_digits = value::class_new(
+            "Roundable".to_string(),
+            NONE,
+            vec![(
+                "__round__".to_string(),
+                value::function_new(
+                    round_probe as *const () as usize,
+                    1,
+                    "__round__".to_string(),
+                ),
+            )],
+        );
+        let with_digits = value::class_new(
+            "RoundableN".to_string(),
+            NONE,
+            vec![(
+                "__round__".to_string(),
+                value::function_new(
+                    round_ndigits_probe as *const () as usize,
+                    2,
+                    "__round__".to_string(),
+                ),
+            )],
+        );
+        let plain = value::instance_new(no_digits);
+        // `round(x)` and `round(x, None)` both call `__round__(x)`.
+        assert_eq!(as_int(round_value(plain, NONE)), 42);
+        assert_eq!(as_int(round_value(plain, NONE)), 42);
+        // `round(x, n)` forwards `n`.
+        let scaled = value::instance_new(with_digits);
+        assert_eq!(as_int(round_value(scaled, int(3))), 3);
     }
 
     #[test]
