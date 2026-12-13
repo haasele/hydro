@@ -2433,6 +2433,9 @@ module ssl
   fn _ssl_context_wrap_socket min=2 max=4 ret=Any params=[] dynamic_keywords=false
   fn _ssl_context_load_verify_locations min=1 max=4 ret=Any params=[] dynamic_keywords=false
   fn _ssl_context_load_cert_chain min=2 max=4 ret=Any params=[] dynamic_keywords=false
+  fn _ssl_context_set_ciphers min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn get_default_verify_paths min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn RAND_bytes min=1 max=1 ret=Bytes params=[] dynamic_keywords=false
   fn _create_stdlib_context min=0 max=9 ret=Any params=[] dynamic_keywords=true
   fn _create_unverified_context min=0 max=9 ret=Any params=[] dynamic_keywords=true
   fn _create_default_https_context min=0 max=4 ret=Any params=[] dynamic_keywords=true
@@ -2498,12 +2501,16 @@ module ssl
   const PROTO_TLSv1_2 ty=Int
   const PROTO_TLSv1_3 ty=Int
   const PROTO_MAXIMUM_SUPPORTED ty=Int
+  const ALERT_DESCRIPTION_HANDSHAKE_FAILURE ty=Int
 module _ssl
   fn SSLContext min=0 max=1 ret=Any params=[] dynamic_keywords=true
   fn create_default_context min=0 max=4 ret=Any params=[] dynamic_keywords=true
   fn _ssl_context_wrap_socket min=2 max=4 ret=Any params=[] dynamic_keywords=false
   fn _ssl_context_load_verify_locations min=1 max=4 ret=Any params=[] dynamic_keywords=false
   fn _ssl_context_load_cert_chain min=2 max=4 ret=Any params=[] dynamic_keywords=false
+  fn _ssl_context_set_ciphers min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn get_default_verify_paths min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn RAND_bytes min=1 max=1 ret=Bytes params=[] dynamic_keywords=false
   fn _create_stdlib_context min=0 max=9 ret=Any params=[] dynamic_keywords=true
   fn _create_unverified_context min=0 max=9 ret=Any params=[] dynamic_keywords=true
   fn _create_default_https_context min=0 max=4 ret=Any params=[] dynamic_keywords=true
@@ -2569,6 +2576,7 @@ module _ssl
   const PROTO_TLSv1_2 ty=Int
   const PROTO_TLSv1_3 ty=Int
   const PROTO_MAXIMUM_SUPPORTED ty=Int
+  const ALERT_DESCRIPTION_HANDSHAKE_FAILURE ty=Int
 module asyncio
   fn run min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn sleep min=1 max=1 ret=None params=[] dynamic_keywords=false
@@ -2960,6 +2968,9 @@ module shutil
   fn copyfileobj min=2 max=3 ret=None params=["fsrc", "fdst", "length"] dynamic_keywords=false
   fn copy min=2 max=2 ret=Str params=["src", "dst"] dynamic_keywords=false
   fn copy2 min=2 max=2 ret=Str params=["src", "dst"] dynamic_keywords=false
+  fn copytree min=2 max=7 ret=Str params=["src", "dst", "symlinks", "ignore", "copy_function", "ignore_dangling_symlinks", "dirs_exist_ok"] dynamic_keywords=false
+  fn ignore_patterns min=0 max=128 ret=Any params=[] dynamic_keywords=false
+  fn ignore_patterns_filter min=3 max=3 ret=Any params=[] dynamic_keywords=false
   fn rmtree min=1 max=2 ret=None params=["path", "ignore_errors"] dynamic_keywords=false
   fn move min=2 max=2 ret=Str params=["src", "dst"] dynamic_keywords=false
   fn copymode min=2 max=2 ret=None params=[] dynamic_keywords=false
@@ -3025,7 +3036,12 @@ module datetime
   fn _datetime_fromisocalendar min=3 max=3 ret=Any params=[] dynamic_keywords=false
   fn _date_strptime min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_strptime min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _date_fromisoformat min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_fromisoformat min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _time_fromisoformat min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _datetime_isocalendar min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn IsoCalendarDate.__repr__ min=1 max=1 ret=Str params=[] dynamic_keywords=false
+  fn IsoCalendarDate.__str__ min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn _datetime_strftime min=2 max=2 ret=Str params=[] dynamic_keywords=false
   fn _datetime_isoformat min=1 max=2 ret=Str params=[] dynamic_keywords=false
   fn _datetime_date min=1 max=1 ret=Any params=[] dynamic_keywords=false
@@ -3056,6 +3072,15 @@ module datetime
   fn _datetime_add min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_radd min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_sub min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_neg min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_pos min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_abs min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_rsub min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_mul min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_truediv min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_floordiv min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_mod min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_divmod min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_timezone_utcoffset min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_timezone_dst min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_timezone_tzname min=2 max=2 ret=Any params=[] dynamic_keywords=false
@@ -4994,7 +5019,12 @@ module _datetime
   fn _datetime_fromisocalendar min=3 max=3 ret=Any params=[] dynamic_keywords=false
   fn _date_strptime min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_strptime min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _date_fromisoformat min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_fromisoformat min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _time_fromisoformat min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _datetime_isocalendar min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn IsoCalendarDate.__repr__ min=1 max=1 ret=Str params=[] dynamic_keywords=false
+  fn IsoCalendarDate.__str__ min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn _datetime_strftime min=2 max=2 ret=Str params=[] dynamic_keywords=false
   fn _datetime_isoformat min=1 max=2 ret=Str params=[] dynamic_keywords=false
   fn _datetime_date min=1 max=1 ret=Any params=[] dynamic_keywords=false
@@ -5025,6 +5055,15 @@ module _datetime
   fn _datetime_add min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_radd min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_sub min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_neg min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_pos min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_abs min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_rsub min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_mul min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_truediv min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_floordiv min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_mod min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_td_divmod min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_timezone_utcoffset min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_timezone_dst min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_timezone_tzname min=2 max=2 ret=Any params=[] dynamic_keywords=false

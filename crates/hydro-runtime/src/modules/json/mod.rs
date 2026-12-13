@@ -39,8 +39,122 @@ pub(crate) fn json_call(function: &str, args: &[i64]) -> i64 {
         "loads" => json_loads(args),
         "dump" => json_dump(args),
         "load" => json_load(args[0]),
+        "JSONEncoder.__init__" => NONE,
+        "JSONDecoder.__init__" => NONE,
+        "JSONEncoder.encode" => json_encoder_encode(args),
+        "JSONEncoder.default" => json_encoder_default(args),
+        "JSONDecoder.decode" => json_decoder_decode(args),
         _ => missing_attribute("json", function),
     }
+}
+
+/// `json.JSONEncoder.encode(obj)`: serialise with the encoder's own
+/// configuration and its `default` hook (a subclass override wins).
+fn json_encoder_encode(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "encode() missing self");
+    };
+    let Some(&obj) = args.get(1) else {
+        return exc::raise_with_message(TYPE_ERROR, "encode() missing required argument 'o'");
+    };
+    let roots = crate::heap::root_values(&[instance, obj]);
+    let default = crate::core::methods::getattr(instance, b"default".as_ptr(), 7);
+    if exc::pending() {
+        crate::heap::release_roots(roots);
+        return default;
+    }
+    let mut options = JsonOptions::defaults();
+    options.default = default;
+    let mut out = String::new();
+    let mut stack: Vec<i64> = Vec::new();
+    let result = match dumps_value(obj, 0, &mut stack, &mut out, &options) {
+        Ok(()) => value::str_alloc(out),
+        Err(err) => err,
+    };
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `json.JSONEncoder.default(obj)`: the base hook rejects unknown objects.
+fn json_encoder_default(args: &[i64]) -> i64 {
+    let Some(&obj) = args.get(1) else {
+        return exc::raise_with_message(TYPE_ERROR, "default() missing required argument 'o'");
+    };
+    serialize_error(obj)
+}
+
+/// `json.JSONDecoder.decode(s)`: parse one complete JSON document.
+fn json_decoder_decode(args: &[i64]) -> i64 {
+    let Some(text) = args.get(1).copied() else {
+        return exc::raise_with_message(TYPE_ERROR, "decode() missing required argument 's'");
+    };
+    json_loads(&[text])
+}
+
+/// `json.JSONEncoder` / `json.JSONDecoder`: real classes so user code can
+/// subclass them and override `default`/`decode`.
+fn json_class(name: &'static str) -> i64 {
+    let key = format!("json.{name}.class");
+    if let Some(class) = globals::registry_get(&key) {
+        return class;
+    }
+    let methods = match name {
+        "JSONEncoder" => vec![
+            (
+                "__init__".to_string(),
+                value::native_function_new("json", "JSONEncoder.__init__", usize::MAX),
+                hydro_ir::MethodKind::Normal,
+            ),
+            (
+                "encode".to_string(),
+                value::native_function_new("json", "JSONEncoder.encode", 2),
+                hydro_ir::MethodKind::Normal,
+            ),
+            (
+                "default".to_string(),
+                value::native_function_new("json", "JSONEncoder.default", 2),
+                hydro_ir::MethodKind::Normal,
+            ),
+        ],
+        _ => vec![
+            (
+                "__init__".to_string(),
+                value::native_function_new("json", "JSONDecoder.__init__", usize::MAX),
+                hydro_ir::MethodKind::Normal,
+            ),
+            (
+                "decode".to_string(),
+                value::native_function_new("json", "JSONDecoder.decode", 2),
+                hydro_ir::MethodKind::Normal,
+            ),
+        ],
+    };
+    let class = value::class_new_full(name.to_string(), NONE, methods, Vec::new());
+    crate::heap::add_thread_root(class);
+    globals::registry_set(&key, class);
+    class
+}
+
+fn json_getattr(name: &str) -> Option<i64> {
+    match name {
+        "JSONEncoder" => Some(json_class("JSONEncoder")),
+        "JSONDecoder" => Some(json_class("JSONDecoder")),
+        _ => None,
+    }
+}
+
+/// Arity metadata for the `JSONEncoder`/`JSONDecoder` methods, which are
+/// native method values rather than module functions.
+static JSON_METHOD_SPECS: [hydro_ir::stdlib::FunctionSpec; 5] = [
+    native_member("JSONEncoder.__init__", 1, usize::MAX),
+    native_member("JSONEncoder.encode", 2, 2),
+    native_member("JSONEncoder.default", 2, 2),
+    native_member("JSONDecoder.__init__", 1, usize::MAX),
+    native_member("JSONDecoder.decode", 2, 2),
+];
+
+fn json_function_spec(name: &str) -> Option<&'static hydro_ir::stdlib::FunctionSpec> {
+    JSON_METHOD_SPECS.iter().find(|spec| spec.name == name)
 }
 
 /// Keyword-only decoder options of `json.loads`.
@@ -162,6 +276,11 @@ struct JsonOptions {
     sort_keys: bool,
     item_separator: String,
     key_separator: String,
+    allow_nan: bool,
+    /// The `default=` callable, or `None`.
+    default: i64,
+    /// The `cls=` encoder class, or `None` (handled by [`json_dumps`]).
+    cls: i64,
 }
 
 impl JsonOptions {
@@ -172,6 +291,9 @@ impl JsonOptions {
             sort_keys: false,
             item_separator: ", ".to_string(),
             key_separator: ": ".to_string(),
+            allow_nan: true,
+            default: NONE,
+            cls: NONE,
         }
     }
 }
@@ -237,6 +359,20 @@ fn json_options(args: &[i64], offset: usize, function: &str) -> Result<JsonOptio
             options.sort_keys = value::truthy(sort_keys);
         }
     }
+    // `skipkeys` (`offset + 4`) and `check_circular` (`offset + 5`) keep their
+    // CPython defaults; Hydro's serializer only accepts string keys and tracks
+    // cycles unconditionally.
+    if let Some(&allow_nan) = args.get(offset + 6) {
+        if allow_nan != NONE {
+            options.allow_nan = value::truthy(allow_nan);
+        }
+    }
+    if let Some(&default) = args.get(offset + 7) {
+        options.default = default;
+    }
+    if let Some(&cls) = args.get(offset + 8) {
+        options.cls = cls;
+    }
     Ok(options)
 }
 
@@ -294,10 +430,40 @@ fn json_load(file: i64) -> i64 {
 /// sort_keys=False)`: CPython defaults are `", "`/`": "` separators, insertion
 /// order and `ensure_ascii=True`.
 fn json_dumps(args: &[i64]) -> i64 {
-    let options = match json_options(args, 1, "dumps") {
+    let mut options = match json_options(args, 1, "dumps") {
         Ok(options) => options,
         Err(err) => return err,
     };
+    // `dumps(obj, cls=Encoder)` constructs the encoder and runs it. A subclass
+    // usually only overrides `default`, so the encoder's bound `default` is the
+    // observable hook: serialise with it and the configured options.
+    if options.cls != NONE {
+        let instance = crate::builtins::call(options.cls, 0, std::ptr::null());
+        if exc::pending() {
+            return instance;
+        }
+        let roots = crate::heap::root_values(std::slice::from_ref(&instance));
+        let bound = crate::core::methods::getattr(instance, b"default".as_ptr(), 7);
+        let output = if exc::pending() {
+            bound
+        } else if value::as_function(bound).is_some() {
+            options.default = bound;
+            options.cls = NONE;
+            let mut out = String::new();
+            let mut stack: Vec<i64> = Vec::new();
+            match dumps_value(args[0], 0, &mut stack, &mut out, &options) {
+                Ok(()) => value::str_alloc(out),
+                Err(err) => err,
+            }
+        } else {
+            exc::raise_with_message(
+                exc::TYPE_ERROR,
+                "dumps() cls must provide a default() method",
+            )
+        };
+        crate::heap::release_roots(roots);
+        return output;
+    }
     let mut out = String::new();
     let mut stack: Vec<i64> = Vec::new();
     match dumps_value(args[0], 0, &mut stack, &mut out, &options) {
@@ -350,6 +516,14 @@ fn dumps_value(
         return Ok(());
     }
     if let Some(f) = value::as_float(v) {
+        if !options.allow_nan && (f.is_nan() || f.is_infinite()) {
+            return Err(exc::raise_with_message(
+                VALUE_ERROR,
+                &format!(
+                    "Out of range float values are not JSON compliant: {f}"
+                ),
+            ));
+        }
         out.push_str(&json_float(f));
         return Ok(());
     }
@@ -424,6 +598,23 @@ fn dumps_value(
         out.push('}');
         stack.pop();
         return Ok(());
+    }
+    // CPython's encoder falls back to the `default=` callable for any object it
+    // does not know, encoding whatever that returns in its place. A `default`
+    // that hands the same object back would recurse forever, so that case is
+    // reported as non-serializable.
+    if options.default != NONE {
+        let replacement = crate::builtins::call(options.default, 1, std::slice::from_ref(&v).as_ptr());
+        if exc::pending() {
+            return Err(NONE);
+        }
+        if replacement == v {
+            return Err(serialize_error(v));
+        }
+        let roots = crate::heap::root_values(std::slice::from_ref(&replacement));
+        let result = dumps_value(replacement, depth, stack, out, options);
+        crate::heap::release_roots(roots);
+        return result;
     }
     Err(serialize_error(v))
 }
@@ -1016,6 +1207,8 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(json_call),
     call_kw: Some(call_kw),
     constant_module: Some(constant_module),
+    getattr: Some(json_getattr),
+    function_spec: Some(json_function_spec),
     ..ModuleDef::EMPTY
 };
 

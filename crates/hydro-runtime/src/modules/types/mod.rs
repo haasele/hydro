@@ -107,6 +107,23 @@ const DESCRIPTOR_PREDICATES: &[&str] = &[
     "WrapperDescriptorType",
 ];
 
+/// `types.GenericAlias`: a subclass of the `typing._GenericAlias` class whose
+/// display name is the public spelling. CPython's alias type reports
+/// `GenericAlias`; Hydro's parameterized aliases share one `_GenericAlias`
+/// implementation, so a thin subclass provides the correctly named class while
+/// preserving the alias protocol inherited from the base.
+fn generic_alias_subclass() -> i64 {
+    const KEY: &str = "types.GenericAlias.class";
+    if let Some(class) = globals::registry_get(KEY) {
+        return class;
+    }
+    let base = crate::modules::typing::generic_alias_class_value();
+    let class = value::class_new("GenericAlias".to_string(), base, Vec::new());
+    crate::heap::add_thread_root(class);
+    globals::registry_set(KEY, class);
+    class
+}
+
 /// Materialises the module constant `name`.
 pub(crate) fn constant(name: &str) -> i64 {
     match name {
@@ -144,8 +161,11 @@ pub(crate) fn constant(name: &str) -> i64 {
         "TracebackType" => exc::traceback_class(),
         "NoneType" => value::type_class(NONE),
         // `types.GenericAlias` is the class every parameterized alias is an
-        // instance of; CPython serves it from the `typing` machinery.
-        "GenericAlias" => crate::modules::typing::generic_alias_class_value(),
+        // instance of; CPython serves it from the `typing` machinery, but the
+        // type's own `__name__` is `GenericAlias` (not the private
+        // `_GenericAlias` spelling). A subclass gives that name while keeping
+        // the alias protocol and `typing._GenericAlias` identity intact.
+        "GenericAlias" => generic_alias_subclass(),
         "EllipsisType" => value::type_class(crate::modules::builtins::constant("Ellipsis")),
         "NotImplementedType" => value::type_class(value::NOT_IMPLEMENTED),
         // `types.CoroutineType` is the type of a coroutine object, whose
@@ -3409,7 +3429,7 @@ fn attribute(name: &str) -> Option<i64> {
         "CellType" => Some(cell_type_class()),
         // The parameterized-alias class (what `isinstance(alias,
         // types.GenericAlias)` and `class Sub(types.GenericAlias)` need).
-        "GenericAlias" => Some(crate::modules::typing::generic_alias_class_value()),
+        "GenericAlias" => Some(generic_alias_subclass()),
         // The vendored `Lib/types.py` adapter class and the C-only capsule
         // type. `CapsuleType` is the real `PyCapsule` class, identical to
         // `type(capsule)`, matching CPython's C-only `PyCapsule_Type`.

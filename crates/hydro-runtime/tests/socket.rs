@@ -319,8 +319,8 @@ fn close_is_idempotent_and_closed_ops_fail() {
     clear_error();
     assert_eq!(method(socket, "recv", &[int(1)]), hydro_none());
     clear_error();
-    assert_eq!(method(socket, "fileno", &[]), hydro_none());
-    clear_error();
+    assert_eq!(method(socket, "fileno", &[]), int(-1));
+    assert_no_error();
     assert!(eq(hydro_to_str(socket), text("<socket closed>")));
 
     // Unknown methods and bad arity are rejected without panicking.

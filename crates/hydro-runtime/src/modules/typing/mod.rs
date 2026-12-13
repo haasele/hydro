@@ -3469,7 +3469,11 @@ pub(crate) fn generic_alias_class_value() -> i64 {
 /// `types.GenericAlias` names and the target of
 /// `__class_getitem__ = classmethod(types.GenericAlias)`.
 pub(crate) fn is_generic_alias_class(class: i64) -> bool {
-    value::as_class(class).is_some() && class == cached_class("_GenericAlias")
+    // `types.GenericAlias` is a thin subclass of `_GenericAlias` whose display
+    // name is the public spelling; calling either builds an alias.
+    value::as_class(class).is_some()
+        && (class == cached_class("_GenericAlias")
+            || value::class_display_name(class) == Some("GenericAlias"))
 }
 
 /// Whether `class` is the `typing.NamedTuple` special-form class.

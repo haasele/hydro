@@ -2785,7 +2785,7 @@ extern "C" fn cache_info_repr_entry(argv: *const i64) -> i64 {
     let instance = unsafe { *argv };
     let fields = cache_info_fields(instance);
     value::str_alloc(format!(
-        "functools._CacheInfo(hits={}, misses={}, maxsize={}, currsize={})",
+        "CacheInfo(hits={}, misses={}, maxsize={}, currsize={})",
         value::repr(fields[0]),
         value::repr(fields[1]),
         value::repr(fields[2]),
@@ -3274,7 +3274,15 @@ fn functools_call(function: &str, args: &[i64]) -> i64 {
     match function {
         "reduce" => reduce(args),
         "wraps" => wraps_decorator(args[0], args.get(1).copied(), args.get(2).copied()),
-        "partial" => value::partial_new(args[0], args[1..].to_vec()),
+        "partial" => {
+            if !value::truthy(crate::core::builtins::callable(args[0])) {
+                return exc::raise_with_message(
+                    exc::TYPE_ERROR,
+                    "the first argument must be callable",
+                );
+            }
+            value::partial_new(args[0], args[1..].to_vec())
+        }
         "cmp_to_key" => functools_cmp_to_key(args[0]),
         // Native `KeyWrapper` methods (values carry these dotted names).
         "_cmp_key_call" => cmp_key_call(args),

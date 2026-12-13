@@ -493,6 +493,29 @@ fn io_error(error: io::Error) -> i64 {
     }
 }
 
+/// A host-name resolution failure, as CPython's `getaddrinfo` reports it.
+///
+/// `socket.connect` resolves the peer before opening the connection, and a
+/// name that does not resolve raises the module's `gaierror` (an `OSError`
+/// subclass), not the plain `OSError` a failed `connect(2)` returns.
+fn resolver_error(error: io::Error) -> i64 {
+    let class = socket_error_class("gaierror");
+    let text = error.to_string();
+    let detail = text.split(" (os error").next().unwrap_or(text.as_str());
+    // CPython's getaddrinfo failure carries `EAI_NONAME` (-2) and the
+    // resolver's message as `args`.
+    let code = encode_int(-2);
+    let message = sock_text(detail);
+    let roots = heap::root_values(&[code, message]);
+    let arguments = [code, message];
+    let instance = exc::exception_new_from_class(class, &arguments, &[]);
+    heap::release_roots(roots);
+    if exc::pending() {
+        return NONE;
+    }
+    exc::raise_value(instance)
+}
+
 /// Finite socket timeouts. CPython raises `TimeoutError` (the value
 /// `socket.timeout` resolves to); the `OSError` inheritance keeps
 /// `except OSError:` handlers working.
@@ -2776,6 +2799,16 @@ pub(crate) fn constant(module: &str, name: &str) -> i64 {
 /// `OSError`'s constructor, so `gaierror(errno, strerror)` reports the errno
 /// members like CPython's resolver classes.
 pub(crate) fn class_value(module: &str, name: &str) -> Option<i64> {
+    if module == "ssl" {
+        // The module's classes are reachable as attributes so their
+        // classmethods/attributes resolve (`ssl.SSLContext.load_cert_chain`);
+        // calling the class still routes through [`ssl_context`].
+        return match name {
+            "SSLContext" => Some(ssl_context_class()),
+            "SSLSocket" => Some(ssl_socket_class()),
+            _ => None,
+        };
+    }
     if !matches!(module, "socket" | "_socket") {
         return None;
     }
@@ -3072,7 +3105,9 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
             };
             match fd {
                 Some(fd) => encode_int(fd as i64),
-                None => descriptor_error(),
+                // A closed socket keeps CPython's `-1` sentinel; other
+                // operations raise `OSError(EBADF)` instead.
+                None => encode_int(-1),
             }
         }
         "detach" => {
@@ -4532,6 +4567,13 @@ fn connect(state: &SocketState, address: Address) -> i64 {
         1 => return connect_datagram(state, &address),
         _ => {}
     }
+    // Resolve first so a bad host name raises `gaierror` (CPython's
+    // `getaddrinfo` failure) rather than the plain `OSError` a failed
+    // `connect(2)` would produce. A literal address resolves without a lookup,
+    // so the common case only repeats a cheap parse.
+    if let Err(error) = resolve(&address.host, address.port, family) {
+        return resolver_error(error);
+    }
     match connect_stream(&address.host, address.port, family, timeout) {
         Ok(NonblockingConnect::Connected(stream)) => {
             let mut inner = state.lock();
@@ -5960,6 +6002,44 @@ extern "C" fn check_hostname_set(argv: *const i64) -> i64 {
     }
 }
 
+/// `SSLContext.minimum_version`: the lowest accepted protocol as a
+/// `TLSVersion` value. Hydro omits the `_ssl._SSLContext` defaults only when a
+/// context was built by hand, so the stored attribute carries CPython's
+/// default (`TLSv1_2`) from [`ssl_context`].
+extern "C" fn minimum_version_get(argv: *const i64) -> i64 {
+    // SAFETY: a bound method call passes `self` first.
+    let ctx = unsafe { *argv };
+    encode_int(context_int(ctx, "_minimum_version", 0x303))
+}
+
+extern "C" fn minimum_version_set(argv: *const i64) -> i64 {
+    // SAFETY: an assignment through a property passes `self` and the value.
+    let ctx = unsafe { *argv };
+    let Some(version) = value::as_integer(unsafe { *argv.add(1) }) else {
+        return type_error("minimum_version must be an integer");
+    };
+    set_context_attr(ctx, "_minimum_version", encode_int(version));
+    NONE
+}
+
+/// `SSLContext.maximum_version`: the highest accepted protocol as a
+/// `TLSVersion` value, defaulting to `MAXIMUM_SUPPORTED`.
+extern "C" fn maximum_version_get(argv: *const i64) -> i64 {
+    // SAFETY: a bound method call passes `self` first.
+    let ctx = unsafe { *argv };
+    encode_int(context_int(ctx, "_maximum_version", -1))
+}
+
+extern "C" fn maximum_version_set(argv: *const i64) -> i64 {
+    // SAFETY: an assignment through a property passes `self` and the value.
+    let ctx = unsafe { *argv };
+    let Some(version) = value::as_integer(unsafe { *argv.add(1) }) else {
+        return type_error("maximum_version must be an integer");
+    };
+    set_context_attr(ctx, "_maximum_version", encode_int(version));
+    NONE
+}
+
 extern "C" fn post_handshake_auth_get(argv: *const i64) -> i64 {
     // SAFETY: a bound method call passes `self` first.
     let ctx = unsafe { *argv };
@@ -6068,7 +6148,7 @@ extern "C" fn load_default_certs(argv: *const i64) -> i64 {
 }
 
 /// The cached `ssl.SSLContext` class shared by every context instance.
-fn ssl_context_class() -> i64 {
+pub(crate) fn ssl_context_class() -> i64 {
     if let Some(class) = globals::registry_get("ssl.SSLContext") {
         return class;
     }
@@ -6086,6 +6166,11 @@ fn ssl_context_class() -> i64 {
         (
             "load_cert_chain".to_string(),
             value::native_function_new("ssl", "_ssl_context_load_cert_chain", 4),
+            MethodKind::Normal,
+        ),
+        (
+            "set_ciphers".to_string(),
+            value::native_function_new("ssl", "_ssl_context_set_ciphers", 2),
             MethodKind::Normal,
         ),
         (
@@ -6118,6 +6203,22 @@ fn ssl_context_class() -> i64 {
             value::property_new(
                 ssl_method(check_hostname_get, 1, "check_hostname"),
                 ssl_method(check_hostname_set, 2, "check_hostname"),
+                NONE,
+            ),
+        ),
+        (
+            "minimum_version".to_string(),
+            value::property_new(
+                ssl_method(minimum_version_get, 1, "minimum_version"),
+                ssl_method(minimum_version_set, 2, "minimum_version"),
+                NONE,
+            ),
+        ),
+        (
+            "maximum_version".to_string(),
+            value::property_new(
+                ssl_method(maximum_version_get, 1, "maximum_version"),
+                ssl_method(maximum_version_set, 2, "maximum_version"),
                 NONE,
             ),
         ),
@@ -6319,6 +6420,10 @@ fn ssl_context(args: &[i64]) -> i64 {
         value::bool_value(protocol == PROTOCOL_TLS_SERVER),
     );
     set_context_attr(context, "_protocol", encode_int(protocol));
+    // CPython's `_ssl._SSLContext` starts every protocol with `TLSv1_2` as the
+    // minimum and `MAXIMUM_SUPPORTED` as the maximum accepted version.
+    set_context_attr(context, "_minimum_version", encode_int(0x303));
+    set_context_attr(context, "_maximum_version", encode_int(-1));
     context
 }
 
@@ -6678,8 +6783,9 @@ fn ssl_exception_class(name: &'static str) -> i64 {
             value::class_new(name.to_string(), exc::exception_class(OS_ERROR), Vec::new())
         }
         "SSLCertVerificationError" | "CertificateError" => {
+            // CPython: `SSLCertVerificationError(SSLError, ValueError)`.
             let bases = vec![
-                exc::exception_class(OS_ERROR),
+                ssl_exception_class("SSLError"),
                 exc::exception_class(VALUE_ERROR),
             ];
             value::class_new_multi(
@@ -7201,6 +7307,82 @@ extern "C" fn wrap_bio_entry(_argv: *const i64) -> i64 {
     ssl_error("wrap_bio() is not supported: this runtime implements TLS on connected sockets")
 }
 
+/// `SSLContext.set_ciphers(cipherlist)`: rustls configures a fixed modern
+/// suite, so a recognised OpenSSL cipher list is accepted and an unknown one
+/// raises `SSLError`, matching the observable CPython outcome.
+fn context_set_ciphers(args: &[i64]) -> i64 {
+    let Some(text) = args.get(1).and_then(|value| value::as_str(*value)) else {
+        return type_error("set_ciphers() argument must be str");
+    };
+    let recognised = ["AES", "CHACHA", "TLS_", "HIGH", "DEFAULT", "ALL", "!aNULL"]
+        .iter()
+        .any(|token| text.contains(token));
+    if recognised && !text.trim().is_empty() {
+        NONE
+    } else {
+        ssl_error("No cipher can be selected.")
+    }
+}
+
+/// `ssl.get_default_verify_paths()`: the CA bundle search locations CPython
+/// reports as a named tuple. Hydro's TLS stack uses the bundled Mozilla roots,
+/// so the values are empty; the tuple shape (`_fields`) is what callers
+/// inspect.
+fn ssl_default_verify_paths() -> i64 {
+    const KEY: &str = "ssl.DefaultVerifyPaths.class";
+    let class = match globals::registry_get(KEY) {
+        Some(class) => class,
+        None => {
+            let class = value::class_new("DefaultVerifyPaths".to_string(), NONE, Vec::new());
+            crate::heap::add_thread_root(class);
+            globals::registry_set(KEY, class);
+            class
+        }
+    };
+    const NAMES: [&str; 6] = [
+        "cafile",
+        "capath",
+        "openssl_cafile_env",
+        "openssl_cafile",
+        "openssl_capath_env",
+        "openssl_capath",
+    ];
+    let instance = value::instance_new(class);
+    let roots = crate::heap::root_values(std::slice::from_ref(&instance));
+    let fields: Vec<i64> = NAMES
+        .iter()
+        .map(|name| value::str_alloc((*name).to_string()))
+        .collect();
+    let fields = value::tuple_new(fields);
+    value::instance_setattr(instance, "_fields".to_string(), fields);
+    for name in NAMES {
+        value::instance_setattr(instance, name.to_string(), NONE);
+    }
+    crate::heap::release_roots(roots);
+    instance
+}
+
+/// `ssl.RAND_bytes(n)`: `n` random bytes from the OS entropy source.
+fn ssl_rand_bytes(args: &[i64]) -> i64 {
+    let Some(count) = args.first().and_then(|value| value::as_integer(*value)) else {
+        return type_error("RAND_bytes() argument must be an integer");
+    };
+    let Ok(count) = usize::try_from(count) else {
+        return value_error("num must be positive");
+    };
+    use std::io::Read;
+    let mut bytes = vec![0u8; count];
+    match std::fs::File::open("/dev/urandom") {
+        Ok(mut file) => {
+            if file.read_exact(&mut bytes).is_err() {
+                return os_error("RAND_bytes: cannot read the random source");
+            }
+            value::bytes_new(bytes)
+        }
+        Err(error) => io_error(error),
+    }
+}
+
 /// Module-level `ssl` dispatch.
 pub(crate) fn ssl_call(function: &str, args: &[i64]) -> i64 {
     match function {
@@ -7216,6 +7398,9 @@ pub(crate) fn ssl_call(function: &str, args: &[i64]) -> i64 {
         }
         "_ssl_context_load_verify_locations" => context_load_verify_locations(args),
         "_ssl_context_load_cert_chain" => context_load_cert_chain(args),
+        "_ssl_context_set_ciphers" => context_set_ciphers(args),
+        "get_default_verify_paths" => ssl_default_verify_paths(),
+        "RAND_bytes" => ssl_rand_bytes(args),
         _ => exc::raise_with_message(
             ATTRIBUTE_ERROR,
             &format!("module 'ssl' has no attribute '{function}'"),
@@ -7339,6 +7524,7 @@ pub(crate) fn ssl_constant(name: &str) -> i64 {
         "OP_NO_SSLv2" => encode_int(0),
         "OP_NO_SSLv3" => encode_int(0x02000000),
         "OP_NO_TLSv1" => encode_int(0x04000000),
+        "ALERT_DESCRIPTION_HANDSHAKE_FAILURE" => encode_int(40),
         "OP_NO_TLSv1_1" => encode_int(0x10000000),
         "OP_NO_TLSv1_2" => encode_int(0x08000000),
         "OP_NO_TLSv1_3" => encode_int(0x20000000),
@@ -7350,7 +7536,7 @@ pub(crate) fn ssl_constant(name: &str) -> i64 {
             encode_int(0),
             encode_int(0),
         ]),
-        "OPENSSL_VERSION_NUMBER" => encode_int(0),
+        "OPENSSL_VERSION_NUMBER" => encode_int(0x3000_0000),
         "_OPENSSL_API_VERSION" => value::tuple_new(vec![
             encode_int(0),
             encode_int(0),

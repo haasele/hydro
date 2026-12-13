@@ -168,9 +168,11 @@ pub(crate) fn reader_item(obj: i64) -> Option<i64> {
     let index = state.index.fetch_add(1, Ordering::Relaxed);
     let row = state.rows.get(index).cloned()?;
     let header = state.header.clone();
+    let restkey = state.restkey.clone();
+    let restval = state.restval.clone();
     Some(match header {
         None => list_from_fields(&row),
-        Some(header) => dict_from_row(&header, &row),
+        Some(header) => dict_from_row(&header, &row, restkey.as_deref(), restval.as_deref()),
     })
 }
 
@@ -190,16 +192,42 @@ fn list_from_fields(fields: &[String]) -> i64 {
 
 /// Builds a dict in header order. Missing fields are empty strings; extra
 /// fields are ignored.
-fn dict_from_row(header: &[String], row: &[String]) -> i64 {
+fn dict_from_row(
+    header: &[String],
+    row: &[String],
+    restkey: Option<&str>,
+    restval: Option<&str>,
+) -> i64 {
     let dict = value::dict_new(Vec::new());
     for (position, name) in header.iter().enumerate() {
         let key = value::str_alloc(name.clone());
-        let text = row.get(position).cloned().unwrap_or_default();
-        let item = value::str_alloc(text);
+        // `restval` fills an absent trailing column; its CPython default is
+        // `None` (no `restval=` argument).
+        let item = match row.get(position) {
+            Some(text) => value::str_alloc(text.clone()),
+            None => match restval {
+                Some(text) => value::str_alloc(text.to_string()),
+                None => NONE,
+            },
+        };
         container::dict_set(dict, key, item);
         if exc::pending() {
             return NONE;
         }
+    }
+    // Surplus columns are collected under `restkey` (CPython's default is the
+    // `None` key).
+    if row.len() > header.len() {
+        let key = match restkey {
+            Some(name) => value::str_alloc(name.to_string()),
+            None => NONE,
+        };
+        let extras: Vec<i64> = row[header.len()..]
+            .iter()
+            .map(|text| value::str_alloc(text.clone()))
+            .collect();
+        let list = value::list_new(extras);
+        container::dict_set(dict, key, list);
     }
     dict
 }

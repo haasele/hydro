@@ -17,6 +17,26 @@ pub static SHUTIL: ModuleSpec = ModuleSpec {
         kw("copyfileobj", 2, 3, Type::None, &["fsrc", "fdst", "length"]),
         kw("copy", 2, 2, Type::Str, &["src", "dst"]),
         kw("copy2", 2, 2, Type::Str, &["src", "dst"]),
+        // `copytree(src, dst, symlinks=False, ignore=None, copy_function=copy2,
+        // ignore_dangling_symlinks=False, dirs_exist_ok=False)`.
+        kw(
+            "copytree",
+            2,
+            7,
+            Type::Str,
+            &[
+                "src",
+                "dst",
+                "symlinks",
+                "ignore",
+                "copy_function",
+                "ignore_dangling_symlinks",
+                "dirs_exist_ok",
+            ],
+        ),
+        // `ignore_patterns(*patterns)` returns a callable `(dir, names) -> set`.
+        kw("ignore_patterns", 0, 128, Type::Any, &[]),
+        kw("ignore_patterns_filter", 3, 3, Type::Any, &[]),
         kw("rmtree", 1, 2, Type::None, &["path", "ignore_errors"]),
         kw("move", 2, 2, Type::Str, &["src", "dst"]),
         f("copymode", 2, 2, Type::None),

@@ -370,12 +370,21 @@ fn warn(args: &[i64]) -> i64 {
     if stacklevel != NONE && int_arg(stacklevel).is_none() {
         return type_error("stacklevel must be an integer");
     }
-    // `None` and an omitted category both select `UserWarning`.
+    // `stacklevel` 1 (the default) attributes the warning to the statement
+    // that called `warn`; the runtime publishes that call site as the current
+    // file/line, so the recorded `filename`/`lineno` match CPython. Larger
+    // `stacklevel`s are not resolved (native module code has no Python frame).
+    let (mut filename, line, _) = exc::current_location();
+    // No published Python frame (for example when `warn` is driven directly
+    // through the ABI): CPython reports the location as `<unknown>`.
+    if filename.is_empty() {
+        filename = "<unknown>".to_string();
+    }
     emit(
         message,
         category_arg,
-        "<unknown>".to_string(),
-        0,
+        filename,
+        i64::from(line),
         String::new(),
         NONE,
         NONE,

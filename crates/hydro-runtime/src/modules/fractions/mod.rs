@@ -55,6 +55,15 @@ const NUMERATOR: &str = "Fraction.numerator";
 const DENOMINATOR: &str = "Fraction.denominator";
 const FROM_FLOAT: &str = "Fraction.from_float";
 const FROM_COPRIME: &str = "Fraction._from_coprime_ints";
+const FROM_DECIMAL: &str = "Fraction.from_decimal";
+const LIMIT_DENOMINATOR: &str = "Fraction.limit_denominator";
+const AS_INTEGER_RATIO: &str = "Fraction.as_integer_ratio";
+const IS_INTEGER: &str = "Fraction.is_integer";
+const FLOOR: &str = "Fraction.__floor__";
+const CEIL: &str = "Fraction.__ceil__";
+const TRUNC: &str = "Fraction.__trunc__";
+const ROUND: &str = "Fraction.__round__";
+const REDUCE: &str = "Fraction.__reduce__";
 
 /// Exact rational value.
 #[derive(Clone, Debug)]
@@ -185,6 +194,51 @@ fn fraction_class() -> i64 {
             native(FROM_COPRIME, 3),
             hydro_ir::MethodKind::Classmethod,
         ),
+        (
+            "from_decimal".to_string(),
+            native(FROM_DECIMAL, 2),
+            hydro_ir::MethodKind::Classmethod,
+        ),
+        (
+            "limit_denominator".to_string(),
+            native(LIMIT_DENOMINATOR, 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "as_integer_ratio".to_string(),
+            native(AS_INTEGER_RATIO, 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "is_integer".to_string(),
+            native(IS_INTEGER, 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "__floor__".to_string(),
+            native(FLOOR, 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "__ceil__".to_string(),
+            native(CEIL, 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "__trunc__".to_string(),
+            native(TRUNC, 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "__round__".to_string(),
+            native(ROUND, 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "__reduce__".to_string(),
+            native(REDUCE, 1),
+            hydro_ir::MethodKind::Normal,
+        ),
     ];
     let attrs = vec![
         (
@@ -197,6 +251,11 @@ fn fraction_class() -> i64 {
         ),
     ];
     let class = value::class_new_full("Fraction".to_string(), NONE, methods, attrs);
+    value::class_set_attr(
+        class,
+        "__module__".to_string(),
+        value::str_alloc("fractions".to_string()),
+    );
     globals::registry_set(CLASS_KEY, class);
     class
 }
@@ -378,14 +437,30 @@ fn fraction_init(args: &[i64]) -> i64 {
             (ratio.num, ratio.den)
         }
         3 => {
-            let numerator = match ratio_from_value(args[1]) {
-                Ok(ratio) => ratio,
-                Err(error) => return error,
+            // Both terms must be rational: CPython rejects a float or string
+            // operand here even though the one-argument form accepts them.
+            let numerator = match rational_argument(args[1]) {
+                Some(ratio) => ratio,
+                None => {
+                    return type_error(
+                        "both arguments should be Rational instances".to_string(),
+                    )
+                }
             };
-            let denominator = match ratio_from_value(args[2]) {
-                Ok(ratio) => ratio,
-                Err(error) => return error,
+            let denominator = match rational_argument(args[2]) {
+                Some(ratio) => ratio,
+                None => {
+                    return type_error(
+                        "both arguments should be Rational instances".to_string(),
+                    )
+                }
             };
+            if denominator.num.sign() == Sign::NoSign {
+                return exc::raise_with_message(
+                    ZERO_DIVISION_ERROR,
+                    &format!("Fraction({}, {})", args_text(args[1]), args_text(args[2])),
+                );
+            }
             let ratio = match Ratio::new(
                 numerator.num * denominator.den,
                 numerator.den * denominator.num,
@@ -410,6 +485,24 @@ fn fraction_init(args: &[i64]) -> i64 {
     value::instance_setattr(this, "_f_den".to_string(), den);
     crate::heap::release_roots(roots);
     NONE
+}
+
+/// A `Fraction` constructor term: an integer or another `Fraction`.
+fn rational_argument(v: i64) -> Option<Ratio> {
+    to_bigint(v)
+        .map(Ratio::from_integer)
+        .or_else(|| read_ratio(v))
+}
+
+/// The CPython spelling of a constructor term in an error message.
+fn args_text(v: i64) -> String {
+    if let Some(n) = to_bigint(v) {
+        return n.to_string();
+    }
+    match read_ratio(v) {
+        Some(ratio) => render_ratio(&ratio, false),
+        None => value::type_name_of(v).to_string(),
+    }
 }
 
 fn from_float(args: &[i64]) -> i64 {
@@ -443,6 +536,222 @@ fn from_coprime(args: &[i64]) -> i64 {
     value::instance_setattr(instance, "_f_den".to_string(), args[2]);
     crate::heap::release_roots(roots);
     instance
+}
+
+/// `Fraction.from_decimal(dec)`: the exact rational value of a `Decimal`.
+fn from_decimal(args: &[i64]) -> i64 {
+    let class = args[0];
+    match other_operand(args[1]) {
+        Other::Rational(ratio) => fraction_from_ratio(class, ratio),
+        Other::Nan | Other::Infinite(_) => {
+            exc::raise_with_message(VALUE_ERROR, "cannot convert Infinity or NaN to Fraction")
+        }
+        _ => type_error(format!(
+            "from_decimal() argument must be a Decimal, not {}",
+            value::type_name_of(args[1])
+        )),
+    }
+}
+
+fn as_integer_ratio(args: &[i64]) -> i64 {
+    let Some(ratio) = read_ratio(args[0]) else {
+        return type_error("Fraction.as_integer_ratio received a non-fraction".to_string());
+    };
+    let num = encode(ratio.num);
+    let den = encode(ratio.den);
+    let roots = crate::heap::root_values(&[num, den]);
+    let result = value::tuple_new(vec![num, den]);
+    crate::heap::release_roots(roots);
+    result
+}
+
+fn is_integer(args: &[i64]) -> i64 {
+    match read_ratio(args[0]) {
+        Some(ratio) => value::bool_value(ratio.den == BigInt::from(1)),
+        None => value::FALSE,
+    }
+}
+
+/// Floor division of the rational towards negative infinity.
+fn floor_ratio(ratio: &Ratio) -> BigInt {
+    let mut quotient = &ratio.num / &ratio.den;
+    let remainder = &ratio.num % &ratio.den;
+    if remainder.sign() != Sign::NoSign && ratio.num.sign() == Sign::Minus {
+        quotient -= 1;
+    }
+    quotient
+}
+
+fn floor_value(args: &[i64]) -> i64 {
+    match read_ratio(args[0]) {
+        Some(ratio) => encode(floor_ratio(&ratio)),
+        None => type_error("Fraction.__floor__ received a non-fraction".to_string()),
+    }
+}
+
+fn ceil_value(args: &[i64]) -> i64 {
+    match read_ratio(args[0]) {
+        Some(ratio) => {
+            let mut quotient = &ratio.num / &ratio.den;
+            let remainder = &ratio.num % &ratio.den;
+            if remainder.sign() != Sign::NoSign && ratio.num.sign() != Sign::Minus {
+                quotient += 1;
+            }
+            encode(quotient)
+        }
+        None => type_error("Fraction.__ceil__ received a non-fraction".to_string()),
+    }
+}
+
+fn trunc_value(args: &[i64]) -> i64 {
+    match read_ratio(args[0]) {
+        Some(ratio) => encode(ratio.num / ratio.den),
+        None => type_error("Fraction.__trunc__ received a non-fraction".to_string()),
+    }
+}
+
+/// Round a rational to the nearest integer with ties to even.
+fn round_ratio_to_integer(ratio: &Ratio) -> BigInt {
+    let negative = ratio.num.sign() == Sign::Minus;
+    let absolute = BigInt::from_biguint(Sign::Plus, ratio.num.magnitude().clone());
+    let mut quotient = &absolute / &ratio.den;
+    let remainder = &absolute % &ratio.den;
+    let twice = &remainder * BigInt::from(2);
+    match twice.cmp(&ratio.den) {
+        std::cmp::Ordering::Greater => quotient += 1,
+        std::cmp::Ordering::Equal => {
+            if (&quotient % BigInt::from(2)) != BigInt::from(0) {
+                quotient += 1;
+            }
+        }
+        std::cmp::Ordering::Less => {}
+    }
+    if negative {
+        -quotient
+    } else {
+        quotient
+    }
+}
+
+fn round_value(args: &[i64]) -> i64 {
+    let Some(ratio) = read_ratio(args[0]) else {
+        return type_error("Fraction.__round__ received a non-fraction".to_string());
+    };
+    match args.get(1).copied() {
+        None | Some(NONE) => encode(round_ratio_to_integer(&ratio)),
+        Some(ndigits) => {
+            let Some(digits) = value::as_integer(ndigits) else {
+                return type_error(format!(
+                    "ndigits must be an integer, not {}",
+                    value::type_name(ndigits)
+                ));
+            };
+            // Rounding to a power of ten: scale by 10**digits, round, unscale.
+            let scale = BigInt::from(10).pow(digits.unsigned_abs().min(10_000) as u32);
+            let scaled = if digits >= 0 {
+                Ratio::new(&ratio.num * &scale, ratio.den.clone())
+            } else {
+                Ratio::new(ratio.num.clone(), &ratio.den * &scale)
+            };
+            let Ok(scaled) = scaled else {
+                return type_error("Fraction.__round__ received a non-fraction".to_string());
+            };
+            let rounded = round_ratio_to_integer(&scaled);
+            let result = if digits >= 0 {
+                Ratio::new(rounded, scale)
+            } else {
+                Ratio::new(&rounded * &scale, BigInt::from(1))
+            };
+            match result {
+                Ok(result) => build(result),
+                Err(err) => err,
+            }
+        }
+    }
+}
+
+/// `limit_denominator(max_denominator=1000000)`: the closest rational whose
+/// denominator is at most the bound, following CPython's continued-fraction
+/// algorithm.
+fn limit_denominator(args: &[i64]) -> i64 {
+    let Some(ratio) = read_ratio(args[0]) else {
+        return type_error("Fraction.limit_denominator received a non-fraction".to_string());
+    };
+    let max_denominator = match args.get(1).copied() {
+        None | Some(NONE) => BigInt::from(1_000_000),
+        Some(value) => match to_bigint(value) {
+            Some(value) => value,
+            None => {
+                return type_error(format!(
+                    "max_denominator must be an integer, not {}",
+                    value::type_name(value)
+                ))
+            }
+        },
+    };
+    if max_denominator < BigInt::from(1) {
+        return exc::raise_with_message(VALUE_ERROR, "max_denominator should be at least 1");
+    }
+    if ratio.den <= max_denominator {
+        return build(ratio);
+    }
+    let one = BigInt::from(1);
+    let (mut p0, mut q0) = (BigInt::from(0), one.clone());
+    let (mut p1, mut q1) = (one.clone(), BigInt::from(0));
+    let (mut n, mut d) = (ratio.num.clone(), ratio.den.clone());
+    while d.sign() != Sign::NoSign {
+        let a = &n / &d;
+        let q2 = &q0 + &a * &q1;
+        if q2 > max_denominator {
+            break;
+        }
+        let p2 = &p0 + &a * &p1;
+        p0 = p1.clone();
+        q0 = q1.clone();
+        p1 = p2;
+        q1 = q2;
+        let remainder = &n - &a * &d;
+        n = d.clone();
+        d = remainder;
+    }
+    let k = (&max_denominator - &q0) / &q1;
+    let bound1_num = &p0 + &k * &p1;
+    let bound1_den = &q0 + &k * &q1;
+    let bound2 = Ratio {
+        num: p1.clone(),
+        den: q1.clone(),
+    };
+    let bound1 = match Ratio::new(bound1_num, bound1_den) {
+        Ok(ratio) => ratio,
+        Err(err) => return err,
+    };
+    let target = Ratio {
+        num: ratio.num,
+        den: ratio.den,
+    };
+    let distance = |a: &Ratio, b: &Ratio| {
+        let num = &a.num * &b.den - &b.num * &a.den;
+        num.magnitude().clone()
+    };
+    if distance(&bound2, &target) <= distance(&bound1, &target) {
+        build(bound2)
+    } else {
+        build(bound1)
+    }
+}
+
+fn reduce_value(args: &[i64]) -> i64 {
+    let Some(ratio) = read_ratio(args[0]) else {
+        return type_error("Fraction.__reduce__ received a non-fraction".to_string());
+    };
+    let class = value::instance_class_value(args[0]).unwrap_or(NONE);
+    let num = encode(ratio.num);
+    let den = encode(ratio.den);
+    let roots = crate::heap::root_values(&[class, num, den]);
+    let pair = value::tuple_new(vec![num, den]);
+    let result = value::tuple_new(vec![class, pair]);
+    crate::heap::release_roots(roots);
+    result
 }
 
 // -------------------------------------------------------------------------
@@ -705,15 +1014,15 @@ fn absolute(args: &[i64]) -> i64 {
 }
 
 fn render_ratio(ratio: &Ratio, nested: bool) -> String {
+    if nested {
+        // `repr(Fraction)` spells both terms; the integer form still carries
+        // its denominator (`Fraction(2, 1)`).
+        return format!("Fraction({}, {})", ratio.num, ratio.den);
+    }
     if ratio.den == BigInt::from(1) {
         return ratio.num.to_string();
     }
-    let body = format!("{}/{}", ratio.num, ratio.den);
-    if nested {
-        format!("Fraction({body})")
-    } else {
-        body
-    }
+    format!("{}/{}", ratio.num, ratio.den)
 }
 
 fn repr_args(args: &[i64]) -> i64 {
@@ -918,6 +1227,15 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         DENOMINATOR => denominator(args),
         FROM_FLOAT => from_float(args),
         FROM_COPRIME => from_coprime(args),
+        FROM_DECIMAL => from_decimal(args),
+        AS_INTEGER_RATIO => as_integer_ratio(args),
+        IS_INTEGER => is_integer(args),
+        FLOOR => floor_value(args),
+        CEIL => ceil_value(args),
+        TRUNC => trunc_value(args),
+        ROUND => round_value(args),
+        LIMIT_DENOMINATOR => limit_denominator(args),
+        REDUCE => reduce_value(args),
         _ => exc::raise_with_message(
             exc::ATTRIBUTE_ERROR,
             &format!("module 'fractions' has no attribute '{function}'"),
@@ -968,6 +1286,15 @@ static SPECS: &[(&str, hydro_ir::stdlib::FunctionSpec)] = &[
     (DENOMINATOR, spec(DENOMINATOR, 1, 1)),
     (FROM_FLOAT, spec(FROM_FLOAT, 2, 2)),
     (FROM_COPRIME, spec(FROM_COPRIME, 3, 3)),
+    (FROM_DECIMAL, spec(FROM_DECIMAL, 2, 2)),
+    (LIMIT_DENOMINATOR, spec(LIMIT_DENOMINATOR, 1, 2)),
+    (AS_INTEGER_RATIO, spec(AS_INTEGER_RATIO, 1, 1)),
+    (IS_INTEGER, spec(IS_INTEGER, 1, 1)),
+    (FLOOR, spec(FLOOR, 1, 1)),
+    (CEIL, spec(CEIL, 1, 1)),
+    (TRUNC, spec(TRUNC, 1, 1)),
+    (ROUND, spec(ROUND, 1, 2)),
+    (REDUCE, spec(REDUCE, 1, 1)),
 ];
 
 const fn spec(

@@ -938,29 +938,30 @@ impl CompiledStr {
         F: FnMut(&Regex, &regex::Captures<'t>) -> bool,
     {
         let mut at = 0usize;
-        let mut last_match_end: Option<usize> = None;
         while let Some((regex, captures)) = self.first(text, at) {
             let Some(whole) = captures.get(0) else {
                 break;
             };
             let (start, end) = (whole.start(), whole.end());
-            // An empty match at the previous match's end overlaps it; the
-            // regex crate's iterators discard it and advance one character.
-            if start == end && Some(end) == last_match_end {
-                if at >= text.len() {
-                    break;
-                }
-                at = match text[at..].chars().next() {
-                    Some(ch) => at + ch.len_utf8(),
-                    None => break,
-                };
-                continue;
-            }
             if !visit(regex, &captures) {
                 break;
             }
-            last_match_end = Some(end);
-            at = end;
+            // CPython's `finditer`/`findall` visits an empty match at every
+            // position, including one right after a non-empty match and one at
+            // the end of the subject. After an empty match, advance one
+            // character so the scan terminates; a non-empty match continues
+            // from its end.
+            if start == end {
+                if end >= text.len() {
+                    break;
+                }
+                at = match text[end..].chars().next() {
+                    Some(ch) => end + ch.len_utf8(),
+                    None => break,
+                };
+            } else {
+                at = end;
+            }
         }
     }
 }
@@ -999,24 +1000,22 @@ impl CompiledBytes {
         F: FnMut(&regex_bytes::Regex, &regex_bytes::Captures<'t>) -> bool,
     {
         let mut at = 0usize;
-        let mut last_match_end: Option<usize> = None;
         while let Some((regex, captures)) = self.first(text, at) {
             let Some(whole) = captures.get(0) else {
                 break;
             };
             let (start, end) = (whole.start(), whole.end());
-            if start == end && Some(end) == last_match_end {
-                if at >= text.len() {
-                    break;
-                }
-                at += 1;
-                continue;
-            }
             if !visit(regex, &captures) {
                 break;
             }
-            last_match_end = Some(end);
-            at = end;
+            if start == end {
+                if end >= text.len() {
+                    break;
+                }
+                at = end + 1;
+            } else {
+                at = end;
+            }
         }
     }
 }

@@ -188,10 +188,20 @@ fn date_constructor_validates_and_exposes_attributes() {
     for (year, month, day, expected) in [
         (0, 1, 1, "year 0 is out of range"),
         (10_000, 1, 1, "year 10000 is out of range"),
-        (2023, 0, 1, "month must be in 1..12"),
-        (2023, 13, 1, "month must be in 1..12"),
-        (2023, 2, 29, "day is out of range for month"),
-        (2023, 4, 31, "day is out of range for month"),
+        (2023, 0, 1, "month must be in 1..12, not 0"),
+        (2023, 13, 1, "month must be in 1..12, not 13"),
+        (
+            2023,
+            2,
+            29,
+            "day 29 must be in range 1..28 for month 2 in year 2023",
+        ),
+        (
+            2023,
+            4,
+            31,
+            "day 31 must be in range 1..30 for month 4 in year 2023",
+        ),
     ] {
         exc::init();
         instantiate(date_class(), &[int(year), int(month), int(day)]);

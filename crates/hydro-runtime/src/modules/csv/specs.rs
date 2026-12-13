@@ -19,6 +19,10 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         "Sniffer.sniff",
         native_dynamic_member("Sniffer.sniff", 2, 3, &["self", "sample", "delimiters"]),
     ),
+    (
+        "Sniffer.has_header",
+        native_keyword_member("Sniffer.has_header", 2, 2, &["self", "sample"]),
+    ),
     // `writer.writerow(row)` / `DictWriter.writerow(rowdict)`.
     (
         "writer.writerow",

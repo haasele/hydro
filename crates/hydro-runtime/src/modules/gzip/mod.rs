@@ -285,7 +285,10 @@ fn gzip_file_class() -> i64 {
         "GzipFile".to_string(),
         NONE,
         methods,
-        Vec::new(),
+        vec![(
+            "mtime".to_string(),
+            value::property_new(method("GzipFile.mtime", 1), NONE, NONE),
+        )],
     );
     globals::registry_set(GZIP_FILE_CLASS, class);
     class
@@ -1004,6 +1007,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "GzipFile.readable" => readable_method(args),
         "GzipFile.writable" => writable_method(args),
         "GzipFile.seekable" => value::bool_value(true),
+        "GzipFile.mtime" => value::instance_attr(args[0], "mtime").unwrap_or(NONE),
         "GzipFile.__enter__" => enter_method(args),
         "GzipFile.__exit__" => exit_method(args),
         "GzipFile.__repr__" => repr_method(args),

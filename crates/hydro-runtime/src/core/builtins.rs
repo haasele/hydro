@@ -505,6 +505,32 @@ pub(crate) fn len(v: i64) -> i64 {
             );
         }
     }
+    // A class object is an instance of its metaclass: `len(SomeEnum)` resolves
+    // `EnumMeta.__len__`, not a class-body `__len__` (which describes instances).
+    if value::as_class(v).is_some() {
+        let metaclass = value::class_metaclass(v);
+        if metaclass != NONE {
+            if let Some(value::ClassEntry::Method(MethodKind::Normal, function)) =
+                value::class_lookup(metaclass, "__len__")
+            {
+                let arguments = [v];
+                let result = call(function, 1, arguments.as_ptr());
+                if exc::pending() {
+                    return NONE;
+                }
+                if value::as_integer(result).is_some() {
+                    return result;
+                }
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "'__len__' should return an integer, not {}",
+                        value::type_name(result)
+                    ),
+                );
+            }
+        }
+    }
     exc::raise_with_message(
         TYPE_ERROR,
         &format!("object of type '{}' has no len()", value::type_name(v)),
@@ -6087,6 +6113,18 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
         };
         return slice_new(args);
     }
+    // `ssl.SSLContext(...)` is a class value (so its classattributes resolve),
+    // but calling it must build a context instance, exactly like CPython's
+    // `_ssl._SSLContext`.
+    if native_name == Some("SSLContext") && crate::modules::socket::ssl_context_class() == class {
+        let args: &[i64] = if argc == 0 {
+            &[]
+        } else {
+            // SAFETY: argc > 0 implies a non-null, readable buffer.
+            unsafe { std::slice::from_raw_parts(argv, argc) }
+        };
+        return crate::modules::socket::ssl_call("SSLContext", args);
+    }
     // `builtins.frozendict` is a cached native class whose constructor builds
     // an immutable mapping instance instead of allocating a blank instance.
     if native_name == Some("frozendict")
@@ -10239,6 +10277,18 @@ pub(crate) fn round_value(value: i64, ndigits: i64) -> i64 {
     }
     if let Some(f) = value::as_float(value) {
         return round_float(f, digits);
+    }
+    // A type that defines `__round__` (for example `fractions.Fraction`)
+    // supplies both the value and the `ndigits` policy. The method receives
+    // `ndigits=None` when the caller omitted it.
+    if value::as_instance(value).is_some() {
+        let mut arguments = vec![value];
+        if let Some(digits) = digits {
+            arguments.push(ops::int_result(digits));
+        }
+        if let Some(result) = ops::instance_method_call(value, "__round__", &arguments) {
+            return result;
+        }
     }
     exc::raise_with_message(
         TYPE_ERROR,

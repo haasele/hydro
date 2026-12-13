@@ -2223,21 +2223,49 @@ fn signature_from_param_meta(function: i64, skip_first: bool) -> i64 {
     let parameters = value::dict_new(Vec::new());
     let mut guard = Roots::new();
     guard.keep(&[parameters, function]);
+    // Parameter and return annotations live in the function's
+    // `__annotations__` mapping; snapshot them so the loop can allocate.
+    let annotations: Vec<(String, i64)> = value::function_annotations(function)
+        .and_then(value::as_dict)
+        .map(|pairs| {
+            pairs
+                .iter()
+                .filter_map(|(key, item)| {
+                    value::as_str(*key).map(|name| (name.to_string(), *item))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let annotation = |name: &str| {
+        annotations
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, item)| *item)
+            .unwrap_or_else(empty_class)
+    };
     for (index, meta) in value::function_signature(function).iter().enumerate() {
         if skip_first && index == 0 {
             continue;
         }
-        let default = meta.default.unwrap_or_else(empty_class);
+        // CPython's `*args`/`**kwargs` parameters have `Parameter.empty` as
+        // their default; the frontend stores the empty tuple/dict the binder
+        // would use, but `inspect.signature` must render the bare `*args` and
+        // `**kwargs` spellings.
+        let default = if matches!(meta.kind, ParamKind::VarArg | ParamKind::KwArg) {
+            empty_class()
+        } else {
+            meta.default.unwrap_or_else(empty_class)
+        };
         let parameter = make_parameter(
             &meta.name,
             kind_index_for(meta.kind),
             default,
-            empty_class(),
+            annotation(&meta.name),
         );
         guard.keep(&[parameter]);
         dict_insert_name(parameters, &meta.name, parameter);
     }
-    new_signature(parameters, empty_class())
+    new_signature(parameters, annotation("return"))
 }
 
 fn native_spec_of(module: &str, name: &str) -> Option<&'static hydro_ir::stdlib::FunctionSpec> {

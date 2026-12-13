@@ -823,6 +823,19 @@ fn cursor_class() -> i64 {
     build_class(CURSOR_KEY, "Cursor", &SPECS)
 }
 
+/// Cached `sqlite3.Row` class: a mapping-like row produced by
+/// `row_factory = sqlite3.Row`.
+fn row_class() -> i64 {
+    const SPECS: [(&str, &str, usize); 5] = [
+        ("__init__", "sqlite3.Row.__init__", 3),
+        ("__getitem__", "sqlite3.Row.__getitem__", 2),
+        ("keys", "sqlite3.Row.keys", 1),
+        ("__iter__", "sqlite3.Row.__iter__", 1),
+        ("__len__", "sqlite3.Row.__len__", 1),
+    ];
+    build_class(ROW_KEY, "Row", &SPECS)
+}
+
 // -------------------------------------------------------------------------
 // Argument helpers
 // -------------------------------------------------------------------------
@@ -2353,6 +2366,133 @@ fn connect_entry(args: &[i64], keywords: Option<&[(String, i64)]>) -> i64 {
     }
 }
 
+/// `sqlite3.Row(cursor, row)`: snapshot the cursor's column names and the
+/// fetched values.
+fn row_init(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return type_error("Row.__init__() missing receiver");
+    };
+    let cursor = args.get(1).copied().unwrap_or(NONE);
+    let source = args.get(2).copied().unwrap_or(NONE);
+    let description = value::instance_attr(cursor, "description").unwrap_or(NONE);
+    let mut keys: Vec<i64> = Vec::new();
+    if let Some(entries) = value::as_tuple(description).or_else(|| value::as_list(description)) {
+        for entry in entries {
+            let fields = value::as_tuple(*entry).or_else(|| value::as_list(*entry));
+            if let Some(name) = fields
+                .and_then(|fields| fields.first())
+                .and_then(|name| value::as_str(*name))
+            {
+                keys.push(value::str_alloc(name.to_string()));
+            }
+        }
+    }
+    let values: Vec<i64> = value::as_list(source)
+        .or_else(|| value::as_tuple(source))
+        .map(|values| values.to_vec())
+        .unwrap_or_default();
+    let key_roots = heap::root_values(&keys);
+    let key_list = value::list_new(keys);
+    heap::release_roots(key_roots);
+    let key_list_roots = heap::root_values(std::slice::from_ref(&key_list));
+    let value_roots = heap::root_values(&values);
+    let value_list = value::list_new(values);
+    heap::release_roots(value_roots);
+    value::instance_setattr(instance, "_keys".to_string(), key_list);
+    value::instance_setattr(instance, "_values".to_string(), value_list);
+    heap::release_roots(key_list_roots);
+    NONE
+}
+
+/// `Row(cursor, row)` called directly: build the instance and initialise it.
+fn row_construct(args: &[i64]) -> i64 {
+    let instance = value::instance_new(row_class());
+    let roots = heap::root_values(std::slice::from_ref(&instance));
+    let init_args = [
+        instance,
+        args.first().copied().unwrap_or(NONE),
+        args.get(1).copied().unwrap_or(NONE),
+    ];
+    let result = row_init(&init_args);
+    heap::release_roots(roots);
+    if exc::pending() {
+        result
+    } else {
+        instance
+    }
+}
+
+fn row_values(instance: i64) -> Vec<i64> {
+    value::instance_attr(instance, "_values")
+        .and_then(|values| value::as_list(values).or_else(|| value::as_tuple(values)))
+        .map(|values| values.to_vec())
+        .unwrap_or_default()
+}
+
+/// `row[key]`: a column name indexes by name, an integer by position.
+fn row_getitem(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return type_error("Row.__getitem__() missing receiver");
+    };
+    let Some(&key) = args.get(1) else {
+        return type_error("Row.__getitem__() missing key");
+    };
+    let values = row_values(instance);
+    let index = if let Some(name) = value::as_str(key) {
+        let keys = value::instance_attr(instance, "_keys")
+            .and_then(|keys| value::as_list(keys).or_else(|| value::as_tuple(keys)));
+        keys.and_then(|keys| {
+            keys.iter()
+                .position(|candidate| value::as_str(*candidate) == Some(name))
+        })
+    } else if let Some(index) = value::as_integer(key) {
+        let len = values.len() as i64;
+        let normalized = if index < 0 { len + index } else { index };
+        (normalized >= 0 && normalized < len).then_some(normalized as usize)
+    } else {
+        return type_error(&format!(
+            "row indices must be integers or strings, not {}",
+            value::type_name(key)
+        ));
+    };
+    match index.and_then(|index| values.get(index).copied()) {
+        Some(item) => item,
+        None => exc::raise_with_message(exc::INDEX_ERROR, "No item with that key"),
+    }
+}
+
+fn row_keys(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return type_error("Row.keys() missing receiver");
+    };
+    let keys = value::instance_attr(instance, "_keys")
+        .and_then(|keys| value::as_list(keys).or_else(|| value::as_tuple(keys)));
+    let items: Vec<i64> = keys.map(|keys| keys.to_vec()).unwrap_or_default();
+    let roots = heap::root_values(&items);
+    let list = value::list_new(items);
+    heap::release_roots(roots);
+    list
+}
+
+fn row_iter(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return type_error("Row.__iter__() missing receiver");
+    };
+    let values = row_values(instance);
+    let roots = heap::root_values(&values);
+    let list = value::list_new(values);
+    let result = crate::iter::iter_new(list);
+    heap::release_roots(roots);
+    result
+}
+
+fn row_len(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return type_error("Row.__len__() missing receiver");
+    };
+    ops::int_result(row_values(instance).len() as i64)
+}
+
 fn connection_cursor(args: &[i64]) -> i64 {
     let Some(&instance) = args.first() else {
         return type_error("cursor() missing connection receiver");
@@ -2863,6 +3003,7 @@ pub(crate) fn class_value(module: &str, name: &str) -> Option<i64> {
     match name {
         "Connection" => Some(connection_class()),
         "Cursor" => Some(cursor_class()),
+        "Row" => Some(row_class()),
         // `PrepareProtocol`: the legacy marker class `register_adapter`
         // accepts as its `proto` argument. `dbapi2` re-exports it from
         // `_sqlite3`, so the attribute must resolve to a real class.
@@ -2932,6 +3073,12 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "sqlite3.Cursor.close" => cursor_close(args),
         "sqlite3.Cursor.__iter__" => cursor_iter(args),
         "sqlite3.Cursor.__next__" => cursor_next(args),
+        "Row" => row_construct(args),
+        "sqlite3.Row.__init__" => row_init(args),
+        "sqlite3.Row.__getitem__" => row_getitem(args),
+        "sqlite3.Row.keys" => row_keys(args),
+        "sqlite3.Row.__iter__" => row_iter(args),
+        "sqlite3.Row.__len__" => row_len(args),
         _ => exc::raise_with_message(
             ATTRIBUTE_ERROR,
             &format!("module 'sqlite3' has no attribute '{function}'"),

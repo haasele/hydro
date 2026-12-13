@@ -364,7 +364,7 @@ class Element:
         Equivalent to attrib.keys()
 
         """
-        return self.attrib.keys()
+        return list(self.attrib.keys())
 
     def items(self):
         """Get element attributes as (name, value) pairs.
@@ -372,7 +372,7 @@ class Element:
         Equivalent to attrib.items().
 
         """
-        return self.attrib.items()
+        return list(self.attrib.items())
 
     def iter(self, tag=None):
         """Create tree iterator.

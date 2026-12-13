@@ -231,15 +231,19 @@ fn dict_reader_header_and_missing_extra_fields() {
     assert_str(hydro_subscript(first, text("name")), "Alice");
     assert_str(hydro_subscript(first, text("age")), "30");
 
-    // Missing trailing column: empty string, not None.
+    // A missing trailing column uses `restval`, whose default is None.
     let second = hydro_subscript(rows, hydro_int(1));
     assert_str(hydro_subscript(second, text("name")), "Bob");
-    assert_str(hydro_subscript(second, text("age")), "");
+    assert_eq!(hydro_subscript(second, text("age")), hydro_none());
 
-    // Extra columns are ignored.
+    // Surplus columns are collected under `restkey`, whose default is None.
     let third = hydro_subscript(rows, hydro_int(2));
     assert_str(hydro_subscript(third, text("age")), "40");
-    assert_int(hydro_len(third), 2);
+    assert_int(hydro_len(third), 3);
+    let extras = hydro_subscript(third, hydro_none());
+    assert_eq!(hydro_exc_pending(), 0);
+    assert_int(hydro_len(extras), 1);
+    assert_str(hydro_subscript(extras, hydro_int(0)), "extra");
     close(file);
 }
 
