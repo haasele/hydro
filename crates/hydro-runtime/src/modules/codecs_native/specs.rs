@@ -10,19 +10,19 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
     ),
     (
         "MultibyteCodec.encode",
-        native_member("MultibyteCodec.encode", 3, 3),
+        native_member("MultibyteCodec.encode", 2, 3),
     ),
     (
         "MultibyteCodec.decode",
-        native_member("MultibyteCodec.decode", 3, 3),
+        native_member("MultibyteCodec.decode", 2, 3),
     ),
     (
         "MultibyteIncrementalEncoder.__init__",
-        native_member("MultibyteIncrementalEncoder.__init__", 2, 2),
+        native_member("MultibyteIncrementalEncoder.__init__", 1, 2),
     ),
     (
         "MultibyteIncrementalEncoder.encode",
-        native_member("MultibyteIncrementalEncoder.encode", 3, 3),
+        native_member("MultibyteIncrementalEncoder.encode", 2, 3),
     ),
     (
         "MultibyteIncrementalEncoder.getstate",
@@ -38,11 +38,11 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
     ),
     (
         "MultibyteIncrementalDecoder.__init__",
-        native_member("MultibyteIncrementalDecoder.__init__", 2, 2),
+        native_member("MultibyteIncrementalDecoder.__init__", 1, 2),
     ),
     (
         "MultibyteIncrementalDecoder.decode",
-        native_member("MultibyteIncrementalDecoder.decode", 3, 3),
+        native_member("MultibyteIncrementalDecoder.decode", 2, 3),
     ),
     (
         "MultibyteIncrementalDecoder.getstate",
@@ -58,11 +58,11 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
     ),
     (
         "MultibyteStreamReader.__init__",
-        native_member("MultibyteStreamReader.__init__", 3, 3),
+        native_member("MultibyteStreamReader.__init__", 2, 3),
     ),
     (
         "MultibyteStreamWriter.__init__",
-        native_member("MultibyteStreamWriter.__init__", 3, 3),
+        native_member("MultibyteStreamWriter.__init__", 2, 3),
     ),
 ];
 

@@ -21,7 +21,16 @@ pub static MMAP: ModuleSpec = ModuleSpec {
                 "fileno", "length", "flags", "prot", "access", "offset", "trackfd", "tagname",
             ],
         ),
-        f("_mmap_init", 3, 9, Type::None),
+        kw(
+            "_mmap_init",
+            3,
+            9,
+            Type::None,
+            &[
+                "self", "fileno", "length", "flags", "prot", "access", "offset", "trackfd",
+                "tagname",
+            ],
+        ),
         f("_mmap_close", 1, 1, Type::None),
         f("_mmap_read", 1, 2, Type::Bytes),
         f("_mmap_read_byte", 1, 1, Type::Int),
@@ -56,5 +65,6 @@ pub static MMAP: ModuleSpec = ModuleSpec {
         c("MAP_ANONYMOUS", Type::Int),
         c("PROT_READ", Type::Int),
         c("PROT_WRITE", Type::Int),
+        c("error", Type::Any),
     ],
 };

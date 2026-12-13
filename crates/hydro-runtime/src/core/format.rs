@@ -1794,13 +1794,31 @@ fn percent_piece(
             })
         }
         'x' | 'X' | 'o' => {
-            let number = percent_index(arg, ty)?;
-            let magnitude = number.unsigned_abs();
-            let digits = match ty {
-                'x' => format!("{magnitude:x}"),
-                'X' => format!("{magnitude:X}"),
-                _ => format!("{magnitude:o}"),
-            };
+            let negative;
+            let digits;
+            if let Some(number) = value::as_bigint(arg) {
+                // Arbitrary-precision integers keep every digit in the
+                // requested radix, exactly like the `%d` branch above.
+                let radix = match ty {
+                    'x' | 'X' => 16,
+                    _ => 8,
+                };
+                let mut magnitude = number.magnitude().to_str_radix(radix);
+                if ty == 'X' {
+                    magnitude = magnitude.to_uppercase();
+                }
+                negative = number.sign() == num_bigint::Sign::Minus;
+                digits = magnitude;
+            } else {
+                let number = percent_index(arg, ty)?;
+                let magnitude = number.unsigned_abs();
+                digits = match ty {
+                    'x' => format!("{magnitude:x}"),
+                    'X' => format!("{magnitude:X}"),
+                    _ => format!("{magnitude:o}"),
+                };
+                negative = number.is_negative();
+            }
             let digits = match precision {
                 Some(precision) if digits.len() < precision => {
                     format!("{}{digits}", "0".repeat(precision - digits.len()))
@@ -1817,7 +1835,7 @@ fn percent_piece(
                 ""
             };
             Ok(Piece {
-                prefix: percent_prefix(number.is_negative(), flags, base_prefix),
+                prefix: percent_prefix(negative, flags, base_prefix),
                 body: digits,
                 suffix: String::new(),
                 numeric: true,
@@ -2330,6 +2348,33 @@ mod tests {
         assert_eq!(
             text(percent_format("%+d", negative_big)),
             "-123456789012345678901234567890"
+        );
+        // `%x`/`%X`/`%o` keep every digit too (they must not fall through to
+        // the machine-integer path, which rejects a BigInt).
+        assert_eq!(
+            text(percent_format("%x", big)),
+            "10000000000000000000000000"
+        );
+        assert_eq!(
+            text(percent_format("%X", big)),
+            "10000000000000000000000000"
+        );
+        assert_eq!(text(percent_format("%o", int(255))), "377");
+        let hex_big = value::bigint_new("1267650600228229401496703205376".parse().unwrap());
+        assert_eq!(
+            text(percent_format("%x", hex_big)),
+            "10000000000000000000000000"
+        );
+        assert_eq!(
+            text(percent_format(
+                "%#x",
+                value::bigint_new("255".parse().unwrap())
+            )),
+            "0xff"
+        );
+        assert_eq!(
+            text(percent_format("%x", negative_big)),
+            "-18ee90ff6c373e0ee4e3f0ad2"
         );
         assert_eq!(
             error_tag(percent_format("%s %s", tuple(&[string("a")]))),

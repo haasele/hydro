@@ -3906,8 +3906,30 @@ fn lookup(args: &[i64]) -> i64 {
         return exc::raise_with_message(VALUE_ERROR, "embedded null character");
     }
     if let Some(codec) = codec_for_name(name) {
+        // The multibyte codecs also have a pure-Python `encodings.*` module
+        // whose `getregentry()` supplies the incremental codec classes (backed
+        // by `_multibytecodec`). CPython's registry consults the search
+        // functions first, so `codecs.lookup('gb2312').incrementalencoder` is
+        // the Python class rather than `None`; the other built-in codecs keep
+        // the native entry (the single-byte `encodings` stream classes are
+        // markers here, so the native `CodecInfo` is the faithful one).
+        if matches!(codec, Codec::Multibyte { .. }) {
+            if let Some(info) = lookup_search_functions(name) {
+                return info;
+            }
+        }
         return codec_info(codec);
     }
+    if let Some(info) = lookup_search_functions(name) {
+        return info;
+    }
+    lookup_error_message(&format!("unknown encoding: {name}"))
+}
+
+/// Consults the registered codec search functions (normally only
+/// `encodings.search_function`), returning `None` when every one of them
+/// declines and the caller should fall back to `LookupError`.
+fn lookup_search_functions(name: &str) -> Option<i64> {
     ensure_encodings_registered();
     let search_functions: Vec<i64> = SEARCH_FUNCTIONS.with(|functions| functions.borrow().clone());
     // CPython passes the *normalized* name to every search function, and the
@@ -3918,7 +3940,7 @@ fn lookup(args: &[i64]) -> i64 {
         let result = core_builtins::call(function, 1, [name_value].as_ptr());
         if exc::pending() {
             crate::heap::release_roots(roots);
-            return result;
+            return Some(result);
         }
         if result == NONE {
             continue;
@@ -3928,21 +3950,21 @@ fn lookup(args: &[i64]) -> i64 {
         // `codecs.CodecInfo` entry `encodings.search_function` builds.
         if value::instance_class_value(result) == Some(codecs_codecinfo_class()) {
             crate::heap::release_roots(roots);
-            return result;
+            return Some(result);
         }
         let Some(items) = value::as_tuple(result) else {
             crate::heap::release_roots(roots);
-            return type_error("codec search functions must return 4-tuples");
+            return Some(type_error("codec search functions must return 4-tuples"));
         };
         if items.len() != 4 {
             crate::heap::release_roots(roots);
-            return type_error("codec search functions must return 4-tuples");
+            return Some(type_error("codec search functions must return 4-tuples"));
         }
         crate::heap::release_roots(roots);
-        return result;
+        return Some(result);
     }
     crate::heap::release_roots(roots);
-    lookup_error_message(&format!("unknown encoding: {name}"))
+    None
 }
 
 /// Cached `codecs.CodecInfo` class value.
