@@ -6508,10 +6508,21 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             // subclass) does not.
             "__flags__" => return ops::int_result(class_flags(obj)),
             "__dict__" => {
-                let pairs = value::class_namespace(obj);
+                // `property` entries are exposed as descriptor objects, exactly
+                // like CPython: class consumers (attrs' slotted-class rebuild,
+                // `inspect`, serializers) copy `__dict__` and must see the
+                // property, not its raw getter function.
+                let pairs = value::class_namespace_entries(obj);
                 let dict = value::dict_new(Vec::new());
                 let root = crate::heap::root_values(&[dict]);
-                for (name, item) in pairs {
+                for (name, entry) in pairs {
+                    let item = match entry {
+                        value::ClassEntry::Attr(item) => item,
+                        value::ClassEntry::Method(MethodKind::Property, function) => {
+                            value::property_new(function, NONE, NONE)
+                        }
+                        value::ClassEntry::Method(_, function) => function,
+                    };
                     let key = value::str_alloc(name);
                     container::dict_set(dict, key, item);
                 }
@@ -6559,7 +6570,12 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 }
                 return item;
             }
-            Some(value::ClassEntry::Method(MethodKind::Property, _)) => {}
+            Some(value::ClassEntry::Method(MethodKind::Property, function)) => {
+                // Reading a property from the class returns the descriptor
+                // itself (`A.x is A.x` semantics are approximated by a fresh
+                // property object over the same getter).
+                return value::property_new(function, NONE, NONE);
+            }
             // A scalar subclass inherits the builtin's unbound dunders
             // (`int.__str__` is a descriptor that takes the instance). Returning
             // the function itself keeps `int.__str__(x)` and enum.py's

@@ -6493,6 +6493,15 @@ impl<'a> Lowerer<'a> {
             return !self.top_level_imports.contains(binding);
         }
         self.top_level_imports.insert(binding.to_string());
+        // A new module-level import statement supersedes an earlier runtime
+        // stub for the same name. Both branches of a dynamic `if` can bind the
+        // same spelling to different modules (`if has_simplejson: from
+        // simplejson import JSONDecodeError` / `else: from json import
+        // JSONDecodeError`); the stub recorded by the first branch must not
+        // make the second branch's statement import the absent module. The
+        // last binding in source order is authoritative, matching how the
+        // other binding tables already overwrite.
+        self.deferred_imports.remove(binding);
         // A module-level import can also install the PEP 562 `__getattr__` hook.
         if binding == "__getattr__" {
             self.module_getattr = true;
@@ -12088,6 +12097,96 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// Lower one source statement when its `if` condition is a boolean
+    /// `and`/`or` chain.
+    ///
+    /// A statement condition is lowered outside [`Self::lower_statements`], so
+    /// an unbound-local guard queued by a *short-circuited* operand would
+    /// normally be flushed before the whole `if` and read a local the branch
+    /// never reached (`if bcc is not None and bucket.code is None:` with
+    /// `bucket` unbound). Each operand is evaluated into a hidden temp inside a
+    /// nested `if`, so its guard runs only when CPython evaluates it.
+    fn lower_boolop_if(
+        &mut self,
+        boolean: &ast::ExprBoolOp,
+        s: &ast::StmtIf,
+        fs: &mut FuncState,
+        line: u32,
+        col: u32,
+    ) -> HStmt {
+        let is_and = matches!(boolean.op, ast::BoolOp::And);
+        let (temp, temp_ref) = self.cmp_temp(fs, boolean.range);
+        let mut body: Vec<HStmt> = Vec::new();
+        let mut operands = boolean.values.iter();
+        let first = operands.next().expect("a boolean operator has operands");
+        let base = fs.pending_guards.len();
+        let value = self.expr(first, fs);
+        let mut guards = fs.pending_guards.split_off(base);
+        body.append(&mut guards);
+        body.push(HStmt {
+            kind: HStmtKind::Assign {
+                target: temp,
+                value,
+            },
+            line,
+            col,
+        });
+        for operand in operands {
+            let base = fs.pending_guards.len();
+            let value = self.expr(operand, fs);
+            let mut inner = fs.pending_guards.split_off(base);
+            inner.push(HStmt {
+                kind: HStmtKind::Assign {
+                    target: temp,
+                    value,
+                },
+                line,
+                col,
+            });
+            // `A and B`: evaluate B when A is truthy. `A or B`: when A is
+            // falsy (the `else` arm).
+            let (then_body, else_body) = if is_and {
+                (inner, Vec::new())
+            } else {
+                (Vec::new(), inner)
+            };
+            body.push(HStmt {
+                kind: HStmtKind::If {
+                    cond: temp_ref.clone(),
+                    then_body,
+                    else_body,
+                },
+                line,
+                col,
+            });
+        }
+        let then_body = self.lower_block(&s.body, fs);
+        let else_body = self.lower_block(&s.orelse, fs);
+        body.push(HStmt {
+            kind: HStmtKind::If {
+                cond: temp_ref,
+                then_body,
+                else_body,
+            },
+            line,
+            col,
+        });
+        HStmt {
+            kind: HStmtKind::If {
+                cond: HExpr {
+                    kind: HExprKind::Const(Const::Bool(true)),
+                    ty: Ty::Concrete(Type::Bool),
+                    line,
+                    col,
+                },
+                then_body: body,
+                else_body: Vec::new(),
+            },
+            line,
+            col,
+        }
+    }
+
     fn lower_stmt(&mut self, stmt: &ast::Stmt, fs: &mut FuncState) -> Option<HStmt> {
         let (line, col) = self.span(stmt.range());
         let kind = match stmt {
@@ -12507,6 +12606,9 @@ impl<'a> Lowerer<'a> {
                         line,
                         col,
                     });
+                }
+                if let ast::Expr::BoolOp(boolean) = &*s.test {
+                    return Some(self.lower_boolop_if(boolean, s, fs, line, col));
                 }
                 let cond = self.expr(&s.test, fs);
                 // `if True:`/`if False:` from a literal: lowering the branch

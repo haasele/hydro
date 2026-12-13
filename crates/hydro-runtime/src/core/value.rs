@@ -7144,6 +7144,40 @@ pub(crate) fn class_namespace(class: i64) -> Vec<(String, i64)> {
     pairs
 }
 
+/// Class-namespace entries of `class` in publication order.
+///
+/// Like [`class_namespace`], but preserves each entry's binding kind so a
+/// caller can materialize a `property` descriptor where `class.__dict__` would
+/// expose the raw getter function.
+pub(crate) fn class_namespace_entries(class: i64) -> Vec<(String, ClassEntry)> {
+    let Some(state) = as_class(class) else {
+        return Vec::new();
+    };
+    let deleted = state.lock_deleted().clone();
+    let mut pairs: Vec<(String, ClassEntry)> = Vec::with_capacity(state.definition_order.len());
+    let mut push = |name: &str, entry: ClassEntry| {
+        if deleted.iter().any(|existing| existing.as_str() == name) {
+            return;
+        }
+        if let Some(position) = pairs.iter().position(|(existing, _)| existing == name) {
+            pairs[position].1 = entry;
+        } else {
+            pairs.push((name.to_string(), entry));
+        }
+    };
+    for name in &state.definition_order {
+        if let Some(value) = state.attr(name) {
+            push(name, ClassEntry::Attr(value));
+        } else if let Some((kind, function)) = state.method(name) {
+            push(name, ClassEntry::Method(kind, function));
+        }
+    }
+    for (name, value) in state.overlay.snapshot() {
+        push(&name, ClassEntry::Attr(value));
+    }
+    pairs
+}
+
 /// Looks up `name` on `class` and its bases, returning its binding kind and
 /// method value. Attributes of the same name are ignored.
 pub(crate) fn class_member(class: i64, name: &str) -> Option<(MethodKind, i64)> {
