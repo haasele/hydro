@@ -1089,7 +1089,7 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     } else if let Some(items) = value::as_list(target) {
         items.get(index).copied()
     } else if let Some(s) = value::as_str_data(target) {
-        s.char_at(index).map(|ch| value::str_alloc(ch.to_string()))
+        s.char_at(index).map(value::str_char_value)
     } else if let Some(view) = value::as_memoryview(target) {
         if view.released {
             exc::raise_with_message(exc::VALUE_ERROR, value::MEMORYVIEW_RELEASED);

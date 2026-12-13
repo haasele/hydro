@@ -1596,10 +1596,13 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
                 None => exc::raise_with_message(INDEX_ERROR, "list index out of range"),
             };
         }
-        if let Some(len) = value::str_len(obj) {
-            return match normalize_index(raw, len) {
-                Some(pos) => match value::str_char_at(obj, pos) {
-                    Some(ch) => ch,
+        if let Some(data) = value::as_str_data(obj) {
+            // One payload lookup covers both the length and the character; the
+            // earlier `str_len` + `str_char_at` shape dereferenced the object
+            // twice per indexed character.
+            return match normalize_index(raw, data.char_len()) {
+                Some(pos) => match data.char_at(pos) {
+                    Some(ch) => value::str_char_value(ch),
                     None => exc::raise_with_message(INDEX_ERROR, "string index out of range"),
                 },
                 None => exc::raise_with_message(INDEX_ERROR, "string index out of range"),
