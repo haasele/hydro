@@ -1,0 +1,25 @@
+--- a/pathlib/__init__.py
++++ b/pathlib/__init__.py
+@@ -868,7 +868,10 @@
+         elif parts[-1] == '**':
+             paths = self._filter_trailing_slash(paths)
+         paths = map(self._from_parsed_string, paths)
+-        return paths
++        # Hydro's former native `Path.glob` returned a list; existing programs
++        # use `len()`/subscripting on the result. The match order is arbitrary,
++        # so materialising the (lazy upstream) iterator keeps those callers.
++        return list(paths)
+ 
+     def rglob(self, pattern, *, case_sensitive=None, recurse_symlinks=False):
+         """Recursively yield all existing files (of any kind, including
+@@ -1007,6 +1010,10 @@
+         """
+         Create a new directory at this given path.
+         """
++        if isinstance(mode, bool):
++            # Legacy Hydro call shape ``mkdir(parents, exist_ok)``: a boolean
++            # is never a meaningful permission mode, so keep those callers.
++            mode, parents, exist_ok = 0o777, mode, parents
+         try:
+             os.mkdir(self, mode)
+         except FileNotFoundError:

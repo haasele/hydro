@@ -250,6 +250,17 @@ use crate::modules::helpers::test_support::*;
             entries.push(entry);
         }
         assert_eq!(entries.len(), 2);
+        // `Path.iterdir` (pure Python over `os.scandir`) relies on a stable
+        // order for reproducible output.
+        let ordered: Vec<String> = entries
+            .iter()
+            .filter_map(|entry| {
+                value::instance_attr(*entry, "name")
+                    .and_then(value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+        assert_eq!(ordered, vec!["alpha.txt".to_string(), "sub".to_string()]);
         let by_name = |wanted: &str| {
             entries.iter().copied().find(|entry| {
                 value::instance_attr(*entry, "name").and_then(value::as_str) == Some(wanted)
@@ -532,6 +543,56 @@ use crate::modules::helpers::test_support::*;
         assert_eq!(call("os", "makedirs", &[int(1)]), NONE);
         assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
         exc::clear();
+
+        std::fs::remove_dir_all(&root).expect("remove scratch directory");
+    }
+
+    /// Filesystem calls resolve `__fspath__` objects, not only the native
+    /// `pathlib.Path` payload: the vendored pure-Python `Path` reaches
+    /// `os.mkdir`/`os.makedirs`/`os.rename` as a plain instance.
+    #[cfg(unix)]
+    #[test]
+    fn os_mkdir_and_makedirs_accept_fspath_instances() {
+        exc::init();
+        let root = temp_root("os-mkdir-fspath");
+        let single = root.join("single");
+        let single_text = single.to_string_lossy().into_owned();
+        assert_eq!(
+            call("os", "mkdir", &[path_like_instance(string(&single_text))]),
+            NONE
+        );
+        assert!(!exc::pending(), "{}", message());
+        assert!(single.is_dir());
+
+        let nested = root.join("a").join("b");
+        let nested_text = nested.to_string_lossy().into_owned();
+        assert_eq!(
+            call("os", "makedirs", &[path_like_instance(string(&nested_text))]),
+            NONE
+        );
+        assert!(!exc::pending(), "{}", message());
+        assert!(nested.is_dir());
+
+        let renamed = root.join("renamed");
+        let renamed_text = renamed.to_string_lossy().into_owned();
+        assert_eq!(
+            call(
+                "os",
+                "rename",
+                &[
+                    path_like_instance(string(&single_text)),
+                    path_like_instance(string(&renamed_text)),
+                ],
+            ),
+            NONE
+        );
+        assert!(!exc::pending(), "{}", message());
+        assert!(renamed.is_dir());
+
+        let stat = call("os", "stat", &[path_like_instance(string(&renamed_text))]);
+        assert!(!exc::pending(), "{}", message());
+        let mode = as_int(structseq_field(stat, "st_mode").expect("st_mode"));
+        assert_eq!(mode & 0o170000, 0o040000, "directory mode");
 
         std::fs::remove_dir_all(&root).expect("remove scratch directory");
     }

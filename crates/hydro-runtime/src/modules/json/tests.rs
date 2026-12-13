@@ -13,6 +13,14 @@ fn loads(source: &str) -> i64 {
     out
 }
 
+/// Bare `msg` attribute of the pending `JSONDecodeError`. Its rendered `str()`
+/// adds CPython's `: line L column C (char P)` suffix.
+fn decode_msg() -> String {
+    let instance = exc::pending_value();
+    let msg = value::instance_attr(instance, "msg").expect("JSONDecodeError.msg");
+    value::to_string(msg)
+}
+
 /// Arbitrary-precision literal through the normalizing constructor.
 fn big(text: &str) -> i64 {
     value::bigint_new(text.parse::<num_bigint::BigInt>().expect("big literal"))
@@ -365,7 +373,28 @@ fn json_loads_errors() {
             "input {source:?}"
         );
         assert_eq!(exc::pending_tag(), VALUE_ERROR as i64, "input {source:?}");
-        assert_eq!(message(), expected, "input {source:?}");
+        assert_eq!(decode_msg(), expected, "input {source:?}");
+        // CPython defines the class in `json.decoder`, so tracebacks show the
+        // module-qualified name.
+        assert_eq!(
+            value::exception_instance_class_name(exc::pending_value()),
+            Some("json.decoder.JSONDecodeError".to_string()),
+            "input {source:?}"
+        );
+        let rendered = message();
+        assert_eq!(
+            rendered,
+            format!(
+                "{expected}: line {} column {} (char {})",
+                value::as_integer(value::instance_attr(exc::pending_value(), "lineno").unwrap())
+                    .unwrap(),
+                value::as_integer(value::instance_attr(exc::pending_value(), "colno").unwrap())
+                    .unwrap(),
+                value::as_integer(value::instance_attr(exc::pending_value(), "pos").unwrap())
+                    .unwrap(),
+            ),
+            "input {source:?}"
+        );
     };
     case("", "Expecting value");
     case("   ", "Expecting value");
@@ -386,7 +415,7 @@ fn json_loads_errors() {
     let deep = "[".repeat(MAX_JSON_DEPTH + 5) + &"]".repeat(MAX_JSON_DEPTH + 5);
     assert_eq!(call("json", "loads", &[string(&deep)]), NONE);
     assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
-    assert_eq!(message(), "Maximum nesting depth exceeded");
+    assert_eq!(decode_msg(), "Maximum nesting depth exceeded");
 
     exc::init();
     assert_eq!(call("json", "loads", &[int(5)]), NONE);
