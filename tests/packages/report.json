@@ -1,64 +1,191 @@
 {
   "meta": {
-    "date": "2026-12-13T06:55:57Z",
+    "date": "2026-12-13T21:55:53Z",
     "python": "CPython 3.14.9",
     "python_executable": "/home/lh/.local/share/uv/python/cpython-3.14.9-linux-x86_64-gnu/bin/python3.14",
-    "tea": "/home/lh/Documents/GitHub/private/haasele/lanes/2/tea/target/release/tea",
+    "tea": "/home/lh/Documents/GitHub/private/haasele/lanes/3/tea/target/release/tea",
     "site": "/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site",
     "source": "https://hugovk.dev/top-pypi-packages/",
     "source_json": "https://hugovk.github.io/top-pypi-packages/top-pypi-packages.min.json",
     "ranking_date": "2026-12-01",
-    "elapsed_seconds": 86.6,
+    "elapsed_seconds": 164.3,
     "options": {
-      "only": "click,pygments,anyio,typing-inspection,platformdirs,pathspec,filelock,markdown-it-py",
+      "only": "httpx,httpcore,starlette,tzdata,pyjwt,pyasn1,tomlkit,rich",
       "timeout": 120.0,
       "aot": false
     }
   },
   "counts": {
-    "output_diff": 1,
-    "pass": 4,
-    "runtime_error": 3
+    "pass": 7,
+    "runtime_error": 1
   },
   "results": [
     {
-      "rank": 15,
-      "name": "pygments",
+      "rank": 31,
+      "name": "httpx",
       "kind": "pure",
-      "version": "2.21.0",
-      "app": "tests/packages/pygments/app.py",
-      "status": "runtime_error",
-      "detail": "jit: Exception: backreferences are not supported",
+      "version": "0.29.0",
+      "app": "tests/packages/httpx/app.py",
+      "status": "pass",
+      "detail": null,
       "differences": {},
       "runs": {
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 308.0,
-          "stdout_sha256": "9fb9488aab334931f5fb4411f3a45b0118f906eba2ab66a1266a20a930fa1d4c",
-          "stdout_bytes": 667,
-          "stdout": "token_count 22\nToken.Keyword 'def'\nToken.Text.Whitespace ' '\nToken.Name.Function 'add'\nToken.Punctuation '('\nToken.Name 'a'\nToken.Punctuation ','\nToken.Text ' '\nToken.Name 'b'\nhtml <span class=\"k\">def</span><span class=\"w\"> </span><span class=\"nf\">add</span><span class=\"p\">(</span><span class=\"n\">a</span><span class=\"p\">,</span> <span class=\"n\">b</span><span class=\"p\">):</span>\n    <span class=\"k\">return</span> <span class=\"n\">a</span> <span class=\"o\">+</span> <span class=\"n\">b</span>  <span class=\"c1\"># sum</span>\nraw_has_name True\nlexer JSON\nstyle default\nis_keyword False\nstring <span class=\"n\">x</span> <span class=\"o\">=</span> <span class=\"s1\">'hi'</span>\n",
+          "duration_ms": 193.6,
+          "stdout_sha256": "026db20813dcfd04d58961b496d2758d9660a065da1928c504827e7b756d45b7",
+          "stdout_bytes": 186,
+          "stdout": "status 200\njson {'method': 'GET', 'q': 'hydro'}\nheader mock\nmissing 404 {'error': 'missing'}\nposted {'method': 'POST', 'q': None}\nurl http host 8080 /a/b ['1', '2']\ncopy https\nheaders 1\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 37922.7,
+          "stdout_sha256": "026db20813dcfd04d58961b496d2758d9660a065da1928c504827e7b756d45b7",
+          "stdout_bytes": 186,
+          "stdout": "status 200\njson {'method': 'GET', 'q': 'hydro'}\nheader mock\nmissing 404 {'error': 'missing'}\nposted {'method': 'POST', 'q': None}\nurl http host 8080 /a/b ['1', '2']\ncopy https\nheaders 1\n",
+          "stderr_tail": ""
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 32,
+      "name": "httpcore",
+      "kind": "pure",
+      "version": "1.0.9",
+      "app": "tests/packages/httpcore/app.py",
+      "status": "pass",
+      "detail": null,
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 643.3,
+          "stdout_sha256": "e507499b1b86dcf40c12fae9458a2c84aa5a23bd180a684ab98149d1f748fd61",
+          "stdout_bytes": 56,
+          "stdout": "status 200\nbody hello /demo\nheader None\nmodule httpcore\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 26502.5,
+          "stdout_sha256": "e507499b1b86dcf40c12fae9458a2c84aa5a23bd180a684ab98149d1f748fd61",
+          "stdout_bytes": 56,
+          "stdout": "status 200\nbody hello /demo\nheader None\nmodule httpcore\n",
+          "stderr_tail": ""
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 35,
+      "name": "pyjwt",
+      "kind": "pure",
+      "version": "2.15.1",
+      "app": "tests/packages/pyjwt/app.py",
+      "status": "pass",
+      "detail": null,
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 138.1,
+          "stdout_sha256": "c832eae93ff1c3b72d7da2fe3077d7f41f75dc939f51578cd92e1085889d98e8",
+          "stdout_bytes": 212,
+          "stdout": "segments 3\nheader {'alg': 'HS256', 'typ': 'JWT'}\ndecoded {'sub': '42', 'role': 'admin', 'scopes': ['read', 'write']}\naud_ok 42\nbad_signature InvalidSignatureError\nbad_algorithm InvalidAlgorithmError\nsigned False\n",
+          "stderr_tail": "/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/jwt/api_jwt.py:149: InsecureKeyLengthWarning: The HMAC key is 12 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.\n  return self._jws.encode(\n/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/jwt/api_jwt.py:370: InsecureKeyLengthWarning: The HMAC key is 12 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.\n  decoded = self.decode_complete(\n/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/jwt/api_jwt.py:370: InsecureKeyLengthWarning: The HMAC key is 5 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.\n  decoded = self.decode_complete(\n<sys>:0: InsecureKeyLengthWarning: The HMAC key is 12 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.\n"
+        },
+        "jit": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 19004.3,
+          "stdout_sha256": "c832eae93ff1c3b72d7da2fe3077d7f41f75dc939f51578cd92e1085889d98e8",
+          "stdout_bytes": 212,
+          "stdout": "segments 3\nheader {'alg': 'HS256', 'typ': 'JWT'}\ndecoded {'sub': '42', 'role': 'admin', 'scopes': ['read', 'write']}\naud_ok 42\nbad_signature InvalidSignatureError\nbad_algorithm InvalidAlgorithmError\nsigned False\n",
+          "stderr_tail": "/tmp/hydro-apps-r1c9nafl/app.py:209: InsecureKeyLengthWarning: The HMAC key is 12 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.\n/tmp/hydro-apps-r1c9nafl/app.py:443: InsecureKeyLengthWarning: The HMAC key is 12 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.\n/tmp/hydro-apps-r1c9nafl/app.py:443: InsecureKeyLengthWarning: The HMAC key is 5 bytes long, which is below the minimum recommended length of 32 bytes for SHA256. See RFC 7518 Section 3.2.\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 38,
+      "name": "tzdata",
+      "kind": "pure",
+      "version": "2026.6",
+      "app": "tests/packages/tzdata/app.py",
+      "status": "pass",
+      "detail": null,
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 40.9,
+          "stdout_sha256": "650329b74ce6b24409facb9ed5389fd3415b57b0a69c78672311a68963a681b4",
+          "stdout_bytes": 90,
+          "stdout": "key Europe/Paris\noffset 7200.0\nwinter 3600.0\ntokyo 32400.0\nconvert 19\navailable True True\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 15.8,
+          "stdout_sha256": "650329b74ce6b24409facb9ed5389fd3415b57b0a69c78672311a68963a681b4",
+          "stdout_bytes": 90,
+          "stdout": "key Europe/Paris\noffset 7200.0\nwinter 3600.0\ntokyo 32400.0\nconvert 19\navailable True True\n",
+          "stderr_tail": ""
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 39,
+      "name": "starlette",
+      "kind": "pure",
+      "version": "1.10.0",
+      "app": "tests/packages/starlette/app.py",
+      "status": "runtime_error",
+      "detail": "jit: TypeError: ParseResult() takes no arguments",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 224.4,
+          "stdout_sha256": "dd64bfe3d6b063b84ca5c3c13b85782ebc8b1c67554525801de5735f3af85f5f",
+          "stdout_bytes": 75,
+          "stdout": "status 200\njson {'hello': 'hydro', 'query': '1'}\nping 200 pong\nmissing 404\n",
           "stderr_tail": ""
         },
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 5804.7,
+          "duration_ms": 30086.1,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-vqpwu4bb/app.py\", line 26, in pygments.util.<module>\nException: backreferences are not supported\n"
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/httpx2/_urlparse.py\", line 319, in _parse_url\nTypeError: ParseResult() takes no arguments\n"
         },
         "aot": null
       },
       "aot_build": null
     },
     {
-      "rank": 19,
-      "name": "click",
+      "rank": 54,
+      "name": "tomlkit",
       "kind": "pure",
-      "version": "8.5.1",
-      "app": "tests/packages/click/app.py",
+      "version": "0.15.3",
+      "app": "tests/packages/tomlkit/app.py",
       "status": "pass",
       "detail": null,
       "differences": {},
@@ -66,19 +193,19 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 341.2,
-          "stdout_sha256": "9e124c21f163df398cd2ee4234b5f9d3a163b45fa3c392977acc7f2118565666",
-          "stdout_bytes": 244,
-          "stdout": "['greet', 'world'] 0 hello world (blue) verbose=False\n['--verbose', 'greet', 'hydro', '--count', '2', '--color', 'red'] 0 hello hydro (red) verbose=True\nhello hydro (red) verbose=True\n['scale', '--value', '7'] 0 scaled 14\nbad 2 True\nsecho True\n",
+          "duration_ms": 71.7,
+          "stdout_sha256": "0912dbaf7f681145e22619546fc8484b7d8551bf9e3d2d64de5d8a48d96b1dd7",
+          "stdout_bytes": 243,
+          "stdout": "name hydro\ndeps ['six', 'attrs']\n\n[project]\nname = \"hydro\"\nversion = \"1.1.0\"\ndependencies = [\"six\", \"attrs\", \"requests\"]\n\n[tool.demo]\nratio = 0.5\nflags = [true, false, true]\n\n[tool.extra]\nratio = 0.25\ntags = [\"a\", \"b\"]\n\nroundtrip 1.1.0\nitem 1\n",
           "stderr_tail": ""
         },
         "jit": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 28369.8,
-          "stdout_sha256": "9e124c21f163df398cd2ee4234b5f9d3a163b45fa3c392977acc7f2118565666",
-          "stdout_bytes": 244,
-          "stdout": "['greet', 'world'] 0 hello world (blue) verbose=False\n['--verbose', 'greet', 'hydro', '--count', '2', '--color', 'red'] 0 hello hydro (red) verbose=True\nhello hydro (red) verbose=True\n['scale', '--value', '7'] 0 scaled 14\nbad 2 True\nsecho True\n",
+          "duration_ms": 5389.4,
+          "stdout_sha256": "0912dbaf7f681145e22619546fc8484b7d8551bf9e3d2d64de5d8a48d96b1dd7",
+          "stdout_bytes": 243,
+          "stdout": "name hydro\ndeps ['six', 'attrs']\n\n[project]\nname = \"hydro\"\nversion = \"1.1.0\"\ndependencies = [\"six\", \"attrs\", \"requests\"]\n\n[tool.demo]\nratio = 0.5\nflags = [true, false, true]\n\n[tool.extra]\nratio = 0.25\ntags = [\"a\", \"b\"]\n\nroundtrip 1.1.0\nitem 1\n",
           "stderr_tail": ""
         },
         "aot": null
@@ -86,43 +213,11 @@
       "aot_build": null
     },
     {
-      "rank": 21,
-      "name": "anyio",
+      "rank": 55,
+      "name": "rich",
       "kind": "pure",
-      "version": "4.16.0",
-      "app": "tests/packages/anyio/app.py",
-      "status": "runtime_error",
-      "detail": "jit: NameError: name 'TaskGroup' is not defined",
-      "differences": {},
-      "runs": {
-        "cpython": {
-          "exit": 0,
-          "timed_out": false,
-          "duration_ms": 175.6,
-          "stdout_sha256": "997024c407e94d2e64fb2f964bccb4599df684b118cb2caad57a63e9fc122286",
-          "stdout_bytes": 68,
-          "stdout": "tasks [1, 2, 3]\nthread 42\nbackends ('asyncio', 'trio')\ntimeout done\n",
-          "stderr_tail": ""
-        },
-        "jit": {
-          "exit": 1,
-          "timed_out": false,
-          "duration_ms": 27043.5,
-          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-          "stdout_bytes": 0,
-          "stdout": "",
-          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-ukve4hg7/app.py\", line 15, in anyio._core._tasks.<module>\nNameError: name 'TaskGroup' is not defined\n"
-        },
-        "aot": null
-      },
-      "aot_build": null
-    },
-    {
-      "rank": 22,
-      "name": "typing-inspection",
-      "kind": "pure",
-      "version": "0.4.5",
-      "app": "tests/packages/typing_inspection/app.py",
+      "version": "15.0.0",
+      "app": "tests/packages/rich/app.py",
       "status": "pass",
       "detail": null,
       "differences": {},
@@ -130,19 +225,19 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 49.6,
-          "stdout_sha256": "6e3eedf0f60734bc7d4c1081918fd393031f7b1dd4dcd0a7cf295dcfba1aa648",
-          "stdout_bytes": 103,
-          "stdout": "literal [1, 'a', True]\nunion False\nannotated False\ntypealiastype False\nliterals False\nnames is_typevar\n",
+          "duration_ms": 164.2,
+          "stdout_sha256": "a58f0b558037fa6d8f4af006665b829290e8f5b40722b136f754e5dc377c314d",
+          "stdout_bytes": 518,
+          "stdout": "Hello world\nstyled\n      demo       \n┏━━━━━━━┳━━━━━━━┓\n┃ name  ┃ value ┃\n┡━━━━━━━╇━━━━━━━┩\n│ alpha │     1 │\n│ beta  │    22 │\n└───────┴───────┘\n╭── panel ──╮\n│ body text │\n╰───────────╯\nNone\n───────────────────────── section ──────────────────────────\n\n",
           "stderr_tail": ""
         },
         "jit": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 2006.9,
-          "stdout_sha256": "6e3eedf0f60734bc7d4c1081918fd393031f7b1dd4dcd0a7cf295dcfba1aa648",
-          "stdout_bytes": 103,
-          "stdout": "literal [1, 'a', True]\nunion False\nannotated False\ntypealiastype False\nliterals False\nnames is_typevar\n",
+          "duration_ms": 31493.2,
+          "stdout_sha256": "a58f0b558037fa6d8f4af006665b829290e8f5b40722b136f754e5dc377c314d",
+          "stdout_bytes": 518,
+          "stdout": "Hello world\nstyled\n      demo       \n┏━━━━━━━┳━━━━━━━┓\n┃ name  ┃ value ┃\n┡━━━━━━━╇━━━━━━━┩\n│ alpha │     1 │\n│ beta  │    22 │\n└───────┴───────┘\n╭── panel ──╮\n│ body text │\n╰───────────╯\nNone\n───────────────────────── section ──────────────────────────\n\n",
           "stderr_tail": ""
         },
         "aot": null
@@ -150,11 +245,11 @@
       "aot_build": null
     },
     {
-      "rank": 46,
-      "name": "platformdirs",
+      "rank": 74,
+      "name": "pyasn1",
       "kind": "pure",
-      "version": "4.14.10",
-      "app": "tests/packages/platformdirs/app.py",
+      "version": "0.6.5",
+      "app": "tests/packages/pyasn1/app.py",
       "status": "pass",
       "detail": null,
       "differences": {},
@@ -162,117 +257,19 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 51.7,
-          "stdout_sha256": "573e606bcc1a9e79457c5794fdc6c8d29fe733cc788dd1474e9e35697fd8d39d",
-          "stdout_bytes": 396,
-          "stdout": "user_data ~/.local/share/Hydro\nuser_cache ~/.cache/Hydro\nuser_config ~/.config/Hydro\nuser_state ~/.local/state/Hydro\nuser_log ~/.local/state/Hydro/log\nsite_data /home/lh/.local/share/flatpak/exports/share/Hydro\nuser_documents ~/Documents\nuser_downloads ~/Downloads\nuser_runtime /run/user/1000/Hydro\nobject_data ~/.local/share/Hydro\nobject_cache ~/.cache/Hydro\nobject_log ~/.local/state/Hydro/log\n",
+          "duration_ms": 96.7,
+          "stdout_sha256": "2e5c8d9d42d62f8e2a283b8156135c736ccf4649a4a7d899fb6fe7856efe6b21",
+          "stdout_bytes": 83,
+          "stdout": "der 300d02012a0405687964726f0101ff\ndecoded 42 hydro True\nrest 0\nchoice text 040178\n",
           "stderr_tail": ""
         },
         "jit": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 1615.0,
-          "stdout_sha256": "573e606bcc1a9e79457c5794fdc6c8d29fe733cc788dd1474e9e35697fd8d39d",
-          "stdout_bytes": 396,
-          "stdout": "user_data ~/.local/share/Hydro\nuser_cache ~/.cache/Hydro\nuser_config ~/.config/Hydro\nuser_state ~/.local/state/Hydro\nuser_log ~/.local/state/Hydro/log\nsite_data /home/lh/.local/share/flatpak/exports/share/Hydro\nuser_documents ~/Documents\nuser_downloads ~/Downloads\nuser_runtime /run/user/1000/Hydro\nobject_data ~/.local/share/Hydro\nobject_cache ~/.cache/Hydro\nobject_log ~/.local/state/Hydro/log\n",
-          "stderr_tail": ""
-        },
-        "aot": null
-      },
-      "aot_build": null
-    },
-    {
-      "rank": 49,
-      "name": "pathspec",
-      "kind": "pure",
-      "version": "1.1.1",
-      "app": "tests/packages/pathspec/app.py",
-      "status": "output_diff",
-      "detail": "stdout differs: jit",
-      "differences": {
-        "jit": "--- cpython\n+++ jit\n@@ -6,5 +6,5 @@\n root.txt True\n sub/root.txt False\n-include CheckResult(file='app.py', include=True, index=0)\n+include <CheckResult object>\n patterns [True, False, True, True]\n ignore ['build/x.o', 'a.log']"
-      },
-      "runs": {
-        "cpython": {
-          "exit": 0,
-          "timed_out": false,
-          "duration_ms": 60.7,
-          "stdout_sha256": "d420c9b3a80682906feade0ebee1d55963c3b5f5a08785ba70830c4e8fb68cb9",
-          "stdout_bytes": 271,
-          "stdout": "app.py True\npkg/module.py True\ntests/test_app.py False\ndocs/guide/intro.md True\ndocs/readme.txt False\nroot.txt True\nsub/root.txt False\ninclude CheckResult(file='app.py', include=True, index=0)\npatterns [True, False, True, True]\nignore ['build/x.o', 'a.log']\npycache True\n",
-          "stderr_tail": ""
-        },
-        "jit": {
-          "exit": 0,
-          "timed_out": false,
-          "duration_ms": 941.9,
-          "stdout_sha256": "b5d993d03747af07c2c93418931678b9f77ff088cdc9293c2b432513e5b5ca2e",
-          "stdout_bytes": 242,
-          "stdout": "app.py True\npkg/module.py True\ntests/test_app.py False\ndocs/guide/intro.md True\ndocs/readme.txt False\nroot.txt True\nsub/root.txt False\ninclude <CheckResult object>\npatterns [True, False, True, True]\nignore ['build/x.o', 'a.log']\npycache True\n",
-          "stderr_tail": ""
-        },
-        "aot": null
-      },
-      "aot_build": null
-    },
-    {
-      "rank": 50,
-      "name": "filelock",
-      "kind": "pure",
-      "version": "4.5.1",
-      "app": "tests/packages/filelock/app.py",
-      "status": "runtime_error",
-      "detail": "jit: NameError: name 'name' is not defined",
-      "differences": {},
-      "runs": {
-        "cpython": {
-          "exit": 0,
-          "timed_out": false,
-          "duration_ms": 150.0,
-          "stdout_sha256": "eac035e84a1862173abfface5e17d6caaf16ff0d603b707f79c2e72d878bdc2b",
-          "stdout_bytes": 87,
-          "stdout": "locked True\nreleased False\ncontent data\ntimeout Timeout\nretry True\nafter_release False\n",
-          "stderr_tail": ""
-        },
-        "jit": {
-          "exit": 1,
-          "timed_out": false,
-          "duration_ms": 12167.6,
-          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-          "stdout_bytes": 0,
-          "stdout": "",
-          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-q3v84980/app.py\", line 200, in multiprocessing.process.<module>\nNameError: name 'name' is not defined\n"
-        },
-        "aot": null
-      },
-      "aot_build": null
-    },
-    {
-      "rank": 52,
-      "name": "markdown-it-py",
-      "kind": "pure",
-      "version": "4.3.0",
-      "app": "tests/packages/markdown_it_py/app.py",
-      "status": "pass",
-      "detail": null,
-      "differences": {},
-      "runs": {
-        "cpython": {
-          "exit": 0,
-          "timed_out": false,
-          "duration_ms": 85.2,
-          "stdout_sha256": "9a9b74f82ce6b11ede3b63864f28411cec9288c3d5af4f5967a3a31b3bced7fa",
-          "stdout_bytes": 616,
-          "stdout": "<h1>Title</h1>\n<p>Some <strong>bold</strong>, <em>italic</em> and <code>code</code>.</p>\n<ul>\n<li>one</li>\n<li>two\n<ul>\n<li>nested</li>\n</ul>\n</li>\n</ul>\n<blockquote>\n<p>quote</p>\n</blockquote>\n<pre><code class=\"language-python\">print(&quot;hi&quot;)\n</code></pre>\n<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<td>2</td>\n</tr>\n</tbody>\n</table>\n<p><a href=\"https://example.com\">link</a></p>\n\ntokens ['heading_open', 'inline', 'heading_close', 'paragraph_open', 'inline', 'paragraph_close', 'bullet_list_open', 'list_item_open']\ninline <strong>bold</strong> and <code>code</code>\n",
-          "stderr_tail": ""
-        },
-        "jit": {
-          "exit": 0,
-          "timed_out": false,
-          "duration_ms": 7393.9,
-          "stdout_sha256": "9a9b74f82ce6b11ede3b63864f28411cec9288c3d5af4f5967a3a31b3bced7fa",
-          "stdout_bytes": 616,
-          "stdout": "<h1>Title</h1>\n<p>Some <strong>bold</strong>, <em>italic</em> and <code>code</code>.</p>\n<ul>\n<li>one</li>\n<li>two\n<ul>\n<li>nested</li>\n</ul>\n</li>\n</ul>\n<blockquote>\n<p>quote</p>\n</blockquote>\n<pre><code class=\"language-python\">print(&quot;hi&quot;)\n</code></pre>\n<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<td>2</td>\n</tr>\n</tbody>\n</table>\n<p><a href=\"https://example.com\">link</a></p>\n\ntokens ['heading_open', 'inline', 'heading_close', 'paragraph_open', 'inline', 'paragraph_close', 'bullet_list_open', 'list_item_open']\ninline <strong>bold</strong> and <code>code</code>\n",
+          "duration_ms": 12332.2,
+          "stdout_sha256": "2e5c8d9d42d62f8e2a283b8156135c736ccf4649a4a7d899fb6fe7856efe6b21",
+          "stdout_bytes": 83,
+          "stdout": "der 300d02012a0405687964726f0101ff\ndecoded 42 hydro True\nrest 0\nchoice text 040178\n",
           "stderr_tail": ""
         },
         "aot": null

@@ -659,15 +659,31 @@ pub(crate) fn pathlike_class() -> i64 {
     if let Some(cached) = globals::registry_get(KEY) {
         return cached;
     }
-    let methods = vec![(
-        "__class_getitem__".to_string(),
-        value::function_new(
-            pathlike_class_getitem_entry as *const () as usize,
-            2,
+    let methods = vec![
+        (
             "__class_getitem__".to_string(),
+            value::function_new(
+                pathlike_class_getitem_entry as *const () as usize,
+                2,
+                "__class_getitem__".to_string(),
+            ),
+            hydro_ir::MethodKind::Classmethod,
         ),
-        hydro_ir::MethodKind::Classmethod,
-    )];
+        // `os.PathLike` is an ABC in CPython; `pathlib` runs
+        // `os.PathLike.register(PurePath)` while importing. Membership is
+        // already structural (`__fspath__`), so the registration itself has no
+        // further observable effect here — return the class like
+        // `ABCMeta.register` does.
+        (
+            "register".to_string(),
+            value::function_new(
+                pathlike_register_entry as *const () as usize,
+                2,
+                "register".to_string(),
+            ),
+            hydro_ir::MethodKind::Classmethod,
+        ),
+    ];
     let class = value::class_new_full("PathLike".to_string(), NONE, methods, Vec::new());
     globals::registry_set(KEY, class);
     class
@@ -693,6 +709,17 @@ extern "C" fn pathlike_class_getitem_entry(argv: *const i64) -> i64 {
     // SAFETY: the class hook is invoked with its checked arity (owner, index).
     let args = unsafe { std::slice::from_raw_parts(argv, 2) };
     args[0]
+}
+
+/// `os.PathLike.register(subclass)`: returns the registered class, like
+/// `ABCMeta.register` (membership is structural through `__fspath__`).
+extern "C" fn pathlike_register_entry(argv: *const i64) -> i64 {
+    if argv.is_null() {
+        return NONE;
+    }
+    // SAFETY: the class hook is invoked with its checked arity (owner, class).
+    let args = unsafe { std::slice::from_raw_parts(argv, 2) };
+    args[1]
 }
 
 /// Shared implementation of the two operand helpers. `full_message` selects
@@ -7785,6 +7812,9 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
         "P_NOWAITO" => encode_int(3),
         // `os.times_result`: the class of the value returned by `os.times()`.
         "times_result" => times_result_class(),
+        // `os.stat_result`: the struct-sequence class of `os.stat()`'s result
+        // (`pathlib._os` probes `os.stat_result.st_flags` at import time).
+        "stat_result" => structseq_class(&STAT_RESULT_LAYOUT),
         // `os.environb`: the raw-bytes environment mapping.
         "environb" => environb_dict(),
         // `os.PathLike` is the abstract base of path objects (see

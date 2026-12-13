@@ -21,6 +21,7 @@
 //! it.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 /// Compiled module body entry point, as emitted by codegen.
@@ -41,6 +42,10 @@ struct Registry {
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 
+/// Number of module bodies executing right now, mirrored outside the registry
+/// lock so a hot global read can test it with one atomic load.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
 /// Locks the registry, ignoring poisoning: the map stays a consistent set of
 /// function pointers after a panicking test.
 fn registry() -> MutexGuard<'static, Registry> {
@@ -58,6 +63,9 @@ pub(crate) fn register(name: &str, entry: Entry) {
     registry.initialized.remove(name);
     registry.running.remove(name);
     registry.entries.insert(name.to_string(), entry);
+    let running = registry.running.len();
+    drop(registry);
+    RUNNING.store(running, Ordering::Release);
 }
 
 /// Runs the initializer registered for `name` unless it already ran.
@@ -68,9 +76,25 @@ pub(crate) fn register(name: &str, entry: Entry) {
 ///
 /// A pending exception raised by the body is left pending for the caller
 /// (`hydro_exc_pending`); the name is still marked initialised, so a failing
-/// body is never silently retried. Only a successful body publishes its module
-/// value into `sys.modules` ([`crate::modules::module_value_by_name`]).
+/// body is never silently retried. The module value is published into
+/// `sys.modules` before the body runs, exactly like CPython's `_load`, so a
+/// circular import observes the partially initialised module and the globals
+/// assigned so far ([`crate::modules::module_value_by_name`]).
 pub(crate) fn initialize(name: &str) -> i64 {
+    // Importing a dotted name imports every ancestor package first. The
+    // startup loop follows a dependency order computed from the static import
+    // graph, which can place a submodule before a package it imports back
+    // (a cycle the graph cannot linearise). Running the ancestors here keeps
+    // CPython's order, so a submodule that reads a name its package already
+    // bound sees it.
+    if let Some((parent, _)) = name.rsplit_once('.') {
+        if !parent.is_empty() {
+            initialize(parent);
+            if crate::exc::pending() {
+                return 0;
+            }
+        }
+    }
     let entry = {
         let mut registry = registry();
         if registry.initialized.contains(name) || registry.running.contains(name) {
@@ -80,8 +104,14 @@ pub(crate) fn initialize(name: &str) -> i64 {
             return 0;
         };
         registry.running.insert(name.to_string());
+        let running = registry.running.len();
+        drop(registry);
+        RUNNING.store(running, Ordering::Release);
         entry
     };
+    // CPython inserts the module into `sys.modules` before executing its body;
+    // the object is what a circular import finds.
+    crate::modules::module_value_by_name(name);
     // SAFETY: entries are codegen-registered addresses of generated
     // `extern "C" fn() -> i64` module bodies; the code is alive for the
     // duration of the run (the JIT module outlives `hydro_main`).
@@ -91,11 +121,15 @@ pub(crate) fn initialize(name: &str) -> i64 {
         let mut registry = registry();
         registry.running.remove(name);
         registry.initialized.insert(name.to_string());
+        let running = registry.running.len();
+        drop(registry);
+        RUNNING.store(running, Ordering::Release);
     }
-    if !failed {
-        // Match a normal import: the module value is materialised once and
-        // `sys.modules` keeps returning it.
-        crate::modules::module_value_by_name(name);
+    if failed {
+        // CPython removes a module whose body raised from `sys.modules`, so a
+        // later import retries (and fails again) instead of observing a broken
+        // namespace.
+        crate::modules::remove_module(name);
     }
     1
 }
@@ -116,7 +150,7 @@ pub(crate) fn is_scheduled(name: &str) -> bool {
 
 /// Whether any module body is executing right now.
 pub(crate) fn is_initializing() -> bool {
-    !registry().running.is_empty()
+    RUNNING.load(Ordering::Acquire) != 0
 }
 
 /// Clears every registration and initialisation mark.
@@ -130,6 +164,8 @@ pub(crate) fn reset() {
     registry.entries.clear();
     registry.initialized.clear();
     registry.running.clear();
+    drop(registry);
+    RUNNING.store(0, Ordering::Release);
 }
 
 #[cfg(test)]

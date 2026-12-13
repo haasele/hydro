@@ -9463,6 +9463,23 @@ fn resolve_mro_entries(class_name: &str, bases: Vec<i64>) -> Option<(Vec<i64>, O
     Some((resolved, changed.then_some(original)))
 }
 
+/// [`resolve_mro_entries`] over a bases tuple, for the runtime-compiled class
+/// statement.
+///
+/// Returns the resolved bases tuple and, when a hook ran, the declared bases
+/// tuple (the caller records it as `__orig_bases__`). `None` means a pending
+/// exception.
+pub(crate) fn resolve_mro_entries_tuple(
+    class_name: &str,
+    bases: i64,
+) -> Option<(i64, Option<i64>)> {
+    let Some(values) = as_tuple(bases) else {
+        return Some((bases, None));
+    };
+    let (resolved, original) = resolve_mro_entries(class_name, values.to_vec())?;
+    Some((tuple_new(resolved), original.map(tuple_new)))
+}
+
 /// Resolves the metaclass of a new class from its bases and an explicit value.
 ///
 /// `NONE` (both for the bases and for `explicit`) means the default `type`

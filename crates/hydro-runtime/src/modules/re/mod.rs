@@ -569,7 +569,7 @@ fn compile_source(source: &str, flags: i64) -> Result<Regex, i64> {
     };
     match build(&normalized) {
         Ok(regex) => Ok(regex),
-        Err(error) if error.to_string().contains("look-around") => {
+        Err(error) if error.to_string().contains("look-around") || has_lookaround(&normalized) => {
             // Rust's engine has no look-around. Highlighters and a few
             // libraries use assertions only to narrow a match; dropping them
             // keeps the expression usable (matching becomes more permissive).
@@ -863,7 +863,7 @@ fn compile_bytes_text(pattern: &str, flags: i64) -> Result<regex_bytes::Regex, i
     };
     match build(&normalized) {
         Ok(regex) => Ok(regex),
-        Err(error) if error.to_string().contains("look-around") => {
+        Err(error) if error.to_string().contains("look-around") || has_lookaround(&normalized) => {
             build(&strip_lookarounds(&normalized)).map_err(|error| regex_error(error, pattern))
         }
         Err(error) => Err(regex_error(error, pattern)),
@@ -1048,24 +1048,42 @@ fn backref_error() -> i64 {
     raise_pattern_error(None, "backreferences are not supported", None)
 }
 
-/// Compiles a `str` pattern, expanding finite backreferences. `None` from the
-/// expansion means the backref-free fast path.
+/// Outcome of backreference expansion.
+enum Expansion {
+    /// No backreferences: compile the pattern as written.
+    None,
+    /// One backref-free pattern per enumerated group value.
+    Variants(Vec<String>),
+    /// The pattern has valid backreferences whose groups cannot be enumerated
+    /// finitely. `re.compile` accepts it (CPython does), producing this
+    /// placeholder with each reference emptied; matching reports the
+    /// unsupported-feature error.
+    Deferred(String),
+}
+
+/// Compiles a `str` pattern, expanding finite backreferences. `allow_defer`
+/// selects the `re.compile` validation path, which accepts a pattern whose
+/// references cannot be statically expanded.
 fn compile_str_engine<F: Fn() -> Vec<char>>(
     source: &str,
     flags: i64,
     alphabet: F,
+    allow_defer: bool,
 ) -> Result<CompiledStr, i64> {
-    match expand_backrefs(source, flags, &alphabet, &render_str_literal)? {
-        None => Ok(CompiledStr {
+    match expand_backrefs(source, flags, &alphabet, &render_str_literal, allow_defer)? {
+        Expansion::None => Ok(CompiledStr {
             variants: vec![compile_source(source, flags)?],
         }),
-        Some(variants) => {
+        Expansion::Variants(variants) => {
             let mut compiled = Vec::with_capacity(variants.len());
             for variant in variants {
                 compiled.push(compile_source(&variant, flags)?);
             }
             Ok(CompiledStr { variants: compiled })
         }
+        Expansion::Deferred(stripped) => Ok(CompiledStr {
+            variants: vec![compile_source(&stripped, flags)?],
+        }),
     }
 }
 
@@ -1075,18 +1093,22 @@ fn compile_bytes_engine_text<F: Fn() -> Vec<char>>(
     pattern: &str,
     flags: i64,
     alphabet: F,
+    allow_defer: bool,
 ) -> Result<CompiledBytes, i64> {
-    match expand_backrefs(pattern, flags, &alphabet, &render_bytes_literal)? {
-        None => Ok(CompiledBytes {
+    match expand_backrefs(pattern, flags, &alphabet, &render_bytes_literal, allow_defer)? {
+        Expansion::None => Ok(CompiledBytes {
             variants: vec![compile_bytes_text(pattern, flags)?],
         }),
-        Some(variants) => {
+        Expansion::Variants(variants) => {
             let mut compiled = Vec::with_capacity(variants.len());
             for variant in variants {
                 compiled.push(compile_bytes_text(&variant, flags)?);
             }
             Ok(CompiledBytes { variants: compiled })
         }
+        Expansion::Deferred(stripped) => Ok(CompiledBytes {
+            variants: vec![compile_bytes_text(&stripped, flags)?],
+        }),
     }
 }
 
@@ -1095,8 +1117,9 @@ fn compile_bytes_engine<F: Fn() -> Vec<char>>(
     source: &[u8],
     flags: i64,
     alphabet: F,
+    allow_defer: bool,
 ) -> Result<CompiledBytes, i64> {
-    compile_bytes_engine_text(&bytes_pattern_text(source), flags, alphabet)
+    compile_bytes_engine_text(&bytes_pattern_text(source), flags, alphabet, allow_defer)
 }
 
 /// Wraps `source` in a non-capturing anchor; user group numbers are unchanged.
@@ -1178,20 +1201,50 @@ fn render_bytes_literal(ch: char) -> String {
     }
 }
 
-/// Expands finite backreferences. Returns `Ok(None)` when the pattern has no
-/// backreferences at all (the fast path), otherwise one backref-free pattern
-/// source per enumerated value.
+/// Expands finite backreferences. Returns [`Expansion::None`] when the pattern
+/// has no backreferences at all (the fast path), otherwise one backref-free
+/// pattern source per enumerated value. A valid reference to a group whose
+/// language is not finite defers to match time when `allow_defer` is set.
 fn expand_backrefs<F: Fn() -> Vec<char>>(
     pattern: &str,
     flags: i64,
     alphabet: &F,
     render: &dyn Fn(char) -> String,
-) -> Result<Option<Vec<String>>, i64> {
+    allow_defer: bool,
+) -> Result<Expansion, i64> {
     let chars: Vec<char> = pattern.chars().collect();
-    if scan_structure(&chars).refs.is_empty() {
-        return Ok(None);
+    let structure = scan_structure(&chars);
+    if structure.refs.is_empty() {
+        return Ok(Expansion::None);
     }
     let verbose = flags & VERBOSE != 0;
+    // Reject structurally invalid references up front (an unknown group or a
+    // reference before its group closes is a `re.error` in CPython, never a
+    // deferred feature). A valid reference whose group has no finite language
+    // is only unsupported: `re.compile` still accepts it.
+    let mut expandable = true;
+    for reference in &structure.refs {
+        let Some(number) = resolve_group(&structure, reference) else {
+            return Err(backref_error());
+        };
+        let Some(group) = structure.groups.iter().find(|group| group.number == number) else {
+            return Err(backref_error());
+        };
+        if reference.start <= group.body_end {
+            return Err(backref_error());
+        }
+        if !group_always_participates(&chars, group.body_end + 1, verbose)
+            || group_values(&chars[group.body_start..group.body_end], verbose).is_none()
+        {
+            expandable = false;
+        }
+    }
+    if !expandable {
+        if allow_defer {
+            return Ok(Expansion::Deferred(strip_backrefs(pattern, &structure)));
+        }
+        return Err(backref_error());
+    }
     let dotall = flags & DOTALL != 0;
     let mut wildcard_chars: Option<Vec<char>> = None;
     let mut finished: Vec<String> = Vec::new();
@@ -1297,7 +1350,28 @@ fn expand_backrefs<F: Fn() -> Vec<char>>(
             }
         }
     }
-    Ok(Some(finished))
+    Ok(Expansion::Variants(finished))
+}
+
+/// Replaces every backreference with an empty non-capturing group, preserving
+/// group numbering so `Pattern.groups`/`groupindex` stay correct for a pattern
+/// whose references are only expanded at match time.
+fn strip_backrefs(pattern: &str, structure: &PatternStructure) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut refs: Vec<&BackRef> = structure.refs.iter().collect();
+    refs.sort_by_key(|reference| reference.start);
+    let mut out = String::with_capacity(pattern.len());
+    let mut cursor = 0usize;
+    for reference in refs {
+        if reference.start < cursor {
+            continue;
+        }
+        out.extend(chars[cursor..reference.start].iter());
+        out.push_str("(?:)");
+        cursor = reference.end;
+    }
+    out.extend(chars[cursor..].iter());
+    out
 }
 
 /// Resolves a backreference to its group number.
@@ -1850,6 +1924,51 @@ fn find_char(chars: &[char], from: usize, target: char) -> Option<usize> {
     (from..chars.len()).find(|&index| chars[index] == target)
 }
 
+/// Whether `source` contains a look-around assertion (`(?=...)`, `(?!...)`,
+/// `(?<=...)` or `(?<!...)`).
+///
+/// Rust's `regex` parser reports look-ahead as an unsupported "look-around",
+/// but it parses a look-behind `(?<=`/`(?<!` as a named capture group and
+/// rejects the `=`/`!` as an invalid group character. Detecting the construct
+/// up front lets the same [`strip_lookarounds`] fallback handle both spellings.
+fn has_lookaround(source: &str) -> bool {
+    let chars: Vec<char> = source.chars().collect();
+    let mut index = 0usize;
+    let mut in_class = false;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            index += 2;
+            continue;
+        }
+        if in_class {
+            if ch == ']' {
+                in_class = false;
+            }
+            index += 1;
+            continue;
+        }
+        if ch == '[' {
+            in_class = true;
+            index += 1;
+            continue;
+        }
+        if ch == '(' && chars.get(index + 1) == Some(&'?') {
+            match chars.get(index + 2) {
+                Some('=') | Some('!') => return true,
+                Some('<') => {
+                    if matches!(chars.get(index + 3), Some('=') | Some('!')) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
 /// Removes `(?<=...)`, `(?<!...)`, `(?=...)` and `(?!...)` assertions.
 /// The body may contain escaped parentheses; nested groups are skipped.
 fn strip_lookarounds(source: &str) -> String {
@@ -1866,11 +1985,17 @@ fn strip_lookarounds(source: &str) -> String {
                 let mut escaped = false;
                 let mut in_class = false;
                 let mut class_started = false;
+                let body_start = if marker == Some('<') { index + 4 } else { index + 3 };
                 index += 3;
                 while index < chars.len() && depth > 0 {
                     let ch = chars[index];
                     if escaped {
                         escaped = false;
+                        // An escaped member (e.g. `\\` or `\w`) makes a `]`
+                        // after it the class terminator, not a literal.
+                        if in_class {
+                            class_started = true;
+                        }
                     } else if ch == '\\' {
                         escaped = true;
                     } else if in_class {
@@ -1891,6 +2016,23 @@ fn strip_lookarounds(source: &str) -> String {
                     }
                     index += 1;
                 }
+                // The assertion's own captures disappear with it, but the
+                // group *numbers* must not shift: emit an empty capturing group
+                // for each one (named groups keep their name). `pyjwt` reads
+                // `marker.group(2)`/`group(3)` from the lookahead's groups, so
+                // dropping them entirely would turn a valid read into
+                // `IndexError: no such group`.
+                let close = index.saturating_sub(1);
+                for capture in assertion_captures(&chars, body_start, close) {
+                    match capture {
+                        Some(name) => {
+                            out.push_str("(?P<");
+                            out.push_str(&name);
+                            out.push(')');
+                        }
+                        None => out.push_str("()"),
+                    }
+                }
                 continue;
             }
         }
@@ -1898,6 +2040,56 @@ fn strip_lookarounds(source: &str) -> String {
         index += 1;
     }
     out
+}
+
+/// Capturing groups opened in `chars[start..end]`, in order. A named group is
+/// returned with its name; unnamed groups use `None`.
+fn assertion_captures(chars: &[char], start: usize, end: usize) -> Vec<Option<String>> {
+    let mut captures = Vec::new();
+    let mut index = start;
+    let mut escaped = false;
+    let mut in_class = false;
+    while index < end {
+        let ch = chars[index];
+        if escaped {
+            escaped = false;
+            index += 1;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            index += 1;
+            continue;
+        }
+        if in_class {
+            if ch == ']' {
+                in_class = false;
+            }
+            index += 1;
+            continue;
+        }
+        if ch == '[' {
+            in_class = true;
+            index += 1;
+            continue;
+        }
+        if ch == '(' {
+            if chars.get(index + 1) == Some(&'?') {
+                // `(?P<name>...)` is the only capturing `(?` form.
+                if chars.get(index + 2) == Some(&'P') && chars.get(index + 3) == Some(&'<') {
+                    let name_start = index + 4;
+                    let close = (name_start..end).find(|&i| chars[i] == '>');
+                    if let Some(close) = close {
+                        captures.push(Some(chars[name_start..close].iter().collect()));
+                    }
+                }
+            } else {
+                captures.push(None);
+            }
+        }
+        index += 1;
+    }
+    captures
 }
 
 /// Rewrites atomic groups `(?>...)` as non-capturing groups `(?:...)`.
@@ -2253,7 +2445,7 @@ fn match_mode(source: &Source, subject: &Subject, full: bool, anchored: bool, fl
             } else {
                 source.clone()
             };
-            let engine = match compile_str_engine(&pattern, flags, || wildcard_alphabet_str(text)) {
+            let engine = match compile_str_engine(&pattern, flags, || wildcard_alphabet_str(text), false) {
                 Ok(engine) => engine,
                 Err(err) => return err,
             };
@@ -2270,7 +2462,7 @@ fn match_mode(source: &Source, subject: &Subject, full: bool, anchored: bool, fl
             };
             let engine = match compile_bytes_engine_text(&pattern, flags, || {
                 wildcard_alphabet_bytes(text)
-            }) {
+            }, false) {
                 Ok(engine) => engine,
                 Err(err) => return err,
             };
@@ -2307,7 +2499,7 @@ fn findall(source: &Source, subject: &Subject, flags: i64) -> i64 {
 }
 
 fn findall_str(source: &str, text: &str, flags: i64) -> i64 {
-    let engine = match compile_str_engine(source, flags, || wildcard_alphabet_str(text)) {
+    let engine = match compile_str_engine(source, flags, || wildcard_alphabet_str(text), false) {
         Ok(engine) => engine,
         Err(err) => return err,
     };
@@ -2349,7 +2541,7 @@ fn findall_str(source: &str, text: &str, flags: i64) -> i64 {
 }
 
 fn findall_bytes(source: &[u8], text: &[u8], flags: i64) -> i64 {
-    let engine = match compile_bytes_engine(source, flags, || wildcard_alphabet_bytes(text)) {
+    let engine = match compile_bytes_engine(source, flags, || wildcard_alphabet_bytes(text), false) {
         Ok(engine) => engine,
         Err(err) => return err,
     };
@@ -2387,7 +2579,7 @@ fn findall_bytes(source: &[u8], text: &[u8], flags: i64) -> i64 {
 fn finditer(source: &Source, subject: &Subject, flags: i64) -> i64 {
     match (source, subject) {
         (Source::Str(source), Subject::Str(text)) => {
-            let engine = match compile_str_engine(source, flags, || wildcard_alphabet_str(text)) {
+            let engine = match compile_str_engine(source, flags, || wildcard_alphabet_str(text), false) {
                 Ok(engine) => engine,
                 Err(err) => return err,
             };
@@ -2403,7 +2595,7 @@ fn finditer(source: &Source, subject: &Subject, flags: i64) -> i64 {
             value::iter_new(result)
         }
         (Source::Bytes(source), Subject::Bytes(text)) => {
-            let engine = match compile_bytes_engine(source, flags, || wildcard_alphabet_bytes(text))
+            let engine = match compile_bytes_engine(source, flags, || wildcard_alphabet_bytes(text), false)
             {
                 Ok(engine) => engine,
                 Err(err) => return err,
@@ -2586,7 +2778,7 @@ fn substitute(
 ) -> Result<(Replaced, usize), i64> {
     match (source, subject) {
         (Source::Str(source), Subject::Str(text)) => {
-            let engine = compile_str_engine(source, flags, || wildcard_alphabet_str(text))?;
+            let engine = compile_str_engine(source, flags, || wildcard_alphabet_str(text), false)?;
             if let Some(template) = value::as_str(replacement_arg) {
                 let template = replacement(template);
                 let (out, count) = replace_str_template(&engine, text, &template, limit);
@@ -2602,7 +2794,7 @@ fn substitute(
             Ok((Replaced::Str(out), count))
         }
         (Source::Bytes(source), Subject::Bytes(text)) => {
-            let engine = compile_bytes_engine(source, flags, || wildcard_alphabet_bytes(text))?;
+            let engine = compile_bytes_engine(source, flags, || wildcard_alphabet_bytes(text), false)?;
             if let Some(template) = value::as_bytes(replacement_arg) {
                 let template = replacement_bytes(template);
                 let (out, count) = replace_bytes_template(&engine, text, &template, limit);
@@ -2836,7 +3028,7 @@ fn split(source: &Source, flags: i64, args: &[i64]) -> i64 {
 }
 
 fn split_str(source: &str, text: &str, flags: i64, maxsplit: usize) -> i64 {
-    let engine = match compile_str_engine(source, flags, || wildcard_alphabet_str(text)) {
+    let engine = match compile_str_engine(source, flags, || wildcard_alphabet_str(text), false) {
         Ok(engine) => engine,
         Err(err) => return err,
     };
@@ -2866,7 +3058,7 @@ fn split_str(source: &str, text: &str, flags: i64, maxsplit: usize) -> i64 {
 }
 
 fn split_bytes(source: &[u8], text: &[u8], flags: i64, maxsplit: usize) -> i64 {
-    let engine = match compile_bytes_engine(source, flags, || wildcard_alphabet_bytes(text)) {
+    let engine = match compile_bytes_engine(source, flags, || wildcard_alphabet_bytes(text), false) {
         Ok(engine) => engine,
         Err(err) => return err,
     };
@@ -2960,13 +3152,13 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             };
             match source {
                 Source::Str(source) => {
-                    if let Err(err) = compile_str_engine(&source, flags, || vec!['a']) {
+                    if let Err(err) = compile_str_engine(&source, flags, || vec!['a'], true) {
                         return err;
                     }
                     value::pattern_new(source, flags)
                 }
                 Source::Bytes(source) => {
-                    if let Err(err) = compile_bytes_engine(&source, flags, || vec!['a']) {
+                    if let Err(err) = compile_bytes_engine(&source, flags, || vec!['a'], true) {
                         return err;
                     }
                     value::pattern_new(latin1_string(&source), flags | BYTES_PATTERN)
@@ -3338,11 +3530,11 @@ fn sre_compile(args: &[i64]) -> i64 {
     }
     let flags = flags & !BYTES_PATTERN;
     match pattern {
-        Source::Str(source) => match compile_str_engine(&source, flags, || vec!['a']) {
+        Source::Str(source) => match compile_str_engine(&source, flags, || vec!['a'], true) {
             Ok(_) => value::pattern_new(source, flags),
             Err(error) => error,
         },
-        Source::Bytes(source) => match compile_bytes_engine(&source, flags, || vec!['a']) {
+        Source::Bytes(source) => match compile_bytes_engine(&source, flags, || vec!['a'], true) {
             Ok(_) => value::pattern_new(latin1_string(&source), flags | BYTES_PATTERN),
             Err(error) => error,
         },
@@ -3473,7 +3665,7 @@ fn scanner_init(args: &[i64]) -> i64 {
         combined.push(')');
         phrases.push(parts[0]);
     }
-    if let Err(error) = compile_str_engine(&combined, flags, || vec!['a']) {
+    if let Err(error) = compile_str_engine(&combined, flags, || vec!['a'], true) {
         return error;
     }
     let pattern = value::pattern_new(combined, flags);
@@ -3527,7 +3719,7 @@ fn scanner_scan(args: &[i64]) -> i64 {
             let engine =
                 match compile_str_engine(&anchored_pattern(phrase, false, flags), flags, || {
                     wildcard_alphabet_str(slice)
-                }) {
+                }, false) {
                     Ok(engine) => engine,
                     Err(error) => return error,
                 };
@@ -3751,7 +3943,7 @@ pub(crate) fn pattern_method(obj: i64, name: &str, args: &[i64]) -> i64 {
                         anchored_pattern(source, name == "fullmatch", flags)
                     };
                     let Ok(engine) =
-                        compile_str_engine(&pattern, flags, || wildcard_alphabet_str(slice))
+                        compile_str_engine(&pattern, flags, || wildcard_alphabet_str(slice), false)
                     else {
                         return exc::raise_with_message(VALUE_ERROR, "invalid regular expression");
                     };
@@ -3774,7 +3966,7 @@ pub(crate) fn pattern_method(obj: i64, name: &str, args: &[i64]) -> i64 {
                     };
                     let Ok(engine) = compile_bytes_engine_text(&pattern, flags, || {
                         wildcard_alphabet_bytes(slice)
-                    }) else {
+                    }, false) else {
                         return exc::raise_with_message(VALUE_ERROR, "invalid regular expression");
                     };
                     match engine.first(slice, 0) {
@@ -4123,7 +4315,7 @@ pub(crate) fn pattern_attr(obj: i64, attr: &str) -> Option<i64> {
             let flags = state.flags & !BYTES_PATTERN;
             if is_bytes_pattern(state) {
                 let engine =
-                    compile_bytes_engine(&latin1_bytes(&state.source), flags, || vec!['a']).ok()?;
+                    compile_bytes_engine(&latin1_bytes(&state.source), flags, || vec!['a'], true).ok()?;
                 match engine.variants.first() {
                     Some(regex) if attr == "groups" => {
                         Some(crate::ops::int_result((regex.captures_len() - 1) as i64))
@@ -4133,7 +4325,7 @@ pub(crate) fn pattern_attr(obj: i64, attr: &str) -> Option<i64> {
                     None => Some(group_index_dict(&[])),
                 }
             } else {
-                let engine = compile_str_engine(&state.source, flags, || vec!['a']).ok()?;
+                let engine = compile_str_engine(&state.source, flags, || vec!['a'], true).ok()?;
                 match engine.variants.first() {
                     Some(regex) if attr == "groups" => {
                         Some(crate::ops::int_result((regex.captures_len() - 1) as i64))

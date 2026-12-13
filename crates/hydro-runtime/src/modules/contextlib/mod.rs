@@ -129,15 +129,25 @@ fn abstract_manager_class(asynchronous: bool) -> i64 {
     // abstract and cannot be instantiated.
     abc::mark_abstract(exit);
     let hook = value::native_function_new("contextlib", hook_function, 2);
+    // CPython publishes `__class_getitem__ = classmethod(types.GenericAlias)`,
+    // so `AbstractContextManager[...]`/`AbstractAsyncContextManager[...]` are
+    // legal annotation and base-class forms. The shared `_collections_abc`
+    // hook builds the same alias value.
+    let getitem = value::native_function_new("_collections_abc", "_abc_class_getitem", 2);
     // `__slots__ = ()`, as in CPython's definition.
     let slots = value::tuple_new(Vec::new());
-    let roots = heap::root_values(&[base, enter, exit, hook, slots]);
+    let roots = heap::root_values(&[base, enter, exit, hook, getitem, slots]);
     let methods = vec![
         (enter_name.to_string(), enter, hydro_ir::MethodKind::Normal),
         (exit_name.to_string(), exit, hydro_ir::MethodKind::Normal),
         (
             "__subclasshook__".to_string(),
             hook,
+            hydro_ir::MethodKind::Classmethod,
+        ),
+        (
+            "__class_getitem__".to_string(),
+            getitem,
             hydro_ir::MethodKind::Classmethod,
         ),
     ];

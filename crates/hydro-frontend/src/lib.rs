@@ -2020,54 +2020,15 @@ impl ModuleLoader {
             return false;
         };
         let package = final_module.package.as_str();
-        for stmt in &module.body {
-            match stmt {
-                ast::Stmt::Import(s) => {
-                    for alias in &s.names {
-                        let imported = alias.name.as_str();
-                        if hydro_ir::stdlib::module(imported).is_some() {
-                            continue;
-                        }
-                        if extension_referenced(&final_module.path, package, imported) {
-                            return false;
-                        }
-                    }
-                }
-                ast::Stmt::ImportFrom(s) => {
-                    let level = s.level.as_ref().map(|level| level.to_u32()).unwrap_or(0);
-                    let Ok(module_name) = lower::resolve_import_name(
-                        level,
-                        s.module.as_ref().map(|module| module.as_str()),
-                        package,
-                    ) else {
-                        return false;
-                    };
-                    if hydro_ir::stdlib::module(&module_name).is_some() {
-                        continue;
-                    }
-                    if extension_referenced(&final_module.path, package, &module_name) {
-                        return false;
-                    }
-                    for alias in &s.names {
-                        if alias.name.as_str() == "*" {
-                            // Star imports cannot be linked without knowing
-                            // the extension's members.
-                            return false;
-                        }
-                        let full = format!("{module_name}.{}", alias.name);
-                        if extension_referenced(&final_module.path, package, &full) {
-                            return false;
-                        }
-                    }
-                }
-                other => {
-                    if !declaration_only_stmt(other, name) {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
+        // The `try` body runs on every run, so linking a resolvable target is
+        // faithful unless the target can refuse to import (an
+        // initialization-time `raise`) or needs an extension loader. Control
+        // flow is allowed: the target's own `if`/`try` statements execute at
+        // import time in CPython too, and deferring such a module would leave
+        // the runtime to interpret its source (losing compiled-module identity
+        // and frame metadata).
+        !import_time_raise(&module.body)
+            && optional_target_linkable(&final_module.path, package, &module.body)
     }
 
     /// Links a module named by a *nested* import when it lives in the
@@ -3272,6 +3233,77 @@ fn extension_referenced(source: &Path, package: &str, name: &str) -> bool {
         lower::extension_lookup_from_package(source, package, name),
         lower::ExtensionLookup::Missing
     )
+}
+
+/// Whether every import reachable at import time in `stmts` can be linked by
+/// the frontend: no compiled extension and no star import.
+///
+/// Function bodies do not run while the module initializes, so their imports
+/// are not inspected; class bodies do run, and control-flow bodies may run, so
+/// both are descended into. Together with [`import_time_raise`], this is the
+/// gate for linking a module named by a module-level `try: import ...`: the
+/// statement executes on every run, so its target must not need the runtime
+/// extension loader and must not refuse to import under some platform.
+fn optional_target_linkable(path: &Path, package: &str, stmts: &[ast::Stmt]) -> bool {
+    stmts.iter().all(|stmt| match stmt {
+        ast::Stmt::Import(s) => s.names.iter().all(|alias| {
+            let imported = alias.name.as_str();
+            hydro_ir::stdlib::module(imported).is_some()
+                || !extension_referenced(path, package, imported)
+        }),
+        ast::Stmt::ImportFrom(s) => {
+            let level = s.level.as_ref().map(|level| level.to_u32()).unwrap_or(0);
+            let Ok(module_name) = lower::resolve_import_name(
+                level,
+                s.module.as_ref().map(|module| module.as_str()),
+                package,
+            ) else {
+                return false;
+            };
+            if hydro_ir::stdlib::module(&module_name).is_some() {
+                return true;
+            }
+            if extension_referenced(path, package, &module_name) {
+                return false;
+            }
+            s.names.iter().all(|alias| {
+                let name = alias.name.as_str();
+                name != "*"
+                    && !extension_referenced(path, package, &format!("{module_name}.{name}"))
+            })
+        }
+        // Definitions only bind names; a class body, however, executes.
+        ast::Stmt::FunctionDef(_) | ast::Stmt::AsyncFunctionDef(_) => true,
+        ast::Stmt::ClassDef(s) => optional_target_linkable(path, package, &s.body),
+        ast::Stmt::If(s) => {
+            optional_target_linkable(path, package, &s.body)
+                && optional_target_linkable(path, package, &s.orelse)
+        }
+        ast::Stmt::For(s) => {
+            optional_target_linkable(path, package, &s.body)
+                && optional_target_linkable(path, package, &s.orelse)
+        }
+        ast::Stmt::AsyncFor(s) => {
+            optional_target_linkable(path, package, &s.body)
+                && optional_target_linkable(path, package, &s.orelse)
+        }
+        ast::Stmt::While(s) => {
+            optional_target_linkable(path, package, &s.body)
+                && optional_target_linkable(path, package, &s.orelse)
+        }
+        ast::Stmt::With(s) => optional_target_linkable(path, package, &s.body),
+        ast::Stmt::AsyncWith(s) => optional_target_linkable(path, package, &s.body),
+        ast::Stmt::Try(s) => {
+            optional_target_linkable(path, package, &s.body)
+                && optional_target_linkable(path, package, &s.orelse)
+                && optional_target_linkable(path, package, &s.finalbody)
+                && s.handlers.iter().all(|handler| {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    optional_target_linkable(path, package, &handler.body)
+                })
+        }
+        _ => true,
+    })
 }
 
 /// Whether `path` lives inside a configured third-party site tree.

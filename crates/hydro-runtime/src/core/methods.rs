@@ -1827,6 +1827,34 @@ fn descriptor_value_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     if state.kind == value::DescriptorKind::TypeAnnotations {
         return annotations_descriptor_method(obj, method, args);
     }
+    // `classmethod.__get__(instance, owner)` binds the owner class;
+    // `staticmethod.__get__` returns the wrapped callable. CPython exposes both
+    // so descriptor helpers can invoke the protocol explicitly
+    // (`classmethod(f).__get__`, used by `concurrent.interpreters._crossinterp`).
+    if matches!(
+        state.kind,
+        value::DescriptorKind::Classmethod | value::DescriptorKind::Staticmethod
+    ) {
+        return match method {
+            "__get__" => {
+                if let Some(err) = check_arity("__get__", method, args.len(), 1, 2) {
+                    return err;
+                }
+                let owner = match args.get(1).copied() {
+                    Some(owner) if owner != NONE => owner,
+                    _ if args[0] != NONE => value::type_class(args[0]),
+                    _ => NONE,
+                };
+                match state.kind {
+                    value::DescriptorKind::Classmethod => {
+                        value::partial_new(state.target, vec![owner])
+                    }
+                    _ => state.target,
+                }
+            }
+            _ => attribute_error(obj, method),
+        };
+    }
     if state.kind != value::DescriptorKind::Property {
         return attribute_error(obj, method);
     }
@@ -6855,6 +6883,14 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 ) =>
             {
                 state.target
+            }
+            "__get__"
+                if matches!(
+                    state.kind,
+                    value::DescriptorKind::Classmethod | value::DescriptorKind::Staticmethod
+                ) =>
+            {
+                value::bound_method_new(obj, attr.to_string())
             }
             "__get__" | "__set__" if state.kind == value::DescriptorKind::TypeAnnotations => {
                 value::bound_method_new(obj, attr.to_string())

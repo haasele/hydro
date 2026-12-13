@@ -8,20 +8,19 @@ An app passes only when the oracle, Hydro JIT and (unless `--no-aot`) the AOT bi
 
 | Status | Packages |
 | --- | ---: |
-| output_diff | 1 |
-| pass | 4 |
-| runtime_error | 3 |
+| pass | 7 |
+| runtime_error | 1 |
 | **Total** | 8 |
 
 ## Packages
 
 | # | Package | Kind | Version | Status | Detail |
 | ---: | --- | --- | --- | --- | --- |
-| 15 | `pygments` | pure | 2.21.0 | runtime_error | jit: Exception: backreferences are not supported |
-| 19 | `click` | pure | 8.5.1 | pass | - |
-| 21 | `anyio` | pure | 4.16.0 | runtime_error | jit: NameError: name 'TaskGroup' is not defined |
-| 22 | `typing-inspection` | pure | 0.4.5 | pass | - |
-| 46 | `platformdirs` | pure | 4.14.10 | pass | - |
-| 49 | `pathspec` | pure | 1.1.1 | output_diff | stdout differs: jit |
-| 50 | `filelock` | pure | 4.5.1 | runtime_error | jit: NameError: name 'name' is not defined |
-| 52 | `markdown-it-py` | pure | 4.3.0 | pass | - |
+| 31 | `httpx` | pure | 0.29.0 | pass | - |
+| 32 | `httpcore` | pure | 1.0.9 | pass | - |
+| 35 | `pyjwt` | pure | 2.15.1 | pass | - |
+| 38 | `tzdata` | pure | 2026.6 | pass | - |
+| 39 | `starlette` | pure | 1.10.0 | runtime_error | jit: TypeError: ParseResult() takes no arguments |
+| 54 | `tomlkit` | pure | 0.15.3 | pass | - |
+| 55 | `rich` | pure | 15.0.0 | pass | - |
+| 74 | `pyasn1` | pure | 0.6.5 | pass | - |

@@ -1353,6 +1353,18 @@ pub(crate) fn bytes_build(argc: usize, argv: *const i64) -> i64 {
     if let Some(bytes) = value::as_bytes(args[0]) {
         return value::bytes_from_slice(bytes);
     }
+    // CPython's `PyObject_Bytes` consults `__bytes__` before the integer,
+    // sequence and iterable constructor forms (`h11.ReceiveBuffer` exposes its
+    // buffered data this way).
+    if let Some(result) = ops::instance_method_call(args[0], "__bytes__", &[args[0]]) {
+        if exc::pending() {
+            return result;
+        }
+        if value::as_bytes(result).is_none() || value::as_bytearray(result).is_some() {
+            return exc::raise_with_message(TYPE_ERROR, "__bytes__ returned non-bytes");
+        }
+        return result;
+    }
     // `bytes(memoryview)` copies the visible bytes (contiguous by
     // construction in this runtime).
     if let Some(view) = value::as_memoryview(args[0]) {
@@ -6738,6 +6750,20 @@ fn type_new_impl(
             );
         }
     }
+    // A class statement's `__build_class__` resolves PEP 560 bases before
+    // validating them; only the direct `type(...)`/`type.__new__` forms leave
+    // an unresolved base to report CPython's dedicated error below.
+    let mut bases = bases;
+    let mut original_bases = None;
+    if run_prepare {
+        match value::resolve_mro_entries_tuple(&name_text, bases) {
+            Some((resolved, original)) => {
+                bases = resolved;
+                original_bases = original;
+            }
+            None => return NONE,
+        }
+    }
     let Some(base_values) = value::as_tuple(bases) else {
         return exc::raise_with_message(
             TYPE_ERROR,
@@ -6832,6 +6858,12 @@ fn type_new_impl(
         } else {
             attrs.push((attr.to_string(), item));
         }
+    }
+    // `__build_class__` records the declared bases after the body ran, so the
+    // hook-expanded bases in `__bases__` still keep the source spelling here.
+    if let Some(original) = original_bases {
+        attrs.retain(|(name, _)| name != "__orig_bases__");
+        attrs.push(("__orig_bases__".to_string(), original));
     }
     if !run_hooks {
         value::class_new_multi_without_hooks(name_text, base_values, metaclass, methods, attrs)
@@ -11081,19 +11113,51 @@ fn python_class_of(value: i64) -> Result<Option<i64>, ()> {
 /// a user class that merely shares the name out of this path.
 fn typing_alias_class(class: i64) -> Option<i64> {
     let name = value::class_display_name(class)?;
+    // Map the name first: `typing::constant` raises `AttributeError` for a
+    // name it does not know, and calling it for every user class (enum's
+    // `isinstance(base, EnumType)`) would leak a pending exception.
+    enum Origin {
+        Builtin(Builtin),
+        Collections(&'static str),
+        Module(&'static str, &'static str),
+        Pattern(&'static str),
+    }
     let origin = match name {
-        "List" => Builtin::List,
-        "Dict" => Builtin::Dict,
-        "Set" => Builtin::Set,
-        "FrozenSet" => Builtin::Frozenset,
-        "Tuple" => Builtin::Tuple,
-        "Type" => Builtin::Type,
+        "List" => Origin::Builtin(Builtin::List),
+        "Dict" => Origin::Builtin(Builtin::Dict),
+        "Set" => Origin::Builtin(Builtin::Set),
+        "FrozenSet" => Origin::Builtin(Builtin::Frozenset),
+        "Tuple" => Origin::Builtin(Builtin::Tuple),
+        "Type" => Origin::Builtin(Builtin::Type),
+        // The remaining bare aliases are `collections.abc` classes in CPython
+        // (`typing.Sequence.__instancecheck__` delegates to
+        // `collections.abc.Sequence`). `AbstractSet` is `typing`'s spelling of
+        // `Set`.
+        "AbstractSet" => Origin::Collections("Set"),
+        "Iterable" | "Iterator" | "Generator" | "Reversible" | "Container" | "Collection"
+        | "MutableSet" | "Mapping" | "MutableMapping" | "Sequence" | "MutableSequence"
+        | "MappingView" | "KeysView" | "ItemsView" | "ValuesView" | "Hashable" | "Sized"
+        | "Awaitable" | "Coroutine" | "AsyncIterable" | "AsyncIterator" | "AsyncGenerator" => {
+            Origin::Collections(name)
+        }
+        "DefaultDict" => Origin::Module("collections", "defaultdict"),
+        "Deque" => Origin::Module("collections", "deque"),
+        "Counter" => Origin::Module("collections", "Counter"),
+        "ChainMap" => Origin::Module("collections", "ChainMap"),
+        "OrderedDict" => Origin::Module("collections", "OrderedDict"),
+        "Pattern" => Origin::Pattern("Pattern"),
+        "Match" => Origin::Pattern("Match"),
         _ => return None,
     };
     if crate::modules::typing::constant(name) != class {
         return None;
     }
-    value::builtin_type_class(value::builtin_function_new(origin))
+    match origin {
+        Origin::Builtin(builtin) => value::builtin_type_class(value::builtin_function_new(builtin)),
+        Origin::Collections(name) => Some(crate::modules::collections_abc::constant(name)),
+        Origin::Module(module, name) => Some(crate::modules::module_get_by_name(module, name)),
+        Origin::Pattern(name) => Some(crate::modules::re::constant(name)),
+    }
 }
 
 /// CPython's `object_isinstance` for a class operand: the direct type test,
@@ -11401,6 +11465,55 @@ fn named_type_check(value: i64, name: &str) -> Option<bool> {
     })
 }
 
+/// Structural check for a built-in `typing.Supports*` protocol.
+///
+/// The protocol's single abstract method names the capability. Native values
+/// answer by kind, and any object with a class answers through the class's
+/// method table without invoking it (`isinstance` must not call the method).
+fn supports_protocol_instance(value: i64, protocol: &str) -> bool {
+    let method = match protocol {
+        "SupportsInt" => "__int__",
+        "SupportsFloat" => "__float__",
+        "SupportsIndex" => "__index__",
+        "SupportsBytes" => "__bytes__",
+        "SupportsAbs" => "__abs__",
+        "SupportsComplex" => "__complex__",
+        "SupportsRound" => "__round__",
+        _ => return false,
+    };
+    if let Some(class) = value::instance_class_value(value) {
+        if value::class_lookup(class, method).is_some()
+            || value::instance_attr(value, method).is_some()
+        {
+            return true;
+        }
+    }
+    match protocol {
+        // `int`, `float` and `bool` implement both conversions.
+        "SupportsInt" | "SupportsFloat" => {
+            value::as_integer(value).is_some()
+                || value::as_bigint(value).is_some()
+                || value::as_float(value).is_some()
+        }
+        "SupportsIndex" => value::as_integer(value).is_some() || value::as_bigint(value).is_some(),
+        // `bytearray` has `__bytes__`; `bytes` itself does not.
+        "SupportsBytes" => value::as_bytearray(value).is_some(),
+        "SupportsAbs" => {
+            value::as_integer(value).is_some()
+                || value::as_bigint(value).is_some()
+                || value::as_float(value).is_some()
+                || is_complex_instance(value)
+        }
+        "SupportsComplex" => is_complex_instance(value),
+        "SupportsRound" => {
+            value::as_integer(value).is_some()
+                || value::as_bigint(value).is_some()
+                || value::as_float(value).is_some()
+        }
+        _ => false,
+    }
+}
+
 /// Whether `value` is an instance of `class` (or one of its subclasses).
 ///
 /// Besides the base chain of class instances this resolves the two runtime
@@ -11469,6 +11582,9 @@ fn instance_of(value: i64, class: i64) -> bool {
     if value::is_partial_class(class) {
         return value::as_function(value)
             .is_some_and(|function| matches!(&function.body, FunctionBody::Partial { .. }));
+    }
+    if let Some(protocol) = crate::modules::typing::supports_protocol_name(class) {
+        return supports_protocol_instance(value, protocol);
     }
     if is_protocol_class(class) {
         return protocol_instance_of(value, class);

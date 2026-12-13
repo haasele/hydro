@@ -1955,8 +1955,45 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "get_event_loop" => get_event_loop(),
         "get_running_loop" => get_running_loop(),
         "staggered_race" => staggered_race(args),
+        // `asyncio.coroutines` predicates (re-exported by `asyncio`): look
+        // through the `_is_coroutine` marker `asyncio.coroutine` set.
+        "iscoroutinefunction" => is_coroutine_function(args),
+        "iscoroutine" => is_coroutine(args),
         _ => missing_attribute(function),
     }
+}
+
+/// Whether `obj` carries the `asyncio.coroutine`-style `_is_coroutine`
+/// marker. The marker is compared by identity with the sentinel.
+fn has_coroutine_marker(obj: i64) -> bool {
+    let Some(marker) = coroutines_constant("_is_coroutine") else {
+        return false;
+    };
+    let name = b"_is_coroutine";
+    if crate::core::methods::hasattr(obj, name.as_ptr(), name.len()) != value::TRUE {
+        return false;
+    }
+    crate::core::methods::getattr(obj, name.as_ptr(), name.len()) == marker
+}
+
+/// `asyncio.iscoroutinefunction(func)`.
+fn is_coroutine_function(args: &[i64]) -> i64 {
+    let Some(&obj) = args.first() else {
+        return value::FALSE;
+    };
+    let result = crate::modules::inspect::call("iscoroutinefunction", &[obj]);
+    if exc::pending() {
+        return result;
+    }
+    if result == value::TRUE {
+        return value::TRUE;
+    }
+    value::bool_value(has_coroutine_marker(obj))
+}
+
+/// `asyncio.iscoroutine(obj)`.
+fn is_coroutine(args: &[i64]) -> i64 {
+    crate::modules::inspect::call("iscoroutine", args)
 }
 
 /// Module-aware dispatch for the `asyncio` tree.
