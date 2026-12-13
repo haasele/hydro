@@ -1406,6 +1406,9 @@ def env_for_runs(source: Path) -> tuple[dict[str, str], dict[str, str]]:
     # Compile them to the dynamic operation instead of failing the build;
     # syntax/unsupported-construct diagnostics stay fatal.
     hydro_env["HYDRO_COMPAT_RUNTIME_ERRORS"] = "1"
+    # CPython's own test files are not written against Hydro's strict typing
+    # rules; they must keep exact CPython runtime semantics (`docs/STRICT_TYPING.md`).
+    hydro_env["HYDRO_TYPES"] = "none"
     hydro_env["HYDRO_COMPILE_CACHE_DIR"] = compile_cache_dir()
     return cpython_env, hydro_env
 

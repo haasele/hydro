@@ -187,6 +187,8 @@ def make_env(site: Path) -> dict[str, str]:
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
     env["PYTHONNOUSERSITE"] = "1"
+    # Third-party applications are not written against strict typing.
+    env["HYDRO_TYPES"] = "none"
     env.setdefault("NO_COLOR", "1")
     return env
 

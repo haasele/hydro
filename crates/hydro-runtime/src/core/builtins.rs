@@ -9747,7 +9747,46 @@ fn extremum(name: &str, argc: usize, argv: *const i64, want_max: bool) -> i64 {
             &format!("{name} expected at least 1 argument, got 0"),
         );
     }
+    // The three-argument `min(a, b, c)` shape is a hot loop idiom (`current[j] =
+    // min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost)`).
+    // When every candidate is a tagged `int` and there is no key function, the
+    // comparison is a plain payload compare; the original tagged value is
+    // returned so tie-breaking and representation are unchanged. A single
+    // candidate is the iterable form (`max(xs)`), which must be iterated, so the
+    // fast path only applies when there are two or more direct candidates.
+    if key == NONE && candidates.len() >= 2 {
+        if let Some(result) = int_extremum(candidates, want_max) {
+            return result;
+        }
+    }
     extremum_values(name, candidates, key, None, want_max)
+}
+
+/// `min`/`max` over tagged integers without materialising the generic path.
+/// Returns `None` when any candidate is not a tagged `int` (including `bool`,
+/// which uses the special-immediate tag), leaving the decision to
+/// [`extremum_values`].
+fn int_extremum(candidates: &[i64], want_max: bool) -> Option<i64> {
+    let mut best = *candidates.first()?;
+    if !value::is_int(best) {
+        return None;
+    }
+    for &candidate in &candidates[1..] {
+        if !value::is_int(candidate) {
+            return None;
+        }
+        let candidate_payload = candidate >> 3;
+        let best_payload = best >> 3;
+        let take = if want_max {
+            candidate_payload > best_payload
+        } else {
+            candidate_payload < best_payload
+        };
+        if take {
+            best = candidate;
+        }
+    }
+    Some(best)
 }
 
 /// Shared `max`/`min` evaluation over already-split candidates.

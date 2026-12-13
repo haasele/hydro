@@ -2728,6 +2728,12 @@ pub struct Lowerer<'a> {
     /// matching CPython's stringified-annotation mode. This is what makes
     /// modules whose annotations mention `TYPE_CHECKING`-only imports work.
     future_annotations: bool,
+    /// Reject definitely-invalid shapes at compile time for the user's entry
+    /// unit (a lambda `*args` parameter, an unknown member of a native module).
+    /// Enabled per unit by [`lower_modules`](crate::lower_modules); the gradual
+    /// low-level API and compatibility harnesses leave it off. See
+    /// [`crate::sema::Infer::set_strict_calls`].
+    strict_checks: bool,
     /// Some function body of this unit seeds a local or cell with the unbound
     /// sentinel, so the module body must publish it.
     needs_unbound_sentinel: bool,
@@ -3370,6 +3376,7 @@ impl<'a> Lowerer<'a> {
             mirror_all_globals: false,
             dynamic_module_bindings: false,
             future_annotations: false,
+            strict_checks: false,
             needs_unbound_sentinel: false,
             unbound_capture_names: HashSet::new(),
             session_mode: false,
@@ -3494,6 +3501,11 @@ impl<'a> Lowerer<'a> {
     /// module keeps static linking.
     pub fn set_dynamic_module_bindings(&mut self, enabled: bool) {
         self.dynamic_module_bindings = enabled;
+    }
+
+    /// Enable the entry-unit compile-time checks (see [`Self::strict_checks`]).
+    pub fn set_strict_checks(&mut self, enabled: bool) {
+        self.strict_checks = enabled;
     }
 
     /// Whether `name` is a module-level binding that must be re-read from the
@@ -9043,6 +9055,17 @@ impl<'a> Lowerer<'a> {
             // genuinely absent one raises the same `AttributeError` CPython
             // raises when the read executes. Python-source modules keep every
             // member the curated table does not list for the same reason.
+            //
+            // The entry unit of a project compile instead rejects an unknown
+            // member of a closed native module (`math.nope`, `os.nope`,
+            // `json.nope`) at compile time: the caller reports it as
+            // `module '...' has no attribute '...'`. Compatibility harnesses
+            // disable the check (`HYDRO_TYPES=none`), and imported units keep
+            // the runtime-authority behaviour, so stdlib/ecosystem code is
+            // unaffected.
+            if self.strict_checks {
+                return None;
+            }
             return Some(HExpr {
                 kind: HExprKind::ModuleAttr {
                     module: module.name.to_string(),
@@ -24136,6 +24159,17 @@ impl<'a> Lowerer<'a> {
             );
         }
         if let Some(vararg) = &l.args.vararg {
+            // The entry-unit checks reject a lambda `*args` parameter: a
+            // lambda has no source signature to type its vararg element, and a
+            // user program that relies on one is outside the typed surface.
+            // Imported stdlib/ecosystem modules keep the runtime support.
+            if self.strict_checks {
+                self.error_at_code(
+                    vararg.range,
+                    codes::UNSUPPORTED,
+                    "lambda does not support a vararg (*args) parameter",
+                );
+            }
             // Omitted `*args` binds an empty tuple, exactly like a `def`.
             self.add_param(
                 vararg,

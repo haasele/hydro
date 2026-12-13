@@ -45,6 +45,15 @@ pub struct Infer {
     /// variables a body use reads the slot through, so locals that receive a
     /// parameter value inherit it as well.
     gradual: HashSet<u32>,
+    /// Whether the checker rejects literal, definitely-invalid call shapes
+    /// (`map(5, xs)`, `sum([1], "x")`, `for x in 5`, `1 in 2`, ...) at compile
+    /// time instead of leaving them to the runtime.
+    ///
+    /// This is the entry-unit default for a project compile (`check_file`); it
+    /// is disabled for the gradual low-level API ([`check_source`]) and when a
+    /// compatibility harness sets `HYDRO_TYPES=none`, so CPython's own test
+    /// suite and third-party code keep exact runtime semantics.
+    strict_calls: bool,
 }
 
 impl Infer {
@@ -53,7 +62,19 @@ impl Infer {
             parent: Vec::new(),
             binding: Vec::new(),
             gradual: HashSet::new(),
+            strict_calls: false,
         }
+    }
+
+    /// Enable or disable the compile-time checks for definitely-invalid call
+    /// and iteration shapes. See [`Infer::strict_calls`].
+    pub fn set_strict_calls(&mut self, enabled: bool) {
+        self.strict_calls = enabled;
+    }
+
+    /// Whether the compile-time call/iteration checks run.
+    pub fn strict_calls(&self) -> bool {
+        self.strict_calls
     }
 
     /// Mark a type slot as an unannotated parameter. Only inference variables
@@ -2534,7 +2555,31 @@ impl<'a> Checker<'a> {
                 Ty::Var(_) => {
                     let _ = self.inf.unify(clause.iterable.ty, Ty::Concrete(Type::Any));
                 }
-                Ty::Concrete(_) => {}
+                Ty::Concrete(t) => {
+                    // A comprehension over a literal non-iterable
+                    // (`[i for i in 5]`) can never run; the entry-unit checks
+                    // reject it at compile time like the builtin iterable
+                    // checks do.
+                    let iterable = matches!(
+                        t,
+                        Type::List
+                            | Type::Tuple
+                            | Type::Set
+                            | Type::Str
+                            | Type::Bytes
+                            | Type::Dict
+                            | Type::Range
+                            | Type::Any
+                            | Type::Never
+                    );
+                    if !iterable && self.inf.strict_calls() {
+                        self.error(
+                            clause.iterable.line,
+                            clause.iterable.col,
+                            format!("'{}' object is not iterable", t.name()),
+                        );
+                    }
+                }
             }
             match &clause.target {
                 HCompTarget::Name(id) => {
@@ -3852,10 +3897,22 @@ impl<'a> Checker<'a> {
                     Some(Type::Bool)
                 }
             }
-            // A non-iterable right operand is a runtime `TypeError` in
-            // CPython, never a compile-time rejection: a short-circuited
-            // chain such as `1 < 1 in 1` never evaluates the membership.
-            _ => Some(Type::Bool),
+            // A right operand that is definitely not iterable (`1 in 2`) is a
+            // guaranteed `TypeError`; the entry-unit checks reject it like the
+            // CPython compiler's own static diagnostics do. The gradual
+            // low-level API leaves it to the runtime, where a short-circuited
+            // chain such as `1 < 1 in 1` may never evaluate it.
+            _ => {
+                if self.inf.strict_calls() {
+                    self.error(
+                        line,
+                        col,
+                        format!("'{}' object is not iterable", right.name()),
+                    );
+                    return None;
+                }
+                Some(Type::Bool)
+            }
         }
     }
 
@@ -4599,7 +4656,26 @@ impl<'a> Checker<'a> {
                         self.error(arg_line, arg_col, "sum() argument must be iterable")
                     }
                 }
-                // CPython accepts any start value (`sum([[1], [2]], [])`
+                // A string/bytes start makes `start + element` a guaranteed
+                // failure for the numeric sums CPython documents; reject the
+                // literal shape in the entry-unit checks.
+                if self.inf.strict_calls() {
+                    if let Some(&(start_ty, start_line, start_col)) = args.get(1) {
+                        if let Ty::Concrete(t) = self.inf.resolve(start_ty) {
+                            if matches!(t, Type::Str | Type::Bytes) {
+                                self.error(
+                                    start_line,
+                                    start_col,
+                                    format!(
+                                        "sum() argument 'start' must be a number, not {}",
+                                        t.name()
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                // CPython accepts any other start value (`sum([[1], [2]], [])`
                 // concatenates lists); the addition is checked at runtime.
                 let result = if range_input { Type::Int } else { Type::Any };
                 let _ = self.inf.unify(out, Ty::Concrete(result));
@@ -4664,13 +4740,30 @@ impl<'a> Checker<'a> {
                     let _ = self.inf.unify(out, Ty::Concrete(Type::List));
                     return;
                 }
-                // CPython validates the callable when the result is consumed,
-                // so a non-callable first argument (`filter(42, (1, 2))`) is a
-                // legal construction that only fails at call time; only the
-                // iterable argument is a static contract.
-                let (ty, _, _) = args[0];
-                if matches!(self.inf.resolve(ty), Ty::Var(_)) {
-                    let _ = self.inf.unify(ty, Ty::Concrete(Type::Any));
+                // CPython validates the callable only when the result is
+                // consumed, but a literal non-callable (`map(5, xs)`) is a
+                // guaranteed failure. The entry-unit checks reject it; the
+                // gradual API leaves it to the runtime.
+                let (ty, first_line, first_col) = args[0];
+                match self.inf.resolve(ty) {
+                    Ty::Var(_) => {
+                        let _ = self.inf.unify(ty, Ty::Concrete(Type::Any));
+                    }
+                    Ty::Concrete(t) => {
+                        let callable =
+                            matches!(t, Type::Function | Type::Any | Type::None | Type::Never);
+                        if !callable && self.inf.strict_calls() {
+                            self.error(
+                                first_line,
+                                first_col,
+                                format!(
+                                    "{}() first argument must be callable, not {}",
+                                    builtin.name(),
+                                    t.name()
+                                ),
+                            );
+                        }
+                    }
                 }
                 let (ty, arg_line, arg_col) = args[1];
                 match self.inf.resolve(ty) {

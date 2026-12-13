@@ -5800,9 +5800,63 @@ pub(crate) fn str_len(v: i64) -> Option<usize> {
 
 /// The one-character string at code-point index `index`, or `None` past the
 /// end. Amortised O(1) for both ASCII and non-ASCII payloads.
+///
+/// Code points `0..=255` (every ASCII/Latin-1 character, the overwhelmingly
+/// common case in text algorithms) are served from a per-thread intern table:
+/// the object is immutable, CPython interns the same characters, and returning
+/// the cached value removes one heap allocation per indexed read. The cache is
+/// invalidated when the heap generation changes (`hydro_runtime_init`), so a
+/// pointer from a previous program run is never reused.
 pub(crate) fn str_char_at(v: i64, index: usize) -> Option<i64> {
     let data = as_str_data(v)?;
-    data.char_at(index).map(|ch| str_alloc(ch.to_string()))
+    let ch = data.char_at(index)?;
+    Some(intern_char(ch))
+}
+
+// One cached object per code point below 256. Reads are lock-free atomic
+// loads; only the first materialisation and a heap generation change take the
+// lock. The entries are process-wide GC roots (CPython interns Latin-1
+// characters process-wide too) and are dropped by `hydro_runtime_init`, which
+// bumps the generation the table compares against.
+static CHAR_CACHE_GENERATION: AtomicU64 = AtomicU64::new(u64::MAX);
+static CHAR_CACHE: [AtomicI64; 256] = [const { AtomicI64::new(0) }; 256];
+static CHAR_CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+fn intern_char(ch: char) -> i64 {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    let code = ch as u32;
+    if code >= 256 {
+        return str_alloc(ch.to_string());
+    }
+    let generation = crate::heap::generation();
+    if CHAR_CACHE_GENERATION.load(AtomicOrdering::Acquire) != generation {
+        let _guard = CHAR_CACHE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if CHAR_CACHE_GENERATION.load(AtomicOrdering::Acquire) != generation {
+            // A reset freed every previous object; drop the stale pointers.
+            for slot in &CHAR_CACHE {
+                slot.store(0, AtomicOrdering::Relaxed);
+            }
+            CHAR_CACHE_GENERATION.store(generation, AtomicOrdering::Release);
+        }
+    }
+    let slot = &CHAR_CACHE[code as usize];
+    let cached = slot.load(AtomicOrdering::Acquire);
+    if cached != 0 {
+        return cached;
+    }
+    let _guard = CHAR_CACHE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cached = slot.load(AtomicOrdering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let value = str_alloc(ch.to_string());
+    crate::heap::add_global_root(value);
+    slot.store(value, AtomicOrdering::Release);
+    value
 }
 
 // Lone surrogates in the string payload
