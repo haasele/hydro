@@ -8492,11 +8492,6 @@ fn is_builtin_dict_type(obj: i64) -> bool {
 /// `issubclass`/`isinstance`, hashing and the MRO.
 fn type_class_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     match method {
-        // `type.__init__(cls, name, bases, ns)` is CPython's no-op metaclass
-        // tail: it accepts the three class-creation arguments and ignores
-        // them. A metaclass written in Python reaches it through
-        // `super(Meta, cls).__init__(name, bases, attrs)`.
-        "__init__" => NONE,
         "__new__" => {
             // `type.__new__` is a static method: its first argument is the
             // metatype, followed by exactly `name`, `bases` and `namespace`.
