@@ -995,6 +995,10 @@ struct ClassPlan {
     /// The class uses the `typing.NamedTuple` class form. Like a dataclass it
     /// consumes its annotations at compile time to synthesize fields.
     namedtuple: bool,
+    /// Field names of a `typing.NamedTuple` class form, in declaration order.
+    /// Published as the class's `_fields` tuple, which record consumers such
+    /// as `urllib3` iterate.
+    namedtuple_fields: Vec<String>,
     /// True when the class body executes statements the static plan cannot
     /// express (`del`, `if`, `for`, `with`, `try`, `raise`, calls, …). Such a
     /// body runs at runtime against a namespace `dict`, preserving CPython's
@@ -2669,6 +2673,13 @@ pub struct Lowerer<'a> {
     package: String,
     /// Module-level names mirrored into the runtime global table.
     global_names: HashSet<String>,
+    /// Module-level bindings whose name is also a builtin (`len = 5`,
+    /// `ConnectionError = ConnectionError`). CPython resolves module names
+    /// with `LOAD_NAME`/`LOAD_GLOBAL`, which fall through to the builtins
+    /// namespace when the module dict has no entry. Their reads therefore go
+    /// through the runtime global table (which has that fallback) and their
+    /// stores are always mirrored into it.
+    builtin_shadowed_names: HashSet<String>,
     /// Every module-level name this unit binds itself — assignments,
     /// definitions and import bindings, including those inside module-level
     /// compound statements.
@@ -3351,6 +3362,7 @@ impl<'a> Lowerer<'a> {
             dunder_name: "__main__".to_string(),
             package: String::new(),
             global_names: HashSet::new(),
+            builtin_shadowed_names: HashSet::new(),
             unit_bound_names: HashSet::new(),
             used_globals: HashSet::new(),
             mutated_globals: HashSet::new(),
@@ -3888,6 +3900,18 @@ impl<'a> Lowerer<'a> {
         // reads the existing (session) value first, so it must not make the
         // name shadow a builtin by itself.
         collect_source_bound_names(&module.body, &mut self.unit_bound_names, false);
+        // A module-level binding of a builtin name shadows it, but CPython's
+        // `LOAD_NAME` still falls back to the builtins namespace until the
+        // module dict gets the entry. Such reads use the runtime global table
+        // (same fallback) and every store is mirrored there.
+        self.builtin_shadowed_names = self
+            .unit_bound_names
+            .iter()
+            .filter(|name| is_builtin_value_name(name))
+            .cloned()
+            .collect();
+        self.used_globals
+            .extend(self.builtin_shadowed_names.iter().cloned());
         let mut module_globals = HashSet::new();
         collect_global_names(&module.body, &mut module_globals);
         // PEP 562 hooks are ordinary module-level bindings: a `def` or an
@@ -5378,6 +5402,7 @@ impl<'a> Lowerer<'a> {
         if !self.mirrors_module_globals()
             && decl.type_params.is_empty()
             && decl.name != "load_tests"
+            && !self.builtin_shadowed_names.contains(decl.name)
         {
             return;
         }
@@ -10105,6 +10130,11 @@ impl<'a> Lowerer<'a> {
             attributes,
             dataclass: is_dataclass,
             namedtuple: is_namedtuple,
+            namedtuple_fields: if is_namedtuple {
+                fields.iter().map(|field| field.name.to_string()).collect()
+            } else {
+                Vec::new()
+            },
             dynamic,
             class_cell,
             global_class,
@@ -11754,6 +11784,7 @@ impl<'a> Lowerer<'a> {
                     self.mirrors_module_globals()
                         || self.used_globals.contains(name)
                         || is_module_protocol_name(name)
+                        || self.builtin_shadowed_names.contains(name)
                 })
                 .collect::<Vec<_>>()
         } else {
@@ -11763,7 +11794,9 @@ impl<'a> Lowerer<'a> {
         let class_global = match &h.kind {
             HStmtKind::ClassDef { target, name, .. }
                 if fs.is_module
-                    && (self.mirrors_module_globals() || self.used_globals.contains(name)) =>
+                    && (self.mirrors_module_globals()
+                        || self.used_globals.contains(name)
+                        || self.builtin_shadowed_names.contains(name)) =>
             {
                 Some((name.clone(), *target))
             }
@@ -16482,6 +16515,41 @@ impl<'a> Lowerer<'a> {
                 }
                 attributes.push(("__dataclass_fields__".to_string(), metadata));
             }
+            // CPython's class-form `NamedTuple` is a `tuple` subclass whose
+            // `_fields` tuple names every field. Hydro stores the field values
+            // as instance attributes; publishing `_fields` (and the matching
+            // `_field_defaults` mapping) makes it a real record for consumers
+            // such as `urllib3`'s pool-key normalizer.
+            if plan.namedtuple {
+                let names: Vec<HExpr> = plan
+                    .namedtuple_fields
+                    .iter()
+                    .map(|field| HExpr {
+                        kind: HExprKind::Const(Const::Str(field.clone())),
+                        ty: Ty::Concrete(Type::Str),
+                        line,
+                        col,
+                    })
+                    .collect();
+                let fields_value = HExpr {
+                    kind: HExprKind::Tuple(names),
+                    ty: Ty::Concrete(Type::Tuple),
+                    line,
+                    col,
+                };
+                let defaults = HExpr {
+                    kind: HExprKind::Dict(Vec::new()),
+                    ty: Ty::Concrete(Type::Dict),
+                    line,
+                    col,
+                };
+                if let Some(scope) = self.class_attr_scopes.last_mut() {
+                    scope.insert("_fields".to_string(), fields_value.clone());
+                    scope.insert("_field_defaults".to_string(), defaults.clone());
+                }
+                attributes.push(("_fields".to_string(), fields_value));
+                attributes.push(("_field_defaults".to_string(), defaults));
+            }
             // A method has no statement of its own in the static plan, but its
             // `def` executes in the class body: lower its defaults now, while
             // the class attribute scope still resolves class-body names.
@@ -18560,8 +18628,11 @@ impl<'a> Lowerer<'a> {
         let op = self.aug_bin_op(s.op, s.range)?;
         let object = self.expr(&attr.value, fs);
         let (object_local, object_ref) = self.aug_temp(fs, attr.value.range());
-        let value = self.expr(&s.value, fs);
         let member = self.mangle_member_name(fs, attr.attr.as_str());
+        // Python reads the current attribute before evaluating the right-hand
+        // side, then applies the in-place operator, then stores the result
+        // back. The read goes into a hidden `$augN` local so the attribute is
+        // fetched exactly once and both the operator and the store see it.
         let read = HExpr {
             kind: HExprKind::GetAttr {
                 object: Box::new(object_ref.clone()),
@@ -18571,16 +18642,8 @@ impl<'a> Lowerer<'a> {
             line,
             col,
         };
-        let updated = HExpr {
-            kind: HExprKind::Bin {
-                op,
-                lhs: Box::new(read),
-                rhs: Box::new(value),
-            },
-            ty: self.infer.fresh(),
-            line,
-            col,
-        };
+        let (value_local, value_ref) = self.aug_temp(fs, s.value.range());
+        let value = self.expr(&s.value, fs);
         let mk_stmt = |kind| HStmt { kind, line, col };
         Some(mk_stmt(HStmtKind::If {
             cond: HExpr {
@@ -18594,10 +18657,19 @@ impl<'a> Lowerer<'a> {
                     target: object_local,
                     value: object,
                 }),
+                mk_stmt(HStmtKind::Assign {
+                    target: value_local,
+                    value: read,
+                }),
+                mk_stmt(HStmtKind::AugAssign {
+                    target: value_local,
+                    op,
+                    value,
+                }),
                 mk_stmt(HStmtKind::SetAttr {
                     object: object_ref,
                     name: member,
-                    value: updated,
+                    value: value_ref,
                 }),
             ],
             else_body: Vec::new(),
@@ -18628,22 +18700,8 @@ impl<'a> Lowerer<'a> {
             line,
             col,
         };
-        let updated = HExpr {
-            kind: HExprKind::Bin {
-                op,
-                lhs: Box::new(read),
-                rhs: Box::new(value),
-            },
-            ty: self.infer.fresh(),
-            line,
-            col,
-        };
+        let (value_local, value_ref) = self.aug_temp(fs, s.value.range());
         let mk_stmt = |kind| HStmt { kind, line, col };
-        let set = mk_stmt(HStmtKind::SetSubscript {
-            object: object_ref,
-            index: index_ref,
-            value: updated,
-        });
         let then_body = vec![
             mk_stmt(HStmtKind::Assign {
                 target: object_local,
@@ -18653,7 +18711,20 @@ impl<'a> Lowerer<'a> {
                 target: index_local,
                 value: index,
             }),
-            set,
+            mk_stmt(HStmtKind::Assign {
+                target: value_local,
+                value: read,
+            }),
+            mk_stmt(HStmtKind::AugAssign {
+                target: value_local,
+                op,
+                value,
+            }),
+            mk_stmt(HStmtKind::SetSubscript {
+                object: object_ref,
+                index: index_ref,
+                value: value_ref,
+            }),
         ];
         let kind = HStmtKind::If {
             cond: HExpr {
@@ -18724,18 +18795,9 @@ impl<'a> Lowerer<'a> {
             line,
             col,
         };
-        let updated = HExpr {
-            kind: HExprKind::Bin {
-                op,
-                lhs: Box::new(read),
-                rhs: Box::new(value),
-            },
-            ty: self.infer.fresh(),
-            line,
-            col,
-        };
+        let (value_local, value_ref) = self.aug_temp(fs, s.value.range());
         let mk_stmt = |kind| HStmt { kind, line, col };
-        let mut then_body = Vec::with_capacity(5);
+        let mut then_body = Vec::with_capacity(6);
         then_body.push(mk_stmt(HStmtKind::Assign {
             target: object_local,
             value: object,
@@ -18746,12 +18808,21 @@ impl<'a> Lowerer<'a> {
                 value,
             }));
         }
+        then_body.push(mk_stmt(HStmtKind::Assign {
+            target: value_local,
+            value: read,
+        }));
+        then_body.push(mk_stmt(HStmtKind::AugAssign {
+            target: value_local,
+            op,
+            value,
+        }));
         then_body.push(mk_stmt(HStmtKind::SetSlice {
             object: object_ref,
             start: Some(Box::new(start)),
             stop: Some(Box::new(stop)),
             step: Some(Box::new(step)),
-            value: updated,
+            value: value_ref,
         }));
         Some(mk_stmt(HStmtKind::If {
             cond: HExpr {
@@ -22553,6 +22624,24 @@ impl<'a> Lowerer<'a> {
                             line,
                             col,
                         }
+                    } else if fs.is_module
+                        && self.builtin_shadowed_names.contains(name)
+                        && fs.unbound.contains(&local)
+                    {
+                        // CPython's module-scope `LOAD_NAME`: the module dict
+                        // has no entry yet, so the builtins namespace answers
+                        // (`ConnectionError = ConnectionError` re-exports the
+                        // builtin). The global table has the same fallback.
+                        self.used_globals.insert(name.to_string());
+                        HExpr {
+                            kind: HExprKind::GlobalGet {
+                                module: self.dunder_name.clone(),
+                                name: name.to_string(),
+                            },
+                            ty: Ty::Concrete(Type::Any),
+                            line,
+                            col,
+                        }
                     } else {
                         self.push_unbound_guard(fs, local, line, col);
                         let ty = self.infer.fresh();
@@ -22707,6 +22796,21 @@ impl<'a> Lowerer<'a> {
                     HExpr {
                         kind: HExprKind::FunctionRef(*id),
                         ty: self.infer.fresh(),
+                        line,
+                        col,
+                    }
+                } else if self.builtin_shadowed_names.contains(name) {
+                    // A module-level binding shadows the builtin of the same
+                    // name (`len = 5`). CPython's `LOAD_GLOBAL` reads the
+                    // module namespace first and only then the builtins
+                    // namespace, so the read goes through the global table.
+                    self.used_globals.insert(name.to_string());
+                    HExpr {
+                        kind: HExprKind::GlobalGet {
+                            module: self.dunder_name.clone(),
+                            name: name.to_string(),
+                        },
+                        ty: Ty::Concrete(Type::Any),
                         line,
                         col,
                     }
@@ -29281,6 +29385,24 @@ fn builtin_by_name(name: &str) -> Option<Builtin> {
 /// builtin instead of raising `NameError`.
 fn is_builtins_member(name: &str) -> bool {
     stdlib::function("builtins", name).is_some() || stdlib::constant("builtins", name).is_some()
+}
+
+/// Whether an unshadowed bare `name` resolves to a builtin value.
+///
+/// Mirrors the builtin branches of name resolution. A module-level binding of
+/// such a name still resolves through the module namespace first, which falls
+/// back to the builtins namespace while the binding is absent (CPython's
+/// `LOAD_NAME`/`LOAD_GLOBAL`), so those reads must go through the runtime
+/// global table instead of a plain local slot.
+fn is_builtin_value_name(name: &str) -> bool {
+    builtin_by_name(name).is_some()
+        || is_attribute_only_builtin(name)
+        || matches!(
+            name,
+            "open" | "object" | "complex" | "NotImplemented" | "__builtins__"
+        )
+        || ExcKind::from_class_name(name).is_some()
+        || stdlib::constant("builtins", name).is_some()
 }
 
 /// Builtins that have no `hydro_ir::Builtin` variant of their own and are

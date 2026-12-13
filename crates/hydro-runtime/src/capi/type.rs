@@ -115,7 +115,16 @@ pub(crate) const SUPPORTED_TYPE_FLAGS: c_ulong = PY_TPFLAGS_HAVE_FINALIZE
     | PY_TPFLAGS_BASETYPE
     | PY_TPFLAGS_HAVE_VECTORCALL
     | PY_TPFLAGS_HAVE_GC
-    | PY_TPFLAGS_HAVE_VERSION_TAG;
+    | PY_TPFLAGS_HAVE_VERSION_TAG
+    // `str` subclasses such as `multidict._multidict.istr` request the
+    // Unicode-subclass marker from their `PyType_Spec`; it only tags the
+    // layout, which the base-type merge already derives.
+    | PY_TPFLAGS_UNICODE_SUBCLASS
+    // Cython 3.12+ requests a managed weak-reference slot on every `cdef`
+    // class. The flag is accepted (the type is created) but masked out below:
+    // this host has no weak-reference slots, so `tp_weaklistoffset` stays 0
+    // and `PyWeakref_NewRef` keeps reporting the object as non-weakrefable.
+    | PY_TPFLAGS_MANAGED_WEAKREF;
 
 /// `Py_TPFLAGS` bits that are valid on a type but not requestable by a spec.
 const INVALID_SPEC_FLAGS: c_ulong = PY_TPFLAGS_HEAPTYPE
@@ -124,7 +133,6 @@ const INVALID_SPEC_FLAGS: c_ulong = PY_TPFLAGS_HEAPTYPE
     | PY_TPFLAGS_VALID_VERSION_TAG
     | PY_TPFLAGS_IS_ABSTRACT
     | PY_TPFLAGS_INLINE_VALUES
-    | PY_TPFLAGS_MANAGED_WEAKREF
     | PY_TPFLAGS_MANAGED_DICT
     | PY_TPFLAGS_SEQUENCE
     | PY_TPFLAGS_MAPPING
@@ -614,7 +622,7 @@ pub(crate) static mut COMPLEX_TYPE: TypeObject = TypeObject::builtin(
 pub(crate) static mut STR_TYPE: TypeObject = TypeObject::builtin(
     c"str".as_ptr(),
     TypeRole::Shim,
-    PY_TPFLAGS_IMMUTABLETYPE | PY_TPFLAGS_UNICODE_SUBCLASS,
+    PY_TPFLAGS_IMMUTABLETYPE | PY_TPFLAGS_UNICODE_SUBCLASS | PY_TPFLAGS_BASETYPE,
 );
 #[export_name = "PyBytes_Type"]
 pub(crate) static mut BYTES_TYPE: TypeObject = TypeObject::builtin(
@@ -1783,7 +1791,11 @@ pub(crate) fn type_from_spec(
         ));
     }
 
-    let requested = spec.flags as c_ulong;
+    // The managed-weakref bit only signals layout intent. This host has no
+    // weak-reference slot, so it is not carried onto the created type:
+    // `tp_weaklistoffset` stays 0 and weakref creation reports the object as
+    // non-weakrefable instead of handing out a reference death cannot clear.
+    let requested = spec.flags as c_ulong & !PY_TPFLAGS_MANAGED_WEAKREF;
     let unsupported = requested & !(SUPPORTED_TYPE_FLAGS | INVALID_SPEC_FLAGS);
     if unsupported != 0 {
         return Err(format!(
@@ -5825,6 +5837,15 @@ pub extern "C" fn PyMapping_Size(object: *mut ShimObject) -> isize {
     PyMapping_Length(object)
 }
 
+/// `PyMapping_Check`: whether `object` supports the mapping protocol.
+#[no_mangle]
+pub extern "C" fn PyMapping_Check(object: *mut ShimObject) -> c_int {
+    if object.is_null() {
+        return 0;
+    }
+    (mapping_function(type_of(object), 1) != 0) as c_int
+}
+
 /// `PyMapping_GetItemString`.
 #[no_mangle]
 pub extern "C" fn PyMapping_GetItemString(
@@ -5854,6 +5875,58 @@ pub extern "C" fn PyMapping_SetItemString(
     }
     let key = super::new_str(read_c_string(key));
     let status = object_setitem(object, key, value);
+    dec_ref(key);
+    status
+}
+
+/// `PyMapping_GetOptionalItem`.
+///
+/// Returns `1` with `*result` set to a new reference when the key is present,
+/// `0` with `*result` set to NULL when the lookup raises `KeyError`, and `-1`
+/// with the exception left pending for any other failure, matching CPython's
+/// PEP 579 helper.
+#[no_mangle]
+pub extern "C" fn PyMapping_GetOptionalItem(
+    object: *mut ShimObject,
+    key: *mut ShimObject,
+    result: *mut *mut ShimObject,
+) -> c_int {
+    if result.is_null() {
+        super::set_error("SystemError: PyMapping_GetOptionalItem result is NULL");
+        return -1;
+    }
+    // SAFETY: the caller passes a valid out-parameter.
+    unsafe { *result = ptr::null_mut() };
+    let value = object_getitem(object, key);
+    if !value.is_null() {
+        // SAFETY: the out-parameter was validated above.
+        unsafe { *result = value };
+        return 1;
+    }
+    match super::take_error() {
+        Some(error) if error.starts_with("KeyError:") || error == "KeyError" => 0,
+        Some(error) => {
+            super::set_error(error);
+            -1
+        }
+        None => -1,
+    }
+}
+
+/// `PyMapping_GetOptionalItemString`: the `const char *` key spelling of
+/// [`PyMapping_GetOptionalItem`].
+#[no_mangle]
+pub extern "C" fn PyMapping_GetOptionalItemString(
+    object: *mut ShimObject,
+    key: *const c_char,
+    result: *mut *mut ShimObject,
+) -> c_int {
+    if key.is_null() {
+        super::set_error("TypeError: PyMapping_GetOptionalItemString key is NULL");
+        return -1;
+    }
+    let key = super::new_str(read_c_string(key));
+    let status = PyMapping_GetOptionalItem(object, key, result);
     dec_ref(key);
     status
 }

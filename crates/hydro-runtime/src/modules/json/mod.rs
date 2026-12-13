@@ -519,29 +519,85 @@ fn write_unicode_escape(code: u32, out: &mut String) {
     let _ = write!(out, "\\u{high:04x}\\u{low:04x}");
 }
 
+/// `json.detect_encoding(bytes)`: the encoding of a JSON document supplied as
+/// bytes, following CPython's BOM and null-byte sniffing.
+fn detect_encoding(data: &[u8]) -> &'static str {
+    if data.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) || data.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+        return "utf-32";
+    }
+    if data.starts_with(&[0xFE, 0xFF]) || data.starts_with(&[0xFF, 0xFE]) {
+        return "utf-16";
+    }
+    if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return "utf-8-sig";
+    }
+    if data.len() >= 4 {
+        // 00 00 -- -- : utf-32-be; 00 XX -- -- : utf-16-be.
+        if data[0] == 0 {
+            return if data[1] == 0 {
+                "utf-32-be"
+            } else {
+                "utf-16-be"
+            };
+        }
+        // XX 00 00 00 : utf-32-le; XX 00 00 XX / XX 00 XX -- : utf-16-le.
+        if data[1] == 0 {
+            return if data[2] == 0 && data[3] == 0 {
+                "utf-32-le"
+            } else {
+                "utf-16-le"
+            };
+        }
+    } else if data.len() == 2 {
+        if data[0] == 0 {
+            return "utf-16-be";
+        }
+        if data[1] == 0 {
+            return "utf-16-le";
+        }
+    }
+    "utf-8"
+}
+
 /// `json.loads(s, *, object_hook=None, parse_float=None, parse_int=None,
-/// parse_constant=None, object_pairs_hook=None, cls=None)`: parses a `str`
-/// into runtime values, applying the keyword-only decoder hooks.
+/// parse_constant=None, object_pairs_hook=None, cls=None)`: parses a `str`,
+/// `bytes` or `bytearray` into runtime values, applying the keyword-only
+/// decoder hooks. Bytes are decoded with the sniffed encoding under
+/// `surrogatepass`, exactly like `Lib/json/__init__.py`.
 fn json_loads(args: &[i64]) -> i64 {
     let options = JsonDecoderOptions::from_args(args);
     let Some(&input) = args.first() else {
         return exc::raise_with_message(TYPE_ERROR, "loads() missing required argument 's'");
     };
-    let Some(text) = value::as_str(input) else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "the JSON object must be str, bytes or bytearray, not {}",
-                value::type_name(input)
-            ),
-        );
+    let text = if let Some(text) = value::as_str(input) {
+        text.to_string()
+    } else {
+        let data = match value::as_bytes(input) {
+            Some(data) => data,
+            None => match value::as_bytearray(input) {
+                Some(items) => items.as_slice(),
+                None => {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!(
+                            "the JSON object must be str, bytes or bytearray, not {}",
+                            value::type_name(input)
+                        ),
+                    )
+                }
+            },
+        };
+        match crate::modules::codecs::decode_surrogatepass(data, detect_encoding(data)) {
+            Ok(text) => text,
+            Err(raised) => return raised,
+        }
     };
     if options.cls != NONE {
-        return json_decode_with_class(options.cls, text, options);
+        return json_decode_with_class(options.cls, &text, options);
     }
-    // Copy the input before the first allocation: the parser must not depend
-    // on a reference into a heap object while new objects are being created.
-    parse_json(text.to_string(), options)
+    // The parser must not depend on a reference into a heap object while new
+    // objects are being created; `text` is already a private copy.
+    parse_json(text, options)
 }
 
 /// Parses a complete JSON document (shared by `loads` and file `load`).

@@ -52,6 +52,13 @@ const fn kw(
 }
 
 static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
+    // `Iterable.__class_getitem__`/`Container.__class_getitem__`, the
+    // `classmethod(types.GenericAlias)` slots CPython's `_collections_abc`
+    // installs on those two ABCs (every other ABC inherits the hook).
+    (
+        "_abc_class_getitem",
+        p("_abc_class_getitem", 2, 2, &["cls", "item"]),
+    ),
     // Mapping
     ("_abc_mapping_get", p("_abc_mapping_get", 2, 3, &["self", "key", "default"])),
     ("_abc_mapping_contains", p("_abc_mapping_contains", 2, 2, &["self", "key"])),
@@ -134,6 +141,35 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
     (
         "_abc_sequence_count",
         p("_abc_sequence_count", 2, 2, &["self", "value"]),
+    ),
+    // MutableSequence
+    (
+        "_abc_mutablesequence_append",
+        p("_abc_mutablesequence_append", 2, 2, &["self", "value"]),
+    ),
+    (
+        "_abc_mutablesequence_clear",
+        p("_abc_mutablesequence_clear", 1, 1, &["self"]),
+    ),
+    (
+        "_abc_mutablesequence_reverse",
+        p("_abc_mutablesequence_reverse", 1, 1, &["self"]),
+    ),
+    (
+        "_abc_mutablesequence_extend",
+        p("_abc_mutablesequence_extend", 2, 2, &["self", "values"]),
+    ),
+    (
+        "_abc_mutablesequence_pop",
+        p("_abc_mutablesequence_pop", 1, 2, &["self", "index"]),
+    ),
+    (
+        "_abc_mutablesequence_remove",
+        p("_abc_mutablesequence_remove", 2, 2, &["self", "value"]),
+    ),
+    (
+        "_abc_mutablesequence_iadd",
+        p("_abc_mutablesequence_iadd", 2, 2, &["self", "values"]),
     ),
     // MappingView
     (

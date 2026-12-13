@@ -303,6 +303,19 @@ fn class_for(name: &str) -> i64 {
             MethodKind::Classmethod,
         ));
     }
+    // CPython's `_collections_abc` gives exactly `Iterable` and `Container`
+    // `__class_getitem__ = classmethod(types.GenericAlias)`; every other ABC
+    // inherits it, which is what makes `Mapping[str, T]` a generic base and
+    // `class M(Mapping[str, T]): ...; M[int]` subscriptable.
+    if matches!(name, "Iterable" | "Container") {
+        let hook = value::native_function_new("_collections_abc", "_abc_class_getitem", 2);
+        roots.push(heap::root_values(std::slice::from_ref(&hook)));
+        methods.push((
+            "__class_getitem__".to_string(),
+            hook,
+            MethodKind::Classmethod,
+        ));
+    }
     let class = value::class_new_multi(name.to_string(), bases, metaclass, methods, Vec::new());
     for root in roots.into_iter().rev() {
         heap::release_roots(root);
@@ -358,6 +371,7 @@ fn mixin_methods(name: &str) -> &'static [(&'static str, &'static str)] {
         "Set" => SET_METHODS,
         "MutableSet" => MUTABLE_SET_METHODS,
         "Sequence" => SEQUENCE_METHODS,
+        "MutableSequence" => MUTABLE_SEQUENCE_METHODS,
         "MappingView" => MAPPING_VIEW_METHODS,
         "KeysView" => KEYS_VIEW_METHODS,
         "ItemsView" => ITEMS_VIEW_METHODS,
@@ -434,6 +448,17 @@ const SEQUENCE_METHODS: &[(&str, &str)] = &[
     ("__reversed__", "_abc_sequence_reversed"),
     ("index", "_abc_sequence_index"),
     ("count", "_abc_sequence_count"),
+];
+
+/// CPython `MutableSequence` mixins.
+const MUTABLE_SEQUENCE_METHODS: &[(&str, &str)] = &[
+    ("append", "_abc_mutablesequence_append"),
+    ("clear", "_abc_mutablesequence_clear"),
+    ("reverse", "_abc_mutablesequence_reverse"),
+    ("extend", "_abc_mutablesequence_extend"),
+    ("pop", "_abc_mutablesequence_pop"),
+    ("remove", "_abc_mutablesequence_remove"),
+    ("__iadd__", "_abc_mutablesequence_iadd"),
 ];
 
 /// CPython `MappingView` mixins.
@@ -1898,6 +1923,163 @@ fn sequence_index(args: &[i64]) -> i64 {
     exc::raise_with_message(VALUE_ERROR, "value is not in sequence")
 }
 
+// MutableSequence mixins --------------------------------------------------
+//
+// CPython implements these in Python on `MutableSequence`; each body is
+// expressed through the abstract protocol (`insert`, `__getitem__`,
+// `__setitem__`, `__delitem__`, `index`), so a user subclass such as
+// `frozenlist.FrozenList` only supplies the abstract methods.
+
+/// `MutableSequence.append(value)`: `self.insert(len(self), value)`.
+fn mutablesequence_append(args: &[i64]) -> i64 {
+    let _roots = Roots::capture(args);
+    let this = argument(args, 0);
+    let value = argument(args, 1);
+    let Some(length) = as_length(this) else {
+        return NONE;
+    };
+    let position = ops::int_result(length);
+    let roots = heap::root_values(&[position, value]);
+    call_method(this, b"insert", &[position, value]);
+    heap::release_roots(roots);
+    NONE
+}
+
+/// `MutableSequence.clear()`: `while True: self.pop()` until `IndexError`.
+fn mutablesequence_clear(args: &[i64]) -> i64 {
+    let _roots = Roots::capture(args);
+    let this = argument(args, 0);
+    loop {
+        call_method(this, b"pop", &[]);
+        if exc::pending() {
+            if exc::pending_tag() == INDEX_ERROR as i64 {
+                exc::clear();
+            }
+            return NONE;
+        }
+    }
+}
+
+/// `MutableSequence.reverse()`: swap `self[i]` and `self[n-i-1]` in place.
+fn mutablesequence_reverse(args: &[i64]) -> i64 {
+    let _roots = Roots::capture(args);
+    let this = argument(args, 0);
+    let Some(length) = as_length(this) else {
+        return NONE;
+    };
+    let mut index = 0i64;
+    while index < length / 2 {
+        let left = ops::int_result(index);
+        let right = ops::int_result(length - index - 1);
+        let positions = heap::root_values(&[left, right]);
+        let first = container::subscript(this, left);
+        if exc::pending() {
+            heap::release_roots(positions);
+            return NONE;
+        }
+        let first_roots = heap::root_values(std::slice::from_ref(&first));
+        let second = container::subscript(this, right);
+        if exc::pending() {
+            heap::release_roots(first_roots);
+            heap::release_roots(positions);
+            return NONE;
+        }
+        let second_roots = heap::root_values(std::slice::from_ref(&second));
+        container::subscript_set(this, left, second);
+        container::subscript_set(this, right, first);
+        heap::release_roots(second_roots);
+        heap::release_roots(first_roots);
+        heap::release_roots(positions);
+        if exc::pending() {
+            return NONE;
+        }
+        index += 1;
+    }
+    NONE
+}
+
+/// `MutableSequence.extend(values)`: append each item, snapshotting the
+/// iterable when it is the sequence itself.
+fn mutablesequence_extend(args: &[i64]) -> i64 {
+    let _roots = Roots::capture(args);
+    let this = argument(args, 0);
+    let mut values = argument(args, 1);
+    if values == this {
+        values = builtins::list_from(values);
+        if exc::pending() {
+            return NONE;
+        }
+    }
+    let values_roots = heap::root_values(std::slice::from_ref(&values));
+    let Some(mut iteration) = Iteration::start(values) else {
+        heap::release_roots(values_roots);
+        return NONE;
+    };
+    while let Some(item) = iteration.next_value() {
+        call_method(this, b"append", &[item]);
+        if exc::pending() {
+            heap::release_roots(values_roots);
+            return NONE;
+        }
+    }
+    heap::release_roots(values_roots);
+    NONE
+}
+
+/// `MutableSequence.pop(index=-1)`: read `self[index]`, then delete it.
+fn mutablesequence_pop(args: &[i64]) -> i64 {
+    let _roots = Roots::capture(args);
+    let this = argument(args, 0);
+    let index = match args.get(1).copied() {
+        Some(given) if given != NONE => given,
+        _ => ops::int_result(-1),
+    };
+    let index_roots = heap::root_values(std::slice::from_ref(&index));
+    let value = container::subscript(this, index);
+    if exc::pending() {
+        heap::release_roots(index_roots);
+        return NONE;
+    }
+    let value_roots = heap::root_values(std::slice::from_ref(&value));
+    container::delete_subscript(this, index);
+    heap::release_roots(value_roots);
+    heap::release_roots(index_roots);
+    if exc::pending() {
+        NONE
+    } else {
+        value
+    }
+}
+
+/// `MutableSequence.remove(value)`: delete the first position equal to `value`.
+fn mutablesequence_remove(args: &[i64]) -> i64 {
+    let _roots = Roots::capture(args);
+    let this = argument(args, 0);
+    let value = argument(args, 1);
+    let value_roots = heap::root_values(std::slice::from_ref(&value));
+    let index = call_method(this, b"index", &[value]);
+    heap::release_roots(value_roots);
+    if exc::pending() {
+        return NONE;
+    }
+    let index_roots = heap::root_values(std::slice::from_ref(&index));
+    container::delete_subscript(this, index);
+    heap::release_roots(index_roots);
+    NONE
+}
+
+/// `MutableSequence.__iadd__(values)`: `self.extend(values); return self`.
+fn mutablesequence_iadd(args: &[i64]) -> i64 {
+    let _roots = Roots::capture(args);
+    let this = argument(args, 0);
+    call_method(this, b"extend", &[argument(args, 1)]);
+    if exc::pending() {
+        NONE
+    } else {
+        this
+    }
+}
+
 // Mapping views -----------------------------------------------------------
 
 fn keysview_contains(args: &[i64]) -> i64 {
@@ -2166,6 +2348,11 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         // through the metaclass with `[X, Y]`; this private spelling forwards
         // to the same registry instead of keeping a second one.
         "_abc_register" => abc::register_from_method(args),
+        "_abc_class_getitem" => {
+            let origin = args.first().copied().unwrap_or(NONE);
+            let item = args.get(1).copied().unwrap_or(NONE);
+            crate::modules::typing::generic_alias_of_class(origin, item)
+        }
         "_abc_buffer" => buffer_method(args),
         "_abc_buffer_subclasshook" => buffer_subclasshook(args),
         "_abc_collections_subclasshook" => collections_subclasshook(args),
@@ -2211,6 +2398,14 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "_abc_sequence_reversed" => sequence_reversed(args),
         "_abc_sequence_index" => sequence_index(args),
         "_abc_sequence_count" => sequence_count(args),
+        // MutableSequence
+        "_abc_mutablesequence_append" => mutablesequence_append(args),
+        "_abc_mutablesequence_clear" => mutablesequence_clear(args),
+        "_abc_mutablesequence_reverse" => mutablesequence_reverse(args),
+        "_abc_mutablesequence_extend" => mutablesequence_extend(args),
+        "_abc_mutablesequence_pop" => mutablesequence_pop(args),
+        "_abc_mutablesequence_remove" => mutablesequence_remove(args),
+        "_abc_mutablesequence_iadd" => mutablesequence_iadd(args),
         // Mapping views
         "_abc_mappingview_init" => mappingview_init(args),
         "_abc_mappingview_len" => mappingview_len(args),

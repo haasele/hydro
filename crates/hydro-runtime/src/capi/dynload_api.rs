@@ -2406,6 +2406,7 @@ pub(crate) fn anchor() {
         PyList_Clear as *const (),
         PyList_Reverse as *const (),
         PyModule_AddObjectRef as *const (),
+        PyModule_Add as *const (),
         PyModule_AddType as *const (),
         PyOS_AfterFork_Child as *const (),
         PyOS_AfterFork_Parent as *const (),
@@ -2632,6 +2633,18 @@ pub unsafe extern "C" fn PyModule_AddObjectRef(
         dec_ref(value);
     }
     status
+}
+
+/// `PyModule_Add`: add a borrowed `value` to `module` under `name`.
+///
+/// Mirrors `PyModule_AddObjectRef`; the caller keeps its reference.
+#[no_mangle]
+pub unsafe extern "C" fn PyModule_Add(
+    module: *mut ShimObject,
+    name: *const c_char,
+    value: *mut ShimObject,
+) -> c_int {
+    PyModule_AddObjectRef(module, name, value)
 }
 
 /// `PyModule_AddType`: add a type under its short name.

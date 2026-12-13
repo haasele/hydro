@@ -979,6 +979,38 @@ fn alias_mro_entries(alias: i64, bases: i64) -> i64 {
         .or_else(|| value::as_list(bases).map(|items| items.to_vec()))
         .unwrap_or_default();
     let roots = heap::root_values(&[origin, alias]);
+    // `Generic[T]` itself is `_GenericAlias.__mro_entries__`'s special case:
+    // it contributes `Generic` only when it is the last generic base. When a
+    // later base is another generic alias (or `Protocol` is present), the
+    // later base supplies `Generic` and this alias contributes nothing, so
+    // `class C(Generic[T], MutableMapping[str, T])` resolves to
+    // `(MutableMapping, Generic)` instead of a duplicate `Generic`.
+    if origin == placeholder_class("Generic") {
+        let position = base_items
+            .iter()
+            .position(|&existing| existing == alias)
+            .unwrap_or(usize::MAX);
+        let later_alias = base_items
+            .iter()
+            .skip(position.saturating_add(1))
+            .any(|&existing| {
+                existing != alias
+                    && value::instance_class_value(existing) == Some(cached_class("_GenericAlias"))
+            });
+        let has_protocol = base_items
+            .iter()
+            .any(|&existing| existing == placeholder_class("Protocol"));
+        let items = if later_alias || has_protocol {
+            Vec::new()
+        } else {
+            vec![origin]
+        };
+        let roots_item = heap::root_values(&items);
+        let result = value::tuple_new(items);
+        heap::release_roots(roots_item);
+        heap::release_roots(roots);
+        return result;
+    }
     let mut items: Vec<i64> = Vec::with_capacity(2);
     if !base_items
         .iter()
@@ -3297,6 +3329,125 @@ pub(crate) fn union_getitem(union_value: i64, index: i64) -> i64 {
 /// alias is an instance of it.
 pub(crate) fn generic_alias_class_value() -> i64 {
     cached_class("_GenericAlias")
+}
+
+/// Whether `class` is the cached `_GenericAlias` class, i.e. the value
+/// `types.GenericAlias` names and the target of
+/// `__class_getitem__ = classmethod(types.GenericAlias)`.
+pub(crate) fn is_generic_alias_class(class: i64) -> bool {
+    value::as_class(class).is_some() && class == cached_class("_GenericAlias")
+}
+
+/// Whether `class` is the `typing.NamedTuple` special-form class.
+pub(crate) fn is_namedtuple_class(class: i64) -> bool {
+    value::as_class(class).is_some() && class == placeholder_class("NamedTuple")
+}
+
+/// `typing.NamedTuple(typename, fields=None, /, *, rename=False,
+/// defaults=None, module=None)`: the functional spelling.
+///
+/// CPython implements it as `collections.namedtuple` plus annotations, so the
+/// class-producing work is delegated to the native `namedtuple` builder. The
+/// `fields` iterable may hold bare names or `(name, type)` pairs (urllib3's
+/// `Url` uses the latter).
+pub(crate) fn namedtuple_functional(args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    let Some(&typename) = args.first() else {
+        return type_error("NamedTuple() missing required argument 'typename'");
+    };
+    if value::as_str(typename).is_none() {
+        return type_error("NamedTuple() argument 1 must be a string");
+    }
+    let field_arg = args.get(1).copied().unwrap_or(NONE);
+    let accumulator = value::list_new(Vec::new());
+    let roots = heap::root_values(&[typename, field_arg, accumulator]);
+    if field_arg != NONE {
+        let iterator = crate::iter::iter_new(field_arg);
+        if crate::exc::pending() {
+            heap::release_roots(roots);
+            return NONE;
+        }
+        loop {
+            let mut item = NONE;
+            let produced = crate::iter::iter_next(iterator, &mut item);
+            if crate::exc::pending() {
+                heap::release_roots(roots);
+                return NONE;
+            }
+            if produced != 1 {
+                break;
+            }
+            let item_roots = heap::root_values(std::slice::from_ref(&item));
+            let name = if value::as_str(item).is_some() {
+                item
+            } else {
+                let pair = value::as_tuple(item)
+                    .or_else(|| value::as_list(item))
+                    .map(|items| items.to_vec());
+                match pair {
+                    Some(items) if items.len() == 2 && value::as_str(items[0]).is_some() => items[0],
+                    _ => {
+                        heap::release_roots(item_roots);
+                        heap::release_roots(roots);
+                        return type_error(
+                            "NamedTuple() expects a list of strings, or a list of (name, type) pairs",
+                        );
+                    }
+                }
+            };
+            crate::container::list_append(accumulator, name);
+            heap::release_roots(item_roots);
+            if crate::exc::pending() {
+                heap::release_roots(roots);
+                return NONE;
+            }
+        }
+    }
+    let mut rename = NONE;
+    let mut defaults = NONE;
+    for (name, value) in keywords {
+        match name.as_str() {
+            "rename" => rename = *value,
+            "defaults" => defaults = *value,
+            // `module` only records `__module__`; the class name and fields
+            // are unaffected for this runtime.
+            "module" => {}
+            other => {
+                heap::release_roots(roots);
+                return type_error(&format!(
+                    "NamedTuple() got an unexpected keyword argument '{other}'"
+                ));
+            }
+        }
+    }
+    let call_args = [typename, accumulator, rename, defaults];
+    let result = crate::modules::collections::call("namedtuple", &call_args);
+    heap::release_roots(roots);
+    result
+}
+
+/// `types.GenericAlias(origin, args)`: the parameterized-alias constructor.
+///
+/// Cython and `_collections_abc` install it as a classmethod
+/// (`__class_getitem__ = classmethod(types.GenericAlias)`), so calling it with
+/// `(cls, item)` must build the same `_GenericAlias` shape the native
+/// `list[int]` spelling produces.
+pub(crate) fn generic_alias_call(args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    let Some(&origin) = args.first() else {
+        return type_error("GenericAlias() missing required argument 'origin' (pos 1)");
+    };
+    let Some(&parameters) = args.get(1) else {
+        return type_error("GenericAlias() missing required argument 'args' (pos 2)");
+    };
+    if let Some((keyword, _)) = keywords.first() {
+        return type_error(&format!(
+            "GenericAlias() got an unexpected keyword argument '{keyword}'"
+        ));
+    }
+    let origin = value::normalize_class_base(origin);
+    let roots = heap::root_values(&[origin, parameters]);
+    let alias = generic_alias_of(origin, parameters);
+    heap::release_roots(roots);
+    alias
 }
 
 /// `TypeAliasType(name, value, *, type_params=(), module=...)`.

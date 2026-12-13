@@ -49,8 +49,9 @@
 //! which is CPython's documented result for an object without a dictionary
 //! slot (its callers fall back to the normal attribute path).
 //!
-//! No type in this host sets `tp_weaklistoffset` (nor the managed-weakref
-//! flag, which `PyType_FromSpec` rejects), so every object is non-weakrefable.
+//! No type in this host sets `tp_weaklistoffset`. A `PyType_Spec` may request
+//! `Py_TPFLAGS_MANAGED_WEAKREF` (Cython does on every `cdef` class) but the
+//! bit is masked off the created type, so every object is non-weakrefable.
 //! `PyWeakref_NewRef` accordingly raises the `TypeError` CPython itself raises
 //! for a non-weakrefable object instead of inventing a weak-reference object
 //! whose referent death the host cannot observe.
@@ -822,11 +823,11 @@ pub unsafe extern "C" fn PyUnstable_Object_EnableDeferredRefcount(
 
 /// `PyWeakref_NewRef`: create a weak reference to `object`.
 ///
-/// Every type in this host has `tp_weaklistoffset == 0` and cannot request
-/// `Py_TPFLAGS_MANAGED_WEAKREF` (a `PyType_Spec` requesting it is rejected), so
-/// no object is weakrefable. CPython raises `TypeError` for exactly that case;
-/// inventing a weak reference would hand the caller an object whose referent's
-/// death this host cannot observe.
+/// Every type in this host has `tp_weaklistoffset == 0`; a type spec's
+/// managed-weakref request is accepted for layout compatibility but masked
+/// off, so no object is weakrefable. CPython raises `TypeError` for exactly
+/// that case; inventing a weak reference would hand the caller an object whose
+/// referent's death this host cannot observe.
 #[no_mangle]
 pub unsafe extern "C" fn PyWeakref_NewRef(
     object: *mut ShimObject,

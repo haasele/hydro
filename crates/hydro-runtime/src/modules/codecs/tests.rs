@@ -506,6 +506,22 @@ fn codecs_codecinfo_is_a_real_class_entry() {
         value::instance_attr(looked_up, "name").and_then(value::as_str),
         Some("utf-8")
     );
+
+    // `CodecInfo` is a named tuple in CPython: positional and negative
+    // indices return the declared fields, so `lookup(name)[3]` is the stream
+    // writer (`urllib3.filepost` depends on it).
+    let encode = value::instance_attr(looked_up, "encode").expect("encode");
+    assert_eq!(
+        crate::core::container::subscript(looked_up, int(0)),
+        encode
+    );
+    let writer = value::instance_attr(looked_up, "streamwriter").expect("streamwriter");
+    assert_eq!(
+        crate::core::container::subscript(looked_up, int(3)),
+        writer
+    );
+    let name = value::instance_attr(looked_up, "name").expect("name");
+    assert_eq!(crate::core::container::subscript(looked_up, int(-1)), name);
 }
 
 #[test]

@@ -2288,6 +2288,30 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
         if let Some(base) = value::extension_class_base(function) {
             return modules::extension::ext_object_call(base, argc, argv);
         }
+        // `types.GenericAlias(origin, args)` and the
+        // `classmethod(types.GenericAlias)` hooks (`_collections_abc`, Cython
+        // types) build a parameterized alias instead of a blank instance.
+        if crate::modules::typing::is_generic_alias_class(function) {
+            let args = if argc == 0 {
+                Vec::new()
+            } else {
+                // SAFETY: caller contract; NULL with argc > 0 is rejected by
+                // every other branch that reads the buffer.
+                unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
+            };
+            return crate::modules::typing::generic_alias_call(&args, &[]);
+        }
+        // The functional `typing.NamedTuple(typename, fields)` builds a tuple
+        // record class; it is a special-form class value, not a normal type.
+        if crate::modules::typing::is_namedtuple_class(function) {
+            let args = if argc == 0 {
+                Vec::new()
+            } else {
+                // SAFETY: caller contract; non-NULL buffer for argc > 0.
+                unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
+            };
+            return crate::modules::typing::namedtuple_functional(&args, &[]);
+        }
         return instantiate(function, argc, argv);
     }
     if let Some(state) = value::as_ext_function(function) {
@@ -3391,6 +3415,18 @@ pub(crate) fn call_kw(
             crate::heap::release_roots(roots);
             return result;
         }
+        // `types.GenericAlias(origin, args)` and the
+        // `classmethod(types.GenericAlias)` hooks (`_collections_abc`, Cython
+        // types) build a parameterized alias instead of a blank instance.
+        if crate::modules::typing::is_generic_alias_class(class) {
+            return crate::modules::typing::generic_alias_call(&args, &keywords);
+        }
+        // The functional `typing.NamedTuple(typename, fields, **kwds)` builds a
+        // tuple record class; it is a special-form class value, not a normal
+        // type, so it never reaches the instance constructor below.
+        if crate::modules::typing::is_namedtuple_class(class) {
+            return crate::modules::typing::namedtuple_functional(&args, &keywords);
+        }
         // `functools.partial` is a real class value (its type checks and PEP
         // 604 union membership need one), so calling the value must still
         // build the partial function object rather than a blank instance.
@@ -3565,6 +3601,11 @@ pub(crate) fn call_kw(
                 "class constructor does not support keyword arguments",
             );
         }
+        // Record the class whose body owns this initializer so a zero-argument
+        // `super()` inside it starts after that class, exactly like the
+        // positional class-call path above.
+        let _defining_guard =
+            value::class_lookup_owner(class, "__init__").map(methods::DefiningClassGuard::enter);
         let _ =
             methods::call_user_method(instance, class, kind, init, "__init__", &args, &keywords);
         return if exc::pending() { NONE } else { instance };

@@ -58,6 +58,38 @@ thread_local! {
     static SEARCH_FUNCTIONS: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
     /// Named error handlers; later registrations replace earlier ones.
     static ERROR_HANDLERS: RefCell<Vec<(String, i64)>> = const { RefCell::new(Vec::new()) };
+    /// Guards against a recursive import of `encodings` while its body is
+    /// still loading and the package is not yet in `sys.modules`.
+    static ENCODINGS_IMPORTING: RefCell<bool> = const { RefCell::new(false) };
+}
+
+/// Imports the `encodings` package on first use.
+///
+/// CPython imports `encodings` during interpreter startup, which registers its
+/// `search_function` with the codec registry. Hydro's codec table answers the
+/// built-in names directly, but codecs implemented by the pure-Python
+/// `encodings` package (`idna`, `punycode`, ...) are only reachable after that
+/// package has run. Importing it lazily keeps startup cheap and matches the
+/// observable CPython behaviour, where `"...".encode("idna")` works without an
+/// explicit `import encodings`.
+fn ensure_encodings_registered() {
+    if crate::modules::registry_lookup("encodings").is_some() {
+        return;
+    }
+    if ENCODINGS_IMPORTING.with(|flag| *flag.borrow()) {
+        return;
+    }
+    ENCODINGS_IMPORTING.with(|flag| *flag.borrow_mut() = true);
+    let name = value::str_alloc("encodings".to_string());
+    let roots = heap::root_values(std::slice::from_ref(&name));
+    crate::modules::importlib::import_module(name, NONE);
+    heap::release_roots(roots);
+    ENCODINGS_IMPORTING.with(|flag| *flag.borrow_mut() = false);
+    // A missing `encodings` package just means no extra codecs are available;
+    // the caller still reports `LookupError` for the requested name.
+    if exc::pending() {
+        exc::clear();
+    }
 }
 
 /// How malformed input is treated.
@@ -747,6 +779,19 @@ fn encode_text(text: &str, codec: Codec, mode: &ErrorMode) -> Result<Vec<u8>, i6
 /// Decodes `data` with `codec`, applying `mode` to bytes the codec rejects.
 fn decode_bytes(data: &[u8], codec: Codec, mode: &ErrorMode) -> Result<String, i64> {
     decode_codes(codec, data, mode, true).map(|(codes, _)| value::str_from_codes(codes))
+}
+
+/// Decodes `data` with a built-in encoding name and the `surrogatepass`
+/// error handler.
+///
+/// `json.loads` decodes `bytes`/`bytearray` this way after sniffing the
+/// encoding (`detect_encoding`). Returns the raised exception value as `Err`
+/// when the name is not a native codec or the bytes are invalid.
+pub(crate) fn decode_surrogatepass(data: &[u8], encoding: &str) -> Result<String, i64> {
+    let Some(codec) = codec_for_name(encoding) else {
+        return Err(lookup_error_message(&format!("unknown encoding: {encoding}")));
+    };
+    decode_bytes(data, codec, &ErrorMode::SurrogatePass)
 }
 
 // Filesystem names (`os.fsdecode`/`os.fsencode`)
@@ -3832,6 +3877,7 @@ fn lookup(args: &[i64]) -> i64 {
     if let Some(codec) = codec_for_name(name) {
         return codec_info(codec);
     }
+    ensure_encodings_registered();
     let search_functions: Vec<i64> = SEARCH_FUNCTIONS.with(|functions| functions.borrow().clone());
     // CPython passes the *normalized* name to every search function, and the
     // interned value must survive the Python calls below (they may collect).
@@ -3901,22 +3947,30 @@ pub(crate) fn codecs_codecinfo_class() -> i64 {
 /// slots; `_is_text_encoding` defaults to `True` like the class attribute in
 /// CPython (`None` leaves it unset, so the class default applies).
 pub(crate) fn codecs_codecinfo_new(args: &[i64], keywords: &[(String, i64)]) -> i64 {
-    if args.len() < 2 || args.len() > 7 {
+    if args.len() > 7 {
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!(
-                "CodecInfo() takes 2 to 7 positional arguments ({} given)",
+                "CodecInfo() takes at most 7 positional arguments ({} given)",
                 args.len()
             ),
         );
     }
     let mut slots = args.to_vec();
     slots.resize(7, NONE);
+    let mut encode_given = !args.is_empty();
+    let mut decode_given = args.len() >= 2;
     let mut is_text = NONE;
     for (name, item) in keywords {
         let slot = match name.as_str() {
-            "encode" => 0,
-            "decode" => 1,
+            "encode" => {
+                encode_given = true;
+                0
+            }
+            "decode" => {
+                decode_given = true;
+                1
+            }
             "streamreader" => 2,
             "streamwriter" => 3,
             "incrementalencoder" => 4,
@@ -3944,6 +3998,18 @@ pub(crate) fn codecs_codecinfo_new(args: &[i64], keywords: &[(String, i64)]) -> 
         }
         slots[slot] = *item;
     }
+    if !encode_given {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "CodecInfo() missing required argument 'encode' (pos 1)",
+        );
+    }
+    if !decode_given {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "CodecInfo() missing required argument 'decode' (pos 2)",
+        );
+    }
     let instance = value::instance_new(codecs_codecinfo_class());
     let roots = heap::root_values(&[instance]);
     let mut values = slots.clone();
@@ -3968,6 +4034,37 @@ pub(crate) fn codecs_codecinfo_new(args: &[i64], keywords: &[(String, i64)]) -> 
     heap::release_roots(value_roots);
     heap::release_roots(roots);
     instance
+}
+
+/// `CodecInfo[i]`, the named-tuple view of a codec entry.
+///
+/// CPython's `CodecInfo` is a `collections.namedtuple` subclass, so positional
+/// indexing and slicing return the codec fields in declaration order. Hydro
+/// stores them as instance attributes; this adapter rebuilds the tuple view so
+/// `codecs.lookup(name)[3]` (the stream writer, used by `urllib3`) works like
+/// CPython. Returns `None` when `obj` is not a `CodecInfo` instance.
+pub(crate) fn codecinfo_subscript(obj: i64, index: i64) -> Option<i64> {
+    if value::instance_class_value(obj) != Some(codecs_codecinfo_class()) {
+        return None;
+    }
+    const FIELDS: [&str; 7] = [
+        "encode",
+        "decode",
+        "streamreader",
+        "streamwriter",
+        "incrementalencoder",
+        "incrementaldecoder",
+        "name",
+    ];
+    let fields = FIELDS
+        .iter()
+        .map(|name| value::instance_attr(obj, name).unwrap_or(NONE))
+        .collect();
+    let tuple = value::tuple_new(fields);
+    let roots = heap::root_values(&[tuple]);
+    let item = crate::core::container::subscript(tuple, index);
+    heap::release_roots(roots);
+    Some(item)
 }
 
 /// Cached `CodecInfo` for a built-in codec.

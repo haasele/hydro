@@ -6887,9 +6887,36 @@ pub(crate) fn class_mro(class: i64) -> Vec<i64> {
     mro
 }
 
+/// Reserved overlay key holding a metatype rebound by `Cls.__class__ = M`.
+///
+/// A class's metatype is fixed at creation for native classes, but CPython
+/// lets a heap class be rebound (`Sentinel.__new__` does `v.__class__ = v` so
+/// `type(sentinel) is sentinel`). The overlay stores the new metatype without
+/// a mutable field on the frozen [`ClassState`]; the NUL prefix keeps the slot
+/// out of every Python-visible attribute.
+const ASSIGNED_METACLASS_ATTR: &str = "\u{0}hydro_assigned_metaclass";
+
+/// `Cls.__class__ = metaclass`: rebinds the metatype of a heap class.
+pub(crate) fn class_set_metaclass(class: i64, metaclass: i64) -> bool {
+    let Some(state) = as_class(class) else {
+        return false;
+    };
+    state
+        .overlay
+        .set(class, ASSIGNED_METACLASS_ATTR.to_string(), metaclass);
+    true
+}
+
 /// Explicit metaclass of `class`, or `NONE` for the default `type` behaviour.
 pub(crate) fn class_metaclass(class: i64) -> i64 {
-    as_class(class).map(|state| state.metaclass).unwrap_or(NONE)
+    as_class(class)
+        .map(|state| {
+            state
+                .overlay
+                .get(ASSIGNED_METACLASS_ATTR)
+                .unwrap_or(state.metaclass)
+        })
+        .unwrap_or(NONE)
 }
 
 /// Whether `subclass` is `ancestor` or derives from it through the C3 MRO.
@@ -9412,12 +9439,12 @@ fn class_new_multi_impl(
     run_prepare: bool,
     keywords: &[(String, i64)],
 ) -> i64 {
-    // `type` used as a base denotes the native `type` class, not the builtin
-    // function value.
-    let bases: Vec<i64> = bases.into_iter().map(normalize_class_base).collect();
     // PEP 560: special forms (`TypedDict`, `Protocol`, `NamedTuple`,
     // `typing_extensions` fixtures) are ordinary values whose
-    // `__mro_entries__` expands them into real classes.
+    // `__mro_entries__` expands them into real classes. Run it before
+    // [`normalize_class_base`] collapses a typing alias to its origin: a
+    // `typing.Mapping[str, T]` base must expand to `(Mapping, Generic)` so the
+    // subclass inherits `Generic.__class_getitem__`, exactly like CPython.
     let (mut bases, original_bases) = match resolve_mro_entries(&name, bases) {
         Some(resolved) => resolved,
         None => return NONE,
@@ -14746,6 +14773,15 @@ fn type_native_class() -> i64 {
             "__new__".to_string(),
             method("__new__"),
             MethodKind::Staticmethod,
+        ),
+        // `type.__init__`: the no-op tail of a metaclass `__init__` chain.
+        // It must exist on the native `type` class, otherwise
+        // `super(Meta, cls).__init__(...)` falls through to
+        // `object.__init__`, which rejects the three class arguments.
+        (
+            "__init__".to_string(),
+            method("__init__"),
+            MethodKind::Normal,
         ),
         (
             "__call__".to_string(),

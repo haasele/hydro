@@ -368,22 +368,30 @@ fn augmented_subscript_assignment_typechecks_and_emits_stores() {
     let program = crate::check_source(source, "test.py").expect("valid program");
     let body = &program.functions[0].body;
     let mut stores = 0;
+    let mut updates = 0;
     for stmt in body {
         let hydro_ir::StmtKind::If { then_body, .. } = &stmt.kind else {
             continue;
         };
         for inner in then_body {
-            if let hydro_ir::StmtKind::SetSubscript { value, .. } = &inner.kind {
-                stores += 1;
-                assert!(
-                    matches!(&value.kind, ExprKind::Bin { .. }),
-                    "{:?}",
-                    value.kind
-                );
+            match &inner.kind {
+                hydro_ir::StmtKind::SetSubscript { value, .. } => {
+                    stores += 1;
+                    // The in-place result is parked in a hidden temp, so the
+                    // store itself only reads that local.
+                    assert!(
+                        matches!(&value.kind, ExprKind::Local(_)),
+                        "{:?}",
+                        value.kind
+                    );
+                }
+                hydro_ir::StmtKind::AugAssign { .. } => updates += 1,
+                _ => {}
             }
         }
     }
     assert_eq!(stores, 2, "{body:?}");
+    assert_eq!(updates, 2, "{body:?}");
 }
 
 #[test]

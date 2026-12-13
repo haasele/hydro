@@ -1651,7 +1651,17 @@ fn client_type_error(message: &str) -> i64 {
 }
 
 /// Instance attribute, then the class attribute the instance inherits.
+///
+/// `Lib/http/client.py` reads these as plain Python attribute expressions, so
+/// a data descriptor a subclass installs (for example `urllib3`'s writable
+/// `host` property) must run its getter instead of being reported as the
+/// descriptor object itself.
 fn client_attribute(instance: i64, name: &str) -> i64 {
+    if let Some(class) = value::instance_class_value(instance) {
+        if crate::methods::class_has_data_descriptor(class, name) {
+            return crate::methods::getattr(instance, name.as_ptr(), name.len());
+        }
+    }
     if let Some(item) = value::instance_attr(instance, name) {
         return item;
     }
@@ -1664,7 +1674,17 @@ fn client_attribute(instance: i64, name: &str) -> i64 {
     }
 }
 
+/// Emulates `self.<name> = item` from `Lib/http/client.py`.
+///
+/// A subclass data descriptor (a writable property) takes precedence over the
+/// instance dictionary, exactly as CPython's `object.__setattr__` does.
 fn client_set(instance: i64, name: &str, item: i64) {
+    if let Some(class) = value::instance_class_value(instance) {
+        if crate::methods::class_has_data_descriptor(class, name) {
+            crate::methods::setattr(instance, name.as_ptr(), name.len(), item);
+            return;
+        }
+    }
     value::instance_setattr(instance, name.to_string(), item);
 }
 
@@ -2168,12 +2188,37 @@ extern "C" fn message_init_entry(argv: *const i64) -> i64 {
     let root = heap::root_values(std::slice::from_ref(&instance));
     let names = value::list_new(Vec::new());
     let values = value::list_new(Vec::new());
-    let inner = heap::root_values(&[names, values]);
+    // `email.message.Message.defects`: the parser records encoding problems
+    // here. Header parsing never produces a defect, but the attribute must
+    // exist for consumers such as `urllib3`'s `assert_header_parsing`.
+    let defects = value::list_new(Vec::new());
+    let inner = heap::root_values(&[names, values, defects]);
     client_set(instance, "_names", names);
     client_set(instance, "_values", values);
+    client_set(instance, "defects", defects);
     heap::release_roots(inner);
     heap::release_roots(root);
     NONE
+}
+
+/// `email.message.Message.is_multipart()`: a header-only `HTTPMessage` is
+/// never a multipart container.
+extern "C" fn message_is_multipart_entry(_argv: *const i64) -> i64 {
+    value::FALSE
+}
+
+/// `email.message.Message.get_payload(i=None, decode=False)`.
+///
+/// `parse_headers` parses header text only, so the payload is the empty
+/// string. A non-`None` `i` indexes into that empty payload and raises
+/// `IndexError`, exactly like CPython's `self._payload[i]`.
+extern "C" fn message_get_payload_entry(argv: *const i64) -> i64 {
+    // SAFETY: three declared parameter slots (self, i, decode).
+    let args = unsafe { std::slice::from_raw_parts(argv, 3) };
+    if args[1] != NONE {
+        return exc::raise_with_message(exc::INDEX_ERROR, "string index out of range");
+    }
+    value::str_alloc(String::new())
 }
 
 /// Header names are compared case-insensitively; `bytes` names decode as
@@ -2556,6 +2601,16 @@ fn message_class() -> i64 {
             ("__iter__", self_only(), message_iter_entry),
             ("__str__", self_only(), message_str_entry),
             ("__repr__", self_only(), message_repr_entry),
+            ("is_multipart", self_only(), message_is_multipart_entry),
+            (
+                "get_payload",
+                vec![
+                    client_positional("self"),
+                    client_optional("i", NONE),
+                    client_optional("decode", NONE),
+                ],
+                message_get_payload_entry,
+            ),
             (
                 "get",
                 vec![

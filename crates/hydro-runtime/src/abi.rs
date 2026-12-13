@@ -356,7 +356,6 @@ pub extern "C" fn hydro_class_new(
     } else {
         base
     };
-    let base = value::normalize_class_base(base);
     // Non-class bases are not rejected here: PEP 560 special forms
     // (`TypedDict`, `Protocol`, `typing_extensions` fixtures) reach the
     // runtime as ordinary values whose `__mro_entries__` expands them into

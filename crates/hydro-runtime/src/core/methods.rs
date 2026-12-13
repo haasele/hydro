@@ -880,6 +880,26 @@ fn super_method(proxy: i64, method: &str, args: &[i64]) -> i64 {
     // The method that runs belongs to `entry_owner`; a `super()` inside its
     // body must continue after that class, not after the receiver's.
     let _defining_guard = DefiningClassGuard::enter(entry_owner);
+    if std::env::var_os("HYDRO_DEBUG_SUPER").is_some() {
+        let detail = match &entry {
+            value::ClassEntry::Method(kind, function) => format!(
+                "Method({kind:?}) sig={} full={}",
+                value::function_signature(*function).len(),
+                value::function_full_entry(*function)
+            ),
+            value::ClassEntry::Attr(item) => format!(
+                "Attr function={} sig={} full={}",
+                value::as_function(*item).is_some(),
+                value::function_signature(*item).len(),
+                value::function_full_entry(*item)
+            ),
+        };
+        eprintln!(
+            "super_method method={method} args={} owner={} {detail}",
+            args.len(),
+            value::class_display_name(entry_owner).unwrap_or("<non-class>")
+        );
+    }
     call_bound_entry(state.object, owner, entry, method, args, &[])
 }
 
@@ -1001,6 +1021,15 @@ fn call_bound_entry(
         MethodKind::Classmethod => Some(owner),
         MethodKind::Staticmethod => None,
     };
+    if std::env::var_os("HYDRO_DEBUG_SUPER").is_some() {
+        eprintln!(
+            "call_bound_entry method={method} args={} bound={} sig={} full={}",
+            args.len(),
+            bound.is_some(),
+            value::function_signature(function).len(),
+            value::function_full_entry(function)
+        );
+    }
     if !value::function_signature(function).is_empty() && value::function_full_entry(function) != 0
     {
         // Record the class whose namespace owns this method so a
@@ -1399,6 +1428,17 @@ fn is_data_descriptor(entry: &value::ClassEntry) -> bool {
                 || descriptor_method(*value, "__delete__").is_some()
         }
     }
+}
+
+/// Whether the class (or one of its bases) defines `attr` as a data
+/// descriptor.
+///
+/// Native modules that emulate Python `self.attr = value` / `self.attr`
+/// statements must consult this before writing the instance dictionary
+/// directly: a subclass may shadow the attribute with a `property`, and
+/// CPython runs its setter/getter instead.
+pub(crate) fn class_has_data_descriptor(class: i64, attr: &str) -> bool {
+    value::class_lookup(class, attr).is_some_and(|entry| is_data_descriptor(&entry))
 }
 
 /// Reads a data descriptor stored in a class namespace.
@@ -3543,6 +3583,7 @@ fn str_method_kw(
         };
     }
     let (params, min_args): (&[&str], usize) = match method {
+        "encode" => (&["encoding", "errors"], 0),
         "split" | "rsplit" => (&["sep", "maxsplit"], 0),
         "splitlines" => (&["keepends"], 0),
         "expandtabs" => (&["tabsize"], 0),
@@ -7280,10 +7321,12 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
         return NONE;
     }
     if value::as_class(obj).is_some() {
-        // `Cls.__class__` is the metatype's descriptor; CPython only rebinds
-        // the class of mutable heap instances, never of a type object.
+        // `Cls.__class__` rebinds a heap class's metatype when both old and
+        // new types are heap types with a compatible layout, exactly like
+        // CPython's `type_set___class__` (h11's `Sentinel.__new__` runs
+        // `v.__class__ = v` so `type(sentinel) is sentinel`).
         if attr == "__class__" {
-            return immutable_class_error();
+            return assign_class_metaclass(obj, new_value);
         }
         // `type.__flags__` is a read-only getset descriptor on the metatype.
         if attr == "__flags__" {
@@ -7458,6 +7501,47 @@ fn immutable_class_error() -> i64 {
         "__class__ assignment only supported for mutable types or ModuleType subclasses"
             .to_string(),
     )
+}
+
+/// `Cls.__class__ = new_class`: CPython's `type_set___class__`.
+///
+/// Only a mutable (heap) target class can be rebound, and only when the old
+/// metatype and the new class share a layout. A class deriving from `type` is
+/// a metaclass and never interchangeable with an ordinary class.
+fn assign_class_metaclass(class: i64, new_class: i64) -> i64 {
+    if value::as_class(new_class).is_none() {
+        return type_error(format!(
+            "__class__ must be set to a class, not '{}' object",
+            value::type_name(new_class)
+        ));
+    }
+    let old = match value::class_metaclass(class) {
+        value::NONE => value::native_type_class(),
+        metaclass => metaclass,
+    };
+    let is_heap =
+        |value: i64| value::as_class(value).is_some() && !value::is_cached_type_class(value);
+    if !is_heap(old) || !is_heap(new_class) {
+        return immutable_class_error();
+    }
+    let is_metaclass = |value: i64| {
+        value::class_mro(value)
+            .iter()
+            .any(|&ancestor| ancestor == value::native_type_class())
+    };
+    let compatible = is_metaclass(old) == is_metaclass(new_class)
+        && class_layout(old) == class_layout(new_class);
+    if !compatible {
+        let old_name = value::class_display_name(old).unwrap_or("type");
+        let new_name = value::class_display_name(new_class).unwrap_or("type");
+        return type_error(format!(
+            "__class__ assignment: '{new_name}' object layout differs from '{old_name}'"
+        ));
+    }
+    if !value::class_set_metaclass(class, new_class) {
+        return immutable_class_error();
+    }
+    NONE
 }
 
 /// The layout components CPython's `compatible_for_assignment` compares: the
@@ -8434,6 +8518,19 @@ fn type_class_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, 
             // `super().__new__(mcls, name, bases, ns, **kwds)`, so dropping
             // them here would lose the class statement's keywords.
             value::type_new_with_keywords(args[0], args[1], args[2], args[3], keywords)
+        }
+        // `type.__init__(cls[, name, bases, namespace])` is the no-op tail of
+        // a metaclass `__init__` chain (`super(Meta, cls).__init__(...)`).
+        // CPython's slot wrapper accepts the receiver alone or the receiver
+        // plus the three class-creation arguments.
+        "__init__" => {
+            if !keywords.is_empty() {
+                return type_error("type.__init__() takes no keyword arguments".to_string());
+            }
+            match args.len() {
+                1 | 4 => NONE,
+                _ => type_error("type.__init__() takes 1 or 3 arguments".to_string()),
+            }
         }
         "__call__" => {
             let Some(&callable) = args.first() else {
@@ -18651,6 +18748,23 @@ mod tests {
             ),
             int(1)
         );
+        // `encode` binds `encoding` and `errors` by name.
+        let encode_pairs = [
+            string("encoding"),
+            string("ascii"),
+            string("errors"),
+            string("ignore"),
+        ];
+        let encoded = call_kw(
+            string("caf\u{e9}"),
+            b"encode".as_ptr(),
+            6,
+            0,
+            std::ptr::null(),
+            2,
+            encode_pairs.as_ptr(),
+        );
+        assert_eq!(value::as_bytes(encoded).expect("bytes"), b"caf");
     }
 
     #[test]

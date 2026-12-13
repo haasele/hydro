@@ -12203,6 +12203,36 @@ assert (1 and 2) == 2
     }
 
     #[test]
+    fn module_level_builtin_shadowing_falls_back_to_builtins() {
+        // `ConnectionError = ConnectionError` re-exports the builtin: the
+        // module namespace has no entry yet, so CPython's `LOAD_NAME` falls
+        // through to the builtins namespace. Once bound, a module function
+        // reads the module value (`len = 5` shadows the builtin for it).
+        let program = hydro_frontend::check_source(
+            "\
+ConnectionError = ConnectionError
+BrokenPipeError = BrokenPipeError
+len = 5
+
+def read_len():
+    return len
+
+assert issubclass(ConnectionError, OSError)
+assert issubclass(BrokenPipeError, OSError)
+assert len == 5
+assert read_len() == 5
+",
+            "shadowing_test.py",
+        )
+        .expect("frontend");
+        assert_eq!(
+            crate::run_jit(&program).expect("jit"),
+            0,
+            "a module binding did not shadow-and-fall-back like LOAD_NAME"
+        );
+    }
+
+    #[test]
     fn conditional_expression_with_identity_test_lowers_to_an_object_file() {
         let none = || Expr::new(ExprKind::Const(Const::None), Type::None, 1);
         let test = Expr::new(

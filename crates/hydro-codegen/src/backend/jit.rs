@@ -35,6 +35,7 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
         hydro_float_new,
         hydro_complex_new,
         hydro_binop,
+        hydro_inplace_binop,
         hydro_unop,
         hydro_truthy,
         hydro_print,

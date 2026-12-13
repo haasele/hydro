@@ -4550,10 +4550,13 @@ xs[0:1] += [9]
     assert!(diags.is_empty(), "{diags:?}");
     let locals = &hir.functions[0].locals;
     let then_body = subscript_augassign_block(&hir);
-    assert_eq!(then_body.len(), 5, "{then_body:?}");
+    assert_eq!(then_body.len(), 7, "{then_body:?}");
 
     let mut temps = Vec::new();
-    for (offset, expected) in ["$aug0", "$aug1", "$aug2", "$aug3"].iter().enumerate() {
+    for (offset, expected) in ["$aug0", "$aug1", "$aug2", "$aug3", "$aug4"]
+        .iter()
+        .enumerate()
+    {
         let HStmtKind::Assign { target, .. } = &then_body[offset].kind else {
             panic!(
                 "expected a parked operand assignment, got {:?}",
@@ -4586,45 +4589,68 @@ xs[0:1] += [9]
     };
     assert!(matches!(&step.kind, HExprKind::Const(Const::None)));
 
-    let HStmtKind::SetSlice {
-        object: set_object,
-        start: set_start,
-        stop: set_stop,
-        step: set_step,
-        value,
+    // The slice read is parked in the value temp before the operator runs, so
+    // the read happens exactly once and the store writes the result back.
+    let HStmtKind::Assign {
+        target: value_local,
+        value: read_value,
     } = &then_body[4].kind
     else {
-        panic!("expected a slice store, got {:?}", then_body[4].kind);
+        panic!(
+            "expected the slice read to be parked, got {:?}",
+            then_body[4].kind
+        );
     };
-    assert_eq!(local_of(set_object), temps[0]);
-    assert_eq!(local_of(set_start.as_ref().expect("start")), temps[1]);
-    assert_eq!(local_of(set_stop.as_ref().expect("stop")), temps[2]);
-    assert_eq!(local_of(set_step.as_ref().expect("step")), temps[3]);
-
-    let HExprKind::Bin { op, lhs, rhs } = &value.kind else {
-        panic!("expected a bin op, got {:?}", value.kind);
-    };
-    assert_eq!(*op, BinOp::Add);
-    assert!(matches!(&rhs.kind, HExprKind::List(items) if items.len() == 1));
+    assert_eq!(*value_local, temps[4]);
     let HExprKind::Slice {
         object: read_object,
         start: read_start,
         stop: read_stop,
         step: read_step,
-    } = &lhs.kind
+    } = &read_value.kind
     else {
-        panic!("expected a slice read, got {:?}", lhs.kind);
+        panic!("expected a slice read, got {:?}", read_value.kind);
     };
     assert_eq!(local_of(read_object), temps[0]);
     assert_eq!(local_of(read_start.as_ref().expect("start")), temps[1]);
     assert_eq!(local_of(read_stop.as_ref().expect("stop")), temps[2]);
     assert_eq!(local_of(read_step.as_ref().expect("step")), temps[3]);
 
+    let HStmtKind::AugAssign {
+        target: aug_target,
+        op: aug_op,
+        value: aug_value,
+    } = &then_body[5].kind
+    else {
+        panic!("expected an in-place update, got {:?}", then_body[5].kind);
+    };
+    assert_eq!(*aug_target, temps[4]);
+    assert_eq!(*aug_op, BinOp::Add);
+    assert!(matches!(&aug_value.kind, HExprKind::List(items) if items.len() == 1));
+
+    let HStmtKind::SetSlice {
+        object: set_object,
+        start: set_start,
+        stop: set_stop,
+        step: set_step,
+        value,
+    } = &then_body[6].kind
+    else {
+        panic!("expected a slice store, got {:?}", then_body[6].kind);
+    };
+    assert_eq!(local_of(set_object), temps[0]);
+    assert_eq!(local_of(set_start.as_ref().expect("start")), temps[1]);
+    assert_eq!(local_of(set_stop.as_ref().expect("stop")), temps[2]);
+    assert_eq!(local_of(set_step.as_ref().expect("step")), temps[3]);
+    assert_eq!(local_of(value), temps[4]);
+
     assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
 }
 
-/// `d[k] op= v` becomes `if True: $aug0 = d; $aug1 = k; $aug0[$aug1] = $aug0[$aug1] op v`
-/// so that neither the object nor the index is evaluated twice.
+/// `d[k] op= v` becomes
+/// `if True: $aug0 = d; $aug1 = k; $aug2 = $aug0[$aug1]; $aug2 op= v; $aug0[$aug1] = $aug2`
+/// so that neither the object nor the index is evaluated twice and the in-place
+/// operator runs against the value that is stored back.
 fn subscript_augassign_block(hir: &LHir) -> &[HStmt] {
     let body = &hir.functions[0].body;
     let if_stmt = body
@@ -4650,7 +4676,7 @@ fn dict_subscript_augassign_uses_single_evaluation_temps() {
     let (hir, mut infer, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
     let then_body = subscript_augassign_block(&hir);
-    assert_eq!(then_body.len(), 3, "{then_body:?}");
+    assert_eq!(then_body.len(), 5, "{then_body:?}");
 
     let locals = &hir.functions[0].locals;
     let HStmtKind::Assign {
@@ -4682,35 +4708,54 @@ fn dict_subscript_augassign_uses_single_evaluation_temps() {
     );
     assert!(matches!(&index.kind, HExprKind::Const(Const::Str(s)) if s == "x"));
 
+    let HStmtKind::Assign {
+        target: value_local,
+        value: read_value,
+    } = &then_body[2].kind
+    else {
+        panic!(
+            "expected the subscript read to be parked, got {:?}",
+            then_body[2].kind
+        );
+    };
+    assert_eq!(locals[*value_local as usize].name, "$aug2");
+    let HExprKind::Subscript {
+        object: read_object,
+        index: read_index,
+    } = &read_value.kind
+    else {
+        panic!("expected a subscript read, got {:?}", read_value.kind);
+    };
+    assert_eq!(local_of(read_object), *object_local);
+    assert_eq!(local_of(read_index), *index_local);
+
+    let HStmtKind::AugAssign {
+        target: aug_target,
+        op: aug_op,
+        value: aug_value,
+    } = &then_body[3].kind
+    else {
+        panic!("expected an in-place update, got {:?}", then_body[3].kind);
+    };
+    assert_eq!(aug_target, value_local);
+    assert_eq!(*aug_op, BinOp::Add);
+    assert!(
+        matches!(&aug_value.kind, HExprKind::Const(Const::Int(2))),
+        "{:?}",
+        aug_value.kind
+    );
+
     let HStmtKind::SetSubscript {
         object: set_object,
         index: set_index,
         value,
-    } = &then_body[2].kind
+    } = &then_body[4].kind
     else {
-        panic!("expected a subscript store, got {:?}", then_body[2].kind);
+        panic!("expected a subscript store, got {:?}", then_body[4].kind);
     };
     assert_eq!(local_of(set_object), *object_local);
     assert_eq!(local_of(set_index), *index_local);
-
-    let HExprKind::Bin { op, lhs, rhs } = &value.kind else {
-        panic!("expected a bin op, got {:?}", value.kind);
-    };
-    assert_eq!(*op, BinOp::Add);
-    assert!(
-        matches!(&rhs.kind, HExprKind::Const(Const::Int(2))),
-        "{:?}",
-        rhs.kind
-    );
-    let HExprKind::Subscript {
-        object: read_object,
-        index: read_index,
-    } = &lhs.kind
-    else {
-        panic!("expected a subscript read, got {:?}", lhs.kind);
-    };
-    assert_eq!(local_of(read_object), *object_local);
-    assert_eq!(local_of(read_index), *index_local);
+    assert_eq!(local_of(value), *value_local);
 
     assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
 }
@@ -4721,14 +4766,16 @@ fn list_subscript_augassign_lowers_and_typechecks() {
     let (hir, mut infer, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
     let then_body = subscript_augassign_block(&hir);
-    assert_eq!(then_body.len(), 3, "{then_body:?}");
-    let HStmtKind::SetSubscript { value, .. } = &then_body[2].kind else {
-        panic!("expected a subscript store, got {:?}", then_body[2].kind);
-    };
-    let HExprKind::Bin { op, .. } = &value.kind else {
-        panic!("expected a bin op, got {:?}", value.kind);
+    assert_eq!(then_body.len(), 5, "{then_body:?}");
+    let HStmtKind::AugAssign { target, op, value } = &then_body[3].kind else {
+        panic!("expected an in-place update, got {:?}", then_body[3].kind);
     };
     assert_eq!(*op, BinOp::Mul);
+    assert!(matches!(&value.kind, HExprKind::Const(Const::Int(3))));
+    let HStmtKind::SetSubscript { value: stored, .. } = &then_body[4].kind else {
+        panic!("expected a subscript store, got {:?}", then_body[4].kind);
+    };
+    assert_eq!(local_of(stored), *target);
     assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
 }
 
@@ -4738,7 +4785,7 @@ fn subscript_augassign_evaluates_object_and_index_once() {
     let (hir, mut infer, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
     let then_body = subscript_augassign_block(&hir);
-    assert_eq!(then_body.len(), 3, "{then_body:?}");
+    assert_eq!(then_body.len(), 5, "{then_body:?}");
     let HStmtKind::Assign { value: object, .. } = &then_body[0].kind else {
         panic!(
             "expected the object temp assignment, got {:?}",
@@ -4761,18 +4808,37 @@ fn subscript_augassign_evaluates_object_and_index_once() {
         "{:?}",
         index.kind
     );
-    // The store and the read only mention the temps, never the calls again.
-    let HStmtKind::SetSubscript { value, .. } = &then_body[2].kind else {
-        panic!("expected a subscript store, got {:?}", then_body[2].kind);
+    // The read, the operator and the store only mention the temps, never the
+    // calls again.
+    let HStmtKind::Assign {
+        target: value_local,
+        value: read_value,
+    } = &then_body[2].kind
+    else {
+        panic!(
+            "expected the subscript read to be parked, got {:?}",
+            then_body[2].kind
+        );
     };
-    let HExprKind::Bin { lhs, .. } = &value.kind else {
-        panic!("expected a bin op, got {:?}", value.kind);
-    };
-    let HExprKind::Subscript { object, index } = &lhs.kind else {
-        panic!("expected a subscript read, got {:?}", lhs.kind);
+    let HExprKind::Subscript { object, index } = &read_value.kind else {
+        panic!("expected a subscript read, got {:?}", read_value.kind);
     };
     assert!(matches!(object.kind, HExprKind::Local(_)));
     assert!(matches!(index.kind, HExprKind::Local(_)));
+    let HStmtKind::AugAssign {
+        target: aug_target,
+        op,
+        ..
+    } = &then_body[3].kind
+    else {
+        panic!("expected an in-place update, got {:?}", then_body[3].kind);
+    };
+    assert_eq!(aug_target, value_local);
+    assert_eq!(*op, BinOp::Add);
+    let HStmtKind::SetSubscript { value, .. } = &then_body[4].kind else {
+        panic!("expected a subscript store, got {:?}", then_body[4].kind);
+    };
+    assert_eq!(local_of(value), *value_local);
     assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
 }
 
@@ -4801,9 +4867,9 @@ fn nested_subscript_augassign_lowers_the_object_once() {
     );
     let HStmtKind::SetSubscript {
         object: set_object, ..
-    } = &then_body[2].kind
+    } = &then_body[4].kind
     else {
-        panic!("expected a subscript store, got {:?}", then_body[2].kind);
+        panic!("expected a subscript store, got {:?}", then_body[4].kind);
     };
     assert!(matches!(set_object.kind, HExprKind::Local(_)));
     assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());

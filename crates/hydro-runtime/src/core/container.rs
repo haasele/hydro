@@ -1687,6 +1687,11 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
         };
     }
     if value::as_instance(obj).is_some() {
+        // CPython's `CodecInfo` is a named tuple; positional access returns
+        // the codec fields even though Hydro stores them as attributes.
+        if let Some(item) = crate::modules::codecs::codecinfo_subscript(obj, index) {
+            return item;
+        }
         let entry = value::as_instance(obj)
             .and_then(|state| value::class_lookup(state.class, "__getitem__"));
         if matches!(entry, Some(value::ClassEntry::Method(_, _))) {
