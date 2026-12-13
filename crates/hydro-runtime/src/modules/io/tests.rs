@@ -237,8 +237,9 @@ fn text_io_wrapper_exposes_the_buffer_stream_surface() {
     assert_eq!(message(), "I/O operation on closed file.");
     exc::init();
 
-    // A path-read stream is a snapshot with no live descriptor, so the
-    // buffer's `OSError` propagates.
+    // A path-read stream keeps a live descriptor behind its snapshot content,
+    // so `fileno` (and `fstat`, `select`, `os.path.sameopenfile`) works;
+    // closing the wrapper closes that descriptor.
     let dir = temp_root("textio-fileno");
     let path = dir.join("snapshot.bin");
     std::fs::write(&path, b"abc").unwrap();
@@ -246,9 +247,16 @@ fn text_io_wrapper_exposes_the_buffer_stream_surface() {
     let file = call("io", "open", &[string(&path_text), string("rb")]);
     assert!(!exc::pending(), "{}", message());
     let wrapper = call("io", "TextIOWrapper", &[file]);
+    let fd = method(wrapper, "fileno", &[]);
+    assert!(!exc::pending(), "{}", message());
+    assert!(
+        value::as_integer(fd).is_some_and(|fd| fd >= 0),
+        "expected a live descriptor"
+    );
+    method(wrapper, "close", &[]);
     assert_eq!(method(wrapper, "fileno", &[]), NONE);
-    assert_eq!(exc::pending_tag(), OS_ERROR as i64);
-    assert!(message().contains("Bad file descriptor"), "{}", message());
+    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    assert_eq!(message(), "I/O operation on closed file.");
 }
 
 #[test]

@@ -3509,6 +3509,27 @@ pub(crate) fn call_kw(
                 return result;
             }
         }
+        // `io` stream classes are cached class values (they carry `isinstance`
+        // and `type()` identity), so calling a stored `io.FileIO` runs the
+        // matching module-level factory. A user subclass is not the cached
+        // class and keeps the ordinary class path.
+        if matches!(
+            value::class_display_name(class),
+            Some(
+                "FileIO"
+                    | "BufferedReader"
+                    | "BufferedWriter"
+                    | "BufferedRandom"
+                    | "StringIO"
+                    | "BytesIO"
+                    | "TextIOWrapper"
+                    | "IncrementalNewlineDecoder"
+            )
+        ) {
+            if let Some(result) = crate::modules::io_instantiate(class, &args, &keywords) {
+                return result;
+            }
+        }
         // `socket.SocketType`/`socket.socket` is the cached class `type()`
         // reports for sockets; its constructor is the socket factory, with
         // `family`/`type`/`proto` bound by name. The native class cache is
@@ -6146,6 +6167,31 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
             return result;
         }
     }
+    // `io` stream classes are cached class values whose call runs the
+    // module-level factory (see the keyword path above).
+    if matches!(
+        native_name,
+        Some(
+            "FileIO"
+                | "BufferedReader"
+                | "BufferedWriter"
+                | "BufferedRandom"
+                | "StringIO"
+                | "BytesIO"
+                | "TextIOWrapper"
+                | "IncrementalNewlineDecoder"
+        )
+    ) {
+        let args: &[i64] = if argc == 0 {
+            &[]
+        } else {
+            // SAFETY: argc > 0 implies a non-null, readable buffer.
+            unsafe { std::slice::from_raw_parts(argv, argc) }
+        };
+        if let Some(result) = modules::io_instantiate(class, args, &[]) {
+            return result;
+        }
+    }
     // CPython's `re.Pattern`/`re.Match` are abstract: they exist for
     // `isinstance` and class identity, and cannot be instantiated.
     if (native_name == Some("Pattern") && value::pattern_class() == class)
@@ -6606,7 +6652,13 @@ fn type_new_impl(
         if let Some(kind) = binding {
             let target = descriptor.map_or(item, |state| state.target);
             methods.push((attr.to_string(), target, kind));
-        } else if value::as_function(item).is_some() {
+        } else if value::as_function(item).is_some_and(|function| {
+            // A *bound* method is not a descriptor: a class attribute holding
+            // one stays the bound object, it is not rebound to the instance.
+            // `ThreadPoolExecutor._counter = itertools.count().__next__` must
+            // keep its own counter receiver when read through `self`.
+            !matches!(function.body, value::FunctionBody::BoundMethod { .. })
+        }) {
             methods.push((attr.to_string(), item, MethodKind::Normal));
         } else {
             attrs.push((attr.to_string(), item));
@@ -9074,7 +9126,15 @@ fn class_from_namespace(name: i64, bases: i64, metaclass: i64, namespace: i64) -
         // Class-header keywords arrive as `\0class_kw:`-prefixed namespace
         // entries. They are never methods even when their value is callable;
         // `class_new_multi` splits them back out of the attrs table.
-        if !attr.starts_with('\0') && value::is_python_function(item) {
+        // A bound method is not a descriptor: it keeps its own receiver when
+        // read through an instance (`ThreadPoolExecutor._counter =
+        // itertools.count().__next__`).
+        let plain_function = value::is_python_function(item)
+            && !matches!(
+                value::as_function(item).map(|function| &function.body),
+                Some(value::FunctionBody::BoundMethod { .. })
+            );
+        if !attr.starts_with('\0') && plain_function {
             methods.push((attr.to_string(), item, MethodKind::Normal));
         } else {
             attrs.push((attr.to_string(), item));
@@ -10629,6 +10689,13 @@ fn subclass_check(subclass: i64, class: i64) -> Result<bool, SubclassError> {
     {
         return Ok(true);
     }
+    // `os.PathLike.__subclasshook__`: any class defining `__fspath__` is a
+    // virtual subclass (`isinstance(FakePath(...), os.PathLike)`).
+    if crate::modules::os::is_pathlike_class(class)
+        && crate::modules::os::class_has_fspath(subclass)
+    {
+        return Ok(true);
+    }
     // Concrete classes registered through `ABCMeta.register` are virtual
     // subclasses here (the registry is empty unless an ABC was used). The
     // structural hook already answered above, so only the edge registry and
@@ -10917,6 +10984,15 @@ fn type_check(value: i64, target: i64) -> Option<bool> {
         return Some(result == value::bool_value(true));
     }
     if value::as_class(target).is_some() {
+        // `os.PathLike` is structural: any value whose class defines
+        // `__fspath__` (or a native path value) is an instance. CPython's
+        // `PathLike.__subclasshook__` answers this before the real edges.
+        if crate::modules::os::is_pathlike_class(target)
+            && (crate::modules::os::class_has_fspath(value::type_class(value))
+                || value::as_path(value).is_some())
+        {
+            return Some(true);
+        }
         // A bare `typing.List`/`Dict`/`Tuple` alias answers through its origin
         // type (`isinstance([], typing.List)`).
         if let Some(origin) = typing_alias_class(target) {

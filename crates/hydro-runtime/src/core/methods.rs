@@ -8091,6 +8091,22 @@ fn file_attr(obj: i64, attr: &str) -> i64 {
         return value::bound_method_new(obj, attr.to_string());
     }
     match attr {
+        // `io.FileIO._blksize`: the preferred block size of the underlying
+        // file, falling back to `io.DEFAULT_BUFFER_SIZE` for streams without
+        // a real descriptor. It is read-only (the file attribute path has no
+        // writable slots).
+        "_blksize" => {
+            let size = file
+                .fileno()
+                .ok()
+                .and_then(|fd| {
+                    // SAFETY: `fstat` only writes into the provided `stat`.
+                    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+                    (unsafe { libc::fstat(fd, &mut stat) } == 0).then_some(stat.st_blksize)
+                })
+                .unwrap_or(8192);
+            ops::int_result(size)
+        }
         "name" => value::str_alloc(path),
         "mode" => value::str_alloc(format!("{mode}{}", if binary { "b" } else { "" })),
         "closed" => value::bool_value(closed),

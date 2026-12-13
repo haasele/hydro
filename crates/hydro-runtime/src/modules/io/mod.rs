@@ -90,6 +90,73 @@ fn io_call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     io_call(function, args)
 }
 
+/// Constructs an `io` class value called as a factory.
+///
+/// `io.FileIO`, `io.StringIO`, ... are exposed as cached class objects (their
+/// identity drives `isinstance` and `type()`), so a call through a stored
+/// class value (`self.FileIO = io.FileIO; self.FileIO(path, 'w+b')`) never
+/// reaches the module-level constructor. Route it back to the matching
+/// `*_new` factory, binding declared keyword parameters into positional slots
+/// exactly like the frontend does for a static `io.FileIO(...)` call. Returns
+/// `None` for any other class so the ordinary class-call path runs (including
+/// user subclasses of these classes).
+pub(crate) fn io_instantiate(
+    class: i64,
+    args: &[i64],
+    keywords: &[(String, i64)],
+) -> Option<i64> {
+    let (function, params): (&str, &[&str]) = if class == io_file_class(value::FileClass::FileIO)
+    {
+        ("FileIO", &["file", "mode", "closefd", "opener"])
+    } else if class == io_file_class(value::FileClass::BufferedReader) {
+        ("BufferedReader", &["raw", "buffer_size"])
+    } else if class == io_file_class(value::FileClass::BufferedWriter) {
+        ("BufferedWriter", &["raw", "buffer_size"])
+    } else if class == io_file_class(value::FileClass::BufferedRandom) {
+        ("BufferedRandom", &["raw", "buffer_size"])
+    } else if class == string_io_class() {
+        ("StringIO", &["initial_value", "newline"])
+    } else if class == bytes_io_class() {
+        ("BytesIO", &["initial_value"])
+    } else if class == text_io_wrapper_class() {
+        (
+            "TextIOWrapper",
+            &[
+                "buffer",
+                "encoding",
+                "errors",
+                "newline",
+                "line_buffering",
+                "write_through",
+            ],
+        )
+    } else if class == incremental_newline_decoder_class() {
+        ("IncrementalNewlineDecoder", &["decoder", "translate", "errors"])
+    } else {
+        return None;
+    };
+    let mut positional = args.to_vec();
+    for (name, value) in keywords {
+        let Some(slot) = params.iter().position(|param| param == name) else {
+            return Some(exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("{function}() got an unexpected keyword argument '{name}'"),
+            ));
+        };
+        if slot < positional.len() {
+            return Some(exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("{function}() got multiple values for argument '{name}'"),
+            ));
+        }
+        while positional.len() < slot {
+            positional.push(NONE);
+        }
+        positional.push(*value);
+    }
+    Some(io_call(function, &positional))
+}
+
 /// `io.__all__`: the names this runtime's `io` module actually resolves.
 fn io_all_list() -> i64 {
     if let Some(cached) = globals::registry_get("io.__all__") {
