@@ -20,14 +20,6 @@
       "first_error": "error[HYD0103]: pathlib.Path() takes 0 to 1 argument(s) (4 given)",
       "reason": "expected_fail"
     },
-    "test_bytes.py": {
-      "first_error": "error[HYD0102]: unsupported operand type(s) for +: 'int' and 'str'",
-      "reason": "expected_fail"
-    },
-    "test_call.py": {
-      "first_error": "ImportError: /usr/lib/python3.14/lib-dynload/_testcapi.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyRun_InteractiveLoop",
-      "reason": "expected_fail"
-    },
     "test_cmd_line.py": {
       "first_error": "error[HYD0103]: run() got an unexpected keyword argument 'creationflags'",
       "reason": "expected_fail"
@@ -56,28 +48,12 @@
       "first_error": "FAILED <__main__.EINTRTests testMethod=test_all>: AssertionError: script _test_eintr.py failed",
       "reason": "expected_fail"
     },
-    "test_enum.py": {
-      "first_error": "AttributeError: 'function' object has no attribute '__str__'",
-      "reason": "expected_fail"
-    },
-    "test_exceptions.py": {
-      "first_error": "error[HYD0102]: unsupported operand type(s) for +: 'list' and 'tuple'",
-      "reason": "expected_fail"
-    },
     "test_extcall.py": {
       "first_error": "CPython oracle exited 1 while Hydro passed",
       "reason": "cpython_fail"
     },
     "test_frame.py": {
       "first_error": "FAILED <__main__.ClearTest testMethod=test_clear_executing>: AssertionError: RuntimeError not raised",
-      "reason": "expected_fail"
-    },
-    "test_gc.py": {
-      "first_error": "error[HYD0201]: module '_socket' has no attribute 'CAPI'",
-      "reason": "expected_fail"
-    },
-    "test_io.py": {
-      "first_error": "error[HYD0102]: bytes() argument must be an int, str or iterable of ints, not bytes",
       "reason": "expected_fail"
     },
     "test_kqueue.py": {
@@ -94,14 +70,6 @@
     },
     "test_multiprocessing_main_handling.py": {
       "first_error": "AttributeError: module 'multiprocessing' has no attribute 'get_all_start_methods'",
-      "reason": "expected_fail"
-    },
-    "test_os.py": {
-      "first_error": "error[HYD0103]: call() got an unexpected keyword argument 'creationflags'",
-      "reason": "expected_fail"
-    },
-    "test_patma.py": {
-      "first_error": "ModuleNotFoundError: No module named 'pyperf'",
       "reason": "expected_fail"
     },
     "test_pdb.py": {
@@ -140,16 +108,8 @@
       "first_error": "error[HYD0102]: unsupported operand type(s) for -: 'None' and 'float'",
       "reason": "expected_fail"
     },
-    "test_sys.py": {
-      "first_error": "error[HYD0201]: module 'builtins' has no attribute '_'",
-      "reason": "expected_fail"
-    },
     "test_sysconfig.py": {
       "first_error": "error[HYD0201]: module 'sys' has no attribute 'abiflags'",
-      "reason": "expected_fail"
-    },
-    "test_threading.py": {
-      "first_error": "error[HYD0201]: module '_thread' has no attribute 'error'",
       "reason": "expected_fail"
     },
     "test_traceback.py": {
@@ -174,10 +134,6 @@
     },
     "test_venv.py": {
       "first_error": "FAILED <__main__.BasicTest testMethod=test_activate_shell_script_has_no_dos_newlines>: AttributeError: module 'sysconfig' has no attribute '_get_python_version_abi'",
-      "reason": "expected_fail"
-    },
-    "test_weakref.py": {
-      "first_error": "error[HYD0103]: C() missing 1 required positional argument: 'parent'",
       "reason": "expected_fail"
     },
     "test_winapi.py": {
@@ -238,9 +194,11 @@
     "test_buffer.py",
     "test_bufio.py",
     "test_builtin.py",
+    "test_bytes.py",
     "test_bz2.py",
     "test_c_locale_coercion.py",
     "test_calendar.py",
+    "test_call.py",
     "test_charmapcodec.py",
     "test_class.py",
     "test_clinic.py",
@@ -302,6 +260,7 @@
     "test_dynamicclassattribute.py",
     "test_embed.py",
     "test_ensurepip.py",
+    "test_enum.py",
     "test_enumerate.py",
     "test_eof.py",
     "test_epoll.py",
@@ -310,6 +269,7 @@
     "test_exception_group.py",
     "test_exception_hierarchy.py",
     "test_exception_variations.py",
+    "test_exceptions.py",
     "test_external_inspection.py",
     "test_faulthandler.py",
     "test_fcntl.py",
@@ -331,6 +291,7 @@
     "test_ftplib.py",
     "test_funcattrs.py",
     "test_functools.py",
+    "test_gc.py",
     "test_generated_cases.py",
     "test_generator_stop.py",
     "test_generators.py",
@@ -363,12 +324,14 @@
     "test_index.py",
     "test_int.py",
     "test_int_literal.py",
+    "test_io.py",
     "test_ioctl.py",
     "test_ipaddress.py",
     "test_isinstance.py",
     "test_iter.py",
     "test_iterlen.py",
     "test_itertools.py",
+    "test_json.py",
     "test_keyword.py",
     "test_keywordonlyarg.py",
     "test_largefile.py",
@@ -406,7 +369,9 @@
     "test_optimizer.py",
     "test_optparse.py",
     "test_ordered_dict.py",
+    "test_os.py",
     "test_osx_env.py",
+    "test_patma.py",
     "test_peepholer.py",
     "test_pep646_syntax.py",
     "test_perf_profiler.py",
@@ -485,6 +450,7 @@
     "test_super.py",
     "test_symtable.py",
     "test_syntax.py",
+    "test_sys.py",
     "test_sys_setprofile.py",
     "test_sys_settrace.py",
     "test_syslog.py",
@@ -497,6 +463,7 @@
     "test_thread.py",
     "test_thread_local_bytecode.py",
     "test_threadedtempfile.py",
+    "test_threading.py",
     "test_threading_local.py",
     "test_threadsignals.py",
     "test_time.py",
@@ -523,6 +490,7 @@
     "test_unicode_file_functions.py",
     "test_unicode_identifiers.py",
     "test_unicodedata.py",
+    "test_unittest.py",
     "test_univnewlines.py",
     "test_unparse.py",
     "test_urllib.py",
@@ -540,6 +508,7 @@
     "test_wait3.py",
     "test_wait4.py",
     "test_wave.py",
+    "test_weakref.py",
     "test_weakset.py",
     "test_webbrowser.py",
     "test_with.py",

@@ -5283,6 +5283,33 @@ unsafe fn trace(addr: usize) {
                         mark_value(object);
                     }
                 }
+                // A frame object owns its introspection record. The record is
+                // Rust-side state the collector cannot otherwise see, so its
+                // GC-visible children (the post-return `f_locals` snapshot and
+                // a per-frame trace callback) are traced through the frame that
+                // exposes them. A throwaway traceback therefore no longer
+                // pins the snapshot with a process-wide global root.
+                ObjDataRef::Frame(state) => {
+                    let snapshot = *state
+                        .data
+                        .locals
+                        .snapshot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(snapshot) = snapshot {
+                        if snapshot != crate::value::NONE {
+                            mark_value(snapshot);
+                        }
+                    }
+                    let trace = *state
+                        .data
+                        .trace
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if trace != crate::value::NONE {
+                        mark_value(trace);
+                    }
+                }
                 // Scalars, ranges, locks, events, cross-process
                 // queues, files, csv readers, paths, compiled patterns and
                 // matches hold no Hydro values.
@@ -5306,7 +5333,6 @@ unsafe fn trace(addr: usize) {
                 | ObjDataRef::Module(_)
                 | ObjDataRef::StdStream(_)
                 | ObjDataRef::BigInt(_)
-                | ObjDataRef::Frame(_)
                 | ObjDataRef::Code(_) => {}
                 // A string accumulator is traced with its own kind above,
                 // where the graph lock protects its materialised edge.

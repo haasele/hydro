@@ -828,6 +828,8 @@ impl FiberState {
                 snapshot: std::sync::Mutex::new(None),
             },
             object: std::sync::Mutex::new((0, NONE)),
+            object_root: std::sync::Mutex::new(None),
+            live: std::sync::atomic::AtomicBool::new(false),
         });
         self.unstarted_frame = value::frame_new(data);
         self.unstarted_frame

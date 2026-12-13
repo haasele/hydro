@@ -243,6 +243,16 @@ fn math_call(function: &str, args: &[i64]) -> i64 {
             if k > n {
                 return math_bigint_result(BigInt::zero());
             }
+            // `comb(n, k) == comb(n, n - k)`, so bound the loop by the smaller
+            // side exactly like CPython; without this `comb(n, n)` with a huge
+            // `n` iterates `n` times.
+            let mut k = k;
+            if function == "comb" {
+                let complement = &n - &k;
+                if complement < k {
+                    k = complement;
+                }
+            }
             let mut result = BigInt::one();
             let mut index = BigInt::zero();
             while index < k {
