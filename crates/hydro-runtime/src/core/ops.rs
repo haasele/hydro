@@ -413,6 +413,16 @@ pub(crate) fn inplace_binop(op: u32, a: i64, b: i64) -> i64 {
             }
         }
     }
+    // `list += iterable` extends the list in place and returns the same
+    // object, exactly like `list.extend` (CPython's `list_inplace_concat`).
+    if op == OP_ADD && value::as_list(a).is_some() {
+        let args = [b];
+        let result = crate::core::methods::call(a, b"extend".as_ptr(), 6, 1, args.as_ptr());
+        if exc::pending() {
+            return result;
+        }
+        return a;
+    }
     // `@=` falls back to the binary protocol (`__matmul__`/`__rmatmul__`),
     // not a second `__imatmul__` attempt.
     let fallback = if op == OP_MATMUL_INPLACE {

@@ -1728,12 +1728,13 @@ fn required_string(args: &[i64], index: usize, name: &str) -> Result<String, i64
 }
 
 /// Reads a message argument for `formatwarning`/`showwarning`.
+///
+/// CPython accepts any object and renders it with `str()`, so a `Warning`
+/// instance (`formatwarning(UserWarning("m"), ...)`) produces `m`.
 fn display_message(args: &[i64]) -> Result<String, i64> {
     match args.first().copied() {
-        Some(value) => match string_arg(value) {
-            Some(text) => Ok(text),
-            None => Err(type_error("message must be a string")),
-        },
+        Some(NONE) => Err(type_error("message must be a string")),
+        Some(value) => Ok(value::to_string(value)),
         None => Err(type_error("message must be a string")),
     }
 }

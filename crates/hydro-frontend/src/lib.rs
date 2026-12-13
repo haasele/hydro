@@ -2856,7 +2856,13 @@ impl ModuleLoader {
         scan: &mut ImportScan,
         conditional: bool,
     ) -> bool {
-        if hydro_ir::stdlib::module(name).is_some() && vendored_native_source(name).is_none() {
+        // A native spec name is not loaded as a unit, except when Hydro also
+        // vendors a pure-Python child of a native package (`html.entities`):
+        // that child is a real source module and must be linked.
+        if hydro_ir::stdlib::module(name).is_some()
+            && vendored_native_source(name).is_none()
+            && vendored_native_submodule(name).is_none()
+        {
             return false;
         }
         if name == "__main__" {

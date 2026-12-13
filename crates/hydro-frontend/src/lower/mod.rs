@@ -31303,12 +31303,41 @@ fn collect_global_names(stmts: &[ast::Stmt], out: &mut HashSet<String>) {
                 collect_global_names(&s.body, out);
                 for handler in &s.handlers {
                     let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    // `except E as name` is a hidden module local: the binding
+                    // is deleted when the handler exits, so it is not a
+                    // published global a nested function may read.
                     collect_global_names(&handler.body, out);
                 }
                 collect_global_names(&s.orelse, out);
                 collect_global_names(&s.finalbody, out);
             }
-            ast::Stmt::With(s) => collect_global_names(&s.body, out),
+            ast::Stmt::TryStar(s) => {
+                collect_global_names(&s.body, out);
+                for handler in &s.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    collect_global_names(&handler.body, out);
+                }
+                collect_global_names(&s.orelse, out);
+                collect_global_names(&s.finalbody, out);
+            }
+            // `with cm() as name` binds its target like an assignment: a
+            // module-level target is a module global.
+            ast::Stmt::With(s) => {
+                for item in &s.items {
+                    if let Some(target) = &item.optional_vars {
+                        collect_target_bound_names(target, out);
+                    }
+                }
+                collect_global_names(&s.body, out);
+            }
+            ast::Stmt::AsyncWith(s) => {
+                for item in &s.items {
+                    if let Some(target) = &item.optional_vars {
+                        collect_target_bound_names(target, out);
+                    }
+                }
+                collect_global_names(&s.body, out);
+            }
             _ => {}
         }
     }
