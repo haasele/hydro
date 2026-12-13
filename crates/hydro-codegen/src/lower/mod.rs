@@ -151,6 +151,10 @@ struct Runtime {
     float_new: FuncId,
     complex_new: FuncId,
     binop: FuncId,
+    /// `str == str` / `str != str` for operands statically typed `str`: native
+    /// text equality without the generic operator dispatch.
+    str_eq: FuncId,
+    str_ne: FuncId,
     /// Augmented-assignment operator: tries the left operand's `__i<op>__`
     /// method before falling back to [`Self::binop`].
     inplace_binop: FuncId,
@@ -229,6 +233,13 @@ struct Runtime {
     dict_merge: FuncId,
     subscript: FuncId,
     subscript_set: FuncId,
+    /// Typed fast paths for operands whose static type proves the receiver:
+    /// `list[index]`, `list[index] = value` and `str[index]`. Each falls back to
+    /// the generic subscript inside the runtime when the dynamic value does not
+    /// match, so behaviour is always identical to `hydro_subscript[_set]`.
+    list_get: FuncId,
+    list_set: FuncId,
+    str_index: FuncId,
     delete_subscript: FuncId,
     slice: FuncId,
     slice_set: FuncId,
@@ -380,6 +391,8 @@ impl Runtime {
                 Some(i64t),
             )?,
             binop: declare_runtime(module, "hydro_binop", &[i32t, i64t, i64t], Some(i64t))?,
+            str_eq: declare_runtime(module, "hydro_str_eq", &[i64t, i64t], Some(i64t))?,
+            str_ne: declare_runtime(module, "hydro_str_ne", &[i64t, i64t], Some(i64t))?,
             inplace_binop: declare_runtime(
                 module,
                 "hydro_inplace_binop",
@@ -587,6 +600,9 @@ impl Runtime {
                 &[i64t, i64t, i64t],
                 Some(i64t),
             )?,
+            list_get: declare_runtime(module, "hydro_list_get", &[i64t, i64t], Some(i64t))?,
+            list_set: declare_runtime(module, "hydro_list_set", &[i64t, i64t, i64t], Some(i64t))?,
+            str_index: declare_runtime(module, "hydro_str_index", &[i64t, i64t], Some(i64t))?,
             // `del object[index]`: removes a list element or a dict entry.
             // Returns the runtime `None`; errors are reported through the
             // pending exception.
@@ -3647,7 +3663,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             } => {
                 // Python evaluates the right-hand side first, then the object,
                 // then the index. Each value stays in the scratch region until
-                // the store call returns.
+                // the store call returns. A proved `list` receiver uses the
+                // typed store; the runtime falls back to the generic path when
+                // the dynamic value is not a list.
+                let typed_list = object.ty == Type::List && index.ty == Type::Int;
                 let mark = self.scratch_mark();
                 let value = self.lower_expr(value)?;
                 self.scratch_push(value)?;
@@ -3655,7 +3674,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 self.scratch_push(object)?;
                 let index = self.lower_expr(index)?;
                 self.scratch_push(index)?;
-                let id = self.runtime.subscript_set;
+                let id = if typed_list {
+                    self.runtime.list_set
+                } else {
+                    self.runtime.subscript_set
+                };
                 let _ = self.call_rt(id, &[object, index, value])?;
                 self.scratch_release(mark)?;
                 self.emit_exc_check()?;
@@ -5775,12 +5798,28 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 clauses,
             } => self.lower_comprehension(clauses.as_slice(), CompEmit::Dict(key, value)),
             ExprKind::Subscript { object, index } => {
+                // The receiver's static type selects a typed fast path: a
+                // proved `str` uses the O(1) interned-character lookup, a
+                // proved `list` skips the receiver-kind chain. The runtime
+                // falls back to the generic path if the dynamic value does not
+                // match, so this preserves CPython semantics.
+                let object_ty = object.ty;
+                let index_ty = index.ty;
+                let id = if index_ty == Type::Int {
+                    match object_ty {
+                        Type::Str => Some(self.runtime.str_index),
+                        Type::List => Some(self.runtime.list_get),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let mark = self.scratch_mark();
                 let object = self.lower_expr(object)?;
                 self.scratch_push(object)?;
                 let index = self.lower_expr(index)?;
                 self.scratch_push(index)?;
-                let id = self.runtime.subscript;
+                let id = id.unwrap_or(self.runtime.subscript);
                 let result = self.call_rt(id, &[object, index])?;
                 self.scratch_release(mark)?;
                 self.emit_exc_check()?;

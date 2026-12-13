@@ -1553,6 +1553,29 @@ pub extern "C" fn hydro_subscript_set(obj: i64, index: i64, new_value: i64) -> i
     container::subscript_set(obj, index, new_value)
 }
 
+/// `list[index]` for an operand statically typed `list`: a direct, bounds-checked
+/// element load without the generic receiver-kind dispatch. Falls back to
+/// [`hydro_subscript`] when the receiver is not a list at runtime, so behaviour
+/// is identical to the dynamic path.
+#[no_mangle]
+pub extern "C" fn hydro_list_get(obj: i64, index: i64) -> i64 {
+    container::list_get(obj, index)
+}
+
+/// `list[index] = value` for an operand statically typed `list`.
+#[no_mangle]
+pub extern "C" fn hydro_list_set(obj: i64, index: i64, new_value: i64) -> i64 {
+    container::list_set(obj, index, new_value)
+}
+
+/// `str[index]` for an operand statically typed `str`: O(1) character lookup
+/// that returns the interned one-character string. Falls back to
+/// [`hydro_subscript`] for a receiver that is not a string at runtime.
+#[no_mangle]
+pub extern "C" fn hydro_str_index(obj: i64, index: i64) -> i64 {
+    container::str_index(obj, index)
+}
+
 /// `del object[index]` for lists and dicts. A list index out of range raises
 /// `IndexError`, a missing dict key `KeyError` and any other receiver
 /// `TypeError`. Returns `None`; errors are reported through the pending
@@ -1761,6 +1784,27 @@ pub extern "C" fn hydro_next(obj: i64, default: i64, has_default: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn hydro_binop(op: u32, a: i64, b: i64) -> i64 {
     ops::binop(op, a, b)
+}
+
+/// `a == b` for two operands statically typed `str`. Native text equality is a
+/// pointer shortcut followed by a byte compare; anything else (a value whose
+/// static type was wrong, or a subclass with an `__eq__` override) falls back to
+/// the full operator so behaviour is identical to `hydro_binop`.
+#[no_mangle]
+pub extern "C" fn hydro_str_eq(a: i64, b: i64) -> i64 {
+    if let (Some(left), Some(right)) = (value::as_str_data(a), value::as_str_data(b)) {
+        return value::bool_value(a == b || left.as_str() == right.as_str());
+    }
+    ops::binop(hydro_ir::BinOp::Eq.code(), a, b)
+}
+
+/// `a != b` for two operands statically typed `str`.
+#[no_mangle]
+pub extern "C" fn hydro_str_ne(a: i64, b: i64) -> i64 {
+    if let (Some(left), Some(right)) = (value::as_str_data(a), value::as_str_data(b)) {
+        return value::bool_value(!(a == b || left.as_str() == right.as_str()));
+    }
+    ops::binop(hydro_ir::BinOp::Ne.code(), a, b)
 }
 
 /// Augmented-assignment operator entry point: tries the left operand's

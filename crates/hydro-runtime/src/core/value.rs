@@ -5821,6 +5821,13 @@ pub(crate) fn str_len(v: i64) -> Option<usize> {
 
 /// The one-character string at code-point index `index`, or `None` past the
 /// end. Amortised O(1) for both ASCII and non-ASCII payloads.
+///
+/// Code points `0..=255` (every ASCII/Latin-1 character, the overwhelmingly
+/// common case in text algorithms) are served from a per-thread intern table:
+/// the object is immutable, CPython interns the same characters, and returning
+/// the cached value removes one heap allocation per indexed read. The cache is
+/// invalidated when the heap generation changes (`hydro_runtime_init`), so a
+/// pointer from a previous program run is never reused.
 pub(crate) fn str_char_at(v: i64, index: usize) -> Option<i64> {
     let data = as_str_data(v)?;
     data.char_at(index).map(str_char_value)

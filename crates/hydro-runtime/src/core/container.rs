@@ -2371,6 +2371,60 @@ fn range_subscript(bounds: &value::RangeBounds, index: i64) -> i64 {
     value::bigint_new(bounds.item(&position))
 }
 
+/// `list[index]` for an operand the frontend proved is a `list`.
+///
+/// The typed path skips the receiver-kind chain of [`subscript`]; anything that
+/// is not actually a list (a value whose static type was wrong) falls back to
+/// the generic path and raises exactly the Python error CPython would.
+pub(crate) fn list_get(obj: i64, index: i64) -> i64 {
+    if value::is_int(index) {
+        if let Some(items) = value::as_list(obj) {
+            return match normalize_index(index >> 3, items.len()) {
+                Some(pos) => items[pos],
+                None => exc::raise_with_message(INDEX_ERROR, "list index out of range"),
+            };
+        }
+    }
+    subscript(obj, index)
+}
+
+/// `list[index] = value` for a proved `list` operand.
+pub(crate) fn list_set(obj: i64, index: i64, new_value: i64) -> i64 {
+    if value::is_int(index) {
+        if let Some(mut items) = value::list_items_mut(obj) {
+            return match normalize_index(index >> 3, items.len()) {
+                Some(pos) => {
+                    items[pos] = new_value;
+                    crate::heap::write_barrier_edge(obj, new_value);
+                    NONE
+                }
+                None => {
+                    drop(items);
+                    exc::raise_with_message(INDEX_ERROR, "list assignment index out of range")
+                }
+            };
+        }
+    }
+    subscript_set(obj, index, new_value)
+}
+
+/// `str[index]` for a proved `str` operand. Returns the interned one-character
+/// string (see `value::str_char_at`), so a text loop performs no allocation.
+pub(crate) fn str_index(obj: i64, index: i64) -> i64 {
+    if value::is_int(index) {
+        if let Some(len) = value::str_len(obj) {
+            return match normalize_index(index >> 3, len) {
+                Some(pos) => match value::str_char_at(obj, pos) {
+                    Some(ch) => ch,
+                    None => exc::raise_with_message(INDEX_ERROR, "string index out of range"),
+                },
+                None => exc::raise_with_message(INDEX_ERROR, "string index out of range"),
+            };
+        }
+    }
+    subscript(obj, index)
+}
+
 pub(crate) fn normalize_index(index: i64, len: usize) -> Option<usize> {
     let len = len as i64;
     let index = if index < 0 {

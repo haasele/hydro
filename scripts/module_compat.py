@@ -147,6 +147,8 @@ def make_env() -> dict[str, str]:
     env["PYTHONUTF8"] = "1"
     env["PYTHONNOUSERSITE"] = "1"
     env["TZ"] = "UTC"
+    # stdlib test programs are not written against strict typing.
+    env["HYDRO_TYPES"] = "none"
     env.setdefault("NO_COLOR", "1")
     return env
 

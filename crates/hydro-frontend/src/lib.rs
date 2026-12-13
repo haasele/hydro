@@ -16,6 +16,7 @@ pub mod diag;
 mod lower;
 mod sema;
 pub mod session;
+pub mod strict;
 
 pub use diag::Diagnostic;
 pub use session::{
@@ -24,6 +25,10 @@ pub use session::{
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+pub use strict::{
+    analyze as analyze_strict, apply_suggestions, mode_pragma, suggest_annotations, CompileOptions,
+    Suggestion, SuggestionKind, TypeMode,
+};
 
 use hydro_ir::{FunctionId, ParamKind, Program};
 use rustpython_parser::{ast, Mode, TemplateString};
@@ -51,6 +56,78 @@ pub fn check_source(source: &str, filename: &str) -> Result<Program, Vec<Diagnos
 
     sema::check(&hir, &mut infer, filename)?;
     Ok(sema::emit(&hir, &mut infer))
+}
+
+/// Like [`check_source`], but with an explicit typing mode.
+///
+/// The strict layer (`docs/STRICT_TYPING.md`) runs first and reports `HYD03xx`
+/// diagnostics for missing or wrong written annotations; the normal gradual
+/// checker then runs exactly as before. A file-level `# hydro: types=...`
+/// pragma overrides `options.types`. `check_source` itself stays gradual so the
+/// compatibility tests and third-party sources keep CPython semantics.
+pub fn check_source_with_options(
+    source: &str,
+    filename: &str,
+    options: &CompileOptions,
+) -> Result<Program, Vec<Diagnostic>> {
+    let mode = mode_pragma(source).unwrap_or(options.types);
+    let mut strict_diagnostics = strict::analyze(source, filename, mode);
+    let result = check_source(source, filename);
+    match result {
+        Ok(program) if strict_diagnostics.is_empty() => Ok(program),
+        Ok(_) => {
+            strict_diagnostics.sort_by_key(|a| (a.line, a.col));
+            Err(strict_diagnostics)
+        }
+        Err(mut diagnostics) => {
+            strict_diagnostics.append(&mut diagnostics);
+            strict_diagnostics.sort_by_key(|a| (a.line, a.col));
+            strict_diagnostics.dedup();
+            Err(strict_diagnostics)
+        }
+    }
+}
+
+/// Like [`check_file`], but with an explicit typing mode for the entry unit.
+///
+/// Imported modules are always checked gradually (they are third-party or
+/// stdlib code), matching the scope rule in `docs/STRICT_TYPING.md`. The entry
+/// source's `# hydro: types=...` pragma overrides `options.types`.
+pub fn check_file_with_options(
+    path: &Path,
+    options: &CompileOptions,
+) -> Result<Program, Vec<Diagnostic>> {
+    let display = path.to_string_lossy().into_owned();
+    let entry = fs::read_to_string(path).unwrap_or_default();
+    let mode = mode_pragma(&entry).unwrap_or(options.types);
+    let mut strict_diagnostics = strict::analyze(&entry, &display, mode);
+    let result = check_file(path);
+    match result {
+        Ok(program) if strict_diagnostics.is_empty() => Ok(program),
+        Ok(_) => {
+            strict_diagnostics.sort_by_key(|a| (a.line, a.col));
+            Err(strict_diagnostics)
+        }
+        Err(mut diagnostics) => {
+            strict_diagnostics.append(&mut diagnostics);
+            strict_diagnostics.sort_by_key(|a| (a.line, a.col));
+            strict_diagnostics.dedup();
+            Err(strict_diagnostics)
+        }
+    }
+}
+
+/// Whether the entry-unit compile-time checks are enabled for a project
+/// compile. A compatibility harness opts out with `HYDRO_TYPES=none` (the
+/// official CPython triage does), keeping exact runtime semantics.
+fn strict_checks_enabled() -> bool {
+    match std::env::var("HYDRO_TYPES") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "none" | "off" | "0" | "gradual"
+        ),
+        Err(_) => true,
+    }
 }
 
 /// Parse `source` into a module AST plus the PEP 750 template side table,
@@ -4991,7 +5068,14 @@ fn lower_modules(
     for (index, unit) in units.iter().enumerate() {
         let base = all_functions.len() as FunctionId;
         let mut infer = Infer::new();
+        // The entry unit of a project compile runs the compile-time checks for
+        // definitely-invalid call/iteration shapes; imported (third-party and
+        // stdlib) units and compatibility harnesses (`HYDRO_TYPES=none`) keep
+        // exact runtime semantics. See `docs/STRICT_TYPING.md`.
+        let entry_checks = index == entry_index && strict_checks_enabled();
+        infer.set_strict_calls(entry_checks);
         let mut lowerer = Lowerer::new(&unit.source, &unit.display, &mut infer);
+        lowerer.set_strict_checks(entry_checks);
         lowerer.set_templates(&unit.templates);
         lowerer.set_fid_base(base);
         // Imported units may be read by name from their global table while
