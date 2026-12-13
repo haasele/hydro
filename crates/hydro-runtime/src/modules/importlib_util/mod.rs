@@ -1694,6 +1694,10 @@ pub(crate) fn materialize_found(found: &FoundSpec) -> i64 {
     if exc::pending() {
         return module;
     }
+    // The execution namespace is what the source compiler writes into; it is
+    // published first so a failing body still leaves a partially initialised
+    // entry in `sys.modules`, exactly like CPython.
+    let namespace = value::as_namespace(module).is_some();
     crate::modules::publish_module(name, module);
     // A source module discovered on the search roots has not run: execute its
     // body now through the runtime compiler. Namespace packages have no body
@@ -1704,6 +1708,16 @@ pub(crate) fn materialize_found(found: &FoundSpec) -> i64 {
         if exc::pending() {
             return module;
         }
+    }
+    // `importlib.import_module` must return the same `types.ModuleType` a
+    // static import yields, not Hydro's execution namespace: callers rely on
+    // `vars(module)`, `isinstance(module, types.ModuleType)` and identity
+    // with `sys.modules`. The namespace shares the module's globals view, so
+    // the promoted module value sees every binding the body installed.
+    if namespace {
+        let promoted = value::module_value(name.to_string());
+        crate::modules::replace_module(name, promoted);
+        return promoted;
     }
     module
 }

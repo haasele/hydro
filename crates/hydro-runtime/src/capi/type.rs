@@ -3045,13 +3045,10 @@ pub(crate) fn allocate_instance(type_object: *mut TypeObject, nitems: isize) -> 
         ));
         return ptr::null_mut();
     }
-    if flags & PY_TPFLAGS_DISALLOW_INSTANTIATION != 0 {
-        set_error(format!(
-            "TypeError: cannot create '{}' instances",
-            type_name(type_object)
-        ));
-        return ptr::null_mut();
-    }
+    // CPython's `PyType_GenericAlloc` ignores `Py_TPFLAGS_DISALLOW_INSTANTIATION`:
+    // the flag forbids constructing through `type.__call__`, but internal
+    // allocations (`tp_alloc`, e.g. Pyo3 building a `#[pyclass]` enum's class
+    // attributes) still succeed.
     let item_bytes = match usize::try_from(itemsize)
         .ok()
         .and_then(|itemsize| itemsize.checked_mul(nitems as usize))
@@ -5645,6 +5642,32 @@ pub extern "C" fn PySequence_GetItem(object: *mut ShimObject, index: isize) -> *
         unsafe { std::mem::transmute(function as *const c_void) };
     let _gripper = GilGuard::new();
     operator_result(unsafe { function(object, index) }, "PySequence_GetItem")
+}
+
+/// `PySequence_GetSlice`.
+#[no_mangle]
+pub extern "C" fn PySequence_GetSlice(
+    object: *mut ShimObject,
+    low: isize,
+    high: isize,
+) -> *mut ShimObject {
+    // `sq_slice` is the fourth `PySequenceMethods` slot (`was_sq_slice`).
+    let function = sequence_function(type_of(object), 4);
+    if function == 0 {
+        super::set_error(format!(
+            "TypeError: '{}' object is not subscriptable",
+            operator_type_name(object)
+        ));
+        return ptr::null_mut();
+    }
+    // SAFETY: ssizessizeargfunc has this signature.
+    let function: unsafe extern "C" fn(*mut ShimObject, isize, isize) -> *mut ShimObject =
+        unsafe { std::mem::transmute(function as *const c_void) };
+    let _gripper = GilGuard::new();
+    operator_result(
+        unsafe { function(object, low, high) },
+        "PySequence_GetSlice",
+    )
 }
 
 /// `PySequence_SetItem`.

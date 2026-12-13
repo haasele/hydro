@@ -7204,15 +7204,42 @@ impl<'a> Lowerer<'a> {
             return;
         }
 
-        let base = self.user_modules.get(imported).cloned();
-        let self_package = imported == self.dunder_name;
-        let any_submodule = s.names.iter().any(|alias| {
-            alias.name.as_str() != "*"
-                && self
-                    .user_modules
-                    .contains_key(&format!("{imported}.{}", alias.name.as_str()))
+        // A directory without `__init__.py` is a namespace package, but a
+        // same-named shared object wins over it (CPython's file finder checks
+        // the extension artifact before falling back to PEP 420). Such a
+        // namespace has no body and no exports, so its members would be
+        // rejected; resolve the import as the extension instead.
+        let base = self.user_modules.get(imported).cloned().filter(|module| {
+            if !module.exports.is_empty() {
+                return true;
+            }
+            let ExtensionLookup::Found { path, .. } = self.find_extension(imported) else {
+                return true;
+            };
+            let stem = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.split('.').next())
+                .unwrap_or_default();
+            let package_dir = path.with_file_name(stem);
+            !(package_dir.is_dir() && !package_dir.join("__init__.py").is_file())
         });
-        if base.is_some() || self_package || any_submodule {
+        let self_package = imported == self.dunder_name;
+        // An extension module is not a package: CPython resolves
+        // `from ext import name` through the extension's own attribute even
+        // when a same-named stub/namespace directory exists on the search path
+        // (`cryptography`'s `_rust/openssl/` holds only `.pyi` files). The
+        // extension member path below owns these imports.
+        let imported_extension =
+            matches!(self.find_extension(imported), ExtensionLookup::Found { .. });
+        let any_submodule = !imported_extension
+            && s.names.iter().any(|alias| {
+                alias.name.as_str() != "*"
+                    && self
+                        .user_modules
+                        .contains_key(&format!("{imported}.{}", alias.name.as_str()))
+            });
+        if !imported_extension && (base.is_some() || self_package || any_submodule) {
             for alias in &s.names {
                 let member = alias.name.as_str();
                 if member == "*" {
@@ -9777,9 +9804,9 @@ impl<'a> Lowerer<'a> {
         // frontend only needs to recognise the imported name to synthesize
         // `__init__` (the decorator call's arguments are never evaluated).
         // Every other class decorator is evaluated and applied at runtime,
-        // bottom-up, in source order. `@overload` is a type-only marker and
-        // `@rich_repr` would install a generated `__repr__` that Hydro cannot
-        // synthesize, so it is diagnosed instead of being silently ignored.
+        // bottom-up, in source order. `@overload` is a type-only marker; a real
+        // decorator such as rich's `@rich_repr` mutates the class in its own
+        // body (it assigns `__rich_repr__`/`__repr__`), so it is applied too.
         let mut is_dataclass = false;
         let mut dataclass_init = true;
         let mut decorators = Vec::new();
@@ -9797,12 +9824,6 @@ impl<'a> Lowerer<'a> {
                     decorator.range(),
                     codes::UNSUPPORTED,
                     "pytest markers cannot decorate a class",
-                );
-            } else if is_noop_class_decorator(decorator) {
-                self.error_at_code(
-                    decorator.range(),
-                    codes::UNSUPPORTED,
-                    "'@rich_repr' is not supported: Hydro cannot synthesize the generated __repr__",
                 );
             } else {
                 decorators.push(index);
@@ -11987,8 +12008,11 @@ impl<'a> Lowerer<'a> {
         // already resolves through the module tables at the use site, so it
         // only needs a statement of its own where that would be wrong: a
         // declared `global` (the value must be published into the module
-        // namespace), or a spelling a module-level import already claims (the
-        // function-local import must shadow it).
+        // namespace), a spelling a module-level import already claims (the
+        // function-local import must shadow it), or a spelling the module
+        // binds outside an import (`lazy_importer = backport`): that
+        // module-level binding clears the shared import table, so the
+        // function-local import must own its slot.
         let native = stdlib::module(&module_name).is_some();
         let statement = u32::from(s.range.start()) as usize;
         let mut body = Vec::new();
@@ -12000,7 +12024,12 @@ impl<'a> Lowerer<'a> {
                 Some(name) => name.as_str(),
                 None => alias.name.as_str(),
             };
-            if !native && !fs.is_global(binding) && !self.top_level_imports.contains(binding) {
+            let module_local = self.module_local_names.contains(binding);
+            if !native
+                && !fs.is_global(binding)
+                && !self.top_level_imports.contains(binding)
+                && !module_local
+            {
                 continue;
             }
             // The value a read of `binding` resolves to, in the same
@@ -12042,6 +12071,33 @@ impl<'a> Lowerer<'a> {
                 }
             } else if let Some(value) = self.imported_user_global_expr(binding, line, col) {
                 value
+            } else if let Some(export) = self
+                .user_modules
+                .get(&module_name)
+                .and_then(|module| module.exports.get(alias.name.as_str()).copied())
+            {
+                // A module-level non-import binding of the same spelling has
+                // already cleared the shared import tables for this name
+                // (`lazy_importer = backport` after the nested import in
+                // `importlib_metadata.compat.py314`). The statement's own
+                // source module still names the target, so bind that value.
+                match export {
+                    UserExport::Function(function) => HExpr {
+                        kind: HExprKind::FunctionRef(function),
+                        ty: Ty::Concrete(Type::Function),
+                        line,
+                        col,
+                    },
+                    UserExport::Global => HExpr {
+                        kind: HExprKind::GlobalGet {
+                            module: module_name.clone(),
+                            name: alias.name.as_str().to_string(),
+                        },
+                        ty: Ty::Concrete(Type::Any),
+                        line,
+                        col,
+                    },
+                }
             } else if let Some((module, function)) = self.imported_functions.get(binding).copied() {
                 HExpr {
                     kind: HExprKind::ModuleAttr {
@@ -22536,8 +22592,13 @@ impl<'a> Lowerer<'a> {
     /// Record an unbound check for `local` when it is one of the function's
     /// sentinel-seeded locals. Internal reads that run only after a store use
     /// [`Self::local_read`] directly and skip the check.
-    fn push_unbound_guard(&self, fs: &mut FuncState, local: LocalId, line: u32, col: u32) {
+    fn push_unbound_guard(&mut self, fs: &mut FuncState, local: LocalId, line: u32, col: u32) {
         if fs.unbound.contains(&local) {
+            // The guard compares against the module's runtime sentinel, which
+            // must therefore be published before any function body runs. A
+            // closure cell read reaches this path without the function-entry
+            // seeding that sets the flag for plain locals.
+            self.needs_unbound_sentinel = true;
             let guard = self.unbound_guard(fs, local, line, col);
             fs.pending_guards.push(guard);
         }
@@ -30426,9 +30487,13 @@ fn pytest_mode() -> bool {
 /// decorator expressions are never evaluated, so parametrized forms cost
 /// nothing.
 fn is_ignored_function_decorator(expr: &ast::Expr) -> bool {
+    // `wraps`, `overload` and `runtime_checkable` only publish metadata (or
+    // are type-checker markers). `lru_cache`/`cache` are real decorators: they
+    // replace the function with a `_lru_cache_wrapper`, whose `__get__` owns
+    // the method binding, so a class method must apply them like any other.
     matches!(
         decorator_final_name(expr).as_deref(),
-        Some("lru_cache" | "cache" | "wraps" | "overload" | "runtime_checkable")
+        Some("wraps" | "overload" | "runtime_checkable")
     ) || is_pytest_decorator(expr)
 }
 
@@ -30530,17 +30595,6 @@ fn pytest_decorator_name(expr: &ast::Expr) -> Option<String> {
         return None;
     }
     decorator_final_name(expr)
-}
-
-/// Class decorators accepted and ignored by lowering.
-///
-/// `@rich_repr` (imported unqualified from `rich.repr`, or spelled
-/// `rich.repr.rich_repr`) installs a generated `__repr__` in CPython. The
-/// frontend never evaluates decorator expressions, so the class keeps exactly
-/// the methods it declares: only the synthesized `__repr__` is missing. Any
-/// other class decorator is still diagnosed.
-fn is_noop_class_decorator(expr: &ast::Expr) -> bool {
-    decorator_final_name(expr).as_deref() == Some("rich_repr")
 }
 
 /// Numeric view of a literal operand used by constant folding.

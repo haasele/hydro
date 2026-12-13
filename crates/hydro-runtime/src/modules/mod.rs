@@ -1485,6 +1485,21 @@ pub(crate) fn publish_module(name: &str, module: i64) {
     crate::heap::release_roots(module_root);
 }
 
+/// Replaces the cached `sys.modules[name]` entry with `module`.
+///
+/// A runtime-materialised source module is first published as its execution
+/// namespace (which body execution needs); once that namespace has run it is
+/// promoted to a real module value and inserted over the placeholder.
+pub(crate) fn replace_module(name: &str, module: i64) {
+    let module_root = crate::heap::root_values(&[module]);
+    let modules = sys_modules();
+    let key = value::str_alloc(name.to_string());
+    let insert_roots = crate::heap::root_values(&[key]);
+    container::dict_set(modules, key, module);
+    crate::heap::release_roots(insert_roots);
+    crate::heap::release_roots(module_root);
+}
+
 /// Resolves `module.name` for a module value, including extension modules.
 ///
 /// A plain module keeps the native/user dispatch of [`module_get_by_name`].

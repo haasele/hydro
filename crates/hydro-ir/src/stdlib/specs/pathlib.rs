@@ -5,7 +5,9 @@ use super::super::prelude::*;
 pub static PATHLIB: ModuleSpec = ModuleSpec {
     name: "pathlib",
     functions: &[
-        kw("Path", 0, 1, Type::Any, &["path"]),
+        // `Path(*pathsegments)`: CPython joins every segment, resetting on an
+        // absolute one (`Path('/a', '/b') == '/b'`).
+        kw("Path", 0, usize::MAX, Type::Any, &["path"]),
         f("cwd", 0, 0, Type::Any),
         f("home", 0, 0, Type::Any),
     ],

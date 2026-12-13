@@ -946,7 +946,7 @@ module platform
   fn uname min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn _comparable_version min=1 max=1 ret=List params=[] dynamic_keywords=false
 module pathlib
-  fn Path min=0 max=1 ret=Any params=["path"] dynamic_keywords=false
+  fn Path min=0 max=18446744073709551615 ret=Any params=["path"] dynamic_keywords=false
   fn cwd min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn home min=0 max=0 ret=Any params=[] dynamic_keywords=false
   const PurePath ty=Any
@@ -1112,6 +1112,7 @@ module os
   const pardir ty=Str
   const environ ty=Dict
   const environb ty=Dict
+  const _Environ ty=Any
   const PathLike ty=Any
   const DirEntry ty=Any
   const ScandirIterator ty=Any
@@ -3045,6 +3046,7 @@ module datetime
   fn _datetime_tzinfo_utcoffset min=1 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_tzinfo_dst min=1 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_tzinfo_tzname min=1 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_tzinfo_fromutc min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_repr min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn _datetime_str min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn _datetime_eq min=2 max=2 ret=Any params=[] dynamic_keywords=false
@@ -5014,6 +5016,7 @@ module _datetime
   fn _datetime_tzinfo_utcoffset min=1 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_tzinfo_dst min=1 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_tzinfo_tzname min=1 max=2 ret=Any params=[] dynamic_keywords=false
+  fn _datetime_tzinfo_fromutc min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _datetime_repr min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn _datetime_str min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn _datetime_eq min=2 max=2 ret=Any params=[] dynamic_keywords=false
@@ -5494,6 +5497,7 @@ module posix
   const pardir ty=Str
   const environ ty=Dict
   const environb ty=Dict
+  const _Environ ty=Any
   const PathLike ty=Any
   const DirEntry ty=Any
   const ScandirIterator ty=Any

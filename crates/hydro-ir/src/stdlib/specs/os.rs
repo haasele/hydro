@@ -344,7 +344,7 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 115] = [
         ),
 ];
 
-pub(crate) static OS_CONSTANTS: [ConstantSpec; 76] = [
+pub(crate) static OS_CONSTANTS: [ConstantSpec; 77] = [
         c("name", Type::Str),
         c("sep", Type::Str),
         c("pathsep", Type::Str),
@@ -353,6 +353,9 @@ pub(crate) static OS_CONSTANTS: [ConstantSpec; 76] = [
         c("environ", Type::Dict),
         // `environb`: the same mapping with raw `bytes` keys and values.
         c("environb", Type::Dict),
+        // `os._Environ`: the class of `os.environ` (rich's pretty printer keys
+        // its brace table by it).
+        c("_Environ", Type::Any),
         c("PathLike", Type::Any),
         // `os.scandir` result types: `DirEntry` (imported by test_genericalias)
         // and the iterator class returned by `scandir()`.

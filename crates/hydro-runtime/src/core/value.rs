@@ -1961,6 +1961,10 @@ impl FileEncoding {
         }
         let normalized = normalize_file_encoding(name);
         Some(match normalized.as_str() {
+            // `io.text_encoding(None)` returns "locale"; the runtime's text
+            // streams are UTF-8 (`PYTHONUTF8`), which is also the locale
+            // encoding of every verified target.
+            "locale" => FileEncoding::Utf8,
             "utf_8" | "utf8" | "u8" | "cp65001" => FileEncoding::Utf8,
             "utf_8_sig" | "utf8_sig" => FileEncoding::Utf8Sig,
             "ascii" | "us_ascii" | "us" | "646" | "ansi_x3.4_1968" => FileEncoding::Ascii,
@@ -6270,6 +6274,10 @@ pub(crate) fn as_random(v: i64) -> Option<&'static RandomState> {
     }
 }
 
+/// Reserved instance attribute holding the path payload of a `pathlib`
+/// pure-path subclass instance (`class PackagePath(PurePosixPath)`).
+pub(crate) const PATH_PAYLOAD_ATTR: &str = "\u{0}hydro_path_payload";
+
 /// Borrows the payload of a `pathlib.Path` object.
 pub(crate) fn as_path(v: i64) -> Option<&'static PathState> {
     if !is_heap(v) {
@@ -6278,6 +6286,15 @@ pub(crate) fn as_path(v: i64) -> Option<&'static PathState> {
     // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
     if obj.kind != KIND_PATH {
+        // A user subclass of a pure-path class is an attribute-bag instance
+        // whose native payload is a `Path` value: the class supplies extra
+        // attributes and methods, the payload supplies the path semantics.
+        if obj.kind == KIND_INSTANCE {
+            let payload = instance_attr(v, PATH_PAYLOAD_ATTR)?;
+            if payload != NONE {
+                return as_path(payload);
+            }
+        }
         return None;
     }
     match obj.data_ref() {
@@ -13761,6 +13778,12 @@ pub(crate) fn native_class(name: &str) -> i64 {
         // (`class EnumDict(dict)` in `enum.py`), so it carries CPython's
         // mapping surface instead of an empty namespace.
         dict_native_class()
+    } else if name == "defaultdict" {
+        // `collections.defaultdict` is a `dict` subclass in CPython, and user
+        // code derives from it (`class FreezableDefaultDict(defaultdict)`).
+        // The class therefore carries the native mapping surface plus the
+        // factory-aware `__init__`/`__missing__` slots.
+        crate::modules::collections::defaultdict_native_class()
     } else if name == DICT_METHODS_CLASS_NAME {
         dict_methods_native_class()
     } else if matches!(name, "int" | "str" | "float" | "bytes" | "complex") {

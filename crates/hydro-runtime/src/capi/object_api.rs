@@ -823,11 +823,11 @@ pub unsafe extern "C" fn PyUnstable_Object_EnableDeferredRefcount(
 
 /// `PyWeakref_NewRef`: create a weak reference to `object`.
 ///
-/// Every type in this host has `tp_weaklistoffset == 0`; a type spec's
-/// managed-weakref request is accepted for layout compatibility but masked
-/// off, so no object is weakrefable. CPython raises `TypeError` for exactly
-/// that case; inventing a weak reference would hand the caller an object whose
-/// referent's death this host cannot observe.
+/// A type without a weak-list slot is non-weakrefable, exactly like CPython,
+/// and raises `TypeError`. A type whose `tp_weaklistoffset` is set gets a
+/// marker capsule holding one strong reference to the referent: the host's
+/// precise GC cannot notify a weak reference when its referent dies, so the
+/// reference keeps it alive and [`PyWeakref_GetRef`] always reports it alive.
 #[no_mangle]
 pub unsafe extern "C" fn PyWeakref_NewRef(
     object: *mut ShimObject,
@@ -858,22 +858,29 @@ pub unsafe extern "C" fn PyWeakref_NewRef(
         ));
         return ptr::null_mut();
     }
-    // A type that advertises a weak list would need the host to break the
-    // reference when the referent dies; that hook does not exist here, so the
-    // request is refused instead of returning a permanently-live reference.
-    set_error("NotImplementedError: weak references are not supported by this Python host");
-    ptr::null_mut()
+    // The host cannot observe the referent's death, so the reference keeps it
+    // alive for as long as the weak reference itself exists. CFFI's embedded
+    // bindings create weak references to their `CType` objects at import time
+    // and probe them with `PyWeakref_GetRef`; the capsule marker distinguishes
+    // these handles from ordinary capsules.
+    inc_ref(object);
+    new_object(ShimKind::Capsule {
+        ptr: object as usize,
+        name: std::ffi::CString::new(super::WEAKREF_CAPSULE_NAME).ok(),
+        context: 0,
+        destructor: 0,
+    })
 }
 
 /// `PyWeakref_GetRef`: retrieve the referent of a weak reference.
 ///
 /// Returns `1` and a new reference when the referent is alive, `0` when it is
 /// dead, and `-1` with an exception for anything that is not a weak
-/// reference. No weak reference can exist in this host (above), so the only
-/// reachable outcome for a real object is the `-1` diagnostic.
+/// reference. A shim weak reference always reports its referent alive (see
+/// [`PyWeakref_NewRef`]); anything else is rejected.
 #[no_mangle]
 pub unsafe extern "C" fn PyWeakref_GetRef(
-    _reference: *mut ShimObject,
+    reference: *mut ShimObject,
     object: *mut *mut ShimObject,
 ) -> c_int {
     if object.is_null() {
@@ -882,8 +889,20 @@ pub unsafe extern "C" fn PyWeakref_GetRef(
     }
     // SAFETY: the caller passes a writable `PyObject *`.
     unsafe { *object = ptr::null_mut() };
-    // No object in this host is weakrefable (see `PyWeakref_NewRef`), so the
-    // argument cannot name a weak reference whatever it points to.
+    if let Some(ShimKind::Capsule {
+        ptr: referent,
+        name: Some(name),
+        ..
+    }) = kind_ref(reference)
+    {
+        if name.as_bytes() == super::WEAKREF_CAPSULE_NAME.as_bytes() && *referent != 0 {
+            let referent = *referent as *mut ShimObject;
+            inc_ref(referent);
+            // SAFETY: the output pointer was validated above.
+            unsafe { *object = referent };
+            return 1;
+        }
+    }
     set_error("TypeError: PyWeakref_GetRef: argument is not a weak reference");
     -1
 }

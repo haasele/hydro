@@ -9482,10 +9482,10 @@ fn assert_lowers_to_a_test_and_an_optional_message() {
 }
 
 #[test]
-fn rich_repr_class_decorator_is_diagnosed() {
-    // `@rich_repr` installs a generated `__repr__` in CPython. Hydro cannot
-    // synthesize that method, so the frontend reports it instead of silently
-    // dropping the decorator.
+fn rich_repr_class_decorator_is_applied_at_runtime() {
+    // `@rich_repr` is an ordinary class decorator: its body assigns
+    // `__rich_repr__`/`__repr__` to the class, so lowering must evaluate it
+    // like any other decorator instead of dropping or diagnosing it.
     let source = "\
 @rich_repr
 class C:
@@ -9494,12 +9494,19 @@ class C:
 class D:
     pass
 ";
-    let (_, _, diags) = lower_source(source, &parse(source));
-    assert_eq!(diags.len(), 2, "{diags:?}");
-    assert!(
-        diags.iter().all(|diag| diag.message.contains("rich_repr")),
-        "{diags:?}"
-    );
+    let hir = lower_ok(source);
+    let body = &hir.functions[0].body;
+    let decorator_calls = body
+        .iter()
+        .filter(|stmt| {
+            matches!(
+                &stmt.kind,
+                HStmtKind::Assign { value, .. }
+                    if matches!(value.kind, HExprKind::IndirectCall { .. })
+            )
+        })
+        .count();
+    assert_eq!(decorator_calls, 2, "{body:?}");
 }
 
 #[test]

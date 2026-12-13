@@ -751,8 +751,35 @@ fn path_join_op(a: i64, b: i64) -> i64 {
     value::path_new(value::join_paths(&base, &part))
 }
 
+/// Whether `instance`'s class supplies its own `__contains__`, shadowing the
+/// builtin payload a list/tuple/dict/set/str subclass carries.
+///
+/// pytz's `LazySet` installs `__contains__` on a `set` subclass at runtime; the
+/// stored set is filled lazily by that method, so the empty payload must not
+/// decide membership on its own.
+fn overrides_contains(instance: i64) -> bool {
+    value::as_instance(instance)
+        .and_then(|state| value::class_lookup_owner(state.class, "__contains__"))
+        .is_some_and(|owner| !value::is_cached_type_class(owner))
+}
+
 /// `left in right` (and `left not in right`), Python semantics.
 fn contains(left: i64, right: i64, negate: bool) -> i64 {
+    if overrides_contains(right) {
+        return match instance_method_call(right, "__contains__", &[right, left]) {
+            Some(result) => {
+                if exc::pending() {
+                    result
+                } else {
+                    value::bool_value(value::truthy(result) != negate)
+                }
+            }
+            None => exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("'{}' object is not a container", value::type_name_of(right)),
+            ),
+        };
+    }
     let found = if let Some(items) = value::as_list(right) {
         container::set_contains(items, left)
     } else if let Some(items) = value::as_tuple(right) {

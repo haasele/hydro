@@ -1266,10 +1266,10 @@ use crate::Type;
             );
         }
 
-        // `Path` remains a constructor function with its optional `path`
-        // keyword; the class constants do not shadow it.
+        // `Path` remains a variadic constructor function (`Path(*segments)`);
+        // the class constants do not shadow it.
         let path = function("pathlib", "Path").expect("pathlib.Path");
-        assert_eq!((path.min_args, path.max_args), (0, 1));
+        assert_eq!((path.min_args, path.max_args), (0, usize::MAX));
         assert_eq!(path.params, &["path"][..]);
         assert!(function("pathlib", "PurePath").is_none());
     }

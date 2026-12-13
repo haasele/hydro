@@ -3054,7 +3054,13 @@ fn getsourcefile_impl(obj: i64) -> i64 {
 /// matches. This is CPython's `basename` + `importlib.machinery.all_suffixes`
 /// scan.
 fn getmodulename_impl(path: i64) -> i64 {
-    let Some(text) = value::as_str(path) else {
+    // `pathlib` accepts any path-like operand; a pure-path subclass instance
+    // carries its text in the native payload (`as_path` resolves it).
+    let text = if let Some(text) = value::as_str(path) {
+        text.to_string()
+    } else if let Some(state) = value::as_path(path) {
+        state.path().to_string()
+    } else {
         if value::as_bytes(path).is_some() {
             // `bytes.endswith(str)` is a `TypeError` in CPython's helper.
             return type_error("endswith first arg must be bytes or a tuple of bytes, not str");

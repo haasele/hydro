@@ -564,6 +564,28 @@ pub(crate) fn import_module(name: &str) -> Option<i64> {
     }
 }
 
+/// Loads a compiled extension for the C-API importer (`PyImport_ImportModule`).
+///
+/// An extension initializer may import another extension that the frontend
+/// never saw (`cryptography`'s compiled cffi binding imports `_cffi_backend`
+/// from its `PyInit`). Returns the loaded module's C registry id, `None` when
+/// no ABI-compatible artifact exists, or the `ImportError`-prefixed loader
+/// diagnostic when an artifact exists but cannot load.
+pub(crate) fn load_native(name: &str) -> Option<Result<u64, String>> {
+    match load_named(name) {
+        Ok((_, module)) => Some(Ok(module)),
+        Err(LoadFailure::NotFound(_)) => None,
+        Err(failure) => {
+            let message = failure.message();
+            let prefixed = match message.split_once(": ") {
+                Some((tag, _)) if exception_tag(tag).is_some() => message,
+                _ => format!("ImportError: {message}"),
+            };
+            Some(Err(prefixed))
+        }
+    }
+}
+
 /// Loads the shared object at `path`, falling back to an ABI-compatible build
 /// of the same module when that exact file cannot be loaded.
 ///

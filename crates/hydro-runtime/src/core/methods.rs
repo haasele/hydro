@@ -1256,6 +1256,17 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
         }
     }
     let Some(entry) = entry else {
+        // A pure-path subclass instance inherits the path method surface even
+        // though its class declares no methods of its own (`PackagePath`).
+        if value::as_instance(obj).is_some() && value::as_path(obj).is_some() {
+            let args = if argc == 0 {
+                Vec::new()
+            } else {
+                // SAFETY: checked above; caller contract.
+                unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
+            };
+            return path_method(obj, method, &args);
+        }
         // CPython compiles `obj.name(args)` as an attribute read followed by
         // a call, so a name that only the class's `__getattr__` answers still
         // dispatches (`NameLookupTracer.make_decorator(...)`). Resolve the
@@ -1269,6 +1280,12 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
                 return NONE;
             }
             return builtins::call(callable, argc, argv);
+        }
+        // A scalar subclass instance inherits the wrapped builtin's method
+        // surface (`class S(int): pass; S(5).bit_length()`). The native
+        // method runs with the wrapped value as its receiver.
+        if let Some(payload) = value::scalar_payload(obj) {
+            return call(payload, method.as_ptr(), method.len(), argc, argv);
         }
         // A heap class deriving from a native container inherits the builtin
         // method surface (`class L(list): pass; L().append(1)`).
@@ -1299,11 +1316,6 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
                     _ => attribute_error(obj, method),
                 };
             }
-        }
-        // A scalar subclass instance inherits the wrapped builtin's method
-        // surface (`class S(str): pass; S('a').upper()`).
-        if let Some(payload) = value::scalar_payload(obj) {
-            return call(payload, method.as_ptr(), method.len(), argc, argv);
         }
         // A subclass of a native container (`class L(list): pass`) inherits
         // the wrapped container's method surface the same way. The native
@@ -1963,7 +1975,7 @@ fn annotations_descriptor_method(obj: i64, method: &str, args: &[i64]) -> i64 {
 
 /// Calls `value.__get__(instance, owner)` when the object implements the
 /// descriptor protocol. `None` means "not a descriptor".
-fn descriptor_get(value: i64, instance: i64, owner: i64) -> Option<i64> {
+pub(crate) fn descriptor_get(value: i64, instance: i64, owner: i64) -> Option<i64> {
     // Built-in `classmethod`/`staticmethod`/`property`/getset descriptor
     // values have their own binding rules.
     if let Some(state) = value::as_descriptor(value) {
@@ -7977,6 +7989,24 @@ fn path_attr(obj: i64, attr: &str) -> i64 {
     let Some(state) = value::as_path(obj) else {
         return attribute_error(obj, attr);
     };
+    // A pure-path *subclass* instance is an attribute bag on top of its path
+    // payload: its own instance attributes (`hash`, `dist`) and class methods
+    // (`PackagePath.read_text`, `.locate`) win over the inherited pure-path
+    // surface.
+    if value::as_instance(obj).is_some() {
+        if let Some(item) = value::instance_attr(obj, attr) {
+            return item;
+        }
+        if let Some(class) = value::instance_class_value(obj) {
+            match value::class_lookup(class, attr) {
+                Some(value::ClassEntry::Method(_, _)) => {
+                    return value::bound_method_new(obj, attr.to_string());
+                }
+                Some(value::ClassEntry::Attr(item)) => return item,
+                None => {}
+            }
+        }
+    }
     // Copy the receiver's path before any allocation: a reference into a heap
     // object must not be read after an allocation that may collect.
     let path = state.path().to_string();
@@ -8011,10 +8041,22 @@ fn path_attr(obj: i64, attr: &str) -> i64 {
         "drive" => value::str_alloc(String::new()),
         "root" => value::str_alloc(path_anchor(&path)),
         // `PurePath.parts`: the anchor (if any) followed by the non-empty,
-        // non-`.` components, as a tuple.
+        // non-`.` components, as a tuple. Each freshly allocated component is
+        // rooted while the remaining ones allocate: the intermediate `Vec`
+        // lives in Rust memory the collector does not scan.
         "parts" => {
-            let parts = path_parts(&path);
-            value::tuple_new(parts.into_iter().map(value::str_alloc).collect())
+            let roots = crate::heap::root_values(&[]);
+            let parts: Vec<i64> = path_parts(&path)
+                .into_iter()
+                .map(|part| {
+                    let part = value::str_alloc(part);
+                    crate::heap::root_values(std::slice::from_ref(&part));
+                    part
+                })
+                .collect();
+            let tuple = value::tuple_new(parts);
+            crate::heap::release_roots(roots);
+            tuple
         }
         // CPython exposes the path methods as bound method attributes. The
         // direct `receiver.method()` call path answers these already, but
