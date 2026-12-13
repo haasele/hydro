@@ -11286,31 +11286,19 @@ impl<'a> Lowerer<'a> {
                     let fallback = self.expr(default, &mut fs);
                     self.default_if_none(argument, fallback, line, col)
                 }
-            } else {
-                match &field.default {
-                    // A field with `init=False` and no default stays unset
-                    // until the caller assigns it.
-                    FieldDefault::Required => continue,
-                    FieldDefault::Literal(constant) => HExpr {
-                        kind: HExprKind::Const(constant.clone()),
-                        ty: Ty::Concrete(constant.ty()),
+                FieldDefault::Factory(factory) => {
+                    let callee = self.expr(factory, &mut fs);
+                    let fallback = HExpr {
+                        kind: HExprKind::IndirectCall {
+                            callee: Box::new(callee),
+                            args: Vec::new(),
+                            star: None,
+                        },
+                        ty: self.infer.fresh(),
                         line,
                         col,
-                    },
-                    FieldDefault::Expr(default) => self.expr(default, &mut fs),
-                    FieldDefault::Factory(factory) => {
-                        let callee = self.expr(factory, &mut fs);
-                        HExpr {
-                            kind: HExprKind::IndirectCall {
-                                callee: Box::new(callee),
-                                args: Vec::new(),
-                                star: None,
-                            },
-                            ty: self.infer.fresh(),
-                            line,
-                            col,
-                        }
-                    }
+                    };
+                    self.default_if_none(argument, fallback, line, col)
                 }
             };
             body.push(HStmt {

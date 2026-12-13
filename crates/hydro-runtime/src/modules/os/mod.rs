@@ -698,12 +698,6 @@ pub(crate) fn class_has_fspath(class: i64) -> bool {
     value::class_lookup(class, "__fspath__").is_some()
 }
 
-/// `os.PathLike.register(subclass)`: virtual registration is a no-op because
-/// the runtime recognises a path-like value structurally (`__fspath__`).
-extern "C" fn pathlike_register_entry(_argv: *const i64) -> i64 {
-    NONE
-}
-
 /// `os.PathLike.__class_getitem__`: the annotation-only parameterization is
 /// erased, so the owner class is returned like Hydro's `collections.abc` ABCs.
 extern "C" fn pathlike_class_getitem_entry(argv: *const i64) -> i64 {
@@ -7855,9 +7849,6 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
         "P_NOWAITO" => encode_int(3),
         // `os.times_result`: the class of the value returned by `os.times()`.
         "times_result" => times_result_class(),
-        // `os.stat_result`: the struct-sequence class of `os.stat()`'s result
-        // (`pathlib._os` probes `os.stat_result.st_flags` at import time).
-        "stat_result" => structseq_class(&STAT_RESULT_LAYOUT),
         // `os.environb`: the raw-bytes environment mapping.
         "environb" => environb_dict(),
         // `os.PathLike` is the abstract base of path objects (see
