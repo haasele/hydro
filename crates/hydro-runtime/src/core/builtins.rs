@@ -5777,7 +5777,7 @@ fn call_user_new(class: i64, args: &[i64], keywords: &[(String, i64)]) -> Option
 
 /// Builtin container payload for a subclass call, or `None` when `class` is
 /// not a `list`/`tuple`/`set`/`frozenset` subclass.
-fn container_instance_new(class: i64, argc: usize, argv: *const i64) -> Option<i64> {
+pub(crate) fn container_instance_new(class: i64, argc: usize, argv: *const i64) -> Option<i64> {
     let state = value::as_class(class)?;
     let base = state.mro.iter().find_map(|&ancestor| {
         let name = value::class_display_name(ancestor)?;
@@ -5805,29 +5805,101 @@ fn container_instance_new(class: i64, argc: usize, argv: *const i64) -> Option<i
     {
         return None;
     }
-    if argc > 1 {
-        return Some(exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "{}() takes at most 1 argument ({} given)",
-                base.name(),
-                argc
-            ),
-        ));
-    }
     if argc > 0 && argv.is_null() {
         return Some(exc::raise_with_message(
             TYPE_ERROR,
             "class instantiation received arguments without an argument buffer",
         ));
     }
-    let iterable = if argc == 0 {
-        value::tuple_new(Vec::new())
-    } else {
-        // SAFETY: argc == 1 and the buffer was checked above.
-        unsafe { *argv }
+    // Only the immutable containers consume the operand in `__new__`
+    // (`tuple.__new__(cls, iterable)`, `frozenset.__new__(cls, iterable)`).
+    // The mutable ones allocate empty storage and seed it from their inherited
+    // `list.__init__`/`set.__init__`, which is why a subclass overriding
+    // `__init__` transparently ignores constructor operands
+    // (`class X(list): def __init__(self, n): pass; X(5)` is an empty list).
+    let iterable = match base {
+        ContainerNew::Tuple | ContainerNew::Frozenset => {
+            if argc > 1 {
+                return Some(exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("{} expected at most 1 argument, got {}", base.name(), argc),
+                ));
+            }
+            if argc == 0 {
+                value::tuple_new(Vec::new())
+            } else {
+                // SAFETY: argc == 1 and the buffer was checked above.
+                unsafe { *argv }
+            }
+        }
+        ContainerNew::List | ContainerNew::Set => value::tuple_new(Vec::new()),
     };
     Some(container_new_value(base, class, iterable))
+}
+
+/// Allocates the instance `type.__call__` creates before `__init__` runs.
+///
+/// A subclass of a native container/scalar gets the payload its builtin base
+/// allocates from the constructor operands; any other class gets a plain
+/// instance. This is the allocation half of [`instantiate`] without the
+/// `__init__` call, for the generated class-constructor fast path that binds
+/// and invokes the concrete initializer itself.
+fn instance_alloc_payload(class: i64, argc: usize, argv: *const i64) -> i64 {
+    if let Some(result) = container_instance_new(class, argc, argv) {
+        return if exc::pending() { NONE } else { result };
+    }
+    if let Some(result) = scalar_instance_new(class, argc, argv) {
+        return if exc::pending() { NONE } else { result };
+    }
+    value::instance_new(class)
+}
+
+/// Allocates a class-call instance from bound `__init__` parameter slots.
+///
+/// `argv` holds the slots the frontend bound, one per `__init__` parameter
+/// after `self` (positional, `*args`, keyword-only, `**kwargs`). The operand
+/// tuple of a `*args` parameter is expanded, so the builtin base's allocator
+/// sees the same positional arguments CPython's `__new__` receives.
+pub(crate) fn instance_alloc_from_slots(
+    class: i64,
+    argc: usize,
+    argv: *const i64,
+    fixed_count: usize,
+    vararg_index: i64,
+) -> i64 {
+    if value::as_class(class).is_none() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("class expected, got '{}'", value::type_name(class)),
+        );
+    }
+    let slots: &[i64] = if argc == 0 {
+        &[]
+    } else {
+        if argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>() {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                "class constructor received arguments without an argument buffer",
+            );
+        }
+        // SAFETY: ABI contract: `argv` points at `argc` readable values.
+        unsafe { std::slice::from_raw_parts(argv, argc) }
+    };
+    let fixed = fixed_count.min(slots.len());
+    let mut effective: Vec<i64> = slots[..fixed].to_vec();
+    if vararg_index >= 0 {
+        if let Some(items) = slots.get(vararg_index as usize).copied() {
+            if let Some(items) = value::as_tuple(items) {
+                effective.extend_from_slice(items);
+            } else if let Some(items) = value::as_list(items) {
+                effective.extend_from_slice(items);
+            }
+        }
+    }
+    let roots = crate::heap::root_values(&effective);
+    let result = instance_alloc_payload(class, effective.len(), effective.as_ptr());
+    crate::heap::release_roots(roots);
+    result
 }
 
 fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {

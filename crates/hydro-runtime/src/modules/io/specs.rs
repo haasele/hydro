@@ -124,9 +124,9 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         stdlib::FunctionSpec {
             name: "StringIO.__init__",
             min_args: 1,
-            max_args: 2,
+            max_args: 3,
             ret: hydro_ir::Type::None,
-            params: &[],
+            params: &["self", "initial_value", "newline"],
             dynamic_keywords: false,
         },
     ),

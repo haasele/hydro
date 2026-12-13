@@ -2,16 +2,16 @@
 
 use super::super::prelude::*;
 
-/// `ssl`: client-side TLS backed by `rustls` and the Mozilla root store.
+/// `ssl`: client and server TLS backed by `rustls` and the Mozilla root store.
 ///
-/// Server-side TLS is intentionally not exposed: `SSLContext(
-/// PROTOCOL_TLS_SERVER)` can be constructed but `wrap_socket` reports that the
-/// mode is unsupported instead of pretending to serve.
-pub(crate) static SSL_FUNCTIONS: [FunctionSpec; 9] = [
+/// `PROTOCOL_TLS_CLIENT` verifies the peer; `PROTOCOL_TLS_SERVER` serves with
+/// the certificate chain and key loaded through `load_cert_chain()`. The
+/// module-level `ssl.wrap_socket` was removed in CPython 3.14 and is therefore
+/// absent; callers use `SSLContext.wrap_socket`.
+pub(crate) static SSL_FUNCTIONS: [FunctionSpec; 8] = [
         kw_dynamic("SSLContext", 0, 1, Type::Any, &[]),
         kw_dynamic("create_default_context", 0, 4, Type::Any, &[]),
-        kw_dynamic("wrap_socket", 0, 2, Type::Any, &[]),
-        f("_ssl_context_wrap_socket", 2, 3, Type::Any),
+        f("_ssl_context_wrap_socket", 2, 4, Type::Any),
         f("_ssl_context_load_verify_locations", 1, 4, Type::Any),
         f("_ssl_context_load_cert_chain", 2, 4, Type::Any),
         // The private context factories `urllib.request`/`http.client` use:

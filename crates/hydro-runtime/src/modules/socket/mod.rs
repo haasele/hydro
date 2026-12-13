@@ -1,4 +1,5 @@
-//! `socket`: TCP, UDP and client TLS sockets over `std::net` and `rustls`.
+//! `socket`: TCP, UDP and client/server TLS sockets over `std::net` and
+//! `rustls`.
 //!
 //! A socket object is a childless heap object holding a mutex-protected
 //! [`SocketInner`]. The native kind starts unbound, becomes a
@@ -34,11 +35,12 @@
 //! `ssl.SSLContext` follows CPython's rules: `verify_mode` and
 //! `check_hostname` stay consistent (`CERT_NONE` is rejected while host-name
 //! checking is enabled), `load_cert_chain`/`load_verify_locations` read real
-//! PEM/DER files, `set_alpn_protocols` feeds rustls' client hello and
-//! `post_handshake_auth` is stored for `http.client`. rustls clients never
-//! perform post-handshake authentication and server-side TLS is not
-//! implemented, so `SSLContext(PROTOCOL_TLS_SERVER).wrap_socket` reports that
-//! explicitly. `_create_stdlib_context`/`_create_unverified_context` and
+//! PEM/DER files, `set_alpn_protocols` feeds rustls' hello and
+//! `post_handshake_auth` is stored for `http.client`. A `PROTOCOL_TLS_CLIENT`
+//! context verifies the peer; a `PROTOCOL_TLS_SERVER` context (or
+//! `server_side=True`) serves with the certificate chain and key loaded
+//! through `load_cert_chain()`. rustls never performs post-handshake
+//! authentication. `_create_stdlib_context`/`_create_unverified_context` and
 //! `_create_default_https_context` mirror the CPython factories the stdlib
 //! uses to build client contexts.
 //!
@@ -61,7 +63,8 @@ use std::time::{Duration, Instant};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::{
-    ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    ClientConfig, ClientConnection, DigitallySignedStruct, Reader, RootCertStore, ServerConfig,
+    ServerConnection, SignatureScheme, Writer,
 };
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{
@@ -204,10 +207,115 @@ pub(crate) struct SocketState {
     inner: Mutex<SocketInner>,
 }
 
-/// A client-side TLS session layered over a connected stream.
+/// A TLS session layered over a connected stream.
+///
+/// `wrap_socket` returns the same socket object with its kind switched to
+/// `SocketKind::Tls`, so the direction is stored in the connection: a
+/// `PROTOCOL_TLS_CLIENT` context performs the client handshake and a
+/// `PROTOCOL_TLS_SERVER` context (or `server_side=True`) performs the server
+/// handshake. Both rustls connection types deref to `ConnectionCommon`, so
+/// the record layer is shared.
 pub(crate) struct TlsStream {
-    conn: ClientConnection,
+    conn: TlsConn,
     tcp: TcpStream,
+}
+
+enum TlsConn {
+    Client(ClientConnection),
+    Server(ServerConnection),
+}
+
+impl TlsConn {
+    fn is_handshaking(&self) -> bool {
+        match self {
+            TlsConn::Client(conn) => conn.is_handshaking(),
+            TlsConn::Server(conn) => conn.is_handshaking(),
+        }
+    }
+
+    fn wants_write(&self) -> bool {
+        match self {
+            TlsConn::Client(conn) => conn.wants_write(),
+            TlsConn::Server(conn) => conn.wants_write(),
+        }
+    }
+
+    fn wants_read(&self) -> bool {
+        match self {
+            TlsConn::Client(conn) => conn.wants_read(),
+            TlsConn::Server(conn) => conn.wants_read(),
+        }
+    }
+
+    fn write_tls(&mut self, writer: &mut dyn io::Write) -> io::Result<usize> {
+        match self {
+            TlsConn::Client(conn) => conn.write_tls(writer),
+            TlsConn::Server(conn) => conn.write_tls(writer),
+        }
+    }
+
+    fn read_tls(&mut self, reader: &mut dyn io::Read) -> io::Result<usize> {
+        match self {
+            TlsConn::Client(conn) => conn.read_tls(reader),
+            TlsConn::Server(conn) => conn.read_tls(reader),
+        }
+    }
+
+    fn process_new_packets(&mut self) -> Result<(), rustls::Error> {
+        match self {
+            TlsConn::Client(conn) => conn.process_new_packets().map(|_| ()),
+            TlsConn::Server(conn) => conn.process_new_packets().map(|_| ()),
+        }
+    }
+
+    fn send_close_notify(&mut self) {
+        match self {
+            TlsConn::Client(conn) => conn.send_close_notify(),
+            TlsConn::Server(conn) => conn.send_close_notify(),
+        }
+    }
+
+    fn reader(&mut self) -> Reader<'_> {
+        match self {
+            TlsConn::Client(conn) => conn.reader(),
+            TlsConn::Server(conn) => conn.reader(),
+        }
+    }
+
+    fn writer(&mut self) -> Writer<'_> {
+        match self {
+            TlsConn::Client(conn) => conn.writer(),
+            TlsConn::Server(conn) => conn.writer(),
+        }
+    }
+
+    fn protocol_version(&self) -> Option<rustls::ProtocolVersion> {
+        match self {
+            TlsConn::Client(conn) => conn.protocol_version(),
+            TlsConn::Server(conn) => conn.protocol_version(),
+        }
+    }
+
+    fn negotiated_cipher_suite(&self) -> Option<rustls::SupportedCipherSuite> {
+        match self {
+            TlsConn::Client(conn) => conn.negotiated_cipher_suite(),
+            TlsConn::Server(conn) => conn.negotiated_cipher_suite(),
+        }
+    }
+
+    fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
+        match self {
+            TlsConn::Client(conn) => conn.peer_certificates(),
+            TlsConn::Server(conn) => conn.peer_certificates(),
+        }
+    }
+
+    fn alpn_protocol(&self) -> Option<&[u8]> {
+        match self {
+            TlsConn::Client(conn) => conn.alpn_protocol(),
+            TlsConn::Server(conn) => conn.alpn_protocol(),
+        }
+    }
 }
 
 impl SocketState {
@@ -2694,6 +2802,10 @@ pub(crate) fn method_name(name: &str) -> bool {
             | "makefile"
             | "dup"
             | "unwrap"
+            | "getpeercert"
+            | "version"
+            | "cipher"
+            | "selected_alpn_protocol"
             | "__enter__"
             | "__exit__"
     )
@@ -2966,6 +3078,31 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
             }
             unwrap_tls(obj, state)
         }
+        "getpeercert" => {
+            if let Some(err) = arity(name, args, 0, 1) {
+                return err;
+            }
+            let binary = args.first().copied().map(value::truthy).unwrap_or(false);
+            tls_peer_cert(state, binary)
+        }
+        "version" => {
+            if let Some(err) = arity(name, args, 0, 0) {
+                return err;
+            }
+            tls_version(state)
+        }
+        "cipher" => {
+            if let Some(err) = arity(name, args, 0, 0) {
+                return err;
+            }
+            tls_cipher(state)
+        }
+        "selected_alpn_protocol" => {
+            if let Some(err) = arity(name, args, 0, 0) {
+                return err;
+            }
+            tls_selected_alpn(state)
+        }
         "__enter__" => {
             if let Some(err) = arity(name, args, 0, 0) {
                 return err;
@@ -3026,6 +3163,10 @@ pub(crate) fn attribute(obj: i64, name: &str) -> Option<i64> {
         "makefile",
         "dup",
         "unwrap",
+        "getpeercert",
+        "version",
+        "cipher",
+        "selected_alpn_protocol",
         "__enter__",
         "__exit__",
     ];
@@ -5476,6 +5617,103 @@ impl TlsStream {
     }
 }
 
+/// The negotiated TLS protocol version, as CPython's `SSLSocket.version()`.
+fn tls_version_name(version: rustls::ProtocolVersion) -> &'static str {
+    match version {
+        rustls::ProtocolVersion::TLSv1_3 => "TLSv1.3",
+        rustls::ProtocolVersion::TLSv1_2 => "TLSv1.2",
+        rustls::ProtocolVersion::TLSv1_1 => "TLSv1.1",
+        rustls::ProtocolVersion::TLSv1_0 => "TLSv1",
+        rustls::ProtocolVersion::SSLv3 => "SSLv3",
+        _ => "TLSv1.3",
+    }
+}
+
+fn tls_not_tls_socket() -> i64 {
+    os_error("[Errno 95] Socket is not a TLS socket")
+}
+
+fn tls_peer_cert(state: &SocketState, binary: bool) -> i64 {
+    let certificate = {
+        let inner = state.lock();
+        match &inner.kind {
+            SocketKind::Tls(Some(tls)) => tls
+                .conn
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(|certificate| certificate.as_ref().to_vec()),
+            _ => return tls_not_tls_socket(),
+        }
+    };
+    match certificate {
+        Some(der) if binary => value::bytes_new(der),
+        // The X.509 subject/issuer fields are not parsed by this runtime; the
+        // DER form above is the portable accessor (CPython's dict form is a
+        // decoded view of the same certificate).
+        Some(_) => value::dict_new(Vec::new()),
+        None => NONE,
+    }
+}
+
+fn tls_version(state: &SocketState) -> i64 {
+    let version = {
+        let inner = state.lock();
+        match &inner.kind {
+            SocketKind::Tls(Some(tls)) => tls.conn.protocol_version(),
+            _ => return tls_not_tls_socket(),
+        }
+    };
+    match version {
+        Some(version) => value::str_alloc(tls_version_name(version).to_string()),
+        None => NONE,
+    }
+}
+
+fn tls_cipher(state: &SocketState) -> i64 {
+    let (name, version, bits) = {
+        let inner = state.lock();
+        match &inner.kind {
+            SocketKind::Tls(Some(tls)) => {
+                let Some(suite) = tls.conn.negotiated_cipher_suite() else {
+                    return NONE;
+                };
+                let name = format!("{:?}", suite.suite());
+                let version = tls
+                    .conn
+                    .protocol_version()
+                    .map(tls_version_name)
+                    .unwrap_or("TLSv1.3");
+                let bits: i64 = if name.contains("256") || name.contains("CHACHA20") {
+                    256
+                } else {
+                    128
+                };
+                (name, version, bits)
+            }
+            _ => return tls_not_tls_socket(),
+        }
+    };
+    value::tuple_new(vec![
+        value::str_alloc(name),
+        value::str_alloc(version.to_string()),
+        encode_int(bits),
+    ])
+}
+
+fn tls_selected_alpn(state: &SocketState) -> i64 {
+    let protocol = {
+        let inner = state.lock();
+        match &inner.kind {
+            SocketKind::Tls(Some(tls)) => tls.conn.alpn_protocol().map(|bytes| bytes.to_vec()),
+            _ => return tls_not_tls_socket(),
+        }
+    };
+    match protocol {
+        Some(bytes) => value::bytes_new(bytes),
+        None => NONE,
+    }
+}
+
 fn parse_pem_certificates(bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut certificates: Vec<Vec<u8>> = CertificateDer::pem_slice_iter(bytes)
         .filter_map(Result::ok)
@@ -5816,7 +6054,7 @@ fn ssl_context_class() -> i64 {
     let methods = vec![
         (
             "wrap_socket".to_string(),
-            value::native_function_new("ssl", "_ssl_context_wrap_socket", 3),
+            value::native_function_new("ssl", "_ssl_context_wrap_socket", 4),
             MethodKind::Normal,
         ),
         (
@@ -5979,6 +6217,41 @@ fn build_client_config(ctx: i64) -> Result<Arc<ClientConfig>, i64> {
         }
         None => builder.with_no_client_auth(),
     };
+    config.alpn_protocols = context_alpn(ctx);
+    Ok(Arc::new(config))
+}
+
+fn build_server_config(ctx: i64) -> Result<Arc<ServerConfig>, i64> {
+    let chain = context_cert_chain(ctx);
+    if chain.is_empty() {
+        return Err(ssl_error(
+            "server context has no certificate chain; call load_cert_chain() first",
+        ));
+    }
+    let Some(key_bytes) = context_attr(ctx, "_key")
+        .filter(|&key| key != NONE)
+        .and_then(value::as_bytes)
+    else {
+        return Err(ssl_error(
+            "server context has no private key; call load_cert_chain() first",
+        ));
+    };
+    let kind = context_int(ctx, "_key_kind", 2);
+    let key = match kind {
+        0 => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(key_bytes.to_vec())),
+        1 => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(key_bytes.to_vec())),
+        _ => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes.to_vec())),
+    };
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| ssl_error(&error.to_string()))?;
+    let certificates: Vec<CertificateDer<'static>> =
+        chain.into_iter().map(CertificateDer::from).collect();
+    let mut config = builder
+        .with_no_client_auth()
+        .with_single_cert(certificates, key)
+        .map_err(|error| ssl_error(&error.to_string()))?;
     config.alpn_protocols = context_alpn(ctx);
     Ok(Arc::new(config))
 }
@@ -6241,41 +6514,49 @@ fn peer_host(state: &SocketState) -> Option<String> {
 }
 
 /// Wraps `sock` in a client TLS session, performing the handshake now.
-fn wrap_tls(context: i64, sock: i64, server_hostname: i64) -> i64 {
+fn wrap_tls(context: i64, sock: i64, server_hostname: i64, server_side: bool) -> i64 {
     let Some(state) = value::as_socket(sock) else {
         return type_error("wrap_socket() argument 1 must be a socket");
     };
-    if context_bool(context, "_server_side", false) {
-        return ssl_error("server-side TLS is not supported by this runtime");
-    }
-    let verify_mode = context_verify_mode(context);
-    let check_hostname = context_check_hostname(context);
-    let hostname = if server_hostname != NONE {
-        match value::as_str(server_hostname) {
-            Some(host) if !host.is_empty() => Some(host.to_string()),
-            Some(_) => None,
-            None => return type_error("server_hostname must be a string or None"),
+    let server_side = server_side || context_bool(context, "_server_side", false);
+    let (client_config, server_config, server_name) = if server_side {
+        match build_server_config(context) {
+            Ok(config) => (None, Some(config), None),
+            Err(err) => return err,
         }
     } else {
-        None
-    };
-    let hostname = match hostname {
-        Some(host) => strip_brackets(&host).to_string(),
-        None if check_hostname => return value_error("check_hostname requires server_hostname"),
-        // Without SNI CPython verifies against (and sends no name for) the
-        // connected peer, so an explicit name is only needed for SNI.
-        None if verify_mode != CERT_NONE => {
-            peer_host(state).unwrap_or_else(|| "localhost".to_string())
-        }
-        None => "localhost".to_string(),
-    };
-    let config = match build_client_config(context) {
-        Ok(config) => config,
-        Err(err) => return err,
-    };
-    let server_name = match ServerName::try_from(hostname.clone()) {
-        Ok(name) => name,
-        Err(_) => return ssl_error("invalid server hostname"),
+        let verify_mode = context_verify_mode(context);
+        let check_hostname = context_check_hostname(context);
+        let hostname = if server_hostname != NONE {
+            match value::as_str(server_hostname) {
+                Some(host) if !host.is_empty() => Some(host.to_string()),
+                Some(_) => None,
+                None => return type_error("server_hostname must be a string or None"),
+            }
+        } else {
+            None
+        };
+        let hostname = match hostname {
+            Some(host) => strip_brackets(&host).to_string(),
+            None if check_hostname => {
+                return value_error("check_hostname requires server_hostname")
+            }
+            // Without SNI CPython verifies against (and sends no name for) the
+            // connected peer, so an explicit name is only needed for SNI.
+            None if verify_mode != CERT_NONE => {
+                peer_host(state).unwrap_or_else(|| "localhost".to_string())
+            }
+            None => "localhost".to_string(),
+        };
+        let config = match build_client_config(context) {
+            Ok(config) => config,
+            Err(err) => return err,
+        };
+        let server_name = match ServerName::try_from(hostname.clone()) {
+            Ok(name) => name,
+            Err(_) => return ssl_error("invalid server hostname"),
+        };
+        (Some(config), None, Some(server_name))
     };
     let (tcp, timeout) = {
         let mut inner = state.lock();
@@ -6298,14 +6579,35 @@ fn wrap_tls(context: i64, sock: i64, server_hostname: i64) -> i64 {
         }
         return err;
     }
-    let connection = match ClientConnection::new(config, server_name) {
-        Ok(connection) => connection,
-        Err(error) => {
+    let connection = if let Some(config) = server_config {
+        match ServerConnection::new(config) {
+            Ok(connection) => TlsConn::Server(connection),
+            Err(error) => {
+                let mut inner = state.lock();
+                if !inner.closed && matches!(&inner.kind, SocketKind::Busy) {
+                    inner.kind = SocketKind::Stream(tcp);
+                }
+                return ssl_error(&error.to_string());
+            }
+        }
+    } else {
+        // One of the two configs is always present.
+        let (Some(config), Some(server_name)) = (client_config, server_name) else {
             let mut inner = state.lock();
             if !inner.closed && matches!(&inner.kind, SocketKind::Busy) {
                 inner.kind = SocketKind::Stream(tcp);
             }
-            return ssl_error(&error.to_string());
+            return ssl_error("TLS configuration is incomplete");
+        };
+        match ClientConnection::new(config, server_name) {
+            Ok(connection) => TlsConn::Client(connection),
+            Err(error) => {
+                let mut inner = state.lock();
+                if !inner.closed && matches!(&inner.kind, SocketKind::Busy) {
+                    inner.kind = SocketKind::Stream(tcp);
+                }
+                return ssl_error(&error.to_string());
+            }
         }
     };
     let mut tls = Box::new(TlsStream {
@@ -6331,21 +6633,6 @@ fn wrap_tls(context: i64, sock: i64, server_hostname: i64) -> i64 {
             map_net_error(error, timeout)
         }
     }
-}
-
-fn ssl_wrap_socket(args: &[i64]) -> i64 {
-    let Some(&sock) = args.first() else {
-        return type_error("wrap_socket() missing required argument 'sock'");
-    };
-    let hostname = args.get(1).copied().unwrap_or(NONE);
-    // The legacy `ssl.wrap_socket` disables certificate verification.
-    let context = ssl_context(&[encode_int(PROTOCOL_TLS_CLIENT)]);
-    if exc::pending() {
-        return context;
-    }
-    set_context_attr(context, "_verify_mode", encode_int(CERT_NONE));
-    set_context_attr(context, "_check_hostname", value::FALSE);
-    wrap_tls(context, sock, hostname)
 }
 
 // -------------------------------------------------------------------------
@@ -6899,12 +7186,12 @@ pub(crate) fn ssl_call(function: &str, args: &[i64]) -> i64 {
         "SSLContext" => ssl_context(args),
         "create_default_context" | "_create_default_https_context" => create_default_context(args),
         "_create_stdlib_context" | "_create_unverified_context" => create_stdlib_context(args),
-        "wrap_socket" => ssl_wrap_socket(args),
         "MemoryBIO" => memory_bio_new(),
         "SSLObject" => type_error("cannot create 'SSLObject' instances"),
         "_ssl_context_wrap_socket" => {
             let hostname = args.get(2).copied().unwrap_or(NONE);
-            wrap_tls(args[0], args[1], hostname)
+            let server_side = args.get(3).copied().map(value::truthy).unwrap_or(false);
+            wrap_tls(args[0], args[1], hostname, server_side)
         }
         "_ssl_context_load_verify_locations" => context_load_verify_locations(args),
         "_ssl_context_load_cert_chain" => context_load_cert_chain(args),
@@ -6934,8 +7221,6 @@ pub(crate) fn ssl_call_kw(function: &str, args: &[i64], keywords: Vec<(String, i
             ("_create_stdlib_context" | "_create_unverified_context", "cafile") => 6,
             ("_create_stdlib_context" | "_create_unverified_context", "capath") => 7,
             ("_create_stdlib_context" | "_create_unverified_context", "cadata") => 8,
-            ("wrap_socket", "sock") => 0,
-            ("wrap_socket", "server_hostname") => 1,
             _ => {
                 return type_error(&format!(
                     "ssl.{function}() got an unexpected keyword argument '{name}'"

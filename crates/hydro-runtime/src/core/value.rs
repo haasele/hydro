@@ -13942,6 +13942,38 @@ fn scalar_native_class(name: &str) -> i64 {
     )
 }
 
+/// The `__init__(self, iterable=(), /)` slot shared by the mutable native
+/// containers. The empty-tuple default is how an omitted operand is told
+/// apart from an explicit `None` (which `list.__init__` rejects, like
+/// CPython).
+fn container_init_function(name: &str) -> i64 {
+    let entry = match name {
+        "list" => crate::core::methods::list_init_entry as *const () as usize,
+        _ => crate::core::methods::set_init_entry as *const () as usize,
+    };
+    let empty = tuple_new(Vec::new());
+    let root = crate::heap::root_values(std::slice::from_ref(&empty));
+    let function = function_new(entry, 2, format!("{name}.__init__"));
+    function_set_signature(
+        function,
+        vec![
+            ParamMeta {
+                name: "self".to_string(),
+                kind: ParamKind::PosOnly,
+                default: None,
+            },
+            ParamMeta {
+                name: "iterable".to_string(),
+                kind: ParamKind::PosOnly,
+                default: Some(empty),
+            },
+        ],
+    );
+    function_set_full_entry(function, entry);
+    crate::heap::release_roots(root);
+    function
+}
+
 /// Native class of a builtin container type (`type([])`, `type(())`, ...).
 ///
 /// Instances keep their dedicated runtime representation (a list is a list,
@@ -13959,6 +13991,15 @@ fn container_native_class(name: &str) -> i64 {
     // builtin contents (`unittest.mock`'s `_Call(tuple)`).
     let mut methods = vec![("copy".to_string(), copy, MethodKind::Normal)];
     let mut roots_source = vec![copy];
+    // CPython gives the mutable containers a real `__init__` (the immutable
+    // ones inherit `object.__init__`). Without the class entry a subclass's
+    // `super().__init__(*args)` would skip `list`/`set` in the MRO and reach
+    // `object.__init__`, which rejects the arguments.
+    if matches!(name, "list" | "set") {
+        let init = container_init_function(name);
+        roots_source.push(init);
+        methods.push(("__init__".to_string(), init, MethodKind::Normal));
+    }
     if let Some(new) = crate::core::builtins::builtin_new_function(name) {
         roots_source.push(new);
         methods.push(("__new__".to_string(), new, MethodKind::Staticmethod));

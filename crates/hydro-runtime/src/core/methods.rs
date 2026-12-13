@@ -2375,7 +2375,9 @@ fn native_instance_params(obj: i64, method: &str) -> Option<(&'static [&'static 
         return crate::modules::timeit::method_keyword_params(name).map(|params| (params, 0));
     }
     match (*module, *name) {
-        ("ssl", "_ssl_context_wrap_socket") => Some((&["sock", "server_hostname"], 1)),
+        ("ssl", "_ssl_context_wrap_socket") => {
+            Some((&["sock", "server_hostname", "server_side"], 1))
+        }
         ("ssl", "_ssl_context_load_verify_locations") => Some((&["cafile", "capath", "cadata"], 0)),
         ("ssl", "_ssl_context_load_cert_chain") => Some((&["certfile", "keyfile", "password"], 1)),
         ("selectors", "_selector_register") => Some((&["fileobj", "events", "data"], 2)),
@@ -4154,6 +4156,7 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
             "__getitem__",
             "__iadd__",
             "__imul__",
+            "__init__",
             "__iter__",
             "__len__",
             "__mul__",
@@ -4190,6 +4193,7 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
             "union",
             "update",
             "__contains__",
+            "__init__",
         ],
         "frozenset" => &[
             "copy",
@@ -10606,49 +10610,61 @@ fn str_method(obj: i64, s: String, method: &str, args: &[i64]) -> i64 {
             if args[0] == NONE {
                 return value::str_alloc(s);
             }
-            let Some(table) = value::as_dict_data(args[0]) else {
-                return type_error(format!(
-                    "translate() argument must be a dict or None, not '{}'",
-                    value::type_name(args[0])
-                ));
+            // CPython accepts either a mapping or a 256-entry sequence
+            // (`email.quoprimime` builds a list of per-octet replacements).
+            let dict_table = value::as_dict_data(args[0]);
+            let seq_table = if dict_table.is_none() {
+                match value::as_list(args[0]).or_else(|| value::as_tuple(args[0])) {
+                    Some(items) => Some(items),
+                    None => {
+                        return type_error(format!(
+                            "translate() argument must be a dict or None, not '{}'",
+                            value::type_name(args[0])
+                        ))
+                    }
+                }
+            } else {
+                None
             };
             let mut out = String::with_capacity(s.len());
             for ch in s.chars() {
-                let Some(key) = value::encode_int(ch as i64) else {
+                let ordinal = ch as u32;
+                let replacement = match dict_table {
+                    Some(table) => value::encode_int(ordinal as i64).and_then(|key| {
+                        table.find(key).map(|position| table.entries()[position].1)
+                    }),
+                    None => seq_table.and_then(|items| items.get(ordinal as usize).copied()),
+                };
+                let Some(replacement) = replacement else {
                     out.push(ch);
                     continue;
                 };
-                if let Some(position) = table.find(key) {
-                    let replacement = table.entries()[position].1;
-                    if replacement == NONE {
-                        continue;
-                    }
-                    if let Some(text) = value::as_str(replacement) {
-                        out.push_str(text);
-                    } else if let Some(ordinal) = value::as_integer(replacement) {
-                        // Integer values name a replacement code point.
-                        match u32::try_from(ordinal).ok().and_then(char::from_u32) {
-                            Some(mapped) => out.push(mapped),
-                            None => {
-                                return exc::raise_with_message(
-                                    VALUE_ERROR,
-                                    "character mapping must be in range(0x110000)",
-                                )
-                            }
+                if replacement == NONE {
+                    continue;
+                }
+                if let Some(text) = value::as_str(replacement) {
+                    out.push_str(text);
+                } else if let Some(ordinal) = value::as_integer(replacement) {
+                    // Integer values name a replacement code point.
+                    match u32::try_from(ordinal).ok().and_then(char::from_u32) {
+                        Some(mapped) => out.push(mapped),
+                        None => {
+                            return exc::raise_with_message(
+                                VALUE_ERROR,
+                                "character mapping must be in range(0x110000)",
+                            )
                         }
-                    } else if value::is_bigint(replacement) {
-                        return exc::raise_with_message(
-                            VALUE_ERROR,
-                            "character mapping must be in range(0x110000)",
-                        );
-                    } else {
-                        return type_error(format!(
-                            "character mapping must return integer, None or str, not '{}'",
-                            value::type_name(replacement)
-                        ));
                     }
+                } else if value::is_bigint(replacement) {
+                    return exc::raise_with_message(
+                        VALUE_ERROR,
+                        "character mapping must be in range(0x110000)",
+                    );
                 } else {
-                    out.push(ch);
+                    return type_error(format!(
+                        "character mapping must return integer, None or str, not '{}'",
+                        value::type_name(replacement)
+                    ));
                 }
             }
             value::str_alloc(out)
@@ -13221,6 +13237,28 @@ fn range_method(obj: i64, method: &str, args: &[i64]) -> i64 {
 
 fn list_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     match method {
+        // `list.__init__(self, iterable=(), /)`: the mutable builtin base has
+        // a real initializer, so a subclass's `super().__init__(*args)` must
+        // reach it instead of falling through to `object.__init__`. It clears
+        // the payload and extends it from the operand, exactly like CPython
+        // (which also makes `list.__init__(x, x)` empty).
+        "__init__" => {
+            if let Some(err) = check_arity("list", method, args.len(), 0, 1) {
+                return err;
+            }
+            let Some(mut items) = value::list_items_mut(obj) else {
+                return type_error(format!(
+                    "descriptor '__init__' requires a 'list' object but received a '{}'",
+                    value::type_name(obj)
+                ));
+            };
+            items.clear();
+            drop(items);
+            match args.first().copied() {
+                Some(source) => list_method(obj, "extend", &[source]),
+                None => NONE,
+            }
+        }
         // The sequence protocol's dunders are readable and callable as bound
         // methods (`[].__getitem__`, `xs.__imul__(2)`), like CPython's
         // `list` method descriptors.
@@ -13775,6 +13813,25 @@ fn set_symmetric_difference_into(target: i64, operand: i64) -> Option<i64> {
 
 fn set_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     match method {
+        // `set.__init__(self, iterable=(), /)`: the mutable builtin base's
+        // initializer, reachable through a subclass's `super().__init__(...)`.
+        "__init__" => {
+            if let Some(err) = check_arity("set", method, args.len(), 0, 1) {
+                return err;
+            }
+            let Some(mut items) = value::set_items_mut(obj) else {
+                return type_error(format!(
+                    "descriptor '__init__' requires a 'set' object but received a '{}'",
+                    value::type_name(obj)
+                ));
+            };
+            items.clear();
+            drop(items);
+            match args.first().copied() {
+                Some(source) => set_method(obj, "update", &[source]),
+                None => NONE,
+            }
+        }
         "__contains__" => {
             if let Some(err) = check_arity("set", method, args.len(), 1, 1) {
                 return err;
@@ -14319,11 +14376,30 @@ fn dict_native_method(method: &str, args: &[i64], keywords: &[(String, i64)]) ->
     }
 }
 
-/// Full-argv trampoline of the native `dict.__init__` entry.
+/// Full-argv trampoline of the native `list.__init__`/`set.__init__` entries.
 ///
-/// The declared `(self, *args, **kwargs)` signature binds through
+/// The declared `(self, iterable=())` signature binds through
 /// [`call_user_method_kw`] for class instantiation and `super().__init__(...)`
-/// calls, which invoke this with the three bound slots.
+/// calls, which invoke these with the two bound slots.
+pub(crate) extern "C" fn list_init_entry(argv: *const i64) -> i64 {
+    if argv.is_null() {
+        return type_error("list.__init__() received no argument buffer".to_string());
+    }
+    // SAFETY: the binder passes the two slots the signature declares
+    // (`self`, `iterable`).
+    let slots = unsafe { std::slice::from_raw_parts(argv, 2) };
+    list_method(slots[0], "__init__", &[slots[1]])
+}
+
+pub(crate) extern "C" fn set_init_entry(argv: *const i64) -> i64 {
+    if argv.is_null() {
+        return type_error("set.__init__() received no argument buffer".to_string());
+    }
+    // SAFETY: see `list_init_entry`.
+    let slots = unsafe { std::slice::from_raw_parts(argv, 2) };
+    set_method(slots[0], "__init__", &[slots[1]])
+}
+
 pub(crate) extern "C" fn dict_init_entry(argv: *const i64) -> i64 {
     dict_keyword_entry(argv, "__init__")
 }

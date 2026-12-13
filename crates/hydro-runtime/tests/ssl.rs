@@ -307,33 +307,20 @@ fn certificate_verification_failure_is_reported() {
 }
 
 #[test]
-fn legacy_wrap_socket_skips_verification() {
+fn module_level_wrap_socket_is_absent() {
     let _guard = guard();
-    let (port, server) = start_echo_server();
     hydro_runtime_init();
 
-    let socket = module(
-        "socket",
-        "create_connection",
-        &[address(port as i64), hydro_float_new(5.0)],
-    );
-    assert_no_error();
-    let wrapped = module("ssl", "wrap_socket", &[socket, text("localhost")]);
-    assert_no_error();
-    assert!(eq(wrapped, socket));
-    assert_eq!(method(wrapped, "sendall", &[bytes(b"ping")]), hydro_none());
-    assert_no_error();
-    let reply = method(wrapped, "recv", &[int(4)]);
-    assert_no_error();
-    assert!(eq(reply, bytes(b"pong")));
-    assert_eq!(method(wrapped, "close", &[]), hydro_none());
-    assert_no_error();
-
-    server.join().expect("server thread");
+    // CPython 3.14 removed `ssl.wrap_socket`; the module must not expose it.
+    // Callers use `SSLContext.wrap_socket`, which the other tests exercise.
+    let missing = module_get("ssl", "wrap_socket");
+    assert_eq!(missing, hydro_none());
+    assert_eq!(hydro_exc_pending(), 1, "ssl.wrap_socket must be absent");
+    clear_error();
 }
 
 #[test]
-fn server_side_context_reports_unsupported() {
+fn server_side_context_requires_a_certificate() {
     let _guard = guard();
     hydro_runtime_init();
 
@@ -345,6 +332,9 @@ fn server_side_context_reports_unsupported() {
     assert_no_error();
     let socket = module("socket", "socket", &[]);
     assert_no_error();
+    // A server context without `load_cert_chain()` cannot serve; it reports
+    // the missing certificate chain rather than claiming server TLS is
+    // unsupported.
     assert_eq!(
         method(context, "wrap_socket", &[socket, hydro_none()]),
         hydro_none()
@@ -352,4 +342,97 @@ fn server_side_context_reports_unsupported() {
     assert_eq!(hydro_exc_tag(), 10);
     clear_error();
     assert_eq!(method(socket, "close", &[]), hydro_none());
+}
+
+/// A server-side handshake driven by a plain rustls client in a helper thread.
+///
+/// The Hydro side binds, accepts and wraps with `PROTOCOL_TLS_SERVER`; the
+/// helper thread only uses `std`/`rustls`, so no ABI call runs off the main
+/// thread.
+#[test]
+fn server_side_context_serves_a_rustls_client() {
+    let _guard = guard();
+    hydro_runtime_init();
+
+    let unique = format!("hydro-ssl-server-{}", std::process::id());
+    let dir = std::env::temp_dir();
+    let cert_path = dir.join(format!("{unique}.crt"));
+    let key_path = dir.join(format!("{unique}.key"));
+    std::fs::write(&cert_path, format!("{LEAF_PEM}{CA_PEM}")).expect("write certificate");
+    std::fs::write(&key_path, KEY_PEM).expect("write key");
+
+    let context = module(
+        "ssl",
+        "SSLContext",
+        &[module_get("ssl", "PROTOCOL_TLS_SERVER")],
+    );
+    assert_no_error();
+    assert_eq!(
+        method(
+            context,
+            "load_cert_chain",
+            &[
+                text(&cert_path.to_string_lossy()),
+                text(&key_path.to_string_lossy())
+            ],
+        ),
+        hydro_none()
+    );
+    assert_no_error();
+
+    let listener = module("socket", "socket", &[]);
+    assert_no_error();
+    assert_eq!(method(listener, "bind", &[address(0)]), hydro_none());
+    assert_no_error();
+    assert_eq!(method(listener, "listen", &[int(1)]), hydro_none());
+    assert_no_error();
+    let name = method(listener, "getsockname", &[]);
+    assert_no_error();
+    let port = u16::try_from(hydro_subscript(name, int(1)) >> 3).expect("bound port");
+
+    let client = std::thread::spawn(move || {
+        let mut roots = rustls::RootCertStore::empty();
+        let ca = CertificateDer::pem_slice_iter(CA_PEM.as_bytes())
+            .next()
+            .expect("fixture CA")
+            .expect("fixture CA parses");
+        roots.add(ca).expect("trust fixture CA");
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("default protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let server_name = rustls_pki_types::ServerName::try_from("localhost").expect("server name");
+        let tcp = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let connection =
+            rustls::ClientConnection::new(Arc::new(config), server_name).expect("client config");
+        let mut stream = rustls::StreamOwned::new(connection, tcp);
+        stream.write_all(b"ping").expect("client write");
+        stream.flush().expect("client flush");
+        let mut reply = [0u8; 4];
+        stream.read_exact(&mut reply).expect("client read");
+        assert_eq!(&reply, b"pong");
+    });
+
+    let accepted = method(listener, "accept", &[]);
+    assert_no_error();
+    let server_socket = hydro_subscript(accepted, int(0));
+    let wrapped = method(context, "wrap_socket", &[server_socket, hydro_none()]);
+    assert_no_error();
+    assert!(eq(wrapped, server_socket));
+    let request = method(wrapped, "recv", &[int(4)]);
+    assert_no_error();
+    assert!(eq(request, bytes(b"ping")));
+    assert_eq!(method(wrapped, "sendall", &[bytes(b"pong")]), hydro_none());
+    assert_no_error();
+    assert_eq!(method(wrapped, "close", &[]), hydro_none());
+    assert_no_error();
+    assert_eq!(method(listener, "close", &[]), hydro_none());
+    assert_no_error();
+
+    client.join().expect("client thread");
+
+    let _ = std::fs::remove_file(cert_path);
+    let _ = std::fs::remove_file(key_path);
 }

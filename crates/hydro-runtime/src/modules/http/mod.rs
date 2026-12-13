@@ -1790,13 +1790,16 @@ fn client_class(
         Vec::with_capacity(definitions.len());
     let mut functions: Vec<i64> = Vec::with_capacity(definitions.len());
     for (method_name, params, entry) in definitions {
-        let function = client_method(method_name, entry, params);
+        let function = client_method(method_name, entry, params.clone());
         functions.push(function);
-        methods.push((
-            method_name.to_string(),
-            function,
-            hydro_ir::MethodKind::Normal,
-        ));
+        // A definition whose first parameter is not `self` is a
+        // `@staticmethod` slot (`HTTPConnection._get_content_length(body,
+        // method)`); the instance receiver must not be bound into it.
+        let kind = match params.first() {
+            Some(param) if param.name == "self" => hydro_ir::MethodKind::Normal,
+            _ => hydro_ir::MethodKind::Staticmethod,
+        };
+        methods.push((method_name.to_string(), function, kind));
     }
     let module = client_text("http.client");
     let mut class_attrs: Vec<(String, i64)> = attrs
@@ -5012,6 +5015,17 @@ fn connection_content_length(body: i64, method: i64) -> Option<i64> {
     None
 }
 
+/// `HTTPConnection._get_content_length(body, method)` as the `@staticmethod`
+/// `urllib.request` calls.
+extern "C" fn connection_content_length_entry(argv: *const i64) -> i64 {
+    // SAFETY: two declared parameter slots (body, method).
+    let args = unsafe { std::slice::from_raw_parts(argv, 2) };
+    match connection_content_length(args[0], args[1]) {
+        Some(length) => encode_int(length),
+        None => NONE,
+    }
+}
+
 /// Headers as `(name, value)` pairs from a mapping or an iterable of pairs.
 fn connection_header_pairs(headers: i64) -> Option<Vec<(i64, i64)>> {
     if headers == NONE {
@@ -5498,6 +5512,14 @@ fn connection_class() -> i64 {
                     client_positional("encode_chunked"),
                 ],
                 connection_send_request_entry,
+            ),
+            (
+                "_get_content_length",
+                vec![
+                    client_positional("body"),
+                    client_positional("method"),
+                ],
+                connection_content_length_entry,
             ),
             ("getresponse", self_only(), connection_getresponse_entry),
             ("_tunnel", self_only(), connection_tunnel_entry),

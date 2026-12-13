@@ -892,9 +892,6 @@ impl Interp {
         let mark = self.scratch_mark();
         let class_value = self.eval(class)?;
         self.scratch_push(class_value);
-        let instance = abi::hydro_instance_new(class_value);
-        self.check(instance)?;
-        self.scratch_push(instance);
 
         let mut slots: Vec<i64> = Vec::with_capacity(args.len());
         for arg in args {
@@ -927,6 +924,32 @@ impl Interp {
             };
             self.check(result)?;
         }
+
+        // Allocate the instance from the bound initializer slots so a native
+        // container/scalar base seeds its payload exactly as `__new__` would.
+        let (fixed_count, vararg_index) = {
+            let (program, _) = self.current_program();
+            let function = &program.functions[init as usize];
+            let params = &function.params[1..];
+            let fixed = params
+                .iter()
+                .take_while(|param| param.kind.is_positional())
+                .count();
+            let vararg = params
+                .iter()
+                .position(|param| param.kind == hydro_ir::ParamKind::VarArg)
+                .map_or(-1, |index| index as i64);
+            (fixed, vararg)
+        };
+        let instance = abi::hydro_instance_alloc(
+            class_value,
+            slots.len(),
+            slots.as_ptr(),
+            fixed_count,
+            vararg_index,
+        );
+        self.check(instance)?;
+        self.scratch_push(instance);
 
         let mut bound = Vec::with_capacity(slots.len() + 1);
         bound.push(instance);
