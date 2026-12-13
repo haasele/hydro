@@ -848,6 +848,10 @@ fn generic_alias_class() -> i64 {
         "_GenericAlias".to_string(),
         NONE,
         vec![
+            // `alias(*args, **kwargs)` instantiates the origin, like CPython's
+            // `_GenericAlias.__call__`: `Ruler[T]()` constructs `Ruler()` and
+            // `list[int]()` constructs a list.
+            ("__call__".to_string(), generic_alias_call_method()),
             // `str(list[int])` and `repr(list[int])` are both `list[int]`,
             // like CPython, so interpolation and `print` agree.
             ("__repr__".to_string(), render("_generic_alias_repr")),
@@ -924,6 +928,85 @@ fn generic_alias_class() -> i64 {
                 ),
             ),
         ],
+    )
+}
+
+/// `_GenericAlias.__call__`: builds the method value with a
+/// `(self, *args, **kwargs)` signature so the shared binder packs the call
+/// arguments before `generic_alias_call_entry` forwards them to the origin.
+fn generic_alias_call_method() -> i64 {
+    let signature = vec![
+        value::ParamMeta {
+            name: "self".to_string(),
+            kind: ParamKind::Positional,
+            default: None,
+        },
+        value::ParamMeta {
+            name: "args".to_string(),
+            kind: ParamKind::VarArg,
+            default: None,
+        },
+        value::ParamMeta {
+            name: "kwargs".to_string(),
+            kind: ParamKind::KwArg,
+            default: Some(NONE),
+        },
+    ];
+    let function = value::native_function_new("typing", "_generic_alias_call", usize::MAX);
+    value::function_set_signature(function, signature);
+    value::function_set_full_entry(function, generic_alias_call_entry as *const () as usize);
+    function
+}
+
+/// `_GenericAlias.__call__(*args, **kwargs)`: CPython instantiates the alias's
+/// origin. The alias keeps the subscripted class in `__origin__`
+/// (`Ruler[T]` -> `Ruler`), so the call constructs that class exactly as
+/// `Ruler(*args, **kwargs)` would.
+extern "C" fn generic_alias_call_entry(argv: *const i64) -> i64 {
+    // SAFETY: the method binder passes `self`, the packed `*args` list and the
+    // `**kwargs` dict, in that order.
+    let alias = unsafe { *argv };
+    let args_value = unsafe { *argv.add(1) };
+    let kwargs_value = unsafe { *argv.add(2) };
+    let origin = value::instance_attr(alias, "__origin__").unwrap_or(NONE);
+    let args: Vec<i64> = value::as_list(args_value)
+        .map(|items| items.to_vec())
+        .unwrap_or_default();
+    let keywords: Vec<(String, i64)> = value::as_dict(kwargs_value)
+        .map(|pairs| {
+            pairs
+                .iter()
+                .filter_map(|(key, item)| {
+                    value::as_str(*key).map(|name| (name.to_string(), *item))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if origin == NONE {
+        return exc::raise_with_message(TYPE_ERROR, "cannot instantiate this typing alias");
+    }
+    let roots = heap::root_values(&args);
+    let result = call_with_keywords(origin, &args, &keywords);
+    heap::release_roots(roots);
+    result
+}
+
+/// Calls `target` with positional arguments and keyword pairs.
+fn call_with_keywords(target: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    if keywords.is_empty() {
+        return crate::builtins::call(target, args.len(), args.as_ptr());
+    }
+    let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
+    for (name, item) in keywords {
+        pairs.push(value::str_alloc(name.clone()));
+        pairs.push(*item);
+    }
+    crate::builtins::call_kw(
+        target,
+        args.len(),
+        args.as_ptr(),
+        keywords.len(),
+        pairs.as_ptr(),
     )
 }
 

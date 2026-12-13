@@ -2602,6 +2602,9 @@ pub(crate) fn constant(module: &str, name: &str) -> i64 {
         // `socket.has_ipv6`: platform IPv6 capability, the same flag the
         // stdlib tests guard their IPv6 cases with.
         "has_ipv6" => value::bool_value(has_ipv6()),
+        // `socket.AddressFamily`/`socket.SocketKind`: identity-stable IntEnum
+        // stand-ins whose members carry the AF_*/SOCK_* integer values.
+        "AddressFamily" | "SocketKind" => socket_enum_class(name),
         "AF_UNSPEC" => encode_int(AF_UNSPEC),
         "AF_UNIX" => encode_int(AF_UNIX),
         "AF_INET" => encode_int(AF_INET),
@@ -7380,6 +7383,52 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
         return Some(value::bool_value(has_ipv6()));
     }
     Some(constant(module, name))
+}
+
+/// `socket.AddressFamily`/`socket.SocketKind`: identity-stable classes whose
+/// members are the plain integer AF_*/SOCK_* values. CPython builds real
+/// `IntEnum` classes here; downstream code (`anyio`) only reads the members
+/// and compares them with integers, which these stand-ins satisfy.
+fn socket_enum_class(name: &str) -> i64 {
+    let key = format!("socket.{name}");
+    if let Some(cached) = globals::registry_get(&key) {
+        return cached;
+    }
+    let members: &[(&str, i64)] = match name {
+        "AddressFamily" => &[
+            ("AF_UNSPEC", AF_UNSPEC),
+            ("AF_UNIX", AF_UNIX),
+            ("AF_INET", AF_INET),
+            ("AF_INET6", AF_INET6),
+            ("AF_ALG", 38),
+            ("AF_CAN", 29),
+            ("AF_RDS", 21),
+            ("AF_TIPC", 30),
+            ("AF_VSOCK", 40),
+            ("AF_NETLINK", 16),
+            ("AF_PACKET", 17),
+            ("AF_BLUETOOTH", 31),
+        ],
+        _ => &[
+            ("SOCK_STREAM", SOCK_STREAM),
+            ("SOCK_DGRAM", SOCK_DGRAM),
+            ("SOCK_RAW", 3),
+            ("SOCK_RDM", 4),
+            ("SOCK_SEQPACKET", 5),
+            ("SOCK_NONBLOCK", 0o4000),
+            ("SOCK_CLOEXEC", 0o2000000),
+        ],
+    };
+    let class = value::class_new(name.to_string(), NONE, Vec::new());
+    let module = value::str_alloc("socket".to_string());
+    let roots = heap::root_values(&[class, module]);
+    value::class_set_attr(class, "__module__".to_string(), module);
+    for (member, number) in members {
+        value::class_set_attr(class, (*member).to_string(), encode_int(*number));
+    }
+    globals::registry_set(&key, class);
+    heap::release_roots(roots);
+    class
 }
 
 /// `socket.gaierror`/`socket.herror`: real `OSError` subclasses so `raise`,

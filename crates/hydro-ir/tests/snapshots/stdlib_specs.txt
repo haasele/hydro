@@ -1085,7 +1085,7 @@ module os
   fn _path_splitroot_ex min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _path_normpath min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn forkpty min=0 max=0 ret=Tuple params=[] dynamic_keywords=false
-  fn walk min=1 max=2 ret=List params=[] dynamic_keywords=false
+  fn walk min=1 max=4 ret=List params=["top", "topdown", "onerror", "followlinks"] dynamic_keywords=false
   fn set_inheritable min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn get_inheritable min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn getpgid min=1 max=1 ret=Int params=["pid"] dynamic_keywords=false
@@ -2227,6 +2227,8 @@ module socket
   const MSG_MORE ty=Int
   const MSG_TRUNC ty=Int
   const SocketType ty=Any
+  const AddressFamily ty=Any
+  const SocketKind ty=Any
   const has_ipv6 ty=Bool
   const _GLOBAL_DEFAULT_TIMEOUT ty=Any
   const error ty=Any
@@ -2356,6 +2358,8 @@ module _socket
   const MSG_MORE ty=Int
   const MSG_TRUNC ty=Int
   const SocketType ty=Any
+  const AddressFamily ty=Any
+  const SocketKind ty=Any
   const has_ipv6 ty=Bool
   const _GLOBAL_DEFAULT_TIMEOUT ty=Any
   const error ty=Any
@@ -2981,9 +2985,9 @@ module textwrap
   fn wrap min=1 max=13 ret=List params=["text", "width", "initial_indent", "subsequent_indent", "expand_tabs", "replace_whitespace", "fix_sentence_endings", "break_long_words", "break_on_hyphens", "drop_whitespace", "tabsize", "max_lines", "placeholder"] dynamic_keywords=false
   fn fill min=1 max=13 ret=Str params=["text", "width", "initial_indent", "subsequent_indent", "expand_tabs", "replace_whitespace", "fix_sentence_endings", "break_long_words", "break_on_hyphens", "drop_whitespace", "tabsize", "max_lines", "placeholder"] dynamic_keywords=false
   fn shorten min=2 max=13 ret=Str params=["text", "width", "initial_indent", "subsequent_indent", "expand_tabs", "replace_whitespace", "fix_sentence_endings", "break_long_words", "break_on_hyphens", "drop_whitespace", "tabsize", "max_lines", "placeholder"] dynamic_keywords=false
-  fn TextWrapper min=0 max=12 ret=Any params=["width", "initial_indent", "subsequent_indent", "expand_tabs", "replace_whitespace", "fix_sentence_endings", "break_long_words", "break_on_hyphens", "drop_whitespace", "tabsize", "max_lines", "placeholder"] dynamic_keywords=false
   fn _textwrapper_wrap min=2 max=2 ret=List params=[] dynamic_keywords=false
   fn _textwrapper_fill min=2 max=2 ret=Str params=[] dynamic_keywords=false
+  const TextWrapper ty=Any
 module timeit
   fn default_timer min=0 max=0 ret=Float params=[] dynamic_keywords=false
   fn timeit min=1 max=5 ret=Float params=["stmt", "setup", "timer", "number", "globals"] dynamic_keywords=false
@@ -5463,7 +5467,7 @@ module posix
   fn _path_splitroot_ex min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _path_normpath min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn forkpty min=0 max=0 ret=Tuple params=[] dynamic_keywords=false
-  fn walk min=1 max=2 ret=List params=[] dynamic_keywords=false
+  fn walk min=1 max=4 ret=List params=["top", "topdown", "onerror", "followlinks"] dynamic_keywords=false
   fn set_inheritable min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn get_inheritable min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   fn getpgid min=1 max=1 ret=Int params=["pid"] dynamic_keywords=false

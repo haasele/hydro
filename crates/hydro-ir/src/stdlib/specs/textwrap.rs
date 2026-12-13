@@ -83,32 +83,14 @@ pub static TEXTWRAP: ModuleSpec = ModuleSpec {
                 "placeholder",
             ],
         ),
-        kw(
-            "TextWrapper",
-            0,
-            12,
-            Type::Any,
-            &[
-                "width",
-                "initial_indent",
-                "subsequent_indent",
-                "expand_tabs",
-                "replace_whitespace",
-                "fix_sentence_endings",
-                "break_long_words",
-                "break_on_hyphens",
-                "drop_whitespace",
-                "tabsize",
-                "max_lines",
-                "placeholder",
-            ],
-        ),
         // `TextWrapper.wrap`/`fill` instance methods: the receiver and the
         // text are the only arguments; the options come from the instance.
         f("_textwrapper_wrap", 2, 2, Type::List),
         f("_textwrapper_fill", 2, 2, Type::Str),
     ],
-    constants: &[],
+    // `TextWrapper` is a real class value (so `class W(textwrap.TextWrapper)`
+    // works); its constructor is the native `__init__`.
+    constants: &[c("TextWrapper", Type::Any)],
 };
 
 #[cfg(test)]
@@ -155,12 +137,10 @@ mod tests {
         );
         assert_eq!(&shorten.params[1..], OPTIONS);
 
-        let wrapper = function("textwrap", "TextWrapper").expect("textwrap.TextWrapper");
-        assert_eq!(
-            (wrapper.min_args, wrapper.max_args, wrapper.ret),
-            (0, 12, Type::Any)
-        );
-        assert_eq!(wrapper.params, OPTIONS);
+        // `TextWrapper` is a class value whose native `__init__` names the
+        // documented keyword surface; see the runtime textwrap module.
+        let wrapper = constant("textwrap", "TextWrapper").expect("textwrap.TextWrapper");
+        assert_eq!(wrapper.ty, Type::Any);
 
         let method_wrap = function("textwrap", "_textwrapper_wrap").expect("_textwrapper_wrap");
         assert_eq!(

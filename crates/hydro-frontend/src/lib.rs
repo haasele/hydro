@@ -2325,6 +2325,55 @@ impl ModuleLoader {
                         // module value exists in `sys.modules` before the
                         // binding is read. A plain member of a native module
                         // is a spec constant/function and needs no unit.
+                        //
+                        // A nested import (inside a function or class body)
+                        // runs only when that code does, so its vendored
+                        // submodule is a *soft* dependency: linking it hard
+                        // would make the initializer order treat a lazy edge
+                        // as a module-level cycle. `multiprocessing.util`
+                        // imports `forkserver` from a function, and a hard
+                        // edge there forces `connection` before `context`,
+                        // the opposite of what `connection`'s module-level
+                        // `from .context import reduction` needs. Record the
+                        // edge in `deferred_deps` instead; the unit is still
+                        // linked, but the ordering pass may place it after
+                        // the importer.
+                        if deferred {
+                            let target = if source_backed_native_submodule(&module_name) {
+                                vec![module_name.clone()]
+                            } else {
+                                vendored_native_member(&module_name, &s.names)
+                            };
+                            for full in target {
+                                let deps_before = scan.deps.len();
+                                self.resolve_import(
+                                    source,
+                                    display,
+                                    package,
+                                    importer_dir,
+                                    root,
+                                    &full,
+                                    s.range,
+                                    scan,
+                                    conditional,
+                                );
+                                // The statement runs only when the enclosing
+                                // function does, so its initializer need not
+                                // precede the importer. Keep the unit linked
+                                // (visible to the lowerer) but record the edge
+                                // as a nested dependency so the ordering pass
+                                // may relax it: a hard edge would otherwise
+                                // make a lazy import look like a module-level
+                                // cycle (see `multiprocessing.util` ->
+                                // `forkserver` -> `connection` -> `context`).
+                                for &index in &scan.deps[deps_before..] {
+                                    if !scan.deferred_deps.contains(&index) {
+                                        scan.deferred_deps.push(index);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         if source_backed_native_submodule(&module_name) {
                             // The spec is only interface metadata; the
                             // implementation is the vendored source, so link
@@ -2486,8 +2535,42 @@ impl ModuleLoader {
                     // `from . import name` inside the package's own
                     // `__init__.py` names this very module; importing it again
                     // would look like a cycle.
+                    // A relative import that names an ancestor package
+                    // (`from . import types` inside `pkg/core.py`) targets the
+                    // package that is initializing right now. CPython exposes
+                    // the partially initialized package and binds the named
+                    // submodule, so no dependency edge on the ancestor may be
+                    // added: it would turn the ancestor/submodule relation into
+                    // a spurious cycle and reorder the initializers.
+                    let ancestor_initializing = module_name != current
+                        && current
+                            .strip_prefix(module_name.as_str())
+                            .is_some_and(|rest| rest.starts_with('.'))
+                        && self
+                            .stack
+                            .iter()
+                            .any(|(_, frame)| frame.as_str() == module_name.as_str());
+                    // Only a pure submodule import may drop the ancestor edge:
+                    // `from . import types` binds `pkg.types` (linked on its
+                    // own), while `from . import name` reading a package
+                    // attribute (`def greeting`) needs the package's late
+                    // global table.
+                    let all_submodules = ancestor_initializing
+                        && !s.names.is_empty()
+                        && s.names.iter().all(|alias| {
+                            alias.name.as_str() != "*" && {
+                                let full = format!("{module_name}.{}", alias.name);
+                                self.by_name.contains_key(&full)
+                                    || resolve_module(
+                                        &module_search_roots(importer_dir, root),
+                                        &full,
+                                    )
+                                    .is_some()
+                            }
+                        });
+                    let ancestor_package = all_submodules;
                     let mut deferred_base = false;
-                    if module_name != current {
+                    if module_name != current && !ancestor_package {
                         deferred_base = self.resolve_import(
                             source,
                             display,

@@ -24,6 +24,8 @@ use crate::exc::{self, TYPE_ERROR, VALUE_ERROR};
 use crate::heap;
 use crate::value::{self, NONE};
 
+use hydro_ir::ParamKind;
+
 /// Default wrap width, matching `textwrap.TextWrapper.width`.
 const DEFAULT_WIDTH: i64 = 70;
 
@@ -987,13 +989,48 @@ fn textwrapper_class() -> i64 {
         ("fill", "_textwrapper_fill", 2),
         ("_split", "_textwrap_split", 2),
     ];
-    let mut values = Vec::with_capacity(specs.len());
-    let mut methods = Vec::with_capacity(specs.len());
+    let mut values = Vec::with_capacity(specs.len() + 1);
+    let mut methods = Vec::with_capacity(specs.len() + 1);
     for (name, native, arity) in specs {
         let function = value::native_function_new("textwrap", native, arity);
         values.push(function);
         methods.push((name.to_string(), function));
     }
+    // `TextWrapper(**kwargs)` is a real constructor so subclasses (click's
+    // ANSI-aware wrapper) can inherit it. The signature names the documented
+    // keyword surface; the entry stores the resulting options as the instance
+    // attributes CPython exposes.
+    let mut init_signature = Vec::with_capacity(13);
+    init_signature.push(value::ParamMeta {
+        name: "self".to_string(),
+        kind: ParamKind::Positional,
+        default: None,
+    });
+    for name in [
+        "width",
+        "initial_indent",
+        "subsequent_indent",
+        "expand_tabs",
+        "replace_whitespace",
+        "fix_sentence_endings",
+        "break_long_words",
+        "break_on_hyphens",
+        "drop_whitespace",
+        "tabsize",
+        "max_lines",
+        "placeholder",
+    ] {
+        init_signature.push(value::ParamMeta {
+            name: name.to_string(),
+            kind: ParamKind::Positional,
+            default: Some(NONE),
+        });
+    }
+    let init = value::native_function_new("textwrap", "_textwrapper_init", usize::MAX);
+    value::function_set_signature(init, init_signature);
+    value::function_set_full_entry(init, textwrapper_init_entry as *const () as usize);
+    values.push(init);
+    methods.push(("__init__".to_string(), init));
     let method_roots = heap::root_values(&values);
     let class = value::class_new("TextWrapper".to_string(), NONE, methods);
     let class_roots = heap::root_values(std::slice::from_ref(&class));
@@ -1001,6 +1038,21 @@ fn textwrapper_class() -> i64 {
     heap::release_roots(class_roots);
     heap::release_roots(method_roots);
     class
+}
+
+/// `TextWrapper.__init__`: stores the twelve options as instance attributes.
+extern "C" fn textwrapper_init_entry(argv: *const i64) -> i64 {
+    // SAFETY: the method binder passes `self` then the twelve option slots.
+    let instance = unsafe { *argv };
+    let options = unsafe { std::slice::from_raw_parts(argv.add(1), 12) };
+    let options = match wrapper_from_args(options, 0, "TextWrapper") {
+        Ok(options) => options,
+        Err(error) => return error,
+    };
+    let roots = heap::root_values(std::slice::from_ref(&instance));
+    store_options(instance, &options);
+    heap::release_roots(roots);
+    NONE
 }
 
 /// `TextWrapper(**kwargs)`: builds an instance of the cached class with the
@@ -1061,11 +1113,18 @@ fn textwrapper_split(args: &[i64]) -> i64 {
     )
 }
 
+/// `textwrap.TextWrapper`: the real class value, not a factory function, so
+/// `class W(textwrap.TextWrapper)` can inherit from it.
+fn textwrap_constant(name: &str) -> Option<i64> {
+    (name == "TextWrapper").then(textwrapper_class)
+}
+
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
     call_kw: Some(call_kw),
+    constant: Some(textwrap_constant),
     ..ModuleDef::EMPTY
 };
 
