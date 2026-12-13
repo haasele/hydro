@@ -1039,6 +1039,10 @@ fn bytes_io_class() -> i64 {
                 value::native_function_new("io", "BytesIO.tell", 1),
             ),
             (
+                "truncate".to_string(),
+                value::native_function_new("io", "BytesIO.truncate", 2),
+            ),
+            (
                 "close".to_string(),
                 value::native_function_new("io", "BytesIO.close", 1),
             ),
@@ -1705,6 +1709,45 @@ fn bytes_io_method(method: &str, args: &[i64]) -> i64 {
             io_seek(instance, args, length)
         }
         "tell" => io_tell(instance),
+        // `BytesIO.truncate([size])`: size defaults to the current position and
+        // only shrinks the buffer; a larger size is reported but not
+        // materialised, and the position is left untouched (like CPython).
+        "truncate" => {
+            if let Some(error) = io_open_check(instance) {
+                return error;
+            }
+            let size = match args.get(1).copied() {
+                None | Some(NONE) => io_pos(instance) as i64,
+                Some(size_value) => {
+                    if value::as_integer(size_value).is_none()
+                        && value::as_bigint(size_value).is_some()
+                    {
+                        return exc::raise_with_message(
+                            OVERFLOW_ERROR,
+                            "Python int too large to convert to C ssize_t",
+                        );
+                    }
+                    match io_size_arg(size_value) {
+                        Ok(size) => size,
+                        Err(error) => return error,
+                    }
+                }
+            };
+            if size < 0 {
+                return exc::raise_with_message(
+                    VALUE_ERROR,
+                    &format!("negative size value {size}"),
+                );
+            }
+            let size = size as usize;
+            let mut bytes: Vec<u8> =
+                value::as_bytes(io_data(instance)).unwrap_or(&[]).to_vec();
+            if size < bytes.len() {
+                bytes.truncate(size);
+                io_store(instance, IO_DATA, value::bytes_new(bytes));
+            }
+            ops::int_result(size as i64)
+        }
         "close" => io_close(instance),
         "flush" => match io_open_check(instance) {
             Some(error) => error,

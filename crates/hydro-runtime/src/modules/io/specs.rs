@@ -417,6 +417,17 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         },
     ),
     (
+        "BytesIO.truncate",
+        stdlib::FunctionSpec {
+            name: "BytesIO.truncate",
+            min_args: 1,
+            max_args: 2,
+            ret: hydro_ir::Type::Int,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
         "BytesIO.close",
         stdlib::FunctionSpec {
             name: "BytesIO.close",

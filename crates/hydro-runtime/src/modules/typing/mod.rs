@@ -2533,6 +2533,27 @@ fn is_typeddict(tp: i64) -> bool {
         || value::class_lookup(tp, "__optional_keys__").is_some()
 }
 
+/// Identity of a built-in runtime-checkable `typing.Supports*` protocol.
+///
+/// CPython defines these as `Protocol` subclasses whose single abstract method
+/// names the capability (`__int__`, `__float__`, ...). Hydro materialises them
+/// as placeholder classes, so `isinstance` recognises the cached values by name
+/// and checks the capability directly (see `builtins::instance_of`).
+pub(crate) fn supports_protocol_name(class: i64) -> Option<&'static str> {
+    let name = value::class_display_name(class)?;
+    let supported = matches!(
+        name,
+        "SupportsInt"
+            | "SupportsFloat"
+            | "SupportsIndex"
+            | "SupportsBytes"
+            | "SupportsAbs"
+            | "SupportsComplex"
+            | "SupportsRound"
+    );
+    (supported && class == placeholder_class(name)).then_some(name)
+}
+
 /// `typing.is_protocol(tp)`: a class marked `_is_protocol` (typing_extensions
 /// sets the marker explicitly) or one deriving from `Protocol`. `Protocol`
 /// itself is not a protocol.
@@ -4600,6 +4621,25 @@ fn typing_generic_base(class: i64) -> bool {
 /// Origin value of a bare `typing` parameterized alias (`List` → `list`), or
 /// `None` for a name that is not a container/ABC alias.
 fn typing_alias_origin(name: &str) -> Option<i64> {
+    // CPython serves `typing.ContextManager`/`typing.AsyncContextManager` from
+    // `typing.__getattr__` as deprecated aliases whose origin is the matching
+    // `contextlib` abstract manager. Resolve them here so both subscription
+    // (`ContextManager[int]`) and `get_origin` agree with CPython.
+    match name {
+        "ContextManager" => {
+            return crate::modules::contextlib::contextlib_class_value(
+                "contextlib",
+                "AbstractContextManager",
+            );
+        }
+        "AsyncContextManager" => {
+            return crate::modules::contextlib::contextlib_class_value(
+                "contextlib",
+                "AbstractAsyncContextManager",
+            );
+        }
+        _ => {}
+    }
     Some(match name {
         "List" => value::builtin_function_new(Builtin::List),
         "Dict" => value::builtin_function_new(Builtin::Dict),

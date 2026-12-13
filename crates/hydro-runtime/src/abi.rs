@@ -1394,6 +1394,34 @@ pub extern "C" fn hydro_global_get(
             "module global name must be a non-empty string",
         );
     };
+    // A linked module-level read is a direct global access, so it does not go
+    // through the import machinery. When the defining module's body has not
+    // run yet (the loader could only linearise a cyclic import graph
+    // approximately), run it now, exactly like CPython's import of the module
+    // the name came from. Outside module initialisation every linked body has
+    // already run, so the check is one atomic load.
+    if crate::core::globals::try_get(&module, &name).is_none() {
+        if crate::module_init::is_initializing() {
+            crate::module_init::initialize(&module);
+            if exc::pending() {
+                return crate::value::NONE;
+            }
+        }
+        // A cross-module read is the lowering of `from <module> import <name>`,
+        // whose CPython semantics is `getattr(<module>, '<name>')`: it must
+        // consult the module attribute surface, including a runtime-installed
+        // PEP 562 `__getattr__` (anyio's lazy importer). A same-module read is
+        // an ordinary global load and stays a `NameError` when unbound.
+        let same_module = exc::frame_module_at(0).as_deref() == Some(module.as_str());
+        if !same_module && crate::core::globals::lookup(&module, "__getattr__").is_some() {
+            let value = crate::modules::module_get_by_name(&module, &name);
+            if exc::pending() && exc::pending_tag() == exc::ATTRIBUTE_ERROR as i64 {
+                exc::clear();
+                return crate::core::builtins::cannot_import_name(&name, &module);
+            }
+            return value;
+        }
+    }
     crate::core::globals::get(&module, &name)
 }
 

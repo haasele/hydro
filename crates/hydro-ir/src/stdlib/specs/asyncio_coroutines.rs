@@ -10,6 +10,9 @@ use super::super::prelude::*;
 /// The runtime materialises one stable object for it.
 pub static ASYNCIO_COROUTINES: ModuleSpec = ModuleSpec {
     name: "asyncio.coroutines",
-    functions: &[],
+    functions: &[
+        f("iscoroutinefunction", 1, 1, Type::Bool),
+        f("iscoroutine", 1, 1, Type::Bool),
+    ],
     constants: &[c("_is_coroutine", Type::Any)],
 };

@@ -2594,11 +2594,15 @@ module asyncio
   fn Runner min=0 max=2 ret=Any params=["debug", "loop_factory"] dynamic_keywords=false
   fn wait_for min=2 max=2 ret=Any params=["aw", "timeout"] dynamic_keywords=false
   fn timeout min=1 max=1 ret=Any params=["delay"] dynamic_keywords=false
+  fn iscoroutinefunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn iscoroutine min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   const CancelledError ty=Any
   const coroutines ty=Any
   const events ty=Any
   const staggered ty=Any
 module asyncio.coroutines
+  fn iscoroutinefunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn iscoroutine min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   const _is_coroutine ty=Any
 module asyncio.events
   fn _set_event_loop_policy min=1 max=1 ret=None params=[] dynamic_keywords=false
@@ -6142,6 +6146,8 @@ module _asyncio
   fn Runner min=0 max=2 ret=Any params=["debug", "loop_factory"] dynamic_keywords=false
   fn wait_for min=2 max=2 ret=Any params=["aw", "timeout"] dynamic_keywords=false
   fn timeout min=1 max=1 ret=Any params=["delay"] dynamic_keywords=false
+  fn iscoroutinefunction min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn iscoroutine min=1 max=1 ret=Bool params=[] dynamic_keywords=false
   const CancelledError ty=Any
   const coroutines ty=Any
   const events ty=Any
@@ -7183,5 +7189,49 @@ module _testcapi
   const PY_SSIZE_T_MIN ty=Int
   const PY_SSIZE_T_MAX ty=Int
   const awaitType ty=Any
+module _interpqueues
+  fn create min=2 max=3 ret=Int params=[] dynamic_keywords=true
+  fn destroy min=1 max=2 ret=None params=[] dynamic_keywords=true
+  fn bind min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn get min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn put min=2 max=3 ret=None params=[] dynamic_keywords=false
+  fn list_all min=0 max=0 ret=List params=[] dynamic_keywords=false
+  fn get_count min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn get_maxsize min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn get_queue_defaults min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn is_full min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn release min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn _register_heap_types min=3 max=3 ret=None params=[] dynamic_keywords=false
+  const QueueError ty=Any
+  const QueueNotFoundError ty=Any
+module _interpreters
+  fn create min=0 max=1 ret=Any params=["reqrefs"] dynamic_keywords=false
+  fn destroy min=1 max=2 ret=None params=["restrict"] dynamic_keywords=false
+  fn exec min=2 max=3 ret=Any params=[] dynamic_keywords=true
+  fn call min=2 max=5 ret=Any params=[] dynamic_keywords=true
+  fn run_func min=2 max=5 ret=Any params=[] dynamic_keywords=true
+  fn run_string min=2 max=5 ret=Any params=[] dynamic_keywords=true
+  fn is_shareable min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn get_current min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn get_main min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn list_all min=0 max=1 ret=List params=["require_ready"] dynamic_keywords=false
+  fn whence min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn incref min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn decref min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn is_running min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn set___main___attrs min=2 max=3 ret=None params=["restrict"] dynamic_keywords=false
+  fn capture_exception min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn get_config min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn new_config min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  const InterpreterError ty=Any
+  const InterpreterNotFoundError ty=Any
+  const NotShareableError ty=Any
+  const CrossInterpreterBufferView ty=Any
+  const WHENCE_UNKNOWN ty=Int
+  const WHENCE_RUNTIME ty=Int
+  const WHENCE_LEGACY_CAPI ty=Int
+  const WHENCE_CAPI ty=Int
+  const WHENCE_XI ty=Int
+  const WHENCE_STDLIB ty=Int
 module _posixsubprocess
   fn fork_exec min=0 max=18446744073709551615 ret=Int params=[] dynamic_keywords=false

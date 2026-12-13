@@ -7756,6 +7756,14 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// time; each key is allocated immediately before `hydro_dict_set`, so no
     /// allocation can leave an untraced key behind.
     fn lower_locals_dict(&mut self) -> Result<Value, CodegenError> {
+        // In a module body CPython's `locals()` is the module namespace, not
+        // the frame's local slots. Imported bindings live in the runtime global
+        // table (they are not local variables), so `globals()` is the mapping
+        // `__init__.py` files inspect (`__locals = locals(); __locals[name]`).
+        if self.name == "<module>" || self.name.ends_with(".<module>") {
+            let module = self.materialize_str(self.module_name)?;
+            return self.lower_builtin_values(Builtin::Globals, &[module]);
+        }
         let empty_slot = self.stack_array_slot(0, "locals()")?;
         let empty_ptr = self.builder.ins().stack_addr(self.ptr_ty, empty_slot, 0);
         let zero = self.builder.ins().iconst(self.ptr_ty, 0);

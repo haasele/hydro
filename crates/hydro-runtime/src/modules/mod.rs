@@ -803,6 +803,20 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
     if let Some(value) = globals::lookup(module, name) {
         return value;
     }
+    // A linked module attribute read can reach a module whose initializer the
+    // cyclic import order has not run yet (`import click` followed by
+    // `@click.command()`). CPython imports the module before the attribute
+    // exists; run its one-time body now and retry. Outside module
+    // initialisation every linked body has already run.
+    if crate::module_init::is_initializing() {
+        crate::module_init::initialize(module);
+        if crate::exc::pending() {
+            return NONE;
+        }
+        if let Some(value) = globals::lookup(module, name) {
+            return value;
+        }
+    }
     // PEP 562: a compiled user module may install a module-level
     // `__getattr__`, which CPython calls with the missing attribute name. The
     // name is only a fallback: the globals lookup above always wins.
@@ -1508,6 +1522,14 @@ pub(crate) fn publish_module(name: &str, module: i64) {
         crate::heap::release_roots(insert_roots);
     }
     crate::heap::release_roots(module_root);
+}
+
+/// Removes `name` from the cached `sys.modules` dict.
+///
+/// Used when a module body raises: CPython's `_load` deletes the partial
+/// module so a retry starts clean.
+pub(crate) fn remove_module(name: &str) {
+    remove_namespace_entry(sys_modules(), name);
 }
 
 /// Replaces the cached `sys.modules[name]` entry with `module`.

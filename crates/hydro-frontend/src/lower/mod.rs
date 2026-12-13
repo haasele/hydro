@@ -11286,19 +11286,31 @@ impl<'a> Lowerer<'a> {
                     let fallback = self.expr(default, &mut fs);
                     self.default_if_none(argument, fallback, line, col)
                 }
-                FieldDefault::Factory(factory) => {
-                    let callee = self.expr(factory, &mut fs);
-                    let fallback = HExpr {
-                        kind: HExprKind::IndirectCall {
-                            callee: Box::new(callee),
-                            args: Vec::new(),
-                            star: None,
-                        },
-                        ty: self.infer.fresh(),
+            } else {
+                match &field.default {
+                    // A field with `init=False` and no default stays unset
+                    // until the caller assigns it.
+                    FieldDefault::Required => continue,
+                    FieldDefault::Literal(constant) => HExpr {
+                        kind: HExprKind::Const(constant.clone()),
+                        ty: Ty::Concrete(constant.ty()),
                         line,
                         col,
-                    };
-                    self.default_if_none(argument, fallback, line, col)
+                    },
+                    FieldDefault::Expr(default) => self.expr(default, &mut fs),
+                    FieldDefault::Factory(factory) => {
+                        let callee = self.expr(factory, &mut fs);
+                        HExpr {
+                            kind: HExprKind::IndirectCall {
+                                callee: Box::new(callee),
+                                args: Vec::new(),
+                                star: None,
+                            },
+                            ty: self.infer.fresh(),
+                            line,
+                            col,
+                        }
+                    }
                 }
             };
             body.push(HStmt {
@@ -32372,8 +32384,18 @@ fn collect_global_names(stmts: &[ast::Stmt], out: &mut HashSet<String>) {
                 out.insert(s.name.to_string());
             }
             ast::Stmt::If(s) => {
-                collect_global_names(&s.body, out);
-                collect_global_names(&s.orelse, out);
+                // `if TYPE_CHECKING:` never runs, so its body binds no module
+                // global; a name assigned only there must not be exported (a
+                // star import would otherwise read an unbound global and raise
+                // `NameError`). `if not TYPE_CHECKING:` is the executing path.
+                if is_type_checking(&s.test) {
+                    collect_global_names(&s.orelse, out);
+                } else if negated_type_checking(&s.test) {
+                    collect_global_names(&s.body, out);
+                } else {
+                    collect_global_names(&s.body, out);
+                    collect_global_names(&s.orelse, out);
+                }
             }
             ast::Stmt::While(s) => {
                 collect_global_names(&s.body, out);
@@ -32502,8 +32524,14 @@ pub(crate) fn collect_source_bound_names(
                 collect_source_bound_names(&s.orelse, out, include_augassign);
             }
             ast::Stmt::If(s) => {
-                collect_source_bound_names(&s.body, out, include_augassign);
-                collect_source_bound_names(&s.orelse, out, include_augassign);
+                if is_type_checking(&s.test) {
+                    collect_source_bound_names(&s.orelse, out, include_augassign);
+                } else if negated_type_checking(&s.test) {
+                    collect_source_bound_names(&s.body, out, include_augassign);
+                } else {
+                    collect_source_bound_names(&s.body, out, include_augassign);
+                    collect_source_bound_names(&s.orelse, out, include_augassign);
+                }
             }
             ast::Stmt::With(s) => {
                 for item in &s.items {
@@ -33499,8 +33527,14 @@ fn collect_declared_globals(stmts: &[ast::Stmt], out: &mut HashSet<String>) {
                 }
             }
             ast::Stmt::If(s) => {
-                collect_declared_globals(&s.body, out);
-                collect_declared_globals(&s.orelse, out);
+                if is_type_checking(&s.test) {
+                    collect_declared_globals(&s.orelse, out);
+                } else if negated_type_checking(&s.test) {
+                    collect_declared_globals(&s.body, out);
+                } else {
+                    collect_declared_globals(&s.body, out);
+                    collect_declared_globals(&s.orelse, out);
+                }
             }
             ast::Stmt::Try(s) => {
                 collect_declared_globals(&s.body, out);
@@ -34026,8 +34060,21 @@ fn collect_names(
                 collect_names(&s.orelse, out, include_defs, include_bindings);
             }
             ast::Stmt::If(s) => {
-                collect_names(&s.body, out, include_defs, include_bindings);
-                collect_names(&s.orelse, out, include_defs, include_bindings);
+                // At module scope (`include_defs == false`) a `TYPE_CHECKING`
+                // body never executes, so its assignments must not reserve a
+                // module-local slot: a function that reads such a name (an
+                // `enum.global_enum` member injected into the namespace) then
+                // falls back to the dynamic global table. Inside a function the
+                // symbol table is syntactic, so `if TYPE_CHECKING:` still
+                // binds locals exactly like CPython.
+                if !include_defs && is_type_checking(&s.test) {
+                    collect_names(&s.orelse, out, include_defs, include_bindings);
+                } else if !include_defs && negated_type_checking(&s.test) {
+                    collect_names(&s.body, out, include_defs, include_bindings);
+                } else {
+                    collect_names(&s.body, out, include_defs, include_bindings);
+                    collect_names(&s.orelse, out, include_defs, include_bindings);
+                }
             }
             ast::Stmt::Try(s) => {
                 collect_names(&s.body, out, include_defs, include_bindings);
@@ -34702,7 +34749,10 @@ fn unit_reads_runtime_namespace(stmts: &[ast::Stmt]) -> bool {
     loads.iter().any(|name| {
         matches!(
             name.as_str(),
-            "globals" | "vars" | "builtins" | "__builtins__"
+            // At module scope `locals()` is the module namespace, so importing
+            // bindings must be mirrored like `globals()` makes them (httpcore's
+            // `__locals = locals(); __locals[name]` export loop).
+            "globals" | "locals" | "vars" | "builtins" | "__builtins__"
         )
     })
 }
@@ -34894,7 +34944,10 @@ fn function_defaults_use_dynamic_globals(
 }
 
 fn is_dynamic_globals_name(name: &str) -> bool {
-    name == "globals" || name == "vars"
+    // At module scope `locals()` is the module namespace, so a module that
+    // reads it exposes every module-level binding (including imports) through
+    // `__dict__`; those bindings must be mirrored.
+    name == "globals" || name == "locals" || name == "vars"
 }
 
 /// Whether a class decorator is CPython's `enum.global_enum` (spelled bare or

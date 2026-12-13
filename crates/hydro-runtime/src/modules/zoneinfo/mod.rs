@@ -18,7 +18,7 @@
 //! `reset_tzpath()` replaces it.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use hydro_ir::MethodKind;
@@ -134,6 +134,10 @@ struct Tzif {
     types: Vec<LocalTimeType>,
     /// First standard-time type, used for the DST adjustment.
     standard: i32,
+    /// The POSIX TZ rule from the footer, which governs instants after the
+    /// last explicit transition. Slim `tzdata` files stop listing transitions
+    /// in 1996 and rely on this rule for later dates.
+    rule: Option<TzRule>,
 }
 
 static UTC_TYPE: LocalTimeType = LocalTimeType {
@@ -142,14 +146,141 @@ static UTC_TYPE: LocalTimeType = LocalTimeType {
     abbr: String::new(),
 };
 
+/// A POSIX TZ footer rule (`CET-1CEST,M3.5.0,M10.5.0/3`).
+#[derive(Debug)]
+struct TzRule {
+    std_abbr: String,
+    std_offset: i32,
+    /// Destination abbreviation and offset; `None` for a static zone.
+    dst: Option<(String, i32)>,
+    start: Option<TzDateRule>,
+    end: Option<TzDateRule>,
+}
+
+/// A POSIX transition date (`Mm.w.d`, `Jn` or `n`), with its local time.
+#[derive(Debug)]
+enum TzDateRule {
+    /// Julian day 1..365, never counting February 29.
+    JulianDay { day: u32, time: i32 },
+    /// Zero-based day 0..365 (February 29 counts in leap years).
+    Day { day: u32, time: i32 },
+    /// `w`-th `weekday` (0 = Sunday) of `month`.
+    MonthWeekDay {
+        month: u32,
+        week: u32,
+        weekday: u32,
+        time: i32,
+    },
+}
+
+impl TzDateRule {
+    /// Epoch seconds of the rule's local wall time in `year`.
+    fn year_to_epoch(&self, year: i64) -> i64 {
+        match self {
+            TzDateRule::JulianDay { day, time } => {
+                let offset = if *day >= 59 && is_leap_year(year) {
+                    i64::from(*day) + 1
+                } else {
+                    i64::from(*day)
+                };
+                (days_from_civil(year, 1, 1) + offset) * 86_400 + i64::from(*time)
+            }
+            TzDateRule::Day { day, time } => {
+                (days_from_civil(year, 1, 1) + i64::from(*day)) * 86_400 + i64::from(*time)
+            }
+            TzDateRule::MonthWeekDay {
+                month,
+                week,
+                weekday,
+                time,
+            } => {
+                let first = days_from_civil(year, i64::from(*month), 1);
+                let posix_first = (first + 3).rem_euclid(7);
+                let posix_first = (posix_first + 1) % 7;
+                let mut month_day =
+                    (i64::from(*weekday) - posix_first).rem_euclid(7) + 1 + i64::from(*week - 1) * 7;
+                let days = i64::from(days_in_month(year, *month));
+                if month_day > days {
+                    month_day -= 7;
+                }
+                days_from_civil(year, i64::from(*month), month_day) * 86_400 + i64::from(*time)
+            }
+        }
+    }
+}
+
+impl TzRule {
+    /// The local time type in effect at UTC `timestamp`.
+    fn type_at(&self, timestamp: i64) -> LocalTimeType {
+        let Some((dst_abbr, dst_offset)) = &self.dst else {
+            return LocalTimeType {
+                offset: self.std_offset,
+                isdst: false,
+                abbr: self.std_abbr.clone(),
+            };
+        };
+        let (Some(start), Some(end)) = (&self.start, &self.end) else {
+            return LocalTimeType {
+                offset: self.std_offset,
+                isdst: false,
+                abbr: self.std_abbr.clone(),
+            };
+        };
+        let (year, _, _) = civil_from_days(timestamp.div_euclid(86_400));
+        let start_utc = start.year_to_epoch(year) - i64::from(self.std_offset);
+        let end_utc = end.year_to_epoch(year) - i64::from(*dst_offset);
+        let isdst = if start_utc < end_utc {
+            start_utc <= timestamp && timestamp < end_utc
+        } else {
+            !(end_utc <= timestamp && timestamp < start_utc)
+        };
+        if isdst {
+            LocalTimeType {
+                offset: *dst_offset,
+                isdst: true,
+                abbr: dst_abbr.clone(),
+            }
+        } else {
+            LocalTimeType {
+                offset: self.std_offset,
+                isdst: false,
+                abbr: self.std_abbr.clone(),
+            }
+        }
+    }
+}
+
+fn is_leap_year(year: i64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
 impl Tzif {
-    fn type_at(&self, timestamp: i64) -> &LocalTimeType {
+    fn type_at(&self, timestamp: i64) -> LocalTimeType {
+        // A footer rule governs every instant after the last listed
+        // transition; the explicit table still wins before it (and carries
+        // the historical LMT/PMT history).
+        if let Some(rule) = &self.rule {
+            match self.transitions.last() {
+                Some(&last) if timestamp <= last => {}
+                _ => return rule.type_at(timestamp),
+            }
+        }
         if self.transitions.is_empty() || self.types.is_empty() {
-            return self.types.first().unwrap_or(&UTC_TYPE);
+            return self.types.first().cloned().unwrap_or_else(|| UTC_TYPE.clone());
         }
         let position = match self.transitions.binary_search(&timestamp) {
             Ok(index) => index,
-            Err(0) => return &self.types[0],
+            Err(0) => return self.types.first().cloned().unwrap_or_else(|| UTC_TYPE.clone()),
             Err(index) => index - 1,
         };
         let index = self
@@ -158,7 +289,11 @@ impl Tzif {
             .copied()
             .map(usize::from)
             .unwrap_or(0);
-        self.types.get(index).unwrap_or(&self.types[0])
+        self.types
+            .get(index)
+            .or_else(|| self.types.first())
+            .cloned()
+            .unwrap_or_else(|| UTC_TYPE.clone())
     }
 
     /// Offset chosen for a *local* wall time (two fixed-point passes).
@@ -288,10 +423,12 @@ fn parse_block(data: &[u8], offset: usize, header: &Header, time_size: usize) ->
         indices,
         standard: standard.unwrap_or_else(|| types.first().map(|kind| kind.offset).unwrap_or(0)),
         types,
+        rule: None,
     })
 }
 
-/// Parses a TZif v1/v2/v3 file, preferring the 64-bit block.
+/// Parses a TZif v1/v2/v3 file, preferring the 64-bit block and attaching the
+/// POSIX rule from the v2+ footer.
 fn parse_tzif(data: &[u8]) -> Option<Tzif> {
     let header = parse_header(data, 0)?;
     let v1_size = block_size(&header, 4);
@@ -299,11 +436,185 @@ fn parse_tzif(data: &[u8]) -> Option<Tzif> {
     if header.version >= b'2' {
         let second = parse_header(data, v1_end)?;
         let block = v1_end.checked_add(44)?;
-        if let Some(zone) = parse_block(data, block, &second, 8) {
-            return Some(zone);
+        let mut zone = parse_block(data, block, &second, 8)?;
+        let footer = block.checked_add(block_size(&second, 8))?;
+        if let Some(rest) = data.get(footer..) {
+            zone.rule = parse_tz_footer(rest);
         }
+        return Some(zone);
     }
     parse_block(data, 44, &header, 4)
+}
+
+/// Parses the newline-delimited POSIX TZ string after a TZif v2+ data block.
+fn parse_tz_footer(data: &[u8]) -> Option<TzRule> {
+    let text = std::str::from_utf8(data).ok()?;
+    let text = text.trim_matches(|ch: char| ch == '\n' || ch == '\r');
+    if text.is_empty() {
+        return None;
+    }
+    let (offset_part, rules_part) = match text.split_once(',') {
+        Some((offset, rules)) => (offset, Some(rules)),
+        None => (text, None),
+    };
+    let (std_abbr, std_offset, rest) = parse_tz_name_offset(offset_part)?;
+    if rest.is_empty() {
+        // A static zone: no DST and no transition rule.
+        return rules_part.is_none().then_some(TzRule {
+            std_abbr,
+            std_offset,
+            dst: None,
+            start: None,
+            end: None,
+        });
+    }
+    let (dst_abbr, dst_offset, rest) = parse_tz_dst(rest)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let dst_offset = dst_offset.unwrap_or(std_offset.saturating_add(3600));
+    let (start, end) = rules_part?.split_once(',')?;
+    Some(TzRule {
+        std_abbr,
+        std_offset,
+        dst: Some((dst_abbr, dst_offset)),
+        start: Some(parse_tz_date_rule(start)?),
+        end: Some(parse_tz_date_rule(end)?),
+    })
+}
+
+/// Reads `NAME[+-]hh[:mm[:ss]]` and returns the name, the UTC offset and the
+/// unconsumed tail. POSIX offsets are negated unless written with `-`.
+fn parse_tz_name_offset(text: &str) -> Option<(String, i32, &str)> {
+    let (name, rest) = parse_tz_name(text)?;
+    let (value, negative, rest) = parse_hms(rest)?;
+    let offset = if negative { value } else { -value };
+    Some((name, offset as i32, rest))
+}
+
+/// Reads an optional `NAME[offset]` DST specification.
+fn parse_tz_dst(text: &str) -> Option<(String, Option<i32>, &str)> {
+    let (name, rest) = parse_tz_name(text)?;
+    match parse_hms(rest) {
+        Some((value, negative, rest)) => {
+            let offset = if negative { value } else { -value };
+            Some((name, Some(offset as i32), rest))
+        }
+        None => Some((name, None, rest)),
+    }
+}
+
+fn parse_tz_name(text: &str) -> Option<(String, &str)> {
+    if let Some(rest) = text.strip_prefix('<') {
+        let (name, rest) = rest.split_once('>')?;
+        return (!name.is_empty()).then(|| (name.to_string(), rest));
+    }
+    let end = text
+        .find(|ch: char| !ch.is_ascii_alphabetic())
+        .unwrap_or(text.len());
+    (end > 0).then(|| (text[..end].to_string(), &text[end..]))
+}
+
+/// Reads a signed duration `[+-]hh[:mm[:ss]]`, returning its absolute seconds,
+/// whether the sign was negative, and the tail.
+fn parse_hms(text: &str) -> Option<(i64, bool, &str)> {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut negative = false;
+    if let Some(&sign) = bytes.first() {
+        if sign == b'+' || sign == b'-' {
+            negative = sign == b'-';
+            index = 1;
+        }
+    }
+    let hours_start = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index == hours_start {
+        return None;
+    }
+    let hours: i64 = text[hours_start..index].parse().ok()?;
+    let mut minutes = 0i64;
+    let mut seconds = 0i64;
+    if bytes.get(index) == Some(&b':') {
+        index += 1;
+        let start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == start {
+            return None;
+        }
+        minutes = text[start..index].parse().ok()?;
+        if bytes.get(index) == Some(&b':') {
+            index += 1;
+            let start = index;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+            if index == start {
+                return None;
+            }
+            seconds = text[start..index].parse().ok()?;
+        }
+    }
+    Some((hours * 3600 + minutes * 60 + seconds, negative, &text[index..]))
+}
+
+fn parse_tz_date_rule(text: &str) -> Option<TzDateRule> {
+    let (date, time) = match text.split_once('/') {
+        Some((date, time)) => {
+            let (value, negative, rest) = parse_hms(time)?;
+            if !rest.is_empty() {
+                return None;
+            }
+            (date, if negative { -value } else { value } as i32)
+        }
+        None => (text, 2 * 3600),
+    };
+    if let Some(rest) = date.strip_prefix('M') {
+        let mut parts = rest.split('.');
+        let month: u32 = parts.next()?.parse().ok()?;
+        let week: u32 = parts.next()?.parse().ok()?;
+        let weekday: u32 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=5).contains(&week) {
+            return None;
+        }
+        return Some(TzDateRule::MonthWeekDay {
+            month,
+            week,
+            weekday,
+            time,
+        });
+    }
+    if let Some(rest) = date.strip_prefix('J') {
+        return Some(TzDateRule::JulianDay {
+            day: rest.parse().ok()?,
+            time,
+        });
+    }
+    Some(TzDateRule::Day {
+        day: date.parse().ok()?,
+        time,
+    })
+}
+
+/// The `tzdata` package's `zoneinfo` directory, located through the module
+/// search path.
+///
+/// CPython's `zoneinfo` falls back to the `tzdata` wheel when no `TZPATH`
+/// entry holds the key (the documented way to get zones on systems without a
+/// zone database). Search the same roots the importer uses so an installed
+/// package is found in site-packages.
+fn tzdata_zone_root() -> Option<PathBuf> {
+    for root in crate::modules::search_path() {
+        let candidate = Path::new(&root).join("tzdata").join("zoneinfo");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Reads and parses one zone file.
@@ -325,6 +636,15 @@ fn load_zone(key: &str) -> Result<Arc<Tzif>, ()> {
         let zone = Arc::new(zone);
         zone_cache().insert(key.to_string(), Arc::clone(&zone));
         return Ok(zone);
+    }
+    if let Some(root) = tzdata_zone_root() {
+        if let Ok(data) = std::fs::read(root.join(key)) {
+            if let Some(zone) = parse_tzif(&data) {
+                let zone = Arc::new(zone);
+                zone_cache().insert(key.to_string(), Arc::clone(&zone));
+                return Ok(zone);
+            }
+        }
     }
     Err(())
 }
@@ -611,11 +931,31 @@ fn zone_str(args: &[i64]) -> i64 {
 // Module functions
 // -------------------------------------------------------------------------
 
-/// `available_timezones()`: zone keys present under `TZPATH`.
+/// `available_timezones()`: zone keys present under `TZPATH` plus the
+/// `tzdata` package.
 fn available_timezones(_args: &[i64]) -> i64 {
     let mut names = Vec::new();
     for root in tzpath() {
         collect_zones(Path::new(&root), Path::new(&root), 0, &mut names);
+    }
+    if let Some(root) = tzdata_zone_root() {
+        // The wheel ships a pre-assembled `zones` list next to `zoneinfo/`;
+        // prefer it, and walk the tree when it is absent.
+        let zones = root.parent().map(|parent| parent.join("zones"));
+        let mut listed = false;
+        if let Some(zones) = zones {
+            if let Ok(contents) = std::fs::read_to_string(&zones) {
+                for key in contents.lines().map(str::trim) {
+                    if !key.is_empty() && valid_key(key) {
+                        names.push(key.to_string());
+                        listed = true;
+                    }
+                }
+            }
+        }
+        if !listed {
+            collect_zones(&root, &root, 0, &mut names);
+        }
     }
     names.sort();
     names.dedup();

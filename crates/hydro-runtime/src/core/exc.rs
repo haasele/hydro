@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use crate::value::{self, NONE};
 use hydro_ir::MethodKind;
@@ -466,13 +466,14 @@ pub(crate) fn tag_is_subclass(tag: u32, ancestor: u32) -> bool {
 /// The class is an ordinary `KIND_CLASS` object whose base is the class of the
 /// tag's parent in [`parents`], so `Class.__name__`, inheritance,
 /// `issubclass` and instantiation work like any class the user defines. The
-/// cache is thread-local and the created class is registered as a collector
-/// root (the cache itself is Rust-side state the stack scan cannot see).
-/// [`init`] clears the cache before a new program run frees the heap.
+/// cache is process-wide (see [`CLASS_CACHE`]) and the created class is
+/// registered as a global collector root (the cache itself is Rust-side state
+/// the stack scan cannot see). [`init`] clears the cache before a new program
+/// run frees the heap.
 ///
 /// An unknown tag reports `RuntimeError` and returns `None`.
 pub(crate) fn exception_class(tag: u32) -> i64 {
-    if let Some(class) = CLASS_CACHE.with(|cache| cache.borrow().get(&tag).copied()) {
+    if let Some(class) = lock_class_cache().get(&tag).copied() {
         return class;
     }
     if !known_tag(tag) {
@@ -559,9 +560,15 @@ pub(crate) fn exception_class(tag: u32) -> i64 {
         }
     }
     // The cache is invisible to the conservative stack scan, so the class must
-    // be an explicit root while it lives in the heap.
-    crate::heap::add_thread_root(class);
-    CLASS_CACHE.with(|cache| cache.borrow_mut().insert(tag, class));
+    // be an explicit process-wide root while it lives in the heap. A racing
+    // builder may have published the same tag first; return that object so
+    // every thread observes one class per tag.
+    let mut cache = lock_class_cache();
+    if let Some(existing) = cache.get(&tag) {
+        return *existing;
+    }
+    crate::heap::add_global_root(class);
+    cache.insert(tag, class);
     class
 }
 
@@ -571,13 +578,10 @@ pub(crate) fn exception_class(tag: u32) -> i64 {
 /// `type(ValueError('x')) is ValueError` relies on both paths resolving to
 /// the cached class for the same tag.
 pub(crate) fn exception_tag_of_class(class: i64) -> Option<u32> {
-    CLASS_CACHE.with(|cache| {
-        cache
-            .borrow()
-            .iter()
-            .find(|(_, cached)| **cached == class)
-            .map(|(tag, _)| *tag)
-    })
+    lock_class_cache()
+        .iter()
+        .find(|(_, cached)| **cached == class)
+        .map(|(tag, _)| *tag)
 }
 
 /// CPython 3.14 built-in exception classes that have no `ExcKind` tag in the
@@ -1672,11 +1676,24 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
-    /// Native class objects exposed as first-class exception values, keyed by
-    /// exception tag. The cached values live in the heap and are registered as
-    /// thread roots; [`init`] drops the cache before the heap is freed so a
-    /// later program run cannot observe a dangling class pointer.
-    static CLASS_CACHE: RefCell<HashMap<u32, i64>> = RefCell::new(HashMap::new());
+}
+
+/// Native class objects exposed as first-class exception values, keyed by
+/// exception tag.
+///
+/// The cache is process-wide, like the shared heap it points into: a worker
+/// thread must observe the same class object for a tag as the thread that
+/// defined a user exception subclass (`MyErr.__mro__` must contain *the*
+/// `RuntimeError`, not a per-thread duplicate). Entries are registered as
+/// global roots so they outlive the thread that created them; [`init`] drops
+/// the cache before the heap is freed.
+static CLASS_CACHE: LazyLock<Mutex<HashMap<u32, i64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lock_class_cache() -> MutexGuard<'static, HashMap<u32, i64>> {
+    CLASS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn with_frames<R>(f: impl FnOnce(&mut Vec<Activation>) -> R) -> R {
@@ -3284,7 +3301,7 @@ pub(crate) fn init() {
     // The cached class objects belong to the heap that `hydro_runtime_init`
     // frees right after this call; dropping the cache prevents a later run
     // from handing out a dangling pointer.
-    CLASS_CACHE.with(|cache| cache.borrow_mut().clear());
+    lock_class_cache().clear();
     // Sessions and notes hold values (and permanent thread roots) from the
     // heap that is about to be freed.
     STAR_SESSIONS.with(|sessions| sessions.borrow_mut().clear());

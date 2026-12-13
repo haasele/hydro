@@ -14,7 +14,7 @@ use super::super::prelude::*;
 /// `set_event_loop`/`get_event_loop`/`get_running_loop` manage the current and
 /// running loop handles. Unsupported APIs surface as `AttributeError` from the
 /// runtime.
-pub(crate) static ASYNCIO_FUNCTIONS: [FunctionSpec; 13] = [
+pub(crate) static ASYNCIO_FUNCTIONS: [FunctionSpec; 15] = [
         f("run", 1, 1, Type::Any),
         f("sleep", 1, 1, Type::None),
         f("gather", 0, usize::MAX, Type::List),
@@ -36,6 +36,10 @@ pub(crate) static ASYNCIO_FUNCTIONS: [FunctionSpec; 13] = [
         // `wait_for(aw, timeout)` and `timeout(delay)`.
         kw("wait_for", 2, 2, Type::Any, &["aw", "timeout"]),
         kw("timeout", 1, 1, Type::Any, &["delay"]),
+        // Deprecated coroutine predicates re-exported from
+        // `asyncio.coroutines`; they also honour the `_is_coroutine` marker.
+        f("iscoroutinefunction", 1, 1, Type::Bool),
+        f("iscoroutine", 1, 1, Type::Bool),
 ];
 
 pub(crate) static ASYNCIO_CONSTANTS: [ConstantSpec; 4] = [

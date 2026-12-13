@@ -715,6 +715,17 @@ extern "C" fn pathlike_class_getitem_entry(argv: *const i64) -> i64 {
     args[0]
 }
 
+/// `os.PathLike.register(subclass)`: returns the registered class, like
+/// `ABCMeta.register` (membership is structural through `__fspath__`).
+extern "C" fn pathlike_register_entry(argv: *const i64) -> i64 {
+    if argv.is_null() {
+        return NONE;
+    }
+    // SAFETY: the class hook is invoked with its checked arity (owner, class).
+    let args = unsafe { std::slice::from_raw_parts(argv, 2) };
+    args[1]
+}
+
 /// Shared implementation of the two operand helpers. `full_message` selects
 /// CPython's `os.PathLike` wording; the compatibility spelling is used by the
 /// functions that historically reported `"<name>() argument must be a path
@@ -7844,6 +7855,9 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
         "P_NOWAITO" => encode_int(3),
         // `os.times_result`: the class of the value returned by `os.times()`.
         "times_result" => times_result_class(),
+        // `os.stat_result`: the struct-sequence class of `os.stat()`'s result
+        // (`pathlib._os` probes `os.stat_result.st_flags` at import time).
+        "stat_result" => structseq_class(&STAT_RESULT_LAYOUT),
         // `os.environb`: the raw-bytes environment mapping.
         "environb" => environb_dict(),
         // `os.PathLike` is the abstract base of path objects (see
