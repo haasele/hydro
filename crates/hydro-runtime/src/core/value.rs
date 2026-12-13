@@ -12928,6 +12928,18 @@ pub(crate) fn function_code_value(function: i64) -> i64 {
     code
 }
 
+/// `co_flags` of the function's already-materialised `__code__`, or `None` when
+/// no code object has been installed yet.
+///
+/// Unlike [`function_code_value`] this never allocates, so callers on the call
+/// path (fiber creation asking whether `types.coroutine` marked the function)
+/// can consult the flags without materialising a code object per call.
+pub(crate) fn function_materialised_code_flags(function: i64) -> Option<u32> {
+    let func = as_function(function)?;
+    let code = func.metadata.lock().code?;
+    as_code(code).map(|state| state.flags)
+}
+
 /// Installs an assigned `function.__code__` value.
 ///
 /// The code object's recorded source body (see [`CodeBodySnapshot`]) becomes

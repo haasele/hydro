@@ -8,6 +8,8 @@
 //! returning exact fractions, which covers the official `test_numeric_tower`
 //! and `test_compare` requirements.
 
+use std::cmp::Ordering;
+
 use num_bigint::{BigInt, Sign};
 
 use crate::container;
@@ -51,6 +53,9 @@ const MOD: &str = "Fraction.__mod__";
 const RMOD: &str = "Fraction.__rmod__";
 const POW: &str = "Fraction.__pow__";
 const RPOW: &str = "Fraction.__rpow__";
+const DIVMOD: &str = "Fraction.__divmod__";
+const RDIVMOD: &str = "Fraction.__rdivmod__";
+const ROUND: &str = "Fraction.__round__";
 const NUMERATOR: &str = "Fraction.numerator";
 const DENOMINATOR: &str = "Fraction.denominator";
 const FROM_FLOAT: &str = "Fraction.from_float";
@@ -175,6 +180,9 @@ fn fraction_class() -> i64 {
         ("__rmod__".to_string(), native(RMOD, 2), hydro_ir::MethodKind::Normal),
         ("__pow__".to_string(), native(POW, 2), hydro_ir::MethodKind::Normal),
         ("__rpow__".to_string(), native(RPOW, 2), hydro_ir::MethodKind::Normal),
+        ("__divmod__".to_string(), native(DIVMOD, 2), hydro_ir::MethodKind::Normal),
+        ("__rdivmod__".to_string(), native(RDIVMOD, 2), hydro_ir::MethodKind::Normal),
+        ("__round__".to_string(), native(ROUND, 2), hydro_ir::MethodKind::Normal),
         (
             "from_float".to_string(),
             native(FROM_FLOAT, 2),
@@ -808,6 +816,114 @@ fn ratio_floor_div(a: &Ratio, b: &Ratio) -> Result<BigInt, i64> {
     Ok(quotient)
 }
 
+/// `divmod(a, b)` for two normalized rationals: the integer floor quotient and
+/// the exact remainder (`a - b * q`).
+fn ratio_divmod(a: &Ratio, b: &Ratio) -> Result<(BigInt, Ratio), i64> {
+    let quotient = ratio_floor_div(a, b)?;
+    let product = ratio_mul(b, &Ratio::from_integer(quotient.clone()))?;
+    let remainder = ratio_sub(a, &product)?;
+    Ok((quotient, remainder))
+}
+
+/// `Fraction.__divmod__(self, other)` / `__rdivmod__`, returning `(int,
+/// Fraction)` exactly like CPython's pure-Python implementation.
+fn ratio_divmod_call(args: &[i64], reversed: bool) -> i64 {
+    let Some(self_ratio) = args.first().copied().and_then(read_ratio) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let Some(other) = args.get(1).copied().and_then(ratio_operand) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let (a, b) = if reversed {
+        (&other, &self_ratio)
+    } else {
+        (&self_ratio, &other)
+    };
+    let (quotient, remainder) = match ratio_divmod(a, b) {
+        Ok(pair) => pair,
+        Err(err) => return err,
+    };
+    let quotient = encode(quotient);
+    let remainder = build(remainder);
+    let roots = crate::heap::root_values(&[quotient, remainder]);
+    let tuple = value::tuple_new(vec![quotient, remainder]);
+    crate::heap::release_roots(roots);
+    tuple
+}
+
+/// `round(num / den)` with CPython's half-to-even rule, for `den > 0`.
+fn ratio_round_half_even(ratio: &Ratio) -> BigInt {
+    let (mut quotient, mut remainder) = (&ratio.num / &ratio.den, &ratio.num % &ratio.den);
+    if remainder.sign() == Sign::Minus {
+        quotient -= 1;
+        remainder += &ratio.den;
+    }
+    match (&remainder * 2i32).cmp(&ratio.den) {
+        Ordering::Greater => quotient + 1,
+        Ordering::Less => quotient,
+        // Exact tie: round to the even neighbour.
+        Ordering::Equal => {
+            if (&quotient % 2i32).sign() == Sign::NoSign {
+                quotient
+            } else {
+                quotient + 1
+            }
+        }
+    }
+}
+
+/// `Fraction.__round__(self, ndigits=None)`.
+///
+/// Without `ndigits` the result is an `int`; with `ndigits` it is a `Fraction`
+/// rounded half-to-even to that many decimal places, matching CPython's
+/// pure-Python implementation.
+fn fraction_round(args: &[i64]) -> i64 {
+    let Some(ratio) = args.first().copied().and_then(read_ratio) else {
+        return type_error("Fraction.__round__ called on a non-Fraction".to_string());
+    };
+    let ndigits = args.get(1).copied().unwrap_or(NONE);
+    if ndigits == NONE {
+        return encode(ratio_round_half_even(&ratio));
+    }
+    let Some(n) = value::as_integer(ndigits) else {
+        return type_error(format!(
+            "'{}' object cannot be interpreted as an integer",
+            value::type_name_of(ndigits)
+        ));
+    };
+    let magnitude = n.unsigned_abs();
+    if magnitude > 100_000 {
+        // Rounding to that many places either leaves the value untouched
+        // (`n > 0`) or collapses it to zero (`n < 0`).
+        let result = if n >= 0 {
+            ratio
+        } else {
+            Ratio::from_integer(BigInt::from(0))
+        };
+        return build(result);
+    }
+    let shift = BigInt::from(10).pow(magnitude as u32);
+    let scaled = if n >= 0 {
+        Ratio::new(&ratio.num * &shift, ratio.den.clone())
+    } else {
+        Ratio::new(ratio.num.clone(), &ratio.den * &shift)
+    };
+    let scaled = match scaled {
+        Ok(scaled) => scaled,
+        Err(err) => return err,
+    };
+    let rounded = ratio_round_half_even(&scaled);
+    let result = if n >= 0 {
+        Ratio::new(rounded, shift)
+    } else {
+        Ratio::new(rounded * shift, BigInt::from(1))
+    };
+    match result {
+        Ok(result) => build(result),
+        Err(err) => err,
+    }
+}
+
 fn ratio_binary(args: &[i64], op: char, reversed: bool) -> i64 {
     let Some(left) = args.first().copied().and_then(read_ratio) else {
         return value::NOT_IMPLEMENTED;
@@ -914,6 +1030,9 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         RMOD => ratio_binary(args, '%', true),
         POW => ratio_pow(args, false),
         RPOW => ratio_pow(args, true),
+        DIVMOD => ratio_divmod_call(args, false),
+        RDIVMOD => ratio_divmod_call(args, true),
+        ROUND => fraction_round(args),
         NUMERATOR => numerator(args),
         DENOMINATOR => denominator(args),
         FROM_FLOAT => from_float(args),
@@ -964,6 +1083,9 @@ static SPECS: &[(&str, hydro_ir::stdlib::FunctionSpec)] = &[
     (RMOD, spec(RMOD, 2, 2)),
     (POW, spec(POW, 2, 2)),
     (RPOW, spec(RPOW, 2, 2)),
+    (DIVMOD, spec(DIVMOD, 2, 2)),
+    (RDIVMOD, spec(RDIVMOD, 2, 2)),
+    (ROUND, spec(ROUND, 1, 2)),
     (NUMERATOR, spec(NUMERATOR, 1, 1)),
     (DENOMINATOR, spec(DENOMINATOR, 1, 1)),
     (FROM_FLOAT, spec(FROM_FLOAT, 2, 2)),

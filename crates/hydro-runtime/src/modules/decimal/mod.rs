@@ -74,6 +74,7 @@ const IS_INFINITE: &str = "_decimal_is_infinite";
 const IS_ZERO: &str = "_decimal_is_zero";
 const IS_SIGNED: &str = "_decimal_is_signed";
 const TO_INTEGRAL: &str = "_decimal_to_integral_value";
+const ROUND: &str = "_decimal_round";
 const FLOAT: &str = "_decimal_float";
 const FROM_FLOAT: &str = "_decimal_from_float";
 const HASH: &str = "_decimal_hash";
@@ -778,6 +779,11 @@ fn decimal_class() -> i64 {
         (
             "to_integral_value".to_string(),
             native(TO_INTEGRAL, 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "__round__".to_string(),
+            native(ROUND, 2),
             hydro_ir::MethodKind::Normal,
         ),
         (
@@ -1935,6 +1941,90 @@ fn to_integral(args: &[i64]) -> i64 {
     dec_instance(&Dec::from_bigint(result, 0))
 }
 
+/// Rounds `value` to `target_exp` with CPython's half-to-even rule and returns
+/// the signed coefficient (the caller pairs it with `target_exp`).
+fn rounded_coefficient(value: &Dec, target_exp: i32) -> Result<BigInt, i64> {
+    let shift = i64::from(value.exp) - i64::from(target_exp);
+    let mut coefficient = if shift >= 0 {
+        if shift > MAX_SCALE {
+            return Err(exc::raise_with_message(
+                OVERFLOW_ERROR,
+                "exponent is too large",
+            ));
+        }
+        value.magnitude() * pow10(shift as u32)
+    } else {
+        let scale = -shift;
+        if scale > MAX_SCALE {
+            return Err(exc::raise_with_message(
+                OVERFLOW_ERROR,
+                "exponent is too large",
+            ));
+        }
+        let divisor = pow10(scale as u32);
+        let magnitude = value.magnitude();
+        let quotient = &magnitude / &divisor;
+        let remainder = &magnitude % &divisor;
+        let increment = should_increment(
+            &quotient,
+            &remainder,
+            &divisor,
+            value.sign,
+            Rounding::HalfEven,
+            false,
+        );
+        if increment {
+            quotient + 1
+        } else {
+            quotient
+        }
+    };
+    if value.sign {
+        coefficient = -coefficient;
+    }
+    Ok(coefficient)
+}
+
+/// `Decimal.__round__(self, ndigits=None)`: an `int` when `ndigits` is absent,
+/// otherwise a `Decimal` rounded half-to-even to that many places.
+fn decimal_round(args: &[i64]) -> i64 {
+    let value = match read_dec(args[0]) {
+        Ok(dec) => dec,
+        Err(error) => return error,
+    };
+    let ndigits = args.get(1).copied().unwrap_or(NONE);
+    if !value.is_finite() {
+        // Rounding a non-finite Decimal yields the same value.
+        return dec_instance(&value);
+    }
+    if ndigits == NONE {
+        return match rounded_coefficient(&value, 0) {
+            Ok(coefficient) => value::bigint_new(coefficient),
+            Err(error) => error,
+        };
+    }
+    let Some(n) = value::as_integer(ndigits) else {
+        return type_error(&format!(
+            "'{}' object cannot be interpreted as an integer",
+            value::type_name_of(ndigits)
+        ));
+    };
+    if n.unsigned_abs() > MAX_SCALE as u64 {
+        // Rounding to that many places leaves a positive-`n` value untouched
+        // and collapses a negative-`n` value to zero.
+        return if n >= 0 {
+            dec_instance(&value)
+        } else {
+            dec_instance(&Dec::from_int(0))
+        };
+    }
+    let target_exp = (-n) as i32;
+    match rounded_coefficient(&value, target_exp) {
+        Ok(coefficient) => dec_instance(&Dec::from_bigint(coefficient, target_exp)),
+        Err(error) => error,
+    }
+}
+
 /// `Decimal.__float__`: the nearest binary float, matching CPython's
 /// `dec_float`.
 ///
@@ -2087,6 +2177,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         IS_ZERO => predicate(args, |dec| dec.is_zero()),
         IS_SIGNED => predicate(args, |dec| dec.sign),
         TO_INTEGRAL => to_integral(args),
+        ROUND => decimal_round(args),
         FLOAT => decimal_float(args),
         FROM_FLOAT => from_float(args),
         "getcontext" => getcontext(args),
@@ -2220,10 +2311,22 @@ static FROM_FLOAT_SPEC: hydro_ir::stdlib::FunctionSpec = hydro_ir::stdlib::Funct
     dynamic_keywords: false,
 };
 
+/// `Decimal.__round__(self, ndigits=None)`: `ndigits` is optional, so the
+/// native entry accepts one or two arguments.
+static ROUND_SPEC: hydro_ir::stdlib::FunctionSpec = hydro_ir::stdlib::FunctionSpec {
+    name: ROUND,
+    min_args: 1,
+    max_args: 2,
+    ret: hydro_ir::Type::Any,
+    params: &[],
+    dynamic_keywords: false,
+};
+
 fn function_spec(name: &str) -> Option<&'static hydro_ir::stdlib::FunctionSpec> {
     match name {
         HASH => Some(&HASH_SPEC),
         FROM_FLOAT => Some(&FROM_FLOAT_SPEC),
+        ROUND => Some(&ROUND_SPEC),
         _ => None,
     }
 }
