@@ -22704,8 +22704,31 @@ impl<'a> Lowerer<'a> {
                     // Resolve the fallback with the class namespace disabled;
                     // the wrapper only evaluates it when the namespace misses.
                     let previous = fs.class_ns.take();
-                    let fallback = self.expr(e, fs);
+                    let guards_before = fs.pending_guards.len();
+                    let mut fallback = self.expr(e, fs);
                     fs.class_ns = previous;
+                    if fs.pending_guards.len() > guards_before {
+                        // This fallback is evaluated only when the class
+                        // namespace does not hold the name, so it must raise
+                        // lazily on a miss. A maybe-unbound local read would
+                        // otherwise flush an eager `UnboundLocalError` guard
+                        // that fires even when the namespace has the binding
+                        // (`@name.setter` after `def name` while the module
+                        // also binds and deletes `name`). Read the global table
+                        // instead: it raises lazily, exactly like CPython's
+                        // `LOAD_NAME` fallback.
+                        fs.pending_guards.truncate(guards_before);
+                        self.used_globals.insert(name.to_string());
+                        fallback = HExpr {
+                            kind: HExprKind::GlobalGet {
+                                module: self.dunder_name.clone(),
+                                name: name.to_string(),
+                            },
+                            ty: Ty::Concrete(Type::Any),
+                            line,
+                            col,
+                        };
+                    }
                     // A name the body never binds, in a body that cannot
                     // rewrite its namespace, cannot be in it either: the read
                     // is the enclosing scope's value, exactly like CPython's

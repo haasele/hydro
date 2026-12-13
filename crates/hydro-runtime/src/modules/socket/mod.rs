@@ -504,7 +504,25 @@ fn timeout_error() -> i64 {
 /// tag, so this is an `OSError` carrying errno 11, which `except OSError`
 /// catches exactly like CPython's `BlockingIOError` subclass.
 fn blocking_error() -> i64 {
-    os_error("[Errno 11] Resource temporarily unavailable")
+    // CPython's `BlockingIOError` carries `args == (errno, strerror)` so
+    // handlers can compare `e.args[0]` with `errno.EAGAIN`.
+    exc::raise_os_error_with_members(
+        "[Errno 11] Resource temporarily unavailable",
+        11,
+        "Resource temporarily unavailable",
+        None,
+    )
+}
+
+/// `connect()` on a non-blocking socket reports `EINPROGRESS`, which CPython
+/// raises as `BlockingIOError(115, "Operation now in progress")`.
+fn connect_in_progress_error() -> i64 {
+    exc::raise_os_error_with_members(
+        "[Errno 115] Operation now in progress",
+        i64::from(libc::EINPROGRESS),
+        "Operation now in progress",
+        None,
+    )
 }
 
 fn ssl_error(message: &str) -> i64 {
@@ -4526,7 +4544,7 @@ fn connect(state: &SocketState, address: Address) -> i64 {
                 return descriptor_error();
             }
             inner.kind = SocketKind::Connecting(stream);
-            blocking_error()
+            connect_in_progress_error()
         }
         Err(error) => io_error(error),
     }

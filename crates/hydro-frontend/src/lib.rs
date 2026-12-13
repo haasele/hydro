@@ -1864,6 +1864,11 @@ impl ModuleLoader {
         {
             return false;
         }
+        // A body that raises while it initializes must keep CPython's lazy
+        // import semantics; running it eagerly would fail the whole program.
+        if import_time_raise(&module.body) {
+            return false;
+        }
         // Preloading the target while the importer is still on the load stack
         // is a false cycle when the target's *module body* imports the
         // importer back: the target would record the importer as still
@@ -1887,6 +1892,40 @@ impl ModuleLoader {
             !ancestor(module) && self.stack.iter().any(|(_, frame)| frame == module)
         });
         !false_cycle
+    }
+
+    /// Whether the bundled standard-library module `name` raises while its
+    /// body initializes.
+    ///
+    /// A nested relative import is linked eagerly, which runs the target's
+    /// body at startup; a module that refuses to import on this platform (a
+    /// capability guard such as `multiprocessing.popen_forkserver`) must keep
+    /// its lazy semantics instead.
+    fn bundled_module_raises_at_import(
+        &self,
+        name: &str,
+        importer_dir: &Path,
+        module_root: &Path,
+    ) -> bool {
+        let roots = module_search_roots(importer_dir, module_root);
+        let Some(chain) = resolve_module(&roots, name) else {
+            return false;
+        };
+        let Some(final_module) = chain.last() else {
+            return false;
+        };
+        if final_module.namespace || !is_bundled_stdlib_path(&final_module.path) {
+            return false;
+        }
+        let Ok(source) = fs::read_to_string(&final_module.path) else {
+            return false;
+        };
+        let Ok(ast::Mod::Module(module)) =
+            rustpython_parser::parse(&source, Mode::Module, &final_module.path.to_string_lossy())
+        else {
+            return false;
+        };
+        import_time_raise(&module.body)
     }
 
     /// Links a module imported by a module-level `try` body.
@@ -2209,6 +2248,12 @@ impl ModuleLoader {
         if site_module && !self.preloadable_nested_module(name, importer_dir, root) {
             return false;
         }
+        // A bundled module whose initializer can raise keeps its lazy import
+        // semantics: linking it would run that guard at program startup, long
+        // before the code that actually needs the module.
+        if self.bundled_module_raises_at_import(name, importer_dir, root) {
+            return false;
+        }
         let units_before = self.units.len();
         let diags_before = self.diags.len();
         let loaded_before: Vec<PathBuf> = self.loaded.keys().cloned().collect();
@@ -2320,6 +2365,17 @@ impl ModuleLoader {
         optional: bool,
         conditional: bool,
     ) {
+        // Imports inside a function or class body execute only when the
+        // enclosing code runs, never while the module initializes. A target
+        // they link is therefore *not* an initialization-order dependency:
+        // marking it soft keeps the topological pass free to move it after the
+        // importer, breaking the cycles that arise when two same-package
+        // modules lazily import each other (`multiprocessing.util` ->
+        // `forkserver` -> `util`). A module-level `try` body is scanned with
+        // `deferred` too but does run at import time, so `optional` keeps it
+        // hard.
+        let lazy = deferred && !optional;
+        let deps_before = scan.deps.len();
         for stmt in stmts {
             match stmt {
                 ast::Stmt::Import(s) => {
@@ -2877,6 +2933,14 @@ impl ModuleLoader {
                 _ => {}
             }
         }
+        if lazy {
+            let new_deps: Vec<usize> = scan.deps[deps_before..].to_vec();
+            for index in new_deps {
+                if !scan.deferred_deps.contains(&index) {
+                    scan.deferred_deps.push(index);
+                }
+            }
+        }
     }
 
     /// Scans a loop body and its `else` clause (imports may appear in either).
@@ -3383,6 +3447,33 @@ fn declaration_only_stmt(stmt: &ast::Stmt, name: &str) -> bool {
         ast::Stmt::If(s) => lower::static_if_branch(&s.test, name) == Some(false),
         _ => false,
     }
+}
+
+/// Whether executing `stmts` during module initialization can raise.
+///
+/// A nested import is normally linked eagerly, which runs the target's body at
+/// program startup. That is only safe when the body cannot refuse to import:
+/// `multiprocessing.popen_forkserver` raises `ImportError` when the platform
+/// cannot pass descriptors over a socket, and CPython only imports it on
+/// demand. A module with an initialization-time `raise` must keep its lazy
+/// semantics, so the nested import stays deferred instead of failing the
+/// program before the code that needs it runs.
+fn import_time_raise(stmts: &[ast::Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        ast::Stmt::Raise(_) => true,
+        ast::Stmt::If(s) => import_time_raise(&s.body) || import_time_raise(&s.orelse),
+        ast::Stmt::For(s) => import_time_raise(&s.body) || import_time_raise(&s.orelse),
+        ast::Stmt::AsyncFor(s) => import_time_raise(&s.body) || import_time_raise(&s.orelse),
+        ast::Stmt::While(s) => import_time_raise(&s.body) || import_time_raise(&s.orelse),
+        ast::Stmt::With(s) => import_time_raise(&s.body),
+        ast::Stmt::AsyncWith(s) => import_time_raise(&s.body),
+        // A class body executes while the module initializes; its methods do
+        // not.
+        ast::Stmt::ClassDef(s) => import_time_raise(&s.body),
+        // `try` bodies and handlers are deliberately not descended into: a
+        // raise there may be caught, or only run when another import failed.
+        _ => false,
+    })
 }
 
 /// Whether one module-level statement of a deferred-preload candidate only
@@ -4667,8 +4758,8 @@ pub(crate) fn unit_initializer_order(
     if debug {
         for (index, unit) in units.iter().enumerate() {
             eprintln!(
-                "init-unit {index} {} deps={:?} late={:?}",
-                unit.name, unit.deps, unit.late
+                "init-unit {index} {} deps={:?} soft={:?} late={:?}",
+                unit.name, unit.deps, unit.deferred_deps, unit.late
             );
         }
     }
@@ -4692,13 +4783,28 @@ pub(crate) fn unit_initializer_order(
             let ancestor = unit.name.len() > late.len()
                 && unit.name.starts_with(late.as_str())
                 && unit.name.as_bytes().get(late.len()) == Some(&b'.');
-            if !ancestor {
+            // A `late` module is normally assumed to initialize after this
+            // unit; its members are read through the runtime global table only
+            // when this unit's functions run. That assumption breaks when the
+            // unit imports the late module while its own body initializes (a
+            // module-level `from .context import reduction` whose base was
+            // still initializing): the read then happens before the target
+            // published the name, as `multiprocessing.connection` reading
+            // `context.reduction` does. Such a target must initialize first
+            // even when it is not an ancestor package.
+            let reads_during_init =
+                imports_module_during_init(&unit.module.body, &unit.package, late);
+            if !ancestor && !reads_during_init {
                 continue;
             }
             // A submodule the package body imports directly is part of the
             // existing "run it before the body" contract; moving it after the
             // body would leave the package's own import reads uninitialized.
-            if units[package].deps.contains(&index) {
+            // Only a *hard* dependency blocks the constraint here: a nested
+            // (soft) import is exactly the case this constraint reorders.
+            let hard_dep = units[package].deps.contains(&index)
+                && !units[package].deferred_deps.contains(&index);
+            if hard_dep {
                 continue;
             }
             if !constraints.contains(&(package, index)) {

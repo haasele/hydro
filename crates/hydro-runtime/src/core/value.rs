@@ -1181,6 +1181,9 @@ pub(crate) struct ThreadState {
     pub(crate) daemon: AtomicBool,
     /// Set by the child just before it leaves the runtime.
     pub(crate) finished: Arc<AtomicBool>,
+    /// Arbitrary attributes (`Thread` has a `__dict__` in CPython):
+    /// `multiprocessing.dummy` stores its child map on the current thread.
+    pub(crate) attrs: Attributes,
 }
 
 impl ThreadState {
@@ -1194,6 +1197,7 @@ impl ThreadState {
             joined: AtomicBool::new(false),
             daemon: AtomicBool::new(daemon),
             finished: Arc::new(AtomicBool::new(false)),
+            attrs: Attributes::new(),
         }
     }
 }
@@ -2369,6 +2373,14 @@ struct FileInner {
     /// stream carries none. Used to translate character seeks into byte
     /// offsets without counting the BOM as a character.
     bom: usize,
+    /// Live descriptor behind a snapshot read stream.
+    ///
+    /// Read files keep their content in memory, but CPython's regular file
+    /// objects still own an OS descriptor: `fileno`, `fstat`, `select` and
+    /// `os.path.sameopenfile` all read it. Opening the path once at
+    /// construction (and closing it with the stream) makes those work without
+    /// changing how reads are served.
+    descriptor: Option<std::fs::File>,
 }
 
 /// Shared state of a file object.
@@ -2406,6 +2418,7 @@ impl FileState {
                 cursor: 0,
                 resolved: encoding,
                 bom: 0,
+                descriptor: std::fs::File::open(&path).ok(),
             })),
             path,
             mode: 'r',
@@ -2422,6 +2435,7 @@ impl FileState {
                 cursor: 0,
                 resolved: FileEncoding::Utf8,
                 bom: 0,
+                descriptor: std::fs::File::open(&path).ok(),
             })),
             path,
             mode: 'r',
@@ -2440,6 +2454,7 @@ impl FileState {
                 cursor: 0,
                 resolved: FileEncoding::Utf8,
                 bom: 0,
+                descriptor: None,
             })),
             path: "<pipe>".to_string(),
             mode: 'r',
@@ -2494,6 +2509,7 @@ impl FileState {
                 cursor: 0,
                 resolved: encoding.native(),
                 bom: 0,
+                descriptor: None,
             })),
             path,
             mode,
@@ -2521,6 +2537,7 @@ impl FileState {
                 cursor: 0,
                 resolved: encoding.native(),
                 bom: 0,
+                descriptor: None,
             })),
             path,
             mode,
@@ -2593,6 +2610,7 @@ impl FileState {
                 cursor,
                 resolved,
                 bom,
+                descriptor: None,
             })),
             path,
             mode,
@@ -2664,6 +2682,7 @@ impl FileState {
     pub(crate) fn close(&self) {
         let mut inner = self.lock();
         inner.body = None;
+        inner.descriptor = None;
     }
 
     /// Descriptor behind the stream, for `select.poll.register`.
@@ -2704,7 +2723,18 @@ impl FileState {
                 }
             }
             Some(FileBody::Read(_)) | Some(FileBody::ReadBytes(_)) => {
-                Err(FileError::Os("Bad file descriptor".to_string()))
+                #[cfg(unix)]
+                {
+                    use std::os::unix::io::AsRawFd as _;
+                    match inner.descriptor.as_ref() {
+                        Some(file) => Ok(file.as_raw_fd()),
+                        None => Err(FileError::Os("Bad file descriptor".to_string())),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(FileError::Os("fileno is unsupported".to_string()))
+                }
             }
             None => Err(FileError::Closed),
         }
@@ -2760,6 +2790,7 @@ impl FileState {
             cursor,
             resolved,
             bom,
+            ..
         } = &mut *inner;
         if let Some(FileBody::Pipe(reader)) = body {
             let bytes = pipe_read(reader, limit, false)?;
@@ -2896,6 +2927,7 @@ impl FileState {
             cursor,
             resolved,
             bom,
+            ..
         } = &mut *inner;
         if let Some(FileBody::Pipe(reader)) = body {
             let bytes = pipe_read(reader, limit, true)?;
@@ -3109,6 +3141,7 @@ impl FileState {
             cursor,
             resolved,
             bom,
+            ..
         } = &mut *inner;
         use std::io::Write as _;
         let read_write = matches!(body, Some(FileBody::ReadWrite(_)));
@@ -3249,6 +3282,7 @@ impl FileState {
             cursor,
             resolved,
             bom,
+            ..
         } = &mut *inner;
         let len = body_len(body, self.binary, *resolved, *bom)?;
         let base = match whence {

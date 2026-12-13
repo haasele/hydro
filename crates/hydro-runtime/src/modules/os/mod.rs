@@ -634,6 +634,41 @@ enum OsPathOperand {
     Bytes(Vec<u8>),
 }
 
+/// The cached `os.PathLike` class.
+///
+/// `isinstance(obj, os.PathLike)` must hold for any class defining
+/// `__fspath__` (CPython's `PathLike.__subclasshook__`), so the class value has
+/// to be stable across reads for [`is_pathlike_class`] to recognise it.
+pub(crate) fn pathlike_class() -> i64 {
+    const KEY: &str = "os.PathLike.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let methods = vec![(
+        "__class_getitem__".to_string(),
+        value::function_new(
+            pathlike_class_getitem_entry as *const () as usize,
+            2,
+            "__class_getitem__".to_string(),
+        ),
+        hydro_ir::MethodKind::Classmethod,
+    )];
+    let class = value::class_new_full("PathLike".to_string(), NONE, methods, Vec::new());
+    globals::registry_set(KEY, class);
+    class
+}
+
+/// Whether `class` is the cached `os.PathLike` value.
+pub(crate) fn is_pathlike_class(class: i64) -> bool {
+    class == pathlike_class()
+}
+
+/// Whether `class` (or an ancestor) defines `__fspath__`, the structural part
+/// of CPython's `os.PathLike.__subclasshook__`.
+pub(crate) fn class_has_fspath(class: i64) -> bool {
+    value::class_lookup(class, "__fspath__").is_some()
+}
+
 /// `os.PathLike.__class_getitem__`: the annotation-only parameterization is
 /// erased, so the owner class is returned like Hydro's `collections.abc` ABCs.
 extern "C" fn pathlike_class_getitem_entry(argv: *const i64) -> i64 {
@@ -7710,22 +7745,10 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
         "times_result" => times_result_class(),
         // `os.environb`: the raw-bytes environment mapping.
         "environb" => environb_dict(),
-        // `os.PathLike` is the abstract base of path objects; Hydro path values
-        // are plain strings (`pathlib.Path` included), so the class carries no
-        // members beyond the generic-subscription hook: `os.PathLike[str]` is
-        // legal in type annotations even though it is erased at runtime.
-        "PathLike" => {
-            let methods = vec![(
-                "__class_getitem__".to_string(),
-                value::function_new(
-                    pathlike_class_getitem_entry as *const () as usize,
-                    2,
-                    "__class_getitem__".to_string(),
-                ),
-                hydro_ir::MethodKind::Classmethod,
-            )];
-            value::class_new_full("PathLike".to_string(), NONE, methods, Vec::new())
-        }
+        // `os.PathLike` is the abstract base of path objects (see
+        // [`pathlike_class`]); the class value is stable so `isinstance`
+        // can compare it by identity.
+        "PathLike" => pathlike_class(),
         // The `scandir()` result types (`os.DirEntry` is handled above).
         "ScandirIterator" => os_scandir_class(),
         "devnull" => {

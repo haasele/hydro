@@ -7266,7 +7266,10 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
                 .store(value::truthy(new_value), Ordering::Release);
             return NONE;
         }
-        return attribute_error(obj, attr);
+        // CPython's `Thread` is a Python class with a `__dict__`, so user code
+        // may attach arbitrary attributes (`_children`, `_target`, ...).
+        thread.attrs.set(obj, attr.to_string(), new_value);
+        return NONE;
     }
     if let Some(class) = value::instance_class_value(obj) {
         // `__class__` is a data descriptor on every object: assignment rebinds
@@ -8041,6 +8044,22 @@ fn file_attr(obj: i64, attr: &str) -> i64 {
         return value::bound_method_new(obj, attr.to_string());
     }
     match attr {
+        // `io.FileIO._blksize`: the preferred block size of the underlying
+        // file, falling back to `io.DEFAULT_BUFFER_SIZE` for streams without
+        // a real descriptor. It is read-only (the file attribute path has no
+        // writable slots).
+        "_blksize" => {
+            let size = file
+                .fileno()
+                .ok()
+                .and_then(|fd| {
+                    // SAFETY: `fstat` only writes into the provided `stat`.
+                    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+                    (unsafe { libc::fstat(fd, &mut stat) } == 0).then_some(stat.st_blksize)
+                })
+                .unwrap_or(8192);
+            ops::int_result(size)
+        }
         "name" => value::str_alloc(path),
         "mode" => value::str_alloc(format!("{mode}{}", if binary { "b" } else { "" })),
         "closed" => value::bool_value(closed),
@@ -8077,7 +8096,12 @@ fn thread_attr(obj: i64, attr: &str) -> i64 {
         // stored (`False` by default, inherited from the creating thread when
         // the constructor receives no explicit value).
         "daemon" => value::bool_value(thread.daemon.load(Ordering::Acquire)),
-        _ => attribute_error(obj, attr),
+        // `Thread` carries a `__dict__` in CPython, so any name assigned by
+        // user code (or by `multiprocessing.dummy`) reads back.
+        _ => thread
+            .attrs
+            .get(attr)
+            .unwrap_or_else(|| attribute_error(obj, attr)),
     }
 }
 

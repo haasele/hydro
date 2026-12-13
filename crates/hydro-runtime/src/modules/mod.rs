@@ -73,7 +73,7 @@ pub(crate) use contextlib::{contextmanager_run, std_stream_constant};
 #[allow(unused_imports)]
 pub(crate) use importlib_machinery::importlib_bootstrap_external_module;
 #[allow(unused_imports)]
-pub(crate) use io::{io_file_class, io_open, parse_mode};
+pub(crate) use io::{io_file_class, io_instantiate, io_open, parse_mode};
 #[allow(unused_imports)]
 pub(crate) use json::json_call;
 #[allow(unused_imports)]
@@ -613,7 +613,11 @@ fn alias_target(module: &str) -> Option<&'static str> {
         // implementation.
         "_struct" => "struct",
         "_asyncio" => "asyncio",
-        "_multiprocessing" => "multiprocessing",
+        // `_multiprocessing` is deliberately absent: it exports `SemLock`,
+        // which the Python-level `multiprocessing` package does not. Delegating
+        // the spelling to `multiprocessing` would hide `_multiprocessing.
+        // SemLock` behind the parent's surface. The two modules already share
+        // the exception classes through [`multiprocessing_exception`].
         "_zoneinfo" => "zoneinfo",
         "_ast" => "ast",
         // `_sha3` is the SHA-3/SHAKE accelerator whose constructors

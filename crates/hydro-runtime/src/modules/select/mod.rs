@@ -104,7 +104,9 @@ fn epoll_constant(name: &str) -> i64 {
             "EPOLLERR" => return encode_int(libc::EPOLLERR as i64),
             "EPOLLHUP" => return encode_int(libc::EPOLLHUP as i64),
             "EPOLLRDHUP" => return encode_int(libc::EPOLLRDHUP as i64),
-            "EPOLLET" => return encode_int(libc::EPOLLET as i64),
+            // `EPOLLET` is bit 31: libc spells the constant as a signed
+            // `c_int`, but Python exposes the unsigned mask value.
+            "EPOLLET" => return encode_int(i64::from(libc::EPOLLET as u32)),
             "EPOLLONESHOT" => return encode_int(libc::EPOLLONESHOT as i64),
             "EPOLLWAKEUP" => return encode_int(libc::EPOLLWAKEUP as i64),
             "EPOLLEXCLUSIVE" => return encode_int(libc::EPOLLEXCLUSIVE as i64),
@@ -260,6 +262,37 @@ fn milliseconds_argument(v: i64) -> Result<Option<Duration>, i64> {
         return Ok(None);
     }
     Ok(Some(Duration::from_millis(float as u64)))
+}
+
+/// `epoll.register`/`modify` event mask: a full 32-bit EPOLL mask (unlike
+/// `poll`, whose masks fit in 16 bits). `EPOLLET` is bit 31, so the value is a
+/// positive Python int but does not fit `i16`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn epoll_event_mask(function: &str, argument: i64) -> Result<u32, i64> {
+    let Some(number) = value::as_integer(argument) else {
+        if value::as_bigint(argument).is_some() {
+            return Err(exc::raise_with_message(
+                OVERFLOW_ERROR,
+                &format!("{function}() eventmask is out of range"),
+            ));
+        }
+        return Err(type_error(&format!(
+            "{function}() argument must be an int, not {}",
+            value::type_name(argument)
+        )));
+    };
+    if number < 0 {
+        return Err(exc::raise_with_message(
+            VALUE_ERROR,
+            &format!("{function}() eventmask must be non-negative"),
+        ));
+    }
+    u32::try_from(number).map_err(|_| {
+        exc::raise_with_message(
+            OVERFLOW_ERROR,
+            &format!("{function}() eventmask is out of range"),
+        )
+    })
 }
 
 /// Decodes a `poll` event mask (`unsigned short` in CPython).
@@ -705,12 +738,30 @@ fn epoll_class() -> i64 {
     }
     let native =
         |name: &'static str, arity: usize| value::native_function_new("select", name, arity);
+    // The generic class-call and method binders read the declared parameter
+    // names off the function value to bind keyword arguments (`select.epoll(
+    // flags=...)`, `epoll.poll(timeout=...)`); the native factory keeps the
+    // names alongside the spec for `inspect` parity.
+    let init = native("_epoll_init", 3);
+    value::function_set_params(
+        init,
+        vec!["self".to_string(), "sizehint".to_string(), "flags".to_string()],
+    );
+    let poll = native("_epoll_poll", 3);
+    value::function_set_params(
+        poll,
+        vec![
+            "self".to_string(),
+            "timeout".to_string(),
+            "maxevents".to_string(),
+        ],
+    );
     let methods = vec![
-        ("__init__".to_string(), native("_epoll_init", 3)),
+        ("__init__".to_string(), init),
         ("register".to_string(), native("_epoll_register", 3)),
         ("unregister".to_string(), native("_epoll_unregister", 2)),
         ("modify".to_string(), native("_epoll_modify", 3)),
-        ("poll".to_string(), native("_epoll_poll", 3)),
+        ("poll".to_string(), poll),
         ("fileno".to_string(), native("_epoll_fileno", 1)),
         ("close".to_string(), native("_epoll_close", 1)),
         ("__enter__".to_string(), native("_epoll_enter", 1)),
@@ -796,6 +847,13 @@ fn epoll_timeout(value_arg: i64) -> Result<i32, i64> {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn epoll_init(args: &[i64]) -> i64 {
     let object = args[0];
+    // A keyword call pads omitted leading slots with `None`, so a `None` at
+    // slot 1 is normally "use the default". With exactly one explicit
+    // positional argument it is the caller's value, and CPython rejects it
+    // (`select.epoll(None)` raises TypeError).
+    if args.len() == 2 && args[1] == NONE {
+        return type_error("argument 1 must be an integer, not NoneType");
+    }
     let mut sizehint = -1i64;
     if let Some(&argument) = args.get(1) {
         if argument != NONE {
@@ -856,8 +914,8 @@ fn epoll_register(args: &[i64]) -> i64 {
         Err(err) => return err,
     };
     let mask = match args.get(2) {
-        Some(&argument) if argument != NONE => match event_mask("register", argument) {
-            Ok(mask) => mask as u32,
+        Some(&argument) if argument != NONE => match epoll_event_mask("register", argument) {
+            Ok(mask) => mask,
             Err(err) => return err,
         },
         _ => libc::EPOLLIN as u32,
@@ -886,8 +944,8 @@ fn epoll_modify(args: &[i64]) -> i64 {
         Ok(fd) => fd,
         Err(err) => return err,
     };
-    let mask = match event_mask("modify", args[2]) {
-        Ok(mask) => mask as u32,
+    let mask = match epoll_event_mask("modify", args[2]) {
+        Ok(mask) => mask,
         Err(err) => return err,
     };
     let mut event = libc::epoll_event {
@@ -1080,16 +1138,10 @@ fn epoll_fromfd(args: &[i64]) -> i64 {
     let Ok(fd) = i32::try_from(number) else {
         return exc::raise_with_message(OVERFLOW_ERROR, "fd is out of range");
     };
-    // SAFETY: `dup` only reads the descriptor number.
-    let duplicate = unsafe { libc::dup(fd) };
-    if duplicate < 0 {
-        return epoll_io_error(std::io::Error::last_os_error());
-    }
-    // SAFETY: setting close-on-exec on our own duplicate.
-    unsafe {
-        libc::fcntl(duplicate, libc::F_SETFD, libc::FD_CLOEXEC);
-    }
-    epoll_instance(duplicate)
+    // `epoll.fromfd` adopts the caller's descriptor instead of duplicating it:
+    // CPython's wrapper shares the underlying epoll fd, so closing one wrapper
+    // leaves the other reporting `EBADF` (`test_epoll.test_fromfd`).
+    epoll_instance(fd)
 }
 
 // -------------------------------------------------------------------------
@@ -1410,8 +1462,35 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     }
 }
 
-/// Keyword-aware `select.select(..., timeout=...)`.
+/// Keyword-aware `select.select(..., timeout=...)` and `epoll` methods.
 pub(crate) fn call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>) -> i64 {
+    // `select.epoll(...)` is a class call: the generic binder routes a native
+    // `__init__`'s keywords here with the receiver in the leading slot.
+    let method_slots: Option<&[&str]> = match function {
+        "_epoll_init" => Some(&["self", "sizehint", "flags"]),
+        "_epoll_poll" => Some(&["self", "timeout", "maxevents"]),
+        _ => None,
+    };
+    if let Some(slots) = method_slots {
+        let mut bound = args.to_vec();
+        for (name, item) in keywords {
+            let Some(slot) = slots.iter().position(|slot| *slot == name) else {
+                return type_error(&format!(
+                    "{function}() got an unexpected keyword argument '{name}'"
+                ));
+            };
+            while bound.len() <= slot {
+                bound.push(NONE);
+            }
+            if bound[slot] != NONE {
+                return type_error(&format!(
+                    "{function}() got multiple values for argument '{name}'"
+                ));
+            }
+            bound[slot] = item;
+        }
+        return call(function, &bound);
+    }
     if function != "select" {
         return type_error(&format!(
             "select.{function}() does not accept keyword arguments"
