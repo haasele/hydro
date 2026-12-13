@@ -745,13 +745,10 @@ fn handle_decode_error(
         ));
     }
     let next = next as usize;
-    // A handler that does not advance would loop forever on the same bytes;
-    // consume the error span instead (CPython relies on handlers advancing).
-    Ok(if next <= start {
-        end.max(start + 1)
-    } else {
-        next
-    })
+    // CPython resumes at exactly the position the handler returned, including
+    // a backward position (a handler may ask the codec to reprocess earlier
+    // input). The handler is responsible for eventually advancing.
+    Ok(next)
 }
 
 /// Re-encodes a handler-provided replacement under the codec's strict handler.
@@ -795,11 +792,10 @@ fn handle_encode_error(
             }
         }
     }
-    Ok(if next <= start {
-        end.max(start + 1)
-    } else {
-        next
-    })
+    // CPython resumes at exactly the handler's position; a backward position
+    // makes the encoder reprocess earlier input (`test_callback_backward_index`
+    // relies on it). The handler must eventually advance.
+    Ok(next)
 }
 
 // -------------------------------------------------------------------------

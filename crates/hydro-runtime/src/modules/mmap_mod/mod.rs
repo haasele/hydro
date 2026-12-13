@@ -42,12 +42,14 @@ use std::os::raw::c_int;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use super::ModuleDef;
+use crate::core::container;
 use crate::core::globals;
 use crate::core::methods;
 use crate::exc::{
     self, ATTRIBUTE_ERROR, INDEX_ERROR, OS_ERROR, OVERFLOW_ERROR, TYPE_ERROR, VALUE_ERROR,
 };
 use crate::value::{self, NONE};
+use num_traits::ToPrimitive;
 
 // `mmap` access modes.
 const ACCESS_DEFAULT: i32 = 0;
@@ -133,16 +135,43 @@ fn argument(args: &[i64], index: usize) -> i64 {
     args.get(index).copied().unwrap_or(NONE)
 }
 
+/// Coerces `v` with `PyNumber_Index`: exact integers pass through and any
+/// other object is asked for `__index__`. `Ok(None)` means the value is not an
+/// integer (or lacks `__index__`); `Err` is a raised error (an overflowing
+/// `__index__`, or the exception the hook raised).
+///
+/// mmap performs this conversion *before* taking the mapping mutex, so an
+/// `__index__` implementation that closes or resizes the mapping re-enters the
+/// registry safely instead of deadlocking on it, and the later lookup observes
+/// the new state (`gh-157335`).
+fn coerce_index(v: i64) -> Result<Option<i64>, i64> {
+    if let Some(n) = value::as_integer(v) {
+        return Ok(Some(n));
+    }
+    if v == NONE {
+        return Ok(None);
+    }
+    match container::index_bigint(v) {
+        Ok(Some(n)) => n.to_i64().map(Some).ok_or_else(|| {
+            overflow_error("Python int too large to convert to a C ssize_t")
+        }),
+        Ok(None) => Ok(None),
+        Err(()) => Err(NONE),
+    }
+}
+
 fn int_argument(value_arg: i64, name: &str, default: i64) -> Result<i64, i64> {
     if value_arg == NONE {
         return Ok(default);
     }
-    value::as_integer(value_arg).ok_or_else(|| {
-        type_error(&format!(
+    match coerce_index(value_arg) {
+        Ok(Some(number)) => Ok(number),
+        Ok(None) => Err(type_error(&format!(
             "argument '{name}' must be an integer, not '{}'",
             value::type_name(value_arg)
-        ))
-    })
+        ))),
+        Err(error) => Err(error),
+    }
 }
 
 fn required_int(value_arg: i64, name: &str) -> Result<i64, i64> {
@@ -151,7 +180,14 @@ fn required_int(value_arg: i64, name: &str) -> Result<i64, i64> {
             "mmap() missing required argument: '{name}'"
         )));
     }
-    int_argument(value_arg, name, 0)
+    match coerce_index(value_arg) {
+        Ok(Some(number)) => Ok(number),
+        Ok(None) => Err(type_error(&format!(
+            "argument '{name}' must be an integer, not '{}'",
+            value::type_name(value_arg)
+        ))),
+        Err(error) => Err(error),
+    }
 }
 
 fn bytes_argument(value_arg: i64, name: &str) -> Result<Vec<u8>, i64> {
@@ -638,6 +674,8 @@ fn mapping_from_args(args: &[i64]) -> Result<Mapping, i64> {
         ptr,
         len: map_len,
         access,
+        // `trackfd=False` keeps no descriptor of its own (`-1`); `size()` then
+        // reports `EBADF`, matching CPython.
         fd: if map_fd == fd { -1 } else { map_fd },
         offset,
         pos: 0,
@@ -833,7 +871,11 @@ fn tell_method(args: &[i64]) -> i64 {
 fn size_method(args: &[i64]) -> i64 {
     let instance = argument(args, 0);
     let outcome = with_mapping(instance, |mapping| {
-        if mapping.fd >= 0 {
+        // A file mapping (or any mapping that did not duplicate its
+        // descriptor) reports the descriptor's current size; a closed
+        // descriptor is `EBADF`, exactly like CPython. An owned anonymous
+        // mapping has no descriptor and reports its mapped length.
+        if !mapping.trackfd || mapping.fd >= 0 {
             let (size, _) = file_status(mapping.fd)?;
             Ok(size as i64)
         } else {
@@ -895,6 +937,15 @@ fn resize_method(args: &[i64]) -> i64 {
         };
         if new_size == 0 {
             return Err(value_error("cannot mmap an empty file"));
+        }
+        // Linux cannot grow a *shared* anonymous mapping (the pagefile has no
+        // backing object to extend); CPython raises ValueError where the
+        // kernel would fail. A private anonymous mapping may grow.
+        if mapping.fd < 0
+            && mapping.flags & MAP_PRIVATE == 0
+            && new_size > mapping.len
+        {
+            return Err(value_error("mmap can't resize a shared anonymous mapping"));
         }
         if mapping.fd < 0 && !mapping.readable() {
             return Err(readability_error());
@@ -1019,22 +1070,37 @@ fn find_method(args: &[i64], reverse: bool) -> i64 {
     };
     let start_arg = argument(args, 2);
     let end_arg = argument(args, 3);
+    // Coerce the optional bounds before taking the registry mutex: their
+    // `__index__` may resize or close the mapping.
+    let optional = |arg: i64, name: &str| -> Result<Option<i64>, i64> {
+        if arg == NONE {
+            return Ok(None);
+        }
+        match coerce_index(arg) {
+            Ok(Some(number)) => Ok(Some(number)),
+            Ok(None) => Err(type_error(&format!(
+                "argument '{name}' must be an integer, not '{}'",
+                value::type_name(arg)
+            ))),
+            Err(error) => Err(error),
+        }
+    };
+    let start_coerced = match optional(start_arg, "start") {
+        Ok(start) => start,
+        Err(error) => return error,
+    };
+    let end_coerced = match optional(end_arg, "end") {
+        Ok(end) => end,
+        Err(error) => return error,
+    };
     let outcome = with_mapping(instance, |mapping| {
         if !mapping.readable() {
             return Err(readability_error());
         }
         let len = mapping.len as i64;
         // CPython's `find`/`rfind` default `start` to the current position.
-        let mut start = if start_arg == NONE {
-            mapping.pos as i64
-        } else {
-            int_argument(start_arg, "start", 0)?
-        };
-        let mut end = if end_arg == NONE {
-            len
-        } else {
-            int_argument(end_arg, "end", 0)?
-        };
+        let mut start = start_coerced.unwrap_or(mapping.pos as i64);
+        let mut end = end_coerced.unwrap_or(len);
         if start < 0 {
             start = start.saturating_add(len);
         }
@@ -1055,21 +1121,37 @@ fn find_method(args: &[i64], reverse: bool) -> i64 {
     }
 }
 
-fn slice_attr(index: i64, name: &str) -> Result<Option<i64>, i64> {
-    let raw = value::instance_attr(index, name).unwrap_or(NONE);
-    if raw == NONE {
-        return Ok(None);
-    }
-    value::as_integer(raw).map(Some).ok_or_else(|| {
-        type_error("slice indices must be integers or None or have an __index__ method")
-    })
+/// `(start, stop, step)` read from a slice object.
+type SliceParts = (Option<i64>, Option<i64>, Option<i64>);
+
+/// Reads `slice.start`/`stop`/`step` and coerces each through `__index__`.
+/// Called before the registry mutex is taken so a hook may resize or close the
+/// mapping.
+fn slice_parts(index: i64) -> Result<SliceParts, i64> {
+    let attr = |name: &str| -> Result<Option<i64>, i64> {
+        let raw = value::instance_attr(index, name).unwrap_or(NONE);
+        if raw == NONE {
+            return Ok(None);
+        }
+        match coerce_index(raw) {
+            Ok(Some(number)) => Ok(Some(number)),
+            Ok(None) => Err(type_error(
+                "slice indices must be integers or None or have an __index__ method",
+            )),
+            Err(error) => Err(error),
+        }
+    };
+    Ok((attr("start")?, attr("stop")?, attr("step")?))
 }
 
 /// Python's `PySlice_AdjustIndices`: `(start, stop, step)` clamped to `len`.
-fn normalize_slice(index: i64, len: usize) -> Result<(i64, i64, i64), i64> {
-    let start = slice_attr(index, "start")?;
-    let stop = slice_attr(index, "stop")?;
-    let step = slice_attr(index, "step")?.unwrap_or(1);
+fn normalize_slice(
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: Option<i64>,
+    len: usize,
+) -> Result<(i64, i64, i64), i64> {
+    let step = step.unwrap_or(1);
     if step == 0 {
         return Err(value_error("slice step cannot be zero"));
     }
@@ -1121,11 +1203,15 @@ fn getitem_method(args: &[i64]) -> i64 {
     let instance = argument(args, 0);
     let index = argument(args, 1);
     if value::instance_class_name(index) == Some("slice") {
+        let parts = match slice_parts(index) {
+            Ok(parts) => parts,
+            Err(error) => return error,
+        };
         let outcome = with_mapping(instance, |mapping| {
             if !mapping.readable() {
                 return Err(readability_error());
             }
-            let (start, stop, step) = normalize_slice(index, mapping.len)?;
+            let (start, stop, step) = normalize_slice(parts.0, parts.1, parts.2, mapping.len)?;
             let bytes = mapping.bytes();
             let mut out = Vec::with_capacity(slice_length(start, stop, step));
             let stop = i128::from(stop);
@@ -1149,8 +1235,10 @@ fn getitem_method(args: &[i64]) -> i64 {
             Err(error) => error,
         };
     }
-    let Some(raw) = value::as_integer(index) else {
-        return type_error("mmap indices must be integers");
+    let raw = match coerce_index(index) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return type_error("mmap indices must be integers"),
+        Err(error) => return error,
     };
     let outcome = with_mapping(instance, |mapping| {
         if !mapping.readable() {
@@ -1177,11 +1265,15 @@ fn setitem_method(args: &[i64]) -> i64 {
     let instance = argument(args, 0);
     let index = argument(args, 1);
     let new_value = argument(args, 2);
-    let outcome = with_mapping(instance, |mapping| {
-        if !mapping.writable() {
-            return Err(type_error("mmap can't modify a readonly memory map."));
-        }
-        if value::instance_class_name(index) == Some("slice") {
+    if value::instance_class_name(index) == Some("slice") {
+        let parts = match slice_parts(index) {
+            Ok(parts) => parts,
+            Err(error) => return error,
+        };
+        let outcome = with_mapping(instance, |mapping| {
+            if !mapping.writable() {
+                return Err(type_error("mmap can't modify a readonly memory map."));
+            }
             let data = match value::as_bytes(new_value) {
                 Some(data) => data.to_vec(),
                 None => {
@@ -1190,7 +1282,7 @@ fn setitem_method(args: &[i64]) -> i64 {
                     ))
                 }
             };
-            let (start, stop, step) = normalize_slice(index, mapping.len)?;
+            let (start, stop, step) = normalize_slice(parts.0, parts.1, parts.2, mapping.len)?;
             let wanted = slice_length(start, stop, step);
             if data.len() != wanted {
                 return Err(exc::raise_with_message(
@@ -1216,16 +1308,29 @@ fn setitem_method(args: &[i64]) -> i64 {
                     source += 1;
                 }
             }
-            return Ok(());
-        }
-        let Some(raw) = value::as_integer(index) else {
-            return Err(type_error("mmap indices must be integers"));
+            Ok(())
+        });
+        return match outcome {
+            Ok(()) => NONE,
+            Err(error) => error,
         };
-        let Some(byte) = value::as_integer(new_value) else {
-            return Err(type_error("mmap item value must be an int"));
-        };
-        if !(0..=255).contains(&byte) {
-            return Err(value_error("mmap item value must be in range(0, 256)"));
+    }
+    let raw = match coerce_index(index) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return type_error("mmap indices must be integers"),
+        Err(error) => return error,
+    };
+    let byte = match coerce_index(new_value) {
+        Ok(Some(byte)) => byte,
+        Ok(None) => return type_error("mmap item value must be an int"),
+        Err(error) => return error,
+    };
+    if !(0..=255).contains(&byte) {
+        return value_error("mmap item value must be in range(0, 256)");
+    }
+    let outcome = with_mapping(instance, |mapping| {
+        if !mapping.writable() {
+            return Err(type_error("mmap can't modify a readonly memory map."));
         }
         let len = mapping.len as i128;
         let raw = i128::from(raw);
@@ -1344,6 +1449,8 @@ pub(crate) fn constant(name: &str) -> i64 {
         "MAP_ANONYMOUS" => int(i64::from(MAP_ANONYMOUS)),
         "PROT_READ" => int(i64::from(PROT_READ)),
         "PROT_WRITE" => int(i64::from(PROT_WRITE)),
+        // CPython's `mmap.error` is the platform `OSError`.
+        "error" => crate::exc::exception_class(crate::exc::OS_ERROR),
         _ => exc::raise_with_message(
             ATTRIBUTE_ERROR,
             &format!("module 'mmap' has no attribute '{name}'"),

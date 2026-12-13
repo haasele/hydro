@@ -4827,7 +4827,7 @@ module gzip
   const __all__ ty=List
 module mmap
   fn mmap min=2 max=8 ret=Any params=["fileno", "length", "flags", "prot", "access", "offset", "trackfd", "tagname"] dynamic_keywords=false
-  fn _mmap_init min=3 max=9 ret=None params=[] dynamic_keywords=false
+  fn _mmap_init min=3 max=9 ret=None params=["self", "fileno", "length", "flags", "prot", "access", "offset", "trackfd", "tagname"] dynamic_keywords=false
   fn _mmap_close min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn _mmap_read min=1 max=2 ret=Bytes params=[] dynamic_keywords=false
   fn _mmap_read_byte min=1 max=1 ret=Int params=[] dynamic_keywords=false
@@ -4860,6 +4860,7 @@ module mmap
   const MAP_ANONYMOUS ty=Int
   const PROT_READ ty=Int
   const PROT_WRITE ty=Int
+  const error ty=Any
 module http
   fn serve min=4 max=4 ret=None params=["port", "routes", "handler", "max_connections"] dynamic_keywords=false
   const HTTPStatus ty=Any

@@ -1286,6 +1286,13 @@ fn dispatch_kw(module: &str, function: &str, args: &[i64], keywords: Vec<(String
             return call_kw(function, args, &keywords);
         }
     }
+    // The module has no keyword dispatcher, but every declared keyword was
+    // bound into its positional slot by the caller (for example
+    // `mmap.mmap(-1, n, access=...)`): hand the complete positional call to
+    // the ordinary dispatcher.
+    if keywords.is_empty() {
+        return dispatch(module, function, args);
+    }
     exc::raise_with_message(
         TYPE_ERROR,
         &format!("{module}.{function}() does not accept keyword arguments"),

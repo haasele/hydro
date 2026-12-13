@@ -3109,6 +3109,17 @@ pub(crate) fn call_kw(
             return bytes_method_kw(obj, data, "bytes", &method, &mut args, &keywords);
         }
     }
+    if let Some(view) = value::as_memoryview(obj) {
+        // Only `hex` takes keyword arguments on a memoryview (`sep` and
+        // `bytes_per_sep`); everything else rejects them like CPython.
+        if method == "hex" {
+            return match value::memoryview_bytes(view) {
+                Ok(data) => hex_keyword_call("memoryview", &data, &args, &keywords.items),
+                Err(message) => container::memoryview_error(message),
+            };
+        }
+        return keywords.reject("memoryview", &method);
+    }
     if value::as_pattern(obj).is_some() {
         // `Pattern.match(string, pos=0, endpos=...)`, `sub(repl, string,
         // count=...)` and friends bind their trailing positional parameters by
@@ -4288,6 +4299,7 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
         ],
         "memoryview" => &[
             "cast",
+            "hex",
             "release",
             "tobytes",
             "tolist",
@@ -13086,6 +13098,18 @@ fn memoryview_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 return err;
             }
             memoryview_element_list(view)
+        }
+        // `memoryview.hex(sep=..., bytes_per_sep=...)` follows `bytes.hex`
+        // over the view's bytes (a non-contiguous view is materialised through
+        // the same path as `tobytes`).
+        "hex" => {
+            if let Some(err) = check_arity("memoryview", method, args.len(), 0, 2) {
+                return err;
+            }
+            match value::memoryview_bytes(view) {
+                Ok(bytes) => hex_method(&bytes, args.first().copied(), args.get(1).copied()),
+                Err(message) => container::memoryview_error(message),
+            }
         }
         "release" => {
             if let Some(err) = check_arity("memoryview", method, args.len(), 0, 0) {
