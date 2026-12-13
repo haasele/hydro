@@ -286,7 +286,6 @@ struct Runtime {
     gc_frame_push_sp: FuncId,
     gc_frame_pop: FuncId,
     /// Narrows the scanned prefix of the innermost precise frame.
-    gc_frame_used: FuncId,
     /// Registered ranges over argument/literal stack arrays.
     gc_scope_push: FuncId,
     gc_scope_pop: FuncId,
@@ -823,7 +822,6 @@ impl Runtime {
                 Some(ptr),
             )?,
             gc_frame_pop: declare_runtime(module, "hydro_gc_frame_pop", &[ptr], None)?,
-            gc_frame_used: declare_runtime(module, "hydro_gc_frame_used", &[ptr, ptr], None)?,
             gc_scope_push: declare_runtime(module, "hydro_gc_scope_push", &[ptr, ptr], Some(ptr))?,
             gc_scope_pop: declare_runtime(module, "hydro_gc_scope_pop", &[ptr], None)?,
             fiber_release_args: declare_runtime(module, "hydro_fiber_release_args", &[ptr], None)?,
@@ -2334,12 +2332,6 @@ struct Lower<'a, 'b, M: Module> {
     /// exceptions must be cleared before transferring control out of them.
     suppress_pending: usize,
     next_temp: u32,
-    /// Whether any statement has already narrowed the frame's scanned prefix.
-    /// Calls emitted after the first narrowing re-publish the live prefix
-    /// before they can enter the runtime.
-    frame_narrowed: bool,
-    /// Whether the current block already widened the prefix after a narrow.
-    statement_widened: bool,
     terminated: bool,
     func_refs: HashMap<FuncId, FuncRef>,
 }
@@ -2428,8 +2420,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             finally_slots: Vec::new(),
             suppress_pending: 0,
             next_temp: temp_var_base,
-            frame_narrowed: false,
-            statement_widened: false,
             terminated: false,
             func_refs: HashMap::new(),
         })
@@ -2675,55 +2665,32 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         Ok(())
     }
 
-    /// Publish `used` as the scanned prefix of this function's precise frame.
+    /// No-op kept for the call sites that used to widen the scanned prefix.
     ///
-    /// Emits the ABI call directly (not through [`Self::call_void`]) so the
-    /// widening helpers cannot recurse into themselves. The frame is always
-    /// the innermost one while generated code lowers statements and blocks;
-    /// runtime helpers push and pop their own frames within a call.
-    fn emit_frame_used(&mut self, used: usize) {
-        let used = used.min(self.root_capacity);
-        let token = self.builder.use_var(self.root_token);
-        let used_value = self.builder.ins().iconst(self.ptr_ty, used as i64);
-        let id = self.runtime.gc_frame_used;
-        let reference = self.func_ref(id);
-        self.builder.ins().call(reference, &[token, used_value]);
-    }
+    /// The runtime zero-fills the whole shadow frame with `None` when it is
+    /// pushed, and dead temporary/scratch slots are cleared to `None` when
+    /// they are released, so scanning the frame's full capacity is always
+    /// sound. Keeping the published prefix fixed at capacity removes two
+    /// runtime calls per statement (a narrowing at the statement end and a
+    /// widening on the next temporary write) from hot loops.
+    fn ensure_frame_wide(&mut self) {}
 
-    /// Re-expose every temporary and scratch slot before the current block
-    /// writes one.
-    ///
-    /// Statement ends narrow the scanned prefix to the values that outlive the
-    /// statement, so a later temporary (or scratch operand) must widen it
-    /// again before the next runtime call can observe the slot. A widening
-    /// covers the whole reservation; dead slots stay tagged `None` because
-    /// statement ends clear them. One call per block is enough: it dominates
-    /// every subsequent write in that block.
-    fn ensure_frame_wide(&mut self) {
-        if self.terminated || !self.frame_narrowed || self.statement_widened {
-            return;
-        }
-        self.emit_frame_used(self.root_capacity);
-        self.statement_widened = true;
-    }
-
-    /// Clear the temporaries `stmt` reserved and narrow the frame to the
-    /// values that outlive it.
+    /// Clear the temporaries `stmt` reserved.
     ///
     /// `temp_snapshot`/`scratch_snapshot` are the watermarks taken at
     /// statement entry: temporaries below them belong to enclosing statements
     /// (a `try`'s cleanup slots, a comprehension's iterator) and stay live.
+    /// Dead slots are overwritten with `None`; the published scanned prefix
+    /// stays at the frame capacity (see [`Self::ensure_frame_wide`]), so no
+    /// runtime call is needed here.
     fn release_statement_temps(
         &mut self,
         temp_snapshot: u32,
-        scratch_snapshot: usize,
+        _scratch_snapshot: usize,
     ) -> Result<(), CodegenError> {
         let start = (temp_snapshot - self.temp_var_base) as usize;
         let end = (self.next_temp - self.temp_var_base) as usize;
         if start >= end {
-            // The statement allocated no temporary: its argument buffers are
-            // cleared where they are registered, and the scanned prefix may
-            // already be narrower than this point needs. Leave it alone.
             return Ok(());
         }
         self.next_temp = temp_snapshot;
@@ -2731,16 +2698,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         for ordinal in start..end {
             self.write_root(self.temp_root_base + ordinal, none)?;
         }
-        let temps_used = self.temp_root_base + start;
-        let live_scratch = scratch_snapshot.max(self.scratch_next);
-        let used = if live_scratch == 0 {
-            temps_used
-        } else {
-            temps_used.max(self.scratch_base + live_scratch)
-        };
-        self.emit_frame_used(used);
-        self.frame_narrowed = true;
-        self.statement_widened = false;
         Ok(())
     }
 
@@ -2889,10 +2846,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         if self.terminated {
             return;
         }
-        // A loop body may narrow the frame before the next iteration reaches
-        // this block. Widening on the first temporary write here keeps the
-        // condition's scratch and temporary slots scannable on every pass.
-        self.frame_narrowed = true;
         let counter = self.builder.use_var(self.safepoint_counter);
         let next = self.builder.ins().iadd_imm(counter, 1);
         self.builder.def_var(self.safepoint_counter, next);
@@ -2912,9 +2865,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     fn switch_to(&mut self, block: Block) {
         self.builder.switch_to_block(block);
         self.terminated = false;
-        // The widening (if any) emitted in the previous block does not
-        // dominate this one; let the first temporary write widen again.
-        self.statement_widened = false;
     }
 
     fn jump(&mut self, block: Block) {
@@ -3454,12 +3404,56 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     }
 
     fn truthy_cond(&mut self, value: Value) -> Result<Value, CodegenError> {
+        // The immediates decide truthiness without the runtime: `None`,
+        // `False` and the integer `0` are false, `True` and every other tagged
+        // integer are true. Only heap values (floats, containers, instances)
+        // need `hydro_truthy`, which the slow block calls.
+        let is_none = self.builder.ins().icmp_imm(IntCC::Equal, value, NONE_TAG);
+        let is_false = self.builder.ins().icmp_imm(IntCC::Equal, value, FALSE_TAG);
+        let is_true = self.builder.ins().icmp_imm(IntCC::Equal, value, TRUE_TAG);
+        let tag = self.builder.ins().band_imm(value, TAG_MASK);
+        let is_int = self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_INT);
+        let is_false_now = self.builder.ins().bor(is_none, is_false);
+        let known = self.builder.ins().bor(is_int, is_true);
+        let known = self.builder.ins().bor(known, is_false_now);
+        let int_nonzero = self.builder.ins().icmp_imm(IntCC::NotEqual, value, 0);
+        let int_truth = self.builder.ins().band(is_int, int_nonzero);
+        let fast_truth = self.builder.ins().bor(is_true, int_truth);
+
+        let slow_block = self.builder.create_block();
+        let fast_block = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I8);
+        self.builder
+            .ins()
+            .brif(known, fast_block, &[], slow_block, &[]);
+
+        self.switch_to(fast_block);
+        self.builder
+            .ins()
+            .jump(join, &[ir::BlockArg::from(fast_truth)]);
+        self.terminated = true;
+
+        self.switch_to(slow_block);
         let id = self.runtime.truthy;
         let truth = self.call_rt(id, &[value])?;
         // The instance protocol (`__bool__`/`__len__`) can raise; route the
         // pending exception to the current handler before branching.
         self.emit_exc_check()?;
-        Ok(self.builder.ins().icmp_imm(IntCC::NotEqual, truth, 0))
+        let truth_i8 = self.builder.ins().icmp_imm(IntCC::NotEqual, truth, 0);
+        self.builder
+            .ins()
+            .jump(join, &[ir::BlockArg::from(truth_i8)]);
+        self.terminated = true;
+
+        self.switch_to(join);
+        let condition = self
+            .builder
+            .block_params(join)
+            .first()
+            .copied()
+            .ok_or_else(|| CodegenError::new("internal error: truthy join has no parameter"))?;
+        Ok(self.builder.ins().icmp_imm(IntCC::NotEqual, condition, 0))
     }
 
     fn lower_stmts(&mut self, body: &'a [Stmt]) -> Result<(), CodegenError> {
@@ -3479,7 +3473,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // temporaries an enclosing statement still holds live.
         let temp_snapshot = self.next_temp;
         let scratch_snapshot = self.scratch_next;
-        self.statement_widened = false;
         self.set_line(stmt.line)?;
         match &stmt.kind {
             StmtKind::Expr(expr) => {
@@ -4146,9 +4139,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         else_body: &'a [Stmt],
     ) -> Result<(), CodegenError> {
         let local = self.local_var(var)?;
-        // A plain range loop: the condition and tail blocks are re-entered
-        // after the body may have narrowed the frame.
-        self.frame_narrowed = true;
         let statically_zero = match step {
             Some(expr) => matches!(
                 &expr.kind,
@@ -4156,15 +4146,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             ),
             None => false,
         };
-        // When the loop variable and every `range()` bound are statically
-        // `int`, the counter stays a tagged int and the backedge increment can
-        // use the checked fast path. Any other typing keeps the dynamic
-        // operator.
-        let int_counter = self.locals.get(var as usize).map(|info| info.ty) == Some(Type::Int)
-            && start.ty == Type::Int
-            && stop.ty == Type::Int
-            && step.is_none_or(|expr| expr.ty == Type::Int);
-
         let mark = self.scratch_mark();
         let start_value = self.lower_expr(start)?;
         self.scratch_push(start_value)?;
@@ -4245,41 +4226,29 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         };
 
         let handler_depth = self.capture_handler_depth()?;
-        self.jump(condition);
-        self.switch_to(condition);
 
-        // Choose the comparison direction based on the sign of the step. A
-        // fully int loop compares tagged integers directly and branches on the
-        // sentinel, with no runtime operator or truthiness call.
+        // The step sign is loop-invariant, so decide the comparison direction
+        // once before entering the loop instead of re-testing `step > 0` on
+        // every iteration. The guarded int comparison falls back to the
+        // dynamic operator when the bounds are not integers.
         let step_current = self.builder.use_var(step_var);
         let zero = self.tagged_int(0);
-        let positive_step = if int_counter {
-            self.lower_int_comparison(BinOp::Gt, step_current, zero)?
-        } else {
-            self.lower_binop(BinOp::Gt, step_current, zero)?
-        };
-        let direction = if int_counter {
-            self.bool_cond(positive_step)
-        } else {
-            self.truthy_cond(positive_step)?
-        };
+        let positive_step = self.lower_int_comparison(BinOp::Gt, step_current, zero)?;
+        let direction = self.truthy_cond(positive_step)?;
+        self.jump(condition);
+        self.switch_to(condition);
         self.builder
             .ins()
             .brif(direction, positive, &[], negative, &[]);
 
+        // Both directions share the checked tagged-int comparison and branch on
+        // the resulting `True`/`False` sentinel; a non-integer bound takes the
+        // dynamic slow block inside `lower_int_comparison`.
         self.switch_to(positive);
         let current = self.builder.use_var(counter_var);
         let limit = self.builder.use_var(stop_var);
-        let comparison = if int_counter {
-            self.lower_int_comparison(BinOp::Lt, current, limit)?
-        } else {
-            self.lower_binop(BinOp::Lt, current, limit)?
-        };
-        let branch = if int_counter {
-            self.bool_cond(comparison)
-        } else {
-            self.truthy_cond(comparison)?
-        };
+        let comparison = self.lower_int_comparison(BinOp::Lt, current, limit)?;
+        let branch = self.truthy_cond(comparison)?;
         self.builder
             .ins()
             .brif(branch, body_block, &[], else_block, &[]);
@@ -4287,16 +4256,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.switch_to(negative);
         let current = self.builder.use_var(counter_var);
         let limit = self.builder.use_var(stop_var);
-        let comparison = if int_counter {
-            self.lower_int_comparison(BinOp::Gt, current, limit)?
-        } else {
-            self.lower_binop(BinOp::Gt, current, limit)?
-        };
-        let branch = if int_counter {
-            self.bool_cond(comparison)
-        } else {
-            self.truthy_cond(comparison)?
-        };
+        let comparison = self.lower_int_comparison(BinOp::Gt, current, limit)?;
+        let branch = self.truthy_cond(comparison)?;
         self.builder
             .ins()
             .brif(branch, body_block, &[], else_block, &[]);
@@ -4323,11 +4284,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.emit_loop_safepoint();
         let current = self.builder.use_var(counter_var);
         let step_current = self.builder.use_var(step_var);
-        let next = if int_counter {
-            self.lower_int_arith(BinOp::Add, current, step_current)?
-        } else {
-            self.lower_binop(BinOp::Add, current, step_current)?
-        };
+        let next = self.lower_int_arith(BinOp::Add, current, step_current)?;
         self.define_var(counter_var, next)?;
         // Keep the historical post-loop value of the loop variable (the value
         // the counter advanced to), matching the pre-existing behaviour.
@@ -5599,9 +5556,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 self.scratch_push(lhs)?;
                 let rhs = self.lower_expr(rhs)?;
                 self.scratch_push(rhs)?;
-                // Only statically tagged operands use the specialised paths;
-                // `Type::BigInt` values are heap objects and always go through
-                // the dynamic operator.
+                // The checked tagged-int fast paths are only *specialisations*
+                // of the dynamic operator: both guard that every operand is a
+                // tagged immediate and branch to `hydro_binop` otherwise, so
+                // they are exact for `Any` operands too. List elements and
+                // other untyped reads are `Any`, and this avoids the full
+                // runtime dispatcher on the hot `previous[j] + 1` shape.
                 let result = if lhs_ty == Type::Int && rhs_ty == Type::Int {
                     match op {
                         // The tagged-int fast path is only exact when the
@@ -5616,7 +5576,13 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         _ => self.lower_binop(*op, lhs, rhs),
                     }
                 } else {
-                    self.lower_binop(*op, lhs, rhs)
+                    match op {
+                        BinOp::Add | BinOp::Sub | BinOp::Mul => self.lower_int_arith(*op, lhs, rhs),
+                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                            self.lower_int_comparison(*op, lhs, rhs)
+                        }
+                        _ => self.lower_binop(*op, lhs, rhs),
+                    }
                 }?;
                 self.scratch_release(mark)?;
                 Ok(result)
@@ -6207,18 +6173,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .ok_or_else(|| {
                 CodegenError::new("internal error: int comparison join has no parameter")
             })
-    }
-
-    /// Branch condition for a tagged `True`/`False` sentinel produced by the
-    /// typed int comparison path.
-    ///
-    /// Both `True` (17) and `False` (9) are non-zero, so a plain zero test
-    /// would always branch; compare against the `False` sentinel instead. This
-    /// avoids the `hydro_truthy` runtime call on the typed comparison path.
-    fn bool_cond(&mut self, value: Value) -> Value {
-        self.builder
-            .ins()
-            .icmp_imm(IntCC::NotEqual, value, FALSE_TAG)
     }
 
     /// Lower `lhs and rhs` / `lhs or rhs` to the value of the deciding
@@ -8617,13 +8571,15 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 }
                 let argc_value = self.builder.ins().iconst(self.ptr_ty, values.len() as i64);
                 let argv_ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
-                let scope = self.open_scope(argv_ptr, values.len())?;
+                // Every candidate is already rooted in this frame's scratch
+                // region by `lower_call`, so the argument copy does not need a
+                // second GC scope: publishing a scope costs two runtime calls
+                // per `min`/`max` in the hot loop.
                 let id = match builtin {
                     Builtin::Max => self.runtime.max,
                     _ => self.runtime.min,
                 };
                 let result = self.call_rt(id, &[argc_value, argv_ptr]);
-                self.close_scope(scope);
                 self.clear_stack_array(slot, values.len())?;
                 let result = result?;
                 self.emit_exc_check()?;

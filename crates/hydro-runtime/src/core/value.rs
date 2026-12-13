@@ -5793,6 +5793,27 @@ pub(crate) fn as_str_data(v: i64) -> Option<&'static StrData> {
     }
 }
 
+/// Borrows the payload of a *plain* `str` (kind [`KIND_STR`]), excluding
+/// subclass instances that wrap a string.
+///
+/// Equality and ordering may be overridden by a `str` subclass, so the hot
+/// native string comparison uses this check to stay authoritative only for
+/// plain strings; an instance keeps the `__eq__`/`__lt__` dispatch.
+pub(crate) fn plain_str_data(v: i64) -> Option<&'static StrData> {
+    if !is_heap(v) {
+        return None;
+    }
+    // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
+    let obj = unsafe { as_obj(v) }?;
+    if obj.kind != KIND_STR {
+        return None;
+    }
+    match obj.data_ref() {
+        ObjDataRef::Str(s) => Some(s),
+        _ => None,
+    }
+}
+
 /// Number of Python code points in a string value, in constant time.
 pub(crate) fn str_len(v: i64) -> Option<usize> {
     as_str_data(v).map(StrData::char_len)
@@ -5802,7 +5823,69 @@ pub(crate) fn str_len(v: i64) -> Option<usize> {
 /// end. Amortised O(1) for both ASCII and non-ASCII payloads.
 pub(crate) fn str_char_at(v: i64, index: usize) -> Option<i64> {
     let data = as_str_data(v)?;
-    data.char_at(index).map(|ch| str_alloc(ch.to_string()))
+    data.char_at(index).map(str_char_value)
+}
+
+/// Generation token for the cached Latin-1 one-character strings. `u64::MAX`
+/// means "no valid generation" (every slot is uninitialised).
+static CHAR_CACHE_GENERATION: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Shared one-character strings for `U+0000..=U+00FF`, mirroring CPython's
+/// cached latin-1 singletons. A heap pointer is never `0`, so `0` marks an
+/// uninitialised slot.
+static CHAR_CACHE: [AtomicI64; 256] = [const { AtomicI64::new(0) }; 256];
+
+/// Invalidates the one-character cache after the heap's process-wide roots are
+/// dropped. Called by the runtime reset after `heap::clear_global_roots`, so a
+/// slot from the previous program run is never reused against the freed heap.
+pub(crate) fn clear_char_cache() {
+    for slot in CHAR_CACHE.iter() {
+        slot.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    CHAR_CACHE_GENERATION.store(u64::MAX, std::sync::atomic::Ordering::Release);
+}
+
+/// Zeroes the cache when the heap generation advanced since the slots were
+/// created (a fresh program run reuses the same static storage).
+fn char_cache_refresh_generation() {
+    let generation = crate::heap::generation();
+    if CHAR_CACHE_GENERATION.load(std::sync::atomic::Ordering::Acquire) != generation {
+        for slot in CHAR_CACHE.iter() {
+            slot.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        CHAR_CACHE_GENERATION.store(generation, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The shared one-character `str` for `ch`.
+///
+/// Code points below `U+0100` come from `CHAR_CACHE`, so string indexing and
+/// iteration return the same immutable object for the same character instead
+/// of allocating a fresh `str` per access (CPython's latin-1 singletons).
+pub(crate) fn str_char_value(ch: char) -> i64 {
+    let code = ch as u32;
+    if code >= CHAR_CACHE.len() as u32 {
+        return str_alloc(ch.to_string());
+    }
+    char_cache_refresh_generation();
+    let slot = &CHAR_CACHE[code as usize];
+    let cached = slot.load(std::sync::atomic::Ordering::Acquire);
+    if cached != 0 {
+        return cached;
+    }
+    let value = str_alloc(ch.to_string());
+    // Root before publishing: a collector on another thread must never see an
+    // unrooted slot value. If a concurrent first access wins the race, this
+    // value stays rooted (a bounded, one-time leak) and the winner is returned.
+    crate::heap::add_global_root(value);
+    match slot.compare_exchange(
+        0,
+        value,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    ) {
+        Ok(_) => value,
+        Err(existing) => existing,
+    }
 }
 
 // Lone surrogates in the string payload

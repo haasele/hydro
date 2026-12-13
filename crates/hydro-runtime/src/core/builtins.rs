@@ -9747,7 +9747,36 @@ fn extremum(name: &str, argc: usize, argv: *const i64, want_max: bool) -> i64 {
             &format!("{name} expected at least 1 argument, got 0"),
         );
     }
+    // Two or more immediate integers compare directly: no key, no iterator and
+    // no `ops::binop`/truthiness round trip per candidate. Tagged payloads are
+    // monotonic, so the tagged `i64`s order exactly like the integers they
+    // encode. Ties keep the first candidate, like CPython.
+    if key == NONE && candidates.len() >= 2 {
+        if let Some(result) = extremum_immediates(candidates, want_max) {
+            return result;
+        }
+    }
     extremum_values(name, candidates, key, None, want_max)
+}
+
+/// The `max`/`min` of `candidates` when every one is a tagged immediate
+/// integer. Returns `None` for any other candidate (bool, heap int, float,
+/// string, ...), leaving the generic lenient comparison to decide.
+fn extremum_immediates(candidates: &[i64], want_max: bool) -> Option<i64> {
+    let mut best = *candidates.first()?;
+    if !value::is_int(best) {
+        return None;
+    }
+    for &item in &candidates[1..] {
+        if !value::is_int(item) {
+            return None;
+        }
+        let take = if want_max { item > best } else { item < best };
+        if take {
+            best = item;
+        }
+    }
+    Some(best)
 }
 
 /// Shared `max`/`min` evaluation over already-split candidates.

@@ -454,6 +454,16 @@ fn inplace_dunder_name(op: u32) -> Option<&'static str> {
 }
 
 pub(crate) fn binop(op: u32, a: i64, b: i64) -> i64 {
+    // `str == str` / `str != str` is the hottest comparison in character-wise
+    // loops. Resolving it here skips the format/path/union/set dispatch below;
+    // a `str` subclass instance is not a plain string and keeps the full
+    // protocol (including `__eq__` overrides) in `compare`.
+    if matches!(op, OP_EQ | OP_NE) {
+        if let (Some(left), Some(right)) = (value::plain_str_data(a), value::plain_str_data(b)) {
+            let equal = a == b || left.as_str() == right.as_str();
+            return value::bool_value(if op == OP_EQ { equal } else { !equal });
+        }
+    }
     // `str % args` is Python's printf-style formatting, not a numeric
     // operation. The template is copied out before any allocation.
     if op == OP_MOD {
@@ -2237,6 +2247,16 @@ fn compare_cells(op: u32, a: i64, b: i64) -> i64 {
 }
 
 fn compare(op: u32, a: i64, b: i64) -> i64 {
+    // Plain-string equality is the hottest comparison in character-wise loops;
+    // check it before the instance dispatch so a `str` operand pair never pays
+    // for `__eq__` resolution. A `str` *subclass* is kind `INSTANCE` and keeps
+    // the dispatch below, so overrides still win.
+    if matches!(op, OP_EQ | OP_NE) {
+        if let (Some(left), Some(right)) = (value::plain_str_data(a), value::plain_str_data(b)) {
+            let equal = a == b || left.as_str() == right.as_str();
+            return value::bool_value(if op == OP_EQ { equal } else { !equal });
+        }
+    }
     if let Some(result) = instance_comparison_raw(op, a, b) {
         return result;
     }
