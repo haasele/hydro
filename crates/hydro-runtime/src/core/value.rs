@@ -2225,6 +2225,30 @@ pub(crate) fn encode_file_text(text: &str, encoding: FileEncoding) -> Result<Vec
     Ok(out)
 }
 
+/// Encodes text written to a standard stream.
+///
+/// stdout (descriptor 1) uses the strict UTF-8 encoder, so a lone surrogate
+/// raises `UnicodeEncodeError` exactly like CPython's `sys.stdout`. stderr
+/// (descriptor 2) uses CPython's `backslashreplace` handler: a lone surrogate
+/// is rendered as its `\uNNNN` escape instead of raising.
+pub(crate) fn encode_std_stream_text(fd: i32, text: &str) -> Result<Vec<u8>, FileError> {
+    if fd == 2 {
+        let mut out = Vec::with_capacity(text.len());
+        for code in str_codes(text) {
+            match char::from_u32(code) {
+                Some(character) => {
+                    let mut buffer = [0u8; 4];
+                    out.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+                }
+                None => out.extend_from_slice(format!("\\u{code:04x}").as_bytes()),
+            }
+        }
+        Ok(out)
+    } else {
+        encode_file_text(text, FileEncoding::Utf8)
+    }
+}
+
 /// Decodes `bytes` with a concrete codec. Any BOM has already been stripped
 /// by the caller.
 pub(crate) fn decode_file_text(bytes: &[u8], encoding: FileEncoding) -> Result<String, FileError> {
@@ -17454,6 +17478,33 @@ mod tests {
             error.message(),
             "'utf-8' codec can't encode character '\\ud800' in position 0: \
              surrogates not allowed"
+        );
+    }
+
+    #[test]
+    fn std_stream_encoding_rejects_or_escapes_lone_surrogates() {
+        let surrogate = str_from_codes([0xD800]);
+        // `sys.stdout` is strict, so writing a lone surrogate raises.
+        let error = encode_std_stream_text(1, &surrogate).expect_err("stdout is strict");
+        assert_eq!(
+            error.message(),
+            "'utf-8' codec can't encode character '\\ud800' in position 0: \
+             surrogates not allowed"
+        );
+        // `sys.stderr` uses `backslashreplace`, so the surrogate is escaped.
+        assert_eq!(
+            encode_std_stream_text(2, &surrogate).expect("stderr escapes"),
+            b"\\ud800"
+        );
+        // Ordinary text, including astral code points, is plain UTF-8 on both.
+        let text = str_from_codes([0x61, 0x1F600]);
+        assert_eq!(
+            encode_std_stream_text(1, &text).unwrap(),
+            "a\u{1F600}".as_bytes()
+        );
+        assert_eq!(
+            encode_std_stream_text(2, &text).unwrap(),
+            "a\u{1F600}".as_bytes()
         );
     }
 

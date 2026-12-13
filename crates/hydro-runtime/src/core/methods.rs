@@ -15636,7 +15636,7 @@ fn std_stream_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             }
             match write_std_stream(stream.fd(), text) {
                 Ok(count) => ops::int_result(count as i64),
-                Err(error) => exc::raise_with_message(OS_ERROR, &format!("write: {error}")),
+                Err(error) => value::raise_file_error(error),
             }
         }
         "flush" => {
@@ -15779,17 +15779,24 @@ fn read_std_stream(size: i64) -> std::io::Result<String> {
 }
 
 /// Writes `text` to fd 1/2 and flushes it; returns the character count.
-fn write_std_stream(fd: i32, text: &str) -> std::io::Result<usize> {
+///
+/// The text is encoded through the surrogate-aware standard-stream path:
+/// stdout raises `UnicodeEncodeError` for a lone surrogate and stderr renders
+/// it with CPython's `backslashreplace` handler, instead of emitting the
+/// internal mirror code point's bytes (see [`value::encode_std_stream_text`]).
+fn write_std_stream(fd: i32, text: &str) -> Result<usize, value::FileError> {
+    let bytes = value::encode_std_stream_text(fd, text)?;
+    let write_error = |error: std::io::Error| value::FileError::Os(format!("write: {error}"));
     if fd == 2 {
         let stderr = std::io::stderr();
         let mut out = stderr.lock();
-        out.write_all(text.as_bytes())?;
-        out.flush()?;
+        out.write_all(&bytes).map_err(write_error)?;
+        out.flush().map_err(write_error)?;
     } else {
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
-        out.write_all(text.as_bytes())?;
-        out.flush()?;
+        out.write_all(&bytes).map_err(write_error)?;
+        out.flush().map_err(write_error)?;
     }
     Ok(text.chars().count())
 }

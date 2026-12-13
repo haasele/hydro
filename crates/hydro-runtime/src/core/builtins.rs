@@ -9787,9 +9787,13 @@ fn input_value(prompt: Option<i64>) -> i64 {
                 ),
             );
         };
+        let bytes = match value::encode_std_stream_text(1, text) {
+            Ok(bytes) => bytes,
+            Err(error) => return value::raise_file_error(error),
+        };
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
-        let _ = stdout.write_all(text.as_bytes());
+        let _ = stdout.write_all(&bytes);
         let _ = stdout.flush();
     }
     let mut line = String::new();

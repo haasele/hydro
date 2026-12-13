@@ -659,15 +659,29 @@ pub(crate) fn pathlike_class() -> i64 {
     if let Some(cached) = globals::registry_get(KEY) {
         return cached;
     }
-    let methods = vec![(
-        "__class_getitem__".to_string(),
-        value::function_new(
-            pathlike_class_getitem_entry as *const () as usize,
-            2,
+    let methods = vec![
+        (
             "__class_getitem__".to_string(),
+            value::function_new(
+                pathlike_class_getitem_entry as *const () as usize,
+                2,
+                "__class_getitem__".to_string(),
+            ),
+            hydro_ir::MethodKind::Classmethod,
         ),
-        hydro_ir::MethodKind::Classmethod,
-    )];
+        // `os.PathLike.register(PurePath)`: membership is structural (any
+        // class with `__fspath__` is a PathLike), so the ABC registration is a
+        // no-op that only needs to exist.
+        (
+            "register".to_string(),
+            value::function_new(
+                pathlike_register_entry as *const () as usize,
+                2,
+                "register".to_string(),
+            ),
+            hydro_ir::MethodKind::Classmethod,
+        ),
+    ];
     let class = value::class_new_full("PathLike".to_string(), NONE, methods, Vec::new());
     globals::registry_set(KEY, class);
     class
@@ -682,6 +696,12 @@ pub(crate) fn is_pathlike_class(class: i64) -> bool {
 /// of CPython's `os.PathLike.__subclasshook__`.
 pub(crate) fn class_has_fspath(class: i64) -> bool {
     value::class_lookup(class, "__fspath__").is_some()
+}
+
+/// `os.PathLike.register(subclass)`: virtual registration is a no-op because
+/// the runtime recognises a path-like value structurally (`__fspath__`).
+extern "C" fn pathlike_register_entry(_argv: *const i64) -> i64 {
+    NONE
 }
 
 /// `os.PathLike.__class_getitem__`: the annotation-only parameterization is
@@ -7779,6 +7799,11 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
         "_COPYFILE_DATA" => encode_int(2),
         // `os.DirEntry`: the `scandir` entry class.
         "DirEntry" => os_dir_entry_class(),
+        // `os.stat_result`: the struct-sequence class `os.stat()` returns;
+        // importable as a type (`pathlib._os` reads `stat_result.st_flags`).
+        "stat_result" => crate::modules::helpers::structseq::structseq_class(
+            &crate::modules::helpers::structseq::STAT_RESULT_LAYOUT,
+        ),
         // `spawn(3)` modes; `P_OVERLAY` is absent on POSIX, as in CPython.
         "P_WAIT" => encode_int(0),
         "P_NOWAIT" => encode_int(1),
@@ -7925,6 +7950,18 @@ mod times_result_tests {
                 "elapsed"
             ]
         );
+    }
+
+    #[test]
+    fn stat_result_class_is_exposed() {
+        // `pathlib._os` reads `os.stat_result` while importing; a missing
+        // attribute broke every test that imports pathlib.
+        exc::init();
+        let class = get("os", "stat_result");
+        assert!(!exc::pending());
+        assert_eq!(value::class_display_name(class), Some("stat_result"));
+        assert_eq!(as_int(attribute(class, "n_sequence_fields")), 10);
+        assert_eq!(as_int(attribute(class, "n_unnamed_fields")), 3);
     }
 
     #[test]
