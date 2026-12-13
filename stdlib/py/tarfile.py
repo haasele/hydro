@@ -754,12 +754,15 @@ class _FileInFile(object):
         self.closed = True
 #class _FileInFile
 
-class ExFileObject(io.BufferedReader):
+class ExFileObject(_FileInFile):
 
     def __init__(self, tarfile, tarinfo):
-        fileobj = _FileInFile(tarfile.fileobj, tarinfo.offset_data,
+        # Hydro's native `io.BufferedReader` cannot be subclassed at the Python
+        # level (the C initializer is not exposed), so the extracted-file
+        # object *is* the `_FileInFile` reader; it provides read/seek/readinto/
+        # close directly.
+        super().__init__(tarfile.fileobj, tarinfo.offset_data,
                 tarinfo.size, tarinfo.name, tarinfo.sparse)
-        super().__init__(fileobj)
 #class ExFileObject
 
 

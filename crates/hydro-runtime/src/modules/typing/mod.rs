@@ -1531,8 +1531,10 @@ fn generic_alias_text(instance: i64, depth: usize) -> String {
 /// Name of an alias origin: a class or builtin name, otherwise the origin's
 /// own `repr` (a PEP 695 alias renders as its name).
 fn alias_origin_text(origin: i64) -> String {
-    if let Some(name) = value::class_display_name(origin) {
-        return name.to_string();
+    // A user class renders its module-qualified name (`__main__.Box[int]`),
+    // exactly like `type.__repr__`; builtin origins stay bare (`list[int]`).
+    if value::as_class(origin).is_some() {
+        return value::class_repr_name(origin);
     }
     if let Some(function) = value::as_function(origin) {
         return function.name.clone();

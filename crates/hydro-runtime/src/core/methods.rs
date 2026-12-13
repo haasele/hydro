@@ -8055,6 +8055,17 @@ fn path_attr(obj: i64, attr: &str) -> i64 {
             list
         }
         "parent" => value::path_new(path_parent(&path)),
+        "parents" => {
+            let ancestors = path_ancestors(&path);
+            let list = value::list_new(Vec::new());
+            let roots = crate::heap::root_values(std::slice::from_ref(&list));
+            for ancestor in ancestors {
+                let item = value::path_new(ancestor);
+                container::list_append(list, item);
+            }
+            crate::heap::release_roots(roots);
+            list
+        }
         "path" => value::str_alloc(path),
         // `PurePath.anchor`: the drive plus root (`/` on POSIX, `//` only for
         // exactly two leading slashes), empty for a relative path.
@@ -10233,7 +10244,31 @@ fn float_integer_ratio(number: f64) -> (BigInt, BigInt) {
     } else {
         denominator <<= (-exponent) as u32;
     }
+    // CPython reports the ratio in lowest terms (so `Fraction(1.5)` is 3/2,
+    // not the raw mantissa form).
+    let gcd = bigint_gcd(numerator.clone(), denominator.clone());
+    if gcd > BigInt::from(1) {
+        numerator /= &gcd;
+        denominator /= &gcd;
+    }
     (numerator, denominator)
+}
+
+/// Euclidean greatest common divisor for two integers.
+fn bigint_gcd(mut a: BigInt, mut b: BigInt) -> BigInt {
+    if a < BigInt::from(0) {
+        a = -a;
+    }
+    if b < BigInt::from(0) {
+        b = -b;
+    }
+    let zero = BigInt::from(0);
+    while b != zero {
+        let remainder = &a % &b;
+        a = b;
+        b = remainder;
+    }
+    a
 }
 
 /// Methods of builtin iterator objects: `__next__`, `__iter__`,
@@ -16216,6 +16251,20 @@ fn path_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             }
             value::path_new(path_parent(&path))
         }
+        "parents" => {
+            if let Some(err) = check_arity("Path", method, args.len(), 0, 0) {
+                return err;
+            }
+            let ancestors = path_ancestors(&path);
+            let list = value::list_new(Vec::new());
+            let roots = crate::heap::root_values(std::slice::from_ref(&list));
+            for ancestor in ancestors {
+                let item = value::path_new(ancestor);
+                container::list_append(list, item);
+            }
+            crate::heap::release_roots(roots);
+            list
+        }
         "joinpath" => {
             let mut joined = path;
             for &arg in args {
@@ -16707,6 +16756,27 @@ fn path_parent(path: &str) -> String {
     } else {
         joined
     }
+}
+
+/// The logical ancestors of `path`, nearest first.
+///
+/// `PurePosixPath("/a/b").parents` is `["/a", "/"]`, and a relative path ends
+/// at `"."`. The root and `"."` have no parents.
+fn path_ancestors(path: &str) -> Vec<String> {
+    let mut ancestors = Vec::new();
+    let mut current = path.to_string();
+    loop {
+        let parent = path_parent(&current);
+        if parent == current {
+            break;
+        }
+        ancestors.push(parent.clone());
+        if parent == "/" || parent == "." {
+            break;
+        }
+        current = parent;
+    }
+    ancestors
 }
 
 /// Absolute form of `path`, joining the current directory for relative paths.

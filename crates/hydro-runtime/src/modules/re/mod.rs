@@ -616,16 +616,18 @@ fn ascii_shorthand(pattern: &str) -> String {
                     continue;
                 }
                 Some('s') => {
+                    // The explicit class must survive verbose mode, which
+                    // strips literal whitespace, so the space is hex-escaped.
                     out.push_str(if in_class {
-                        " \\t\\n\\r\\x0B\\f"
+                        "\\x20\\t\\n\\r\\x0B\\f"
                     } else {
-                        "[ \\t\\n\\r\\x0B\\f]"
+                        "[\\x20\\t\\n\\r\\x0B\\f]"
                     });
                     index += 2;
                     continue;
                 }
                 Some('S') if !in_class => {
-                    out.push_str("[^ \\t\\n\\r\\x0B\\f]");
+                    out.push_str("[^\\x20\\t\\n\\r\\x0B\\f]");
                     index += 2;
                     continue;
                 }

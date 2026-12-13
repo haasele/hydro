@@ -384,6 +384,17 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         },
     ),
     (
+        "BytesIO.getbuffer",
+        stdlib::FunctionSpec {
+            name: "BytesIO.getbuffer",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Bytes,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
         "BytesIO.seek",
         stdlib::FunctionSpec {
             name: "BytesIO.seek",

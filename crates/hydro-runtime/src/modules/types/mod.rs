@@ -55,6 +55,7 @@ use crate::core::globals;
 use crate::exc::{self, ATTRIBUTE_ERROR, NOT_IMPLEMENTED_ERROR, TYPE_ERROR};
 use crate::heap;
 use crate::methods;
+use crate::ops;
 use crate::value::{self, NONE};
 
 /// The class value for `types.<name>` when the name is a real class the
@@ -752,6 +753,9 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     if let Some(result) = dynamic_class_attribute_method(function, args) {
         return result;
     }
+    if let Some(method) = function.strip_prefix("mappingproxy.") {
+        return mappingproxy_method(method, args);
+    }
     match function {
         "SimpleNamespace" => {
             if args.len() > 1 {
@@ -778,9 +782,8 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             let class = method_type_class();
             crate::builtins::call(class, args.len(), args.as_ptr())
         }
-        // The mapping proxy is a read-only view; returning the mapping is
-        // sufficient for the `tomllib` immutable-table construction.
-        "MappingProxyType" => args.first().copied().unwrap_or(NONE),
+        // The mapping proxy is a read-only view over its argument mapping.
+        "MappingProxyType" => mappingproxy_new(args),
         "ModuleType.__init__" => module_type_init(args),
         // Native members of the traceback class (see `exc::traceback_class`).
         "TracebackType.__init__" => exc::traceback_init(args),
@@ -3491,6 +3494,129 @@ fn all_names_list() -> i64 {
     heap::release_roots(list_roots);
     heap::release_roots(roots);
     list
+}
+
+/// Hidden backing-mapping attribute of a `mappingproxy` value.
+///
+/// Sharing the runtime's generic mapping slot lets `dict(proxy)` and the
+/// mapping protocol read the live entries while `isinstance(proxy, dict)`
+/// stays false (the value is an instance, not a dict).
+const MAPPING_PROXY_STORAGE: &str = value::MAPPING_STORAGE_ATTR;
+
+fn mappingproxy_class() -> i64 {
+    const KEY: &str = "types.mappingproxy.class";
+    if let Some(class) = globals::registry_get(KEY) {
+        return class;
+    }
+    let methods = [
+        ("mappingproxy.__getitem__", 2),
+        ("mappingproxy.__setitem__", 3),
+        ("mappingproxy.__delitem__", 2),
+        ("mappingproxy.__contains__", 2),
+        ("mappingproxy.__iter__", 1),
+        ("mappingproxy.__len__", 1),
+        ("mappingproxy.__eq__", 2),
+        ("mappingproxy.__repr__", 1),
+        ("mappingproxy.get", 3),
+        ("mappingproxy.keys", 1),
+        ("mappingproxy.values", 1),
+        ("mappingproxy.items", 1),
+        ("mappingproxy.copy", 1),
+    ];
+    let method_values = methods
+        .iter()
+        .map(|(name, arity)| {
+            (
+                name.strip_prefix("mappingproxy.").unwrap_or(name).to_string(),
+                value::native_function_new("types", name, *arity),
+            )
+        })
+        .collect();
+    let class = value::class_new("mappingproxy".to_string(), NONE, method_values);
+    globals::registry_set(KEY, class);
+    class
+}
+
+fn mappingproxy_new(args: &[i64]) -> i64 {
+    let Some(&mapping) = args.first() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "MappingProxyType() missing required argument 'mapping'",
+        );
+    };
+    if value::as_dict(mapping).is_none() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "mappingproxy() argument must be a mapping",
+        );
+    }
+    let instance = value::instance_new(mappingproxy_class());
+    let roots = heap::root_values(&[instance, mapping]);
+    value::instance_setattr(instance, MAPPING_PROXY_STORAGE.to_string(), mapping);
+    heap::release_roots(roots);
+    instance
+}
+
+fn mappingproxy_method(method: &str, args: &[i64]) -> i64 {
+    let instance = args[0];
+    let Some(mapping) = value::instance_attr(instance, MAPPING_PROXY_STORAGE) else {
+        return exc::raise_with_message(TYPE_ERROR, "mappingproxy storage is missing");
+    };
+    match method {
+        "__getitem__" => container::subscript(mapping, args[1]),
+        "__setitem__" | "__delitem__" => exc::raise_with_message(
+            TYPE_ERROR,
+            "'mappingproxy' object does not support item assignment",
+        ),
+        "__contains__" => ops::binop(ops::OP_IN, args[1], mapping),
+        "__iter__" => {
+            let keys = value::as_dict(mapping)
+                .map(|pairs| pairs.iter().map(|(key, _)| *key).collect())
+                .unwrap_or_default();
+            crate::iter::iter_new(value::list_new(keys))
+        }
+        "__len__" => crate::builtins::len(mapping),
+        "__eq__" => ops::binop(ops::OP_EQ, mapping, args[1]),
+        "__repr__" => value::str_alloc(value::to_string(mapping)),
+        "get" => {
+            if ops::binop(ops::OP_IN, args[1], mapping) == value::TRUE {
+                container::subscript(mapping, args[1])
+            } else {
+                args.get(2).copied().unwrap_or(NONE)
+            }
+        }
+        "keys" => value::list_new(
+            value::as_dict(mapping)
+                .map(|pairs| pairs.iter().map(|(key, _)| *key).collect())
+                .unwrap_or_default(),
+        ),
+        "values" => value::list_new(
+            value::as_dict(mapping)
+                .map(|pairs| pairs.iter().map(|(_, item)| *item).collect())
+                .unwrap_or_default(),
+        ),
+        "items" => value::list_new(
+            value::as_dict(mapping)
+                .map(|pairs| {
+                    pairs
+                        .iter()
+                        .map(|(key, item)| {
+                            let roots = heap::root_values(&[*key, *item]);
+                            let tuple = value::tuple_new(vec![*key, *item]);
+                            heap::release_roots(roots);
+                            tuple
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        ),
+        "copy" => value::dict_new(
+            value::as_dict(mapping)
+                .map(|pairs| pairs.to_vec())
+                .unwrap_or_default(),
+        ),
+        _ => missing_attribute("types", method),
+    }
 }
 
 /// Extra names `vars(types)` lists beyond the central spec.

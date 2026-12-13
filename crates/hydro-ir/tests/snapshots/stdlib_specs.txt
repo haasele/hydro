@@ -960,6 +960,7 @@ module statistics
   fn median min=1 max=1 ret=Float params=[] dynamic_keywords=false
   fn pstdev min=1 max=1 ret=Float params=[] dynamic_keywords=false
   fn stdev min=1 max=1 ret=Float params=[] dynamic_keywords=false
+  fn _normal_dist_inv_cdf min=3 max=3 ret=Float params=[] dynamic_keywords=false
   const StatisticsError ty=Any
 module json
   fn dumps min=1 max=10 ret=Str params=["obj", "indent", "ensure_ascii", "separators", "sort_keys", "skipkeys", "check_circular", "allow_nan", "default", "cls"] dynamic_keywords=false
@@ -1951,6 +1952,7 @@ module collections
   fn OrderedDict min=0 max=1 ret=Any params=[] dynamic_keywords=true
   fn Counter min=0 max=1 ret=Any params=[] dynamic_keywords=true
   fn namedtuple min=2 max=5 ret=Any params=["typename", "field_names", "rename", "defaults", "module"] dynamic_keywords=false
+  fn _install_namedtuple min=1 max=1 ret=Any params=[] dynamic_keywords=false
   const abc ty=Any
   const deque ty=Any
   const ChainMap ty=Any
@@ -2990,6 +2992,7 @@ module shutil
   const ReadError ty=Any
   const ExecError ty=Any
   const _GiveupOnFastCopy ty=Any
+  const os ty=Any
 module textwrap
   fn dedent min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn _textwrap_split min=2 max=2 ret=List params=[] dynamic_keywords=false
@@ -3024,6 +3027,7 @@ module dataclasses
   const MISSING ty=Any
   const KW_ONLY ty=Any
   const _HAS_DEFAULT_FACTORY ty=Any
+  const FrozenInstanceError ty=Any
 module datetime
   fn _datetime_now min=0 max=1 ret=Any params=["tz"] dynamic_keywords=false
   fn _datetime_utcnow min=0 max=0 ret=Any params=[] dynamic_keywords=false
@@ -4894,7 +4898,6 @@ module http
   const client ty=Any
   const cookies ty=Any
   const cookiejar ty=Any
-  const server ty=Any
 module http.client
   fn _create_https_context min=1 max=1 ret=Any params=["http_version"] dynamic_keywords=true
   const HTTPException ty=Any
@@ -6114,6 +6117,7 @@ module _statistics
   fn median min=1 max=1 ret=Float params=[] dynamic_keywords=false
   fn pstdev min=1 max=1 ret=Float params=[] dynamic_keywords=false
   fn stdev min=1 max=1 ret=Float params=[] dynamic_keywords=false
+  fn _normal_dist_inv_cdf min=3 max=3 ret=Float params=[] dynamic_keywords=false
   const StatisticsError ty=Any
 module _queue
   fn Queue min=0 max=1 ret=Any params=["maxsize"] dynamic_keywords=false

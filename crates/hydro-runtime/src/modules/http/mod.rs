@@ -5958,6 +5958,26 @@ const HTTP_STATUSES: [(&str, i64, &str, &str); 66] = [
     ),
 ];
 
+/// The cached `IntEnum` base of `HTTPStatus`.
+///
+/// CPython declares `HTTPStatus(IntEnum)`, so
+/// `HTTPStatus.OK.__class__.__mro__[1].__name__` is `IntEnum`. Hydro's enum
+/// support is source-backed and this native int subclass carries the observable
+/// hierarchy only; `int` remains the behavioural base.
+fn http_intenum_class() -> i64 {
+    const KEY: &str = "http.HTTPStatus.intenum";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let class = value::class_new(
+        "IntEnum".to_string(),
+        value::native_class("int"),
+        Vec::new(),
+    );
+    globals::registry_set(KEY, class);
+    class
+}
+
 fn http_status_class() -> i64 {
     const KEY: &str = "http.HTTPStatus.class";
     if let Some(cached) = globals::registry_get(KEY) {
@@ -5997,7 +6017,7 @@ fn http_status_class() -> i64 {
     }
     let class = value::class_new_full(
         "HTTPStatus".to_string(),
-        value::native_class("int"),
+        http_intenum_class(),
         methods,
         Vec::new(),
     );

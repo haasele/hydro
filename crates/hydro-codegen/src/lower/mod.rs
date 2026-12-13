@@ -2349,6 +2349,13 @@ struct Lower<'a, 'b, M: Module> {
     next_temp: u32,
     terminated: bool,
     func_refs: HashMap<FuncId, FuncRef>,
+    /// Constant `str` values already materialised in the current block.
+    ///
+    /// CPython's compiler folds equal literals in one code object into a
+    /// single constant, so `"a" is "a"` is true. The cache reproduces that
+    /// identity within a block; switching blocks clears it because an SSA
+    /// value does not dominate a sibling block.
+    str_consts: HashMap<String, Value>,
 }
 
 impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
@@ -2437,6 +2444,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             next_temp: temp_var_base,
             terminated: false,
             func_refs: HashMap::new(),
+            str_consts: HashMap::new(),
         })
     }
 
@@ -2880,6 +2888,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     fn switch_to(&mut self, block: Block) {
         self.builder.switch_to_block(block);
         self.terminated = false;
+        // A cached constant's SSA value is defined in the block it was first
+        // materialised in; it does not dominate a sibling block.
+        self.str_consts.clear();
     }
 
     fn jump(&mut self, block: Block) {
@@ -3389,11 +3400,18 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     }
 
     fn str_const(&mut self, text: &str) -> Result<Value, CodegenError> {
+        // Equal string literals in one block are one object, matching the
+        // CPython compiler's constant folding (`"a" is "a"`).
+        if let Some(value) = self.str_consts.get(text).copied() {
+            return Ok(value);
+        }
         let (slot, len) = make_bytes_slot(&mut self.builder, text.as_bytes())?;
         let ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
         let len_value = self.builder.ins().iconst(self.ptr_ty, len as i64);
         let id = self.runtime.str_new;
-        self.call_rt(id, &[ptr, len_value])
+        let value = self.call_rt(id, &[ptr, len_value])?;
+        self.str_consts.insert(text.to_string(), value);
+        Ok(value)
     }
 
     /// Materialise an arbitrary-precision integer literal through

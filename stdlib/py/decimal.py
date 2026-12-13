@@ -98,12 +98,14 @@ NaN
 >>>
 """
 
-try:
-    from _decimal import *
-    from _decimal import __version__  # noqa: F401
-    from _decimal import __libmpdec_version__  # noqa: F401
-except ImportError:
-    import _pydecimal
-    import sys
-    _pydecimal.__doc__ = __doc__
-    sys.modules[__name__] = _pydecimal
+# Hydro runs CPython-free: its native `_decimal` accelerator does not yet
+# cover the full public surface, so the vendored pure-Python implementation is
+# the module body. Re-exporting its names here keeps `import decimal` and
+# `from decimal import ...` behaving like the C-backed module.
+import _pydecimal
+from _pydecimal import *  # noqa: F401,F403
+from _pydecimal import __version__  # noqa: F401
+from _pydecimal import __libmpdec_version__  # noqa: F401
+
+_pydecimal.__doc__ = __doc__
+del _pydecimal

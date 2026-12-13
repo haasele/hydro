@@ -15,6 +15,7 @@ use num_bigint::{BigInt, Sign};
 use crate::container;
 use crate::core::globals;
 use crate::exc::{self, OVERFLOW_ERROR, TYPE_ERROR, VALUE_ERROR, ZERO_DIVISION_ERROR};
+use crate::methods;
 use crate::ops;
 use crate::value::{self, NONE};
 
@@ -60,6 +61,14 @@ const NUMERATOR: &str = "Fraction.numerator";
 const DENOMINATOR: &str = "Fraction.denominator";
 const FROM_FLOAT: &str = "Fraction.from_float";
 const FROM_COPRIME: &str = "Fraction._from_coprime_ints";
+const FROM_DECIMAL: &str = "Fraction.from_decimal";
+const LIMIT_DENOMINATOR: &str = "Fraction.limit_denominator";
+const FLOOR: &str = "Fraction.__floor__";
+const CEIL: &str = "Fraction.__ceil__";
+const TRUNC: &str = "Fraction.__trunc__";
+const IS_INTEGER: &str = "Fraction.is_integer";
+const AS_INTEGER_RATIO: &str = "Fraction.as_integer_ratio";
+const REDUCE: &str = "Fraction.__reduce__";
 
 /// Exact rational value.
 #[derive(Clone, Debug)]
@@ -183,6 +192,46 @@ fn fraction_class() -> i64 {
         ("__divmod__".to_string(), native(DIVMOD, 2), hydro_ir::MethodKind::Normal),
         ("__rdivmod__".to_string(), native(RDIVMOD, 2), hydro_ir::MethodKind::Normal),
         ("__round__".to_string(), native(ROUND, 2), hydro_ir::MethodKind::Normal),
+        (
+            "__floor__".to_string(),
+            native(FLOOR, 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "__ceil__".to_string(),
+            native(CEIL, 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "__trunc__".to_string(),
+            native(TRUNC, 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "is_integer".to_string(),
+            native(IS_INTEGER, 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "as_integer_ratio".to_string(),
+            native(AS_INTEGER_RATIO, 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "__reduce__".to_string(),
+            native(REDUCE, 1),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "limit_denominator".to_string(),
+            native(LIMIT_DENOMINATOR, 2),
+            hydro_ir::MethodKind::Normal,
+        ),
+        (
+            "from_decimal".to_string(),
+            native(FROM_DECIMAL, 2),
+            hydro_ir::MethodKind::Classmethod,
+        ),
         (
             "from_float".to_string(),
             native(FROM_FLOAT, 2),
@@ -753,6 +802,175 @@ fn denominator(args: &[i64]) -> i64 {
     value::instance_attr(args[0], "_f_den").unwrap_or_else(|| ops::int_result(1))
 }
 
+/// Floor division of two `BigInt`s (the denominator is always positive).
+fn floor_div_big(a: &BigInt, b: &BigInt) -> BigInt {
+    let quotient = a / b;
+    let remainder = a % b;
+    if remainder.sign() == Sign::Minus {
+        quotient - 1
+    } else {
+        quotient
+    }
+}
+
+fn fraction_floor(args: &[i64]) -> i64 {
+    let Some(ratio) = read_ratio(args[0]) else {
+        return type_error("__floor__() requires a Fraction".to_string());
+    };
+    encode(floor_div_big(&ratio.num, &ratio.den))
+}
+
+fn fraction_ceil(args: &[i64]) -> i64 {
+    let Some(ratio) = read_ratio(args[0]) else {
+        return type_error("__ceil__() requires a Fraction".to_string());
+    };
+    encode(-floor_div_big(&-&ratio.num, &ratio.den))
+}
+
+fn fraction_trunc(args: &[i64]) -> i64 {
+    let Some(ratio) = read_ratio(args[0]) else {
+        return type_error("__trunc__() requires a Fraction".to_string());
+    };
+    encode(&ratio.num / &ratio.den)
+}
+
+fn fraction_is_integer(args: &[i64]) -> i64 {
+    match read_ratio(args[0]) {
+        Some(ratio) => value::bool_value(ratio.den == BigInt::from(1)),
+        None => value::FALSE,
+    }
+}
+
+fn fraction_as_integer_ratio(args: &[i64]) -> i64 {
+    let Some(ratio) = read_ratio(args[0]) else {
+        return type_error("as_integer_ratio() requires a Fraction".to_string());
+    };
+    let num = encode(ratio.num);
+    let den = encode(ratio.den);
+    let roots = crate::heap::root_values(&[num, den]);
+    let result = value::tuple_new(vec![num, den]);
+    crate::heap::release_roots(roots);
+    result
+}
+
+fn fraction_reduce(args: &[i64]) -> i64 {
+    let Some(ratio) = read_ratio(args[0]) else {
+        return type_error("__reduce__() requires a Fraction".to_string());
+    };
+    let class = value::instance_class_value(args[0]).unwrap_or_else(fraction_class);
+    let num = encode(ratio.num);
+    let den = encode(ratio.den);
+    let roots = crate::heap::root_values(&[num, den, class]);
+    let pair = value::tuple_new(vec![num, den]);
+    let roots = {
+        crate::heap::release_roots(roots);
+        crate::heap::root_values(&[pair, class])
+    };
+    let result = value::tuple_new(vec![class, pair]);
+    crate::heap::release_roots(roots);
+    result
+}
+
+fn from_decimal(args: &[i64]) -> i64 {
+    let class = args.first().copied().unwrap_or_else(fraction_class);
+    let decimal = args.get(1).copied().unwrap_or(NONE);
+    let pair = methods::call(
+        decimal,
+        b"as_integer_ratio".as_ptr(),
+        16,
+        0,
+        std::ptr::null(),
+    );
+    if exc::pending() {
+        let _ = exc::clear();
+        return type_error(format!(
+            "Fraction.from_decimal() only takes Decimals, not {} ({})",
+            value::repr(decimal),
+            value::type_name(decimal)
+        ));
+    }
+    let Some(items) = value::as_tuple(pair).filter(|items| items.len() == 2) else {
+        return type_error(format!(
+            "Fraction.from_decimal() only takes Decimals, not {} ({})",
+            value::repr(decimal),
+            value::type_name(decimal)
+        ));
+    };
+    let (Some(num), Some(den)) = (to_bigint(items[0]), to_bigint(items[1])) else {
+        return type_error("Fraction.from_decimal() got a non-integer ratio".to_string());
+    };
+    match Ratio::new(num, den) {
+        Ok(ratio) => fraction_from_ratio(class, ratio),
+        Err(error) => error,
+    }
+}
+
+fn limit_denominator(args: &[i64]) -> i64 {
+    let Some(ratio) = read_ratio(args[0]) else {
+        return type_error("limit_denominator() requires a Fraction".to_string());
+    };
+    let max = match args.get(1).copied() {
+        None | Some(NONE) => BigInt::from(1_000_000),
+        Some(argument) => match to_bigint(argument) {
+            Some(value) => value,
+            None => {
+                return type_error(format!(
+                    "max_denominator should be an integer, not {}",
+                    value::type_name(argument)
+                ))
+            }
+        },
+    };
+    if max < BigInt::from(1) {
+        return exc::raise_with_message(
+            VALUE_ERROR,
+            "max_denominator should be at least 1",
+        );
+    }
+    let class = value::instance_class_value(args[0]).unwrap_or_else(fraction_class);
+    if ratio.den <= max {
+        return fraction_from_ratio(class, ratio);
+    }
+    let (mut p0, mut q0, mut p1, mut q1) = (
+        BigInt::from(0),
+        BigInt::from(1),
+        BigInt::from(1),
+        BigInt::from(0),
+    );
+    let mut n = ratio.num.clone();
+    let mut d = ratio.den.clone();
+    loop {
+        let a = floor_div_big(&n, &d);
+        let q2 = &q0 + &a * &q1;
+        if q2 > max {
+            break;
+        }
+        let p2 = &p0 + &a * &p1;
+        p0 = p1;
+        q0 = q1;
+        p1 = p2;
+        q1 = q2;
+        let r = &n - &a * &d;
+        n = d;
+        d = r;
+    }
+    let k = (&max - &q0) / &q1;
+    let candidate_num = &p0 + &k * &p1;
+    let candidate_den = &q0 + &k * &q1;
+    let two = BigInt::from(2);
+    if &two * &d * &candidate_den <= ratio.den {
+        fraction_from_ratio(class, Ratio { num: p1, den: q1 })
+    } else {
+        fraction_from_ratio(
+            class,
+            Ratio {
+                num: candidate_num,
+                den: candidate_den,
+            },
+        )
+    }
+}
+
 // -------------------------------------------------------------------------
 // Module dispatch
 // -------------------------------------------------------------------------
@@ -1037,6 +1255,14 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         DENOMINATOR => denominator(args),
         FROM_FLOAT => from_float(args),
         FROM_COPRIME => from_coprime(args),
+        FROM_DECIMAL => from_decimal(args),
+        LIMIT_DENOMINATOR => limit_denominator(args),
+        FLOOR => fraction_floor(args),
+        CEIL => fraction_ceil(args),
+        TRUNC => fraction_trunc(args),
+        IS_INTEGER => fraction_is_integer(args),
+        AS_INTEGER_RATIO => fraction_as_integer_ratio(args),
+        REDUCE => fraction_reduce(args),
         _ => exc::raise_with_message(
             exc::ATTRIBUTE_ERROR,
             &format!("module 'fractions' has no attribute '{function}'"),
@@ -1090,6 +1316,14 @@ static SPECS: &[(&str, hydro_ir::stdlib::FunctionSpec)] = &[
     (DENOMINATOR, spec(DENOMINATOR, 1, 1)),
     (FROM_FLOAT, spec(FROM_FLOAT, 2, 2)),
     (FROM_COPRIME, spec(FROM_COPRIME, 3, 3)),
+    (FROM_DECIMAL, spec(FROM_DECIMAL, 2, 2)),
+    (LIMIT_DENOMINATOR, spec(LIMIT_DENOMINATOR, 1, 2)),
+    (FLOOR, spec(FLOOR, 1, 1)),
+    (CEIL, spec(CEIL, 1, 1)),
+    (TRUNC, spec(TRUNC, 1, 1)),
+    (IS_INTEGER, spec(IS_INTEGER, 1, 1)),
+    (AS_INTEGER_RATIO, spec(AS_INTEGER_RATIO, 1, 1)),
+    (REDUCE, spec(REDUCE, 1, 1)),
 ];
 
 const fn spec(

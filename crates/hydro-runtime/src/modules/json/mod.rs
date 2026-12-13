@@ -20,7 +20,7 @@ fn serialize_error(v: i64) -> i64 {
         TYPE_ERROR,
         &format!(
             "Object of type {} is not JSON serializable",
-            value::type_name(v)
+            value::type_name_of(v)
         ),
     )
 }
@@ -29,9 +29,94 @@ fn circular_error() -> i64 {
     exc::raise_with_message(VALUE_ERROR, "Circular reference detected")
 }
 
-fn json_parse_error(message: &str) -> i64 {
-    exc::raise_with_message(VALUE_ERROR, message)
+/// The cached `json.JSONDecodeError` class (a `ValueError` subclass).
+fn json_decode_error_class() -> i64 {
+    const KEY: &str = "json.JSONDecodeError.class";
+    const GENERATION: &str = "json.JSONDecodeError.generation";
+    let generation =
+        value::encode_int(i64::try_from(crate::heap::generation()).unwrap_or(i64::MAX))
+            .unwrap_or(NONE);
+    if globals::registry_get(GENERATION) == Some(generation) {
+        if let Some(class) = globals::registry_get(KEY) {
+            return class;
+        }
+    }
+    let base = exc::exception_class(VALUE_ERROR);
+    let class = value::class_new("JSONDecodeError".to_string(), base, Vec::new());
+    let roots = crate::heap::root_values(&[class]);
+    globals::registry_set(KEY, class);
+    globals::registry_set(GENERATION, generation);
+    crate::heap::release_roots(roots);
+    class
 }
+
+/// `(lineno, colno)` of a byte `pos` in `source`, both 1-based.
+fn json_line_col(source: &str, pos: usize) -> (i64, i64) {
+    let mut lineno = 1i64;
+    let mut line_start = 0usize;
+    for (index, ch) in source.char_indices() {
+        if index >= pos {
+            break;
+        }
+        if ch == '\n' {
+            lineno += 1;
+            line_start = index + 1;
+        }
+    }
+    let colno = pos.saturating_sub(line_start) as i64 + 1;
+    (lineno, colno)
+}
+
+/// Raises `json.JSONDecodeError(msg, source, pos)` carrying CPython's
+/// `msg`/`pos`/`lineno`/`colno`/`doc` attributes.
+fn json_parse_error_at(message: &str, source: &str, pos: usize) -> i64 {
+    let class = json_decode_error_class();
+    let message_value = value::str_alloc(message.to_string());
+    let source_value = value::str_alloc(source.to_string());
+    let roots = crate::heap::root_values(&[class, message_value, source_value]);
+    let instance = crate::builtins::call(class, 1, &message_value as *const i64);
+    if exc::pending() {
+        crate::heap::release_roots(roots);
+        return NONE;
+    }
+    // A class whose native `ValueError` ancestor was discarded by an
+    // `exc::init()` epoch change instantiates as a plain object; wrap the
+    // payload so the raised value is always a `JSONDecodeError` instance.
+    let instance = if value::as_exc_instance(instance).is_some() {
+        instance
+    } else {
+        let data = match value::exception_data(instance) {
+            Some(data) => data.clone(),
+            None => {
+                let plain = exc::exception_value(VALUE_ERROR, message, vec![message.to_string()]);
+                match value::exception_clone(plain) {
+                    Some(data) => data,
+                    None => {
+                        crate::heap::release_roots(roots);
+                        return NONE;
+                    }
+                }
+            }
+        };
+        value::exc_instance_new(class, data)
+    };
+    let instance_roots = crate::heap::root_values(&[instance]);
+    let (lineno, colno) = json_line_col(source, pos);
+    for (name, item) in [
+        ("msg", message_value),
+        ("doc", source_value),
+        ("pos", ops::int_result(pos as i64)),
+        ("lineno", ops::int_result(lineno)),
+        ("colno", ops::int_result(colno)),
+    ] {
+        value::instance_setattr(instance, name.to_string(), item);
+    }
+    let result = exc::raise_value(instance);
+    crate::heap::release_roots(instance_roots);
+    crate::heap::release_roots(roots);
+    result
+}
+
 
 pub(crate) fn json_call(function: &str, args: &[i64]) -> i64 {
     match function {
@@ -826,6 +911,16 @@ impl JsonParser {
         }
     }
 
+    /// Builds and raises a `JSONDecodeError` at the current position.
+    fn error(&self, message: &str) -> i64 {
+        json_parse_error_at(message, &self.source, self.pos)
+    }
+
+    /// Builds and raises a `JSONDecodeError` at an explicit position.
+    fn error_at(&self, message: &str, pos: usize) -> i64 {
+        json_parse_error_at(message, &self.source, pos)
+    }
+
     fn consume(&mut self, word: &str) -> bool {
         // `pos` is always on a char boundary and `word` is ASCII.
         if self.source[self.pos..].starts_with(word) {
@@ -840,19 +935,19 @@ impl JsonParser {
         if self.consume(word) {
             Ok(())
         } else {
-            Err(json_parse_error("Expecting value"))
+            Err(self.error("Expecting value"))
         }
     }
 
     fn parse_document(&mut self) -> Result<i64, i64> {
         self.skip_whitespace();
         if self.byte().is_none() {
-            return Err(json_parse_error("Expecting value"));
+            return Err(self.error("Expecting value"));
         }
         let result = self.parse_value(0)?;
         self.skip_whitespace();
         if self.pos < self.bytes().len() {
-            return Err(json_parse_error("Extra data"));
+            return Err(self.error("Extra data"));
         }
         Ok(result)
     }
@@ -891,7 +986,7 @@ impl JsonParser {
                 self.constant("-Infinity", f64::NEG_INFINITY)
             }
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            _ => Err(json_parse_error("Expecting value")),
+            _ => Err(self.error("Expecting value")),
         }
     }
 
@@ -909,7 +1004,7 @@ impl JsonParser {
 
     fn parse_array(&mut self, depth: usize) -> Result<i64, i64> {
         if depth >= MAX_JSON_DEPTH {
-            return Err(json_parse_error("Maximum nesting depth exceeded"));
+            return Err(self.error("Maximum nesting depth exceeded"));
         }
         self.pos += 1; // '['
         let array = value::list_new(Vec::new());
@@ -928,19 +1023,27 @@ impl JsonParser {
             match self.byte() {
                 Some(b',') => {
                     self.pos += 1;
+                    // CPython reports a trailing comma as its own error at the
+                    // character before the closing bracket.
+                    self.skip_whitespace();
+                    if self.byte() == Some(b']') {
+                        return Err(
+                            self.error_at("Illegal trailing comma before end of array", self.pos - 1)
+                        );
+                    }
                 }
                 Some(b']') => {
                     self.pos += 1;
                     return Ok(array);
                 }
-                _ => return Err(json_parse_error("Expecting ',' delimiter")),
+                _ => return Err(self.error("Expecting ',' delimiter")),
             }
         }
     }
 
     fn parse_object(&mut self, depth: usize) -> Result<i64, i64> {
         if depth >= MAX_JSON_DEPTH {
-            return Err(json_parse_error("Maximum nesting depth exceeded"));
+            return Err(self.error("Maximum nesting depth exceeded"));
         }
         self.pos += 1; // '{'
         let object = value::dict_new(Vec::new());
@@ -957,7 +1060,7 @@ impl JsonParser {
         loop {
             self.skip_whitespace();
             if self.byte() != Some(b'"') {
-                return Err(json_parse_error(
+                return Err(self.error(
                     "Expecting property name enclosed in double quotes",
                 ));
             }
@@ -966,7 +1069,7 @@ impl JsonParser {
             let key = value::str_alloc(raw_key);
             self.skip_whitespace();
             if self.byte() != Some(b':') {
-                return Err(json_parse_error("Expecting ':' delimiter"));
+                return Err(self.error("Expecting ':' delimiter"));
             }
             self.pos += 1;
             let item = self.parse_value(depth + 1)?;
@@ -986,7 +1089,7 @@ impl JsonParser {
                     self.pos += 1;
                     return self.finish_object(object, pairs);
                 }
-                _ => return Err(json_parse_error("Expecting ',' delimiter")),
+                _ => return Err(self.error("Expecting ',' delimiter")),
             }
         }
     }
@@ -1019,7 +1122,7 @@ impl JsonParser {
                     self.pos += 1;
                 }
             }
-            _ => return Err(json_parse_error("Expecting value")),
+            _ => return Err(self.error("Expecting value")),
         }
         let mut is_float = false;
         if self.byte() == Some(b'.') {
@@ -1030,7 +1133,7 @@ impl JsonParser {
                 self.pos += 1;
             }
             if self.pos == digits {
-                return Err(json_parse_error("Expecting value"));
+                return Err(self.error("Expecting value"));
             }
         }
         if matches!(self.byte(), Some(b'e' | b'E')) {
@@ -1044,7 +1147,7 @@ impl JsonParser {
                 self.pos += 1;
             }
             if self.pos == digits {
-                return Err(json_parse_error("Expecting value"));
+                return Err(self.error("Expecting value"));
             }
         }
         // Copy the token before any allocation: `text` borrows `self.source`.
@@ -1055,7 +1158,7 @@ impl JsonParser {
             }
             match text.parse::<f64>() {
                 Ok(f) => Ok(value::float_new(f)),
-                Err(_) => Err(json_parse_error("Expecting value")),
+                Err(_) => Err(self.error("Expecting value")),
             }
         } else {
             if self.options.parse_int != NONE {
@@ -1065,7 +1168,7 @@ impl JsonParser {
                 // `bigint_new` normalizes values inside the tagged range to
                 // immediates, so small integers keep the fast path.
                 Ok(n) => Ok(value::bigint_new(n)),
-                Err(_) => Err(json_parse_error("Expecting value")),
+                Err(_) => Err(self.error("Expecting value")),
             }
         }
     }
@@ -1076,14 +1179,14 @@ impl JsonParser {
         let mut out: Vec<u8> = Vec::new();
         loop {
             let Some(byte) = self.byte() else {
-                return Err(json_parse_error("Unterminated string starting at"));
+                return Err(self.error("Unterminated string starting at"));
             };
             match byte {
                 b'"' => {
                     self.pos += 1;
                     return match String::from_utf8(out) {
                         Ok(text) => Ok(text),
-                        Err(_) => Err(json_parse_error("Invalid UTF-8 sequence")),
+                        Err(_) => Err(self.error("Invalid UTF-8 sequence")),
                     };
                 }
                 b'\\' => {
@@ -1091,7 +1194,7 @@ impl JsonParser {
                     self.parse_escape(&mut out)?;
                 }
                 0x00..=0x1f => {
-                    return Err(json_parse_error("Invalid control character at"));
+                    return Err(self.error("Invalid control character at"));
                 }
                 _ => {
                     // Copy one complete UTF-8 scalar verbatim. The input is a
@@ -1108,7 +1211,7 @@ impl JsonParser {
     /// Handles the escape sequence after a backslash (`self.pos` is past it).
     fn parse_escape(&mut self, out: &mut Vec<u8>) -> Result<(), i64> {
         let Some(byte) = self.byte() else {
-            return Err(json_parse_error("Unterminated string starting at"));
+            return Err(self.error("Unterminated string starting at"));
         };
         self.pos += 1;
         match byte {
@@ -1122,7 +1225,7 @@ impl JsonParser {
             b't' => out.push(b'\t'),
             b'u' => {
                 let Some(code) = self.parse_hex4() else {
-                    return Err(json_parse_error("Invalid \\uXXXX escape"));
+                    return Err(self.error("Invalid \\uXXXX escape"));
                 };
                 let scalar = if (0xd800..=0xdbff).contains(&code) {
                     // A high surrogate must be followed by a low surrogate;
@@ -1149,7 +1252,7 @@ impl JsonParser {
                 };
                 push_scalar(out, scalar);
             }
-            _ => return Err(json_parse_error("Invalid \\escape")),
+            _ => return Err(self.error("Invalid \\escape")),
         }
         Ok(())
     }
@@ -1191,12 +1294,10 @@ fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     json_call(function, args)
 }
 
-/// `constant_value`'s `json` arm: `JSONDecodeError` is `ValueError`.
+/// `constant_value`'s `json` arm: the dedicated `JSONDecodeError` subclass.
 fn constant_module(module: &str, name: &str) -> Option<i64> {
     match (module, name) {
-        ("json" | "_json", "JSONDecodeError") => {
-            Some(crate::exc::exception_class(crate::exc::VALUE_ERROR))
-        }
+        ("json" | "_json", "JSONDecodeError") => Some(json_decode_error_class()),
         _ => None,
     }
 }

@@ -103,6 +103,7 @@ use crate::exc::{
     self, ATTRIBUTE_ERROR, DEPRECATION_WARNING, NOT_IMPLEMENTED_ERROR, PENDING_DEPRECATION_WARNING,
     RUNTIME_ERROR, TYPE_ERROR, VALUE_ERROR, WARNING,
 };
+use crate::core::globals;
 use crate::heap;
 use crate::methods;
 use crate::ops;
@@ -583,6 +584,25 @@ fn raw_emit(
     }
     if action == Action::Error {
         return exc::raise_with_message(tag, &text);
+    }
+    // CPython's `catch_warnings` installs its recorder through `showwarning`;
+    // a program assignment to `warnings.showwarning` replaces it and receives
+    // every subsequent warning instead of the recording list.
+    if let Some(hook) = globals::attribute_override("warnings", "showwarning") {
+        let message = exc::exception_value(tag, &text, vec![text.to_string()]);
+        let filename_value = value::str_alloc(filename.to_string());
+        let roots = heap::root_values(&[message, category, filename_value]);
+        let args = [
+            message,
+            category,
+            filename_value,
+            ops::int_result(lineno),
+            NONE,
+            NONE,
+        ];
+        let _ = crate::builtins::call(hook, args.len(), args.as_ptr());
+        heap::release_roots(roots);
+        return NONE;
     }
     if registry != NONE {
         if value::as_dict(registry).is_none() {
@@ -1280,9 +1300,24 @@ fn catch_warnings_enter(instance: i64) -> i64 {
         .unwrap_or(0);
     let append = value::instance_attr(instance, "_append").unwrap_or(value::FALSE) == value::TRUE;
     let snapshot = filters();
+    let saved_showwarning = globals::attribute_override("warnings", "showwarning");
     let roots = heap::root_values(&[instance, snapshot]);
     value::instance_setattr(instance, "_entered".to_string(), value::TRUE);
     value::instance_setattr(instance, "_saved_filters".to_string(), snapshot);
+    value::instance_setattr(
+        instance,
+        "_saved_showwarning".to_string(),
+        saved_showwarning.unwrap_or(NONE),
+    );
+    value::instance_setattr(
+        instance,
+        "_saved_showwarning_set".to_string(),
+        if saved_showwarning.is_some() {
+            value::TRUE
+        } else {
+            value::FALSE
+        },
+    );
     heap::release_roots(roots);
     if let Some(text) = string_arg(action) {
         let result = install_filter(&text, String::new(), category, String::new(), lineno, append);
@@ -1325,6 +1360,17 @@ fn catch_warnings_exit(instance: i64) -> i64 {
     }
     let saved = value::instance_attr(instance, "_saved_filters").unwrap_or(NONE);
     restore_filters(saved);
+    // `catch_warnings` restores `showwarning`, so an assignment inside the
+    // block does not leak into later warnings.
+    let had_showwarning = value::instance_attr(instance, "_saved_showwarning_set")
+        .unwrap_or(value::FALSE)
+        == value::TRUE;
+    if had_showwarning {
+        let hook = value::instance_attr(instance, "_saved_showwarning").unwrap_or(NONE);
+        globals::set_attribute_override("warnings", "showwarning", hook);
+    } else {
+        globals::remove_attribute_override("warnings", "showwarning");
+    }
     let record = value::instance_attr(instance, "_record").unwrap_or(value::FALSE) == value::TRUE;
     if record {
         let root = value::instance_attr(instance, "_record_root").unwrap_or(NONE);

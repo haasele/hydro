@@ -320,6 +320,10 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "Counter" => counter_new(args, &[]),
         "defaultdict" => defaultdict_construct(args, &[]),
         "namedtuple" => namedtuple(args),
+        // The frontend synthesizes the class-form `typing.NamedTuple` as a
+        // plain class with `_fields`; this installs the generated record
+        // methods (`__repr__`, `_make`, `_replace`, ...) on it.
+        "_install_namedtuple" => install_namedtuple(args),
         // `namedtuple.__new__` is implicitly a static method: the class comes
         // from the caller (directly or through a `super().__new__` value), not
         // from a bound receiver.
@@ -4683,6 +4687,79 @@ fn build_namedtuple(args: &[i64], live: &mut Vec<i64>) -> i64 {
     value::class_new_full(typename, tuple_class, methods, attrs)
 }
 
+/// Installs the generated record methods on a class-form `typing.NamedTuple`
+/// (a frontend-synthesized class that already carries `_fields`).
+fn install_namedtuple(args: &[i64]) -> i64 {
+    let Some(&class) = args.first() else {
+        return NONE;
+    };
+    if value::as_class(class).is_none() || value::class_lookup(class, "_fields").is_none() {
+        return class;
+    }
+    let install = crate::modules::dataclasses::install_class_method;
+    if value::class_own_lookup(class, "__repr__").is_none() {
+        let function = native_method(namedtuple_repr, 1, "__repr__");
+        heap::push_scoped_root(function);
+        install(class, "__repr__", function, MethodKind::Normal);
+    }
+    if value::class_own_lookup(class, "__eq__").is_none() {
+        let function = native_method(namedtuple_eq, 2, "__eq__");
+        heap::push_scoped_root(function);
+        install(class, "__eq__", function, MethodKind::Normal);
+    }
+    if value::class_own_lookup(class, "_asdict").is_none() {
+        let function = native_method(namedtuple_asdict, 1, "_asdict");
+        heap::push_scoped_root(function);
+        install(class, "_asdict", function, MethodKind::Normal);
+    }
+    if value::class_own_lookup(class, "_make").is_none() {
+        let make = value::native_function_new("collections", "_namedtuple_make", usize::MAX);
+        heap::push_scoped_root(make);
+        value::function_set_signature(
+            make,
+            vec![
+                ParamMeta {
+                    name: "cls".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+                ParamMeta {
+                    name: "iterable".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+            ],
+        );
+        value::function_set_full_entry(make, namedtuple_make as *const () as usize);
+        install(class, "_make", make, MethodKind::Classmethod);
+    }
+    if value::class_own_lookup(class, "_replace").is_none() {
+        let replace = value::native_function_new("collections", "_namedtuple_replace", usize::MAX);
+        heap::push_scoped_root(replace);
+        value::function_set_signature(
+            replace,
+            vec![
+                ParamMeta {
+                    name: "self".to_string(),
+                    kind: ParamKind::Positional,
+                    default: None,
+                },
+                ParamMeta {
+                    name: "kwargs".to_string(),
+                    kind: ParamKind::KwArg,
+                    default: Some(NONE),
+                },
+            ],
+        );
+        value::function_set_full_entry(replace, namedtuple_replace as *const () as usize);
+        install(class, "_replace", replace, MethodKind::Normal);
+        if value::class_own_lookup(class, "__replace__").is_none() {
+            install(class, "__replace__", replace, MethodKind::Normal);
+        }
+    }
+    class
+}
+
 /// Field-name list from a list/tuple argument; every element must be a string.
 fn string_list(items: &[i64]) -> Result<Vec<String>, i64> {
     let mut names = Vec::with_capacity(items.len());
@@ -4834,7 +4911,7 @@ extern "C" fn namedtuple_eq(argv: *const i64) -> i64 {
 }
 
 /// `x._asdict()`: the field values as a `dict` in declaration order.
-extern "C" fn namedtuple_asdict(argv: *const i64) -> i64 {
+pub(crate) extern "C" fn namedtuple_asdict(argv: *const i64) -> i64 {
     // SAFETY: the method ABI passes the receiver in the first slot.
     let instance = unsafe { *argv };
     let Some(class) = value::instance_class_value(instance) else {
@@ -4846,7 +4923,7 @@ extern "C" fn namedtuple_asdict(argv: *const i64) -> i64 {
 }
 
 /// `C._make(iterable)`: constructs an instance from an iterable of values.
-extern "C" fn namedtuple_make(argv: *const i64) -> i64 {
+pub(crate) extern "C" fn namedtuple_make(argv: *const i64) -> i64 {
     // SAFETY: the classmethod binder passes the class and the iterable.
     let class = unsafe { *argv };
     let iterable = unsafe { *argv.add(1) };
@@ -4882,7 +4959,7 @@ extern "C" fn namedtuple_make(argv: *const i64) -> i64 {
 }
 
 /// `x._replace(**changes)`: a copy with the named fields replaced.
-extern "C" fn namedtuple_replace(argv: *const i64) -> i64 {
+pub(crate) extern "C" fn namedtuple_replace(argv: *const i64) -> i64 {
     // SAFETY: the keyword binder passes the receiver and the `**kwargs` dict.
     let instance = unsafe { *argv };
     let changes = unsafe { *argv.add(1) };

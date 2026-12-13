@@ -1066,7 +1066,7 @@ fn constant_module(_module: &str, name: &str) -> Option<i64> {
         "ExecError" => exec_error_value(),
         // `shutil.os`: the imported `os` module, observable as
         // `shutil.os is os`.
-        "os" => crate::modules::registry_lookup("os")?,
+        "os" => crate::modules::module_value_by_name("os"),
         _ => return None,
     })
 }

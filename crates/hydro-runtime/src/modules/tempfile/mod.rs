@@ -1178,29 +1178,46 @@ fn new_temporary_file(args: &[i64]) -> i64 {
     if let Err(error) = validate_text_encoding(&mode, encoding) {
         return error;
     }
-    let created = create_temp_file(&prefix, &suffix, dir.clone().as_deref());
-    let path = match created {
-        Ok(path) => path,
+    // CPython's `TemporaryFile` is `os.fdopen(fd)`: the wrapper's `.name` is
+    // the integer descriptor, not the (already unlinked) path. Open the
+    // descriptor-backed stream directly so that name is the descriptor.
+    let base = match base_dir(dir) {
+        Ok(base) => base,
+        Err(error) => return error,
+    };
+    let (file, path) = match exclusive_temp_file(&base, &prefix, &suffix) {
+        Ok(created) => created,
         Err(error) => return raise_temp_error(error),
     };
     let path_text = path.to_string_lossy().into_owned();
+    #[cfg(unix)]
+    let descriptor = {
+        use std::os::unix::io::IntoRawFd as _;
+        file.into_raw_fd()
+    };
+    #[cfg(not(unix))]
+    let descriptor = {
+        drop(file);
+        return exc::raise_with_message(
+            exc::NOT_IMPLEMENTED_ERROR,
+            "TemporaryFile is not supported on this platform",
+        );
+    };
+    let _ = unlink_if_present(&path_text);
     let open_args = [
-        value::str_alloc(path_text.clone()),
+        crate::ops::int_result(descriptor as i64),
         value::str_alloc(mode),
         buffering,
         encoding,
         errors,
         newline,
-        NONE,
+        TRUE,
         NONE,
     ];
     let file = crate::modules::io_open(&open_args);
     if exc::pending() {
-        let _ = unlink_if_present(&path_text);
         return file;
     }
-    // The open descriptor keeps the contents alive after the name is gone.
-    let _ = unlink_if_present(&path_text);
     file
 }
 

@@ -682,6 +682,17 @@ fn native_module_file(module: &str) -> Option<i64> {
     Some(value::str_alloc(path.to_string_lossy().into_owned()))
 }
 
+/// Whether a parent package exposes the nested submodule `module.name` as an
+/// attribute before it is imported.
+///
+/// Native submodules are all preloaded into `sys.modules`, but CPython binds
+/// only the ones the package explicitly imports. The spec's constants record
+/// those bindings; `os.path` is the one runtime binding (`os.py` does
+/// `import posixpath as path`) the spec does not spell as a constant.
+fn parent_binds_nested_module(module: &str, name: &str) -> bool {
+    stdlib::constant(module, name).is_some() || (module == "os" && name == "path")
+}
+
 /// Resolves `module.name` from the native spec / user globals, ignoring any
 /// program assignment. [`module_get_named`] adds the override layer on top.
 fn module_get_default_named(module: &str, name: &str) -> i64 {
@@ -758,11 +769,18 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
     let nested = format!("{module}.{name}");
     // A source submodule may be linked/executed without a native spec; use
     // the published sys.modules entry before fabricating a placeholder.
+    let parent_binds = parent_binds_nested_module(module, name);
     if let Some(loaded) = registry_lookup(&nested) {
-        return loaded;
+        // Native submodules are all preloaded into sys.modules; expose one as
+        // a parent attribute only when the parent package binds it, so
+        // `hasattr(http, "server")` stays false until `import http.server`
+        // (CPython's package namespace).
+        if stdlib::module(&nested).is_none() || parent_binds {
+            return loaded;
+        }
     }
-    if stdlib::module(&nested).is_some() {
-        return registry_lookup(&nested).unwrap_or_else(|| value::module_value(nested));
+    if stdlib::module(&nested).is_some() && parent_binds {
+        return value::module_value(nested);
     }
     // A native spec may name a member that Hydro also vendors as executable
     // source (`html.entities` values). When the linked unit bound the name,
