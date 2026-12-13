@@ -267,13 +267,15 @@ fn attribute_error(kind: &str, name: &str) -> i64 {
 }
 
 /// Turns a `regex` crate error into CPython's `PatternError`, carrying the
-/// `msg`/`pos`/`lineno`/`colno` attributes the test suite inspects.
-fn regex_error(error: regex::Error) -> i64 {
+/// `msg`/`pattern`/`pos`/`lineno`/`colno` attributes the test suite inspects.
+fn regex_error(error: regex::Error, pattern: &str) -> i64 {
     let text = error.to_string();
     let mut pos = None;
     let mut indent = 0usize;
     for (index, line) in text.lines().enumerate() {
-        if line.trim() == "^" {
+        let trimmed = line.trim();
+        // The marker line is one or more carets under the offending span.
+        if !trimmed.is_empty() && trimmed.chars().all(|ch| ch == '^') {
             let caret = line.find('^').unwrap_or(0);
             pos = Some(caret.saturating_sub(indent));
             break;
@@ -288,7 +290,54 @@ fn regex_error(error: regex::Error) -> i64 {
         .find_map(|line| line.strip_prefix("error: "))
         .unwrap_or(&text)
         .to_string();
-    raise_pattern_error(&message, pos)
+    let message = cpython_pattern_message(&message, pattern, pos);
+    raise_pattern_error(Some(pattern), &message, pos)
+}
+
+/// Translates the `regex` crate's parser wording into CPython's `sre`
+/// `PatternError` messages.
+///
+/// The two engines reject the same constructs but word the diagnostics
+/// differently; the official tests and `re.PatternError.msg` expect CPython's
+/// spelling. Messages without a known counterpart are returned unchanged.
+fn cpython_pattern_message(message: &str, pattern: &str, pos: Option<usize>) -> String {
+    let char_at = |index: usize| pattern.chars().nth(index);
+    match message {
+        "unclosed group" => "missing ), unterminated subpattern".to_string(),
+        "unopened group" => "unbalanced parenthesis".to_string(),
+        "unclosed character class" => "unterminated character set".to_string(),
+        "repetition operator missing expression" => "nothing to repeat".to_string(),
+        "invalid repetition count range, the start must be <= the end" => {
+            "min repeat greater than max repeat".to_string()
+        }
+        "incomplete escape sequence, reached end of pattern prematurely" => {
+            "bad escape (end of pattern)".to_string()
+        }
+        "unrecognized escape sequence" => {
+            // The caret may point at the backslash or at the escaped
+            // character; CPython names the escaped character.
+            let escaped = pos.and_then(|position| {
+                if char_at(position) == Some('\\') {
+                    char_at(position + 1)
+                } else {
+                    char_at(position)
+                }
+            });
+            match escaped {
+                Some(escaped) => format!("bad escape \\{escaped}"),
+                None => "bad escape".to_string(),
+            }
+        }
+        "invalid capture group character" => match pos.and_then(char_at) {
+            Some(bad) => format!("bad character in group name '{bad}'"),
+            None => "bad character in group name".to_string(),
+        },
+        "unclosed capture group name" => "missing >, unterminated name".to_string(),
+        "invalid character class range, the start must be <= the end" => {
+            "bad character range".to_string()
+        }
+        other => other.to_string(),
+    }
 }
 
 /// Returns the pattern source from a `str`, bytes-like or compiled `Pattern`
@@ -524,9 +573,9 @@ fn compile_source(source: &str, flags: i64) -> Result<Regex, i64> {
             // Rust's engine has no look-around. Highlighters and a few
             // libraries use assertions only to narrow a match; dropping them
             // keeps the expression usable (matching becomes more permissive).
-            build(&strip_lookarounds(&normalized)).map_err(regex_error)
+            build(&strip_lookarounds(&normalized)).map_err(|error| regex_error(error, source))
         }
-        Err(error) => Err(regex_error(error)),
+        Err(error) => Err(regex_error(error, source)),
     }
 }
 
@@ -815,9 +864,9 @@ fn compile_bytes_text(pattern: &str, flags: i64) -> Result<regex_bytes::Regex, i
     match build(&normalized) {
         Ok(regex) => Ok(regex),
         Err(error) if error.to_string().contains("look-around") => {
-            build(&strip_lookarounds(&normalized)).map_err(regex_error)
+            build(&strip_lookarounds(&normalized)).map_err(|error| regex_error(error, pattern))
         }
-        Err(error) => Err(regex_error(error)),
+        Err(error) => Err(regex_error(error, pattern)),
     }
 }
 
@@ -997,7 +1046,7 @@ struct PatternStructure {
 
 /// Error for backreferences this engine cannot enumerate finitely.
 fn backref_error() -> i64 {
-    raise_pattern_error("backreferences are not supported", None)
+    raise_pattern_error(None, "backreferences are not supported", None)
 }
 
 /// Compiles a `str` pattern, expanding finite backreferences. `None` from the
@@ -3086,11 +3135,29 @@ pub(crate) fn pattern_error_class() -> i64 {
 }
 
 /// Raises a `PatternError` with the given message and 0-based pattern offset.
-pub(crate) fn raise_pattern_error(message: &str, pos: Option<usize>) -> i64 {
+///
+/// CPython's `PatternError.__str__` appends ` at position N` to `msg`, and the
+/// exception's `args` carry the rendered text; `msg` itself stays the bare
+/// diagnostic. `pattern` is stored on the instance when the error carries a
+/// position, matching `re.compile`.
+pub(crate) fn raise_pattern_error(
+    pattern: Option<&str>,
+    message: &str,
+    pos: Option<usize>,
+) -> i64 {
     let class = pattern_error_class();
+    let rendered = match pos {
+        Some(position) => format!("{message} at position {position}"),
+        None => message.to_string(),
+    };
     let msg = value::str_alloc(message.to_string());
-    let roots = crate::heap::root_values(&[msg, class]);
-    let argv = [msg];
+    let rendered_value = value::str_alloc(rendered);
+    let pattern_value = match (pattern, pos) {
+        (Some(text), Some(_)) => value::str_alloc(text.to_string()),
+        _ => NONE,
+    };
+    let roots = crate::heap::root_values(&[msg, rendered_value, pattern_value, class]);
+    let argv = [rendered_value];
     let instance = crate::core::builtins::call(class, argv.len(), argv.as_ptr());
     if exc::pending() {
         crate::heap::release_roots(roots);
@@ -3110,7 +3177,7 @@ pub(crate) fn raise_pattern_error(message: &str, pos: Option<usize>) -> i64 {
     };
     let instance_roots = crate::heap::root_values(&[instance, position, lineno, colno]);
     value::instance_setattr(instance, "msg".to_string(), msg);
-    value::instance_setattr(instance, "pattern".to_string(), NONE);
+    value::instance_setattr(instance, "pattern".to_string(), pattern_value);
     value::instance_setattr(instance, "pos".to_string(), position);
     value::instance_setattr(instance, "lineno".to_string(), lineno);
     value::instance_setattr(instance, "colno".to_string(), colno);

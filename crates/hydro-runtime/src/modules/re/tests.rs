@@ -47,6 +47,35 @@ fn pattern_and_match_classes_describe_compiled_values() {
 }
 
 #[test]
+fn invalid_pattern_reports_cpython_pattern_error() {
+    exc::init();
+    // CPython words this `PatternError: missing ), unterminated subpattern at
+    // position 0`, with `msg` excluding the position suffix and `pattern`
+    // naming the source.
+    call("compile", &[text("(")]);
+    let instance = exc::pending_value();
+    assert_eq!(value::type_class(instance), pattern_error_class());
+    assert_eq!(
+        value::instance_attr(instance, "msg").and_then(value::as_str),
+        Some("missing ), unterminated subpattern")
+    );
+    assert_eq!(
+        value::instance_attr(instance, "pattern").and_then(value::as_str),
+        Some("(")
+    );
+    assert_eq!(
+        value::instance_attr(instance, "pos").and_then(value::as_integer),
+        Some(0)
+    );
+    // The rendered exception text carries the `at position N` suffix.
+    assert_eq!(
+        message(),
+        "missing ), unterminated subpattern at position 0"
+    );
+    exc::init();
+}
+
+#[test]
 fn atomic_groups_compile_as_non_capturing_groups() {
     exc::init();
     // CPython 3.14's `fnmatch.translate` emits atomic groups; the engine

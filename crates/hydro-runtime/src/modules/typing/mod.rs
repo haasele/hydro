@@ -927,8 +927,59 @@ fn generic_alias_class() -> i64 {
                     alias_mro_entries_entry as *const () as usize,
                 ),
             ),
+            // CPython's `_BaseGenericAlias.__getattr__`: `__name__`/
+            // `__qualname__` synthesize from the typing spelling (`_name`) or
+            // the origin's name, and other non-dunder names relay to the
+            // origin. `typing.Tuple[int].__name__` is `Tuple`.
+            (
+                "__getattr__".to_string(),
+                entry_method(
+                    "_generic_alias_getattr",
+                    &["self", "name"],
+                    alias_getattr_entry as *const () as usize,
+                ),
+            ),
         ],
     )
+}
+
+/// `_GenericAlias.__getattr__(self, name)`: synthesize `__name__` and
+/// `__qualname__` from `_name`/`__origin__`, and relay other non-dunder
+/// attributes to the origin, matching `_BaseGenericAlias.__getattr__`.
+extern "C" fn alias_getattr_entry(argv: *const i64) -> i64 {
+    // SAFETY: the method binder passes `(self, name)` in order.
+    let (instance, name_value) = unsafe { (*argv, *argv.add(1)) };
+    let Some(name) = value::as_str(name_value) else {
+        return crate::exc::raise_with_message(
+            crate::exc::TYPE_ERROR,
+            "attribute name must be string",
+        );
+    };
+    if name == "__name__" || name == "__qualname__" {
+        if let Some(named) = value::instance_attr(instance, "_name") {
+            if named != NONE {
+                return named;
+            }
+        }
+        let origin = value::instance_attr(instance, "__origin__").unwrap_or(NONE);
+        if origin != NONE {
+            let fetched = crate::core::methods::getattr(origin, b"__name__".as_ptr(), 8);
+            if !crate::exc::pending() {
+                return fetched;
+            }
+            crate::exc::clear();
+        }
+    } else if !name.starts_with("__") || !name.ends_with("__") {
+        let origin = value::instance_attr(instance, "__origin__").unwrap_or(NONE);
+        if origin != NONE {
+            let fetched = crate::core::methods::getattr(origin, name.as_ptr(), name.len());
+            if !crate::exc::pending() {
+                return fetched;
+            }
+            crate::exc::clear();
+        }
+    }
+    crate::exc::raise_with_message(crate::exc::ATTRIBUTE_ERROR, name)
 }
 
 /// `_GenericAlias.__call__`: builds the method value with a

@@ -1418,9 +1418,9 @@ fn generator_next(generator: i64, out: *mut i64) -> i64 {
 /// `None` keeps the truthiness of the item itself (for `filterfalse`, drops
 /// it).
 pub(crate) fn iter_new_filter(predicate: i64, iterable: i64, invert: bool) -> i64 {
-    if predicate != value::NONE && !is_callable(predicate) {
-        return exc::raise_with_message(TYPE_ERROR, "filter() argument 1 must be callable or None");
-    }
+    // CPython validates the predicate only when it is first applied, so a
+    // non-callable argument constructs the iterator and raises
+    // `TypeError: 'int' object is not callable` on the first `next`.
     let iterator = iter_of(iterable);
     if exc::pending() {
         return value::NONE;
@@ -1442,9 +1442,8 @@ pub(crate) fn iter_new_map(function: i64, iterables: &[i64]) -> i64 {
 
 /// [`iter_new_map`] with CPython 3.14's `strict=` length checking.
 pub(crate) fn iter_new_map_strict(function: i64, iterables: &[i64], strict: bool) -> i64 {
-    if !is_callable(function) {
-        return exc::raise_with_message(TYPE_ERROR, "map() argument 1 must be callable");
-    }
+    // CPython validates the callable lazily: `map(5, [1])` constructs an
+    // iterator, and the first `next` raises `'int' object is not callable`.
     let iterators = value::list_new(Vec::new());
     let roots = crate::heap::root_values(&[iterators]);
     for &iterable in iterables {
@@ -3417,16 +3416,18 @@ mod tests {
     }
 
     #[test]
-    fn filter_rejects_a_non_callable_predicate() {
+    fn filter_defers_a_non_callable_predicate() {
         exc::init();
-        assert_eq!(
-            iter_new_filter(int(1), value::list_new(Vec::new()), false),
-            value::NONE
-        );
+        // CPython constructs the iterator and raises only when the predicate is
+        // applied.
+        let filtered = iter_new_filter(int(1), value::list_new(vec![int(7)]), false);
+        assert!(!exc::pending());
+        let mut out = value::NONE;
+        assert_eq!(iter_next(filtered, &mut out), 0);
         assert_eq!(exc::pending_tag(), i64::from(TYPE_ERROR));
         assert_eq!(
             value::to_string(exc::pending_value()),
-            "filter() argument 1 must be callable or None"
+            "'int' object is not callable"
         );
     }
 

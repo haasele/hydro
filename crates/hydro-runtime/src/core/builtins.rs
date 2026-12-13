@@ -38,9 +38,16 @@ fn render_args(argv: &[i64]) -> String {
 
 /// Writes `text` to the process' standard output and flushes it.
 fn write_native_stdout(text: &str) -> i64 {
+    // Encode through the validated UTF-8 path: a lone surrogate is not
+    // representable and must raise CPython's `UnicodeEncodeError` instead of
+    // exposing the internal mirror code point's UTF-8 bytes.
+    let bytes = match value::encode_file_text(text, value::FileEncoding::Utf8) {
+        Ok(bytes) => bytes,
+        Err(error) => return value::raise_file_error(error),
+    };
     let stdout = std::io::stdout();
     let mut stdout = stdout.lock();
-    let _ = stdout.write_all(text.as_bytes());
+    let _ = stdout.write_all(&bytes);
     let _ = stdout.flush();
     NONE
 }

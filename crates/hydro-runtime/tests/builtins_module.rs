@@ -104,6 +104,24 @@ fn assert_same(actual: i64, expected: i64) {
 }
 
 #[test]
+fn ellipsis_is_a_distinct_singleton() {
+    let _guard = test_guard();
+    hydro_runtime_init();
+    let first = module_get("builtins", "Ellipsis");
+    let second = module_get("builtins", "Ellipsis");
+    assert_no_error();
+    assert_same(first, second);
+    // `Ellipsis` is not `None`, and it renders as `Ellipsis`.
+    assert_eq!(hydro_binop(OP_IS, first, hydro_none()), hydro_false());
+    assert_str(hydro_to_str(first), "Ellipsis");
+    // `type(...).__name__` is `ellipsis`.
+    let type_fn = hydro_builtin_function(b"type".as_ptr(), 4);
+    let class = hydro_call(type_fn, 1, [first].as_ptr());
+    assert_no_error();
+    assert_str(getattr(class, "__name__"), "ellipsis");
+}
+
+#[test]
 fn len_and_issubclass_work_through_the_module() {
     let _guard = test_guard();
     hydro_runtime_init();

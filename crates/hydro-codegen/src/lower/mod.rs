@@ -34,6 +34,9 @@ const TRUE_TAG: i64 = 17;
 /// Reserved special immediate for `NotImplemented` (special payload 3); see
 /// `hydro_runtime::value::NOT_IMPLEMENTED`.
 const NOT_IMPLEMENTED_TAG: i64 = 25;
+/// Reserved special immediate for `Ellipsis` (special payload 4); see
+/// `hydro_runtime::value::ELLIPSIS`.
+const ELLIPSIS_TAG: i64 = 33;
 
 /// Tagged-immediate integers are `payload << 3`; the payload is recovered with
 /// an arithmetic shift right.
@@ -1620,8 +1623,8 @@ fn wrapper_const<M: Module>(
         Const::Bool(false) => builder.ins().iconst(types::I64, FALSE_TAG),
         Const::None => builder.ins().iconst(types::I64, NONE_TAG),
         Const::NotImplemented => builder.ins().iconst(types::I64, NOT_IMPLEMENTED_TAG),
-        // `...` materialises as `None` (see `Const::Ellipsis`).
-        Const::Ellipsis => builder.ins().iconst(types::I64, NONE_TAG),
+        // `...` materialises the distinct `Ellipsis` singleton.
+        Const::Ellipsis => builder.ins().iconst(types::I64, ELLIPSIS_TAG),
         Const::Float(value) => {
             let float = builder.ins().f64const(*value);
             call_val_extern(module, builder, runtime.float_new, &[float])
@@ -7305,8 +7308,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             Const::Bool(false) => Ok(self.tagged_int(FALSE_TAG)),
             Const::None => Ok(self.none()),
             Const::NotImplemented => Ok(self.tagged_int(NOT_IMPLEMENTED_TAG)),
-            // `...` materialises as `None` (see `Const::Ellipsis`).
-            Const::Ellipsis => Ok(self.none()),
+            // `...` materialises the distinct `Ellipsis` singleton.
+            Const::Ellipsis => Ok(self.tagged_int(ELLIPSIS_TAG)),
             Const::Float(value) => {
                 let float = self.builder.ins().f64const(*value);
                 let id = self.runtime.float_new;

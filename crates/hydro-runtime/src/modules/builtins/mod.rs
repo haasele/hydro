@@ -900,13 +900,9 @@ fn exception_tag(name: &str) -> Option<u32> {
 }
 
 fn ellipsis_value() -> i64 {
-    if let Some(cached) = globals::registry_get("builtins.Ellipsis") {
-        return cached;
-    }
-    let class = value::class_new("ellipsis".to_string(), NONE, Vec::new());
-    let instance = value::instance_new(class);
-    globals::registry_set("builtins.Ellipsis", instance);
-    instance
+    // `...` and `Ellipsis` are the same singleton; codegen materialises the
+    // same immediate, so identity holds (`... is Ellipsis`).
+    value::ELLIPSIS
 }
 
 fn setattr(args: &[i64]) -> i64 {

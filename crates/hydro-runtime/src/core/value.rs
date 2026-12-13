@@ -50,6 +50,10 @@ pub(crate) const TRUE: i64 = 17;
 /// distinct type (`type_name` reports `NotImplementedType`) and the equality
 /// protocol does not treat it specially.
 pub(crate) const NOT_IMPLEMENTED: i64 = 25;
+/// Python's `...` singleton (reserved special payload 4). Codegen materialises
+/// it for the `Ellipsis` constant and `Const::Ellipsis`; `type(...).__name__`
+/// is `ellipsis` and `repr(...)` is `Ellipsis`.
+pub(crate) const ELLIPSIS: i64 = 33;
 
 /// Heap object kinds.
 pub(crate) const KIND_STR: u32 = 0;
@@ -2121,9 +2125,23 @@ fn decode_failure(
 
 /// Builds the `UnicodeEncodeError` message for an unrepresentable code point.
 fn encode_failure(encoding: FileEncoding, code: u32, position: usize) -> FileError {
+    // A lone surrogate and any other unrepresentable code point share the
+    // message shape; CPython names the surrogate case explicitly. The escape
+    // uses `\xNN`/`\uNNNN`/`\UNNNNNNNN` by magnitude.
+    let reason = if is_surrogate_code(code) {
+        "surrogates not allowed"
+    } else {
+        "character is not representable in the codec"
+    };
+    let escaped = if code <= 0xff {
+        format!("\\x{code:02x}")
+    } else if code <= 0xffff {
+        format!("\\u{code:04x}")
+    } else {
+        format!("\\U{code:08x}")
+    };
     FileError::UnicodeEncode(format!(
-        "'{}' codec can't encode character '\\u{{{code:x}}}' in position {position}: \
-         character is not representable in the codec",
+        "'{}' codec can't encode character '{escaped}' in position {position}: {reason}",
         encoding.name()
     ))
 }
@@ -13566,6 +13584,7 @@ pub(crate) fn type_name(v: i64) -> &'static str {
             0 => "NoneType",
             1 | 2 => "bool",
             3 => "NotImplementedType",
+            4 => "ellipsis",
             _ => "object",
         };
     }
@@ -15445,9 +15464,9 @@ pub(crate) fn truthy(v: i64) -> bool {
         return (v >> 3) != 0;
     }
     if is_special(v) {
-        // `True` and Python's `NotImplemented` singleton are truthy; `None`
-        // and `False` are falsy.
-        return v == TRUE || v == NOT_IMPLEMENTED;
+        // `True`, Python's `NotImplemented` singleton and `Ellipsis` are
+        // truthy; `None` and `False` are falsy.
+        return v == TRUE || v == NOT_IMPLEMENTED || v == ELLIPSIS;
     }
     if is_heap(v) {
         // A class instance answers truthiness through user code (`__bool__`,
@@ -15960,6 +15979,7 @@ pub(crate) fn to_string(v: i64) -> String {
             1 => "False".to_string(),
             2 => "True".to_string(),
             3 => "NotImplemented".to_string(),
+            4 => "Ellipsis".to_string(),
             // Malformed special payload: fall back to a stable rendering.
             _ => "None".to_string(),
         };
@@ -17200,6 +17220,17 @@ mod tests {
         assert_eq!(repr(from_wtf8), "'a\\ud800'");
         // Genuinely malformed escape is not a surrogate.
         assert_eq!(repr(str_from_bytes(&[0xED, 0x9F])), "'\u{FFFD}'");
+
+        // Writing the text out must reject the lone surrogate with CPython's
+        // `UnicodeEncodeError` wording instead of emitting the internal
+        // mirror block's UTF-8 bytes.
+        let error = encode_file_text(&text, FileEncoding::Utf8)
+            .expect_err("a lone surrogate is not encodable");
+        assert_eq!(
+            error.message(),
+            "'utf-8' codec can't encode character '\\ud800' in position 0: \
+             surrogates not allowed"
+        );
     }
 
     #[test]
