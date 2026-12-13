@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use num_bigint::{BigInt, Sign};
@@ -4455,6 +4455,111 @@ pub(crate) enum StrBuilderState {
     Materialized(i64),
 }
 
+/// Stored payload of a Python `str`.
+///
+/// Hydro keeps exactly one `char` per code point (lone surrogates are mirrored
+/// into the Private Use Area, see the representation note below), so a char
+/// index is a char-index lookup. ASCII strings — the overwhelmingly common
+/// case — have `byte index == char index`, so `len`, `s[i]`, slicing step 1
+/// and iteration are constant time without any extra table. Non-ASCII strings
+/// cache their character count eagerly and build a char→byte offset table on
+/// the first random access, so repeated indexing and slicing are amortised
+/// O(1) instead of rescanning the text per access.
+pub(crate) struct StrData {
+    text: String,
+    char_len: usize,
+    ascii: bool,
+    offsets: OnceLock<Box<[u32]>>,
+}
+
+impl StrData {
+    pub(crate) fn new(text: String) -> StrData {
+        let ascii = text.is_ascii();
+        let char_len = if ascii {
+            text.len()
+        } else {
+            text.chars().count()
+        };
+        StrData {
+            text,
+            char_len,
+            ascii,
+            offsets: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn text(&self) -> &String {
+        &self.text
+    }
+
+    pub(crate) fn char_len(&self) -> usize {
+        self.char_len
+    }
+
+    pub(crate) fn is_ascii(&self) -> bool {
+        self.ascii
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// Byte offset of every character plus a trailing `text.len()` sentinel.
+    ///
+    /// `None` only for text whose byte length does not fit `u32`; such a
+    /// string falls back to a scanning path instead of caching a truncated
+    /// table. Built once per string.
+    fn byte_offsets(&self) -> Option<&[u32]> {
+        if self.text.len() > u32::MAX as usize {
+            return None;
+        }
+        Some(self.offsets.get_or_init(|| {
+            let mut offsets = Vec::with_capacity(self.char_len + 1);
+            for (offset, _) in self.text.char_indices() {
+                offsets.push(offset as u32);
+            }
+            offsets.push(self.text.len() as u32);
+            offsets.into_boxed_slice()
+        }))
+    }
+
+    /// The character at char index `index`, or `None` past the end.
+    pub(crate) fn char_at(&self, index: usize) -> Option<char> {
+        if index >= self.char_len {
+            return None;
+        }
+        if self.ascii {
+            let byte = *self.text.as_bytes().get(index)?;
+            return Some(byte as char);
+        }
+        let offsets = self.byte_offsets()?;
+        let start = *offsets.get(index)? as usize;
+        self.text[start..].chars().next()
+    }
+
+    /// Byte range of char slice `start..stop` (step 1), or `None` when the
+    /// offset table is unavailable.
+    pub(crate) fn char_range(&self, start: usize, stop: usize) -> Option<std::ops::Range<usize>> {
+        if self.ascii {
+            return Some(start..stop);
+        }
+        let offsets = self.byte_offsets()?;
+        let start = *offsets.get(start)? as usize;
+        let stop = *offsets.get(stop)? as usize;
+        Some(start..stop)
+    }
+}
+
+impl From<String> for StrData {
+    fn from(text: String) -> StrData {
+        StrData::new(text)
+    }
+}
+
 /// Constructor descriptor for a heap payload.
 ///
 /// The runtime passes one of these to [`crate::heap::allocate`], which writes
@@ -4464,7 +4569,7 @@ pub(crate) enum StrBuilderState {
 #[repr(C)]
 #[allow(clippy::large_enum_variant)] // Construction descriptor only; the stored payload is split by size class.
 pub(crate) enum ObjData {
-    Str(String),
+    Str(StrData),
     Float(f64),
     Exception(ExcData),
     /// Text accumulator for a proved `s += ...` loop ([`KIND_STR_BUILDER`]).
@@ -4876,7 +4981,7 @@ pub(crate) struct CodeState {
 /// collector never frees a reachable object.
 #[allow(clippy::borrowed_box)] // View mirrors the concrete boxed payload allocated by kind.
 pub(crate) enum ObjDataRef<'a> {
-    Str(&'a String),
+    Str(&'a StrData),
     Float(f64),
     Exception(&'a ExcData),
     StrBuilder(&'a StrBuilderState),
@@ -4942,7 +5047,7 @@ pub(crate) enum ObjDataRef<'a> {
 /// mutation site cannot accidentally write a differently sized value.
 #[allow(dead_code)] // Complete typed view; most variants are used by mutation sites.
 pub(crate) enum ObjDataMut<'a> {
-    Str(&'a mut String),
+    Str(&'a mut StrData),
     Float(&'a mut f64),
     Exception(&'a mut ExcData),
     StrBuilder(&'a mut StrBuilderState),
@@ -5009,7 +5114,7 @@ impl HydroObj {
         unsafe {
             let payload = self.data;
             match self.kind {
-                KIND_STR => ObjDataRef::Str(&*(payload as *const String)),
+                KIND_STR => ObjDataRef::Str(&*(payload as *const StrData)),
                 KIND_FLOAT => ObjDataRef::Float(*(payload as *const f64)),
                 KIND_EXCEPTION => ObjDataRef::Exception(&*(payload as *const ExcData)),
                 KIND_STR_BUILDER => ObjDataRef::StrBuilder(&*(payload as *const StrBuilderState)),
@@ -5104,7 +5209,7 @@ impl HydroObj {
         unsafe {
             let payload = self.data;
             match self.kind {
-                KIND_STR => ObjDataMut::Str(&mut *(payload as *mut String)),
+                KIND_STR => ObjDataMut::Str(&mut *(payload as *mut StrData)),
                 KIND_FLOAT => ObjDataMut::Float(&mut *(payload as *mut f64)),
                 KIND_EXCEPTION => ObjDataMut::Exception(&mut *(payload as *mut ExcData)),
                 KIND_STR_BUILDER => ObjDataMut::StrBuilder(&mut *(payload as *mut StrBuilderState)),
@@ -5187,7 +5292,7 @@ impl HydroObj {
 /// payload type and exactly one kind.
 macro_rules! for_each_payload_type {
     ($m:ident) => {
-        $m!(KIND_STR, Str, String);
+        $m!(KIND_STR, Str, StrData);
         $m!(KIND_FLOAT, Float, f64);
         $m!(KIND_EXCEPTION, Exception, ExcData);
         $m!(KIND_STR_BUILDER, StrBuilder, StrBuilderState);
@@ -5332,7 +5437,7 @@ pub(crate) unsafe fn write_payload(kind: u32, data: ObjData, dst: *mut u8) {
     }
 
     payload_match! { data, dst;
-        KIND_STR, Str, String,
+        KIND_STR, Str, StrData,
         KIND_FLOAT, Float, f64,
         KIND_EXCEPTION, Exception, ExcData,
         KIND_STR_BUILDER, StrBuilder, StrBuilderState,
@@ -5664,11 +5769,18 @@ pub(crate) fn as_float(v: i64) -> Option<f64> {
 }
 
 pub(crate) fn as_str(v: i64) -> Option<&'static str> {
+    as_str_data(v).map(StrData::as_str)
+}
+
+/// Borrows the whole string payload, including its cached length/`ASCII`
+/// metadata. This is the accessor used by constant-time indexing, slicing and
+/// iteration; [`as_str`] remains the plain-text view.
+pub(crate) fn as_str_data(v: i64) -> Option<&'static StrData> {
     if !is_heap(v) {
         return None;
     }
     if let Some(payload) = scalar_payload(v) {
-        return as_str(payload);
+        return as_str_data(payload);
     }
     // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
@@ -5676,9 +5788,21 @@ pub(crate) fn as_str(v: i64) -> Option<&'static str> {
         return None;
     }
     match obj.data_ref() {
-        ObjDataRef::Str(s) => Some(s.as_str()),
+        ObjDataRef::Str(s) => Some(s),
         _ => None,
     }
+}
+
+/// Number of Python code points in a string value, in constant time.
+pub(crate) fn str_len(v: i64) -> Option<usize> {
+    as_str_data(v).map(StrData::char_len)
+}
+
+/// The one-character string at code-point index `index`, or `None` past the
+/// end. Amortised O(1) for both ASCII and non-ASCII payloads.
+pub(crate) fn str_char_at(v: i64, index: usize) -> Option<i64> {
+    let data = as_str_data(v)?;
+    data.char_at(index).map(|ch| str_alloc(ch.to_string()))
 }
 
 // Lone surrogates in the string payload
@@ -8093,7 +8217,7 @@ fn alloc(kind: u32, data: ObjData) -> i64 {
 }
 
 pub(crate) fn str_alloc(s: String) -> i64 {
-    alloc(KIND_STR, ObjData::Str(s))
+    alloc(KIND_STR, ObjData::Str(StrData::new(s)))
 }
 
 /// Allocates a PEP 750 `Template` value. Both vectors hold tagged values:
@@ -15559,7 +15683,7 @@ pub(crate) fn to_string(v: i64) -> String {
         // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
         if let Some(obj) = unsafe { as_obj(v) } {
             return match obj.data_ref() {
-                ObjDataRef::Str(s) => s.clone(),
+                ObjDataRef::Str(s) => s.text().clone(),
                 // Internal accumulator: renders the text it will finish as.
                 ObjDataRef::StrBuilder(state) => match state {
                     StrBuilderState::Building(text) => text.clone(),

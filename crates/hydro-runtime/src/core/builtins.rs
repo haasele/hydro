@@ -380,8 +380,8 @@ pub(crate) fn id_value(v: i64) -> i64 {
 /// `len(v)`: strings count Unicode scalar values, lists/tuples their elements
 /// and dicts their keys.
 pub(crate) fn len(v: i64) -> i64 {
-    if let Some(s) = value::as_str(v) {
-        return ops::int_result(s.chars().count() as i64);
+    if let Some(len) = value::str_len(v) {
+        return ops::int_result(len as i64);
     }
     if let Some(items) = value::as_list(v) {
         return ops::int_result(items.len() as i64);

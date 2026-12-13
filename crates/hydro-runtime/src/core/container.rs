@@ -280,7 +280,7 @@ fn sequence_len(value: i64) -> Option<usize> {
     } else if let Some(view) = value::as_memoryview(value) {
         Some(view.len())
     } else {
-        value::as_str(value).map(|text| text.chars().count())
+        value::str_len(value)
     }
 }
 
@@ -1524,6 +1524,34 @@ pub(crate) fn dict_set(dict: i64, key: i64, new_value: i64) -> i64 {
 
 /// `object[index]` for lists, strings, tuples, dicts, bytes-likes and views.
 pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
+    // Fast path for the hot `sequence[int]` shape: an immediate integer index
+    // resolves lists, strings and tuples directly, without walking the
+    // slice/`re.Match`/bytearray/memoryview chain that the fully generic
+    // dispatch below performs on every access.
+    if value::is_int(index) {
+        let raw = index >> 3;
+        if let Some(items) = value::as_list(obj) {
+            return match normalize_index(raw, items.len()) {
+                Some(pos) => items[pos],
+                None => exc::raise_with_message(INDEX_ERROR, "list index out of range"),
+            };
+        }
+        if let Some(len) = value::str_len(obj) {
+            return match normalize_index(raw, len) {
+                Some(pos) => match value::str_char_at(obj, pos) {
+                    Some(ch) => ch,
+                    None => exc::raise_with_message(INDEX_ERROR, "string index out of range"),
+                },
+                None => exc::raise_with_message(INDEX_ERROR, "string index out of range"),
+            };
+        }
+        if let Some(items) = value::as_tuple(obj) {
+            return match normalize_index(raw, items.len()) {
+                Some(pos) => items[pos],
+                None => exc::raise_with_message(INDEX_ERROR, "tuple index out of range"),
+            };
+        }
+    }
     // `re.Match` supports `m[name_or_index]` as `m.group(...)`.
     if value::as_match(obj).is_some() {
         return crate::modules::re::match_method(obj, "group", &[index]);
@@ -1595,7 +1623,7 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
     if value::as_defaultdict(obj).is_some() {
         return crate::modules::collections::getitem(obj, index);
     }
-    if let Some(s) = value::as_str(obj) {
+    if let Some(len) = value::str_len(obj) {
         let Some(raw) = index_or_none(index) else {
             if exc::pending() {
                 return NONE;
@@ -1605,10 +1633,9 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
                 value::type_name(index)
             ));
         };
-        let len = s.chars().count();
         return match normalize_index(raw, len) {
-            Some(pos) => match s.chars().nth(pos) {
-                Some(ch) => value::str_alloc(ch.to_string()),
+            Some(pos) => match value::str_char_at(obj, pos) {
+                Some(ch) => ch,
                 None => exc::raise_with_message(INDEX_ERROR, "string index out of range"),
             },
             None => exc::raise_with_message(INDEX_ERROR, "string index out of range"),
@@ -1807,6 +1834,24 @@ fn metaclass_subscript(class: i64, index: i64) -> Option<i64> {
 /// `object[index] = value` for lists, dicts, bytearrays and writable views.
 /// Always returns `None`; errors are reported through the pending exception.
 pub(crate) fn subscript_set(obj: i64, index: i64, new_value: i64) -> i64 {
+    // Fast path for the hot `list[int] = value` shape: an immediate integer
+    // index needs no `__index__` resolution, so it can go straight to the list
+    // store without the bytearray/view/dict chain below.
+    if value::is_int(index) {
+        if let Some(mut items) = value::list_items_mut(obj) {
+            return match normalize_index(index >> 3, items.len()) {
+                Some(pos) => {
+                    items[pos] = new_value;
+                    crate::heap::write_barrier_edge(obj, new_value);
+                    NONE
+                }
+                None => {
+                    drop(items);
+                    exc::raise_with_message(INDEX_ERROR, "list assignment index out of range")
+                }
+            };
+        }
+    }
     // Checked before `as_bytes`, which also accepts a `bytearray`.
     if let Some(bytes) = value::as_bytearray(obj) {
         let Some(raw) = index_or_none(index) else {
@@ -2352,17 +2397,12 @@ pub(crate) fn slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
         }
         return value::tuple_new(out);
     }
-    if let Some(s) = value::as_str(obj) {
-        let chars: Vec<char> = s.chars().collect();
-        let (start, stop, step) = match slice_indices(start, stop, step, chars.len()) {
+    if let Some(data) = value::as_str_data(obj) {
+        let (start, stop, step) = match slice_indices(start, stop, step, data.char_len()) {
             Ok(bounds) => bounds,
             Err(err) => return slice_error(err),
         };
-        let mut out = String::with_capacity(chars.len());
-        for pos in slice_positions(start, stop, step) {
-            out.push(chars[pos]);
-        }
-        return value::str_alloc(out);
+        return value::str_alloc(str_slice_text(data, start, stop, step));
     }
     // Checked before `as_bytes`, which also accepts a `bytearray`.
     if let Some(bytes) = value::as_bytearray(obj) {
@@ -2437,6 +2477,57 @@ pub(crate) fn slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
         "'{}' object is not subscriptable",
         item_type_name(obj)
     ))
+}
+
+/// Copies the characters of `start..stop` (with the already-clamped bounds and
+/// step) out of a string payload.
+///
+/// Step 1 on ASCII text is a plain byte-range copy; non-ASCII text uses the
+/// cached char→byte offset table, so a slice never rescans the whole string.
+/// Step values other than 1 visit only their own positions.
+fn str_slice_text(data: &value::StrData, start: i64, stop: i64, step: i64) -> String {
+    if step == 1 {
+        let start = start.max(0);
+        let stop = stop.max(0);
+        if start >= stop {
+            return String::new();
+        }
+        if let Some(range) = data.char_range(start as usize, stop as usize) {
+            return data.as_str()[range].to_owned();
+        }
+    }
+    let mut out = String::new();
+    let mut index = start;
+    if step > 0 {
+        while index < stop {
+            if index < 0 {
+                break;
+            }
+            let Some(ch) = data.char_at(index as usize) else {
+                break;
+            };
+            out.push(ch);
+            index = match index.checked_add(step) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+    } else {
+        while index > stop {
+            if index < 0 {
+                break;
+            }
+            let Some(ch) = data.char_at(index as usize) else {
+                break;
+            };
+            out.push(ch);
+            index = match index.checked_add(step) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+    }
+    out
 }
 
 /// `obj[start:stop:step]` for a user instance that defines `__getitem__`.

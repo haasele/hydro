@@ -1786,6 +1786,23 @@ pub extern "C" fn hydro_len(v: i64) -> i64 {
     builtins::len(v)
 }
 
+/// `min(values..., key_slot)`: a direct entry point for the lowered builtin.
+///
+/// The frontend appends the key slot (`None` without `key=`) as the final
+/// argument, so this is exactly [`builtins::min`] without the cost of
+/// materialising the builtin function value and dispatching through
+/// `hydro_call`.
+#[no_mangle]
+pub extern "C" fn hydro_min(argc: usize, argv: *const i64) -> i64 {
+    builtins::min(argc, argv)
+}
+
+/// `max(values..., key_slot)`: the counterpart of [`hydro_min`].
+#[no_mangle]
+pub extern "C" fn hydro_max(argc: usize, argv: *const i64) -> i64 {
+    builtins::max(argc, argv)
+}
+
 /// `ord(character)`: the Unicode scalar value of a one-character string.
 /// Any other string length or a non-string argument raises `TypeError` and
 /// returns `None`.

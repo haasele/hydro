@@ -6092,9 +6092,18 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         }
         return attribute_error(obj, attr);
     }
-    if matches!(attr, "__enter__" | "__exit__") && value::as_pool(obj).is_some() {
-        // `multiprocessing.Pool` also implements the context-manager protocol.
-        return value::bound_method_new(obj, attr.to_string());
+    if value::as_pool(obj).is_some() {
+        // A dynamically typed receiver reads `pool.map`/`pool.close` through
+        // the attribute getter (see the frontend's static-method-dispatch
+        // rule), so every supported method and the context-manager protocol
+        // must be exposed here as a bound value.
+        if matches!(
+            attr,
+            "map" | "apply" | "close" | "join" | "terminate" | "__enter__" | "__exit__"
+        ) {
+            return value::bound_method_new(obj, attr.to_string());
+        }
+        return attribute_error(obj, attr);
     }
     if value::as_thread(obj).is_some() {
         return thread_attr(obj, attr);

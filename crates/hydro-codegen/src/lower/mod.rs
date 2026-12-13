@@ -172,6 +172,8 @@ struct Runtime {
     to_float: FuncId,
     abs: FuncId,
     all: FuncId,
+    min: FuncId,
+    max: FuncId,
     ord: FuncId,
     chr: FuncId,
     list_new: FuncId,
@@ -421,6 +423,9 @@ impl Runtime {
             to_float: declare_runtime(module, "hydro_to_float", &[i64t], Some(i64t))?,
             abs: declare_runtime(module, "hydro_abs", &[i64t], Some(i64t))?,
             all: declare_runtime(module, "hydro_all", &[i64t], Some(i64t))?,
+            // `argc` is `usize` in the ABI: pointer-width.
+            min: declare_runtime(module, "hydro_min", &[ptr, ptr], Some(i64t))?,
+            max: declare_runtime(module, "hydro_max", &[ptr, ptr], Some(i64t))?,
             ord: declare_runtime(module, "hydro_ord", &[i64t], Some(i64t))?,
             chr: declare_runtime(module, "hydro_chr", &[i64t], Some(i64t))?,
             // `argc`/lengths are `usize`/`uint64_t` in the ABI: pointer-width.
@@ -6357,6 +6362,28 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         keywords: &'a [(String, Expr)],
         double_star: Option<&'a Expr>,
     ) -> Result<Value, CodegenError> {
+        // `list.append(item)` on a statically `list`-typed receiver is a hot
+        // operation. It has the exact shape of the comprehension builder, so
+        // call that ABI directly instead of materialising the method name,
+        // copying the argument vector and walking the generic receiver
+        // dispatcher. The runtime still rejects a non-list at the boundary.
+        if object.ty == Type::List
+            && method == "append"
+            && args.len() == 1
+            && star.is_none()
+            && keywords.is_empty()
+            && double_star.is_none()
+        {
+            let mark = self.scratch_mark();
+            let receiver = self.lower_expr(object)?;
+            self.scratch_push(receiver)?;
+            let value = self.lower_expr(&args[0])?;
+            self.scratch_push(value)?;
+            let result = self.call_rt(self.runtime.list_append, &[receiver, value])?;
+            self.scratch_release(mark)?;
+            self.emit_exc_check()?;
+            return Ok(result);
+        }
         // Evaluate every operand left to right, rooting each one in the
         // scratch region so a later argument's allocation cannot collect an
         // earlier one. The buffers are only populated afterwards; they are
@@ -8502,7 +8529,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             Builtin::Max | Builtin::Min => {
                 // The frontend always appends the key slot as the final
                 // argument (`None` without `key=`, the callable otherwise) and
-                // the runtime treats it as such.
+                // the runtime treats it as such. Call the direct ABI entry
+                // point instead of materialising the builtin value and
+                // dispatching through `hydro_call`: `min(a, b, c)` is a hot
+                // loop operation.
                 if values.len() < 2 {
                     let name = builtin.name();
                     let actual = values.len();
@@ -8510,7 +8540,25 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         "builtin {name} expects the candidates and the trailing key slot, got {actual} argument(s)"
                     )));
                 }
-                self.lower_builtin_values(builtin, values)
+                let slot = self.stack_array_slot(values.len(), builtin.name())?;
+                for (index, value) in values.iter().enumerate() {
+                    self.builder
+                        .ins()
+                        .stack_store(*value, slot, (index * 8) as i32);
+                }
+                let argc_value = self.builder.ins().iconst(self.ptr_ty, values.len() as i64);
+                let argv_ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                let scope = self.open_scope(argv_ptr, values.len())?;
+                let id = match builtin {
+                    Builtin::Max => self.runtime.max,
+                    _ => self.runtime.min,
+                };
+                let result = self.call_rt(id, &[argc_value, argv_ptr]);
+                self.close_scope(scope);
+                self.clear_stack_array(slot, values.len())?;
+                let result = result?;
+                self.emit_exc_check()?;
+                Ok(result)
             }
             Builtin::Sorted => {
                 // Direct lowering always supplies `(iterable, key, reverse)`;

@@ -2230,6 +2230,17 @@ fn compare(op: u32, a: i64, b: i64) -> i64 {
     if let Some(result) = instance_comparison_raw(op, a, b) {
         return result;
     }
+    // String equality is a hot-loop operation (`levenshtein`-style inner
+    // loops, tokenizers). Both operands are already known not to be a
+    // subclass override that produced a result above, so native text equality
+    // is authoritative; comparing the payloads directly skips the bigint,
+    // numeric and ordering dispatch below.
+    if matches!(op, OP_EQ | OP_NE) {
+        if let (Some(left), Some(right)) = (value::as_str_data(a), value::as_str_data(b)) {
+            let equal = a == b || left.as_str() == right.as_str();
+            return value::bool_value(if op == OP_EQ { equal } else { !equal });
+        }
+    }
     // Closure cells compare by their contents, with an empty cell below every
     // non-empty one (test_funcattrs CellTest.test_comparison).
     if value::is_cell(a) && value::is_cell(b) {

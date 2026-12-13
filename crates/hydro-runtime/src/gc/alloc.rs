@@ -592,10 +592,10 @@ mod tests {
     use std::mem::align_of;
 
     use super::*;
-    use crate::value::{KIND_BIGINT, KIND_FLOAT, KIND_LIST, KIND_RANGE, KIND_STR};
+    use crate::value::{StrData, KIND_BIGINT, KIND_FLOAT, KIND_LIST, KIND_RANGE, KIND_STR};
 
     fn string_data(value: &str) -> ObjData {
-        ObjData::Str(value.to_owned())
+        ObjData::Str(value.to_owned().into())
     }
 
     /// Class id serving a payload of `size`/`align`.
@@ -689,7 +689,7 @@ mod tests {
             );
             assert_eq!(
                 (*string).class,
-                class_id(std::mem::size_of::<String>(), align_of::<String>())
+                class_id(std::mem::size_of::<StrData>(), align_of::<StrData>())
             );
             assert_eq!(
                 (*list).class,
@@ -714,7 +714,7 @@ mod tests {
                 assert_eq!((*cell).data as usize % 8, 0);
             }
             assert_eq!((*float).data as usize % align_of::<f64>(), 0);
-            assert_eq!((*string).data as usize % align_of::<String>(), 0);
+            assert_eq!((*string).data as usize % align_of::<StrData>(), 0);
             assert_eq!(
                 (*range).data as usize % align_of::<crate::value::RangeData>(),
                 0
@@ -754,7 +754,7 @@ mod tests {
         assert_eq!(stats.header.live, 2);
         assert!(stats.slabs > 0);
         assert!(stats.bytes > 0);
-        assert!(stats.payload_bytes >= std::mem::size_of::<String>() + std::mem::size_of::<f64>());
+        assert!(stats.payload_bytes >= std::mem::size_of::<StrData>() + std::mem::size_of::<f64>());
         assert_eq!(
             stats.peak_live_bytes, stats.payload_bytes,
             "peak must track the first high-water mark"
@@ -800,7 +800,7 @@ mod tests {
         assert_eq!(stats.live, 1);
         assert_eq!(stats.header.reused, 1);
         assert_eq!(
-            class_stats(&pool, std::mem::size_of::<String>(), align_of::<String>()).reused,
+            class_stats(&pool, std::mem::size_of::<StrData>(), align_of::<StrData>()).reused,
             1
         );
         // SAFETY: `second` is live and released exactly once.
@@ -883,7 +883,7 @@ mod tests {
             if index % 2 == 0 {
                 cells.push(pool.allocate(KIND_FLOAT, ObjData::Float(index as f64)));
             } else {
-                cells.push(pool.allocate(KIND_STR, ObjData::Str(format!("value-{index}"))));
+                cells.push(pool.allocate(KIND_STR, ObjData::Str(format!("value-{index}").into())));
             }
         }
         let before = pool.stats();
@@ -960,7 +960,7 @@ mod tests {
         assert!(stats.capacity >= source_stats.capacity + 2);
         assert_eq!(
             stats.payload_bytes,
-            source_stats.payload_bytes + std::mem::size_of::<String>()
+            source_stats.payload_bytes + std::mem::size_of::<StrData>()
         );
         assert_eq!(stats.reused, 0);
 
@@ -994,7 +994,7 @@ mod tests {
         let mut cells = Vec::new();
         for index in 0..12_000usize {
             let cell = match index % 3 {
-                0 => pool.allocate(KIND_STR, ObjData::Str(format!("item-{index}"))),
+                0 => pool.allocate(KIND_STR, ObjData::Str(format!("item-{index}").into())),
                 1 => pool.allocate(KIND_LIST, ObjData::List(vec![index as i64; index % 17])),
                 _ => pool.allocate(KIND_FLOAT, ObjData::Float(index as f64)),
             };

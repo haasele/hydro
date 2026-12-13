@@ -5826,7 +5826,7 @@ mod tests {
     #[test]
     fn snapshot_reports_live_objects() {
         let _guard = stats_test_guard();
-        let tagged = allocate(KIND_STR, ObjData::Str(String::from("live")));
+        let tagged = allocate(KIND_STR, ObjData::Str(String::from("live").into()));
         let stats = gc_stats();
         // The object was registered on this thread's heap and stays reachable
         // through `tagged` for the rest of the test.
@@ -5839,7 +5839,10 @@ mod tests {
         // A dead tagged value that survives only in a generated frame's spill
         // area. The frame also registers its precise shadow slots, so the only
         // difference between the two scans below is the native extent record.
-        let tagged = allocate(KIND_STR, ObjData::Str(String::from("dead-spill-tag")));
+        let tagged = allocate(
+            KIND_STR,
+            ObjData::Str(String::from("dead-spill-tag").into()),
+        );
         let address = cell_address(tagged);
         let mut frame = [crate::value::NONE; 8];
         frame[3] = tagged;
@@ -5909,8 +5912,8 @@ mod tests {
         let _guard = heap_reset_test_guard();
         // Registers the calling thread, so `add_thread_root` has a root set.
         reset();
-        let keep = allocate(KIND_STR, ObjData::Str(String::from("keep")));
-        let scoped = allocate(KIND_STR, ObjData::Str(String::from("scoped")));
+        let keep = allocate(KIND_STR, ObjData::Str(String::from("keep").into()));
+        let scoped = allocate(KIND_STR, ObjData::Str(String::from("scoped").into()));
         // A single scoped push is released by its enclosing marker, exactly
         // like a `root_values` entry.
         let single_marker = root_values(&[]);
@@ -5941,7 +5944,7 @@ mod tests {
     fn permanent_roots_reset_with_the_generation() {
         let _guard = heap_reset_test_guard();
         reset();
-        let keep = allocate(KIND_STR, ObjData::Str(String::from("keep")));
+        let keep = allocate(KIND_STR, ObjData::Str(String::from("keep").into()));
         add_thread_root(keep);
         assert!(permanent_root_contains(keep));
         let before = generation();
@@ -5951,7 +5954,7 @@ mod tests {
         assert_eq!(scoped_root_count(), 0);
         // A fresh run can root the same-tagged value again without inheriting
         // the previous generation's entry.
-        let fresh = allocate(KIND_STR, ObjData::Str(String::from("keep")));
+        let fresh = allocate(KIND_STR, ObjData::Str(String::from("keep").into()));
         add_thread_root(fresh);
         assert_eq!(permanent_root_count(), 1);
     }
@@ -5979,7 +5982,7 @@ mod tests {
 
     /// Registers `label`'s string object in `heap` and returns its address.
     fn register_test_object(heap: &mut HeapState, label: &str) -> usize {
-        let tagged = register_box(heap, KIND_STR, ObjData::Str(String::from(label)));
+        let tagged = register_box(heap, KIND_STR, ObjData::Str(String::from(label).into()));
         cell_address(tagged)
     }
 
@@ -6581,8 +6584,16 @@ mod tests {
         // Two white (unreachable garbage) and two black (survivors).
         let garbage_a = register_test_object(&mut heap, "garbage a");
         let garbage_b = register_test_object(&mut heap, "garbage b");
-        let live_a_tagged = register_box(&mut heap, KIND_STR, ObjData::Str(String::from("live a")));
-        let live_b_tagged = register_box(&mut heap, KIND_STR, ObjData::Str(String::from("live b")));
+        let live_a_tagged = register_box(
+            &mut heap,
+            KIND_STR,
+            ObjData::Str(String::from("live a").into()),
+        );
+        let live_b_tagged = register_box(
+            &mut heap,
+            KIND_STR,
+            ObjData::Str(String::from("live b").into()),
+        );
         let live_a = cell_address(live_a_tagged);
         let live_b = cell_address(live_b_tagged);
         mark_survivor(live_a_tagged);

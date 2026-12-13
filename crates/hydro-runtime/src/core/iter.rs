@@ -722,8 +722,8 @@ pub(crate) fn length_hint(iter: i64) -> Option<usize> {
         items.len()
     } else if let Some(items) = value::as_tuple(target) {
         items.len()
-    } else if let Some(text) = value::as_str(target) {
-        text.chars().count()
+    } else if let Some(len) = value::str_len(target) {
+        len
     } else if let Some(bytes) = value::as_bytes(target) {
         bytes.len()
     } else if let Some(view) = value::as_memoryview(target) {
@@ -1088,10 +1088,8 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
             .copied()
     } else if let Some(items) = value::as_list(target) {
         items.get(index).copied()
-    } else if let Some(s) = value::as_str(target) {
-        s.chars()
-            .nth(index)
-            .map(|ch| value::str_alloc(ch.to_string()))
+    } else if let Some(s) = value::as_str_data(target) {
+        s.char_at(index).map(|ch| value::str_alloc(ch.to_string()))
     } else if let Some(view) = value::as_memoryview(target) {
         if view.released {
             exc::raise_with_message(exc::VALUE_ERROR, value::MEMORYVIEW_RELEASED);

@@ -4153,6 +4153,10 @@ pub(crate) fn load_extension(path: &str, init_name: &str) -> Result<u64, String>
     // SAFETY: `PyInit_*` has the CPython module initialization signature.
     let init: ExtensionInit = unsafe { std::mem::transmute(entry_point) };
     ensure_builtin_types();
+    // An extension reads the exported `PyExc_*` data symbols during its
+    // initializer, so populate them now (once) rather than eagerly at every
+    // process start.
+    initialize_exception_types();
     // SAFETY: calling the initializer is exactly what CPython does. The GIL is
     // held across the call; the registry lock is not, so the initializer's
     // calls back into `PyModule_Create2` can take it.
@@ -15910,6 +15914,14 @@ extern "C" {
 /// References every exported entry point so the linker keeps the definitions.
 pub(crate) fn anchor() {
     types::ensure_builtin_types();
+    // Do not build the exception-type singletons here in a normal build: that
+    // allocates the whole exported exception hierarchy on every process start,
+    // even for a program that never loads an extension. They are initialised
+    // lazily by the C API paths that observe them and by `load_extension`
+    // before a module initializer runs; this only has to keep the data symbols
+    // alive. Unit tests call this function as their shim initialiser, so they
+    // still need the singleton addresses populated.
+    #[cfg(test)]
     initialize_exception_types();
     anchor_exception_types();
     anchor_constant_objects();
