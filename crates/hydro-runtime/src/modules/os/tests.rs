@@ -784,6 +784,15 @@ use crate::modules::helpers::test_support::*;
         assert!(value::as_class(pathlike).is_some());
         assert!(stdlib::constant("os", "PathLike").is_some());
 
+        // `pathlib` calls `os.PathLike.register(PurePath)` at import time.
+        // Membership is structural (`__fspath__`), so the registration is a
+        // no-op, but the classmethod must exist and accept a class.
+        let register = attribute(pathlike, "register");
+        assert!(!exc::pending());
+        let pure = value::class_new("PurePathFixture".to_string(), NONE, Vec::new());
+        assert_eq!(call_value(register, &[pure]), NONE);
+        assert!(!exc::pending());
+
         let devnull = if cfg!(windows) { "nul" } else { "/dev/null" };
         assert_eq!(value::as_str(get("os", "devnull")), Some(devnull));
 
