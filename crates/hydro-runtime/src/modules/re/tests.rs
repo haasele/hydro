@@ -72,6 +72,15 @@ fn invalid_pattern_reports_cpython_pattern_error() {
         message(),
         "missing ), unterminated subpattern at position 0"
     );
+    // A traceback renders the module-qualified class name, like CPython's
+    // `TracebackException.exc_type_str`.
+    let data = value::exception_data(instance).expect("exception payload");
+    assert_eq!(
+        exc::exception_display_name_for(instance, data),
+        "re.PatternError"
+    );
+    // `repr` keeps the bare class name.
+    assert!(value::repr(instance).starts_with("PatternError("));
     exc::init();
 }
 

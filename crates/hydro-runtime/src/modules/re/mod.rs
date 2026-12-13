@@ -3120,6 +3120,9 @@ pub(crate) fn pattern_error_class() -> i64 {
         ("pos".to_string(), NONE),
         ("lineno".to_string(), NONE),
         ("colno".to_string(), NONE),
+        // `re.PatternError`: the module-qualified spelling CPython's
+        // traceback renders for a class defined outside `__main__`/`builtins`.
+        ("__module__".to_string(), value::str_alloc("re".to_string())),
     ];
     let class = value::class_new_full(
         "PatternError".to_string(),

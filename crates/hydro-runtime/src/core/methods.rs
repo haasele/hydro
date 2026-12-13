@@ -8234,7 +8234,7 @@ fn process_attr(obj: i64, attr: &str) -> i64 {
         // A dynamically typed receiver reads `p.start`/`p.join`/... through
         // the attribute getter, so the method surface must be bound here; the
         // bodies live in `process_method`.
-        "start" | "join" | "terminate" | "is_alive" => {
+        "start" | "join" | "terminate" | "is_alive" | "exitcode" => {
             value::bound_method_new(obj, attr.to_string())
         }
         "name" => {
@@ -8242,10 +8242,6 @@ fn process_attr(obj: i64, attr: &str) -> i64 {
             value::str_alloc(name)
         }
         "pid" => ops::int_result(process.pid.load(Ordering::Acquire)),
-        "exitcode" => match process::process_exitcode(process) {
-            Some(code) => ops::int_result(code),
-            None => NONE,
-        },
         // The runtime always spawns non-daemon processes.
         "daemon" => value::FALSE,
         _ => attribute_error(obj, attr),
