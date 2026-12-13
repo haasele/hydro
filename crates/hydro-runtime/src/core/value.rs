@@ -6832,6 +6832,25 @@ fn class_repr_name(v: i64) -> String {
     }
 }
 
+/// CPython's traceback spelling of an exception instance's class.
+///
+/// `traceback.TracebackException.exc_type_str` qualifies the qualname with
+/// `__module__` unless the module is `__main__` or `builtins`, so
+/// `re.PatternError` renders as `re.PatternError` while a user class defined
+/// in `__main__` renders as its bare name. Native exception payloads have no
+/// class object here and answer `None`.
+pub(crate) fn exception_instance_class_name(v: i64) -> Option<String> {
+    let class = as_exc_instance(v).map(|instance| instance.class)?;
+    let qualname = class_qualname(class)?;
+    match class_own_lookup(class, "__module__") {
+        Some(ClassEntry::Attr(module)) => match as_str(module) {
+            Some("builtins") | Some("__main__") | None => Some(qualname.to_string()),
+            Some(module) => Some(format!("{module}.{qualname}")),
+        },
+        _ => Some(qualname.to_string()),
+    }
+}
+
 /// `Cls.__qualname__`: the assigned qualname, else the display name.
 pub(crate) fn class_qualname(v: i64) -> Option<&'static str> {
     as_class(v)?;

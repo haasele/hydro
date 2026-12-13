@@ -214,9 +214,13 @@ fn process_data_attributes() {
     assert_no_error();
 
     assert_str(getattr(process, "name"), "worker-process");
-    // Not started yet: pid 0 and no exit code.
+    // Not started yet: pid 0 and no exit code. `exitcode` is part of the
+    // method surface (like `start`/`join`), so it binds here and answers
+    // `None` until the process exits.
     assert_int(getattr(process, "pid"), 0);
-    assert_eq!(getattr(process, "exitcode"), hydro_none());
+    let exitcode = getattr(process, "exitcode");
+    assert_ne!(exitcode, hydro_none());
+    assert_eq!(hydro_call(exitcode, 0, std::ptr::null()), hydro_none());
     assert_eq!(getattr(process, "daemon"), hydro_false());
     assert_no_error();
 }

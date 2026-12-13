@@ -4282,6 +4282,20 @@ pub(crate) fn exception_display_name(data: &ExcData) -> String {
     }
 }
 
+/// [`exception_display_name`] for a concrete exception value.
+///
+/// A user exception class carries the Python-visible name on its class
+/// (`re.PatternError` and `__main__` classes both render the CPython
+/// traceback spelling), while a native raise has only the static tag name.
+pub(crate) fn exception_display_name_for(object: i64, data: &ExcData) -> String {
+    if let Some(name) = data.object.and_then(value::ext_object_type_name) {
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    value::exception_instance_class_name(object).unwrap_or_else(|| data.name.to_string())
+}
+
 /// Message rendered for an exception payload in tracebacks.
 ///
 /// An extension instance supplies its own `str()`; otherwise the stored
@@ -6353,7 +6367,12 @@ pub(crate) fn exception_method_call(object: i64, method: &str, args: &[i64]) -> 
             if !args.is_empty() {
                 return Some(exception_arity("__repr__", 0, args.len()));
             }
-            value::str_alloc(exception_repr(data))
+            // `repr` shows `type.__name__` (never the module-qualified name
+            // the traceback uses).
+            let name = value::instance_class_name(object)
+                .map(str::to_owned)
+                .unwrap_or_else(|| data.name.to_string());
+            value::str_alloc(exception_repr_named(&name, data))
         }
         "__setstate__" => exception_impl::setstate(object, data, args),
         "__reduce__" => {
@@ -6554,6 +6573,9 @@ pub(crate) fn uncaught() -> i64 {
 /// self-referential chain cannot loop.
 fn render_chain(root: i64, data: &ExcData) -> String {
     let mut chain = vec![data.clone()];
+    // The value each payload was cloned from, so the display name can follow
+    // the exception's Python class (`re.PatternError`) rather than the tag.
+    let mut objects = vec![root];
     // `edges[i]` is true when chain[i] was reached through an explicit cause.
     let mut edges: Vec<bool> = Vec::new();
     let mut seen = vec![root];
@@ -6574,11 +6596,13 @@ fn render_chain(root: i64, data: &ExcData) -> String {
             break;
         }
         seen.push(next);
+        let object = next;
         let Some(next) = value::exception_data(next) else {
             break;
         };
         current = next.clone();
         chain.push(current.clone());
+        objects.push(object);
         edges.push(direct);
     }
 
@@ -6604,7 +6628,7 @@ fn render_chain(root: i64, data: &ExcData) -> String {
         let _ = writeln!(
             text,
             "{}: {}",
-            exception_display_name(data),
+            exception_display_name_for(objects[index], data),
             exception_message(data)
         );
     }
