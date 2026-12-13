@@ -15,7 +15,8 @@ CLI/project/pytest/REPL/AOT packaging/PGO flavors. Sources of truth:
 tiers, HNA, roadmap), `docs/DIAGNOSTICS.md` (diagnostics),
 `docs/LAYOUT.md` (source tree), `docs/COMPAT_STRATEGY.md` (long-running
 compatibility program) and `docs/FULL_COMPAT.md` (exhaustive 100 % gap
-inventory and gate definition).
+inventory and gate definition), `docs/STRICT_TYPING.md` (type modes) and
+`docs/HYDRO_SEMANTICS.md` (opt-in project-structure mode; design only, slices HS1–HS4 queued).
 
 ## Current State
 
@@ -118,6 +119,7 @@ Other docs must link here instead of repeating the total.
   backlog is `docs/CPYTHON_TESTS.md`. Behaviour suites beyond the official tests:
   `tests/modules` (stdlib programs, `scripts/module_compat.py`) and `tests/packages`
   (top-100 PyPI apps, `scripts/package_compat.py`), both differential vs CPython.
+  Full reports regenerated 2026-12-13 (JIT, no AOT): **modules 66/68, packages 32/90**.
 - **Ecosystem:** **5/13 cases pass** under JIT and AOT (python-dateutil,
   six, typing-inspection, annotated-types, tzdata). Typing-extensions and
   pydantic-core pass JIT but AOT stops in `enum._proto_member.__set_name__`
