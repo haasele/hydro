@@ -22,7 +22,7 @@ use rustpython_parser::template::{
 };
 use rustpython_parser::text_size::TextRange;
 
-use crate::diag::{self, codes, line_col, Diagnostic};
+use crate::diag::{self, codes, Diagnostic};
 use crate::sema::{Infer, Ty};
 
 pub const MODULE_NAME: &str = "<module>";
@@ -2573,6 +2573,10 @@ enum ImportScope {
 
 pub struct Lowerer<'a> {
     source: &'a str,
+    /// Byte offsets of every line start, built on first use so `span` is
+    /// O(log n) instead of rescanning the source (vendored modules such as
+    /// `_pydecimal` have tens of thousands of call sites).
+    line_starts: std::cell::OnceCell<Vec<u32>>,
     filename: &'a str,
     infer: &'a mut Infer,
     /// PEP 750 template literals of the unit, keyed by source range. The AST
@@ -3397,6 +3401,7 @@ impl<'a> Lowerer<'a> {
     pub fn new(source: &'a str, filename: &'a str, infer: &'a mut Infer) -> Lowerer<'a> {
         Lowerer {
             source,
+            line_starts: std::cell::OnceCell::new(),
             filename,
             infer,
             templates: Vec::new(),
@@ -6163,7 +6168,22 @@ impl<'a> Lowerer<'a> {
     // ------------------------------------------------------------------
 
     fn span(&self, range: TextRange) -> (u32, u32) {
-        line_col(self.source, u32::from(range.start()) as usize)
+        self.line_col_cached(u32::from(range.start()) as usize)
+    }
+
+    fn line_col_cached(&self, offset: usize) -> (u32, u32) {
+        let starts = self.line_starts.get_or_init(|| {
+            let mut starts = vec![0u32];
+            for (i, &b) in self.source.as_bytes().iter().enumerate() {
+                if b == b'\n' {
+                    starts.push((i + 1) as u32);
+                }
+            }
+            starts
+        });
+        let offset = offset.min(self.source.len()) as u32;
+        let line = starts.partition_point(|&start| start <= offset);
+        (line as u32, offset - starts[line - 1] + 1)
     }
 
     /// Source text covered by `range`, used for pytest assertion messages.
@@ -6178,9 +6198,9 @@ impl<'a> Lowerer<'a> {
     fn span_range(&self, range: TextRange) -> (u32, u32, u32) {
         let bytes = self.source.as_bytes();
         let start = (u32::from(range.start()) as usize).min(bytes.len());
-        let (line, col) = line_col(self.source, start);
+        let (line, col) = self.line_col_cached(start);
         let end = u32::from(range.end()) as usize;
-        let (end_line, end_col) = line_col(self.source, end);
+        let (end_line, end_col) = self.line_col_cached(end);
         let end_col = if end_line > line {
             let mut line_end = start;
             while line_end < bytes.len() && bytes[line_end] != b'\n' {
