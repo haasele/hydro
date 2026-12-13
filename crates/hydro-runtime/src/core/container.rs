@@ -924,6 +924,66 @@ pub(crate) fn key_hash(v: i64) -> u64 {
     identity_hash(v)
 }
 
+/// CPython's SipHash-1-3 with the *fixed* secret used when hash randomization
+/// is disabled (`PYTHONHASHSEED=0`, the mode the package gate runs in).
+///
+/// `hash(str)`/`hash(bytes)` must match the oracle byte-for-byte because a
+/// program may print a hash (attrs' generated `__hash__` hashes a name string
+/// into its tuple). The internal dict/set buckets use [`key_hash`], which is
+/// independent; only the `hash()` surface needs the CPython algorithm.
+pub(crate) fn siphash13_zero(source: &[u8]) -> u64 {
+    let mut v0: u64 = 0x736f_6d65_7073_6575;
+    let mut v1: u64 = 0x646f_7261_6e64_6f6d;
+    let mut v2: u64 = 0x6c79_6765_6e65_7261;
+    let mut v3: u64 = 0x7465_6462_7974_6573;
+    let mut tail: u64 = (source.len() as u64) << 56;
+    let mut offset = 0;
+    while offset + 8 <= source.len() {
+        let mi = u64::from_le_bytes(source[offset..offset + 8].try_into().unwrap());
+        v3 ^= mi;
+        siphash_single_round(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= mi;
+        offset += 8;
+    }
+    let remainder = &source[offset..];
+    let mut bytes = [0u8; 8];
+    bytes[..remainder.len()].copy_from_slice(remainder);
+    tail |= u64::from_le_bytes(bytes);
+    v3 ^= tail;
+    siphash_single_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    v0 ^= tail;
+    v2 ^= 0xff;
+    for _ in 0..3 {
+        siphash_single_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    }
+    (v0 ^ v1) ^ (v2 ^ v3)
+}
+
+fn siphash_single_round(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+    *v0 = v0.wrapping_add(*v1);
+    *v2 = v2.wrapping_add(*v3);
+    *v1 = v1.rotate_left(13) ^ *v0;
+    *v3 = v3.rotate_left(16) ^ *v2;
+    *v0 = v0.rotate_left(32);
+    *v2 = v2.wrapping_add(*v1);
+    *v0 = v0.wrapping_add(*v3);
+    *v1 = v1.rotate_left(17) ^ *v2;
+    *v3 = v3.rotate_left(21) ^ *v0;
+    *v2 = v2.rotate_left(32);
+}
+
+/// CPython's `Py_hash_t` result for a string/bytes payload (SipHash-1-3 with
+/// the fixed disabled-randomization secret), normalized like `_Py_HashBytes`
+/// (`-1` becomes `-2`).
+pub(crate) fn py_hash_bytes(source: &[u8]) -> i64 {
+    let hash = siphash13_zero(source) as i64;
+    if hash == -1 {
+        -2
+    } else {
+        hash
+    }
+}
+
 /// Unconditional identity hash, the generic `object.__hash__` result.
 ///
 /// Unlike [`key_hash`] this ignores per-type hashing (`str`, `bytes`, numbers,

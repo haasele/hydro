@@ -1,53 +1,116 @@
 {
   "meta": {
-    "date": "2026-12-12T23:01:53Z",
+    "date": "2026-12-13T02:04:14Z",
     "python": "CPython 3.14.9",
     "python_executable": "/home/lh/.local/share/uv/python/cpython-3.14.9-linux-x86_64-gnu/bin/python3.14",
-    "tea": "/home/lh/Documents/GitHub/private/haasele/tea/target/release/tea",
+    "tea": "/home/lh/Documents/GitHub/private/haasele/lanes/1/tea/target/release/tea",
     "site": "/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site",
     "source": "https://hugovk.dev/top-pypi-packages/",
     "source_json": "https://hugovk.github.io/top-pypi-packages/top-pypi-packages.min.json",
     "ranking_date": "2026-12-01",
-    "elapsed_seconds": 79.6,
+    "elapsed_seconds": 146.1,
     "options": {
-      "only": "pluggy,attrs,jsonschema-specifications,jsonschema,tenacity,pyparsing,jinja2",
+      "only": "attrs,jinja2,tenacity,pyparsing,jsonschema-specifications,jsonschema,boto3,requests,python-dateutil",
       "timeout": 120.0,
       "aot": false
     }
   },
   "counts": {
-    "output_diff": 1,
     "pass": 1,
-    "runtime_error": 5
+    "runtime_error": 8
   },
   "results": [
     {
-      "rank": 11,
-      "name": "pluggy",
+      "rank": 1,
+      "name": "boto3",
       "kind": "pure",
-      "version": "1.7.0",
-      "app": "tests/packages/pluggy/app.py",
-      "status": "pass",
-      "detail": null,
+      "version": "1.43.117",
+      "app": "tests/packages/boto3/app.py",
+      "status": "runtime_error",
+      "detail": "jit: AttributeError: module 'html.entities' has no attribute 'html5'",
       "differences": {},
       "runs": {
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 97.3,
-          "stdout_sha256": "43e206aa497d2bcd4048ccead5577ab964a88d956deb6282c10f3de1419e1716",
-          "stdout_bytes": 92,
-          "stdout": "compute [31, 42]\nchoose doubler:x\nplugins ['adder', 'doubler']\nhas True False\nversion 1.7.0\n",
+          "duration_ms": 461.3,
+          "stdout_sha256": "7baaccf632a016b1289ccf141f824cc06a3b20027751ccfccda057b700e437dd",
+          "stdout_bytes": 83,
+          "stdout": "buckets ['demo', 'backup']\ntable users 3\nsession_region us-east-1\nversion 1.43.117\n",
           "stderr_tail": ""
         },
         "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 53444.2,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"<string>\", line 15, in html.parser.<module>\nAttributeError: module 'html.entities' has no attribute 'html5'\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 8,
+      "name": "requests",
+      "kind": "pure",
+      "version": "2.34.2",
+      "app": "tests/packages/requests/app.py",
+      "status": "runtime_error",
+      "detail": "jit: TypeError: cannot convert dictionary update sequence element #0 to a sequence",
+      "differences": {},
+      "runs": {
+        "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 2428.2,
-          "stdout_sha256": "43e206aa497d2bcd4048ccead5577ab964a88d956deb6282c10f3de1419e1716",
-          "stdout_bytes": 92,
-          "stdout": "compute [31, 42]\nchoose doubler:x\nplugins ['adder', 'doubler']\nhas True False\nversion 1.7.0\n",
+          "duration_ms": 693.6,
+          "stdout_sha256": "5ec8d12c534d997b5477fb88ecb92c3782f762edbce8b8c90840f3b40c07fb57",
+          "stdout_bytes": 177,
+          "stdout": "get 200 {'method': 'GET', 'path': '/items?q=a+b'}\npost 200 {'method': 'POST', 'echo': {'n': 3}}\nencoding utf-8 application/json\nprepared GET <base>/prepared?z=1\nexceptions True\n",
           "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 19781.0,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "<unknown>:0: NotOpenSSLWarning: urllib3 v2 only supports OpenSSL 1.1.1+, currently the 'ssl' module is compiled with 'rustls 0.23'. See: https://github.com/urllib3/urllib3/issues/3020\n<unknown>:0: DependencyWarning: SOCKS support in urllib3 requires the installation of optional dependencies: specifically, PySocks.  For more information, see https://urllib3.readthedocs.io/en/latest/advanced-usage.html#socks-proxies\nTraceback (most recent call last):\n  File \"/home/lh/Documents/GitHub/private/haasele/lanes/2/hydro/.hydro/ecosystem/site/urllib3/contrib/socks.py\", line 404, in requests.sessions.merge_setting\nTypeError: cannot convert dictionary update sequence element #0 to a sequence\n"
+        },
+        "aot": null
+      },
+      "aot_build": null
+    },
+    {
+      "rank": 13,
+      "name": "python-dateutil",
+      "kind": "pure",
+      "version": "2.9.0.post0",
+      "app": "tests/packages/python_dateutil/app.py",
+      "status": "runtime_error",
+      "detail": "jit: TypeError: int() argument must be a string, a bytes-like object or a real number, not 'Decimal'",
+      "differences": {},
+      "runs": {
+        "cpython": {
+          "exit": 0,
+          "timed_out": false,
+          "duration_ms": 40.2,
+          "stdout_sha256": "b2b9eb129767f207faa0a6e8380f53258b8304d22783cb05997ab0eeff34a08b",
+          "stdout_bytes": 179,
+          "stdout": "iso 2024-03-05T12:30:00+00:00\ntext 2024-03-05\nrelative 2024-02-29T00:00:00\ndelta 2 0 0\ndelta_add 2024-03-04\nrrule ['2024-01-01', '2024-02-01', '2024-03-01']\ntz True\noffset 7200.0\n",
+          "stderr_tail": ""
+        },
+        "jit": {
+          "exit": 1,
+          "timed_out": false,
+          "duration_ms": 5627.7,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout": "",
+          "stderr_tail": "Traceback (most recent call last):\n  File \"<string>\", line 940, in dateutil.parser._parser.parser._parse_numeric_token\nTypeError: int() argument must be a string, a bytes-like object or a real number, not 'Decimal'\n"
         },
         "aot": null
       },
@@ -59,16 +122,14 @@
       "kind": "pure",
       "version": "26.1.0",
       "app": "tests/packages/attrs/app.py",
-      "status": "output_diff",
-      "detail": "stdout differs: jit",
-      "differences": {
-        "jit": "--- cpython\n+++ jit\n@@ -1,4 +1,4 @@\n repr Point(x=3, y=4, label='corner', tags=['a'])\n-norm 25\n+norm <function norm2>\n dict {'x': 3, 'y': 4, 'label': 'corner', 'tags': ['a']}\n tuple (3, 4, 'corner', ['a'])\n@@ -8,4 +8,4 @@\n type_error TypeError\n value_error ValueError\n-frozen Frozen(value=5) 3355090468401693206\n+frozen Frozen(value=5) 904483641680545474\n frozen_error FrozenInstanceError"
-      },
+      "status": "pass",
+      "detail": null,
+      "differences": {},
       "runs": {
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 118.8,
+          "duration_ms": 74.5,
           "stdout_sha256": "73abfa51fbd58dd6e5b2d4c79e519e8d9febd6e0f39fb309d939847a9eb44046",
           "stdout_bytes": 365,
           "stdout": "repr Point(x=3, y=4, label='corner', tags=['a'])\nnorm 25\ndict {'x': 3, 'y': 4, 'label': 'corner', 'tags': ['a']}\ntuple (3, 4, 'corner', ['a'])\nevolve Point(x=3, y=10, label='corner', tags=['b'])\nfields ['x', 'y', 'label', 'tags']\nhas True False\ntype_error TypeError\nvalue_error ValueError\nfrozen Frozen(value=5) 3355090468401693206\nfrozen_error FrozenInstanceError\n",
@@ -77,10 +138,10 @@
         "jit": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 6864.8,
-          "stdout_sha256": "ba4d2676b9fc43159eed1466e91eb654ddcde539d941ce09780017cc7e2fa4de",
-          "stdout_bytes": 378,
-          "stdout": "repr Point(x=3, y=4, label='corner', tags=['a'])\nnorm <function norm2>\ndict {'x': 3, 'y': 4, 'label': 'corner', 'tags': ['a']}\ntuple (3, 4, 'corner', ['a'])\nevolve Point(x=3, y=10, label='corner', tags=['b'])\nfields ['x', 'y', 'label', 'tags']\nhas True False\ntype_error TypeError\nvalue_error ValueError\nfrozen Frozen(value=5) 904483641680545474\nfrozen_error FrozenInstanceError\n",
+          "duration_ms": 3023.4,
+          "stdout_sha256": "73abfa51fbd58dd6e5b2d4c79e519e8d9febd6e0f39fb309d939847a9eb44046",
+          "stdout_bytes": 365,
+          "stdout": "repr Point(x=3, y=4, label='corner', tags=['a'])\nnorm 25\ndict {'x': 3, 'y': 4, 'label': 'corner', 'tags': ['a']}\ntuple (3, 4, 'corner', ['a'])\nevolve Point(x=3, y=10, label='corner', tags=['b'])\nfields ['x', 'y', 'label', 'tags']\nhas True False\ntype_error TypeError\nvalue_error ValueError\nfrozen Frozen(value=5) 3355090468401693206\nfrozen_error FrozenInstanceError\n",
           "stderr_tail": ""
         },
         "aot": null
@@ -94,13 +155,13 @@
       "version": "3.1.6",
       "app": "tests/packages/jinja2/app.py",
       "status": "runtime_error",
-      "detail": "jit: UnboundLocalError: cannot access local variable 'bucket' where it is not associated with a value",
+      "detail": "jit: TypeError: str.join() takes exactly one argument (2 given)",
       "differences": {},
       "runs": {
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 156.0,
+          "duration_ms": 116.5,
           "stdout_sha256": "28b3eab89259600e553e7fb0413ffb0c87d23f06a952b32953e704156217c28f",
           "stdout_bytes": 158,
           "stdout": "<ul><li>a</li><li>b</li></ul>\n<ul><li class='x'>A</li><li class='x'>B</li></ul>\n1:Ada[1];2:Grace[2];\nnone|False|3.14\n1-2-3\nn=7\nundefined UndefinedError\nHYDRO\n",
@@ -109,11 +170,11 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 18052.2,
+          "duration_ms": 11233.3,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-1ggrb3gk/app.py\", line 143, in jinja2.loaders.BaseLoader.load\nUnboundLocalError: cannot access local variable 'bucket' where it is not associated with a value\n"
+          "stderr_tail": "Traceback (most recent call last):\n  File \"<template>\", line 1293, in jinja2.environment.Template.render\nTypeError: str.join() takes exactly one argument (2 given)\n"
         },
         "aot": null
       },
@@ -132,7 +193,7 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 165.2,
+          "duration_ms": 126.6,
           "stdout_sha256": "c8e625eb5ef8843e4ac93f37faa9ff5368a51381328d62fd4a6ca44102467bcc",
           "stdout_bytes": 261,
           "stdout": "validator Draft202012Validator\nvalid True\nschema_ok True\ncount 3\nerror [] required 'name' is a required property\nerror [] additionalProperties Additional properties are not allowed ('extra' was unexpected)\nerror ['age'] minimum -3 is less than the minimum of 0\n",
@@ -141,7 +202,7 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 23639.3,
+          "duration_ms": 18167.8,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
@@ -164,7 +225,7 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 108.4,
+          "duration_ms": 145.2,
           "stdout_sha256": "eb18d47980b72ce281b0c4dcaf5125fbe4b9b3141e606d872365f4f1323084bc",
           "stdout_bytes": 217,
           "stdout": "uri https://json-schema.org/draft/2020-12/schema\ntype https://json-schema.org/draft/2020-12/schema\ndraft 2020-12 https://json-schema.org/draft/2020-12/schema\ndraft 2019-09 https://json-schema.org/draft/2019-09/schema\n",
@@ -173,7 +234,7 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 5488.8,
+          "duration_ms": 4930.1,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
@@ -196,7 +257,7 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 86.4,
+          "duration_ms": 102.5,
           "stdout_sha256": "dbece8df5fec24d8f57dc57aa4ea556706478877efae1f3c36469c3002b2c6d4",
           "stdout_bytes": 141,
           "stdout": "success ok attempts 3\nretry_error 2 KeyError\nlogged 1 [1, 1]\nstats ['attempt_number', 'delay_since_first_attempt', 'idle_for', 'start_time']\n",
@@ -205,11 +266,11 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 12029.7,
+          "duration_ms": 16188.8,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-sze923yg/app.py\", line 26, in multiprocessing.connection.<module>\nNameError: name 'reduction' is not defined\n"
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-5ucs4szf/app.py\", line 26, in multiprocessing.connection.<module>\nNameError: name 'reduction' is not defined\n"
         },
         "aot": null
       },
@@ -228,7 +289,7 @@
         "cpython": {
           "exit": 0,
           "timed_out": false,
-          "duration_ms": 122.7,
+          "duration_ms": 172.3,
           "stdout_sha256": "e63d9477c1067e2a611c151345ddeef5008f28db8e0d9937862931352f4fdc09",
           "stdout_bytes": 266,
           "stdout": "1 + 2 * 3 -> [[1, '+', [2, '*', 3]]]\n(1 + 2) * 3 -> [[[[1, '+', 2]], '*', 3]]\nx - 4 -> [['x', '-', 4]]\nrequest ['/index.html']\ndict {'a': 1, 'b': 2, 'c': 3}\nparse_error 3 Expected {W:(0-9) | W:(A-Z_a-z, 0-9A-Z_a-z) | Group:({{Suppress:('(') : ...} Suppress:(')')})}\n",
@@ -237,11 +298,11 @@
         "jit": {
           "exit": 1,
           "timed_out": false,
-          "duration_ms": 10191.3,
+          "duration_ms": 11781.4,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "stdout_bytes": 0,
           "stdout": "",
-          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-zh5smlr9/app.py\", line 880, in pyparsing.helpers.<module>\nAttributeError: module 'html.entities' has no attribute 'html5'\n"
+          "stderr_tail": "Traceback (most recent call last):\n  File \"/tmp/hydro-apps-1l639n8z/app.py\", line 880, in pyparsing.helpers.<module>\nAttributeError: module 'html.entities' has no attribute 'html5'\n"
         },
         "aot": null
       },

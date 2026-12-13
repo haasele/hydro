@@ -40,10 +40,10 @@ const NOT_IMPLEMENTED_TAG: i64 = 25;
 const INT_TAG_SHIFT: i64 = 3;
 
 /// Low bits of every runtime value. Heap-allocated objects (including
-/// arbitrary-precision `int`s) carry `TAG_HEAP`; tagged integers keep them
-/// clear and the special immediates use `0b001`.
+/// arbitrary-precision `int`s) carry the heap tag `0b010`; tagged integers
+/// keep them clear and the special immediates use `0b001`.
 const TAG_MASK: i64 = 0b111;
-const TAG_HEAP: i64 = 0b010;
+const TAG_INT: i64 = 0b000;
 
 /// Payload bounds of a tagged immediate, mirroring `value::MIN_INT` and
 /// `value::MAX_INT` in `hydro-runtime` (`i64::MIN >> 3` and `i64::MAX >> 3`, i.e.
@@ -6011,11 +6011,15 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.builder.ins().sshr_imm(value, INT_TAG_SHIFT)
     }
 
-    /// Condition: `true` when `value` is a tagged immediate rather than a
-    /// heap object.
-    fn is_tagged_immediate(&mut self, value: Value) -> Value {
+    /// Condition: `true` when `value` is a tagged integer immediate.
+    ///
+    /// Only `TAG_INT` values may be untagged as payloads. `None`, `True` and
+    /// `False` use the special tag (`0b001`) and compare/arithmetic on them
+    /// must go through the runtime operator, which applies Python's bool-int
+    /// and `None` rules instead of shifting the special payload as a number.
+    fn is_tagged_int(&mut self, value: Value) -> Value {
         let tag = self.builder.ins().band_imm(value, TAG_MASK);
-        self.builder.ins().icmp_imm(IntCC::NotEqual, tag, TAG_HEAP)
+        self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_INT)
     }
 
     /// Condition: `true` when `value` is a tagged `int` with a non-negative
@@ -6032,11 +6036,13 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
 
     /// Condition: `true` when neither operand needs the dynamic operator.
     ///
-    /// Shared guard for the tagged-int fast paths: a promoted `BigInt` lives
-    /// at `TAG_HEAP`, so its pointer must never be shifted as a payload.
+    /// Shared guard for the tagged-int fast paths. Both operands must be
+    /// tagged `int` payloads: a promoted `BigInt` lives at the heap tag
+    /// (`0b010`) and the special immediates (`None`, `True`, `False`) at
+    /// `0b001`, so neither may be shifted as a number.
     fn int_operands_tagged(&mut self, lhs: Value, rhs: Value) -> Value {
-        let lhs_tagged = self.is_tagged_immediate(lhs);
-        let rhs_tagged = self.is_tagged_immediate(rhs);
+        let lhs_tagged = self.is_tagged_int(lhs);
+        let rhs_tagged = self.is_tagged_int(rhs);
         self.builder.ins().band(lhs_tagged, rhs_tagged)
     }
 

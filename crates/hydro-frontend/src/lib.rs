@@ -1834,7 +1834,7 @@ impl ModuleLoader {
         module_root: &Path,
         scan: &mut ImportScan,
     ) -> bool {
-        if hydro_ir::stdlib::module(name).is_some() {
+        if native_without_source(name) {
             return true;
         }
         if let Some(&index) = self.by_name.get(name) {
@@ -1982,7 +1982,7 @@ impl ModuleLoader {
         module_root: &Path,
         scan: &mut ImportScan,
     ) -> bool {
-        if hydro_ir::stdlib::module(name).is_some() {
+        if native_without_source(name) {
             return false;
         }
         let roots = module_search_roots(importer_dir, module_root);
@@ -2096,7 +2096,7 @@ impl ModuleLoader {
         scan: &mut ImportScan,
         skip_if_initializing: Option<&str>,
     ) -> bool {
-        if hydro_ir::stdlib::module(name).is_some() {
+        if native_without_source(name) {
             return true;
         }
         if let Some(&index) = self.by_name.get(name) {
@@ -2252,7 +2252,7 @@ impl ModuleLoader {
                             // Preload an existing user module quietly so the
                             // lowerer can link it; an optional module that
                             // fails to resolve stays deferred.
-                            if hydro_ir::stdlib::module(alias.name.as_str()).is_none() {
+                            if !native_without_source(alias.name.as_str()) {
                                 if optional {
                                     if !self.optional_import(
                                         alias.name.as_str(),
@@ -2325,18 +2325,35 @@ impl ModuleLoader {
                         // module value exists in `sys.modules` before the
                         // binding is read. A plain member of a native module
                         // is a spec constant/function and needs no unit.
-                        for full in vendored_native_member(&module_name, &s.names) {
+                        if source_backed_native_submodule(&module_name) {
+                            // The spec is only interface metadata; the
+                            // implementation is the vendored source, so link
+                            // the module itself and its body runs.
                             self.resolve_import(
                                 source,
                                 display,
                                 package,
                                 importer_dir,
                                 root,
-                                &full,
+                                &module_name,
                                 s.range,
                                 scan,
                                 conditional,
                             );
+                        } else {
+                            for full in vendored_native_member(&module_name, &s.names) {
+                                self.resolve_import(
+                                    source,
+                                    display,
+                                    package,
+                                    importer_dir,
+                                    root,
+                                    &full,
+                                    s.range,
+                                    scan,
+                                    conditional,
+                                );
+                            }
                         }
                         continue;
                     }
@@ -2856,7 +2873,7 @@ impl ModuleLoader {
         scan: &mut ImportScan,
         conditional: bool,
     ) -> bool {
-        if hydro_ir::stdlib::module(name).is_some() && vendored_native_source(name).is_none() {
+        if native_without_source(name) {
             return false;
         }
         if name == "__main__" {
@@ -3344,6 +3361,28 @@ fn vendored_native_submodule(name: &str) -> Option<(&'static str, &'static str)>
         "html.parser" => Some(("html/parser.py", "html")),
         _ => None,
     }
+}
+
+/// Whether a stdlib module with a native spec is actually backed by a vendored
+/// pure-Python implementation that must be compiled and linked.
+///
+/// `html.parser` and `html.entities` keep a spec for their interface metadata,
+/// but the native `html` module only implements `escape`/`unescape`; the
+/// parser and the HTML5 entity table are the vendored children. Treating the
+/// spec as a native stub would leave the imported module empty, so the loader
+/// has to serve these from their source instead of short-circuiting.
+fn source_backed_native_submodule(name: &str) -> bool {
+    vendored_native_submodule(name).is_some() || vendored_native_source(name).is_some()
+}
+
+/// Whether `name` is served by a native spec with no vendored source
+/// implementation.
+///
+/// Such a module binds through the runtime's native table and needs no
+/// compiled unit; a source-backed spec (see
+/// [`source_backed_native_submodule`]) must still be linked.
+fn native_without_source(name: &str) -> bool {
+    hydro_ir::stdlib::module(name).is_some() && !source_backed_native_submodule(name)
 }
 
 /// The vendored native-package submodules named by

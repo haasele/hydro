@@ -8,18 +8,19 @@ An app passes only when the oracle, Hydro JIT and (unless `--no-aot`) the AOT bi
 
 | Status | Packages |
 | --- | ---: |
-| output_diff | 1 |
 | pass | 1 |
-| runtime_error | 5 |
-| **Total** | 7 |
+| runtime_error | 8 |
+| **Total** | 9 |
 
 ## Packages
 
 | # | Package | Kind | Version | Status | Detail |
 | ---: | --- | --- | --- | --- | --- |
-| 11 | `pluggy` | pure | 1.7.0 | pass | - |
-| 29 | `attrs` | pure | 26.1.0 | output_diff | stdout differs: jit |
-| 42 | `jinja2` | pure | 3.1.6 | runtime_error | jit: UnboundLocalError: cannot access local variable 'bucket' where it is not associated with a value |
+| 1 | `boto3` | pure | 1.43.117 | runtime_error | jit: AttributeError: module 'html.entities' has no attribute 'html5' |
+| 8 | `requests` | pure | 2.34.2 | runtime_error | jit: TypeError: cannot convert dictionary update sequence element #0 to a sequence |
+| 13 | `python-dateutil` | pure | 2.9.0.post0 | runtime_error | jit: TypeError: int() argument must be a string, a bytes-like object or a real number, not 'Decimal' |
+| 29 | `attrs` | pure | 26.1.0 | pass | - |
+| 42 | `jinja2` | pure | 3.1.6 | runtime_error | jit: TypeError: str.join() takes exactly one argument (2 given) |
 | 45 | `jsonschema` | pure | 4.26.0 | runtime_error | jit: AttributeError: extension module 'rpds' has no attribute 'rpds' |
 | 48 | `jsonschema-specifications` | pure | 2025.9.1 | runtime_error | jit: AttributeError: extension module 'rpds' has no attribute 'rpds' |
 | 87 | `tenacity` | pure | 9.2.1 | runtime_error | jit: NameError: name 'reduction' is not defined |

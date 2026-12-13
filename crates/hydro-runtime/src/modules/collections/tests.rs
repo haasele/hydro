@@ -927,9 +927,21 @@ mod user_sequence_tests {
         assert!(!exc::pending());
         let hash = crate::core::builtins::hash(left);
         assert!(!exc::pending(), "hash(UserString) raised");
-        assert_eq!(hash, smethod(left, "__hash__", &[]));
-        assert_eq!(hash, crate::core::builtins::hash(right));
-        assert_ne!(hash, crate::core::builtins::hash(other));
+        // A string hash is a full SipHash value beyond the tagged range, so the
+        // results are distinct `BigInt` objects that compare by number.
+        let hash_number = value::as_integer(hash).expect("hash is an integer");
+        assert_eq!(
+            value::as_integer(smethod(left, "__hash__", &[])),
+            Some(hash_number)
+        );
+        assert_eq!(
+            value::as_integer(crate::core::builtins::hash(right)),
+            Some(hash_number)
+        );
+        assert_ne!(
+            value::as_integer(crate::core::builtins::hash(other)),
+            Some(hash_number)
+        );
         // The class owns a real method, not the implicit `__hash__ = None`.
         let entry = value::class_lookup(userstring_class(), "__hash__");
         let Some(value::ClassEntry::Method(_, function)) = entry else {
@@ -939,7 +951,7 @@ mod user_sequence_tests {
         // supplemental spec.
         let unbound = crate::core::builtins::call(function, 1, [left].as_ptr());
         assert!(!exc::pending());
-        assert_eq!(unbound, hash);
+        assert_eq!(value::as_integer(unbound), Some(hash_number));
     }
 
     #[test]

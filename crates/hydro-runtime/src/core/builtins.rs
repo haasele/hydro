@@ -334,7 +334,18 @@ pub(crate) fn hash(v: i64) -> i64 {
     // its hash through the `__hash__` slot; the normalized result is the
     // value `hash()` returns.
     if let Some(instance) = value::as_instance(v) {
-        if value::class_lookup(instance.class, "__hash__").is_some() {
+        // A `str`/`bytes` subclass that only inherits the builtin `__hash__`
+        // must hash like the wrapped value (SipHash), not through the copied
+        // slot wrapper; fall through to the payload branches below. An
+        // override in the subclass or a user base still wins.
+        let inherits_builtin_scalar_hash = matches!(
+            value::class_lookup_owner(instance.class, "__hash__"),
+            Some(owner)
+                if owner == value::native_class("str") || owner == value::native_class("bytes")
+        );
+        if !inherits_builtin_scalar_hash
+            && value::class_lookup(instance.class, "__hash__").is_some()
+        {
             let result = methods::call(
                 v,
                 b"__hash__".as_ptr(),
@@ -356,6 +367,48 @@ pub(crate) fn hash(v: i64) -> i64 {
                 ),
             );
         }
+    }
+    // CPython's `hash(str)`/`hash(bytes)` is SipHash-1-3 with the fixed
+    // disabled-randomization secret. Programs can print a hash (attrs' `__hash__`
+    // hashes a generated name into its tuple), so the value must match the
+    // oracle even though the internal dict/set buckets use a different,
+    // deterministic key hash.
+    if let Some(text) = value::as_str(v) {
+        return ops::int_result(container::py_hash_bytes(text.as_bytes()));
+    }
+    if let Some(bytes) = value::as_bytes(v) {
+        return ops::int_result(container::py_hash_bytes(bytes));
+    }
+    // CPython's `tuplehash`: combine each element's hash with the XXH3-derived
+    // primes, rotate, and fold in the length. Element hashes go through the full
+    // `hash()` protocol (so a string element matches the oracle).
+    if let Some(items) = value::as_tuple(v) {
+        const XXPRIME_1: u64 = 11_400_714_785_074_694_791;
+        const XXPRIME_2: u64 = 14_029_467_366_897_019_727;
+        const XXPRIME_5: u64 = 2_870_177_450_012_600_261;
+        let mut acc: u64 = XXPRIME_5;
+        for &item in items {
+            let element = hash(item);
+            if exc::pending() {
+                return NONE;
+            }
+            let Some(lane) = value::as_integer(element) else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "an integer is required for the tuple hash",
+                );
+            };
+            acc = acc.wrapping_add((lane as u64).wrapping_mul(XXPRIME_2));
+            acc = acc.rotate_left(31);
+            acc = acc.wrapping_mul(XXPRIME_1);
+        }
+        acc = acc.wrapping_add((items.len() as u64) ^ (XXPRIME_5 ^ 3_527_539));
+        let result = if acc == u64::MAX {
+            1_546_275_796
+        } else {
+            acc as i64
+        };
+        return ops::int_result(result);
     }
     // Everything else keeps the runtime's deterministic key hash, which is
     // consistent with dict/set membership; drop the low 4 bits so it fits the
@@ -15230,7 +15283,10 @@ mod tests {
         let one = builtin_call(Builtin::Hash, &[int(1)]);
         assert_eq!(one, builtin_call(Builtin::Hash, &[value::float_new(1.0)]));
         assert_eq!(one, builtin_call(Builtin::Hash, &[TRUE]));
-        assert_eq!(
+        // A tuple hash mixes element hashes into a full 64-bit value, so it is
+        // usually a heap `BigInt` beyond the tagged range: compare the numbers,
+        // not the handles of two separately allocated results.
+        assert!(container::equals(
             builtin_call(
                 Builtin::Hash,
                 &[value::tuple_new(vec![int(1), string("x")])]
@@ -15239,8 +15295,39 @@ mod tests {
                 Builtin::Hash,
                 &[value::tuple_new(vec![int(1), string("x")])]
             )
+        ));
+        // The tuple hash itself matches CPython 3.14.9 (the value attrs prints
+        // through its generated `__hash__`).
+        assert_eq!(
+            value::as_integer(builtin_call(
+                Builtin::Hash,
+                &[value::tuple_new(vec![int(1), string("x")])]
+            )),
+            Some(2_860_330_065_215_977_949)
+        );
+        assert_eq!(
+            value::as_integer(builtin_call(
+                Builtin::Hash,
+                &[value::tuple_new(vec![int(5)])]
+            )),
+            Some(-7_813_438_383_599_366_905)
         );
         assert!(value::as_integer(one).is_some_and(|hash| hash >= 0));
+        assert!(!exc::pending());
+
+        // `hash(str)`/`hash(bytes)` must match CPython's fixed-secret SipHash
+        // (`PYTHONHASHSEED=0`), because a program may print the number.
+        assert_eq!(
+            value::as_integer(builtin_call(Builtin::Hash, &[string("a")])),
+            Some(4_644_417_185_603_328_019)
+        );
+        assert_eq!(
+            value::as_integer(builtin_call(
+                Builtin::Hash,
+                &[value::bytes_new(b"abc".to_vec())]
+            )),
+            Some(-4_594_863_902_769_663_758)
+        );
         assert!(!exc::pending());
 
         exc::init();
@@ -17036,7 +17123,9 @@ mod tests {
         assert_eq!(value::repr(instance), "'a'");
         assert_eq!(value::to_string(instance), "a");
         assert!(crate::container::equals(instance, string("a")));
-        assert_eq!(hash(instance), hash(string("a")));
+        // A string hash is a full SipHash value beyond the tagged range, so the
+        // two results are distinct `BigInt` objects with the same number.
+        assert!(crate::container::equals(hash(instance), hash(string("a"))));
         assert!(value::truthy(builtin_call(
             Builtin::Isinstance,
             &[instance, str_class]
