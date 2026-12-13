@@ -851,7 +851,7 @@ use crate::modules::helpers::test_support::*;
         let register = attribute(pathlike, "register");
         assert!(!exc::pending());
         let pure = value::class_new("PurePathFixture".to_string(), NONE, Vec::new());
-        assert_eq!(call_value(register, &[pure]), NONE);
+        assert_eq!(call_value(register, &[pure]), pure);
         assert!(!exc::pending());
 
         let devnull = if cfg!(windows) { "nul" } else { "/dev/null" };
