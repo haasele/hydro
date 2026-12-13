@@ -1027,6 +1027,10 @@ fn bytes_io_class() -> i64 {
                 value::native_function_new("io", "BytesIO.getvalue", 1),
             ),
             (
+                "getbuffer".to_string(),
+                value::native_function_new("io", "BytesIO.getbuffer", 1),
+            ),
+            (
                 "seek".to_string(),
                 value::native_function_new("io", "BytesIO.seek", 3),
             ),
@@ -1674,7 +1678,9 @@ fn bytes_io_method(method: &str, args: &[i64]) -> i64 {
             crate::heap::release_roots(root);
             result
         }
-        "getvalue" => {
+        // `getbuffer` is a full view of the contents; returning `bytes` keeps
+        // it usable by `write()` (pickle's framing commits it that way).
+        "getvalue" | "getbuffer" => {
             if let Some(error) = io_open_check(instance) {
                 return error;
             }
@@ -2229,6 +2235,13 @@ fn buffered_reader_new(args: &[i64]) -> i64 {
         );
     };
     let Some(file) = value::as_file(raw) else {
+        // A pure-Python `RawIOBase` implementation (`compression._common.
+        // _streams.DecompressReader`) already provides the read protocol;
+        // returning it unbuffered preserves correctness for the callers that
+        // wrap it (gzip/bz2/lzma, tarfile).
+        if is_readable_stream(raw) {
+            return raw;
+        }
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!(
@@ -2256,6 +2269,16 @@ fn buffered_reader_new(args: &[i64]) -> i64 {
         Some(wrapped) => wrapped,
         None => exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file."),
     }
+}
+
+/// Whether `value` is a pure-Python readable raw stream: an `io.RawIOBase`
+/// subclass that implements `read`/`readinto`.
+fn is_readable_stream(value: i64) -> bool {
+    let Some(class) = value::instance_class_value(value) else {
+        return false;
+    };
+    value::class_lookup(class, "read").is_some()
+        || value::class_lookup(class, "readinto").is_some()
 }
 
 /// Whether `value` is an `io.BytesIO` instance. BytesIO stores its bytes in

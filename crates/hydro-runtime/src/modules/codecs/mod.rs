@@ -50,6 +50,7 @@ use crate::exc::{
     UNICODE_ENCODE_ERROR, UNICODE_ERROR, VALUE_ERROR,
 };
 use crate::heap;
+use crate::iter;
 use crate::ops;
 use crate::value::{self, NONE};
 
@@ -464,6 +465,10 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         // none.
         "getincrementaldecoder" => incremental_member(args, "incrementaldecoder"),
         "getincrementalencoder" => incremental_member(args, "incrementalencoder"),
+        // `codecs.iterencode`/`iterdecode` are streaming generator wrappers
+        // around the stateless encoder/decoder entry points.
+        "iterencode" => streaming_codec(args, true),
+        "iterdecode" => streaming_codec(args, false),
         "register" => register(args),
         "unregister" => unregister(args),
         "register_error" => register_error(args),
@@ -481,6 +486,77 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         // `cp1252_decode`, `shift_jis_encode`, ...
         _ => codec_entry(function, args),
     }
+}
+
+/// `codecs.iterencode(iterator, encoding)` / `iterdecode`.
+fn streaming_codec(args: &[i64], encode_chunks: bool) -> i64 {
+    let Some(&iterator) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "iterencode() missing iterator");
+    };
+    let encoding = args.get(1).copied().unwrap_or(NONE);
+    let entry: extern "C" fn(*const i64) -> i64 = if encode_chunks {
+        iterencode_entry
+    } else {
+        iterdecode_entry
+    };
+    value::fiber_generator_new(
+        entry as usize,
+        if encode_chunks { "iterencode" } else { "iterdecode" }.to_string(),
+        vec![iterator, encoding],
+    )
+    .unwrap_or_else(|| {
+        exc::raise_with_message(exc::RUNTIME_ERROR, "cannot create a codec generator")
+    })
+}
+
+extern "C" fn iterencode_entry(argv: *const i64) -> i64 {
+    // SAFETY: the fiber creation buffer carries the two bound arguments.
+    let iterator = unsafe { *argv };
+    let encoding = unsafe { *argv.add(1) };
+    stream_codec_chunks(iterator, encoding, true)
+}
+
+extern "C" fn iterdecode_entry(argv: *const i64) -> i64 {
+    // SAFETY: the fiber creation buffer carries the two bound arguments.
+    let iterator = unsafe { *argv };
+    let encoding = unsafe { *argv.add(1) };
+    stream_codec_chunks(iterator, encoding, false)
+}
+
+fn stream_codec_chunks(iterator: i64, encoding: i64, encode_chunks: bool) -> i64 {
+    let source = iter::iter_new(iterator);
+    if exc::pending() {
+        return NONE;
+    }
+    loop {
+        let mut item = NONE;
+        let status = iter::iter_next(source, &mut item);
+        if exc::pending() {
+            return NONE;
+        }
+        if status == 0 {
+            break;
+        }
+        let result = if encode_chunks {
+            encode(&[item, encoding])
+        } else {
+            decode(&[item, encoding])
+        };
+        if exc::pending() {
+            return NONE;
+        }
+        // CPython's `iterencode`/`iterdecode` only yield non-empty chunks, so
+        // a stateless codec's empty final flush is never surfaced.
+        let empty = if encode_chunks {
+            value::as_bytes(result).is_some_and(<[u8]>::is_empty)
+        } else {
+            value::as_str(result).is_some_and(str::is_empty)
+        };
+        if !empty {
+            crate::fiber::yield_value(result);
+        }
+    }
+    NONE
 }
 
 /// Dispatches a generic `{codec}_encode`/`{codec}_decode` entry point.

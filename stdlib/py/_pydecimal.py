@@ -2509,6 +2509,9 @@ class Decimal(object):
             context = getcontext()
         if rounding is None:
             rounding = context.rounding
+        if rounding not in _rounding_modes:
+            raise TypeError("valid values for rounding are: %s" %
+                            (_rounding_modes,))
 
         if self._is_special or exp._is_special:
             ans = self._check_nans(exp, context)

@@ -6822,7 +6822,7 @@ pub(crate) fn class_display_name(v: i64) -> Option<&'static str> {
 /// whose `__module__` is `builtins` (or absent, which is how Hydro's native
 /// classes are built) prints the qualname alone. Only a class-namespace
 /// `__module__` participates: the metatype's own value is irrelevant here.
-fn class_repr_name(v: i64) -> String {
+pub(crate) fn class_repr_name(v: i64) -> String {
     let state = match as_class(v) {
         Some(state) => state,
         None => return String::new(),
@@ -6834,6 +6834,22 @@ fn class_repr_name(v: i64) -> String {
             Some(module) => format!("{module}.{qualname}"),
         },
         _ => qualname.to_string(),
+    }
+}
+
+/// CPython renders `typing.NoReturn`/`typing.Never` as `_SpecialForm`
+/// singletons (`typing.NoReturn`), not as classes. Hydro models them as cached
+/// classes, so the textual surface is supplied here.
+fn class_special_repr(v: i64) -> Option<&'static str> {
+    as_class(v)?;
+    let text = match class_display_name(v)? {
+        "NoReturn" => "typing.NoReturn",
+        "Never" => "typing.Never",
+        _ => return None,
+    };
+    match class_own_lookup(v, "__module__") {
+        Some(ClassEntry::Attr(module)) if as_str(module) == Some("typing") => Some(text),
+        _ => None,
     }
 }
 
@@ -7665,6 +7681,13 @@ pub(crate) fn as_dict_data(v: i64) -> Option<&'static DictData> {
     }
     // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
+    if obj.kind == KIND_INSTANCE {
+        // A mapping instance such as `os.environ` (`os._Environ`) carries its
+        // backing dict as a hidden attribute; the mapping protocol and the
+        // environment helpers read the live entries through it.
+        let storage = instance_attr(v, MAPPING_STORAGE_ATTR)?;
+        return as_dict_data(storage);
+    }
     if obj.kind != KIND_DICT {
         return None;
     }
@@ -7673,6 +7696,9 @@ pub(crate) fn as_dict_data(v: i64) -> Option<&'static DictData> {
         _ => None,
     }
 }
+
+/// Hidden instance attribute that stores a mapping instance's backing dict.
+pub(crate) const MAPPING_STORAGE_ATTR: &str = "\u{0}mapping";
 
 pub(crate) fn as_dict(v: i64) -> Option<&'static [(i64, i64)]> {
     as_dict_data(v).map(|dict| dict.entries())
@@ -9731,18 +9757,95 @@ fn class_new_multi_impl(
     )
 }
 
+/// Installs the record helpers on a class whose body published `_fields`.
+///
+/// CPython's `NamedTuple` class form and `collections.namedtuple` both expose
+/// `_make`, `_replace`/`__replace__` and `_asdict`. The frontend synthesizes
+/// the class form with `_fields` as a plain attribute, so the generic native
+/// implementations are added here for any class that has the marker and does
+/// not already define the methods.
+fn install_namedtuple_helpers(
+    methods: &mut Vec<(String, i64, MethodKind)>,
+    attrs: &[(String, i64)],
+) {
+    let has_fields = attrs.iter().any(|(name, _)| name == "_fields");
+    if !has_fields || methods.iter().any(|(name, _, _)| name == "_make") {
+        return;
+    }
+    let make = native_function_new("collections", "_namedtuple_make", usize::MAX);
+    function_set_signature(
+        make,
+        vec![
+            ParamMeta {
+                name: "cls".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            },
+            ParamMeta {
+                name: "iterable".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            },
+        ],
+    );
+    function_set_full_entry(
+        make,
+        crate::modules::collections::namedtuple_make as *const () as usize,
+    );
+    methods.push(("_make".to_string(), make, MethodKind::Classmethod));
+
+    let replace = native_function_new("collections", "_namedtuple_replace", usize::MAX);
+    function_set_signature(
+        replace,
+        vec![
+            ParamMeta {
+                name: "self".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            },
+            ParamMeta {
+                name: "kwargs".to_string(),
+                kind: ParamKind::KwArg,
+                default: Some(NONE),
+            },
+        ],
+    );
+    function_set_full_entry(
+        replace,
+        crate::modules::collections::namedtuple_replace as *const () as usize,
+    );
+    methods.push(("_replace".to_string(), replace, MethodKind::Normal));
+    methods.push(("__replace__".to_string(), replace, MethodKind::Normal));
+
+    let asdict = native_function_new("collections", "_namedtuple_asdict", usize::MAX);
+    function_set_signature(
+        asdict,
+        vec![ParamMeta {
+            name: "self".to_string(),
+            kind: ParamKind::Positional,
+            default: None,
+        }],
+    );
+    function_set_full_entry(
+        asdict,
+        crate::modules::collections::namedtuple_asdict as *const () as usize,
+    );
+    methods.push(("_asdict".to_string(), asdict, MethodKind::Normal));
+}
+
 /// Builds the class after base resolution, validation and metaclass selection.
 #[allow(clippy::too_many_arguments)]
 fn create_class(
     name: String,
     bases: Vec<i64>,
     metaclass: i64,
-    methods: Vec<(String, i64, MethodKind)>,
+    mut methods: Vec<(String, i64, MethodKind)>,
     attrs: Vec<(String, i64)>,
     run_hooks: bool,
     run_prepare: bool,
     keywords: &[(String, i64)],
 ) -> i64 {
+    install_namedtuple_helpers(&mut methods, &attrs);
     let metaclass = normalize_class_base(metaclass);
     // Normalize every base here too: the class statement's namespace path and
     // `type.__new__` reach this point with the source spelling of a builtin
@@ -12447,6 +12550,21 @@ pub(crate) fn function_dict(function: i64) -> Option<i64> {
     crate::heap::write_barrier_edge(function, dictionary);
     crate::heap::release_roots(roots);
     Some(dictionary)
+}
+
+/// Overrides a function value's `__name__` for internal runtime modules.
+///
+/// Used where CPython's module attribute is a type whose `__name__` differs
+/// from Hydro's dispatch spelling (`threading.Lock.__name__` is `lock`). The
+/// callable dispatch still uses the stored `FunctionBody`, so only the
+/// user-visible name changes.
+pub(crate) fn function_override_name(function: i64, name: &str) {
+    let Some(func) = as_function(function) else {
+        return;
+    };
+    let mut state = func.metadata.lock();
+    state.name = Some(name.to_string());
+    state.name_value = None;
 }
 
 /// Stores `name = value` on a function value.
@@ -16167,7 +16285,9 @@ pub(crate) fn to_string(v: i64) -> String {
                 // span and the matched text (CPython has no `__str__` here).
                 ObjDataRef::Match(_) => repr_depth(v),
                 ObjDataRef::Socket(state) => state.render(),
-                ObjDataRef::Class(_) => format!("<class '{}'>", class_repr_name(v)),
+                ObjDataRef::Class(_) => class_special_repr(v)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("<class '{}'>", class_repr_name(v))),
                 ObjDataRef::Instance(state) => {
                     let class = state.class;
                     if let Some(payload) = scalar_payload(v) {
@@ -16473,6 +16593,9 @@ fn repr_depth(v: i64) -> String {
         return format!("{class}({})", quote_str(state.path()));
     }
     if let Some(_state) = as_class(v) {
+        if let Some(text) = class_special_repr(v) {
+            return text.to_string();
+        }
         return format!("<class '{}'>", class_repr_name(v));
     }
     if let Some(state) = as_module(v) {

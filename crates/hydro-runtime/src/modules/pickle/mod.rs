@@ -398,6 +398,41 @@ fn pickle_legacy_step(
             marks.push(stack.len());
             Some(PickleLegacyStep::Continue)
         }
+        // NONE: protocol-0 `None`.
+        b'N' => {
+            stack.push(NONE);
+            Some(PickleLegacyStep::Continue)
+        }
+        // UNICODE: protocol-0 raw-unicode-escape string, newline-terminated.
+        b'V' => {
+            let line = pickle_legacy_readline(data, pos)?;
+            let text = std::str::from_utf8(line).ok()?.to_string();
+            stack.push(value::str_alloc(text));
+            Some(PickleLegacyStep::Continue)
+        }
+        // PUT/GET: memo indices. This reader has no cycles to resolve for the
+        // shapes it accepts, so the index is read and ignored.
+        b'p' | b'g' => {
+            pickle_legacy_readline(data, pos)?;
+            Some(PickleLegacyStep::Continue)
+        }
+        // LIST: everything above the last mark becomes a list.
+        b'l' => {
+            let mark = marks.pop()?;
+            if mark > stack.len() {
+                return None;
+            }
+            let items = stack.split_off(mark);
+            stack.push(value::list_new(items));
+            Some(PickleLegacyStep::Continue)
+        }
+        // APPEND: the top of the stack is appended to the list below it.
+        b'a' => {
+            let item = stack.pop()?;
+            let list = *stack.last()?;
+            container::list_append(list, item);
+            Some(PickleLegacyStep::Continue)
+        }
         // TUPLE: everything above the last mark becomes a tuple.
         b't' => {
             let mark = marks.pop()?;

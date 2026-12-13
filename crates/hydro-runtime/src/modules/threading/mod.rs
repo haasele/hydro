@@ -1763,12 +1763,185 @@ fn threading_call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -
     threading_call(function, args)
 }
 
+/// Hidden instance attribute holding a `threading.local` value's per-thread
+/// dictionaries, keyed by thread id.
+const LOCAL_STORAGE: &str = "\u{0}thread_local";
+
+/// The cached `threading.local` class, carrying the per-thread attribute
+/// protocol. `local()` returns an instance of it.
+fn threading_local_class() -> i64 {
+    const KEY: &str = "threading.local.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let signature = |parameters: &[&str]| {
+        parameters
+            .iter()
+            .map(|name| value::ParamMeta {
+                name: (*name).to_string(),
+                kind: hydro_ir::ParamKind::Positional,
+                default: None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let getattr = value::function_new(
+        local_getattr_entry as *const () as usize,
+        2,
+        "local.__getattr__".to_string(),
+    );
+    value::function_set_signature(getattr, signature(&["self", "name"]));
+    let setattr = value::function_new(
+        local_setattr_entry as *const () as usize,
+        3,
+        "local.__setattr__".to_string(),
+    );
+    value::function_set_signature(setattr, signature(&["self", "name", "value"]));
+    let delattr = value::function_new(
+        local_delattr_entry as *const () as usize,
+        2,
+        "local.__delattr__".to_string(),
+    );
+    value::function_set_signature(delattr, signature(&["self", "name"]));
+    let roots = heap::root_values(&[getattr, setattr, delattr]);
+    let class = value::class_new_full(
+        "local".to_string(),
+        NONE,
+        vec![
+            (
+                "__getattr__".to_string(),
+                getattr,
+                hydro_ir::MethodKind::Normal,
+            ),
+            (
+                "__setattr__".to_string(),
+                setattr,
+                hydro_ir::MethodKind::Normal,
+            ),
+            (
+                "__delattr__".to_string(),
+                delattr,
+                hydro_ir::MethodKind::Normal,
+            ),
+        ],
+        Vec::new(),
+    );
+    let class_roots = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(KEY, class);
+    heap::release_roots(class_roots);
+    heap::release_roots(roots);
+    class
+}
+
+/// The per-thread dictionary table of a `threading.local` instance.
+fn local_storage(instance: i64, create: bool) -> i64 {
+    if let Some(storage) = value::instance_attr(instance, LOCAL_STORAGE) {
+        if storage != NONE {
+            return storage;
+        }
+    }
+    if !create {
+        return NONE;
+    }
+    let storage = value::dict_new(Vec::new());
+    let roots = heap::root_values(&[storage]);
+    value::instance_setattr(instance, LOCAL_STORAGE.to_string(), storage);
+    heap::release_roots(roots);
+    storage
+}
+
+/// The calling thread's dictionary inside a `threading.local` value, created
+/// on first access.
+fn local_thread_dict(storage: i64) -> i64 {
+    let ident = crate::core::ops::int_result(heap::current_thread_id());
+    let roots = heap::root_values(&[ident]);
+    if ops::binop(ops::OP_IN, ident, storage) == TRUE {
+        let dict = crate::container::subscript(storage, ident);
+        heap::release_roots(roots);
+        return dict;
+    }
+    let dict = value::dict_new(Vec::new());
+    let dict_roots = heap::root_values(&[dict]);
+    crate::container::dict_set(storage, ident, dict);
+    heap::release_roots(dict_roots);
+    heap::release_roots(roots);
+    dict
+}
+
+/// `threading.local.__getattr__`: reads the calling thread's binding, raising
+/// `AttributeError` when this thread never set it (CPython's `_thread._local`).
+extern "C" fn local_getattr_entry(argv: *const i64) -> i64 {
+    // SAFETY: the method binder passes `(self, name)`.
+    let (instance, name_value) = unsafe { (*argv, *argv.add(1)) };
+    let Some(name) = value::as_str(name_value) else {
+        return exc::raise_with_message(TYPE_ERROR, "attribute name must be string");
+    };
+    let storage = local_storage(instance, false);
+    if storage != NONE {
+        let dict = local_thread_dict(storage);
+        if ops::binop(ops::OP_IN, name_value, dict) == TRUE {
+            return crate::container::subscript(dict, name_value);
+        }
+    }
+    exc::raise_with_message(
+        ATTRIBUTE_ERROR,
+        &format!("'_thread._local' object has no attribute '{name}'"),
+    )
+}
+
+/// `threading.local.__setattr__`: stores into the calling thread's dictionary.
+extern "C" fn local_setattr_entry(argv: *const i64) -> i64 {
+    // SAFETY: the method binder passes `(self, name, value)`.
+    let (instance, name_value, new_value) = unsafe { (*argv, *argv.add(1), *argv.add(2)) };
+    if value::as_str(name_value).is_none() {
+        return exc::raise_with_message(TYPE_ERROR, "attribute name must be string");
+    }
+    let storage = local_storage(instance, true);
+    let dict = local_thread_dict(storage);
+    crate::container::dict_set(dict, name_value, new_value);
+    NONE
+}
+
+/// `threading.local.__delattr__`: drops the calling thread's binding.
+extern "C" fn local_delattr_entry(argv: *const i64) -> i64 {
+    // SAFETY: the method binder passes `(self, name)`.
+    let (instance, name_value) = unsafe { (*argv, *argv.add(1)) };
+    let Some(name) = value::as_str(name_value) else {
+        return exc::raise_with_message(TYPE_ERROR, "attribute name must be string");
+    };
+    let storage = local_storage(instance, false);
+    if storage != NONE {
+        let dict = local_thread_dict(storage);
+        if ops::binop(ops::OP_IN, name_value, dict) == TRUE {
+            crate::container::delete_subscript(dict, name_value);
+            return NONE;
+        }
+    }
+    exc::raise_with_message(
+        ATTRIBUTE_ERROR,
+        &format!("'_thread._local' object has no attribute '{name}'"),
+    )
+}
+
+/// `threading.Lock`: the module attribute is CPython's `_thread` lock type,
+/// whose `__name__` is `lock`. The callable still dispatches to the native
+/// `Lock` constructor.
+fn threading_lock_function() -> i64 {
+    const KEY: &str = "threading.Lock.function";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let function = value::native_function_new("threading", "Lock", 0);
+    value::function_override_name(function, "lock");
+    globals::registry_set(KEY, function);
+    function
+}
+
 /// `threading`'s class-valued and runtime-materialised constants.
 fn threading_constant(name: &str) -> Option<i64> {
     match name {
-        // `threading.local` is an empty base class: it exists so thread-local
-        // subclasses (`class X(threading.local)`) and `local()` calls work.
-        "local" => Some(value::class_new("local".to_string(), NONE, Vec::new())),
+        // `threading.local` carries the per-thread attribute protocol; it is
+        // also a base class for subclasses (`class X(threading.local)`).
+        "local" => Some(threading_local_class()),
         "BrokenBarrierError" => Some(broken_barrier_class()),
         "_dangling" => Some(threading_dangling()),
         // `threading.TIMEOUT_MAX`, matching CPython's `PY_TIMEOUT_MAX` seconds.
@@ -1788,6 +1961,9 @@ fn threading_getattr(name: &str) -> Option<i64> {
         "Barrier" => Some(barrier_class()),
         "Semaphore" => Some(semaphore_class(false)),
         "BoundedSemaphore" => Some(semaphore_class(true)),
+        // CPython's `threading.Lock` is `_thread.LockType`, whose `__name__` is
+        // `lock`; the callable still constructs a native lock.
+        "Lock" => Some(threading_lock_function()),
         _ => None,
     }
 }

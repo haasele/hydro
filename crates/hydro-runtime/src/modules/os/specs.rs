@@ -196,6 +196,32 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
     ("popen.__exit__", native_member("popen.__exit__", 4, 4)),
     ("popen.__iter__", native_member("popen.__iter__", 1, 1)),
     ("popen.__next__", native_member("popen.__next__", 1, 1)),
+    // `os.environ`'s `_Environ` mapping surface. The receiver is the first
+    // argument, exactly like the other native class methods.
+    (
+        "environ.__getitem__",
+        native_member("environ.__getitem__", 2, 2),
+    ),
+    (
+        "environ.__setitem__",
+        native_member("environ.__setitem__", 3, 3),
+    ),
+    (
+        "environ.__delitem__",
+        native_member("environ.__delitem__", 2, 2),
+    ),
+    (
+        "environ.__contains__",
+        native_member("environ.__contains__", 2, 2),
+    ),
+    ("environ.__iter__", native_member("environ.__iter__", 1, 1)),
+    ("environ.__len__", native_member("environ.__len__", 1, 1)),
+    ("environ.get", native_member("environ.get", 2, 3)),
+    ("environ.keys", native_member("environ.keys", 1, 1)),
+    ("environ.values", native_member("environ.values", 1, 1)),
+    ("environ.items", native_member("environ.items", 1, 1)),
+    ("environ.copy", native_member("environ.copy", 1, 1)),
+    ("environ.__repr__", native_member("environ.__repr__", 1, 1)),
 ];
 
 pub(crate) fn function_spec(name: &str) -> Option<&'static stdlib::FunctionSpec> {

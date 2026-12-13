@@ -958,6 +958,20 @@ pub(crate) fn to_float(v: i64) -> i64 {
             ),
         };
     }
+    // `float(b"1.5")`: CPython accepts an ASCII bytes/bytearray operand, which
+    // the pure-Python `pickle` float opcode relies on.
+    if let Some(bytes) = value::as_bytes(v) {
+        let parsed = std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.trim().parse::<f64>().ok());
+        return match parsed {
+            Some(f) => value::float_new(f),
+            None => exc::raise_with_message(
+                VALUE_ERROR,
+                &format!("could not convert string to float: {}", value::repr(v)),
+            ),
+        };
+    }
     // CPython's conversion protocol: `__float__` first, then `__index__`
     // (which also covers `Fraction`, `Decimal` and `numbers.Real`).
     if let Some(result) = float_special_method(v, "__float__") {
@@ -11220,10 +11234,12 @@ fn named_type_check(value: i64, name: &str) -> Option<bool> {
             .unwrap_or(false),
         "list" => value::as_list(value).is_some(),
         "dict" => {
-            // A native `dict` subclass instance is a dict too; `mapping_pairs`
-            // resolves the real mapping storage (and a plain dict or a
-            // defaultdict) without creating anything.
-            value::mapping_pairs(value).is_some()
+            // Only a real `dict` (or a subclass instance) is a dict instance.
+            // A mapping-like instance such as `os.environ` (`os._Environ`)
+            // exposes mapping storage but does not derive from `dict`, so
+            // `isinstance(os.environ, dict)` must stay false.
+            (value::as_dict_data(value).is_some() && value::as_instance(value).is_none())
+                || value::native_dict_data(value, false).is_some()
                 || crate::modules::collections::is_counter_instance(value)
                 || crate::modules::collections::is_ordereddict_instance(value)
         }

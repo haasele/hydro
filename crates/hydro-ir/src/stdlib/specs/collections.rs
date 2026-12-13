@@ -32,6 +32,9 @@ pub static COLLECTIONS: ModuleSpec = ModuleSpec {
             Type::Any,
             &["typename", "field_names", "rename", "defaults", "module"],
         ),
+        // Internal: installs the generated record methods on a class-form
+        // `typing.NamedTuple` synthesized by the frontend.
+        f("_install_namedtuple", 1, 1, Type::Any),
     ],
     // `collections.abc` is a nested module; the constant lets the frontend
     // resolve `collections.abc.Mapping` through the runtime module value

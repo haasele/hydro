@@ -1989,6 +1989,12 @@ fn is_method(obj: i64) -> bool {
             .unwrap_or(false)
 }
 
+/// Whether `obj` denotes a class: a class object or a builtin type spelling
+/// (`int`, `str`, ...), which the compiler represents as a function value.
+fn is_class_value(obj: i64) -> bool {
+    value::as_class(obj).is_some() || value::builtin_type_class(obj).is_some()
+}
+
 fn is_builtin(obj: i64) -> bool {
     match function_body(obj) {
         Some(FunctionBody::Native { .. } | FunctionBody::Builtin(_)) => true,
@@ -2012,6 +2018,14 @@ fn class_has_attribute(class: i64, name: &str) -> bool {
 fn object_is_method_descriptor(obj: i64) -> bool {
     if value::as_class(obj).is_some() || is_method(obj) || is_user_function(obj) {
         return false;
+    }
+    // `list.append` is a native method bound to its *class*: CPython's
+    // unbound method descriptor. A ready bound method (`[].append`) has an
+    // instance receiver and is not a descriptor.
+    if let Some(FunctionBody::BoundMethod { receiver, .. }) = function_body(obj) {
+        if is_class_value(*receiver) {
+            return true;
+        }
     }
     if let Some(descriptor) = value::as_descriptor(obj) {
         return !matches!(
@@ -4106,7 +4120,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     guard.keep(args);
     match function {
         "ismodule" => value::bool_value(value::as_module(args[0]).is_some()),
-        "isclass" => value::bool_value(value::as_class(args[0]).is_some()),
+        "isclass" => value::bool_value(is_class_value(args[0])),
         "isfunction" => value::bool_value(is_user_function(args[0])),
         "ismethod" => value::bool_value(is_method(args[0])),
         "isbuiltin" => value::bool_value(is_builtin(args[0])),

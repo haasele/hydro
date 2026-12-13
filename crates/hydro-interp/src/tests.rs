@@ -1482,7 +1482,7 @@ assert alias is not Box
 assert alias.__origin__ is Box
 assert len(alias.__args__) == 1
 assert len(alias.__parameters__) == 0
-assert str(alias) == 'Box[int]'
+assert str(alias) == '__main__.Box[int]'
 
 # Multi-parameter specialization keeps the argument order.
 class Pair[K, V]:
@@ -1491,7 +1491,7 @@ class Pair[K, V]:
 pair = Pair[str, int]
 assert pair.__origin__ is Pair
 assert len(pair.__args__) == 2
-assert str(pair) == 'Pair[str, int]'
+assert str(pair) == '__main__.Pair[str, int]'
 
 # A bound is an ordinary expression over the enclosing scope.
 class Bounded[T: Marker]:

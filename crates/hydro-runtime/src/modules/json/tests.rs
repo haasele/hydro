@@ -372,7 +372,7 @@ fn json_loads_errors() {
     case("{", "Expecting property name enclosed in double quotes");
     case("{,}", "Expecting property name enclosed in double quotes");
     case("[1,", "Expecting value");
-    case("[1,]", "Expecting value");
+    case("[1,]", "Illegal trailing comma before end of array");
     case("[1 2]", "Expecting ',' delimiter");
     case("{\"a\" 1}", "Expecting ':' delimiter");
     case("{\"a\": 1", "Expecting ',' delimiter");

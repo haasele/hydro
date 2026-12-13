@@ -835,6 +835,30 @@ impl CallSignature {
     }
 }
 
+/// Whether a definition writes any annotation (parameter or return), which
+/// means its function object needs an `__annotations__` mapping published when
+/// the module reads the definition.
+fn fn_decl_has_annotations(decl: &FnDecl<'_>) -> bool {
+    decl.returns.is_some()
+        || decl
+            .args
+            .posonlyargs
+            .iter()
+            .chain(decl.args.args.iter())
+            .chain(decl.args.kwonlyargs.iter())
+            .any(|arg| arg.def.annotation.is_some())
+        || decl
+            .args
+            .vararg
+            .as_ref()
+            .is_some_and(|arg| arg.annotation.is_some())
+        || decl
+            .args
+            .kwarg
+            .as_ref()
+            .is_some_and(|arg| arg.annotation.is_some())
+}
+
 impl<'a> FnDecl<'a> {
     fn from_def(f: &'a ast::StmtFunctionDef) -> FnDecl<'a> {
         FnDecl {
@@ -897,7 +921,7 @@ enum FieldDefault<'a> {
 /// read from the class-body AST.
 #[derive(Clone, Debug)]
 struct DataclassField<'a> {
-    name: &'a str,
+    name: String,
     ty: Ty,
     default: FieldDefault<'a>,
     /// `dataclasses.KW_ONLY` appeared before this field, so the synthesized
@@ -905,27 +929,48 @@ struct DataclassField<'a> {
     kw_only: bool,
     /// `field(init=False)` keeps the field out of the synthesized `__init__`.
     init: bool,
+    /// `InitVar[T]`: accepted by `__init__` and passed to `__post_init__`, but
+    /// never stored as an instance attribute.
+    initvar: bool,
 }
+
+/// A field inherited from a base dataclass, restricted to the literal/required
+/// defaults the cache can reproduce without the base class's AST.
+#[derive(Clone, Debug)]
+struct CachedDataclassField {
+    name: String,
+    ty: Ty,
+    default: Option<Const>,
+    kw_only: bool,
+    init: bool,
+    initvar: bool,
+}
+
+/// Hidden instance attribute a frozen dataclass's synthesized `__init__` sets
+/// last, so the generated `__setattr__` can allow the initializing writes and
+/// reject every later one.
+const DATACLASS_INIT_MARKER: &str = "\u{0}dataclass_initialized";
 
 /// The `@dataclass(...)` keyword arguments that change compile-time synthesis.
 ///
-/// The decorator call is never evaluated at runtime, so only literal options
-/// can be honored:
+/// The compile-time pass only needs `init` and `frozen` to shape the generated
+/// `__init__`; a module-level dataclass keeps its decorator so the runtime also
+/// installs `__repr__`/`__eq__`/ordering/hash and the frozen write guard.
 ///
 /// - `init` is honored: `init=False` suppresses the synthesized `__init__`
 ///   (the class keeps its own or inherited one).
-/// - `slots`, `frozen`, `eq`, `order`, `unsafe_hash`, `repr`, `match_args`,
-///   `weakref_slot` and `kw_only` are accepted and ignored. Hydro synthesizes
-///   no `__eq__`/`__repr__`/ordering/hash methods, enforces no frozen
-///   attribute writes, allocates no `__slots__` storage, and its synthesized
-///   `__init__` parameters stay positional (call sites may still bind them by
-///   keyword, which is what `kw_only=True` call shapes rely on).
+/// - `frozen` is honored: the synthesized `__init__` sets the init marker so
+///   subsequent writes can be rejected.
+/// - `slots`, `eq`, `order`, `unsafe_hash`, `repr`, `match_args`, `weakref_slot`
+///   and `kw_only` are accepted; the compile-time synthesis ignores them.
 /// - Non-literal values (for example `init=FLAG`) are accepted and keep the
 ///   default behavior instead of being evaluated.
 #[derive(Clone, Copy, Debug)]
 struct DataclassOptions {
     /// Whether the decorator asks for a generated `__init__`.
     init: bool,
+    /// Whether the decorator marks the class frozen.
+    frozen: bool,
 }
 
 /// One method planned for a class body.
@@ -2265,7 +2310,16 @@ fn static_hasattr(test: &ast::Expr) -> Option<bool> {
     ) {
         return Some(true);
     }
-    Some(stdlib::module(&format!("{}.{}", spec.name, member)).is_some())
+    // A nested module is exposed as a parent attribute only when the parent
+    // spec binds it (`http.server` stays absent until imported, matching the
+    // runtime's `module_get_named`). `os.path` is the one runtime binding the
+    // spec does not spell as a constant.
+    if stdlib::constant(spec.name, member.as_str()).is_some()
+        || (spec.name == "os" && member.as_str() == "path")
+    {
+        return Some(stdlib::module(&format!("{}.{}", spec.name, member)).is_some());
+    }
+    Some(false)
 }
 
 /// The dotted module name spelled by a `Name`/`Attribute` chain, when every
@@ -2752,6 +2806,15 @@ pub struct Lowerer<'a> {
     /// Some function body of this unit seeds a local or cell with the unbound
     /// sentinel, so the module body must publish it.
     needs_unbound_sentinel: bool,
+    /// Depth of lazily-evaluated expression positions (conditional-expression
+    /// branches, short-circuited boolean operands, comprehension elements and
+    /// filters). An unbound-local read here must check at the read site instead
+    /// of hoisting a guard before the enclosing statement.
+    lazy_unbound_depth: usize,
+    /// Depth of `try` bodies. A class constructor called there must run and
+    /// raise CPython's `TypeError` so the handler can observe it, instead of
+    /// being rejected by the compatibility harness's relaxed compile checks.
+    try_body_depth: usize,
     /// Names of captured locals that some closure reads before a definite
     /// store. Their owning frame seeds the cell with the sentinel so the
     /// closure's read check can detect the unbound state.
@@ -2855,6 +2918,12 @@ pub struct Lowerer<'a> {
     /// Constructor signatures captured while lowering; `lower_module` moves
     /// the function table out, so exports cannot re-read it afterwards.
     class_signatures: HashMap<String, (FunctionId, CallSignature)>,
+    /// Hidden `$unboundN(value)` helpers, one per (name, module-scope) pair,
+    /// used by lazy expression positions where a hoisted guard would run even
+    /// when the read is not evaluated.
+    unbound_raise_fns: HashMap<(String, bool), FunctionId>,
+    /// Dataclass field lists keyed by class name, for inheriting base fields.
+    dataclass_field_cache: HashMap<String, Vec<CachedDataclassField>>,
     /// Methods declared by a class, used to resolve a classmethod's `cls`
     /// parameter as the enclosing class constructor.
     class_methods: HashMap<FunctionId, (String, MethodKind, String)>,
@@ -3396,6 +3465,8 @@ impl<'a> Lowerer<'a> {
             future_annotations: false,
             strict_checks: false,
             needs_unbound_sentinel: false,
+            lazy_unbound_depth: 0,
+            try_body_depth: 0,
             unbound_capture_names: HashSet::new(),
             session_mode: false,
             session_globals: HashSet::new(),
@@ -3425,6 +3496,8 @@ impl<'a> Lowerer<'a> {
             function_signatures: HashMap::new(),
             class_inits: HashMap::new(),
             class_signatures: HashMap::new(),
+            unbound_raise_fns: HashMap::new(),
+            dataclass_field_cache: HashMap::new(),
             class_methods: HashMap::new(),
             current_class_method: None,
             class_mangle: None,
@@ -4181,6 +4254,7 @@ impl<'a> Lowerer<'a> {
                         start,
                         &def_ids,
                         &FnDecl::from_def(f),
+                        &module.body,
                         &mut fs,
                         &mut body,
                     );
@@ -4205,17 +4279,18 @@ impl<'a> Lowerer<'a> {
                         start,
                         &def_ids,
                         &FnDecl::from_async_def(f),
+                        &module.body,
                         &mut fs,
                         &mut body,
                     );
                     continue;
                 }
                 ast::Stmt::ClassDef(c) => {
-                    let has_decorators = self
+                    let needs_runtime_class = self
                         .class_defs
                         .get(&(u32::from(c.range.start()) as usize))
-                        .is_some_and(|plan| !plan.decorators.is_empty());
-                    if has_decorators {
+                        .is_some_and(|plan| !plan.decorators.is_empty() || plan.namedtuple);
+                    if needs_runtime_class {
                         let (line, col) = self.span(c.range);
                         self.lower_decorated_class(c, &mut fs, &mut body, line, col);
                         continue;
@@ -5426,13 +5501,22 @@ impl<'a> Lowerer<'a> {
         start: usize,
         def_ids: &HashMap<usize, FunctionId>,
         decl: &FnDecl<'_>,
+        module_body: &[ast::Stmt],
         fs: &mut FuncState,
         body: &mut Vec<HStmt>,
     ) {
+        // A module that reads an annotated definition needs the function
+        // object's `__annotations__` populated before that read
+        // (`inspect.signature`, `typing.get_type_hints`). A definition the
+        // module never reads keeps the plain `FunctionRef` fast path, so no
+        // binding statements are emitted for it.
+        let annotations_needed =
+            fn_decl_has_annotations(decl) && module_references_name(module_body, decl.name);
         if !self.mirrors_module_globals()
             && decl.type_params.is_empty()
             && decl.name != "load_tests"
             && !self.builtin_shadowed_names.contains(decl.name)
+            && !annotations_needed
         {
             return;
         }
@@ -6890,6 +6974,16 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// Whether `name` has a native spec but is served by a linked vendored
+    /// source unit (`statistics`, `decimal`).
+    ///
+    /// The spec supplies the runtime ABI surface while the compiler links the
+    /// CPython source, so an import of the module must bind the compiled unit
+    /// instead of the native table.
+    fn prefer_source_module(&self, name: &str) -> bool {
+        self.user_modules.contains_key(name) && crate::source_backed_native_submodule(name)
+    }
+
     fn collect_import(
         &mut self,
         alias: &ast::Alias,
@@ -6956,6 +7050,14 @@ impl<'a> Lowerer<'a> {
             Some(_) => imported,
             None => binding,
         };
+        // A source-backed native module (`statistics`, `decimal`) is served by
+        // its compiled unit: bind the module value so later attribute reads see
+        // the source-level names rather than the native spec's placeholders.
+        if self.prefer_source_module(spec_name) {
+            self.user_module_aliases
+                .insert(binding.to_string(), spec_name.to_string());
+            return;
+        }
         if let Some(spec) = stdlib::module(spec_name) {
             self.module_aliases.insert(binding.to_string(), spec);
             return;
@@ -7114,7 +7216,9 @@ impl<'a> Lowerer<'a> {
             return;
         }
 
-        if let Some(module) = stdlib::module(imported) {
+        if let Some(module) =
+            stdlib::module(imported).filter(|_| !self.prefer_source_module(imported))
+        {
             for alias in &s.names {
                 let member = alias.name.as_str();
                 if member == "*" {
@@ -9797,14 +9901,24 @@ impl<'a> Lowerer<'a> {
         // synthesize, so it is diagnosed instead of being silently ignored.
         let mut is_dataclass = false;
         let mut dataclass_init = true;
+        let mut dataclass_frozen = false;
         let mut decorators = Vec::new();
         for (index, decorator) in s.decorator_list.iter().enumerate() {
             if self.is_dataclass_decorator(decorator) {
                 is_dataclass = true;
+                let options = self.dataclass_decorator_options(decorator);
                 // `@dataclass(init=False)` keeps the class's own (or
                 // inherited) `__init__`; several dataclass decorators on one
                 // class only synthesize when all of them allow it.
-                dataclass_init &= self.dataclass_decorator_options(decorator).init;
+                dataclass_init &= options.init;
+                dataclass_frozen |= options.frozen;
+                // A module-level dataclass keeps its decorator so the runtime
+                // installs `__repr__`/`__eq__`/ordering/hash and the frozen
+                // write guard; the compile-time `__init__` and field metadata
+                // it also emits stay authoritative.
+                if module_level {
+                    decorators.push(index);
+                }
             } else if is_overload_decorator(decorator) {
                 // Type-only class stub; no runtime effect.
             } else if is_pytest_decorator(decorator) {
@@ -9933,11 +10047,12 @@ impl<'a> Lowerer<'a> {
                         FieldDefault::Required
                     };
                     fields.push(DataclassField {
-                        name: target.id.as_str(),
+                        name: target.id.to_string(),
                         ty,
                         default,
                         kw_only,
                         init: self.dataclass_field_init(ann.value.as_deref()),
+                        initvar: self.is_initvar_annotation(&ann.annotation),
                     });
                 }
                 continue;
@@ -10000,11 +10115,12 @@ impl<'a> Lowerer<'a> {
                 };
                 if !is_classvar {
                     fields.push(DataclassField {
-                        name: target.id.as_str(),
+                        name: target.id.to_string(),
                         ty,
                         default,
                         kw_only,
                         init: self.dataclass_field_init(ann.value.as_deref()),
+                        initvar: self.is_initvar_annotation(&ann.annotation),
                     });
                 }
                 if ann.value.is_some() {
@@ -10202,13 +10318,78 @@ impl<'a> Lowerer<'a> {
         // unless it declares its own or the decorator passes `init=False`.
         // Only annotated fields take part; methods and class attributes never
         // become parameters.
+        // A dataclass subclass includes the fields declared by a base dataclass
+        // that this unit already registered (CPython's decorator prepends the
+        // inherited fields). Only literal/required base defaults are cached;
+        // an expression/factory default stays with the base class body.
+        if is_dataclass {
+            let mut inherited: Vec<DataclassField<'s>> = Vec::new();
+            for base in &s.bases {
+                let ast::Expr::Name(name) = base else {
+                    continue;
+                };
+                let Some(cached) = self.dataclass_field_cache.get(name.id.as_str()) else {
+                    continue;
+                };
+                for field in cached {
+                    inherited.push(DataclassField {
+                        name: field.name.clone(),
+                        ty: field.ty,
+                        default: match field.default.clone() {
+                            Some(constant) => FieldDefault::Literal(constant),
+                            None => FieldDefault::Required,
+                        },
+                        kw_only: field.kw_only,
+                        init: field.init,
+                        initvar: field.initvar,
+                    });
+                }
+            }
+            if !inherited.is_empty() {
+                inherited.extend(fields);
+                fields = inherited;
+            }
+            if fields.iter().all(|field| {
+                matches!(
+                    field.default,
+                    FieldDefault::Required | FieldDefault::Literal(_)
+                )
+            }) {
+                let cached: Vec<CachedDataclassField> = fields
+                    .iter()
+                    .map(|field| CachedDataclassField {
+                        name: field.name.clone(),
+                        ty: field.ty,
+                        default: match &field.default {
+                            FieldDefault::Literal(constant) => Some(constant.clone()),
+                            _ => None,
+                        },
+                        kw_only: field.kw_only,
+                        init: field.init,
+                        initvar: field.initvar,
+                    })
+                    .collect();
+                self.dataclass_field_cache.insert(class.clone(), cached);
+            }
+        }
+
         if ((is_dataclass && dataclass_init) || is_namedtuple)
             && !methods
                 .iter()
                 .any(|method| method.name.as_str() == "__init__")
         {
             let (line, col) = self.span(s.range);
-            let id = self.create_dataclass_init(&class, &fields, line, col);
+            let has_post_init = methods
+                .iter()
+                .any(|method| method.name.as_str() == "__post_init__");
+            let id = self.create_dataclass_init(
+                &class,
+                &fields,
+                has_post_init,
+                is_dataclass && dataclass_frozen,
+                line,
+                col,
+            );
             methods.push(PlannedMethod {
                 name: "__init__".to_string(),
                 function: id,
@@ -10258,7 +10439,7 @@ impl<'a> Lowerer<'a> {
             dataclass: is_dataclass,
             namedtuple: is_namedtuple,
             namedtuple_fields: if is_namedtuple {
-                fields.iter().map(|field| field.name.to_string()).collect()
+                fields.iter().map(|field| field.name.clone()).collect()
             } else {
                 Vec::new()
             },
@@ -10414,20 +10595,26 @@ impl<'a> Lowerer<'a> {
     /// accepted and ignored (see [`DataclassOptions`]). The call's arguments
     /// are never evaluated, so a non-literal option value keeps the default.
     fn dataclass_decorator_options(&self, expr: &ast::Expr) -> DataclassOptions {
-        let mut options = DataclassOptions { init: true };
+        let mut options = DataclassOptions {
+            init: true,
+            frozen: false,
+        };
         let ast::Expr::Call(call) = expr else {
             return options;
         };
         for keyword in &call.keywords {
-            if keyword.arg.as_deref() != Some("init") {
-                continue;
-            }
-            if matches!(
+            let flag = matches!(
                 &keyword.value,
-                ast::Expr::Constant(constant)
-                    if matches!(&constant.value, ast::Constant::Bool(false))
-            ) {
-                options.init = false;
+                ast::Expr::Constant(constant) if matches!(&constant.value, ast::Constant::Bool(true))
+            );
+            match keyword.arg.as_deref() {
+                Some("init") => {
+                    if !flag {
+                        options.init = false;
+                    }
+                }
+                Some("frozen") => options.frozen = flag,
+                _ => {}
             }
         }
         options
@@ -10488,6 +10675,36 @@ impl<'a> Lowerer<'a> {
                 self.module_aliases
                     .get(module.id.as_str())
                     .is_some_and(|spec| spec.name == "typing")
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the annotation is `dataclasses.InitVar[T]` (or a plain
+    /// `InitVar[T]` imported from `dataclasses`). Such a field is an
+    /// `__init__` parameter passed to `__post_init__`, never an attribute.
+    fn is_initvar_annotation(&self, ann: &ast::Expr) -> bool {
+        let ast::Expr::Subscript(subscript) = ann else {
+            return false;
+        };
+        match &*subscript.value {
+            ast::Expr::Name(name) => {
+                self.imported_constants
+                    .get(name.id.as_str())
+                    .is_some_and(|(module, constant)| {
+                        module.name == "dataclasses" && constant.name == "InitVar"
+                    })
+            }
+            ast::Expr::Attribute(attr) => {
+                if attr.attr.as_str() != "InitVar" {
+                    return false;
+                }
+                let ast::Expr::Name(module) = &*attr.value else {
+                    return false;
+                };
+                self.module_aliases
+                    .get(module.id.as_str())
+                    .is_some_and(|spec| spec.name == "dataclasses")
             }
             _ => false,
         }
@@ -10656,6 +10873,74 @@ impl<'a> Lowerer<'a> {
     ) -> HExpr {
         let mut seen: HashSet<String> = HashSet::new();
         let mut pairs: Vec<(HExpr, HExpr)> = Vec::new();
+        // Inherited fields come first, exactly like CPython's decorator, which
+        // prepends the base dataclass's `_FIELD` entries to the subclass.
+        for base in &s.bases {
+            let ast::Expr::Name(name) = base else {
+                continue;
+            };
+            let Some(cached) = self.dataclass_field_cache.get(name.id.as_str()) else {
+                continue;
+            };
+            for field in cached.iter() {
+                if !seen.insert(field.name.clone()) {
+                    continue;
+                }
+                let mut keywords: Vec<(String, HExpr)> = Vec::new();
+                if let Some(constant) = &field.default {
+                    keywords.push((
+                        "default".to_string(),
+                        HExpr {
+                            kind: HExprKind::Const(constant.clone()),
+                            ty: Ty::Concrete(Type::Any),
+                            line,
+                            col,
+                        },
+                    ));
+                }
+                if field.kw_only {
+                    keywords.push((
+                        "kw_only".to_string(),
+                        HExpr {
+                            kind: HExprKind::Const(Const::Bool(true)),
+                            ty: Ty::Concrete(Type::Bool),
+                            line,
+                            col,
+                        },
+                    ));
+                }
+                if field.initvar {
+                    keywords.push((
+                        "_initvar".to_string(),
+                        HExpr {
+                            kind: HExprKind::Const(Const::Bool(true)),
+                            ty: Ty::Concrete(Type::Bool),
+                            line,
+                            col,
+                        },
+                    ));
+                }
+                pairs.push((
+                    HExpr {
+                        kind: HExprKind::Const(Const::Str(field.name.clone())),
+                        ty: Ty::Concrete(Type::Str),
+                        line,
+                        col,
+                    },
+                    HExpr {
+                        kind: HExprKind::ModuleCall {
+                            module: "dataclasses".to_string(),
+                            function: "field".to_string(),
+                            args: Vec::new(),
+                            keywords,
+                        },
+                        ty: Ty::Concrete(Type::Any),
+                        line,
+                        col,
+                    },
+                ));
+            }
+        }
         let mut kw_only = false;
         for stmt in &s.body {
             let ast::Stmt::AnnAssign(ann) = stmt else {
@@ -10732,6 +11017,17 @@ impl<'a> Lowerer<'a> {
                     keywords.push(("default".to_string(), evaluated));
                 }
             }
+            if self.is_initvar_annotation(&ann.annotation) {
+                keywords.push((
+                    "_initvar".to_string(),
+                    HExpr {
+                        kind: HExprKind::Const(Const::Bool(true)),
+                        ty: Ty::Concrete(Type::Bool),
+                        line: field_line,
+                        col: field_col,
+                    },
+                ));
+            }
             let field_value = HExpr {
                 kind: HExprKind::ModuleCall {
                     module: "dataclasses".to_string(),
@@ -10761,6 +11057,46 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The evaluated field annotations, published as `__dataclass_annotations__`
+    /// so the runtime can fill each `Field.type` (`dataclasses.fields()[i].type`)
+    /// without changing the `field()` keyword list.
+    fn dataclass_annotations_metadata(
+        &mut self,
+        s: &ast::StmtClassDef,
+        fs: &mut FuncState,
+        line: u32,
+        col: u32,
+    ) -> HExpr {
+        let mut pairs: Vec<(HExpr, HExpr)> = Vec::new();
+        for stmt in &s.body {
+            let ast::Stmt::AnnAssign(ann) = stmt else {
+                continue;
+            };
+            let ast::Expr::Name(target) = &*ann.target else {
+                continue;
+            };
+            if self.is_kw_only_annotation(&ann.annotation) {
+                continue;
+            }
+            let annotation = self.expr(&ann.annotation, fs);
+            pairs.push((
+                HExpr {
+                    kind: HExprKind::Const(Const::Str(target.id.to_string())),
+                    ty: Ty::Concrete(Type::Str),
+                    line,
+                    col,
+                },
+                annotation,
+            ));
+        }
+        HExpr {
+            kind: HExprKind::Dict(pairs),
+            ty: Ty::Concrete(Type::Dict),
+            line,
+            col,
+        }
+    }
+
     /// Synthesize a dataclass/NamedTuple `__init__(self, <fields...>)`.
     ///
     /// The result is an ordinary method: `self` is local 0, each field is one
@@ -10778,11 +11114,16 @@ impl<'a> Lowerer<'a> {
         &mut self,
         class: &str,
         fields: &[DataclassField<'s>],
+        has_post_init: bool,
+        frozen: bool,
         line: u32,
         col: u32,
     ) -> FunctionId {
         let mut params = Vec::with_capacity(fields.len() + 1);
         let mut locals = Vec::with_capacity(fields.len() + 1);
+        // Parameter local for each field, aligned with `fields`; `None` for a
+        // field the synthesized `__init__` does not accept.
+        let mut field_locals: Vec<Option<LocalId>> = Vec::with_capacity(fields.len());
         let self_ty = Ty::Concrete(Type::Any);
         params.push(HParam {
             local: 0,
@@ -10800,9 +11141,11 @@ impl<'a> Lowerer<'a> {
 
         for field in fields {
             if !field.init {
+                field_locals.push(None);
                 continue;
             }
             let local = locals.len() as LocalId;
+            field_locals.push(Some(local));
             let default = match &field.default {
                 FieldDefault::Required => None,
                 FieldDefault::Literal(constant) => Some(constant.clone()),
@@ -10813,7 +11156,7 @@ impl<'a> Lowerer<'a> {
             };
             params.push(HParam {
                 local,
-                name: field.name.to_string(),
+                name: field.name.clone(),
                 ty: field.ty,
                 declared: true,
                 default,
@@ -10825,7 +11168,7 @@ impl<'a> Lowerer<'a> {
                 },
             });
             locals.push(HLocal {
-                name: field.name.to_string(),
+                name: field.name.clone(),
                 ty: field.ty,
             });
         }
@@ -10878,15 +11221,24 @@ impl<'a> Lowerer<'a> {
             line,
             col,
         };
-        let mut body = Vec::with_capacity(fields.len() + 1);
+        let mut body = Vec::with_capacity(fields.len() + 2);
+        let mut post_init_args: Vec<HExpr> = Vec::new();
         for (index, field) in fields.iter().enumerate() {
-            let local = (index + 1) as LocalId;
+            let Some(local) = field_locals[index] else {
+                continue;
+            };
             let argument = HExpr {
                 kind: HExprKind::Local(local),
                 ty: field.ty,
                 line,
                 col,
             };
+            // An `InitVar` is only passed to `__post_init__`; CPython never
+            // stores it on the instance.
+            if field.initvar {
+                post_init_args.push(argument);
+                continue;
+            }
             let value = match &field.default {
                 FieldDefault::Required | FieldDefault::Literal(_) => argument,
                 FieldDefault::Expr(default) => {
@@ -10911,8 +11263,53 @@ impl<'a> Lowerer<'a> {
             body.push(HStmt {
                 kind: HStmtKind::SetAttr {
                     object: self_expr.clone(),
-                    name: field.name.to_string(),
+                    name: field.name.clone(),
                     value,
+                },
+                line,
+                col,
+            });
+        }
+        // `__post_init__(*initvars)` runs after the generated field stores,
+        // exactly like CPython's decorator.
+        if has_post_init {
+            body.push(HStmt {
+                kind: HStmtKind::Expr(HExpr {
+                    kind: HExprKind::IndirectCall {
+                        callee: Box::new(HExpr {
+                            kind: HExprKind::GetAttr {
+                                object: Box::new(self_expr.clone()),
+                                name: "__post_init__".to_string(),
+                            },
+                            ty: Ty::Concrete(Type::Any),
+                            line,
+                            col,
+                        }),
+                        args: post_init_args,
+                        star: None,
+                    },
+                    ty: Ty::Concrete(Type::Any),
+                    line,
+                    col,
+                }),
+                line,
+                col,
+            });
+        }
+        // A frozen dataclass marks the instance as initialized only after every
+        // field (and `__post_init__`) has run; the runtime `__setattr__` allows
+        // writes while the marker is absent and raises afterwards.
+        if frozen {
+            body.push(HStmt {
+                kind: HStmtKind::SetAttr {
+                    object: self_expr.clone(),
+                    name: DATACLASS_INIT_MARKER.to_string(),
+                    value: HExpr {
+                        kind: HExprKind::Const(Const::Bool(true)),
+                        ty: Ty::Concrete(Type::Bool),
+                        line,
+                        col,
+                    },
                 },
                 line,
                 col,
@@ -12907,7 +13304,23 @@ impl<'a> Lowerer<'a> {
                 }
                 return self.lower_nested_function(FnDecl::from_async_def(s), fs, line, col);
             }
-            ast::Stmt::ClassDef(s) => return self.lower_class_stmt(s, fs, line, col),
+            ast::Stmt::ClassDef(s) => {
+                // A class statement in a conditional block (`if`/`try`/`for`)
+                // is not reached by the module-body pre-pass that applies
+                // decorators for direct module-level definitions, so apply
+                // them here. Both paths emit the same bottom-up decoration.
+                if fs.is_module
+                    && self
+                        .class_defs
+                        .get(&(u32::from(s.range.start()) as usize))
+                        .is_some_and(|plan| !plan.decorators.is_empty() || plan.namedtuple)
+                {
+                    let mut out = Vec::new();
+                    self.lower_decorated_class(s, fs, &mut out, line, col);
+                    return Some(if_true_block(out, line, col));
+                }
+                return self.lower_class_stmt(s, fs, line, col);
+            }
             // Imports were resolved into the binding tables in step 1. A
             // session fragment also mirrors them into the runtime global
             // table so a later fragment sees the same names; an imported unit
@@ -16761,6 +17174,11 @@ impl<'a> Lowerer<'a> {
                     scope.insert("__dataclass_fields__".to_string(), metadata.clone());
                 }
                 attributes.push(("__dataclass_fields__".to_string(), metadata));
+                let annotations = self.dataclass_annotations_metadata(s, fs, line, col);
+                if let Some(scope) = self.class_attr_scopes.last_mut() {
+                    scope.insert("__dataclass_annotations__".to_string(), annotations.clone());
+                }
+                attributes.push(("__dataclass_annotations__".to_string(), annotations));
             }
             // CPython's class-form `NamedTuple` is a `tuple` subclass whose
             // `_fields` tuple names every field. Hydro stores the field values
@@ -18641,6 +19059,32 @@ impl<'a> Lowerer<'a> {
             return;
         };
         self.apply_decorator_temps(&temps, target, fs, out, line, col);
+        // A class-form `typing.NamedTuple` is synthesized as a plain class with
+        // `_fields`; install its generated record methods (`__repr__`,
+        // `_make`, `_replace`, ...) now that the class object exists.
+        if plan.namedtuple {
+            let target_expr = HExpr {
+                kind: HExprKind::Local(target),
+                ty: Ty::Concrete(Type::Any),
+                line,
+                col,
+            };
+            out.push(HStmt {
+                kind: HStmtKind::Expr(HExpr {
+                    kind: HExprKind::ModuleCall {
+                        module: "collections".to_string(),
+                        function: "_install_namedtuple".to_string(),
+                        args: vec![target_expr],
+                        keywords: Vec::new(),
+                    },
+                    ty: Ty::Concrete(Type::Any),
+                    line,
+                    col,
+                }),
+                line,
+                col,
+            });
+        }
         if self.mirrors_module_globals() || self.used_globals.contains(&name) {
             let ty = self.functions[fs.fid as usize]
                 .locals
@@ -19457,7 +19901,10 @@ impl<'a> Lowerer<'a> {
             conditions.push(store);
         }
         for condition in &generator.ifs {
-            conditions.push(self.expr(condition, fs));
+            self.lazy_unbound_depth += 1;
+            let lowered = self.expr(condition, fs);
+            self.lazy_unbound_depth -= 1;
+            conditions.push(lowered);
         }
         HCompClause {
             target,
@@ -21416,7 +21863,9 @@ impl<'a> Lowerer<'a> {
         if catches_name_error {
             self.name_fallback_depth += 1;
         }
+        self.try_body_depth += 1;
         let body = self.lower_block(&s.body, fs);
+        self.try_body_depth -= 1;
         if catches_name_error {
             self.name_fallback_depth -= 1;
         }
@@ -22657,6 +23106,145 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// A read of `local` whose unbound check runs exactly when the read is
+    /// evaluated.
+    ///
+    /// The check is `$unbound(value)` — a hidden helper that raises
+    /// `UnboundLocalError`/`NameError` when it receives the sentinel and
+    /// returns the value otherwise. Calling it from the read expression keeps
+    /// the check inside a lazily-evaluated operand (a ternary branch, a
+    /// short-circuited boolean operand, a comprehension element) instead of
+    /// hoisting it before the enclosing statement, which would raise for a
+    /// branch the program never takes.
+    fn guarded_local_expr(
+        &mut self,
+        fs: &FuncState,
+        local: LocalId,
+        ty: Ty,
+        line: u32,
+        col: u32,
+    ) -> HExpr {
+        if !fs.unbound.contains(&local) {
+            return self.local_read(fs, local, ty, line, col);
+        }
+        let name = self
+            .functions
+            .get(fs.fid as usize)
+            .and_then(|function| function.locals.get(local as usize))
+            .map(|local| local.name.clone())
+            .unwrap_or_else(|| "?".to_string());
+        let helper = self.unbound_raise_function(&name, fs.is_module, line, col);
+        let value = self.local_read(fs, local, ty, line, col);
+        HExpr {
+            kind: HExprKind::Call {
+                callee: Callee::Function(self.fid_base + helper),
+                args: vec![value],
+            },
+            ty: Ty::Concrete(Type::Any),
+            line,
+            col,
+        }
+    }
+
+    /// The hidden `$unbound(value)` helper for one local name.
+    fn unbound_raise_function(
+        &mut self,
+        name: &str,
+        is_module: bool,
+        line: u32,
+        col: u32,
+    ) -> FunctionId {
+        let key = (name.to_string(), is_module);
+        if let Some(&id) = self.unbound_raise_fns.get(&key) {
+            return id;
+        }
+        self.needs_unbound_sentinel = true;
+        let id = self.functions.len() as FunctionId;
+        let param = HParam {
+            local: 0,
+            name: "value".to_string(),
+            ty: Ty::Concrete(Type::Any),
+            declared: false,
+            default: None,
+            default_expr: None,
+            kind: ParamKind::Positional,
+        };
+        let value = HExpr {
+            kind: HExprKind::Local(0),
+            ty: Ty::Concrete(Type::Any),
+            line,
+            col,
+        };
+        let test = HExpr {
+            kind: HExprKind::Bin {
+                op: BinOp::Is,
+                lhs: Box::new(value.clone()),
+                rhs: Box::new(self.unbound_sentinel_expr(line, col)),
+            },
+            ty: Ty::Concrete(Type::Bool),
+            line,
+            col,
+        };
+        let (exc, message) = if is_module {
+            (ExcKind::NameError, format!("name '{name}' is not defined"))
+        } else {
+            (
+                ExcKind::UnboundLocalError,
+                format!(
+                    "cannot access local variable '{name}' where it is not associated with a value"
+                ),
+            )
+        };
+        let raise = HStmt {
+            kind: HStmtKind::Raise {
+                exc: Some(exc),
+                msg: Some(HExpr {
+                    kind: HExprKind::Const(Const::Str(message)),
+                    ty: Ty::Concrete(Type::Str),
+                    line,
+                    col,
+                }),
+                cause: None,
+            },
+            line,
+            col,
+        };
+        let body = vec![
+            HStmt {
+                kind: HStmtKind::If {
+                    cond: test,
+                    then_body: vec![raise],
+                    else_body: Vec::new(),
+                },
+                line,
+                col,
+            },
+            HStmt {
+                kind: HStmtKind::Return(Some(value.clone())),
+                line,
+                col,
+            },
+        ];
+        self.functions.push(HFunction {
+            name: format!("$unbound{id}"),
+            params: vec![param],
+            capture_count: 0,
+            ret_ty: Ty::Concrete(Type::Any),
+            locals: vec![HLocal {
+                name: "value".to_string(),
+                ty: Ty::Concrete(Type::Any),
+            }],
+            body,
+            is_async: false,
+            is_generator: false,
+            is_module: false,
+            line,
+            col,
+        });
+        self.unbound_raise_fns.insert(key, id);
+        id
+    }
+
     /// Mangle a class-private name (`__x`) for the class whose body or method
     /// is being lowered. `__x__` and names with fewer than two leading
     /// underscores are left alone.
@@ -22982,6 +23570,9 @@ impl<'a> Lowerer<'a> {
                             line,
                             col,
                         }
+                    } else if self.lazy_unbound_depth > 0 {
+                        let ty = self.infer.fresh();
+                        self.guarded_local_expr(fs, local, ty, line, col)
                     } else {
                         self.push_unbound_guard(fs, local, line, col);
                         let ty = self.infer.fresh();
@@ -23461,9 +24052,18 @@ impl<'a> Lowerer<'a> {
                     ast::BoolOp::Or => hydro_ir::BoolOp::Or,
                 };
                 let mut values = Vec::with_capacity(b.values.len());
-                for value in &b.values {
+                // The first operand is always evaluated; every later operand is
+                // short-circuited, so an unbound-local read there checks at the
+                // read site.
+                let mut operands = b.values.iter();
+                if let Some(first) = operands.next() {
+                    values.push(self.expr(first, fs));
+                }
+                self.lazy_unbound_depth += 1;
+                for value in operands {
                     values.push(self.expr(value, fs));
                 }
+                self.lazy_unbound_depth -= 1;
                 if values.len() < 2 {
                     self.error_at_code(b.range, codes::GENERIC, "malformed boolean expression");
                     return self.error_expr(e.range());
@@ -23796,7 +24396,9 @@ impl<'a> Lowerer<'a> {
                     );
                 }
                 let (clauses, saved) = self.lower_comp_clauses(&c.generators, fs, false);
+                self.lazy_unbound_depth += 1;
                 let element = self.expr(&c.elt, fs);
+                self.lazy_unbound_depth -= 1;
                 self.restore_comp_bindings(fs, saved);
                 HExpr {
                     kind: HExprKind::ListComp {
@@ -23825,7 +24427,9 @@ impl<'a> Lowerer<'a> {
                     );
                 }
                 let (clauses, saved) = self.lower_comp_clauses(&c.generators, fs, false);
+                self.lazy_unbound_depth += 1;
                 let element = self.expr(&c.elt, fs);
+                self.lazy_unbound_depth -= 1;
                 self.restore_comp_bindings(fs, saved);
                 HExpr {
                     kind: HExprKind::SetComp {
@@ -23854,8 +24458,10 @@ impl<'a> Lowerer<'a> {
                     );
                 }
                 let (clauses, saved) = self.lower_comp_clauses(&c.generators, fs, false);
+                self.lazy_unbound_depth += 1;
                 let key = self.expr(&c.key, fs);
                 let value = self.expr(&c.value, fs);
+                self.lazy_unbound_depth -= 1;
                 self.restore_comp_bindings(fs, saved);
                 HExpr {
                     kind: HExprKind::DictComp {
@@ -23878,10 +24484,14 @@ impl<'a> Lowerer<'a> {
                     return self.expr(if runs { &i.body } else { &i.orelse }, fs);
                 }
                 // `i.orelse` is only evaluated when the test is falsy; the IR
-                // node keeps that laziness for codegen.
+                // node keeps that laziness for codegen. An unbound-local read
+                // in either branch must not hoist a guard before the whole
+                // expression.
                 let test = self.expr(&i.test, fs);
+                self.lazy_unbound_depth += 1;
                 let then = self.expr(&i.body, fs);
                 let orelse = self.expr(&i.orelse, fs);
+                self.lazy_unbound_depth -= 1;
                 HExpr {
                     kind: HExprKind::IfExp {
                         test: Box::new(test),
@@ -26330,7 +26940,15 @@ impl<'a> Lowerer<'a> {
                     let Some(args) =
                         self.class_constructor_arguments(&class, &signature, call, fs, line, col)
                     else {
-                        return self.error_expr(call.range);
+                        if self.strict_checks {
+                            return self.error_expr(call.range);
+                        }
+                        let Some(result) =
+                            self.dynamic_constructor_call(class_expr, call, fs, line, col)
+                        else {
+                            return self.error_expr(call.range);
+                        };
+                        return result;
                     };
                     return HExpr {
                         kind: HExprKind::IndirectCall {
@@ -26391,7 +27009,15 @@ impl<'a> Lowerer<'a> {
                     let Some(args) =
                         self.class_constructor_arguments(name, &signature, call, fs, line, col)
                     else {
-                        return self.error_expr(call.range);
+                        if self.strict_checks {
+                            return self.error_expr(call.range);
+                        }
+                        let Some(result) =
+                            self.dynamic_constructor_call(class, call, fs, line, col)
+                        else {
+                            return self.error_expr(call.range);
+                        };
+                        return result;
                     };
                     return HExpr {
                         kind: HExprKind::IndirectCall {
@@ -27190,7 +27816,14 @@ impl<'a> Lowerer<'a> {
                 let Some(args) =
                     self.class_constructor_arguments(name, &signature, call, fs, line, col)
                 else {
-                    return self.error_expr(call.range);
+                    if self.strict_checks {
+                        return self.error_expr(call.range);
+                    }
+                    let Some(result) = self.dynamic_constructor_call(class, call, fs, line, col)
+                    else {
+                        return self.error_expr(call.range);
+                    };
+                    return result;
                 };
                 return HExpr {
                     kind: HExprKind::IndirectCall {
@@ -28165,6 +28798,40 @@ impl<'a> Lowerer<'a> {
     /// arguments; keywords fill their slots and omitted ones use the literal
     /// default (a `field(...)` default is `None`, filled by the body). The
     /// caller always passes the full positional arity.
+    /// Calls a class value with the raw call operands, letting the runtime
+    /// bind arguments and raise `TypeError` exactly where CPython does.
+    fn dynamic_constructor_call(
+        &mut self,
+        callee: HExpr,
+        call: &ast::ExprCall,
+        fs: &mut FuncState,
+        line: u32,
+        col: u32,
+    ) -> Option<HExpr> {
+        if !call.keywords.is_empty() {
+            return self.call_kw_expr(callee, call, fs, line, col);
+        }
+        let mut args = Vec::with_capacity(call.args.len());
+        let mut star = None;
+        for arg in &call.args {
+            if let ast::Expr::Starred(starred) = arg {
+                star = Some(Box::new(self.expr(&starred.value, fs)));
+            } else {
+                args.push(self.expr(arg, fs));
+            }
+        }
+        Some(HExpr {
+            kind: HExprKind::IndirectCall {
+                callee: Box::new(callee),
+                args,
+                star,
+            },
+            ty: self.infer.fresh(),
+            line,
+            col,
+        })
+    }
+
     fn class_constructor_arguments(
         &mut self,
         class: &str,
@@ -28174,6 +28841,13 @@ impl<'a> Lowerer<'a> {
         line: u32,
         col: u32,
     ) -> Option<Vec<HExpr>> {
+        // The compatibility harness disables compile-time call checking: a
+        // constructor inside a `try` body must run and raise CPython's
+        // `TypeError` where the handler can catch it, so the dynamic class-call
+        // path binds the raw operands.
+        if !self.strict_checks && self.try_body_depth > 0 {
+            return None;
+        }
         let fixed = signature.params.len() - 1;
         let mut slots: Vec<Option<HExpr>> = vec![None; fixed];
 

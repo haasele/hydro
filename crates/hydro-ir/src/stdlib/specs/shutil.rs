@@ -122,5 +122,7 @@ pub static SHUTIL: ModuleSpec = ModuleSpec {
         c("ReadError", Type::Any),
         c("ExecError", Type::Any),
         c("_GiveupOnFastCopy", Type::Any),
+        // `shutil.os`: the imported module, observable as `shutil.os is os`.
+        c("os", Type::Any),
     ],
 };

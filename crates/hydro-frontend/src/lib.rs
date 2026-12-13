@@ -3622,7 +3622,7 @@ fn vendored_native_submodule(name: &str) -> Option<(&'static str, &'static str)>
 /// parser and the HTML5 entity table are the vendored children. Treating the
 /// spec as a native stub would leave the imported module empty, so the loader
 /// has to serve these from their source instead of short-circuiting.
-fn source_backed_native_submodule(name: &str) -> bool {
+pub(crate) fn source_backed_native_submodule(name: &str) -> bool {
     vendored_native_submodule(name).is_some() || vendored_native_source(name).is_some()
 }
 
@@ -3700,6 +3700,18 @@ fn vendored_native_source_file(name: &str) -> Option<(&'static str, &'static str
     match name {
         "http.cookies" => Some(("http/cookies.py", "http")),
         "http.cookiejar" => Some(("http/cookiejar.py", "http")),
+        // `statistics` and `decimal` keep their native spec for the runtime
+        // ABI, but the vendored CPython 3.14 source is the implementation:
+        // it covers the full public surface the module programs exercise.
+        "statistics" => Some(("statistics.py", "")),
+        "decimal" => Some(("decimal.py", "")),
+        // The native `fractions`, `pathlib` and `pickle` surfaces are partial;
+        // the full CPython 3.14 sources are the implementation the module
+        // programs exercise (exact `Fraction`/`Path` behaviour and the binary
+        // pickle protocol).
+        "fractions" => Some(("fractions.py", "")),
+        "pathlib" => Some(("pathlib/__init__.py", "pathlib")),
+        "pickle" => Some(("pickle.py", "")),
         _ => None,
     }
 }

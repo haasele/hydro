@@ -1317,7 +1317,13 @@ class _Unpickler:
                 if not key:
                     raise EOFError
                 assert isinstance(key, bytes_types)
-                dispatch[key[0]](self)
+                # The C accelerator reports an unknown opcode as
+                # `UnpicklingError`; the pure dispatch table would otherwise
+                # raise a bare `KeyError`, so translate it here.
+                try:
+                    dispatch[key[0]](self)
+                except KeyError:
+                    raise UnpicklingError("invalid load key, %r." % key[0:1])
         except _Stop as stopinst:
             return stopinst.value
 
@@ -1883,22 +1889,11 @@ def _loads(s, /, *, fix_imports=True, encoding="ASCII", errors="strict",
     return _Unpickler(file, fix_imports=fix_imports, buffers=buffers,
                       encoding=encoding, errors=errors).load()
 
-# Use the faster _pickle if possible
-try:
-    from _pickle import (
-        PickleError,
-        PicklingError,
-        UnpicklingError,
-        Pickler,
-        Unpickler,
-        dump,
-        dumps,
-        load,
-        loads
-    )
-except ImportError:
-    Pickler, Unpickler = _Pickler, _Unpickler
-    dump, dumps, load, loads = _dump, _dumps, _load, _loads
+# Hydro: the native `_pickle` accelerator implements the HYD1 serializer, not
+# the CPython binary pickle protocol. This vendored implementation is the
+# binary one, so always use the pure-Python pickler.
+Pickler, Unpickler = _Pickler, _Unpickler
+dump, dumps, load, loads = _dump, _dumps, _load, _loads
 
 
 def _main(args=None):

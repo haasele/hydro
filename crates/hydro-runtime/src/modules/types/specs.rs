@@ -203,7 +203,77 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
             dynamic_keywords: false,
         },
     ),
+    // `types.MappingProxyType`'s read-only mapping surface.
+    (
+        "mappingproxy.__getitem__",
+        mappingproxy_spec("mappingproxy.__getitem__", 2, 2, hydro_ir::Type::Any, &["self", "key"]),
+    ),
+    (
+        "mappingproxy.__setitem__",
+        mappingproxy_spec("mappingproxy.__setitem__", 3, 3, hydro_ir::Type::None, &["self", "key", "value"]),
+    ),
+    (
+        "mappingproxy.__delitem__",
+        mappingproxy_spec("mappingproxy.__delitem__", 2, 2, hydro_ir::Type::None, &["self", "key"]),
+    ),
+    (
+        "mappingproxy.__contains__",
+        mappingproxy_spec("mappingproxy.__contains__", 2, 2, hydro_ir::Type::Bool, &["self", "key"]),
+    ),
+    (
+        "mappingproxy.__iter__",
+        mappingproxy_spec("mappingproxy.__iter__", 1, 1, hydro_ir::Type::Any, &["self"]),
+    ),
+    (
+        "mappingproxy.__len__",
+        mappingproxy_spec("mappingproxy.__len__", 1, 1, hydro_ir::Type::Int, &["self"]),
+    ),
+    (
+        "mappingproxy.__eq__",
+        mappingproxy_spec("mappingproxy.__eq__", 2, 2, hydro_ir::Type::Bool, &["self", "other"]),
+    ),
+    (
+        "mappingproxy.__repr__",
+        mappingproxy_spec("mappingproxy.__repr__", 1, 1, hydro_ir::Type::Str, &["self"]),
+    ),
+    (
+        "mappingproxy.get",
+        mappingproxy_spec("mappingproxy.get", 2, 3, hydro_ir::Type::Any, &["self", "key", "default"]),
+    ),
+    (
+        "mappingproxy.keys",
+        mappingproxy_spec("mappingproxy.keys", 1, 1, hydro_ir::Type::List, &["self"]),
+    ),
+    (
+        "mappingproxy.values",
+        mappingproxy_spec("mappingproxy.values", 1, 1, hydro_ir::Type::List, &["self"]),
+    ),
+    (
+        "mappingproxy.items",
+        mappingproxy_spec("mappingproxy.items", 1, 1, hydro_ir::Type::List, &["self"]),
+    ),
+    (
+        "mappingproxy.copy",
+        mappingproxy_spec("mappingproxy.copy", 1, 1, hydro_ir::Type::Dict, &["self"]),
+    ),
 ];
+
+const fn mappingproxy_spec(
+    name: &'static str,
+    min_args: usize,
+    max_args: usize,
+    ret: hydro_ir::Type,
+    params: &'static [&'static str],
+) -> stdlib::FunctionSpec {
+    stdlib::FunctionSpec {
+        name,
+        min_args,
+        max_args,
+        ret,
+        params,
+        dynamic_keywords: false,
+    }
+}
 
 pub(crate) fn function_spec(name: &str) -> Option<&'static stdlib::FunctionSpec> {
     SPECS.iter().find(|(n, _)| *n == name).map(|(_, s)| s)

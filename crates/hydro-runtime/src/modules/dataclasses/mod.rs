@@ -166,6 +166,13 @@ fn dataclasses_field(args: &[i64], keywords: Vec<(String, i64)>) -> i64 {
     let mut metadata = NONE;
     let mut kw_only = missing;
     let mut doc = NONE;
+    // Internal frontend protocol: the synthesized `__dataclass_fields__`
+    // marks an `InitVar[T]` pseudo-field so `fields()`/`repr` skip it while the
+    // synthesized `__init__` still forwards it to `__post_init__`.
+    let mut initvar = false;
+    // Internal frontend protocol: the evaluated annotation, published as the
+    // `Field.type` CPython's `fields()` reports.
+    let mut annotation_type = NONE;
     for (name, value) in keywords {
         match name.as_str() {
             "default" => {
@@ -195,6 +202,8 @@ fn dataclasses_field(args: &[i64], keywords: Vec<(String, i64)>) -> i64 {
             "metadata" => metadata = value,
             "kw_only" => kw_only = value,
             "doc" => doc = value,
+            "_initvar" => initvar = value != NONE && value != FALSE,
+            "_type" => annotation_type = value,
             other => {
                 return exc::raise_with_message(
                     TYPE_ERROR,
@@ -230,10 +239,15 @@ fn dataclasses_field(args: &[i64], keywords: Vec<(String, i64)>) -> i64 {
     ];
     let roots = crate::heap::root_values(&values);
     let instance = value::instance_new(dataclasses_field_class());
-    let instance_roots = crate::heap::root_values(&[instance]);
+    let field_type = if initvar {
+        dataclass_initvar_marker()
+    } else {
+        NONE
+    };
+    let instance_roots = crate::heap::root_values(&[instance, field_type, annotation_type]);
     for (name, value) in [
         ("name", NONE),
-        ("type", NONE),
+        ("type", annotation_type),
         ("default", default),
         ("default_factory", default_factory),
         ("repr", repr),
@@ -243,7 +257,7 @@ fn dataclasses_field(args: &[i64], keywords: Vec<(String, i64)>) -> i64 {
         ("metadata", metadata),
         ("kw_only", kw_only),
         ("doc", doc),
-        ("_field_type", NONE),
+        ("_field_type", field_type),
     ] {
         value::instance_setattr(instance, name.to_string(), value);
     }
@@ -1087,7 +1101,7 @@ fn dataclasses_params_class() -> i64 {
 /// owned by the executing runtime thread (`value::restore_method_kinds` relies
 /// on the same invariant when a metaclass rebuilds its class). The new edge is
 /// published through the collector's insertion barrier.
-fn install_class_method(
+pub(crate) fn install_class_method(
     class: i64,
     name: &str,
     function: i64,
@@ -1138,9 +1152,30 @@ fn apply_dataclass_inner(class: i64, options: DataclassOptions) -> i64 {
     if options.weakref_slot && !options.slots {
         return exc::raise_with_message(TYPE_ERROR, "weakref_slot is True but slots is False");
     }
-    let class_name = value::class_display_name(class).unwrap_or("type").to_string();
     let missing = dataclasses_missing();
     let kw_only_sentinel = dataclasses_kw_only();
+
+    // A class compiled by the frontend already published its authoritative
+    // `__dataclass_fields__` (including inherited fields and `InitVar`
+    // markers). Use it verbatim instead of re-deriving fields from
+    // `__annotations__`, which a static dataclass does not publish.
+    if let Some(value::ClassEntry::Attr(metadata)) =
+        value::class_own_lookup(class, "__dataclass_fields__")
+    {
+        if let Some(pairs) = value::as_dict(metadata) {
+            let pairs = pairs.to_vec();
+            let mut fields: Vec<(String, i64)> = Vec::new();
+            for (key, field) in pairs {
+                let Some(name) = value::as_str(key).map(str::to_string) else {
+                    continue;
+                };
+                heap::push_scoped_root(field);
+                ensure_field_name(field, &name);
+                upsert_field(&mut fields, name, field);
+            }
+            return apply_dataclass_tail(class, options, fields);
+        }
+    }
 
     // Inherited fields, in reverse MRO order so a more derived base wins.
     let mut fields: Vec<(String, i64)> = Vec::new();
@@ -1270,6 +1305,40 @@ fn apply_dataclass_inner(class: i64, options: DataclassOptions) -> i64 {
         }
     }
 
+    apply_dataclass_tail(class, options, fields)
+}
+
+/// Installs the generated metadata and methods for a dataclass whose `fields`
+/// are already resolved (from annotations or the compiled frontend metadata).
+fn apply_dataclass_tail(
+    class: i64,
+    options: DataclassOptions,
+    fields: Vec<(String, i64)>,
+) -> i64 {
+    let class_name = value::class_display_name(class).unwrap_or("type").to_string();
+    // The compiled frontend publishes the evaluated annotations separately (a
+    // static dataclass has no eager `__annotations__`); use them to fill the
+    // `Field.type` values `fields()` reports.
+    if let Some(value::ClassEntry::Attr(values)) =
+        value::class_own_lookup(class, "__dataclass_annotations__")
+    {
+        if let Some(pairs) = value::as_dict(values) {
+            let pairs = pairs.to_vec();
+            for (key, annotation) in pairs {
+                let Some(name) = value::as_str(key) else {
+                    continue;
+                };
+                let Some((_, field)) = fields.iter().find(|(field_name, _)| field_name == name)
+                else {
+                    continue;
+                };
+                if matches!(value::instance_attr(*field, "type"), None | Some(NONE)) {
+                    heap::push_scoped_root(annotation);
+                    value::instance_setattr(*field, "type".to_string(), annotation);
+                }
+            }
+        }
+    }
     // Publish the merged field mapping; `is_dataclass`/`fields`/`asdict` and
     // the synthesized methods all read it.
     let metadata = value::dict_new(Vec::new());
@@ -1379,6 +1448,40 @@ fn apply_dataclass_inner(class: i64, options: DataclassOptions) -> i64 {
         install_class_method(class, "__eq__", function, hydro_ir::MethodKind::Normal);
     }
 
+    // `@dataclass(order=True)` generates the four comparison methods from the
+    // same `compare=True` field tuple.
+    if options.order {
+        for (name, entry) in [
+            ("__lt__", dataclass_lt_entry as *const () as usize),
+            ("__le__", dataclass_le_entry as *const () as usize),
+            ("__gt__", dataclass_gt_entry as *const () as usize),
+            ("__ge__", dataclass_ge_entry as *const () as usize),
+        ] {
+            if value::class_own_lookup(class, name).is_some() {
+                continue;
+            }
+            let function = value::function_new(entry, 2, format!("{class_name}.{name}"));
+            heap::push_scoped_root(function);
+            value::function_set_signature(
+                function,
+                vec![
+                    value::ParamMeta {
+                        name: "self".to_string(),
+                        kind: hydro_ir::ParamKind::Positional,
+                        default: None,
+                    },
+                    value::ParamMeta {
+                        name: "other".to_string(),
+                        kind: hydro_ir::ParamKind::Positional,
+                        default: None,
+                    },
+                ],
+            );
+            value::function_set_full_entry(function, entry);
+            install_class_method(class, name, function, hydro_ir::MethodKind::Normal);
+        }
+    }
+
     // CPython's hash table: an explicit hash is never overwritten; an
     // `eq=True` class is unhashable unless it is frozen or requests a hash.
     let explicit_hash = value::class_own_lookup(class, "__hash__").is_some();
@@ -1405,6 +1508,49 @@ fn apply_dataclass_inner(class: i64, options: DataclassOptions) -> i64 {
             install_class_method(class, "__hash__", function, hydro_ir::MethodKind::Normal);
         } else if options.eq {
             value::class_set_attr(class, "__hash__".to_string(), NONE);
+        }
+    }
+
+    // A frozen dataclass rejects writes and deletes through its own
+    // `__setattr__`/`__delattr__`; the native `__init__` bypasses them.
+    if options.frozen {
+        for (name, entry, arity) in [
+            (
+                "__setattr__",
+                dataclass_frozen_setattr_entry as *const () as usize,
+                3usize,
+            ),
+            (
+                "__delattr__",
+                dataclass_frozen_delattr_entry as *const () as usize,
+                2usize,
+            ),
+        ] {
+            if value::class_own_lookup(class, name).is_some() {
+                continue;
+            }
+            let function = value::function_new(entry, arity, format!("{class_name}.{name}"));
+            heap::push_scoped_root(function);
+            let mut signature = vec![value::ParamMeta {
+                name: "self".to_string(),
+                kind: hydro_ir::ParamKind::Positional,
+                default: None,
+            }];
+            signature.push(value::ParamMeta {
+                name: "name".to_string(),
+                kind: hydro_ir::ParamKind::Positional,
+                default: None,
+            });
+            if arity == 3 {
+                signature.push(value::ParamMeta {
+                    name: "value".to_string(),
+                    kind: hydro_ir::ParamKind::Positional,
+                    default: None,
+                });
+            }
+            value::function_set_signature(function, signature);
+            value::function_set_full_entry(function, entry);
+            install_class_method(class, name, function, hydro_ir::MethodKind::Normal);
         }
     }
 
@@ -1484,6 +1630,15 @@ extern "C" fn dataclass_init_entry(argv: *const i64) -> i64 {
         if exc::pending() {
             heap::release_roots(roots);
             return NONE;
+        }
+    }
+    // A frozen class becomes immutable only after initialization; the
+    // generated `__setattr__` checks this marker.
+    if let Some(value::ClassEntry::Attr(params)) =
+        value::class_lookup(class, "__dataclass_params__")
+    {
+        if value::instance_attr(params, "frozen").is_some_and(value::truthy) {
+            value::instance_setattr(receiver, DATACLASS_INIT_MARKER.to_string(), TRUE);
         }
     }
     heap::release_roots(roots);
@@ -1600,6 +1755,138 @@ extern "C" fn dataclass_eq_entry(argv: *const i64) -> i64 {
     }
     heap::release_roots(roots);
     TRUE
+}
+
+/// One synthesized ordering method (`__lt__`/`__le__`/`__gt__`/`__ge__`).
+extern "C" fn dataclass_lt_entry(argv: *const i64) -> i64 {
+    dataclass_order(argv, crate::ops::OP_LT)
+}
+
+extern "C" fn dataclass_le_entry(argv: *const i64) -> i64 {
+    dataclass_order(argv, crate::ops::OP_LE)
+}
+
+extern "C" fn dataclass_gt_entry(argv: *const i64) -> i64 {
+    dataclass_order(argv, crate::ops::OP_GT)
+}
+
+extern "C" fn dataclass_ge_entry(argv: *const i64) -> i64 {
+    dataclass_order(argv, crate::ops::OP_GE)
+}
+
+/// Compares the `compare=True` field tuple of two same-class instances, like
+/// CPython's generated ordering methods (a different class yields
+/// `NotImplemented`).
+fn dataclass_order(argv: *const i64, op: u32) -> i64 {
+    if argv.is_null() {
+        return exc::raise_with_message(TYPE_ERROR, "dataclass comparison needs a receiver");
+    }
+    // SAFETY: the method binder passes `self` then `other`.
+    let receiver = unsafe { *argv };
+    let other = unsafe { *argv.add(1) };
+    let Some(class) = value::instance_class_value(receiver) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    if value::instance_class_value(other) != Some(class) {
+        return value::NOT_IMPLEMENTED;
+    }
+    let pairs = dataclass_metadata_pairs(class);
+    let roots = heap::root_values(&[receiver, other]);
+    let mut left = Vec::with_capacity(pairs.len());
+    let mut right = Vec::with_capacity(pairs.len());
+    for (name, field) in pairs {
+        if field_is_initvar(field) || !field_flag(field, "compare", true) {
+            continue;
+        }
+        let left_value = crate::core::methods::getattr(receiver, name.as_ptr(), name.len());
+        if exc::pending() {
+            heap::release_roots(roots);
+            return NONE;
+        }
+        let right_value = crate::core::methods::getattr(other, name.as_ptr(), name.len());
+        if exc::pending() {
+            heap::release_roots(roots);
+            return NONE;
+        }
+        let pair_roots = heap::root_values(&[left_value, right_value]);
+        left.push(left_value);
+        right.push(right_value);
+        heap::release_roots(pair_roots);
+    }
+    let left_tuple = value::tuple_new(left);
+    let right_tuple = value::tuple_new(right);
+    let tuple_roots = heap::root_values(&[left_tuple, right_tuple]);
+    let result = crate::ops::binop(op, left_tuple, right_tuple);
+    heap::release_roots(tuple_roots);
+    heap::release_roots(roots);
+    result
+}
+
+/// Hidden marker a frozen dataclass sets after its initializer finishes.
+const DATACLASS_INIT_MARKER: &str = "\u{0}dataclass_initialized";
+
+/// Frozen dataclass `__setattr__`: the initializing writes (before the marker
+/// is set) are allowed through `object.__setattr__`; every later write raises
+/// `FrozenInstanceError`.
+extern "C" fn dataclass_frozen_setattr_entry(argv: *const i64) -> i64 {
+    // SAFETY: the method binder passes `(self, name, value)`.
+    let (receiver, name, new_value) = unsafe { (*argv, *argv.add(1), *argv.add(2)) };
+    let Some(name) = value::as_str(name) else {
+        return exc::raise_with_message(TYPE_ERROR, "attribute name must be string");
+    };
+    if name == DATACLASS_INIT_MARKER {
+        value::instance_setattr(receiver, name.to_string(), new_value);
+        return NONE;
+    }
+    if value::instance_attr(receiver, DATACLASS_INIT_MARKER).is_some() {
+        return raise_frozen_instance_error(&format!("cannot assign to field {name:?}"));
+    }
+    value::instance_setattr(receiver, name.to_string(), new_value);
+    NONE
+}
+
+/// Frozen dataclass `__delattr__`: every delete raises `FrozenInstanceError`.
+extern "C" fn dataclass_frozen_delattr_entry(argv: *const i64) -> i64 {
+    // SAFETY: the method binder passes `(self, name)`.
+    let name = unsafe { *argv.add(1) };
+    let name = value::as_str(name).unwrap_or("");
+    raise_frozen_instance_error(&format!("cannot delete field {name:?}"))
+}
+
+/// The cached `dataclasses.FrozenInstanceError` class (`AttributeError`).
+fn frozen_instance_error_class() -> i64 {
+    const KEY: &str = "dataclasses.FrozenInstanceError.class";
+    const GENERATION: &str = "dataclasses.FrozenInstanceError.generation";
+    let generation =
+        value::encode_int(i64::try_from(crate::heap::generation()).unwrap_or(i64::MAX))
+            .unwrap_or(NONE);
+    if globals::registry_get(GENERATION) == Some(generation) {
+        if let Some(class) = globals::registry_get(KEY) {
+            return class;
+        }
+    }
+    let base = exc::exception_class(exc::ATTRIBUTE_ERROR);
+    let class = value::class_new("FrozenInstanceError".to_string(), base, Vec::new());
+    let roots = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(KEY, class);
+    globals::registry_set(GENERATION, generation);
+    heap::release_roots(roots);
+    class
+}
+
+/// Raises `FrozenInstanceError(message)`.
+fn raise_frozen_instance_error(message: &str) -> i64 {
+    let class = frozen_instance_error_class();
+    let text = value::str_alloc(message.to_string());
+    let roots = heap::root_values(&[class, text]);
+    let instance = crate::builtins::call(class, 1, &text as *const i64);
+    let result = if exc::pending() {
+        NONE
+    } else {
+        exc::raise_value(instance)
+    };
+    heap::release_roots(roots);
+    result
 }
 
 /// Synthesized `__hash__`: `hash(tuple(field values))` over the compared (or
@@ -1975,6 +2262,8 @@ fn dataclasses_constant(name: &str) -> Option<i64> {
         // dataclass fields to keyword-only parameters.
         "KW_ONLY" => Some(dataclasses_kw_only()),
         "_HAS_DEFAULT_FACTORY" => Some(dataclasses_has_default_factory()),
+        // `FrozenInstanceError`: the exception a frozen write raises.
+        "FrozenInstanceError" => Some(frozen_instance_error_class()),
         _ => None,
     }
 }

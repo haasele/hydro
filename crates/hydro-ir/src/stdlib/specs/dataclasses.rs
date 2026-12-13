@@ -72,5 +72,7 @@ pub static DATACLASSES: ModuleSpec = ModuleSpec {
         // dataclass fields keyword-only.
         c("KW_ONLY", Type::Any),
         c("_HAS_DEFAULT_FACTORY", Type::Any),
+        // `FrozenInstanceError`: the exception a frozen dataclass write raises.
+        c("FrozenInstanceError", Type::Any),
     ],
 };

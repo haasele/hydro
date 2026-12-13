@@ -117,13 +117,133 @@ fn environ_dict() -> i64 {
         crate::heap::write_barrier_edge(dict, item);
     }
     crate::heap::release_roots(roots);
-    globals::registry_set(KEY, dict);
-    dict
+    // `os.environ` is CPython's `os._Environ`, a MutableMapping — not a dict.
+    let instance = value::instance_new(environ_class());
+    let roots = crate::heap::root_values(&[dict, instance]);
+    value::instance_setattr(instance, ENVIRON_STORAGE.to_string(), dict);
+    crate::heap::release_roots(roots);
+    globals::registry_set(KEY, instance);
+    instance
+}
+
+/// Hidden instance attribute holding an `_Environ` mapping's backing dict.
+const ENVIRON_STORAGE: &str = value::MAPPING_STORAGE_ATTR;
+
+/// The backing dict of an `_Environ` value (or a plain dict, for the bytes
+/// mapping).
+fn environ_storage(obj: i64) -> Option<i64> {
+    if value::as_dict(obj).is_some() {
+        return Some(obj);
+    }
+    value::instance_attr(obj, ENVIRON_STORAGE)
+}
+
+/// The cached `_Environ` class.
+fn environ_class() -> i64 {
+    const KEY: &str = "os._Environ.class";
+    if let Some(class) = globals::registry_get(KEY) {
+        return class;
+    }
+    let methods = [
+        ("environ.__getitem__", 2),
+        ("environ.__setitem__", 3),
+        ("environ.__delitem__", 2),
+        ("environ.__contains__", 2),
+        ("environ.__iter__", 1),
+        ("environ.__len__", 1),
+        ("environ.get", 3),
+        ("environ.keys", 1),
+        ("environ.values", 1),
+        ("environ.items", 1),
+        ("environ.copy", 1),
+        ("environ.__repr__", 1),
+    ];
+    let method_values = methods
+        .iter()
+        .map(|(name, arity)| {
+            (
+                name.strip_prefix("environ.").unwrap_or(name).to_string(),
+                value::native_function_new("os", name, *arity),
+            )
+        })
+        .collect();
+    let class = value::class_new("_Environ".to_string(), NONE, method_values);
+    globals::registry_set(KEY, class);
+    class
+}
+
+/// `os._Environ.*` method dispatch.
+fn environ_method(method: &str, args: &[i64]) -> i64 {
+    let instance = args[0];
+    let Some(dict) = environ_storage(instance) else {
+        return exc::raise_with_message(TYPE_ERROR, "_Environ storage is missing");
+    };
+    match method {
+        "__getitem__" => container::subscript(dict, args[1]),
+        "__setitem__" => {
+            container::subscript_set(dict, args[1], args[2]);
+            if !exc::pending() {
+                return NONE;
+            }
+            exc::clear();
+            NONE
+        }
+        "__delitem__" => container::delete_subscript(dict, args[1]),
+        "__contains__" => ops::binop(ops::OP_IN, args[1], dict),
+        "__iter__" => {
+            let keys = value::as_dict(dict)
+                .map(|pairs| pairs.iter().map(|(key, _)| *key).collect())
+                .unwrap_or_default();
+            crate::core::iter::iter_new(value::list_new(keys))
+        }
+        "__len__" => crate::core::builtins::len(dict),
+        "get" => {
+            if ops::binop(ops::OP_IN, args[1], dict) == value::TRUE {
+                container::subscript(dict, args[1])
+            } else {
+                args.get(2).copied().unwrap_or(NONE)
+            }
+        }
+        "keys" => {
+            let keys = value::as_dict(dict)
+                .map(|pairs| pairs.iter().map(|(key, _)| *key).collect())
+                .unwrap_or_default();
+            value::list_new(keys)
+        }
+        "values" => {
+            let values = value::as_dict(dict)
+                .map(|pairs| pairs.iter().map(|(_, item)| *item).collect())
+                .unwrap_or_default();
+            value::list_new(values)
+        }
+        "items" => {
+            let items = value::as_dict(dict)
+                .map(|pairs| {
+                    pairs
+                        .iter()
+                        .map(|(key, item)| {
+                            let roots = crate::heap::root_values(&[*key, *item]);
+                            let tuple = value::tuple_new(vec![*key, *item]);
+                            crate::heap::release_roots(roots);
+                            tuple
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            value::list_new(items)
+        }
+        "copy" => value::dict_new(value::as_dict(dict).unwrap_or_default().to_vec()),
+        "__repr__" => {
+            let text = value::to_string(dict);
+            value::str_alloc(format!("environ({text})"))
+        }
+        _ => missing_attribute("os", method),
+    }
 }
 
 /// Looks up `name` in the cached `os.environ` mapping, if it was materialised.
 fn environ_cached_get(name: &str) -> Option<i64> {
-    let dict = globals::registry_get("os.environ")?;
+    let dict = environ_storage(globals::registry_get("os.environ")?)?;
     value::as_dict(dict)?
         .iter()
         .find_map(|(key, item)| (value::as_str(*key) == Some(name)).then_some(*item))
@@ -137,7 +257,7 @@ fn environ_cached_get(name: &str) -> Option<i64> {
 /// native helpers that read the environment (`getenv`, `expanduser`) must
 /// consult it before the process environment.
 fn environ_mapping_get(name: &str) -> Option<Option<i64>> {
-    let dict = globals::registry_get("os.environ")?;
+    let dict = environ_storage(globals::registry_get("os.environ")?)?;
     let pairs = value::as_dict(dict)?;
     Some(
         pairs
@@ -148,7 +268,7 @@ fn environ_mapping_get(name: &str) -> Option<Option<i64>> {
 
 /// Updates the cached `os.environ` mapping after a process-environment change.
 fn environ_cached_set(name: &str, item: Option<i64>) {
-    let Some(dict) = globals::registry_get("os.environ") else {
+    let Some(dict) = globals::registry_get("os.environ").and_then(environ_storage) else {
         return;
     };
     let Some(mut entries) = value::dict_pairs_mut(dict) else {
@@ -644,15 +764,29 @@ pub(crate) fn pathlike_class() -> i64 {
     if let Some(cached) = globals::registry_get(KEY) {
         return cached;
     }
-    let methods = vec![(
-        "__class_getitem__".to_string(),
-        value::function_new(
-            pathlike_class_getitem_entry as *const () as usize,
-            2,
+    let methods = vec![
+        (
             "__class_getitem__".to_string(),
+            value::function_new(
+                pathlike_class_getitem_entry as *const () as usize,
+                2,
+                "__class_getitem__".to_string(),
+            ),
+            hydro_ir::MethodKind::Classmethod,
         ),
-        hydro_ir::MethodKind::Classmethod,
-    )];
+        // `os.PathLike.register(PurePath)`: membership is structural (any
+        // class with `__fspath__` is a PathLike), so the ABC registration is a
+        // no-op that only needs to exist.
+        (
+            "register".to_string(),
+            value::function_new(
+                pathlike_register_entry as *const () as usize,
+                2,
+                "register".to_string(),
+            ),
+            hydro_ir::MethodKind::Classmethod,
+        ),
+    ];
     let class = value::class_new_full("PathLike".to_string(), NONE, methods, Vec::new());
     globals::registry_set(KEY, class);
     class
@@ -667,6 +801,12 @@ pub(crate) fn is_pathlike_class(class: i64) -> bool {
 /// of CPython's `os.PathLike.__subclasshook__`.
 pub(crate) fn class_has_fspath(class: i64) -> bool {
     value::class_lookup(class, "__fspath__").is_some()
+}
+
+/// `os.PathLike.register(subclass)`: virtual registration is a no-op because
+/// the runtime recognises a path-like value structurally (`__fspath__`).
+extern "C" fn pathlike_register_entry(_argv: *const i64) -> i64 {
+    NONE
 }
 
 /// `os.PathLike.__class_getitem__`: the annotation-only parameterization is
@@ -5582,6 +5722,9 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
     if let Some(method) = function.strip_prefix("popen.") {
         return popen_method(method, args);
     }
+    if let Some(method) = function.strip_prefix("environ.") {
+        return environ_method(method, args);
+    }
     match function {
         "get_exec_path" => os_get_exec_path(args),
         "confstr" => os_confstr(args),
@@ -7761,6 +7904,11 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
         "_COPYFILE_DATA" => encode_int(2),
         // `os.DirEntry`: the `scandir` entry class.
         "DirEntry" => os_dir_entry_class(),
+        // `os.stat_result`: the struct-sequence class `os.stat()` returns;
+        // importable as a type (`pathlib._os` reads `stat_result.st_flags`).
+        "stat_result" => crate::modules::helpers::structseq::structseq_class(
+            &crate::modules::helpers::structseq::STAT_RESULT_LAYOUT,
+        ),
         // `spawn(3)` modes; `P_OVERLAY` is absent on POSIX, as in CPython.
         "P_WAIT" => encode_int(0),
         "P_NOWAIT" => encode_int(1),
