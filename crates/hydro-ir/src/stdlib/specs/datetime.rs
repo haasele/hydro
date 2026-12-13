@@ -10,7 +10,7 @@ use super::super::prelude::*;
 /// arity validation knows every one of them. `_datetime_replace` takes
 /// arbitrary keyword names (`replace(year=..., tzinfo=...)`), which is why it
 /// is the one `kw_dynamic` entry.
-pub(crate) static DATETIME_FUNCTIONS: [FunctionSpec; 48] = [
+pub(crate) static DATETIME_FUNCTIONS: [FunctionSpec; 62] = [
         // Class-level constructors (`@staticmethod`s in CPython).
         kw("_datetime_now", 0, 1, Type::Any, &["tz"]),
         f("_datetime_utcnow", 0, 0, Type::Any),
@@ -31,7 +31,12 @@ pub(crate) static DATETIME_FUNCTIONS: [FunctionSpec; 48] = [
         f("_datetime_fromisocalendar", 3, 3, Type::Any),
         f("_date_strptime", 2, 2, Type::Any),
         f("_datetime_strptime", 2, 2, Type::Any),
+        f("_date_fromisoformat", 1, 1, Type::Any),
+        f("_datetime_fromisoformat", 1, 1, Type::Any),
+        f("_time_fromisoformat", 1, 1, Type::Any),
         f("_datetime_isocalendar", 1, 1, Type::Any),
+        f("IsoCalendarDate.__repr__", 1, 1, Type::Str),
+        f("IsoCalendarDate.__str__", 1, 1, Type::Str),
         // Instance methods.
         f("_datetime_strftime", 2, 2, Type::Str),
         f("_datetime_isoformat", 1, 2, Type::Str),
@@ -64,6 +69,17 @@ pub(crate) static DATETIME_FUNCTIONS: [FunctionSpec; 48] = [
         f("_datetime_add", 2, 2, Type::Any),
         f("_datetime_radd", 2, 2, Type::Any),
         f("_datetime_sub", 2, 2, Type::Any),
+        // `timedelta` unary and mixed arithmetic. The method table carries the
+        // same names, so the runtime's arity validation must know them.
+        f("_datetime_td_neg", 1, 1, Type::Any),
+        f("_datetime_td_pos", 1, 1, Type::Any),
+        f("_datetime_td_abs", 1, 1, Type::Any),
+        f("_datetime_td_rsub", 2, 2, Type::Any),
+        f("_datetime_td_mul", 2, 2, Type::Any),
+        f("_datetime_td_truediv", 2, 2, Type::Any),
+        f("_datetime_td_floordiv", 2, 2, Type::Any),
+        f("_datetime_td_mod", 2, 2, Type::Any),
+        f("_datetime_td_divmod", 2, 2, Type::Any),
         // `datetime.timezone` instance methods (receiver first).
         f("_datetime_timezone_utcoffset", 2, 2, Type::Any),
         f("_datetime_timezone_dst", 2, 2, Type::Any),

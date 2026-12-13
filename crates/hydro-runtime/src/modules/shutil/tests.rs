@@ -546,7 +546,7 @@ fn copystat_reports_a_missing_source() {
 
 #[test]
 fn unknown_function_reports_attribute_error() {
-    let result = call("copytree", &[]);
+    let result = call("definitely_not_a_shutil_function", &[]);
     assert_eq!(error_tag(result), ATTRIBUTE_ERROR as i64);
 }
 

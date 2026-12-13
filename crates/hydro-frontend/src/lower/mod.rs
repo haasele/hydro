@@ -903,6 +903,8 @@ struct DataclassField<'a> {
     /// `dataclasses.KW_ONLY` appeared before this field, so the synthesized
     /// `__init__` accepts it by keyword only.
     kw_only: bool,
+    /// `field(init=False)` keeps the field out of the synthesized `__init__`.
+    init: bool,
 }
 
 /// The `@dataclass(...)` keyword arguments that change compile-time synthesis.
@@ -9302,13 +9304,26 @@ impl<'a> Lowerer<'a> {
             return None;
         }
 
-        if global && self.fn_ids.contains_key(&name) {
+        // A plain redefinition is ambiguous for the static linkage, but a
+        // decorated definition binds a runtime value (the decorator's result),
+        // so CPython's last-definition-wins rule is representable: both a
+        // decorated existing binding and a decorated new one resolve through
+        // `decorated_functions`/the module global table.
+        let decorated_rebind = self.decorated_functions.contains_key(&name)
+            || self.has_runtime_function_decorators(decl.decorators);
+        if global && self.fn_ids.contains_key(&name) && !decorated_rebind {
             self.error_at_code(
                 decl.range,
                 codes::DECL,
                 format!("duplicate function definition '{name}'"),
             );
             return None;
+        }
+        if decorated_rebind {
+            // Drop the previous statically linked value before the new
+            // definition registers its own.
+            self.fn_ids.remove(&name);
+            self.decorated_functions.remove(&name);
         }
         // A user function may shadow a builtin (`def print(...)`): name
         // resolution prefers `fn_ids` over the builtin table.
@@ -9922,6 +9937,7 @@ impl<'a> Lowerer<'a> {
                         ty,
                         default,
                         kw_only,
+                        init: self.dataclass_field_init(ann.value.as_deref()),
                     });
                 }
                 continue;
@@ -9988,6 +10004,7 @@ impl<'a> Lowerer<'a> {
                         ty,
                         default,
                         kw_only,
+                        init: self.dataclass_field_init(ann.value.as_deref()),
                     });
                 }
                 if ann.value.is_some() {
@@ -10558,6 +10575,30 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Whether a dataclass field declaration participates in `__init__`.
+    ///
+    /// `field(init=False)` (or the positional equivalent) posts an
+    /// `__post_init__` value that the constructor must not accept.
+    fn dataclass_field_init(&self, value: Option<&ast::Expr>) -> bool {
+        let Some(value) = value else {
+            return true;
+        };
+        let Some(call) = self.dataclasses_field_call(value) else {
+            return true;
+        };
+        for keyword in &call.keywords {
+            if keyword.arg.as_deref() != Some("init") {
+                continue;
+            }
+            if let ast::Expr::Constant(constant) = &keyword.value {
+                if let ast::Constant::Bool(enabled) = &constant.value {
+                    return *enabled;
+                }
+            }
+        }
+        true
+    }
+
     /// Extracts `field(default=...)` / `field(default_factory=...)`.
     ///
     /// Keyword binding errors (unknown names, duplicated arguments) stay with
@@ -10758,6 +10799,9 @@ impl<'a> Lowerer<'a> {
         });
 
         for field in fields {
+            if !field.init {
+                continue;
+            }
             let local = locals.len() as LocalId;
             let default = match &field.default {
                 FieldDefault::Required => None,
@@ -21850,6 +21894,13 @@ impl<'a> Lowerer<'a> {
             {
                 prelude.push(self.with_protocol_guard(stmt, &temp_ref, line, col));
             }
+            self.mirror_with_target_global(
+                item.optional_vars.as_deref(),
+                fs,
+                &mut prelude,
+                line,
+                col,
+            );
 
             // `except BaseException as $wexc: if not __exit__(...): raise`
             let exc_type = HExpr {
@@ -21997,6 +22048,57 @@ impl<'a> Lowerer<'a> {
         };
         let kind = self.lower_store(target, value, fs)?;
         Some(HStmt { kind, line, col })
+    }
+
+    /// Publishes a module-level `with ... as name` binding into the module
+    /// global table.
+    ///
+    /// The target is stored through [`Self::lower_store`] like an ordinary
+    /// assignment, but `lower_store` only writes the module frame local. A
+    /// module-level `=` is mirrored by `push_lowered_stmt`; a `with` target is
+    /// not visible to it, so a nested function reading the name would resolve
+    /// it through the runtime global table and find it unbound.
+    fn mirror_with_target_global(
+        &mut self,
+        optional_vars: Option<&ast::Expr>,
+        fs: &FuncState,
+        out: &mut Vec<HStmt>,
+        line: u32,
+        col: u32,
+    ) {
+        if !fs.is_module {
+            return;
+        }
+        let Some(ast::Expr::Name(name)) = optional_vars else {
+            return;
+        };
+        let name_text = name.id.as_str();
+        if !(self.mirrors_module_globals()
+            || self.used_globals.contains(name_text)
+            || is_module_protocol_name(name_text)
+            || self.builtin_shadowed_names.contains(name_text))
+        {
+            return;
+        }
+        let Some(local) = fs.lookup(name_text) else {
+            return;
+        };
+        let ty = self
+            .functions
+            .get(fs.fid as usize)
+            .and_then(|function| function.locals.get(local as usize))
+            .map(|local| local.ty)
+            .unwrap_or(Ty::Concrete(Type::Any));
+        let value = self.local_read(fs, local, ty, line, col);
+        out.push(HStmt {
+            kind: HStmtKind::GlobalSet {
+                module: self.dunder_name.clone(),
+                name: name_text.to_string(),
+                value,
+            },
+            line,
+            col,
+        });
     }
 
     /// Lower `async for target in iterable:` (and its optional `else:`).
@@ -22271,6 +22373,13 @@ impl<'a> Lowerer<'a> {
             {
                 prelude.push(stmt);
             }
+            self.mirror_with_target_global(
+                item.optional_vars.as_deref(),
+                fs,
+                &mut prelude,
+                line,
+                col,
+            );
 
             // `except BaseException as $aexc: if not await __aexit__(...): raise`
             let exc_type_ty = self.infer.fresh();
@@ -22536,8 +22645,13 @@ impl<'a> Lowerer<'a> {
     /// Record an unbound check for `local` when it is one of the function's
     /// sentinel-seeded locals. Internal reads that run only after a store use
     /// [`Self::local_read`] directly and skip the check.
-    fn push_unbound_guard(&self, fs: &mut FuncState, local: LocalId, line: u32, col: u32) {
+    fn push_unbound_guard(&mut self, fs: &mut FuncState, local: LocalId, line: u32, col: u32) {
         if fs.unbound.contains(&local) {
+            // The guard compares against the module's sentinel global, so the
+            // module body must publish it even when no frame seeds a slot of
+            // its own with it (a captured cell read before a local store, for
+            // example).
+            self.needs_unbound_sentinel = true;
             let guard = self.unbound_guard(fs, local, line, col);
             fs.pending_guards.push(guard);
         }

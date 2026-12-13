@@ -222,11 +222,19 @@ pub(crate) fn csv_sniffer_class() -> i64 {
         return class;
     }
     let sniff = value::native_function_new("csv", "Sniffer.sniff", 3);
-    let method_roots = heap::root_values(std::slice::from_ref(&sniff));
+    let has_header = value::native_function_new("csv", "Sniffer.has_header", 2);
+    let method_roots = heap::root_values(&[sniff, has_header]);
     let class = value::class_new_full(
         "Sniffer".to_string(),
         value::object_class(),
-        vec![("sniff".to_string(), sniff, hydro_ir::MethodKind::Normal)],
+        vec![
+            ("sniff".to_string(), sniff, hydro_ir::MethodKind::Normal),
+            (
+                "has_header".to_string(),
+                has_header,
+                hydro_ir::MethodKind::Normal,
+            ),
+        ],
         Vec::new(),
     );
     let class_roots = heap::root_values(std::slice::from_ref(&class));
@@ -441,7 +449,7 @@ fn csv_dialect_from(target: i64) -> Result<CsvDialect, i64> {
 
 pub(crate) fn csv_call(function: &str, args: &[i64]) -> i64 {
     match function {
-        "reader" => csv_reader_with(args[0], args.get(1).copied(), &[], false),
+        "reader" => csv_reader_with(args[0], args.get(1).copied(), &[], false, None, None, None),
         // `writer(file, dialect='excel', **fmtparams)`: the positional shape
         // also accepts the dialect, like CPython's `_csv.writer`.
         "writer" => {
@@ -450,7 +458,17 @@ pub(crate) fn csv_call(function: &str, args: &[i64]) -> i64 {
             };
             csv_writer_with(file, args.get(1).copied(), &[], "csv.writer")
         }
-        "DictReader" => csv_reader_with(args[0], args.get(1).copied(), &[], true),
+        // `DictReader(f, fieldnames=None, restkey=None, restval=None,
+        // dialect='excel', *args, **kwds)`.
+        "DictReader" => csv_reader_with(
+            args[0],
+            args.get(4).copied(),
+            &[],
+            true,
+            args.get(1).copied(),
+            args.get(2).copied(),
+            args.get(3).copied(),
+        ),
         // `DictWriter(f, fieldnames, restval='', extrasaction='raise',
         // dialect='excel', **kwds)`.
         "DictWriter" => {
@@ -503,6 +521,7 @@ pub(crate) fn csv_call(function: &str, args: &[i64]) -> i64 {
         "list_dialects" => csv_list_dialects(),
         "field_size_limit" => csv_field_size_limit(args),
         "Sniffer.sniff" => csv_sniff(args),
+        "Sniffer.has_header" => csv_has_header(args),
         _ => missing_attribute("csv", function),
     }
 }
@@ -523,21 +542,42 @@ pub(crate) fn csv_call_kw(function: &str, args: &[i64], keywords: &[(String, i64
                     "{function_name}() missing required argument 'file'"
                 ));
             };
-            let mut dialect = args.get(1).copied();
+            // `DictReader` consumes `fieldnames`/`restkey`/`restval` before
+            // `dialect`; a plain `reader`'s second slot is the dialect.
+            let mut dialect = if dict_mode {
+                args.get(4).copied()
+            } else {
+                args.get(1).copied()
+            };
+            let mut fieldnames = args.get(1).copied().filter(|_| dict_mode);
+            let mut restkey = args.get(2).copied().filter(|_| dict_mode);
+            let mut restval = args.get(3).copied().filter(|_| dict_mode);
             let mut fmtparams = Vec::new();
             for (name, item) in keywords {
-                if name == "dialect" {
-                    if dialect.is_some() {
-                        return csv_type_error(format!(
-                            "{function_name}() got multiple values for argument 'dialect'"
-                        ));
+                match name.as_str() {
+                    "dialect" => {
+                        if dialect.is_some() {
+                            return csv_type_error(format!(
+                                "{function_name}() got multiple values for argument 'dialect'"
+                            ));
+                        }
+                        dialect = Some(*item);
                     }
-                    dialect = Some(*item);
-                } else {
-                    fmtparams.push((name.clone(), *item));
+                    "fieldnames" if dict_mode => fieldnames = Some(*item),
+                    "restkey" if dict_mode => restkey = Some(*item),
+                    "restval" if dict_mode => restval = Some(*item),
+                    _ => fmtparams.push((name.clone(), *item)),
                 }
             }
-            csv_reader_with(file, dialect, &fmtparams, dict_mode)
+            csv_reader_with(
+                file,
+                dialect,
+                &fmtparams,
+                dict_mode,
+                fieldnames,
+                restkey,
+                restval,
+            )
         }
         // `csv.writer(file, dialect='excel', **fmtparams)`: the dialect may be
         // named or positional and every other name is a format parameter
@@ -562,14 +602,29 @@ pub(crate) fn csv_call_kw(function: &str, args: &[i64], keywords: &[(String, i64
                     "csv.DictWriter() missing required argument 'f'".to_string(),
                 );
             };
-            let Some(&fieldnames) = args.get(1) else {
+            // `fieldnames`, `restval` and `extrasaction` are named parameters
+            // of the Python class; every other keyword is a dialect format
+            // parameter forwarded to the writer it wraps.
+            let mut fieldnames = args.get(1).copied();
+            let mut restval = args.get(2).copied();
+            let mut extrasaction = args.get(3).copied();
+            let mut fmt_keywords: Vec<(String, i64)> = Vec::new();
+            for (name, item) in keywords {
+                match name.as_str() {
+                    "fieldnames" => fieldnames = Some(*item),
+                    "restval" => restval = Some(*item),
+                    "extrasaction" => extrasaction = Some(*item),
+                    _ => fmt_keywords.push((name.clone(), *item)),
+                }
+            }
+            let Some(fieldnames) = fieldnames else {
                 return csv_type_error(
                     "csv.DictWriter() missing required argument 'fieldnames'".to_string(),
                 );
             };
             let (dialect, fmtparams) = match csv_writer_dialect_args(
                 args.get(4).copied(),
-                keywords,
+                &fmt_keywords,
                 "csv.DictWriter",
             ) {
                 Ok(options) => options,
@@ -578,8 +633,8 @@ pub(crate) fn csv_call_kw(function: &str, args: &[i64], keywords: &[(String, i64
             csv_dict_writer_with(
                 file,
                 fieldnames,
-                args.get(2).copied().unwrap_or(NONE),
-                args.get(3).copied().unwrap_or(NONE),
+                restval.unwrap_or(NONE),
+                extrasaction.unwrap_or(NONE),
                 dialect,
                 &fmtparams,
             )
@@ -634,6 +689,9 @@ fn csv_reader_with(
     dialect: Option<i64>,
     fmtparams: &[(String, i64)],
     dict_mode: bool,
+    fieldnames: Option<i64>,
+    restkey: Option<i64>,
+    restval: Option<i64>,
 ) -> i64 {
     let mut dialect = match dialect {
         Some(target) => match csv_dialect_from(target) {
@@ -691,16 +749,71 @@ fn csv_reader_with(
         Ok(rows) => rows,
         Err(message) => return csv_error(&message),
     };
+    // `fieldnames=` supplies the header directly and leaves every row as
+    // data; otherwise a `DictReader` consumes the first record as the header.
     let header = if dict_mode {
-        if rows.is_empty() {
-            None
-        } else {
-            Some(rows.remove(0))
+        match fieldnames {
+            Some(names) if names != NONE => match csv_field_names(names) {
+                Ok(names) => Some(names),
+                Err(error) => return error,
+            },
+            _ => {
+                if rows.is_empty() {
+                    None
+                } else {
+                    Some(rows.remove(0))
+                }
+            }
         }
     } else {
         None
     };
-    value::csv_reader_new(rows, header)
+    let restkey = match restkey {
+        Some(value) if value != NONE => match value::as_str(value) {
+            Some(name) => Some(name.to_string()),
+            None => {
+                return csv_type_error(format!(
+                    "restkey must be a string or None, not {}",
+                    value::type_name(value)
+                ))
+            }
+        },
+        _ => None,
+    };
+    let restval = match restval {
+        Some(value) if value != NONE => match value::as_str(value) {
+            Some(text) => Some(text.to_string()),
+            None => {
+                return csv_type_error(format!(
+                    "restval must be a string or None, not {}",
+                    value::type_name(value)
+                ))
+            }
+        },
+        _ => None,
+    };
+    value::csv_reader_new_full(rows, header, restkey, restval)
+}
+
+/// Converts a `fieldnames=` argument to the reader's owned field list.
+fn csv_field_names(value_in: i64) -> Result<Vec<String>, i64> {
+    let Some(items) = value::as_list(value_in).or_else(|| value::as_tuple(value_in)) else {
+        return Err(csv_type_error(format!(
+            "fieldnames must be a list or tuple, not {}",
+            value::type_name(value_in)
+        )));
+    };
+    let mut names = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(name) = value::as_str(*item) else {
+            return Err(csv_type_error(format!(
+                "fieldnames must be strings, not {}",
+                value::type_name(*item)
+            )));
+        };
+        names.push(name.to_string());
+    }
+    Ok(names)
 }
 
 /// Parses one document with `dialect`. This is the generalised form of
@@ -913,6 +1026,61 @@ fn csv_field_size_limit(args: &[i64]) -> i64 {
         ));
     };
     encode_int(CSV_FIELD_SIZE_LIMIT.swap(limit, Ordering::Relaxed))
+}
+
+/// `csv.Sniffer().has_header(sample)`: CPython's heuristic -- a column whose
+/// header cell is textual while its data cells are all numeric counts towards
+/// "has a header".
+fn csv_has_header(args: &[i64]) -> i64 {
+    let Some(sample) = args.get(1).and_then(|item| value::as_str(*item)) else {
+        return csv_type_error(format!(
+            "has_header() argument must be a string, not {}",
+            args.get(1)
+                .map(|item| value::type_name(*item))
+                .unwrap_or("None")
+        ));
+    };
+    let dialect_value = csv_sniff(args);
+    if exc::pending() {
+        return dialect_value;
+    }
+    let dialect = match csv_dialect_from(dialect_value) {
+        Ok(dialect) => dialect,
+        Err(error) => return error,
+    };
+    let rows = match csv_parse_rows(sample, &dialect) {
+        Ok(rows) => rows,
+        Err(message) => return csv_error(&message),
+    };
+    if rows.len() < 2 {
+        return value::bool_value(false);
+    }
+    let header = &rows[0];
+    let mut textual_columns = 0i64;
+    for (column, header_cell) in header.iter().enumerate() {
+        if is_csv_number(header_cell) {
+            continue;
+        }
+        let mut seen = false;
+        let mut all_numeric = true;
+        for row in &rows[1..] {
+            if let Some(cell) = row.get(column) {
+                seen = true;
+                if !is_csv_number(cell) {
+                    all_numeric = false;
+                    break;
+                }
+            }
+        }
+        if seen && all_numeric {
+            textual_columns += 1;
+        }
+    }
+    value::bool_value(textual_columns > 0)
+}
+
+fn is_csv_number(text: &str) -> bool {
+    text.trim().parse::<f64>().is_ok()
 }
 
 /// `csv.Sniffer().sniff(sample, delimiters=None)`.

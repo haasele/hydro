@@ -3799,7 +3799,12 @@ fn builtin_type_repr(name: &'static str) -> i64 {
     if let Some(value) = cached {
         return value;
     }
-    let wrapper = value::builtin_function_new(hydro_ir::Builtin::Repr);
+    // Each builtin type exposes its *own* `__repr__` wrapper object, like
+    // CPython's per-type `slot wrapper 'repr'`. A shared `builtin_function`
+    // value would make `str.__repr__ is bytearray.__repr__` true, and
+    // `pprint` keys its dispatch table on these wrappers, so distinct identity
+    // is observable.
+    let wrapper = value::builtin_function_fresh(hydro_ir::Builtin::Repr);
     crate::heap::add_thread_root(wrapper);
     BUILTIN_TYPE_REPRS.with(|cache| {
         cache.borrow_mut().insert(name, (generation, wrapper));
@@ -6045,6 +6050,12 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 } else {
                     attribute_error(obj, attr)
                 }
+            }
+            // `queue.SimpleQueue.qsize` is a method of the C class; Hydro's
+            // `SimpleQueue` is the constructor function value, so expose the
+            // method there for `hasattr`/`__name__` introspection.
+            "qsize" if value::function_native_name(obj) == Some("SimpleQueue") => {
+                value::native_function_new("queue", "qsize", 1)
             }
             _ => match value::function_attribute(obj, attr) {
                 Some(attribute) => attribute,

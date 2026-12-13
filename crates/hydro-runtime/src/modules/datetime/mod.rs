@@ -83,7 +83,13 @@ const DATE_FROMISOCALENDAR_METHOD: &str = "_date_fromisocalendar";
 const DATETIME_FROMISOCALENDAR_METHOD: &str = "_datetime_fromisocalendar";
 const DATE_STRPTIME_METHOD: &str = "_date_strptime";
 const DATETIME_STRPTIME_METHOD: &str = "_datetime_strptime";
+const DATE_FROMISOFORMAT_METHOD: &str = "_date_fromisoformat";
+const DATETIME_FROMISOFORMAT_METHOD: &str = "_datetime_fromisoformat";
+const TIME_FROMISOFORMAT_METHOD: &str = "_time_fromisoformat";
 const ISOCALENDAR_METHOD: &str = "_datetime_isocalendar";
+const ISO_CALENDAR_CLASS_KEY: &str = "datetime.IsoCalendarDate";
+const ISO_CALENDAR_REPR_METHOD: &str = "IsoCalendarDate.__repr__";
+const ISO_CALENDAR_STR_METHOD: &str = "IsoCalendarDate.__str__";
 const STRFTIME_METHOD: &str = "_datetime_strftime";
 const ISOFORMAT_METHOD: &str = "_datetime_isoformat";
 const DATE_METHOD: &str = "_datetime_date";
@@ -494,6 +500,12 @@ fn date_class() -> i64 {
             2,
             MethodKind::Staticmethod,
         ),
+        entry(
+            "fromisoformat",
+            DATE_FROMISOFORMAT_METHOD,
+            1,
+            MethodKind::Staticmethod,
+        ),
         entry("isocalendar", ISOCALENDAR_METHOD, 1, MethodKind::Normal),
         entry("__repr__", REPR_METHOD, 1, MethodKind::Normal),
         entry("__str__", STR_METHOD, 1, MethodKind::Normal),
@@ -540,6 +552,12 @@ fn time_class() -> i64 {
         entry("strftime", STRFTIME_METHOD, 2, MethodKind::Normal),
         entry("isoformat", ISOFORMAT_METHOD, 1, MethodKind::Normal),
         entry("replace", REPLACE_METHOD, 1, MethodKind::Normal),
+        entry(
+            "fromisoformat",
+            TIME_FROMISOFORMAT_METHOD,
+            1,
+            MethodKind::Staticmethod,
+        ),
         entry("utcoffset", UTCOFFSET_METHOD, 1, MethodKind::Normal),
         entry("dst", DST_METHOD, 1, MethodKind::Normal),
         entry("tzname", TZNAME_METHOD, 1, MethodKind::Normal),
@@ -619,6 +637,12 @@ fn datetime_class() -> i64 {
             "strptime",
             DATETIME_STRPTIME_METHOD,
             2,
+            MethodKind::Staticmethod,
+        ),
+        entry(
+            "fromisoformat",
+            DATETIME_FROMISOFORMAT_METHOD,
+            1,
             MethodKind::Staticmethod,
         ),
         entry("isocalendar", ISOCALENDAR_METHOD, 1, MethodKind::Normal),
@@ -1173,11 +1197,15 @@ fn validate_date(year: i64, month: i64, day: i64) -> Result<Date, i64> {
         return Err(invalid_instance(&format!("year {year} is out of range")));
     }
     if !(1..=12).contains(&month) {
-        return Err(invalid_instance("month must be in 1..12"));
+        return Err(invalid_instance(&format!(
+            "month must be in 1..12, not {month}"
+        )));
     }
     let limit = i64::from(days_in_month(year, month as u32));
     if !(1..=limit).contains(&day) {
-        return Err(invalid_instance("day is out of range for month"));
+        return Err(invalid_instance(&format!(
+            "day {day} must be in range 1..{limit} for month {month} in year {year}"
+        )));
     }
     Ok(Date {
         year,
@@ -3141,11 +3169,69 @@ fn isocalendar_method(args: &[i64]) -> i64 {
         microsecond: 0,
     };
     let (iso_year, week) = iso_week(&parts);
-    value::tuple_new(vec![
-        encode(iso_year),
-        encode(i64::from(week)),
-        encode(i64::from(iso_weekday(date.year, date.month, date.day))),
-    ])
+    iso_calendar_date(
+        iso_year,
+        i64::from(week),
+        i64::from(iso_weekday(date.year, date.month, date.day)),
+    )
+}
+
+/// The cached `datetime.IsoCalendarDate` named-tuple class.
+fn iso_calendar_class() -> i64 {
+    if let Some(class) = globals::registry_get(ISO_CALENDAR_CLASS_KEY) {
+        return class;
+    }
+    let methods = [
+        entry(
+            "__repr__",
+            ISO_CALENDAR_REPR_METHOD,
+            1,
+            MethodKind::Normal,
+        ),
+        entry("__str__", ISO_CALENDAR_STR_METHOD, 1, MethodKind::Normal),
+    ];
+    let class = build_class("IsoCalendarDate", NONE, &methods);
+    value::class_set_attr(
+        class,
+        "__module__".to_string(),
+        value::str_alloc("datetime".to_string()),
+    );
+    value::class_set_attr(
+        class,
+        "_fields".to_string(),
+        value::tuple_new(vec![
+            value::str_alloc("year".to_string()),
+            value::str_alloc("week".to_string()),
+            value::str_alloc("weekday".to_string()),
+        ]),
+    );
+    globals::registry_set(ISO_CALENDAR_CLASS_KEY, class);
+    class
+}
+
+fn iso_calendar_date(year: i64, week: i64, weekday: i64) -> i64 {
+    let instance = value::instance_new(iso_calendar_class());
+    value::instance_setattr(instance, "year".to_string(), encode(year));
+    value::instance_setattr(instance, "week".to_string(), encode(week));
+    value::instance_setattr(instance, "weekday".to_string(), encode(weekday));
+    instance
+}
+
+fn iso_calendar_repr(args: &[i64], nested: bool) -> i64 {
+    let value_of = |name: &str| {
+        value::as_integer(value::instance_attr(args[0], name).unwrap_or(NONE)).unwrap_or(0)
+    };
+    let body = format!(
+        "IsoCalendarDate(year={}, week={}, weekday={})",
+        value_of("year"),
+        value_of("week"),
+        value_of("weekday")
+    );
+    if nested {
+        value::str_alloc(format!("datetime.{body}"))
+    } else {
+        value::str_alloc(body)
+    }
 }
 
 /// `date.strptime(string, format)` / `datetime.strptime(string, format)`.
@@ -3234,6 +3320,210 @@ fn strptime_method(args: &[i64], class_name: &str) -> i64 {
         None => NONE,
     };
     new_datetime(date, time, tzinfo, 0)
+}
+
+/// `Invalid isoformat string: '...'` (`ValueError`).
+fn invalid_isoformat(text: &str) -> i64 {
+    exc::raise_with_message(VALUE_ERROR, &format!("Invalid isoformat string: '{text}'"))
+}
+
+/// Reads exactly `count` ASCII digits at `pos`.
+fn iso_digits(bytes: &[u8], pos: usize, count: usize) -> Option<i64> {
+    let slice = bytes.get(pos..pos + count)?;
+    let mut value = 0i64;
+    for &byte in slice {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + i64::from(byte - b'0');
+    }
+    Some(value)
+}
+
+/// Parses `YYYY-MM-DD` from the start of `text`.
+fn iso_date_prefix(text: &str) -> Option<(Date, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year = iso_digits(bytes, 0, 4)?;
+    let month = iso_digits(bytes, 5, 2)?;
+    let day = iso_digits(bytes, 8, 2)?;
+    Some((
+        Date {
+            year,
+            month: month as u32,
+            day: day as u32,
+        },
+        10,
+    ))
+}
+
+/// Parses `HH:MM[:SS[.ffffff]]` from the start of `text`.
+fn iso_time_prefix(text: &str) -> Option<(Time, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 5 || bytes[2] != b':' {
+        return None;
+    }
+    let hour = iso_digits(bytes, 0, 2)?;
+    let minute = iso_digits(bytes, 3, 2)?;
+    let mut pos = 5;
+    let mut second = 0i64;
+    let mut microsecond = 0i64;
+    if bytes.get(pos) == Some(&b':') {
+        second = iso_digits(bytes, pos + 1, 2)?;
+        pos += 3;
+        if bytes.get(pos) == Some(&b'.') {
+            pos += 1;
+            let start = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() && pos - start < 6 {
+                pos += 1;
+            }
+            let digits = pos - start;
+            if digits == 0 {
+                return None;
+            }
+            let fraction = iso_digits(bytes, start, digits)?;
+            microsecond = fraction * 10i64.pow(6 - digits as u32);
+        }
+    }
+    Some((
+        Time {
+            hour: hour as u32,
+            minute: minute as u32,
+            second: second as u32,
+            microsecond: microsecond as u32,
+        },
+        pos,
+    ))
+}
+
+/// Parses a trailing `+HH:MM`/`-HH:MM`/`Z` offset into a fixed timezone.
+fn iso_offset(text: &str) -> Option<i64> {
+    if text == "Z" {
+        return Some(timezone_instance(Delta(0), NONE));
+    }
+    let (sign, rest) = match text.as_bytes().first() {
+        Some(b'+') => (1i64, &text[1..]),
+        Some(b'-') => (-1i64, &text[1..]),
+        _ => return None,
+    };
+    if rest.len() != 5 || rest.as_bytes()[2] != b':' {
+        return None;
+    }
+    let hours = iso_digits(rest.as_bytes(), 0, 2)?;
+    let minutes = iso_digits(rest.as_bytes(), 3, 2)?;
+    let seconds = sign * (hours * 3600 + minutes * 60);
+    Some(timezone_instance(
+        Delta(i128::from(seconds) * i128::from(MICROS_PER_SECOND)),
+        NONE,
+    ))
+}
+
+/// Splits an ISO datetime into a date, a time and an optional zone suffix.
+fn iso_datetime_parts(text: &str) -> Option<(Date, Time, &str)> {
+    let (date, consumed) = iso_date_prefix(text)?;
+    let rest = &text[consumed..];
+    if rest.is_empty() {
+        return Some((
+            date,
+            Time {
+                hour: 0,
+                minute: 0,
+                second: 0,
+                microsecond: 0,
+            },
+            "",
+        ));
+    }
+    let rest = rest
+        .strip_prefix('T')
+        .or_else(|| rest.strip_prefix(' '))?;
+    let (time, used) = iso_time_prefix(rest)?;
+    Some((date, time, &rest[used..]))
+}
+
+/// `date.fromisoformat(s)`.
+fn date_fromisoformat_method(args: &[i64]) -> i64 {
+    let Some(text) = args.first().copied().and_then(value::as_str) else {
+        return type_error(&format!(
+            "fromisoformat: argument must be str, not {}",
+            args.first().map(|v| value::type_name(*v)).unwrap_or("missing")
+        ));
+    };
+    let Some((date, consumed)) = iso_date_prefix(text) else {
+        return invalid_isoformat(text);
+    };
+    if consumed != text.len() {
+        return invalid_isoformat(text);
+    }
+    match validate_date(date.year, i64::from(date.month), i64::from(date.day)) {
+        Ok(date) => new_date(date),
+        Err(err) => err,
+    }
+}
+
+/// `time.fromisoformat(s)`.
+fn time_fromisoformat_method(args: &[i64]) -> i64 {
+    let Some(text) = args.first().copied().and_then(value::as_str) else {
+        return type_error(&format!(
+            "fromisoformat: argument must be str, not {}",
+            args.first().map(|v| value::type_name(*v)).unwrap_or("missing")
+        ));
+    };
+    let Some((time, used)) = iso_time_prefix(text) else {
+        return invalid_isoformat(text);
+    };
+    let zone = match &text[used..] {
+        "" => NONE,
+        suffix => match iso_offset(suffix) {
+            Some(zone) => zone,
+            None => return invalid_isoformat(text),
+        },
+    };
+    match validate_time(
+        i64::from(time.hour),
+        i64::from(time.minute),
+        i64::from(time.second),
+        i64::from(time.microsecond),
+    ) {
+        Ok(time) => new_time(time, zone, 0),
+        Err(err) => err,
+    }
+}
+
+/// `datetime.fromisoformat(s)`.
+fn datetime_fromisoformat_method(args: &[i64]) -> i64 {
+    let Some(text) = args.first().copied().and_then(value::as_str) else {
+        return type_error(&format!(
+            "fromisoformat: argument must be str, not {}",
+            args.first().map(|v| value::type_name(*v)).unwrap_or("missing")
+        ));
+    };
+    let Some((date, time, suffix)) = iso_datetime_parts(text) else {
+        return invalid_isoformat(text);
+    };
+    let zone = match suffix {
+        "" => NONE,
+        suffix => match iso_offset(suffix) {
+            Some(zone) => zone,
+            None => return invalid_isoformat(text),
+        },
+    };
+    let date = match validate_date(date.year, i64::from(date.month), i64::from(date.day)) {
+        Ok(date) => date,
+        Err(err) => return err,
+    };
+    let time = match validate_time(
+        i64::from(time.hour),
+        i64::from(time.minute),
+        i64::from(time.second),
+        i64::from(time.microsecond),
+    ) {
+        Ok(time) => time,
+        Err(err) => return err,
+    };
+    new_datetime(date, time, zone, 0)
 }
 
 fn strftime_method(args: &[i64]) -> i64 {
@@ -3866,7 +4156,12 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         DATETIME_FROMISOCALENDAR_METHOD => fromisocalendar_method(args, true),
         DATE_STRPTIME_METHOD => strptime_method(args, DATE_CLASS),
         DATETIME_STRPTIME_METHOD => strptime_method(args, DATETIME_CLASS),
+        DATE_FROMISOFORMAT_METHOD => date_fromisoformat_method(args),
+        DATETIME_FROMISOFORMAT_METHOD => datetime_fromisoformat_method(args),
+        TIME_FROMISOFORMAT_METHOD => time_fromisoformat_method(args),
         ISOCALENDAR_METHOD => isocalendar_method(args),
+        ISO_CALENDAR_REPR_METHOD => iso_calendar_repr(args, true),
+        ISO_CALENDAR_STR_METHOD => iso_calendar_repr(args, true),
         STRFTIME_METHOD => strftime_method(args),
         ISOFORMAT_METHOD => isoformat_method(args),
         DATE_METHOD => date_method(args),

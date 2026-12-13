@@ -148,8 +148,8 @@ use crate::modules::helpers::test_support::*;
         exc::init();
         let text = call("time", "ctime", &[int(0)]);
         let rendered = value::as_str(text).expect("ctime str");
-        assert!(rendered.ends_with('\n'));
-        assert_eq!(rendered.len(), 25, "asctime shape: {rendered:?}");
+        assert!(!rendered.ends_with('\n'));
+        assert_eq!(rendered.len(), 24, "asctime shape: {rendered:?}");
         assert!(rendered.contains(':'));
 
         let local = call("time", "localtime", &[int(1_234_567_890)]);

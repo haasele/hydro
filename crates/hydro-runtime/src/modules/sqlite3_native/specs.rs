@@ -9,8 +9,9 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         native_member("sqlite3.Connection.__init__", 9, 9),
     ),
     (
+        // `cursor(factory=Cursor)`: the factory is optional.
         "sqlite3.Connection.cursor",
-        native_member("sqlite3.Connection.cursor", 2, 2),
+        native_member("sqlite3.Connection.cursor", 1, 2),
     ),
     (
         // `execute(sql, parameters=(), /)`: the parameters operand is
@@ -69,8 +70,9 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         native_member("sqlite3.Cursor.fetchone", 1, 1),
     ),
     (
+        // `fetchmany(size=cursor.arraysize)`: the size is optional.
         "sqlite3.Cursor.fetchmany",
-        native_member("sqlite3.Cursor.fetchmany", 2, 2),
+        native_member("sqlite3.Cursor.fetchmany", 1, 2),
     ),
     (
         "sqlite3.Cursor.fetchall",
@@ -88,6 +90,18 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         "sqlite3.Cursor.__next__",
         native_member("sqlite3.Cursor.__next__", 1, 1),
     ),
+    // `sqlite3.Row(cursor, row)` and its mapping surface.
+    (
+        "sqlite3.Row.__init__",
+        native_member("sqlite3.Row.__init__", 3, 3),
+    ),
+    (
+        "sqlite3.Row.__getitem__",
+        native_member("sqlite3.Row.__getitem__", 2, 2),
+    ),
+    ("sqlite3.Row.keys", native_member("sqlite3.Row.keys", 1, 1)),
+    ("sqlite3.Row.__iter__", native_member("sqlite3.Row.__iter__", 1, 1)),
+    ("sqlite3.Row.__len__", native_member("sqlite3.Row.__len__", 1, 1)),
 ];
 
 pub(crate) fn function_spec(name: &str) -> Option<&'static stdlib::FunctionSpec> {

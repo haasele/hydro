@@ -393,9 +393,10 @@ fn time_ctime(args: &[i64]) -> i64 {
         };
         let weekday = WEEKDAYS[(tm.tm_wday.rem_euclid(7)) as usize];
         let month = MONTHS[(tm.tm_mon.rem_euclid(12)) as usize];
-        // CPython's `asctime` uses `%3d` for the day and an unpadded year.
+        // CPython's `asctime` uses `%3d` for the day and an unpadded year,
+        // and returns the text without the C `asctime` trailing newline.
         value::str_alloc(format!(
-            "{weekday} {month}{:3} {:02}:{:02}:{:02} {}\n",
+            "{weekday} {month}{:3} {:02}:{:02}:{:02} {}",
             tm.tm_mday,
             tm.tm_hour,
             tm.tm_min,
@@ -494,11 +495,12 @@ fn time_asctime(args: &[i64]) -> i64 {
         numbers[index] = number;
     }
     // The C `asctime` layout numbers Sunday as 0; Python's `tm_wday`
-    // numbers Monday as 0, so shift the supplied field.
+    // numbers Monday as 0, so shift the supplied field. The C layout also
+    // numbers months from 0 while Python's `tm_mon` is 1-based.
     let weekday = WEEKDAYS[((numbers[6] + 1).rem_euclid(7)) as usize];
-    let month = MONTHS[(numbers[1].rem_euclid(12)) as usize];
+    let month = MONTHS[((numbers[1] - 1).rem_euclid(12)) as usize];
     value::str_alloc(format!(
-        "{weekday} {month}{:3} {:02}:{:02}:{:02} {}\n",
+        "{weekday} {month}{:3} {:02}:{:02}:{:02} {}",
         numbers[2], numbers[3], numbers[4], numbers[5], numbers[0]
     ))
 }

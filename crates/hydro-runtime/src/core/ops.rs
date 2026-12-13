@@ -851,6 +851,31 @@ fn contains(left: i64, right: i64, negate: bool) -> i64 {
             // A user `__eq__` raised during the element-wise fallback.
             None => return value::NONE,
         }
+    } else if value::as_class(right).is_some() {
+        // A class object is an instance of its metaclass; `1 in Color` runs
+        // `EnumType.__contains__`. Fall back to iteration when the metaclass
+        // has no such slot.
+        let metaclass = value::class_metaclass(right);
+        let has_contains =
+            metaclass != value::NONE && value::class_lookup(metaclass, "__contains__").is_some();
+        if has_contains {
+            let argument = [left];
+            let result = crate::core::methods::call(
+                right,
+                b"__contains__".as_ptr(),
+                12,
+                1,
+                argument.as_ptr(),
+            );
+            if exc::pending() {
+                return result;
+            }
+            return value::bool_value(value::truthy(result) != negate);
+        }
+        return match iter_search_contains(right, left) {
+            Some(found) => value::bool_value(found != negate),
+            None => value::NONE,
+        };
     } else if value::as_instance(right).is_some() {
         // A class `__contains__` decides the membership, even when it is the
         // `None` sentinel: CPython's `sq_contains` slot then raises instead of

@@ -8,12 +8,18 @@ use super::super::prelude::*;
 /// the certificate chain and key loaded through `load_cert_chain()`. The
 /// module-level `ssl.wrap_socket` was removed in CPython 3.14 and is therefore
 /// absent; callers use `SSLContext.wrap_socket`.
-pub(crate) static SSL_FUNCTIONS: [FunctionSpec; 8] = [
+pub(crate) static SSL_FUNCTIONS: [FunctionSpec; 11] = [
         kw_dynamic("SSLContext", 0, 1, Type::Any, &[]),
         kw_dynamic("create_default_context", 0, 4, Type::Any, &[]),
         f("_ssl_context_wrap_socket", 2, 4, Type::Any),
         f("_ssl_context_load_verify_locations", 1, 4, Type::Any),
         f("_ssl_context_load_cert_chain", 2, 4, Type::Any),
+        f("_ssl_context_set_ciphers", 2, 2, Type::Any),
+        // `get_default_verify_paths()`: the platform CA search paths as a
+        // named tuple; `RAND_bytes(n)` returns `n` cryptographically random
+        // bytes.
+        f("get_default_verify_paths", 0, 0, Type::Any),
+        f("RAND_bytes", 1, 1, Type::Bytes),
         // The private context factories `urllib.request`/`http.client` use:
         // `_create_stdlib_context`/`_create_unverified_context` accept the
         // `SSLContext` keyword set, `_create_default_https_context` the
@@ -23,7 +29,7 @@ pub(crate) static SSL_FUNCTIONS: [FunctionSpec; 8] = [
         kw_dynamic("_create_default_https_context", 0, 4, Type::Any, &[]),
 ];
 
-pub(crate) static SSL_CONSTANTS: [ConstantSpec; 62] = [
+pub(crate) static SSL_CONSTANTS: [ConstantSpec; 63] = [
         // `ssl.Purpose` (the `SERVER_AUTH`/`CLIENT_AUTH` namespace) and the
         // `SSLSocket` class value.
         c("Purpose", Type::Any),
@@ -116,6 +122,8 @@ pub(crate) static SSL_CONSTANTS: [ConstantSpec; 62] = [
         c("PROTO_TLSv1_2", Type::Int),
         c("PROTO_TLSv1_3", Type::Int),
         c("PROTO_MAXIMUM_SUPPORTED", Type::Int),
+        // The TLS alert code the secure-channel tests look up.
+        c("ALERT_DESCRIPTION_HANDSHAKE_FAILURE", Type::Int),
 ];
 
 pub static SSL: ModuleSpec = ModuleSpec {

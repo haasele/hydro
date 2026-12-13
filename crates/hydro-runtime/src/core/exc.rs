@@ -3584,7 +3584,7 @@ pub(crate) fn raise_os_error_with_members(
 
 /// Source location `(file, line, frame name)` of the innermost activation, as
 /// recorded on a newly raised exception.
-fn current_location() -> (String, u32, String) {
+pub(crate) fn current_location() -> (String, u32, String) {
     let (file, line) = STATE.with(|s| {
         let state = s.borrow();
         ((*state.file).clone(), state.line)

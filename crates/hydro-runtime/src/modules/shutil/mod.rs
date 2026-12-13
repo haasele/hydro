@@ -1064,6 +1064,9 @@ fn constant_module(_module: &str, name: &str) -> Option<i64> {
         "ReadError" => read_error_class(),
         "_GiveupOnFastCopy" => giveup_on_fast_copy_class(),
         "ExecError" => exec_error_value(),
+        // `shutil.os`: the imported `os` module, observable as
+        // `shutil.os is os`.
+        "os" => crate::modules::registry_lookup("os")?,
         _ => return None,
     })
 }
@@ -2328,6 +2331,207 @@ fn archive_filename(name: &str, absolute: bool) -> String {
     }
 }
 
+/// `shutil.ignore_patterns(*patterns)`: a callable that filters directory
+/// entries by `fnmatch`-style patterns.
+fn ignore_patterns(args: &[i64]) -> i64 {
+    let patterns = value::tuple_new(args.to_vec());
+    let roots = crate::heap::root_values(std::slice::from_ref(&patterns));
+    let filter = value::native_function_new("shutil", "ignore_patterns_filter", 3);
+    let result = value::partial_new(filter, vec![patterns]);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// The callable body: `(patterns, dir, names) -> set(names matching)`.
+fn ignore_patterns_filter(args: &[i64]) -> i64 {
+    let patterns = args
+        .first()
+        .copied()
+        .and_then(|patterns| value::as_tuple(patterns).or_else(|| value::as_list(patterns)))
+        .map(|patterns| patterns.to_vec())
+        .unwrap_or_default();
+    let names = args
+        .get(2)
+        .copied()
+        .and_then(|names| {
+            value::as_list(names)
+                .or_else(|| value::as_tuple(names))
+                .or_else(|| value::as_set(names))
+        })
+        .map(|names| names.to_vec())
+        .unwrap_or_default();
+    let mut matched: Vec<i64> = Vec::new();
+    for name in names {
+        let Some(text) = value::as_str(name) else {
+            continue;
+        };
+        let skip = patterns.iter().any(|pattern| {
+            value::as_str(*pattern).is_some_and(|pattern| glob_match(text, pattern))
+        });
+        if skip {
+            matched.push(name);
+        }
+    }
+    let roots = crate::heap::root_values(&matched);
+    let result = value::set_new(matched);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `fnmatch` matching for the subset the ignore patterns use (`*`, `?`).
+fn glob_match(name: &str, pattern: &str) -> bool {
+    let name: Vec<char> = name.chars().collect();
+    let pattern: Vec<char> = pattern.chars().collect();
+    glob_match_at(&name, &pattern, 0, 0)
+}
+
+fn glob_match_at(name: &[char], pattern: &[char], mut n: usize, mut p: usize) -> bool {
+    while p < pattern.len() {
+        match pattern[p] {
+            '*' => {
+                // Collapse consecutive stars.
+                while p + 1 < pattern.len() && pattern[p + 1] == '*' {
+                    p += 1;
+                }
+                if p + 1 == pattern.len() {
+                    return true;
+                }
+                for skip in n..=name.len() {
+                    if glob_match_at(name, pattern, skip, p + 1) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            '?' => {
+                if n >= name.len() {
+                    return false;
+                }
+                n += 1;
+                p += 1;
+            }
+            literal => {
+                if n >= name.len() || name[n] != literal {
+                    return false;
+                }
+                n += 1;
+                p += 1;
+            }
+        }
+    }
+    n == name.len()
+}
+
+/// `shutil.copytree(src, dst, symlinks=False, ignore=None, ...)`.
+fn copytree(args: &[i64]) -> i64 {
+    let source = match required_path(args, 0, "copytree", "src") {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let destination = match required_path(args, 1, "copytree", "dst") {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let ignore = args.get(3).copied().unwrap_or(NONE);
+    let dirs_exist_ok = args.get(6).copied().map(value::truthy).unwrap_or(false);
+    match copytree_impl(&source, &destination, ignore, dirs_exist_ok) {
+        Ok(()) => NONE,
+        Err(error) => error,
+    }
+}
+
+fn copytree_impl(
+    source: &str,
+    destination: &str,
+    ignore: i64,
+    dirs_exist_ok: bool,
+) -> Result<(), i64> {
+    let source_path = Path::new(source);
+    let destination_path = Path::new(destination);
+    let metadata = fs::symlink_metadata(source_path).map_err(|error| io_error(error, source_path))?;
+    if !metadata.is_dir() {
+        return Err(os_error_message(&format!(
+            "{} is not a directory",
+            source_path.to_string_lossy()
+        )));
+    }
+    if destination_path.exists() {
+        if !dirs_exist_ok {
+            return Err(os_error_message(&format!(
+                "destination '{}' already exists",
+                destination_path.to_string_lossy()
+            )));
+        }
+    } else if let Err(error) = fs::create_dir_all(destination_path) {
+        return Err(io_error(error, destination_path));
+    }
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    match fs::read_dir(source_path) {
+        Ok(reader) => {
+            for entry in reader.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                entries.push((name, entry.path()));
+            }
+        }
+        Err(error) => return Err(io_error(error, source_path)),
+    }
+    let mut skip: Vec<String> = Vec::new();
+    if ignore != NONE {
+        let name_values: Vec<i64> = entries
+            .iter()
+            .map(|(name, _)| value::str_alloc(name.clone()))
+            .collect();
+        let name_roots = crate::heap::root_values(&name_values);
+        let names = value::list_new(name_values);
+        crate::heap::release_roots(name_roots);
+        let dir_value = value::str_alloc(source.to_string());
+        let roots = crate::heap::root_values(&[dir_value, names, ignore]);
+        let result = crate::builtins::call(ignore, 2, [dir_value, names].as_ptr());
+        crate::heap::release_roots(roots);
+        if exc::pending() {
+            return Err(NONE);
+        }
+        if let Some(items) = value::as_list(result)
+            .or_else(|| value::as_tuple(result))
+            .or_else(|| value::as_set(result))
+        {
+            for item in items {
+                if let Some(name) = value::as_str(*item) {
+                    skip.push(name.to_string());
+                }
+            }
+        }
+    }
+    for (name, path) in entries {
+        if skip.iter().any(|skipped| skipped == &name) {
+            continue;
+        }
+        let target = destination_path.join(&name);
+        let entry_meta = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => return Err(io_error(error, &path)),
+        };
+        if entry_meta.is_dir() {
+            copytree_impl(
+                &path.to_string_lossy(),
+                &target.to_string_lossy(),
+                ignore,
+                true,
+            )?;
+        } else {
+            let source_value = value::str_alloc(path.to_string_lossy().into_owned());
+            let target_value = value::str_alloc(target.to_string_lossy().into_owned());
+            let roots = crate::heap::root_values(&[source_value, target_value]);
+            let _ = copy_entry(&[source_value, target_value], "copy2", true);
+            crate::heap::release_roots(roots);
+            if exc::pending() {
+                return Err(NONE);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Dispatches a native `shutil` function.
 pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     match function {
@@ -2340,6 +2544,9 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "copyfileobj" => copyfileobj(args),
         "copy" => copy_entry(args, "copy", false),
         "copy2" => copy_entry(args, "copy2", true),
+        "copytree" => copytree(args),
+        "ignore_patterns" => ignore_patterns(args),
+        "ignore_patterns_filter" => ignore_patterns_filter(args),
         "rmtree" => rmtree(args),
         "move" => move_entry(args),
         "make_archive" => make_archive(args),

@@ -522,11 +522,6 @@ fn unknown_entry(function: &str) -> i64 {
 /// first use and kept for the process lifetime (the central spec table holds a
 /// `&'static FunctionSpec`).
 fn generic_codec_spec(function: &str) -> Option<&'static hydro_ir::stdlib::FunctionSpec> {
-    let (prog, _) = function
-        .strip_suffix("_encode")
-        .map(|prog| (prog, true))
-        .or_else(|| function.strip_suffix("_decode").map(|prog| (prog, false)))?;
-    codec_for_name(prog)?;
     static SPECS: OnceLock<
         Mutex<HashMap<String, &'static hydro_ir::stdlib::FunctionSpec>>,
     > = OnceLock::new();
@@ -535,13 +530,23 @@ fn generic_codec_spec(function: &str) -> Option<&'static hydro_ir::stdlib::Funct
     if let Some(spec) = specs.get(function) {
         return Some(*spec);
     }
+    let (min_args, max_args) = match codec_base_method_arity(function) {
+        Some(arity) => arity,
+        None => {
+            let (prog, _) = function
+                .strip_suffix("_encode")
+                .map(|prog| (prog, true))
+                .or_else(|| function.strip_suffix("_decode").map(|prog| (prog, false)))?;
+            codec_for_name(prog)?;
+            // The generic entry points accept the optional mapping argument
+            // (`charmap_encode`) and the trailing `final` flag (`*_decode`);
+            // the hand-written `_codecs`/`codecs` specs stay authoritative for
+            // the names they list, but a dynamic spec must not be narrower than
+            // any of the stateless forms.
+            (1, 3)
+        }
+    };
     let name: &'static str = Box::leak(function.to_string().into_boxed_str());
-    // The generic entry points accept the optional mapping argument
-    // (`charmap_encode`) and the trailing `final` flag (`*_decode`); the
-    // hand-written `_codecs`/`codecs` specs stay authoritative for the names
-    // they list, but a dynamic spec must not be narrower than any of the
-    // stateless forms.
-    let (min_args, max_args) = (1, 3);
     let spec: &'static hydro_ir::stdlib::FunctionSpec =
         Box::leak(Box::new(hydro_ir::stdlib::FunctionSpec {
             name,
@@ -553,6 +558,24 @@ fn generic_codec_spec(function: &str) -> Option<&'static hydro_ir::stdlib::Funct
         }));
     specs.insert(function.to_string(), spec);
     Some(spec)
+}
+
+/// Arity of a `codecs` incremental base-class method (`BufferedIncrementalDecoder.__init__`,
+/// `IncrementalEncoder.encode`, ...), whose `FunctionBody::Native` name must
+/// resolve through the module's function-spec table.
+fn codec_base_method_arity(function: &str) -> Option<(usize, usize)> {
+    let method = function.rsplit_once('.')?.1;
+    if !function.starts_with("Incremental")
+        && !function.starts_with("BufferedIncremental")
+    {
+        return None;
+    }
+    match method {
+        "__init__" | "encode" | "decode" => Some((1, usize::MAX)),
+        "reset" | "getstate" => Some((1, 1)),
+        "setstate" => Some((1, 2)),
+        _ => None,
+    }
 }
 
 // Argument helpers
@@ -3764,7 +3787,25 @@ fn buffered_incremental_method(method: &str, args: &[i64], encoder: bool) -> i64
             } else {
                 "_buffer_decode"
             };
-            let callback = crate::core::methods::getattr(instance, target.as_ptr(), target.len());
+            // A Python function stored as the class attribute is a method and
+            // receives the receiver implicitly. A builtin/native function is
+            // not a descriptor (CPython's `utf_8_decode`), so `self._buffer_decode`
+            // is the unbound function and must be called with exactly the
+            // `(input, errors, final)` operands.
+            let raw = value::instance_class_value(instance)
+                .and_then(|class| value::class_lookup(class, target));
+            let callback = match raw {
+                Some(crate::core::value::ClassEntry::Attr(item))
+                    if value::function_native_name(item).is_some() =>
+                {
+                    item
+                }
+                Some(crate::core::value::ClassEntry::Method(
+                    hydro_ir::MethodKind::Normal,
+                    function,
+                )) if value::function_native_name(function).is_some() => function,
+                _ => crate::core::methods::getattr(instance, target.as_ptr(), target.len()),
+            };
             if exc::pending() {
                 return NONE;
             }
@@ -3872,12 +3913,63 @@ fn incremental_member(args: &[i64], member: &str) -> i64 {
             .first()
             .and_then(|argument| value::as_str(*argument))
             .unwrap_or("");
-        exc::raise_with_message(LOOKUP_ERROR, encoding)
+        // The built-in fixed codecs answer `lookup` directly with a stateless
+        // `CodecInfo`. Their incremental classes live in the vendored
+        // `encodings.<name>` module, so import it and read the class from its
+        // `getregentry()` result rather than reporting a spurious LookupError.
+        match encoding_incremental_member(encoding, member) {
+            Some(incremental) => incremental,
+            None => exc::raise_with_message(LOOKUP_ERROR, encoding),
+        }
     } else {
         result
     };
     crate::heap::release_roots(roots);
     output
+}
+
+/// Reads an incremental class from the vendored `encodings.<name>` module.
+///
+/// The fixed built-in codecs answer `lookup` with a stateless `CodecInfo`;
+/// their `IncrementalEncoder`/`IncrementalDecoder` classes are only defined in
+/// the pure-Python `encodings` modules. Importing the module and reading the
+/// member from `getregentry()` keeps `getincrementaldecoder("utf-8")` working
+/// without teaching the native fixed codec every incremental class.
+fn encoding_incremental_member(encoding: &str, member: &str) -> Option<i64> {
+    let normalized = normalize_encoding(encoding);
+    if normalized.is_empty() {
+        return None;
+    }
+    let module_name = format!("encodings.{normalized}");
+    let module_value = value::str_alloc(module_name.clone());
+    let roots = heap::root_values(std::slice::from_ref(&module_value));
+    crate::modules::importlib::import_module(module_value, NONE);
+    heap::release_roots(roots);
+    if exc::pending() {
+        exc::clear();
+        return None;
+    }
+    let getregentry = crate::modules::module_get_by_name(&module_name, "getregentry");
+    if exc::pending() {
+        exc::clear();
+        return None;
+    }
+    if getregentry == NONE {
+        return None;
+    }
+    let info = crate::builtins::call(getregentry, 0, std::ptr::null());
+    if exc::pending() {
+        exc::clear();
+        return None;
+    }
+    let roots = heap::root_values(std::slice::from_ref(&info));
+    let incremental = crate::core::methods::getattr(info, member.as_ptr(), member.len());
+    heap::release_roots(roots);
+    if exc::pending() {
+        exc::clear();
+        return None;
+    }
+    (incremental != NONE).then_some(incremental)
 }
 
 /// `lookup(name)`: the built-in codecs (and their aliases) are answered

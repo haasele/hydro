@@ -10558,6 +10558,43 @@ fn nested_function_captures_outer_locals_by_value() {
 }
 
 #[test]
+fn reassigned_parameter_cell_publishes_the_unbound_sentinel() {
+    // A parameter that is also assigned and captured by a nested function
+    // becomes a cell. The nested read carries an unbound guard (the cell could
+    // be captured before it is stored), so the module body must publish the
+    // sentinel the guard compares against even though every frame seeds the
+    // cell from its argument.
+    let source = "def f(x):\n    def g(): return x\n    x = 5\n    return g()\n";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let module = &hir.functions[0];
+    assert!(
+        module.body.iter().any(|stmt| matches!(
+            &stmt.kind,
+            HStmtKind::GlobalSet { name, .. } if name == UNBOUND_SENTINEL
+        )),
+        "the module body must publish the unbound sentinel: {:?}",
+        module.body
+    );
+    let f = function(&hir, "f");
+    let x_local = f
+        .locals
+        .iter()
+        .position(|local| local.name == "x")
+        .expect("x") as LocalId;
+    assert!(
+        matches!(
+            &f.body[0].kind,
+            HStmtKind::CellInit { target, value: Some(value) }
+                if *target == x_local
+                    && matches!(&value.kind, HExprKind::Local(local) if *local == x_local)
+        ),
+        "the parameter cell starts from the argument: {:?}",
+        f.body[0].kind
+    );
+}
+
+#[test]
 fn nested_function_in_a_loop_captures_the_current_iteration_value() {
     let source = "def outer(n):\n    fns = []\n    for i in range(n):\n        def get():\n            return i\n        fns.append(get)\n    return fns\n";
     let (hir, _, diags) = lower_source(source, &parse(source));

@@ -3680,8 +3680,13 @@ fn write_file(body: &mut Option<FileBody>) -> Result<&mut std::fs::File, FileErr
 /// collector then owns.
 pub(crate) struct CsvReaderState {
     pub(crate) rows: Vec<Vec<String>>,
-    /// `Some` for a `DictReader`: the first record, used as the field names.
+    /// `Some` for a `DictReader`: the field names (the first record unless
+    /// `fieldnames=` supplied them).
     pub(crate) header: Option<Vec<String>>,
+    /// `DictReader(restkey=...)`: where surplus columns are collected.
+    pub(crate) restkey: Option<String>,
+    /// `DictReader(restval=...)`: the value of an absent trailing column.
+    pub(crate) restval: Option<String>,
     /// Next row to yield. Shared by every iterator over this reader, like a
     /// file cursor; atomic so concurrent iterations stay memory-safe.
     pub(crate) index: AtomicUsize,
@@ -11442,8 +11447,29 @@ pub(crate) fn hna_function_new(
     )
 }
 
-/// Allocates a builtin function value. Builtins validate their own arity, so
-/// `arity` is `usize::MAX` (variadic); callers never rely on it.
+/// A fresh builtin-function value that is *not* canonicalised in the registry.
+///
+/// Used for per-type wrapper objects (`str.__repr__`, `dict.__repr__`) that
+/// must share one identity per type but stay distinct between types, while
+/// keeping the builtin body's arity and error wording.
+pub(crate) fn builtin_function_fresh(builtin: hydro_ir::Builtin) -> i64 {
+    alloc(
+        KIND_FUNCTION,
+        ObjData::Function(FunctionObj {
+            body: FunctionBody::Builtin(builtin),
+            arity: usize::MAX,
+            name: builtin.name().to_string(),
+            flags: 0,
+            full_entry: 0,
+            signature: Vec::new(),
+            def_line: 0,
+            metadata: FunctionMetadata::default(),
+            params: Vec::new(),
+        }),
+    )
+}
+
+/// The canonical builtin-function value for `builtin`.
 pub(crate) fn builtin_function_new(builtin: hydro_ir::Builtin) -> i64 {
     // CPython's builtin type spellings and functions are singleton objects.
     // Hydro reads `int` through the ABI on every reference, so canonicalise
@@ -13428,11 +13454,23 @@ pub(crate) fn file_wrap(source: i64, class: FileClass) -> Option<i64> {
 /// Allocates a `csv.reader` from already parsed rows. `header` is `Some` for
 /// a `DictReader`.
 pub(crate) fn csv_reader_new(rows: Vec<Vec<String>>, header: Option<Vec<String>>) -> i64 {
+    csv_reader_new_full(rows, header, None, None)
+}
+
+/// Allocates a `csv.DictReader` with its `restkey`/`restval` options.
+pub(crate) fn csv_reader_new_full(
+    rows: Vec<Vec<String>>,
+    header: Option<Vec<String>>,
+    restkey: Option<String>,
+    restval: Option<String>,
+) -> i64 {
     alloc(
         KIND_CSVREADER,
         ObjData::CsvReader(CsvReaderState {
             rows,
             header,
+            restkey,
+            restval,
             index: AtomicUsize::new(0),
         }),
     )
@@ -16485,45 +16523,45 @@ fn repr_depth(v: i64) -> String {
                 }
             }
         }
-        if let Some(ClassEntry::Method(hydro_ir::MethodKind::Normal, function)) =
-            class_lookup(class, "__repr__")
-        {
-            // `object.__repr__`'s native body calls `repr(self)` and would
-            // re-enter this renderer; its documented output is exactly the
-            // default `<Name object>` rendering.
-            if function_native_name(function) == Some("__object_repr__") {
-                return instance_default_repr(state);
-            }
-            let result = call_instance_dunder(v, function);
-            if !crate::exc::pending() {
-                if let Some(text) = as_str(result) {
-                    return text.to_string();
+        // `object.__repr__`'s native body calls `repr(self)` and would
+        // re-enter this renderer, so it must not be invoked. A
+        // builtin-container subclass that inherits it (through `list`,
+        // `dict`, ...) renders like its native base via the payload fallback
+        // below, and a plain instance gets the default `<Name object>`.
+        match class_lookup(class, "__repr__") {
+            Some(ClassEntry::Method(hydro_ir::MethodKind::Normal, function))
+                if function_native_name(function) != Some("__object_repr__") =>
+            {
+                let result = call_instance_dunder(v, function);
+                if !crate::exc::pending() {
+                    if let Some(text) = as_str(result) {
+                        return text.to_string();
+                    }
+                    // CPython's `slot_tp_repr`: a non-string `__repr__` result
+                    // is a TypeError. The default rendering below is only a
+                    // fallback for this `String`-returning renderer; the caller
+                    // surfaces the pending exception at its next check.
+                    let fallback = instance_default_repr(state);
+                    crate::exc::raise_with_message(
+                        crate::exc::TYPE_ERROR,
+                        &format!(
+                            "__repr__ returned non-string (type {})",
+                            type_name_of(result)
+                        ),
+                    );
+                    return fallback;
                 }
-                // CPython's `slot_tp_repr`: a non-string `__repr__` result is
-                // a TypeError. The default rendering below is only a fallback
-                // for this `String`-returning renderer; the caller surfaces
-                // the pending exception at its next check.
-                let fallback = instance_default_repr(state);
-                crate::exc::raise_with_message(
-                    crate::exc::TYPE_ERROR,
-                    &format!(
-                        "__repr__ returned non-string (type {})",
-                        type_name_of(result)
-                    ),
-                );
-                return fallback;
+                // A raising (or non-str) `__repr__` keeps its exception
+                // pending: this renderer returns a `String`, so the caller
+                // surfaces the exception at its next check. The payload
+                // fallback below is only a fallback.
             }
-            // A raising (or non-str) `__repr__` keeps its exception pending:
-            // this renderer returns a `String`, so the caller surfaces the
-            // exception at its next check. Clearing it here would hide a real
-            // user error; the default rendering below is only a fallback.
-        } else if let Some(ClassEntry::Attr(item)) = class_lookup(class, "__repr__") {
             // A dunder assigned after class creation (`C.__repr__ = f`, how
             // `enum.py` installs the mixed-in type's slot on `IntEnum`).
-            if as_function(item).is_some() {
-                if function_native_name(item) == Some("__object_repr__") {
-                    return instance_default_repr(state);
-                }
+            Some(ClassEntry::Attr(item))
+                if as_function(item).is_some()
+                    && function_native_name(item) != Some("__object_repr__") =>
+            {
                 let result =
                     crate::core::methods::call(v, b"__repr__".as_ptr(), 8, 0, std::ptr::null());
                 if !crate::exc::pending() {
@@ -16540,6 +16578,15 @@ fn repr_depth(v: i64) -> String {
                     );
                     return fallback;
                 }
+            }
+            _ => {}
+        }
+        // A builtin-container subclass (`class L(list)`) with no own
+        // `__repr__` inherits the payload type's rendering, exactly like
+        // CPython's `list.__repr__` slot.
+        for kind in [KIND_LIST, KIND_TUPLE, KIND_DICT, KIND_SET, KIND_BYTEARRAY] {
+            if let Some(payload) = container_payload_of(v, kind) {
+                return repr_depth(payload);
             }
         }
         return instance_default_repr(state);

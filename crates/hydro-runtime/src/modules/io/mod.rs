@@ -396,7 +396,10 @@ fn io_base_method(method: &str, args: &[i64]) -> i64 {
         "flush" => NONE,
         "__enter__" => instance,
         "__exit__" => {
-            value::instance_setattr(instance, "closed".to_string(), value::TRUE);
+            // Run the *subclass's* `close` (zipfile's `_ZipWriteFile`, bz2's
+            // `BZ2File`, ...) rather than flipping the flag directly; a plain
+            // subclass falls through to the base `close` below.
+            crate::core::methods::call(instance, b"close".as_ptr(), 5, 0, std::ptr::null());
             NONE
         }
         _ => missing_attribute("io", method),
@@ -898,7 +901,7 @@ pub(crate) fn io_file_class(class: value::FileClass) -> i64 {
 }
 
 fn string_io_class() -> i64 {
-    in_memory_class(
+    let class = in_memory_class(
         "StringIO",
         io_base_class("TextIOBase"),
         vec![
@@ -979,7 +982,11 @@ fn string_io_class() -> i64 {
                 value::native_function_new("io", "StringIO.__next__", 1),
             ),
         ],
-    )
+    );
+    // `io.StringIO.newlines`: unlike `TextIOWrapper`, CPython's in-memory text
+    // stream keeps this at `None` (reading never records the newline kinds).
+    value::class_set_attr(class, "newlines".to_string(), NONE);
+    class
 }
 
 fn bytes_io_class() -> i64 {
@@ -998,6 +1005,14 @@ fn bytes_io_class() -> i64 {
             (
                 "read".to_string(),
                 value::native_function_new("io", "BytesIO.read", 2),
+            ),
+            (
+                "read1".to_string(),
+                value::native_function_new("io", "BytesIO.read1", 2),
+            ),
+            (
+                "readinto".to_string(),
+                value::native_function_new("io", "BytesIO.readinto", 2),
             ),
             (
                 "readline".to_string(),
@@ -1162,9 +1177,20 @@ fn io_seek(instance: i64, args: &[i64], length: usize) -> i64 {
         }
     };
     let target = base.saturating_add(offset);
-    if target < 0 {
-        return exc::raise_with_message(VALUE_ERROR, &format!("negative seek position {target}"));
-    }
+    // An absolute position before the start raises, while a position before
+    // the start reached relative to the end clamps to 0 (CPython's
+    // `BytesIO.seek`).
+    let target = if target < 0 {
+        if whence == 0 {
+            return exc::raise_with_message(
+                VALUE_ERROR,
+                &format!("negative seek position {offset}"),
+            );
+        }
+        0
+    } else {
+        target
+    };
     io_set_pos(instance, target as usize);
     ops::int_result(target)
 }
@@ -1555,7 +1581,7 @@ fn bytes_io_method(method: &str, args: &[i64]) -> i64 {
             io_set_pos(instance, pos + written);
             ops::int_result(written as i64)
         }
-        "read" | "readline" => {
+        "read" | "readline" | "read1" => {
             if let Some(error) = io_open_check(instance) {
                 return error;
             }
@@ -1585,6 +1611,37 @@ fn bytes_io_method(method: &str, args: &[i64]) -> i64 {
             let slice = data[pos..end].to_vec();
             io_set_pos(instance, end);
             value::bytes_new(slice)
+        }
+        // `readinto(buffer)`: copy bytes into a writable bytearray and report
+        // how many were stored.
+        "readinto" => {
+            if let Some(error) = io_open_check(instance) {
+                return error;
+            }
+            let Some(buffer) = args.get(1).copied() else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "readinto() missing required argument 'buffer'",
+                );
+            };
+            let Some(capacity) = value::as_bytearray(buffer).map(|bytes| bytes.len()) else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "readinto() argument must be a readable buffer, not '{}'",
+                        value::type_name(buffer)
+                    ),
+                );
+            };
+            let data: Vec<u8> = value::as_bytes(io_data(instance)).unwrap_or(&[]).to_vec();
+            let pos = io_pos(instance).min(data.len());
+            let end = data.len().min(pos.saturating_add(capacity));
+            let count = end - pos;
+            if let Some(target) = value::bytearray_bytes_mut(buffer) {
+                target[..count].copy_from_slice(&data[pos..end]);
+            }
+            io_set_pos(instance, end);
+            ops::int_result(count as i64)
         }
         "readlines" => {
             if let Some(error) = io_open_check(instance) {
@@ -2467,6 +2524,31 @@ fn tw_read_remaining(instance: i64) -> Result<TwRead, i64> {
     if let Some(error) = tw_check_open(instance) {
         return Err(error);
     }
+    // An `io.BytesIO` sink has no OS file state; read and decode through its
+    // native instance methods.
+    if let Some(stream) = tw_buffer(instance).and_then(bytes_io_instance) {
+        let start = value::as_integer(bytes_io_method("tell", &[stream]))
+            .unwrap_or(0)
+            .max(0) as usize;
+        let data = bytes_io_method("read", &[stream]);
+        if exc::pending() {
+            return Err(NONE);
+        }
+        let Some(data) = value::as_bytes(data) else {
+            return Err(exc::raise_with_message(
+                TYPE_ERROR,
+                "BytesIO.read() returned non-bytes",
+            ));
+        };
+        let bytes = data.len();
+        let text = tw_decode(instance, data)?;
+        return Ok(TwRead {
+            text,
+            start,
+            bytes,
+            binary: true,
+        });
+    }
     let Some(file) = tw_file(instance) else {
         return Err(exc::raise_with_message(
             VALUE_ERROR,
@@ -3050,6 +3132,10 @@ fn text_io_wrapper_method(method: &str, args: &[i64]) -> i64 {
                 },
             };
             let Some(file) = tw_file(instance) else {
+                if let Some(stream) = tw_buffer(instance).and_then(bytes_io_instance) {
+                    let arguments = [stream, encode_int(offset), encode_int(whence)];
+                    return bytes_io_method("seek", &arguments);
+                }
                 return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
             };
             match file.seek(offset, whence) {
@@ -3063,6 +3149,9 @@ fn text_io_wrapper_method(method: &str, args: &[i64]) -> i64 {
         "tell" => {
             if let Some(error) = tw_check_open(instance) {
                 return error;
+            }
+            if let Some(stream) = tw_buffer(instance).and_then(bytes_io_instance) {
+                return bytes_io_method("tell", &[stream]);
             }
             match tw_file(instance).map(|file| file.tell()) {
                 Some(Ok(position)) => encode_int(i64::try_from(position).unwrap_or(value::MAX_INT)),
