@@ -392,7 +392,7 @@ pub(crate) static SOCKET_FUNCTIONS: [FunctionSpec; 27] = [
     f("gethostbyaddr", 1, 1, Type::Tuple),
 ];
 
-pub(crate) static SOCKET_CONSTANTS: [ConstantSpec; 101] = [
+pub(crate) static SOCKET_CONSTANTS: [ConstantSpec; 103] = [
     c("AF_UNSPEC", Type::Int),
     c("AF_UNIX", Type::Int),
     c("AF_INET", Type::Int),
@@ -496,6 +496,11 @@ pub(crate) static SOCKET_CONSTANTS: [ConstantSpec; 101] = [
     c("MSG_MORE", Type::Int),
     c("MSG_TRUNC", Type::Int),
     c("SocketType", Type::Any),
+    // `socket.AddressFamily`/`socket.SocketKind`: CPython's IntEnum classes
+    // over the AF_* and SOCK_* constants (anyio imports both by name and reads
+    // their members).
+    c("AddressFamily", Type::Any),
+    c("SocketKind", Type::Any),
     // `socket.has_ipv6`: CPython exposes the build-time IPv6 support flag.
     c("has_ipv6", Type::Bool),
     // `socket._GLOBAL_DEFAULT_TIMEOUT`: the sentinel socket wrappers treat as

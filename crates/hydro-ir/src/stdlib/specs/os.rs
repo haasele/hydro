@@ -265,9 +265,16 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 115] = [
         f("_path_splitroot_ex", 1, 1, Type::Any),
         f("_path_normpath", 1, 1, Type::Any),
         f("forkpty", 0, 0, Type::Tuple),
-        // `walk(top)`: directory entries as a materialised list of
-        // `(path, dirnames, filenames)` triples.
-        f("walk", 1, 2, Type::List),
+        // `walk(top, topdown=True, onerror=None, followlinks=False)`: directory
+        // entries as a materialised list of `(path, dirnames, filenames)`
+        // triples.
+        kw(
+            "walk",
+            1,
+            4,
+            Type::List,
+            &["top", "topdown", "onerror", "followlinks"],
+        ),
         f("set_inheritable", 2, 2, Type::None),
         f("get_inheritable", 1, 1, Type::Bool),
         // `getpgid(pid)`: the process group of another process. CPython

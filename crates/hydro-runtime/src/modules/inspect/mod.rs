@@ -3396,7 +3396,7 @@ fn getframeinfo_impl(args: &[i64]) -> i64 {
     info
 }
 
-fn getmembers_impl(obj: i64, predicate: i64) -> i64 {
+fn getmembers_impl(obj: i64, predicate: i64, static_access: bool) -> i64 {
     let mut names: Vec<String> = Vec::new();
     if let Some(module) = value::as_module(obj) {
         names.extend(
@@ -3477,14 +3477,26 @@ fn getmembers_impl(obj: i64, predicate: i64) -> i64 {
     let mut guard = Roots::new();
     guard.keep(&[result]);
     for name in names {
-        let attribute = match static_attribute(obj, &name) {
-            Some(attribute) => attribute,
+        let known = match static_attribute(obj, &name) {
+            Some(known) => known,
             None => {
                 if exc::pending() {
                     return NONE;
                 }
                 continue;
             }
+        };
+        // `getmembers` reads attributes with ordinary `getattr`, binding
+        // descriptors (an instance method becomes a bound method), while
+        // `getmembers_static` deliberately skips the descriptor protocol.
+        let attribute = if static_access {
+            known
+        } else {
+            let value = methods::getattr(obj, name.as_ptr(), name.len());
+            if exc::pending() {
+                return NONE;
+            }
+            value
         };
         guard.keep(&[attribute]);
         if predicate != NONE {
@@ -4134,8 +4146,8 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         }
         "getfullargspec" => getfullargspec_impl(args[0]),
         "getcallargs" => getcallargs_impl(args, &[]),
-        "getmembers" => getmembers_impl(args[0], args.get(1).copied().unwrap_or(NONE)),
-        "getmembers_static" => getmembers_impl(args[0], args.get(1).copied().unwrap_or(NONE)),
+        "getmembers" => getmembers_impl(args[0], args.get(1).copied().unwrap_or(NONE), false),
+        "getmembers_static" => getmembers_impl(args[0], args.get(1).copied().unwrap_or(NONE), true),
         // 3.14 routes `inspect.get_annotations` through annotationlib; the
         // runtime storage is the same eagerly evaluated `__annotations__`.
         "get_annotations" => crate::modules::annotationlib::call(function, args),

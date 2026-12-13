@@ -2139,7 +2139,16 @@ fn buffered_reader_new(args: &[i64]) -> i64 {
 /// the raw binary stream.
 fn bytes_io_instance(value: i64) -> Option<i64> {
     let class = value::instance_class_value(value)?;
-    (value::class_display_name(class) == Some("BytesIO")).then_some(value)
+    // A user subclass of `io.BytesIO` (`click.testing.BytesIOCopy`) is still a
+    // byte stream: the native methods are inherited and operate on the wrapped
+    // payload, so wrappers must accept it too.
+    if value::class_display_name(class) == Some("BytesIO")
+        || value::is_subclass_of(class, bytes_io_class())
+    {
+        Some(value)
+    } else {
+        None
+    }
 }
 
 /// `io.BufferedWriter(raw, buffer_size=DEFAULT_BUFFER_SIZE)`.
@@ -2796,7 +2805,28 @@ fn tw_write(instance: i64, argument: i64) -> i64 {
             Ok(bytes) => bytes,
             Err(error) => return error,
         };
-        let result = bytes_io_method("write", &[stream, value::bytes_new(bytes)]);
+        let chunk = value::bytes_new(bytes);
+        // A Python subclass of `io.BytesIO` may override `write` (click's
+        // `BytesIOCopy` mirrors every chunk into another stream). Dispatch
+        // through the method table so the override runs; the plain native
+        // BytesIO keeps the direct state write.
+        let overridden = value::instance_class_value(stream)
+            .and_then(|class| value::class_lookup_owner(class, "write"))
+            .is_some_and(|owner| owner != bytes_io_class());
+        let result = if overridden {
+            let roots = heap::root_values(&[stream, chunk]);
+            let written = crate::methods::call(
+                stream,
+                b"write".as_ptr(),
+                "write".len(),
+                1,
+                [chunk].as_ptr(),
+            );
+            heap::release_roots(roots);
+            written
+        } else {
+            bytes_io_method("write", &[stream, chunk])
+        };
         if exc::pending() {
             return result;
         }

@@ -7483,42 +7483,66 @@ fn os_walk(args: &[i64]) -> i64 {
     let Some(root) = args.first().copied().and_then(value::as_path_like) else {
         return exc::raise_with_message(TYPE_ERROR, "walk() argument must be a path string");
     };
+    // `walk(top, topdown=True, onerror=None, followlinks=False)`: the error
+    // callback and symlink policy only affect which directory entries are
+    // visited, so read the flags this runtime can honour.
+    let topdown = args.get(1).copied().map(value::truthy).unwrap_or(true);
+    let followlinks = args.get(3).copied().map(value::truthy).unwrap_or(false);
     let result = value::list_new(Vec::new());
-    fn visit(root: &std::path::Path, result: i64) {
+    fn visit(root: &std::path::Path, result: i64, topdown: bool, followlinks: bool) {
         let mut dirnames = Vec::new();
+        let mut descend = Vec::new();
         let mut filenames = Vec::new();
         if let Ok(entries) = std::fs::read_dir(root) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-                if is_dir {
+                let is_symlink = entry
+                    .file_type()
+                    .map(|kind| kind.is_symlink())
+                    .unwrap_or(false);
+                // `entry.path().is_dir()` follows a symlink, so a directory
+                // link is listed; it is only descended into under
+                // `followlinks`, matching CPython.
+                if entry.path().is_dir() {
+                    if followlinks || !is_symlink {
+                        descend.push(name.clone());
+                    }
                     dirnames.push(name);
                 } else {
                     filenames.push(name);
                 }
             }
         }
-        let path = value::str_alloc(root.to_string_lossy().into_owned());
-        let dirs = value::list_new(
-            dirnames
-                .iter()
-                .map(|name| value::str_alloc(name.clone()))
-                .collect(),
-        );
-        let files = value::list_new(
-            filenames
-                .iter()
-                .map(|name| value::str_alloc(name.clone()))
-                .collect(),
-        );
-        let triple = value::tuple_new(vec![path, dirs, files]);
-        crate::core::container::list_append(result, triple);
-        let children: Vec<_> = dirnames.into_iter().collect();
-        for child in children {
-            visit(&root.join(child), result);
+        let emit = |result: i64| {
+            let path = value::str_alloc(root.to_string_lossy().into_owned());
+            let dirs = value::list_new(
+                dirnames
+                    .iter()
+                    .map(|name| value::str_alloc(name.clone()))
+                    .collect(),
+            );
+            let files = value::list_new(
+                filenames
+                    .iter()
+                    .map(|name| value::str_alloc(name.clone()))
+                    .collect(),
+            );
+            let triple = value::tuple_new(vec![path, dirs, files]);
+            crate::core::container::list_append(result, triple);
+        };
+        if topdown {
+            emit(result);
+            for child in &descend {
+                visit(&root.join(child), result, topdown, followlinks);
+            }
+        } else {
+            for child in &descend {
+                visit(&root.join(child), result, topdown, followlinks);
+            }
+            emit(result);
         }
     }
-    visit(std::path::Path::new(root), result);
+    visit(std::path::Path::new(root), result, topdown, followlinks);
     result
 }
 

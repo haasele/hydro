@@ -639,16 +639,6 @@ pub(crate) fn defining_class() -> i64 {
 /// the C3 linearization, follows the full MRO so diamond hierarchies reach the
 /// shared ancestor exactly once.
 fn super_init(obj: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
-    // Native exception instances carry their `__init__` in the exception core,
-    // not in the frozen class namespace, so `class_lookup_after` would stop at
-    // `object.__init__` and reject the arguments. BaseException.__init__
-    // accepts any positional arguments (it stores them as `self.args`).
-    if value::exception_data(obj).is_some() {
-        if !keywords.is_empty() {
-            return type_error("BaseException.__init__() takes no keyword arguments".to_string());
-        }
-        return crate::exc::exception_method_call(obj, "__init__", args).unwrap_or(NONE);
-    }
     let class_receiver = value::as_class(obj).is_some();
     let class = match value::instance_class_value(obj) {
         Some(class) => class,
@@ -669,6 +659,38 @@ fn super_init(obj: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
         defining if defining != NONE && value::class_mro(class).contains(&defining) => defining,
         _ => class,
     };
+    // A user exception subclass may define its own `__init__` chain:
+    // `class D(B): def __init__: super().__init__(...)` must reach
+    // `B.__init__`, not jump straight to `BaseException.__init__`. Only these
+    // receivers take the MRO-first path; an ordinary object keeps calling
+    // whatever initializer the linearization provides (a native `__init__`
+    // such as `io.BytesIO.__init__` included).
+    if value::exception_data(obj).is_some() {
+        let user_initializer =
+            value::class_lookup_after_owner(class, start, "__init__").filter(|(_, entry)| {
+                match entry {
+                    value::ClassEntry::Method(_, function) => value::as_function(*function)
+                        .is_some_and(|func| {
+                            !matches!(&func.body, value::FunctionBody::Native { .. })
+                        }),
+                    value::ClassEntry::Attr(item) => {
+                        value::as_function(*item).is_some_and(|func| {
+                            !matches!(&func.body, value::FunctionBody::Native { .. })
+                        }) && !value::is_object_init(*item)
+                    }
+                }
+            });
+        if let Some((owner, entry)) = user_initializer {
+            let _defining_guard = DefiningClassGuard::enter(owner);
+            return call_bound_entry(obj, class, entry, "__init__", args, keywords);
+        }
+        // No user initializer: the native `BaseException.__init__`, which
+        // accepts any positional arguments (it stores them as `self.args`).
+        if !keywords.is_empty() {
+            return type_error("BaseException.__init__() takes no keyword arguments".to_string());
+        }
+        return crate::exc::exception_method_call(obj, "__init__", args).unwrap_or(NONE);
+    }
     let Some((owner, entry)) = value::class_lookup_after_owner(class, start, "__init__") else {
         return NONE;
     };
@@ -7266,7 +7288,15 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
                 .store(value::truthy(new_value), Ordering::Release);
             return NONE;
         }
-        return attribute_error(obj, attr);
+        if matches!(attr, "name" | "ident") {
+            return attribute_error(obj, attr);
+        }
+        // Any other assignment lands in the thread object's dynamic attribute
+        // table, matching CPython's `Thread.__dict__`
+        // (`multiprocessing.dummy` stores its child registry on
+        // `current_thread()`).
+        thread.set_attr(attr.to_string(), new_value);
+        return NONE;
     }
     if let Some(class) = value::instance_class_value(obj) {
         // `__class__` is a data descriptor on every object: assignment rebinds
@@ -7690,6 +7720,13 @@ pub(crate) fn delete_attr(obj: i64, name: *const u8, name_len: usize) -> i64 {
 
 /// The default `del obj.name` deletion (see [`delete_attr`]).
 fn delete_attr_named(obj: i64, attr: &str) -> i64 {
+    // A thread object keeps a dynamic attribute table (`Thread.__dict__`).
+    if let Some(thread) = value::as_thread(obj) {
+        if thread.del_attr(attr) {
+            return NONE;
+        }
+        return attribute_error(obj, attr);
+    }
     // Deleting an attribute of a namespace-backed source module drops the
     // binding from the runtime global store, the live `globals()` view and the
     // namespace pairs, exactly like deleting from a module's `__dict__`.
@@ -7915,6 +7952,19 @@ fn path_attr(obj: i64, attr: &str) -> i64 {
         }
         "parent" => value::path_new(path_parent(&path)),
         "path" => value::str_alloc(path),
+        // `PurePath.anchor`: the drive plus root (`/` on POSIX, `//` only for
+        // exactly two leading slashes), empty for a relative path.
+        "anchor" => value::str_alloc(path_anchor(&path)),
+        // `PurePath.drive` is empty on POSIX; `PurePath.root` is `/` for an
+        // absolute path and empty otherwise.
+        "drive" => value::str_alloc(String::new()),
+        "root" => value::str_alloc(path_anchor(&path)),
+        // `PurePath.parts`: the anchor (if any) followed by the non-empty,
+        // non-`.` components, as a tuple.
+        "parts" => {
+            let parts = path_parts(&path);
+            value::tuple_new(parts.into_iter().map(value::str_alloc).collect())
+        }
         // CPython exposes the path methods as bound method attributes. The
         // direct `receiver.method()` call path answers these already, but
         // source evaluated by the runtime compiler (dynamically imported
@@ -7922,7 +7972,7 @@ fn path_attr(obj: i64, attr: &str) -> i64 {
         "exists" | "is_file" | "is_dir" | "joinpath" | "as_posix" | "as_uri" | "__fspath__"
         | "absolute" | "resolve" | "stat" | "relative_to" | "rglob" | "glob" | "touch"
         | "read_text" | "write_text" | "read_bytes" | "write_bytes" | "open" | "mkdir"
-        | "iterdir" => value::bound_method_new(obj, attr.to_string()),
+        | "iterdir" | "is_absolute" => value::bound_method_new(obj, attr.to_string()),
         _ => attribute_error(obj, attr),
     }
 }
@@ -8077,7 +8127,11 @@ fn thread_attr(obj: i64, attr: &str) -> i64 {
         // stored (`False` by default, inherited from the creating thread when
         // the constructor receives no explicit value).
         "daemon" => value::bool_value(thread.daemon.load(Ordering::Acquire)),
-        _ => attribute_error(obj, attr),
+        // Dynamic attributes stored on the thread object (`Thread.__dict__`).
+        _ => match thread.attr(attr) {
+            Some(value) => value,
+            None => attribute_error(obj, attr),
+        },
     }
 }
 
@@ -15978,6 +16032,12 @@ fn path_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             };
             value::bool_value(result)
         }
+        "is_absolute" => {
+            if let Some(err) = check_arity("Path", method, args.len(), 0, 0) {
+                return err;
+            }
+            value::bool_value(std::path::Path::new(&path).is_absolute())
+        }
         "name" | "stem" | "suffix" => {
             if let Some(err) = check_arity("Path", method, args.len(), 0, 0) {
                 return err;
@@ -16449,6 +16509,35 @@ fn path_stem(name: &str) -> String {
         Some(index) if index > 0 && index < name.len() - 1 => name[..index].to_string(),
         _ => name.to_string(),
     }
+}
+
+/// `PurePath.anchor` on a POSIX host: exactly two leading slashes are the
+/// implementation-defined `//` root, three or more collapse to `/`, and a
+/// relative path has no anchor.
+fn path_anchor(path: &str) -> String {
+    if path.starts_with("//") && !path.starts_with("///") {
+        "//".to_string()
+    } else if path.starts_with('/') {
+        "/".to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// `PurePath.parts` on a POSIX host: the anchor (when present) followed by the
+/// non-empty, non-`.` components.
+fn path_parts(path: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let anchor = path_anchor(path);
+    if !anchor.is_empty() {
+        parts.push(anchor);
+    }
+    for component in path.split('/') {
+        if !component.is_empty() && component != "." {
+            parts.push(component.to_string());
+        }
+    }
+    parts
 }
 
 /// `PurePath.parent`: the path without its last component. The current

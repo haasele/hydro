@@ -1181,6 +1181,10 @@ pub(crate) struct ThreadState {
     pub(crate) daemon: AtomicBool,
     /// Set by the child just before it leaves the runtime.
     pub(crate) finished: Arc<AtomicBool>,
+    /// Arbitrary attributes assigned to the thread object (`t._children = ...`),
+    /// like CPython's `Thread.__dict__`. `multiprocessing.dummy` installs its
+    /// child registry on `current_thread()`.
+    pub(crate) attrs: Mutex<Vec<(String, i64)>>,
 }
 
 impl ThreadState {
@@ -1194,7 +1198,53 @@ impl ThreadState {
             joined: AtomicBool::new(false),
             daemon: AtomicBool::new(daemon),
             finished: Arc::new(AtomicBool::new(false)),
+            attrs: Mutex::new(Vec::new()),
         }
+    }
+
+    /// A stored dynamic attribute, newest assignment first.
+    pub(crate) fn attr(&self, name: &str) -> Option<i64> {
+        self.attrs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .rev()
+            .find(|(existing, _)| existing == name)
+            .map(|(_, value)| *value)
+    }
+
+    /// Stores a dynamic attribute, replacing an earlier binding of the name.
+    pub(crate) fn set_attr(&self, name: String, value: i64) {
+        let mut attrs = self
+            .attrs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(slot) = attrs.iter_mut().find(|(existing, _)| existing == &name) {
+            slot.1 = value;
+        } else {
+            attrs.push((name, value));
+        }
+    }
+
+    /// Removes a dynamic attribute; returns whether it was present.
+    pub(crate) fn del_attr(&self, name: &str) -> bool {
+        let mut attrs = self
+            .attrs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = attrs.len();
+        attrs.retain(|(existing, _)| existing != name);
+        attrs.len() != before
+    }
+
+    /// Snapshot of the dynamic attribute values, for the collector to trace.
+    pub(crate) fn attr_values(&self) -> Vec<i64> {
+        self.attrs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|(_, value)| *value)
+            .collect()
     }
 }
 
@@ -12885,10 +12935,17 @@ pub(crate) fn function_delattr(function: i64, name: &str) -> bool {
     let Some(func) = as_function(function) else {
         return false;
     };
-    let dictionary = func.metadata.lock().dict;
-    if dictionary == NONE {
+    // A generated non-closure function stores its attributes in the shared
+    // per-entry dictionary (so they survive re-evaluating the function
+    // reference), exactly where `function_setattr` writes them. Prefer that
+    // dictionary, then fall back to the per-object metadata dictionary.
+    let dictionary = shared_function_attr_dict_existing(function).or_else(|| {
+        let dictionary = func.metadata.lock().dict;
+        (dictionary != NONE).then_some(dictionary)
+    });
+    let Some(dictionary) = dictionary else {
         return false;
-    }
+    };
     let key = str_alloc(name.to_string());
     let roots = crate::heap::root_values(&[key]);
     let removed = dict_pairs_mut(dictionary)

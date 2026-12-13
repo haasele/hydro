@@ -2620,6 +2620,19 @@ pub struct Lowerer<'a> {
     /// `try` whose handlers catch `ImportError`; see
     /// [`OptionalImport`].
     collecting_optional_try: bool,
+    /// Whether the imports currently being collected sit in a handler of a
+    /// `try` whose handlers catch `ImportError`. A handler is a fallback path:
+    /// when the guarded `try` body's import is guaranteed (infallible), the
+    /// handler never runs and its runtime imports must not clear the static
+    /// binding the body established.
+    collecting_optional_handler: bool,
+    /// Whether the imports currently being collected sit in the guarded body
+    /// of an `ImportError` `try` (not its handlers).
+    collecting_optional_body: bool,
+    /// Module-level bindings the guarded body established statically (its
+    /// infallible imports). A handler is dead in that case, so its imports
+    /// must not replace these; see [`Self::collecting_optional_handler`].
+    try_body_static_bindings: HashSet<String>,
     /// Binding names established by module-level imports. A nested import
     /// never replaces one of these, so top-level imports keep precedence.
     top_level_imports: HashSet<String>,
@@ -3355,6 +3368,9 @@ impl<'a> Lowerer<'a> {
             optional_imports: HashMap::new(),
             pending_extension_loads: Vec::new(),
             collecting_optional_try: false,
+            collecting_optional_handler: false,
+            collecting_optional_body: false,
+            try_body_static_bindings: HashSet::new(),
             top_level_imports: HashSet::new(),
             deferred_modules: HashSet::new(),
             conditional_members: HashSet::new(),
@@ -6345,21 +6361,36 @@ impl<'a> Lowerer<'a> {
                     // so they keep the ordinary deferred rules.
                     let optional = try_handlers_catch_import_error(&s.handlers);
                     let saved = self.collecting_optional_try;
+                    let saved_handler = self.collecting_optional_handler;
+                    let saved_body = self.collecting_optional_body;
+                    // Keep the enclosing guarded body's guaranteed bindings:
+                    // everything inside its handlers is dead if the body's
+                    // imports could not fail, including nested `try` blocks.
+                    let saved_static = self.try_body_static_bindings.clone();
                     if optional {
                         self.collecting_optional_try = true;
+                        self.collecting_optional_body = true;
                     }
                     self.collect_nested_imports(&s.body, false, scope);
+                    self.collecting_optional_body = false;
                     for handler in &s.handlers {
                         let ast::ExceptHandler::ExceptHandler(handler) = handler;
                         // A handler is itself a fallback path: a name it binds
                         // may be unavailable and the `ImportError` propagates,
-                        // so its imports are runtime imports too.
+                        // so its imports are runtime imports too. But the
+                        // handler only runs when the guarded body's import
+                        // failed, so it must not clear (or, for an infallible
+                        // body import, replace) a binding the body established.
                         if optional {
                             self.collecting_optional_try = true;
+                            self.collecting_optional_handler = true;
                         }
                         self.collect_nested_imports(&handler.body, false, scope);
                     }
                     self.collecting_optional_try = saved;
+                    self.collecting_optional_handler = saved_handler;
+                    self.collecting_optional_body = saved_body;
+                    self.try_body_static_bindings = saved_static;
                     self.collect_nested_imports(&s.orelse, false, scope);
                     self.collect_nested_imports(&s.finalbody, false, scope);
                 }
@@ -6503,6 +6534,11 @@ impl<'a> Lowerer<'a> {
     fn claim_import_binding(&mut self, binding: &str, nested: bool) -> bool {
         if nested {
             return !self.top_level_imports.contains(binding);
+        }
+        // An infallible import in the guarded body proves its handler can
+        // never run, so record the binding for the handler-collection guard.
+        if self.collecting_optional_body {
+            self.try_body_static_bindings.insert(binding.to_string());
         }
         self.top_level_imports.insert(binding.to_string());
         // A new module-level import statement supersedes an earlier runtime
@@ -6700,7 +6736,14 @@ impl<'a> Lowerer<'a> {
         // as hypothesis` — still has to bind it.
         // A static binding of the same name (an earlier import) cannot stand:
         // the handler may replace the name when this import fails.
-        self.forget_module_binding(binding);
+        // Inside a handler, though, this statement only runs when the guarded
+        // body failed. An infallible body import means the handler is dead, so
+        // its runtime import must not clear the static binding the body bound
+        // (`try: from warnings import deprecated` / `except ImportError: try:
+        // from typing_extensions import deprecated ...`).
+        if !self.collecting_optional_handler {
+            self.forget_module_binding(binding);
+        }
         self.global_names.insert(binding.to_string());
         // The name lives in the runtime global table on both paths: the
         // successful import publishes it, and the handler's fallback
@@ -6756,6 +6799,13 @@ impl<'a> Lowerer<'a> {
     /// in a module-level `try` body guarded by an `ImportError` handler.
     fn optional_import_site(&self, scope: ImportScope) -> bool {
         self.collecting_optional_try && scope == ImportScope::Module
+    }
+
+    /// Whether a handler import of `binding` is dead: the guarded body bound
+    /// the name with an infallible import, so its `ImportError` handler can
+    /// never run.
+    fn handler_import_is_dead(&self, binding: &str) -> bool {
+        self.collecting_optional_handler && self.try_body_static_bindings.contains(binding)
     }
 
     /// Whether the import of `module` (`import x [as y]`) cannot fail at
@@ -6850,6 +6900,9 @@ impl<'a> Lowerer<'a> {
             Some(name) => name.as_str(),
             None => imported.split('.').next().unwrap_or(imported),
         };
+        if self.handler_import_is_dead(binding) {
+            return;
+        }
         if self.optional_import_site(scope) && !self.module_import_is_infallible(imported) {
             // `import x [as y]` inside `try: ... except ImportError:`: bind the
             // module at runtime. An extension resolves through its shared
@@ -7029,6 +7082,9 @@ impl<'a> Lowerer<'a> {
                     Some(name) => name.as_str(),
                     None => member,
                 };
+                if self.handler_import_is_dead(binding) {
+                    continue;
+                }
                 if !self.claim_import_binding_or_shadow(
                     (statement, binding),
                     "__main__",
@@ -7067,6 +7123,9 @@ impl<'a> Lowerer<'a> {
                     Some(name) => name.as_str(),
                     None => member,
                 };
+                if self.handler_import_is_dead(binding) {
+                    continue;
+                }
                 if nested {
                     // A native function or constant imported inside a function
                     // must still be collected when a module-level `import`
@@ -7178,6 +7237,9 @@ impl<'a> Lowerer<'a> {
                     Some(name) => name.as_str(),
                     None => member,
                 };
+                if self.handler_import_is_dead(binding) {
+                    continue;
+                }
                 if !self.claim_import_binding_or_shadow(
                     (statement, binding),
                     imported,
@@ -7297,6 +7359,19 @@ impl<'a> Lowerer<'a> {
                         .and_then(|module| module.extension_stars.first())
                         .cloned()
                 };
+                if std::env::var_os("HYDRO_DEBUG_IMPORT").is_some() {
+                    eprintln!(
+                        "DBG import-from current={} imported={} member={} self_pkg={} base={:?} export={:?} modgetattr={:?} dynglobals={:?}",
+                        self.dunder_name,
+                        imported,
+                        member,
+                        self_package,
+                        base.as_ref().map(|m| m.name.as_str()),
+                        export,
+                        base.as_ref().map(|m| m.module_getattr),
+                        base.as_ref().map(|m| m.dynamic_globals),
+                    );
+                }
                 match export {
                     Some(UserExport::Function(id)) => {
                         self.imported_user_functions.insert(binding.to_string(), id);
@@ -7635,6 +7710,9 @@ impl<'a> Lowerer<'a> {
                 Some(name) => name.as_str(),
                 None => member,
             };
+            if self.handler_import_is_dead(binding) {
+                continue;
+            }
             let submodule = format!("{imported}.{member}");
             // `from pkg import ext` names a compiled extension submodule: the
             // binding is the module itself, resolved through its shared object.

@@ -1256,6 +1256,11 @@ pub(crate) fn bytes_build(argc: usize, argv: *const i64) -> i64 {
             Err(message) => exc::raise_with_message(exc::VALUE_ERROR, message),
         };
     }
+    // `bytes(path)` is `PurePath.__bytes__`, which returns
+    // `os.fsencode(self)`; Hydro stores POSIX path text as UTF-8.
+    if let Some(path) = value::as_path(args[0]) {
+        return value::bytes_new(path.path().as_bytes().to_vec());
+    }
     if let Some(count) = value::as_integer(args[0]) {
         if count < 0 {
             return exc::raise_with_message(VALUE_ERROR, "negative count");
@@ -6215,6 +6220,12 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
             if !value::function_signature(init).is_empty() && value::function_full_entry(init) != 0
             {
                 let args = call_args.to_vec();
+                // Record the class whose body owns this initializer so a
+                // zero-argument `super()` inside it starts after that class.
+                // Without it, a subclass's `super().__init__(...)` skips the
+                // user base initializer and lands on `BaseException.__init__`.
+                let _defining_guard = value::class_lookup_owner(class, "__init__")
+                    .map(methods::DefiningClassGuard::enter);
                 let _ =
                     methods::call_user_method(instance, class, kind, init, "__init__", &args, &[]);
                 return if exc::pending() { NONE } else { instance };

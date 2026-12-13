@@ -5124,6 +5124,12 @@ unsafe fn trace(addr: usize) {
                     for &arg in &thread.args {
                         mark_value(arg);
                     }
+                    // Snapshot the dynamic attribute values and release the
+                    // mutex before marking: a self-referential attribute would
+                    // otherwise re-enter this trace with the lock held.
+                    for value in thread.attr_values() {
+                        mark_value(value);
+                    }
                 }
                 ObjDataRef::Process(process) => {
                     mark_value(process.target);
