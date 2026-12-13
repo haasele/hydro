@@ -80,7 +80,6 @@ const CLASSES: &[&str] = &[
     "AsyncGeneratorType",
     // Python-2 compatibility alias kept for `six`'s guarded import path.
     "ClassType",
-    "CoroutineType",
     "EllipsisType",
     "GetSetDescriptorType",
     "LambdaType",
@@ -99,6 +98,9 @@ const CLASSES: &[&str] = &[
 const DESCRIPTOR_PREDICATES: &[&str] = &[
     "BuiltinFunctionType",
     "BuiltinMethodType",
+    // The type object's own `__name__`, which `isinstance` sees when the
+    // module attribute was read as a value.
+    "builtin_function_or_method",
     "ClassMethodDescriptorType",
     "MethodDescriptorType",
     "MethodWrapperType",
@@ -146,6 +148,11 @@ pub(crate) fn constant(name: &str) -> i64 {
         "GenericAlias" => crate::modules::typing::generic_alias_class_value(),
         "EllipsisType" => value::type_class(crate::modules::builtins::constant("Ellipsis")),
         "NotImplementedType" => value::type_class(value::NOT_IMPLEMENTED),
+        // `types.CoroutineType` is the type of a coroutine object, whose
+        // CPython `__name__` is `coroutine` (not the module attribute name),
+        // so it is the cached fiber class `type(coro)` reports rather than a
+        // tag-only `CLASSES` placeholder.
+        "CoroutineType" => value::native_class("coroutine"),
         _ if DESCRIPTOR_PREDICATES.contains(&name) => descriptor_predicate(name),
         _ if CLASSES.contains(&name) => value::class_new(name.to_string(), NONE, Vec::new()),
         _ => exc::raise_with_message(
@@ -2377,8 +2384,12 @@ pub(crate) fn dynamic_class_attribute_method(function: &str, args: &[i64]) -> Op
 /// object in CPython, so both spellings share one cache entry.
 fn descriptor_predicate(name: &str) -> i64 {
     let (key, canonical) = match name {
-        "BuiltinFunctionType" => ("types.BuiltinMethodType.predicate", "BuiltinMethodType"),
-        "BuiltinMethodType" => ("types.BuiltinMethodType.predicate", "BuiltinMethodType"),
+        // `types.BuiltinFunctionType is types.BuiltinMethodType`, and the
+        // shared type object's `__name__` is `builtin_function_or_method`.
+        "BuiltinFunctionType" | "BuiltinMethodType" | "builtin_function_or_method" => (
+            "types.BuiltinMethodType.predicate",
+            "builtin_function_or_method",
+        ),
         "ClassMethodDescriptorType" => (
             "types.ClassMethodDescriptorType.predicate",
             "ClassMethodDescriptorType",
@@ -2496,16 +2507,18 @@ fn descriptor_type_matches(value_arg: i64, name: &str) -> bool {
     match name {
         "MethodDescriptorType" => value_bound_category(value_arg)
             == Some(BoundCategory::MethodDescriptor),
-        "BuiltinMethodType" | "BuiltinFunctionType" => match value_bound_category(value_arg) {
-            Some(BoundCategory::BuiltinMethod) => true,
-            None => value::as_function(value_arg).is_some_and(|function| {
-                matches!(
-                    &function.body,
-                    value::FunctionBody::Native { .. } | value::FunctionBody::Builtin(_)
-                )
-            }),
-            Some(_) => false,
-        },
+        "BuiltinMethodType" | "BuiltinFunctionType" | "builtin_function_or_method" => {
+            match value_bound_category(value_arg) {
+                Some(BoundCategory::BuiltinMethod) => true,
+                None => value::as_function(value_arg).is_some_and(|function| {
+                    matches!(
+                        &function.body,
+                        value::FunctionBody::Native { .. } | value::FunctionBody::Builtin(_)
+                    )
+                }),
+                Some(_) => false,
+            }
+        }
         "MethodWrapperType" => {
             value_bound_category(value_arg) == Some(BoundCategory::MethodWrapper)
         }

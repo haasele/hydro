@@ -2419,6 +2419,7 @@ pub(crate) fn ordereddict_class() -> i64 {
         ("__contains__", 2),
         ("__eq__", 2),
         ("__repr__", 1),
+        ("__str__", 1),
         ("get", 3),
         ("keys", 1),
         ("values", 1),
@@ -2442,6 +2443,7 @@ pub(crate) fn ordereddict_class() -> i64 {
             "__contains__" => "OrderedDict.__contains__",
             "__eq__" => "OrderedDict.__eq__",
             "__repr__" => "OrderedDict.__repr__",
+            "__str__" => "OrderedDict.__str__",
             "get" => "OrderedDict.get",
             "keys" => "OrderedDict.keys",
             "values" => "OrderedDict.values",
@@ -2491,7 +2493,7 @@ pub(crate) fn ordereddict_class() -> i64 {
                     },
                 );
             }
-            "__repr__" => {
+            "__repr__" | "__str__" => {
                 repr_attr_signature(function, ordereddict_repr_entry as *const () as usize)
             }
             "popitem" => {
@@ -3082,7 +3084,7 @@ fn ordereddict_method(name: &str, args: &[i64]) -> i64 {
             }
             value::NOT_IMPLEMENTED
         }
-        "__repr__" => {
+        "__repr__" | "__str__" => {
             let Ok((obj, data)) = ordereddict_receiver(name, args) else {
                 return crate::exc::pending_value();
             };
@@ -3675,7 +3677,26 @@ fn counter_arith(obj: i64, other: i64, op: char) -> i64 {
         }
     }
     for &(key, count) in &right {
-        if op == '&' || op == '|' {
+        if op == '&' {
+            continue;
+        }
+        // `Counter.__or__` keeps keys that only appear in `other`, with their
+        // positive counts (the union of both multisets).
+        if op == '|' {
+            if container::dict_find(&left, key).is_none() {
+                match counter_positive(count) {
+                    None => {
+                        heap::release_roots(mark);
+                        return NONE;
+                    }
+                    Some(true) => counter_insert(result, key, count),
+                    Some(false) => {}
+                }
+            }
+            if exc::pending() {
+                heap::release_roots(mark);
+                return NONE;
+            }
             continue;
         }
         if container::dict_find(&left, key).is_some() {
@@ -6172,11 +6193,14 @@ fn chainmap_has(map: i64, key: i64) -> bool {
     value::mapping_pairs(map).is_some_and(|pairs| container::dict_find(pairs, key).is_some())
 }
 
-/// Unique keys in chain order (first map first), CPython's `ChainMap.__iter__`
-/// order.
+/// Unique keys in CPython's `ChainMap.__iter__` order.
+///
+/// The reference implementation iterates the maps in reverse (`for mapping in
+/// reversed(self.maps)`) so lookups still prefer the first map while the key
+/// order starts with the last map's keys.
 fn chainmap_keys(obj: i64) -> Vec<i64> {
     let mut keys: Vec<i64> = Vec::new();
-    for map in chainmap_maps(obj) {
+    for map in chainmap_maps(obj).into_iter().rev() {
         if let Some(pairs) = value::mapping_pairs(map) {
             for (key, _) in pairs {
                 if !keys

@@ -760,6 +760,13 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
     if stdlib::module(&nested).is_some() {
         return registry_lookup(&nested).unwrap_or_else(|| value::module_value(nested));
     }
+    // A native spec may name a member that Hydro also vendors as executable
+    // source (`html.entities` values). When the linked unit bound the name,
+    // the compiled global wins over the spec placeholder; genuine native
+    // modules have no such binding and fall through unchanged.
+    if let Some(value) = globals::lookup(module, name) {
+        return value;
+    }
     if let Some(spec) = stdlib::function(module, name) {
         let module_name = stdlib::module(module).map(|m| m.name).unwrap_or("<module>");
         return value::native_function_cached(module_name, spec.name, spec.max_args);

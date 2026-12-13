@@ -938,17 +938,34 @@ fn encode_entry(args: &[i64], codec: Codec, function: &str) -> i64 {
         Ok(mode) => mode,
         Err(error) => return error,
     };
+    let length = ops::int_result(value::str_codes(text).count() as i64);
+    // `rot-13` is the one text transform: it maps `str` to `str` (never to
+    // bytes), so the stateless entry returns its payload unchanged as text.
+    if codec == Codec::Rot13 {
+        return value::tuple_new(vec![value::str_alloc(rot13_text(text)), length]);
+    }
     let bytes = match encode_codes(codec, text, &mode) {
         Ok(bytes) => bytes,
         Err(error) => return error,
     };
-    let length = ops::int_result(value::str_codes(text).count() as i64);
     value::tuple_new(vec![value::bytes_new(bytes), length])
 }
 
 /// Shared stateless decoder entry: `(data, errors='strict'[, final])` ->
 /// `(text, consumed)`.
 fn decode_entry(args: &[i64], codec: Codec, function: &str) -> i64 {
+    // `rot-13` decodes `str` to `str` (it is its own inverse). The `errors`
+    // argument is not consulted for this text transform.
+    if codec == Codec::Rot13 {
+        let Some(text) = value::as_str(args[0]) else {
+            return type_error(&format!(
+                "{function}() argument 1 must be str, not {}",
+                value::type_name(args[0])
+            ));
+        };
+        let length = ops::int_result(value::str_codes(text).count() as i64);
+        return value::tuple_new(vec![value::str_alloc(rot13_text(text)), length]);
+    }
     // CPython's `unicode_escape`/`raw_unicode_escape` decoders accept a `str`
     // as well as bytes-like input: the code points are processed exactly like
     // the UTF-8 bytes of that string (`codecs.decode("é\\n",
@@ -2492,6 +2509,20 @@ fn rot13_bytes(text: &str) -> Vec<u8> {
     text.as_bytes()
         .iter()
         .map(|byte| rot13_byte(*byte))
+        .collect()
+}
+
+/// Rotates the ASCII letters of `text`, leaving every other character
+/// (including non-ASCII code points) unchanged. `rot-13` is its own inverse.
+fn rot13_text(text: &str) -> String {
+    text.chars()
+        .map(|character| {
+            if character.is_ascii() {
+                rot13_byte(character as u8) as char
+            } else {
+                character
+            }
+        })
         .collect()
 }
 
