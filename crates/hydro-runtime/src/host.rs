@@ -108,6 +108,11 @@ pub fn not_implemented() -> i64 {
     value::NOT_IMPLEMENTED
 }
 
+/// `Ellipsis` as a tagged value (`Const::Ellipsis`).
+pub fn ellipsis() -> i64 {
+    value::ELLIPSIS
+}
+
 /// `None` as a tagged value, for interpreter-internal initialisation.
 pub fn none() -> i64 {
     value::NONE

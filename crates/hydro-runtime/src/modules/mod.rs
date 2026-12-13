@@ -2770,9 +2770,12 @@ mod tests {
         assert_eq!(call("asyncio", "run", &[int(7)]), int(7));
         assert!(!exc::pending());
 
-        // `gather(iterable)` materialises the elements in order.
+        // `gather(iterable)` materialises the elements in order. It returns
+        // CPython's awaitable future, so the result is unwrapped by awaiting.
         let values = value::list_new(vec![int(1), int(2), int(3)]);
         let gathered = call("asyncio", "gather", &[values]);
+        assert!(!exc::pending());
+        let gathered = crate::fiber::await_value(gathered);
         assert!(!exc::pending());
         assert_eq!(
             value::as_list(gathered).expect("list").to_vec(),

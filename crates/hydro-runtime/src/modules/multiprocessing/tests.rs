@@ -31,6 +31,41 @@ fn exception_classes_are_exported_under_process_error() {
     assert_eq!(get("_multiprocessing", "ProcessError"), process_error);
 }
 
+#[test]
+fn process_exposes_start_join_and_is_alive() {
+    exc::init();
+    let target = value::builtin_function_new(hydro_ir::Builtin::Print);
+    let process = call("multiprocessing", "Process", &[target]);
+    assert!(!exc::pending(), "Process(): {}", message());
+    assert_eq!(value::type_name(process), "Process");
+    // A dynamically typed receiver reads these through the attribute getter,
+    // so the method surface must be bound there.
+    for name in ["start", "join", "is_alive"] {
+        let bound = attribute(process, name);
+        assert!(!exc::pending(), "{name}: {}", message());
+        assert!(
+            value::as_function(bound).is_some(),
+            "{name} must be a bound method"
+        );
+    }
+    // Data attributes still answer directly.
+    assert_eq!(attribute(process, "daemon"), value::FALSE);
+    assert!(!exc::pending());
+
+    // `Queue` exposes its transfer methods through the same getter.
+    let queue = call("multiprocessing", "Queue", &[]);
+    assert!(!exc::pending(), "Queue(): {}", message());
+    for name in ["put", "put_nowait", "get", "get_nowait"] {
+        let bound = attribute(queue, name);
+        assert!(!exc::pending(), "Queue.{name}: {}", message());
+        assert!(
+            value::as_function(bound).is_some(),
+            "Queue.{name} must be a bound method"
+        );
+    }
+    exc::init();
+}
+
 #[cfg(unix)]
 #[test]
 fn bad_descriptor_reports_oserror() {

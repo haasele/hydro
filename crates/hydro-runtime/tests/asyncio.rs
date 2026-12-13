@@ -410,6 +410,7 @@ extern "C" fn task_group_body_error_root(argv: *const i64) -> i64 {
     module("asyncio", "sleep", &[hydro_float_new(0.0)]);
     let error = make_exception(0, "body");
     let exit = method(group, "__aexit__", &[hydro_none(), error, hydro_none()]);
+    let exit = hydro_await(exit);
     if hydro_truthy(exit) == 0 {
         // `async with` re-raises the body exception when `__aexit__` is falsy.
         hydro_raise_value(error);
@@ -431,6 +432,36 @@ extern "C" fn current_task_root(_argv: *const i64) -> i64 {
         hydro_int(1)
     } else {
         hydro_int(0)
+    }
+}
+
+/// `await asyncio.gather(coro(1), coro(2))`, yielding the result list.
+extern "C" fn gather_root(_argv: *const i64) -> i64 {
+    let first = coro(sleep_then_return, &[hydro_float_new(0.001), hydro_int(1)]);
+    let second = coro(sleep_then_return, &[hydro_float_new(0.002), hydro_int(2)]);
+    let combined = module("asyncio", "gather", &[first, second]);
+    hydro_await(combined)
+}
+
+extern "C" fn task_group_getattr_root(_argv: *const i64) -> i64 {
+    let class = module_get("asyncio", "TaskGroup");
+    let group = hydro_call(class, 0, std::ptr::null());
+    // `async with` resolves the protocol through generic attribute lookup.
+    let enter = hydro_getattr(group, b"__aenter__".as_ptr(), "__aenter__".len());
+    if hydro_exc_pending() != 0 {
+        return hydro_none();
+    }
+    let entered = hydro_await(hydro_call(enter, 0, std::ptr::null()));
+    let exit = hydro_getattr(group, b"__aexit__".as_ptr(), "__aexit__".len());
+    if hydro_exc_pending() != 0 {
+        return hydro_none();
+    }
+    let args = [hydro_none(), hydro_none(), hydro_none()];
+    let _ = hydro_await(hydro_call(exit, 3, args.as_ptr()));
+    if entered == group {
+        hydro_true()
+    } else {
+        hydro_false()
     }
 }
 
@@ -466,28 +497,28 @@ fn task_group_factory_is_callable_directly_and_as_a_value() {
     let _rt = RuntimeTest::new();
     let first = module("asyncio", "TaskGroup", &[]);
     assert_eq!(hydro_exc_pending(), 0);
-    assert_eq!(method(first, "__aenter__", &[]), first);
-    assert_eq!(
-        method(
-            first,
-            "__aexit__",
-            &[hydro_none(), hydro_none(), hydro_none()]
-        ),
-        hydro_false()
-    );
+    // `async with` awaits both protocol methods, so their results are
+    // resolved awaitables yielding the group and the suppression flag.
+    let entered = hydro_await(method(first, "__aenter__", &[]));
+    assert_eq!(entered, first);
+    let exited = hydro_await(method(
+        first,
+        "__aexit__",
+        &[hydro_none(), hydro_none(), hydro_none()],
+    ));
+    assert_eq!(exited, hydro_false());
 
     let factory = module_get("asyncio", "TaskGroup");
     let second = hydro_call(factory, 0, std::ptr::null());
     assert_eq!(hydro_exc_pending(), 0);
-    assert_eq!(method(second, "__aenter__", &[]), second);
-    assert_eq!(
-        method(
-            second,
-            "__aexit__",
-            &[hydro_none(), hydro_none(), hydro_none()]
-        ),
-        hydro_false()
-    );
+    let entered = hydro_await(method(second, "__aenter__", &[]));
+    assert_eq!(entered, second);
+    let exited = hydro_await(method(
+        second,
+        "__aexit__",
+        &[hydro_none(), hydro_none(), hydro_none()],
+    ));
+    assert_eq!(exited, hydro_false());
 }
 
 #[test]
@@ -663,6 +694,24 @@ fn task_group_cancels_tasks_when_the_body_raises() {
     assert_eq!(pending_tag(), 0);
     assert_message(hydro_exc_value(), "body");
     assert_string_list(get_global("marker"), &["cancelled"]);
+}
+
+#[test]
+fn gather_returns_an_awaitable_result_list() {
+    let _rt = RuntimeTest::new();
+    let result = run(gather_root, &[]);
+    assert_eq!(hydro_exc_pending(), 0);
+    assert_eq!(decode(hydro_len(result)), 2);
+    assert_eq!(decode(hydro_subscript(result, hydro_int(0))), 1);
+    assert_eq!(decode(hydro_subscript(result, hydro_int(1))), 2);
+}
+
+#[test]
+fn task_group_context_manager_protocol_is_reachable_through_getattr() {
+    let _rt = RuntimeTest::new();
+    let result = run(task_group_getattr_root, &[]);
+    assert_eq!(hydro_exc_pending(), 0);
+    assert_eq!(result, hydro_true());
 }
 
 #[test]

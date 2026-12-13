@@ -735,7 +735,9 @@ fn task_group_enter(obj: i64, args: &[i64]) -> i64 {
         return err;
     }
     ensure_tasks(obj);
-    obj
+    // `async with` awaits `__aenter__`'s result; the group itself is the
+    // awaited value, so wrap it in an already-resolved awaitable.
+    resolved_awaitable_new(obj)
 }
 
 /// Waits until all `tasks` are done or one fails. Used before a `TaskGroup`
@@ -815,7 +817,9 @@ fn task_group_exit(obj: i64, args: &[i64]) -> i64 {
         }
     }
     crate::heap::release_roots(token);
-    result
+    // `async with` awaits `__aexit__`'s result; expose the suppression flag
+    // through an already-resolved awaitable.
+    resolved_awaitable_new(result)
 }
 
 fn task_group_create(obj: i64, args: &[i64]) -> i64 {
@@ -978,7 +982,86 @@ fn gather(args: &[i64]) -> i64 {
             return NONE;
         }
     }
-    collect_results(items)
+    let results = collect_results(items);
+    if exc::pending() {
+        return NONE;
+    }
+    // CPython's `gather` returns an awaitable `_GatheringFuture`, not the list
+    // itself. The tasks have already run to completion here (the join above
+    // suspended and resumed this fiber), so the future is already resolved and
+    // `await` yields the collected list.
+    resolved_awaitable_new(results)
+}
+
+/// Attribute on a resolved awaitable holding the value `await` yields.
+const RESOLVED_AWAITABLE_RESULT: &str = "_result";
+const RESOLVED_AWAITABLE_CLASS_KEY: &str = "asyncio.ResolvedAwaitable.class";
+
+/// A one-shot awaitable wrapping an already-computed result.
+///
+/// `asyncio.gather` returns one of these (CPython's `_GatheringFuture`) and the
+/// native `TaskGroup.__aenter__`/`__aexit__` return one too, because `async
+/// with` awaits both. `__await__`/`__iter__` return the receiver and
+/// `__next__` completes with the result through `StopIteration`.
+fn resolved_awaitable_class() -> i64 {
+    if let Some(cached) = globals::registry_get(RESOLVED_AWAITABLE_CLASS_KEY) {
+        return cached;
+    }
+    let methods = vec![
+        native_method(
+            "__await__",
+            "_resolved_await",
+            resolved_await_entry,
+            vec![self_parameter()],
+        ),
+        native_method(
+            "__iter__",
+            "_resolved_iter",
+            resolved_iter_entry,
+            vec![self_parameter()],
+        ),
+        native_method(
+            "__next__",
+            "_resolved_next",
+            resolved_next_entry,
+            vec![self_parameter()],
+        ),
+    ];
+    let class = value::class_new_full("_ResolvedAwaitable".to_string(), NONE, methods, Vec::new());
+    let token = crate::heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(RESOLVED_AWAITABLE_CLASS_KEY, class);
+    crate::heap::release_roots(token);
+    class
+}
+
+fn resolved_awaitable_new(result: i64) -> i64 {
+    let class = resolved_awaitable_class();
+    let token = crate::heap::root_values(&[class, result]);
+    let instance = value::instance_new(class);
+    let instance_token = crate::heap::root_values(std::slice::from_ref(&instance));
+    value::instance_setattr(instance, RESOLVED_AWAITABLE_RESULT.to_string(), result);
+    crate::heap::release_roots(instance_token);
+    crate::heap::release_roots(token);
+    instance
+}
+
+extern "C" fn resolved_await_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self]`.
+    unsafe { *argv }
+}
+
+extern "C" fn resolved_iter_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self]`.
+    unsafe { *argv }
+}
+
+extern "C" fn resolved_next_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self]`.
+    let instance = unsafe { *argv };
+    let result = value::instance_attr(instance, RESOLVED_AWAITABLE_RESULT).unwrap_or(NONE);
+    let completion =
+        crate::exc::exception_value_from_call(crate::exc::STOP_ITERATION, &[result], &[]);
+    crate::exc::raise_value(completion)
 }
 
 /// Collects gathered results in input order, propagating the first failure in

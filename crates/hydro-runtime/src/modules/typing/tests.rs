@@ -48,6 +48,30 @@ fn class_placeholders_are_native_classes() {
 }
 
 #[test]
+fn subscripted_aliases_report_a_typing_name() {
+    exc::init();
+    // CPython synthesizes `__name__`/`__qualname__` from the typing spelling
+    // (`_name`); `typing.Tuple[int].__name__` is `Tuple`, not `tuple`.
+    let index = value::class_new("int".to_string(), NONE, Vec::new());
+    let built = crate::core::container::subscript(constant("Tuple"), index);
+    assert!(!exc::pending(), "{:?}", pending_message());
+    let name = crate::core::methods::getattr(built, b"__name__".as_ptr(), 8);
+    assert!(!exc::pending(), "{:?}", pending_message());
+    assert_eq!(value::as_str(name), Some("Tuple"));
+    let qualname = crate::core::methods::getattr(built, b"__qualname__".as_ptr(), 12);
+    assert!(!exc::pending(), "{:?}", pending_message());
+    assert_eq!(value::as_str(qualname), Some("Tuple"));
+    // A builtin subscription has no typing spelling, so the origin's name is
+    // the fallback (`list[int].__name__` is `list`).
+    let list_origin = value::builtin_function_new(hydro_ir::Builtin::List);
+    let builtin_alias = crate::core::container::subscript(list_origin, index);
+    assert!(!exc::pending(), "{:?}", pending_message());
+    let origin_name = crate::core::methods::getattr(builtin_alias, b"__name__".as_ptr(), 8);
+    assert_eq!(value::as_str(origin_name), Some("list"));
+    exc::init();
+}
+
+#[test]
 fn generic_aliases_and_classes_are_subscriptable() {
     exc::init();
     // A real type argument: `typing.Tuple["int"]` type-checks the string

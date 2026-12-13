@@ -4133,19 +4133,25 @@ mod tests {
         let source = make_list(&[1, 2, 3]);
         let double = function(double_wrapper, 1, "<lambda>");
 
-        assert_eq!(hydro_map(hydro_int(1), source), hydro_none());
+        // A non-callable function constructs the lazy iterator (CPython defers
+        // the callability check to the first `next`).
+        let mapped = hydro_map(hydro_int(1), source);
+        assert_eq!(hydro_exc_pending(), 0);
+        let _ = hydro_list_from(mapped);
         assert_eq!(hydro_exc_tag(), exc::TYPE_ERROR as i64);
         assert_eq!(
             value::to_string(hydro_exc_value()),
-            "map() argument 1 must be callable"
+            "'int' object is not callable"
         );
         hydro_exc_clear();
 
-        assert_eq!(hydro_filter(hydro_int(1), source), hydro_none());
+        let filtered = hydro_filter(hydro_int(1), source);
+        assert_eq!(hydro_exc_pending(), 0);
+        let _ = hydro_list_from(filtered);
         assert_eq!(hydro_exc_tag(), exc::TYPE_ERROR as i64);
         assert_eq!(
             value::to_string(hydro_exc_value()),
-            "filter() argument 1 must be callable or None"
+            "'int' object is not callable"
         );
         hydro_exc_clear();
 

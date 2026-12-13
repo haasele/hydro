@@ -101,3 +101,15 @@ t.start()
 t.join()
 print(result, t.daemon)
 print(threading.Barrier(1).parties)
+
+
+class DaemonlessThread(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=False)
+
+
+subclass_thread = DaemonlessThread()
+print(subclass_thread.daemon)
+subclass_thread.start()
+subclass_thread.join()
+print(subclass_thread.is_alive())

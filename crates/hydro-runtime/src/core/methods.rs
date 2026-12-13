@@ -1084,6 +1084,38 @@ fn call_bound_entry(
         && value::as_function(function).is_some_and(|function| {
             matches!(&function.body, value::FunctionBody::BoundMethod { .. })
         });
+    // A native base method whose spec declares keyword parameters is bound by
+    // the module keyword dispatcher, exactly like an instance call. This is how
+    // `super().__init__(daemon=False)` reaches the native `Thread.__init__`
+    // (`_thread_init`) instead of being rejected here.
+    if !keywords.is_empty() {
+        if let Some(func) = value::as_function(function) {
+            if let value::FunctionBody::Native { module, name } = &func.body {
+                if crate::modules::native_accepts_keywords(module, name) {
+                    let mut call_args = Vec::with_capacity(args.len() + 1);
+                    call_args.extend(bound);
+                    call_args.extend_from_slice(args);
+                    let roots_source: Vec<i64> = keywords.iter().map(|(_, item)| *item).collect();
+                    let roots = crate::heap::root_values(&roots_source);
+                    let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
+                    for (keyword, item) in keywords {
+                        pairs.push(value::str_alloc(keyword.clone()));
+                        pairs.push(*item);
+                    }
+                    let result = crate::modules::call_native_kw(
+                        module,
+                        name,
+                        call_args.len(),
+                        call_args.as_ptr(),
+                        keywords.len(),
+                        pairs.as_ptr(),
+                    );
+                    crate::heap::release_roots(roots);
+                    return result;
+                }
+            }
+        }
+    }
     if !keywords.is_empty() && !forwards_keywords {
         let name = &keywords[0].0;
         return type_error(format!(
@@ -6159,6 +6191,16 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         }
         return attribute_error(obj, attr);
     }
+    if crate::modules::asyncio::is_task_group(obj) {
+        // `async with TaskGroup() as tg` resolves the context-manager protocol
+        // through generic attribute lookup, so `__aenter__`/`__aexit__` (and
+        // the `create_task` helper) must be exposed here as bound values; the
+        // bodies live in `task_group_method`.
+        if matches!(attr, "__aenter__" | "__aexit__" | "create_task") {
+            return value::bound_method_new(obj, attr.to_string());
+        }
+        return attribute_error(obj, attr);
+    }
     if value::as_pool(obj).is_some() {
         // A dynamically typed receiver reads `pool.map`/`pool.close` through
         // the attribute getter (see the frontend's static-method-dispatch
@@ -6198,6 +6240,15 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         }
         if attr == "unfinished_tasks" {
             return ops::int_result(queue.unfinished_tasks() as i64);
+        }
+        return attribute_error(obj, attr);
+    }
+    if value::as_mp_queue(obj).is_some() {
+        // A dynamically typed receiver reads `q.put`/`q.get` through the
+        // attribute getter, so expose the queue's method surface here as
+        // bound values; the bodies live in `mp_queue_method`.
+        if matches!(attr, "put" | "put_nowait" | "get" | "get_nowait") {
+            return value::bound_method_new(obj, attr.to_string());
         }
         return attribute_error(obj, attr);
     }
@@ -8141,6 +8192,12 @@ fn process_attr(obj: i64, attr: &str) -> i64 {
         return attribute_error(obj, attr);
     };
     match attr {
+        // A dynamically typed receiver reads `p.start`/`p.join`/... through
+        // the attribute getter, so the method surface must be bound here; the
+        // bodies live in `process_method`.
+        "start" | "join" | "terminate" | "is_alive" => {
+            value::bound_method_new(obj, attr.to_string())
+        }
         "name" => {
             let name = process.name.clone();
             value::str_alloc(name)

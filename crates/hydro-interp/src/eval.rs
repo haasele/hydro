@@ -423,8 +423,8 @@ impl Interp {
             Const::Bool(true) => Ok(abi::hydro_true()),
             Const::Bool(false) => Ok(abi::hydro_false()),
             Const::None => Ok(abi::hydro_none()),
-            // `...` materialises as `None`, matching codegen.
-            Const::Ellipsis => Ok(abi::hydro_none()),
+            // `...` is the distinct `Ellipsis` singleton, matching codegen.
+            Const::Ellipsis => Ok(host::ellipsis()),
             Const::NotImplemented => Ok(host::not_implemented()),
             Const::Float(value) => Ok(abi::hydro_float_new(*value)),
             Const::Complex { real, imag } => {
