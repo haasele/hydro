@@ -1281,6 +1281,8 @@ fn op_result(op: BinOp, a: Type, b: Type) -> Option<Type> {
 enum OpKind {
     Bin(BinOp),
     Un(UnOp),
+    /// `and`/`or`: the result joins the two operand types once both are known.
+    BoolOp,
 }
 
 #[derive(Clone, Copy)]
@@ -2886,15 +2888,20 @@ impl<'a> Checker<'a> {
                     return;
                 }
                 // `and`/`or` return one of their operands; a shared type
-                // narrows the result, mixed operands stay dynamic.
-                match self.inf.unify(lhs.ty, rhs.ty) {
-                    Ok(ty) => {
-                        let _ = self.inf.unify(expr.ty, ty);
-                    }
-                    Err(_) => {
-                        let _ = self.inf.unify(expr.ty, Ty::Concrete(Type::Any));
-                    }
-                }
+                // narrows the result, mixed operands stay dynamic. The join is
+                // deferred: an operand may still be an open operator result
+                // (`e == 0 and b'+'`, whose comparison only becomes `bool`
+                // after the operator queue runs), and unifying the operands
+                // here would pin that comparison to the other side's type.
+                self.ops.push(Op {
+                    kind: OpKind::BoolOp,
+                    a: lhs.ty,
+                    b: rhs.ty,
+                    out: expr.ty,
+                    line: expr.line,
+                    col: expr.col,
+                    done: false,
+                });
             }
             HExprKind::IfExp { test, then, orelse } => {
                 self.check_expr(test, f);
@@ -5283,6 +5290,32 @@ impl<'a> Checker<'a> {
         match op.kind {
             OpKind::Un(unary) => self.resolve_unary(index, op, unary),
             OpKind::Bin(binary) => self.resolve_binary(index, op, binary),
+            OpKind::BoolOp => self.resolve_boolop(index, op),
+        }
+    }
+
+    /// Joins the two operand types of an `and`/`or` into its result.
+    ///
+    /// Both operands are read without being unified with each other: an
+    /// operand that is itself an operator result (`e == 0`) must keep the type
+    /// that operator assigns (`bool`) even when the sibling operand holds
+    /// another type (`bytes`). A mixed pair makes the result dynamic, exactly
+    /// like the runtime value, which may be either operand.
+    fn resolve_boolop(&mut self, index: usize, op: Op) -> bool {
+        match (self.inf.resolve(op.a), self.inf.resolve(op.b)) {
+            (Ty::Var(_), _) | (_, Ty::Var(_)) => false,
+            (Ty::Concrete(a), Ty::Concrete(b)) => {
+                match join(a, b) {
+                    Some(ty) => {
+                        if self.inf.unify(op.out, Ty::Concrete(ty)).is_err() {
+                            self.force_any(op.out);
+                        }
+                    }
+                    None => self.force_any(op.out),
+                }
+                self.ops[index].done = true;
+                true
+            }
         }
     }
 

@@ -27,6 +27,122 @@ pub(crate) struct DefaultDictState {
     pub(crate) pairs: Vec<(i64, i64)>,
 }
 
+/// Instance attribute holding a `defaultdict` subclass instance's factory.
+///
+/// CPython's `defaultdict` is a `dict` subclass, so a user subclass keeps its
+/// `default_factory` slot and inherits the whole mapping surface. Hydro
+/// represents the subclass instance as an attribute bag whose mapping lives in
+/// the native-`dict`-subclass storage; this attribute carries the factory that
+/// `__missing__` consults.
+const DEFAULTDICT_FACTORY_ATTR: &str = "default_factory";
+
+/// `defaultdict.__init__(self, default_factory=None, /)` for subclass
+/// instances. The plain `collections.defaultdict` constructor is the native
+/// builder (`defaultdict_construct`); this entry runs only through a user
+/// subclass's inherited `__init__`.
+pub(crate) extern "C" fn defaultdict_init_entry(argv: *const i64) -> i64 {
+    // SAFETY: the method binder passes `(self, default_factory)`.
+    let (instance, factory) = unsafe { (*argv, *argv.add(1)) };
+    if value::instance_class_value(instance).is_none() {
+        return type_error("defaultdict.__init__() called on a non-instance");
+    }
+    let roots = heap::root_values(&[instance, factory]);
+    value::instance_setattr(instance, DEFAULTDICT_FACTORY_ATTR.to_string(), factory);
+    // Materialise the mapping storage eagerly, exactly like CPython's dict
+    // base: reading the instance as a mapping never has to create it later.
+    let _ = value::native_dict_data(instance, true);
+    heap::release_roots(roots);
+    NONE
+}
+
+/// `defaultdict.__missing__(self, key)` for subclass instances: run the
+/// factory, store the result and return it. A `None` factory raises the same
+/// `KeyError` the plain constructor raises.
+pub(crate) extern "C" fn defaultdict_missing_entry(argv: *const i64) -> i64 {
+    // SAFETY: the method binder passes `(self, key)`.
+    let (instance, key) = unsafe { (*argv, *argv.add(1)) };
+    let roots = heap::root_values(&[instance, key]);
+    let Some(storage) = value::native_dict_data(instance, true) else {
+        heap::release_roots(roots);
+        return type_error("descriptor '__missing__' requires a 'defaultdict' object");
+    };
+    let factory = value::instance_attr(instance, DEFAULTDICT_FACTORY_ATTR).unwrap_or(NONE);
+    if factory == NONE {
+        heap::release_roots(roots);
+        return exc::raise_with_message(KEY_ERROR, &value::repr(key));
+    }
+    let default = factory_value(factory);
+    if !exc::pending() {
+        container::dict_set(storage, key, default);
+    }
+    heap::release_roots(roots);
+    if exc::pending() {
+        NONE
+    } else {
+        default
+    }
+}
+
+/// The native `defaultdict` class as `type()` reports it.
+///
+/// Derives from `dict` so a user subclass is a native-`dict` subclass instance:
+/// the mapping protocol (`__getitem__`, `keys`, `values`, ...) is inherited and
+/// a miss reaches the subclass's `__missing__`, whose `super()` call runs
+/// [`defaultdict_missing_entry`].
+pub(crate) fn defaultdict_native_class() -> i64 {
+    let base = value::dict_class();
+    let base_roots = heap::root_values(std::slice::from_ref(&base));
+    let init = value::native_function_new("collections", "defaultdict.__init__", 2);
+    let missing = value::native_function_new("collections", "defaultdict.__missing__", 2);
+    let roots = heap::root_values(&[init, missing]);
+    value::function_set_signature(
+        init,
+        vec![
+            ParamMeta {
+                name: "self".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            },
+            ParamMeta {
+                name: "default_factory".to_string(),
+                kind: ParamKind::PosOnly,
+                default: Some(NONE),
+            },
+        ],
+    );
+    value::function_set_full_entry(init, defaultdict_init_entry as *const () as usize);
+    value::function_set_signature(
+        missing,
+        vec![
+            ParamMeta {
+                name: "self".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            },
+            ParamMeta {
+                name: "key".to_string(),
+                kind: ParamKind::PosOnly,
+                default: None,
+            },
+        ],
+    );
+    value::function_set_full_entry(missing, defaultdict_missing_entry as *const () as usize);
+    let class = value::class_new_multi(
+        "defaultdict".to_string(),
+        vec![base],
+        NONE,
+        vec![
+            ("__init__".to_string(), init, MethodKind::Normal),
+            ("__missing__".to_string(), missing, MethodKind::Normal),
+        ],
+        Vec::new(),
+    );
+    heap::release_roots(roots);
+    heap::release_roots(base_roots);
+    class
+}
+
+
 fn type_error(message: &str) -> i64 {
     exc::raise_with_message(TYPE_ERROR, message)
 }
@@ -132,11 +248,10 @@ fn defaultdict_collect(source: i64) -> Result<Vec<(i64, i64)>, i64> {
 }
 
 fn is_callable_value(v: i64) -> bool {
-    if value::as_function(v).is_some() {
-        return true;
-    }
-    value::instance_class_value(v)
-        .is_some_and(|class| value::class_lookup(class, "__call__").is_some())
+    // A class object is callable (`defaultdict(deque)` is the common idiom),
+    // so share the `callable()` predicate instead of only accepting function
+    // values and instance `__call__` classes.
+    value::truthy(crate::core::builtins::callable(v))
 }
 
 /// `defaultdict(default_factory=None, /, initial=(), **kwargs)`: the factory

@@ -378,8 +378,8 @@ pub(crate) fn hash(v: i64) -> i64 {
     // CPython's `hash(str)`/`hash(bytes)` is SipHash-1-3 with the fixed
     // disabled-randomization secret. Programs can print a hash (attrs' `__hash__`
     // hashes a generated name into its tuple), so the value must match the
-    // oracle even though the internal dict/set buckets use a different,
-    // deterministic key hash.
+    // oracle, and dict/set buckets use this same value so a user `__hash__`
+    // returning `hash(text)` lands in the text's bucket.
     if let Some(text) = value::as_str(v) {
         return ops::int_result(container::py_hash_bytes(text.as_bytes()));
     }
@@ -437,9 +437,81 @@ pub(crate) fn id_value(v: i64) -> i64 {
     ops::int_result((v as u64 ^ 0x9e37_79b9_7f4a_7c17u64) as i64)
 }
 
+/// Calls an instance's own `__len__` when its class supplies one.
+///
+/// A subclass that inherits the builtin slot (`class L(list)`) keeps the native
+/// payload path; a class that defines `__len__` itself (or installs it at
+/// runtime, as pytz's `LazyList` does) decides the length.
+fn instance_len(v: i64) -> Option<i64> {
+    let instance = value::as_instance(v)?;
+    let owner = value::class_lookup_owner(instance.class, "__len__")?;
+    if value::is_cached_type_class(owner) {
+        return None;
+    }
+    Some(match value::class_lookup(instance.class, "__len__")? {
+        value::ClassEntry::Method(MethodKind::Normal, function) => {
+            if !value::function_signature(function).is_empty()
+                && value::function_full_entry(function) != 0
+            {
+                methods::call_user_method(
+                    v,
+                    instance.class,
+                    MethodKind::Normal,
+                    function,
+                    "__len__",
+                    &[],
+                    &[],
+                )
+            } else {
+                let arguments = [v];
+                call(function, 1, arguments.as_ptr())
+            }
+        }
+        value::ClassEntry::Attr(entry) => {
+            if let Some(bound) = methods::descriptor_get(entry, v, instance.class) {
+                if exc::pending() {
+                    return Some(NONE);
+                }
+                call(bound, 0, std::ptr::null())
+            } else if !value::function_signature(entry).is_empty()
+                && value::function_full_entry(entry) != 0
+            {
+                methods::call_user_method(
+                    v,
+                    instance.class,
+                    MethodKind::Normal,
+                    entry,
+                    "__len__",
+                    &[],
+                    &[],
+                )
+            } else {
+                let arguments = [v];
+                call(entry, 1, arguments.as_ptr())
+            }
+        }
+        _ => return None,
+    })
+}
+
 /// `len(v)`: strings count Unicode scalar values, lists/tuples their elements
 /// and dicts their keys.
 pub(crate) fn len(v: i64) -> i64 {
+    if let Some(result) = instance_len(v) {
+        if exc::pending() {
+            return NONE;
+        }
+        if value::as_integer(result).is_some() {
+            return result;
+        }
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "'__len__' should return an integer, not {}",
+                value::type_name(result)
+            ),
+        );
+    }
     if let Some(len) = value::str_len(v) {
         return ops::int_result(len as i64);
     }
@@ -3612,6 +3684,17 @@ pub(crate) fn call_kw(
             return result;
         }
         let instance = value::instance_new(class);
+        // A user descriptor (`partialmethod`) binds the receiver itself, so
+        // call its result without prepending the instance.
+        if let Some(init) = user_init_descriptor(class, instance) {
+            if exc::pending() {
+                return NONE;
+            }
+            let roots = crate::heap::root_values(std::slice::from_ref(&instance));
+            let _ = call_with_keywords(init, args.clone(), &keywords);
+            crate::heap::release_roots(roots);
+            return if exc::pending() { NONE } else { instance };
+        }
         let init_slot = constructor_slot(class, "__init__", instance);
         if exc::pending() {
             return NONE;
@@ -5782,6 +5865,24 @@ extern "C" fn code_init_entry(_argv: *const i64) -> i64 {
     NONE
 }
 
+/// The callable produced by the descriptor protocol for a user-defined
+/// `__init__` (`functools.partialmethod`, `singledispatchmethod`).
+///
+/// `tqdm` decorates `__init__` with `@envwrap(...)`, which stores a
+/// `partialmethod`. CPython binds it through `__get__` before calling, so the
+/// receiver is supplied by the descriptor and must not be prepended again.
+fn user_init_descriptor(class: i64, instance: i64) -> Option<i64> {
+    let value::ClassEntry::Attr(item) = value::class_lookup(class, "__init__")? else {
+        return None;
+    };
+    // The built-in descriptors (property/classmethod/staticmethod) keep their
+    // established binding in `constructor_slot`.
+    if value::as_descriptor(item).is_some() {
+        return None;
+    }
+    methods::descriptor_get(item, instance, class)
+}
+
 /// Resolves a class-call constructor slot (`__init__`/`__new__`) through the
 /// class namespace.
 ///
@@ -5866,6 +5967,18 @@ fn call_user_new(class: i64, args: &[i64], keywords: &[(String, i64)]) -> Option
         return Some(NONE);
     }
     if instance_of(result, class) {
+        // A descriptor-based `__init__` (tqdm's `@envwrap` stores a
+        // `partialmethod`) binds the receiver itself and has no function
+        // signature, so it must run before the signature-based slot below.
+        if let Some(init) = user_init_descriptor(class, result) {
+            if exc::pending() {
+                return Some(NONE);
+            }
+            let roots = crate::heap::root_values(std::slice::from_ref(&result));
+            let _ = call_with_keywords(init, args.to_vec(), keywords);
+            crate::heap::release_roots(roots);
+            return Some(if exc::pending() { NONE } else { result });
+        }
         let init_slot = constructor_slot(class, "__init__", result);
         if exc::pending() {
             return Some(NONE);
@@ -6402,6 +6515,17 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
             None => value::instance_new(class),
         }
     };
+    // A user descriptor (`partialmethod`) binds the receiver itself, so call
+    // its result without prepending the instance.
+    if let Some(init) = user_init_descriptor(class, instance) {
+        if exc::pending() {
+            return NONE;
+        }
+        let roots = crate::heap::root_values(std::slice::from_ref(&instance));
+        let _ = call(init, argc, argv);
+        crate::heap::release_roots(roots);
+        return if exc::pending() { NONE } else { instance };
+    }
     let init_slot = constructor_slot(class, "__init__", instance);
     if exc::pending() {
         return NONE;

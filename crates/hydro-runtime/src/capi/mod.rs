@@ -1051,6 +1051,80 @@ pub extern "C" fn PyThreadState_GetUnchecked() -> *mut PyThreadState {
     thread_state_token()
 }
 
+/// `PyThreadState_GetDict`: the current thread state's dictionary.
+///
+/// Hydro models thread states as opaque per-thread tokens; the interpreter's
+/// dict is returned as the borrowed mapping CPython documents.
+#[no_mangle]
+pub extern "C" fn PyThreadState_GetDict() -> *mut ShimObject {
+    interpreter_dict()
+}
+
+/// `PyThreadState_Clear`: no state is allocated for the opaque token.
+#[no_mangle]
+pub extern "C" fn PyThreadState_Clear(_state: *mut PyThreadState) {}
+
+/// `PyThreadState_Delete`: no state is allocated for the opaque token.
+#[no_mangle]
+pub extern "C" fn PyThreadState_Delete(_state: *mut PyThreadState) {}
+
+/// `PyThreadState_GetInterpreter`: the process's single interpreter.
+#[no_mangle]
+pub extern "C" fn PyThreadState_GetInterpreter(
+    _state: *mut PyThreadState,
+) -> *mut PyInterpreterState {
+    ptr::addr_of!(MAIN_INTERPRETER) as *mut PyInterpreterState
+}
+
+/// `PyInterpreterState_GetDict`: the interpreter's borrowed dictionary.
+#[no_mangle]
+pub extern "C" fn PyInterpreterState_GetDict(
+    _interpreter: *mut PyInterpreterState,
+) -> *mut ShimObject {
+    interpreter_dict()
+}
+
+/// The interpreter dictionary, allocated once for the process lifetime.
+fn interpreter_dict() -> *mut ShimObject {
+    static DICT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *DICT.get_or_init(|| PyDict_New() as usize) as *mut ShimObject
+}
+
+/// `Py_HashPointer`: a stable hash for an opaque pointer.
+#[no_mangle]
+pub extern "C" fn Py_HashPointer(pointer: *mut std::ffi::c_void) -> isize {
+    let raw = pointer as isize;
+    // CPython reserves -1 as an error value in the hash API.
+    if raw == -1 {
+        -2
+    } else {
+        raw
+    }
+}
+
+/// `Py_FileSystemDefaultEncoding`: this host always uses UTF-8.
+#[no_mangle]
+pub static mut Py_FileSystemDefaultEncoding: *const c_char = c"utf-8".as_ptr();
+
+/// `PyUnicode_DecodeLatin1`: decode bytes one-to-one into code points.
+#[no_mangle]
+pub extern "C" fn PyUnicode_DecodeLatin1(
+    string: *const c_char,
+    length: isize,
+    _errors: *const c_char,
+) -> *mut ShimObject {
+    if length < 0 || (string.is_null() && length > 0) {
+        set_error("SystemError: PyUnicode_DecodeLatin1 received an invalid buffer");
+        return ptr::null_mut();
+    }
+    if length == 0 {
+        return new_str(String::new());
+    }
+    // SAFETY: the caller publishes `length` readable bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(string as *const u8, length as usize) };
+    new_str(bytes.iter().map(|byte| char::from(*byte)).collect())
+}
+
 /// `PyEval_SaveThread`: releases the GIL completely and returns the token.
 ///
 /// Releasing all levels rather than the current one is deliberate: an
@@ -1271,6 +1345,14 @@ fn object_layout(object: *mut ShimObject) -> std::alloc::Layout {
         std::alloc::Layout::new::<ShimObject>()
     }
 }
+
+/// Capsule name marking a shim weak reference.
+///
+/// The host cannot observe a referent's death, so `PyWeakref_NewRef` returns a
+/// capsule that keeps the referent alive; `PyWeakref_GetRef` recognises this
+/// name and hands the referent back. The capsule name keeps ordinary capsules
+/// (which use their own names) distinguishable.
+pub(crate) const WEAKREF_CAPSULE_NAME: &str = "_hydro_weakref";
 
 /// Maps a payload to its builtin type object (address only; the metatype patch
 /// is irrelevant here).
@@ -1532,6 +1614,16 @@ fn release_kind(kind: ShimKind, address: *mut ShimObject) {
                 }
             }
         }
+        // A shim weak reference owns one strong reference to its referent.
+        ShimKind::Capsule { ptr, ref name, .. }
+            if name
+                .as_ref()
+                .is_some_and(|name| name.as_bytes() == WEAKREF_CAPSULE_NAME.as_bytes()) =>
+        {
+            if ptr != 0 {
+                dec_ref(ptr as *mut ShimObject);
+            }
+        }
         ShimKind::Capsule {
             ptr: _,
             name: _,
@@ -1674,6 +1766,15 @@ pub extern "C" fn Py_IncRef(object: *mut ShimObject) {
 #[no_mangle]
 pub extern "C" fn Py_DecRef(object: *mut ShimObject) {
     dec_ref(object);
+}
+
+/// `Py_NewRef`: a new (incremented) reference to `object`.
+#[no_mangle]
+pub extern "C" fn Py_NewRef(object: *mut ShimObject) -> *mut ShimObject {
+    if !object.is_null() {
+        inc_ref(object);
+    }
+    object
 }
 
 /// `_Py_IncRef`: the non-NULL spelling used by 3.12+ limited-API headers.
@@ -5872,6 +5973,24 @@ fn import_loaded(name: &str) -> Result<*mut ShimObject, String> {
         publish_submodule(name);
         return Ok(module);
     }
+    // The frontend only links modules it can see, but a C extension's
+    // initializer may import another extension directly (`cryptography`'s
+    // compiled cffi binding imports `_cffi_backend` from its `PyInit`). Load it
+    // from the extension search roots and hand back the module the initializer
+    // just created.
+    if let Some(loaded) = crate::modules::extension::load_native(name) {
+        let id = loaded?;
+        let mut registry = registry_lock();
+        registry.by_name.entry(name.to_string()).or_insert(id);
+        let Some(entry) = registry.modules.get(&id) else {
+            return Err(format!(
+                "ImportError: extension '{name}' registered no module"
+            ));
+        };
+        let module = entry.module_object as *mut ShimObject;
+        inc_ref(module);
+        return Ok(module);
+    }
     Err(format!("ImportError: No module named '{name}'"))
 }
 
@@ -7055,6 +7174,18 @@ pub extern "C" fn PyLong_AsLong(object: *mut ShimObject) -> c_long {
         Err(error) => {
             set_error(error);
             -1
+        }
+    }
+}
+
+/// `_PyLong_Sign`: -1, 0 or 1 for a negative, zero or positive integer.
+#[no_mangle]
+pub extern "C" fn _PyLong_Sign(object: *mut ShimObject) -> c_int {
+    match as_int(object) {
+        Ok(value) => value.signum() as c_int,
+        Err(error) => {
+            set_error(error);
+            0
         }
     }
 }

@@ -330,32 +330,39 @@ pub(crate) fn unpack_seq(value: i64, expected: usize) -> i64 {
         return if exc::pending() { NONE } else { value };
     }
 
+    let source_roots = crate::heap::root_values(std::slice::from_ref(&value));
     let iterator = crate::iter::iter_of(value);
     if exc::pending() {
         // `iter()` reports its generic not-iterable error; unpacking keeps its
         // own wording.
         exc::clear();
+        crate::heap::release_roots(source_roots);
         return type_error(format!(
             "cannot unpack non-iterable {} object",
             value::type_name(value)
         ));
     }
+    let iter_roots = crate::heap::root_values(std::slice::from_ref(&iterator));
     let result = value::list_new(Vec::new());
+    let result_roots = crate::heap::root_values(std::slice::from_ref(&result));
     let mut count = 0usize;
+    let mut failure = None;
     loop {
         let mut item = NONE;
         let status = crate::iter::iter_next(iterator, &mut item);
         if exc::pending() {
-            return NONE;
+            failure = Some(NONE);
+            break;
         }
         if status == 0 {
             break;
         }
         if count == expected {
-            return exc::raise_with_message(
+            failure = Some(exc::raise_with_message(
                 VALUE_ERROR,
                 &format!("too many values to unpack (expected {})", expected),
-            );
+            ));
+            break;
         }
         if let Some(mut items) = value::list_items_mut(result) {
             items.push(item);
@@ -363,16 +370,22 @@ pub(crate) fn unpack_seq(value: i64, expected: usize) -> i64 {
         }
         count += 1;
     }
-    if count < expected {
-        return exc::raise_with_message(
+    if failure.is_none() && count < expected {
+        failure = Some(exc::raise_with_message(
             VALUE_ERROR,
             &format!(
                 "not enough values to unpack (expected {}, got {})",
                 expected, count
             ),
-        );
+        ));
     }
-    result
+    crate::heap::release_roots(result_roots);
+    crate::heap::release_roots(iter_roots);
+    crate::heap::release_roots(source_roots);
+    match failure {
+        Some(value) => value,
+        None => result,
+    }
 }
 
 /// Starred unpacking-assignment source (`a, *rest, b = value`).
@@ -394,6 +407,10 @@ pub(crate) fn unpack_star(value: i64, before: usize, after: usize) -> i64 {
             return exc::raise_with_message(TYPE_ERROR, "unpacking has too many targets");
         }
     };
+    // The source and the iterator/collected list keep every element alive
+    // while the result lists allocate: the copied pointers live in a Rust
+    // `Vec`, which the collector does not scan.
+    let source_roots = crate::heap::root_values(std::slice::from_ref(&value));
     let items_list = if value::as_list(value).is_some() || value::as_tuple(value).is_some() {
         value
     } else {
@@ -402,17 +419,22 @@ pub(crate) fn unpack_star(value: i64, before: usize, after: usize) -> i64 {
             // `iter()` reports its generic not-iterable error; unpacking keeps
             // its own wording.
             exc::clear();
+            crate::heap::release_roots(source_roots);
             return type_error(format!(
                 "cannot unpack non-iterable {} object",
                 value::type_name(value)
             ));
         }
+        let iter_roots = crate::heap::root_values(std::slice::from_ref(&iterator));
         let collected = value::list_new(Vec::new());
+        let collected_roots = crate::heap::root_values(std::slice::from_ref(&collected));
+        let mut failed = false;
         loop {
             let mut item = NONE;
             let status = crate::iter::iter_next(iterator, &mut item);
             if exc::pending() {
-                return NONE;
+                failed = true;
+                break;
             }
             if status == 0 {
                 break;
@@ -422,8 +444,15 @@ pub(crate) fn unpack_star(value: i64, before: usize, after: usize) -> i64 {
                 crate::heap::write_barrier_edge(collected, item);
             }
         }
+        crate::heap::release_roots(collected_roots);
+        crate::heap::release_roots(iter_roots);
+        if failed {
+            crate::heap::release_roots(source_roots);
+            return NONE;
+        }
         collected
     };
+    let items_roots = crate::heap::root_values(std::slice::from_ref(&items_list));
     let items: Vec<i64> = if let Some(items) = value::as_list(items_list) {
         items.to_vec()
     } else if let Some(items) = value::as_tuple(items_list) {
@@ -432,6 +461,8 @@ pub(crate) fn unpack_star(value: i64, before: usize, after: usize) -> i64 {
         Vec::new()
     };
     if items.len() < minimum {
+        crate::heap::release_roots(items_roots);
+        crate::heap::release_roots(source_roots);
         return exc::raise_with_message(
             VALUE_ERROR,
             &format!(
@@ -442,10 +473,11 @@ pub(crate) fn unpack_star(value: i64, before: usize, after: usize) -> i64 {
         );
     }
     let tail = items.len() - after;
-    // The result list is allocated first so it roots the values as they are
-    // appended; the middle list is then built from the still-rooted source.
+    // Root both result lists while the middle one is built and appended; the
+    // source root keeps the element pointers in `items` valid.
     let result = value::list_new(Vec::with_capacity(minimum + 1));
     let middle = value::list_new(items[before..tail].to_vec());
+    let out_roots = crate::heap::root_values(&[result, middle]);
     let values = items[..before]
         .iter()
         .chain(std::iter::once(&middle))
@@ -456,6 +488,9 @@ pub(crate) fn unpack_star(value: i64, before: usize, after: usize) -> i64 {
             crate::heap::write_barrier_edge(result, item);
         }
     }
+    crate::heap::release_roots(out_roots);
+    crate::heap::release_roots(items_roots);
+    crate::heap::release_roots(source_roots);
     result
 }
 
@@ -774,9 +809,6 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// Domain seeds keep values of different kinds in different bucket families.
-const HASH_NUMERIC: u64 = FNV_OFFSET ^ 0x01;
-const HASH_STR: u64 = FNV_OFFSET ^ 0x02;
-const HASH_BYTES: u64 = FNV_OFFSET ^ 0x03;
 const HASH_TUPLE: u64 = FNV_OFFSET ^ 0x04;
 const HASH_RANGE: u64 = FNV_OFFSET ^ 0x05;
 const HASH_NONE: u64 = FNV_OFFSET ^ 0x06;
@@ -784,11 +816,6 @@ const HASH_IDENTITY: u64 = FNV_OFFSET ^ 0x07;
 const HASH_PATH: u64 = FNV_OFFSET ^ 0x08;
 const HASH_BUILTIN_TYPE: u64 = FNV_OFFSET ^ 0x09;
 const HASH_FROZENSET: u64 = FNV_OFFSET ^ 0x0a;
-/// Non-real `complex` keys (`imag != 0`), so `1+2j` never shares a bucket with
-/// the numerically different real values. A complex value with `imag == 0.0`
-/// hashes into the numeric bucket of its real part instead, exactly like
-/// CPython's `complex.__hash__` (`hash(1+0j) == hash(1)`).
-const HASH_COMPLEX: u64 = FNV_OFFSET ^ 0x0b;
 /// Bound-method keys (receiver identity plus underlying-callable identity).
 const HASH_BOUND_METHOD: u64 = FNV_OFFSET ^ 0x0c;
 const HASH_BOUND_METHOD_FUNCTION: u64 = FNV_OFFSET ^ 0x0d;
@@ -809,17 +836,25 @@ fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
 /// Hash of a dict key, consistent with [`equals`]: equal values always hash
 /// equally, so every Python-equal int/float/bool lands in the same bucket.
 ///
-/// Unhashable values never reach a dict, but they are still hashed by identity
-/// defensively.
+/// Numbers, strings, bytes and `complex` use their value-based CPython hash,
+/// so a user `__hash__` that returns `hash(x)` of one of them meets the same
+/// bucket as the builtin key. The remaining kinds use deterministic domain
+/// seeds. Unhashable values never reach a dict, but they are still hashed by
+/// identity defensively.
 pub(crate) fn key_hash(v: i64) -> u64 {
-    if let Some(hash) = numeric_hash(v) {
-        return hash;
+    // Values with a value-based Python hash use that same number as their
+    // bucket. A user `__hash__` may return `hash(x)` of a builtin value (a
+    // key class hashing its string, e.g. tomlkit's `SingleKey`), and the
+    // probe reaches this path as the plain builtin; both sides must therefore
+    // agree with `hash()`.
+    if let Some(hash) = py_numeric_hash(v) {
+        return hash as u64;
     }
     if let Some(s) = value::as_str(v) {
-        return fnv_bytes(HASH_STR, s.as_bytes());
+        return py_hash_bytes(s.as_bytes()) as u64;
     }
     if let Some(bytes) = value::as_bytes(v) {
-        return fnv_bytes(HASH_BYTES, bytes);
+        return py_hash_bytes(bytes) as u64;
     }
     // Paths hash by their stored text, the same rule as `equals`.
     if let Some(path) = value::as_path(v) {
@@ -873,17 +908,13 @@ pub(crate) fn key_hash(v: i64) -> u64 {
     // `complex` values are native instances of the cached `complex` class,
     // whose implicit `__hash__` is `None`. They must not reach the generic
     // instance arm (which would call that slot and raise `TypeError`): CPython
-    // hashes them numerically. A real value (`imag == 0.0`) shares the numeric
-    // bucket with its real part, so a dict keyed by `1` is found by `1+0j`;
-    // every other complex value uses its own domain to stay clear of reals.
+    // hashes them numerically. `complex_hash` keeps a real value
+    // (`imag == 0.0`) in the same bucket as its real part, so a dict keyed by
+    // `1` is found by `1+0j`, and a nonzero imaginary part stays clear of
+    // reals.
     if crate::builtins::is_complex_instance(v) {
         let (real, imag) = crate::builtins::complex_components(v).unwrap_or((0.0, 0.0));
-        let real_hash = numeric_hash_f64(real);
-        return if imag == 0.0 {
-            real_hash
-        } else {
-            fnv_mix(fnv_mix(HASH_COMPLEX, real_hash), numeric_hash_f64(imag))
-        };
+        return py_hash_complex(real, imag, identity_hash(v)) as u64;
     }
     // A user instance participates through its class's `__hash__` slot.
     // Dict/set lookup must use that value or equal keys with a shared hash
@@ -994,42 +1025,6 @@ pub(crate) fn py_hash_bytes(source: &[u8]) -> i64 {
 /// hash rather than the type-specific one.
 pub(crate) fn identity_hash(v: i64) -> u64 {
     fnv_mix(HASH_IDENTITY, v as u64)
-}
-
-/// Numeric keys hash by the `f64` bit pattern: `1`, `1.0` and `True` share a
-/// bucket, and `-0.0` is canonicalised to `0.0`. Two equal ints always encode
-/// the same bits; ints that round to the same `f64` merely collide. A heap
-/// `BigInt` uses its (rounded) `f64` view for the same reason: values equal to
-/// a float must land in that float's bucket, and equal integers always round
-/// identically.
-fn numeric_hash(v: i64) -> Option<u64> {
-    let value = if let Some(i) = value::as_integer(v) {
-        i as f64
-    } else if let Some(n) = value::as_bigint(v) {
-        value::bigint_to_f64(n).unwrap_or_else(|| {
-            if n.sign() == num_bigint::Sign::Minus {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            }
-        })
-    } else {
-        value::as_float(v)?
-    };
-    Some(numeric_hash_f64(value))
-}
-
-/// Bucket of one `f64` numeric value: its bit pattern, canonicalising `-0.0`.
-///
-/// Shared by the int/float/bigint path and the `complex` component hash, so a
-/// complex value with `imag == 0.0` lands in the same bucket as its real part.
-fn numeric_hash_f64(value: f64) -> u64 {
-    let bits = if value == 0.0 {
-        0.0f64.to_bits()
-    } else {
-        value.to_bits()
-    };
-    fnv_mix(HASH_NUMERIC, bits)
 }
 
 /// CPython's numeric hash modulus (`2**61 - 1` on 64-bit builds).

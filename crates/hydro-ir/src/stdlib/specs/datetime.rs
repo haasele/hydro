@@ -10,7 +10,7 @@ use super::super::prelude::*;
 /// arity validation knows every one of them. `_datetime_replace` takes
 /// arbitrary keyword names (`replace(year=..., tzinfo=...)`), which is why it
 /// is the one `kw_dynamic` entry.
-pub(crate) static DATETIME_FUNCTIONS: [FunctionSpec; 62] = [
+pub(crate) static DATETIME_FUNCTIONS: [FunctionSpec; 63] = [
         // Class-level constructors (`@staticmethod`s in CPython).
         kw("_datetime_now", 0, 1, Type::Any, &["tz"]),
         f("_datetime_utcnow", 0, 0, Type::Any),
@@ -57,6 +57,7 @@ pub(crate) static DATETIME_FUNCTIONS: [FunctionSpec; 62] = [
         f("_datetime_tzinfo_utcoffset", 1, 2, Type::Any),
         f("_datetime_tzinfo_dst", 1, 2, Type::Any),
         f("_datetime_tzinfo_tzname", 1, 2, Type::Any),
+        f("_datetime_tzinfo_fromutc", 2, 2, Type::Any),
         f("_datetime_repr", 1, 1, Type::Str),
         f("_datetime_str", 1, 1, Type::Str),
         // Rich comparisons and arithmetic.

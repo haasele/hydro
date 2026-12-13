@@ -732,7 +732,18 @@ fn csv_reader_with(
                 break;
             }
             match value::as_str(item) {
-                Some(line) => text.push_str(line),
+                Some(line) => {
+                    // Each item is one line, with or without its own line
+                    // terminator: CPython's parser ends a record at the item
+                    // boundary, so a missing terminator must not merge it with
+                    // the next line (`csv.reader(["a,b", "c,d"])` is two rows).
+                    if !text.is_empty()
+                        && !matches!(text.as_bytes().last(), Some(b'\n' | b'\r'))
+                    {
+                        text.push('\n');
+                    }
+                    text.push_str(line);
+                }
                 None => {
                     heap::release_roots(roots);
                     return csv_type_error(format!(

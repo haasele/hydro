@@ -644,6 +644,66 @@ pub extern "C" fn PyObject_GetBuffer(
     0
 }
 
+/// `PyBuffer_IsContiguous`: whether `view` is contiguous in the requested
+/// order (`'C'` for C-contiguous, `'F'` for Fortran-contiguous).
+#[no_mangle]
+pub extern "C" fn PyBuffer_IsContiguous(view: *const Py_buffer, order: c_char) -> c_int {
+    if view.is_null() {
+        return 0;
+    }
+    // SAFETY: `view` is the caller's live Py_buffer.
+    let view = unsafe { &*view };
+    if !view.suboffsets.is_null() {
+        return 0;
+    }
+    if view.ndim == 0 {
+        return 1;
+    }
+    if view.ndim == 1 {
+        return (view.shape.is_null()
+            || view.strides.is_null()
+            || unsafe { *view.strides == view.itemsize }) as c_int;
+    }
+    if view.shape.is_null() || view.strides.is_null() {
+        return 0;
+    }
+    // SAFETY: `ndim` dimensions are published in `shape`/`strides`.
+    let shape = unsafe { std::slice::from_raw_parts(view.shape, view.ndim as usize) };
+    let strides = unsafe { std::slice::from_raw_parts(view.strides, view.ndim as usize) };
+    let total = shape
+        .iter()
+        .fold(view.itemsize, |size, extent| size * *extent);
+    if total != view.len {
+        return 0;
+    }
+    match order as u8 {
+        b'C' => {
+            // The last axis is innermost: stride[i] is the size of every later
+            // axis times the item size.
+            let mut stride = view.itemsize;
+            for dim in (0..shape.len()).rev() {
+                if strides[dim] != stride {
+                    return 0;
+                }
+                stride *= shape[dim];
+            }
+            1
+        }
+        b'F' => {
+            // The first axis is innermost.
+            let mut stride = view.itemsize;
+            for dim in 0..shape.len() {
+                if strides[dim] != stride {
+                    return 0;
+                }
+                stride *= shape[dim];
+            }
+            1
+        }
+        _ => 0,
+    }
+}
+
 /// `PyBuffer_Release`: releases a view obtained from `PyObject_GetBuffer`.
 #[no_mangle]
 pub extern "C" fn PyBuffer_Release(view: *mut Py_buffer) {

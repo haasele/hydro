@@ -51,6 +51,29 @@ fn iterator_result_type_name(value: i64) -> &'static str {
     value::instance_class_name(value).unwrap_or_else(|| value::type_name(value))
 }
 
+/// Calls a class namespace's `__iter__` with `obj` bound as the receiver.
+///
+/// A generated method with signature metadata binds through the shared method
+/// binder; a native slot trampoline or a runtime-assigned function takes the
+/// receiver as its leading argument.
+fn call_iter_function(obj: i64, class: i64, function: i64) -> i64 {
+    if !value::function_signature(function).is_empty() && value::function_full_entry(function) != 0
+    {
+        crate::core::methods::call_user_method(
+            obj,
+            class,
+            hydro_ir::MethodKind::Normal,
+            function,
+            "__iter__",
+            &[],
+            &[],
+        )
+    } else {
+        let arguments = [obj];
+        crate::core::builtins::call(function, 1, arguments.as_ptr())
+    }
+}
+
 /// Whether `obj` implements the iteration protocol, including the legacy
 /// `__getitem__` sequence protocol. A failed lookup is cleared so callers can
 /// fall back to their own operator error.
@@ -126,37 +149,48 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
         if iter_entry.is_none() && sequence_protocol_class(instance.class) {
             return iter_new_sequence(obj);
         }
-        if let Some(value::ClassEntry::Method(hydro_ir::MethodKind::Normal, function)) = iter_entry
-        {
-            // `__iter__ = None` disables iterability (CPython's empty `tp_iter`
-            // slot); it must not be called as a function.
-            if function == value::NONE {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    &format!("'{}' object is not iterable", iterable_type_name(obj)),
-                );
+        // Bind the `__iter__` the class namespace actually holds. A runtime
+        // assignment (`LazyList.__iter__ = _lazy`, pytz's lazily filled list)
+        // lands in the namespace overlay as a plain function and must bind the
+        // receiver, while a user descriptor goes through `__get__` itself.
+        let dispatched = match iter_entry {
+            Some(value::ClassEntry::Method(hydro_ir::MethodKind::Normal, function)) => {
+                if function == value::NONE {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("'{}' object is not iterable", iterable_type_name(obj)),
+                    );
+                }
+                Some(call_iter_function(obj, instance.class, function))
             }
-            // A native method (`typing.TypeVarTuple.__iter__`, for example)
-            // carries parameter metadata and a uniform full-argv trampoline
-            // instead of a callable body, so `builtins::call` would dispatch it
-            // through the module table and miss the trampoline. Bind it through
-            // the shared method binder like every other native method.
-            let result = if !value::function_signature(function).is_empty()
-                && value::function_full_entry(function) != 0
-            {
-                crate::core::methods::call_user_method(
-                    obj,
-                    instance.class,
-                    hydro_ir::MethodKind::Normal,
-                    function,
-                    "__iter__",
-                    &[],
-                    &[],
+            Some(value::ClassEntry::Attr(entry)) => {
+                if entry == value::NONE {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("'{}' object is not iterable", iterable_type_name(obj)),
+                    );
+                }
+                Some(
+                    if let Some(bound) =
+                        crate::core::methods::descriptor_get(entry, obj, instance.class)
+                    {
+                        if exc::pending() {
+                            return value::NONE;
+                        }
+                        crate::core::builtins::call(bound, 0, std::ptr::null())
+                    } else if value::as_function(entry).is_some() {
+                        call_iter_function(obj, instance.class, entry)
+                    } else {
+                        let arguments = [obj];
+                        crate::core::builtins::call(entry, 1, arguments.as_ptr())
+                    },
                 )
-            } else {
-                let arguments = [obj];
-                crate::core::builtins::call(function, 1, arguments.as_ptr())
-            };
+            }
+            // `__iter__` absent or owned by a non-normal slot: the builtin
+            // payload branches below handle the value.
+            _ => None,
+        };
+        if let Some(result) = dispatched {
             if exc::pending() {
                 return value::NONE;
             }

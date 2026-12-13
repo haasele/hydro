@@ -121,6 +121,21 @@ fn environ_dict() -> i64 {
     dict
 }
 
+/// `os._Environ`: the type CPython gives `os.environ`.
+///
+/// Hydro's `os.environ` is a plain dict (programs mutate it directly), so this
+/// class exists for the type markers that name it (rich's `pretty` keys its
+/// brace table by `os._Environ`).
+fn environ_class() -> i64 {
+    const KEY: &str = "os._Environ.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let class = value::class_new("_Environ".to_string(), NONE, Vec::new());
+    globals::registry_set(KEY, class);
+    class
+}
+
 /// Looks up `name` in the cached `os.environ` mapping, if it was materialised.
 fn environ_cached_get(name: &str) -> Option<i64> {
     let dict = globals::registry_get("os.environ")?;
@@ -7752,6 +7767,9 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
             value::str_from_bytes(pathsep.as_bytes())
         }
         "environ" => environ_dict(),
+        // `os._Environ`: the type CPython gives `os.environ`. Programs use it
+        // as a mapping key/type marker (rich's pretty printer).
+        "_Environ" => environ_class(),
         "supports_dir_fd" | "supports_fd" | "supports_follow_symlinks"
         | "supports_effective_ids" => value::set_new(Vec::new()),
         // `os.pathconf_names`: the name table `pathconf` accepts.

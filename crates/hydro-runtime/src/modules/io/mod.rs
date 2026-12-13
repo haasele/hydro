@@ -1812,6 +1812,18 @@ fn tw_buffer(instance: i64) -> Option<i64> {
     value::instance_attr(instance, TW_BUFFER).filter(|buffer| *buffer != NONE)
 }
 
+/// A Python-level buffered reader (`zipfile._ZipExtFile`) wrapped by a
+/// `TextIOWrapper`.
+///
+/// CPython accepts any object with the buffered-I/O protocol; the native
+/// `File`/`BytesIO` paths above cover the runtime's own streams, and a heap
+/// instance is driven through its `read`/`close` methods.
+fn tw_generic_buffer(buffer: i64) -> bool {
+    value::as_instance(buffer).is_some()
+        && value::as_file(buffer).is_none()
+        && bytes_io_instance(buffer).is_none()
+}
+
 pub(crate) fn tw_file(instance: i64) -> Option<&'static value::FileState> {
     value::as_file(tw_buffer(instance)?)
 }
@@ -1841,6 +1853,9 @@ fn tw_check_open(instance: i64) -> Option<i64> {
     let buffer = tw_buffer(instance);
     let buffer_closed = match buffer {
         Some(buffer) if bytes_io_instance(buffer).is_some() => {
+            value::instance_attr(buffer, IO_CLOSED) == Some(TRUE)
+        }
+        Some(buffer) if tw_generic_buffer(buffer) => {
             value::instance_attr(buffer, IO_CLOSED) == Some(TRUE)
         }
         Some(buffer) => match value::as_file(buffer) {
@@ -1915,7 +1930,7 @@ fn text_io_wrapper_init(existing: i64, args: &[i64]) -> i64 {
         return exc::raise_with_message(TYPE_ERROR, "TextIOWrapper() missing buffer argument");
     };
     let file = value::as_file(buffer);
-    if file.is_none() && bytes_io_instance(buffer).is_none() {
+    if file.is_none() && bytes_io_instance(buffer).is_none() && !tw_generic_buffer(buffer) {
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!(
@@ -1989,8 +2004,17 @@ fn text_io_wrapper_init(existing: i64, args: &[i64]) -> i64 {
     let write_through = args.get(5).copied().is_some_and(value::truthy);
     // Snapshot the buffer's metadata before allocating the instance. A
     // BytesIO sink has no path and is a binary write stream.
+    let generic = file.is_none() && bytes_io_instance(buffer).is_none();
     let (name, mode, binary) = match file {
         Some(file) => (file.path().to_string(), file.mode(), file.binary()),
+        None if generic => (
+            value::instance_attr(buffer, "name")
+                .and_then(value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            'r',
+            true,
+        ),
         None => (String::new(), 'w', true),
     };
     let instance = if existing == NONE {
@@ -2589,8 +2613,13 @@ fn tw_read_remaining(instance: i64) -> Result<TwRead, i64> {
 /// Repositions the buffer to `start + consumed` so an under-read does not
 /// discard unread data.
 fn tw_reposition(instance: i64, start: usize, consumed: usize) -> Option<i64> {
-    let file = tw_file(instance)?;
     let target = i64::try_from(start.saturating_add(consumed)).unwrap_or(value::MAX_INT);
+    if let Some(buffer) = tw_buffer(instance).filter(|buffer| tw_generic_buffer(*buffer)) {
+        let args = [encode_int(target), encode_int(0)];
+        crate::core::methods::call(buffer, b"seek".as_ptr(), 4, 2, args.as_ptr());
+        return if exc::pending() { Some(NONE) } else { None };
+    }
+    let file = tw_file(instance)?;
     match file.seek(target, 0) {
         Ok(()) => None,
         Err(error) => Some(value::raise_file_error(error)),
@@ -3034,6 +3063,8 @@ fn tw_close(instance: i64) -> i64 {
     }
     if let Some(stream) = tw_buffer(instance).and_then(bytes_io_instance) {
         bytes_io_method("close", &[stream]);
+    } else if let Some(buffer) = tw_buffer(instance).filter(|buffer| tw_generic_buffer(*buffer)) {
+        crate::core::methods::call(buffer, b"close".as_ptr(), 5, 0, std::ptr::null());
     } else if let Some(file) = tw_file(instance) {
         file.close();
     }

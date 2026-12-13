@@ -820,18 +820,14 @@ fn pure_path_classes_construct_and_compare() {
         "a/b",
     );
 
-    // Constructor diagnostics: wrong type, too many segments, keywords.
+    // Constructor diagnostics: wrong type and keywords. Valid path segments
+    // are variadic and joined with `PathBuf::push` rules, like CPython.
     let _ = call_value(pure, &[hydro_int(1)]);
     assert_eq!(error_tag(), 1);
     assert_error_text(error_message(), "PurePath() argument must be str, not int");
     clear_error();
-    let _ = call_value(pure, &[text("a"), text("b")]);
-    assert_eq!(error_tag(), 1);
-    assert_error_text(
-        error_message(),
-        "PurePath() expected at most 1 argument, got 2",
-    );
-    clear_error();
+    assert_path(call_value(pure, &[text("a"), text("b")]), "a/b");
+    assert_path(call_value(pure, &[text("a"), text("/b")]), "/b");
     let _ = call_kw(pure, &[], &[("path", text("a"))]);
     assert_eq!(error_tag(), 1);
     assert_error_text(error_message(), "PurePath() takes no keyword arguments");

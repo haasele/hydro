@@ -1,5 +1,7 @@
 //! `pathlib`: the native `Path` constructor and the pure-path classes.
 
+use hydro_ir::{MethodKind, ParamKind};
+
 use super::ModuleDef;
 use super::*;
 
@@ -31,19 +33,61 @@ pub(crate) fn pathlib_class_value(name: &str) -> Option<i64> {
     if let Some(class) = globals::registry_get(&key) {
         return Some(class);
     }
-    let class = value::class_new(name.to_string(), NONE, Vec::new());
+    // A user subclass (`class PackagePath(PurePosixPath)`) is an ordinary
+    // attribute bag whose native payload is a `Path` value. The inherited
+    // `__init__` builds that payload from the variadic path segments.
+    let init = value::native_function_new("pathlib", "PurePath.__init__", 2);
+    let roots = crate::heap::root_values(std::slice::from_ref(&init));
+    value::function_set_signature(
+        init,
+        vec![
+            value::ParamMeta {
+                name: "self".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            },
+            value::ParamMeta {
+                name: "pathsegments".to_string(),
+                kind: ParamKind::VarArg,
+                default: None,
+            },
+        ],
+    );
+    value::function_set_full_entry(init, pathlib_init_entry as *const () as usize);
+    let class = value::class_new_full(
+        name.to_string(),
+        NONE,
+        vec![("__init__".to_string(), init, MethodKind::Normal)],
+        Vec::new(),
+    );
     globals::registry_set(&key, class);
+    crate::heap::release_roots(roots);
     Some(class)
+}
+
+/// `PurePath.__init__(self, *pathsegments)` for a user subclass instance:
+/// build the native `Path` payload the inherited path surface operates on.
+pub(crate) extern "C" fn pathlib_init_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `(self, variadic_segments_list)`.
+    let (instance, segments) = unsafe { (*argv, *argv.add(1)) };
+    let args = value::as_list(segments).map(<[i64]>::to_vec).unwrap_or_default();
+    let roots = crate::heap::root_values(&[instance, segments]);
+    let path = pathlib_construct("Path", &args);
+    if !exc::pending() {
+        value::instance_setattr(instance, value::PATH_PAYLOAD_ATTR.to_string(), path);
+    }
+    crate::heap::release_roots(roots);
+    NONE
 }
 
 /// Instantiates one of the cached pure-path classes, if `class` is one.
 ///
 /// Called from the core class-call paths before generic instantiation. The
-/// constructor accepts at most one positional path segment (the same shape
-/// `pathlib.Path` supports) and no keywords. On a POSIX host `WindowsPath`
-/// raises `NotImplementedError`, matching CPython; `PosixPath` does the same
-/// on Windows. The `Pure*` classes are platform-independent, but they store
-/// the raw text without Windows-specific parsing or normalisation.
+/// constructor is variadic like CPython's `PurePath(*pathsegments)` and takes
+/// no keywords. On a POSIX host `WindowsPath` raises `NotImplementedError`,
+/// matching CPython; `PosixPath` does the same on Windows. The `Pure*` classes
+/// are platform-independent, but they store the raw text without
+/// Windows-specific parsing or normalisation.
 pub(crate) fn pathlib_instantiate(
     class: i64,
     args: &[i64],
@@ -78,12 +122,6 @@ pub(crate) fn pathlib_instantiate(
             "cannot instantiate 'PosixPath' on your system",
         ));
     }
-    if args.len() > 1 {
-        return Some(exc::raise_with_message(
-            TYPE_ERROR,
-            &format!("{name}() expected at most 1 argument, got {}", args.len()),
-        ));
-    }
     Some(pathlib_construct(name, args))
 }
 
@@ -112,24 +150,46 @@ fn pathlib_call(function: &str, args: &[i64]) -> i64 {
 }
 
 /// Shared path value construction for `Path` and the pure-path classes.
+///
+/// CPython's constructors are variadic: every segment is appended with
+/// `PathBuf::push` rules, so an absolute later segment resets the result
+/// (`Path('/a', '/b') == '/b'`). An omitted keyword slot arrives as `None` and
+/// is skipped; an empty segment list is `Path('.')`.
 fn pathlib_construct(constructor: &str, args: &[i64]) -> i64 {
-    let arg = args.first().copied().unwrap_or(NONE);
-    if arg == NONE {
+    let mut segments: Vec<String> = Vec::with_capacity(args.len());
+    for arg in args {
+        if *arg == NONE {
+            continue;
+        }
+        if let Some(text) = value::as_str(*arg) {
+            segments.push(text.to_string());
+            continue;
+        }
+        if let Some(state) = value::as_path(*arg) {
+            segments.push(state.path().to_string());
+            continue;
+        }
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("{constructor}() argument must be str, not {}", value::type_name(*arg)),
+        );
+    }
+    if segments.is_empty() {
         return value::path_new(".".to_string());
     }
-    if let Some(text) = value::as_str(arg) {
-        return value::path_new(text.to_string());
+    let mut joined = std::path::PathBuf::new();
+    for segment in &segments {
+        let part = std::path::Path::new(segment);
+        if part.is_absolute() {
+            joined = part.to_path_buf();
+        } else {
+            joined.push(part);
+        }
     }
-    if let Some(state) = value::as_path(arg) {
-        return value::path_new(state.path().to_string());
+    if joined.as_os_str().is_empty() {
+        joined.push(".");
     }
-    exc::raise_with_message(
-        TYPE_ERROR,
-        &format!(
-            "{constructor}() argument must be str, not {}",
-            value::type_name(arg)
-        ),
-    )
+    value::path_new(joined.to_string_lossy().into_owned())
 }
 
 /// Entry points consumed by the shared dispatcher through the generated
