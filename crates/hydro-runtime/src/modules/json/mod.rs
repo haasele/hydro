@@ -42,7 +42,17 @@ fn json_decode_error_class() -> i64 {
         }
     }
     let base = exc::exception_class(VALUE_ERROR);
-    let class = value::class_new("JSONDecodeError".to_string(), base, Vec::new());
+    let class = value::class_new_full(
+        "JSONDecodeError".to_string(),
+        base,
+        Vec::new(),
+        // `json.JSONDecodeError` is defined in `json.decoder`, so CPython's
+        // traceback renders the module-qualified spelling.
+        vec![(
+            "__module__".to_string(),
+            value::str_alloc("json.decoder".to_string()),
+        )],
+    );
     let roots = crate::heap::root_values(&[class]);
     globals::registry_set(KEY, class);
     globals::registry_set(GENERATION, generation);
@@ -71,10 +81,16 @@ fn json_line_col(source: &str, pos: usize) -> (i64, i64) {
 /// `msg`/`pos`/`lineno`/`colno`/`doc` attributes.
 fn json_parse_error_at(message: &str, source: &str, pos: usize) -> i64 {
     let class = json_decode_error_class();
+    let (lineno, colno) = json_line_col(source, pos);
+    // CPython's `JSONDecodeError.__init__` renders the reported position into
+    // the exception's `args`, so `str(e)` and the traceback end with
+    // `msg: line L column C (char P)`; the bare `msg` stays an attribute.
+    let rendered = format!("{message}: line {lineno} column {colno} (char {pos})");
     let message_value = value::str_alloc(message.to_string());
+    let rendered_value = value::str_alloc(rendered.clone());
     let source_value = value::str_alloc(source.to_string());
-    let roots = crate::heap::root_values(&[class, message_value, source_value]);
-    let instance = crate::builtins::call(class, 1, &message_value as *const i64);
+    let roots = crate::heap::root_values(&[class, message_value, rendered_value, source_value]);
+    let instance = crate::builtins::call(class, 1, &rendered_value as *const i64);
     if exc::pending() {
         crate::heap::release_roots(roots);
         return NONE;
@@ -88,7 +104,8 @@ fn json_parse_error_at(message: &str, source: &str, pos: usize) -> i64 {
         let data = match value::exception_data(instance) {
             Some(data) => data.clone(),
             None => {
-                let plain = exc::exception_value(VALUE_ERROR, message, vec![message.to_string()]);
+                let plain =
+                    exc::exception_value(VALUE_ERROR, &rendered, vec![rendered.to_string()]);
                 match value::exception_clone(plain) {
                     Some(data) => data,
                     None => {
@@ -101,7 +118,6 @@ fn json_parse_error_at(message: &str, source: &str, pos: usize) -> i64 {
         value::exc_instance_new(class, data)
     };
     let instance_roots = crate::heap::root_values(&[instance]);
-    let (lineno, colno) = json_line_col(source, pos);
     for (name, item) in [
         ("msg", message_value),
         ("doc", source_value),

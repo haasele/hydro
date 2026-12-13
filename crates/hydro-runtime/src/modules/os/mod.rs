@@ -1260,10 +1260,32 @@ fn os_filesystem_operand(v: i64) -> Option<(std::ffi::OsString, String)> {
             return Some((std::ffi::OsString::from(&text), text));
         }
     }
-    value::as_path(v).map(|path| {
+    if let Some(path) = value::as_path(v) {
         let text = path.path().to_string();
-        (std::ffi::OsString::from(&text), text)
-    })
+        return Some((std::ffi::OsString::from(&text), text));
+    }
+    match os_instance_fspath(v) {
+        Some(FspathPayload::Text(text)) => {
+            return Some((std::ffi::OsString::from(&text), text));
+        }
+        Some(FspathPayload::Bytes(bytes)) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                return Some((
+                    std::ffi::OsString::from_vec(bytes.clone()),
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                ));
+            }
+            #[cfg(not(unix))]
+            {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                return Some((std::ffi::OsString::from(&text), text));
+            }
+        }
+        None => {}
+    }
+    None
 }
 
 /// `os.stat(path, *, dir_fd=None, follow_symlinks=True)`: the metadata of
@@ -1601,20 +1623,17 @@ fn os_raise_process_error(function: &str, message: &str) -> i64 {
 /// matching the errno.
 fn os_makedirs(args: &[i64]) -> i64 {
     let argument = args.first().copied().unwrap_or(NONE);
-    let path = if let Some(text) = value::as_str(argument) {
-        OsString::from(text)
-    } else if let Some(bytes) = os_bytes_operand(argument) {
-        os_string_from_bytes(&bytes)
-    } else if let Some(path) = value::as_path(argument) {
-        OsString::from(path.path())
-    } else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "makedirs() argument must be a path string, not {}",
-                value::type_name(argument)
-            ),
-        );
+    let path = match os_filesystem_operand(argument) {
+        Some((path, _)) => path,
+        None => {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "makedirs() argument must be a path string, not {}",
+                    value::type_name(argument)
+                ),
+            );
+        }
     };
     // The frontend pads omitted keyword arguments with `None`, so `None` in
     // either optional slot selects the default.
@@ -3915,7 +3934,7 @@ fn os_mkdir(args: &[i64]) -> i64 {
             );
         }
     }
-    let Some(path) = value::as_path_like(args[0]) else {
+    let Some((path_os, path)) = os_filesystem_operand(args[0]) else {
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!(
@@ -3942,22 +3961,22 @@ fn os_mkdir(args: &[i64]) -> i64 {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        let Ok(c_path) = CString::new(std::ffi::OsStr::new(path).as_bytes()) else {
+        let Ok(c_path) = CString::new(path_os.as_bytes()) else {
             return exc::raise_with_message(VALUE_ERROR, "embedded null byte");
         };
         // SAFETY: `c_path` is a valid NUL-terminated path for this call.
         let result = unsafe { libc::mkdir(c_path.as_ptr(), mode as libc::mode_t) };
         if result != 0 {
-            return os_syscall_error("mkdir", std::io::Error::last_os_error(), Some(path));
+            return os_syscall_error("mkdir", std::io::Error::last_os_error(), Some(&path));
         }
         NONE
     }
     #[cfg(not(unix))]
     {
         let _ = mode;
-        match std::fs::create_dir(path) {
+        match std::fs::create_dir(&path_os) {
             Ok(()) => NONE,
-            Err(error) => os_syscall_error("mkdir", error, Some(path)),
+            Err(error) => os_syscall_error("mkdir", error, Some(&path)),
         }
     }
 }
@@ -5516,13 +5535,21 @@ fn os_rename_operand(
     }
     match value::as_path_like(argument) {
         Some(path) => Ok((std::ffi::OsString::from(path), path.to_string())),
-        None => Err(exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "{function}: {role} should be string, bytes or os.PathLike, not {}",
-                value::type_name(argument)
-            ),
-        )),
+        None => match os_instance_fspath(argument) {
+            Some(FspathPayload::Text(text)) => Ok((std::ffi::OsString::from(&text), text)),
+            Some(FspathPayload::Bytes(bytes)) => Ok((
+                os_string_from_bytes(&bytes),
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )),
+            None if exc::pending() => Err(NONE),
+            None => Err(exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "{function}: {role} should be string, bytes or os.PathLike, not {}",
+                    value::type_name(argument)
+                ),
+            )),
+        },
     }
 }
 
@@ -6308,17 +6335,24 @@ fn os_scandir(args: &[i64]) -> i64 {
         Ok(entries) => entries,
         Err(error) => return os_stat_error(error, &directory),
     };
+    // Collect first: `pathlib.Path.iterdir` (pure Python over `os.scandir`)
+    // needs a stable order for reproducible output, and CPython defines the
+    // scandir order as arbitrary.
+    let entries = {
+        let mut gathered = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) => gathered.push(entry),
+                Err(error) => return os_stat_error(error, &directory),
+            }
+        }
+        gathered.sort_by_key(|entry| entry.file_name());
+        gathered
+    };
     let entries_list = value::list_new(Vec::new());
     let roots = heap::root_values(&[entries_list]);
     let class = os_dir_entry_class();
     for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                heap::release_roots(roots);
-                return os_stat_error(error, &directory);
-            }
-        };
         let name_os = entry.file_name();
         let name = if bytes_names {
             value::bytes_new(os_str_bytes(&name_os))

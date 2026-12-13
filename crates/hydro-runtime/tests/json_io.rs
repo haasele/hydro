@@ -161,7 +161,8 @@ fn invalid_json_raises_value_error() {
     let loaded = module("json", "load", &[file]);
     assert_eq!(loaded, hydro_none());
     assert_eq!(error_tag(), VALUE_ERROR);
-    assert_error_text(error_message(), "Expecting value");
+    // CPython's `JSONDecodeError.__str__` renders the reported position.
+    assert_error_text(error_message(), "Expecting value: line 1 column 7 (char 6)");
     clear_error();
     close(file);
 }
@@ -249,7 +250,7 @@ fn load_reads_only_the_remaining_file_content() {
     let second = module("json", "load", &[file]);
     assert_eq!(second, hydro_none());
     assert_eq!(error_tag(), VALUE_ERROR);
-    assert_error_text(error_message(), "Expecting value");
+    assert_error_text(error_message(), "Expecting value: line 1 column 1 (char 0)");
     clear_error();
     close(file);
 }
