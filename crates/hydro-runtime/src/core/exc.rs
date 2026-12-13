@@ -1544,6 +1544,8 @@ impl Activation {
                 snapshot: Mutex::new(None),
             },
             object: Mutex::new((0, NONE)),
+            object_root: Mutex::new(None),
+            live: AtomicBool::new(true),
         }
     }
 }
@@ -1583,10 +1585,19 @@ pub(crate) struct FrameData {
     /// Identity-stable frame object for this activation: `(heap generation,
     /// tagged frame)`. `sys._getframe()` and a traceback's `tb_frame` are the
     /// same object in CPython, so both materialise through [`frame_object`]
-    /// and share this slot. The cached value is a permanent thread root
-    /// (Rust-side state the collector cannot see) and is validated against the
-    /// heap generation, so a reset never hands out a dangling pointer.
+    /// and share this slot. The cached value is validated against the heap
+    /// generation, so a reset never hands out a dangling pointer.
     pub(crate) object: Mutex<(u64, i64)>,
+    /// Persistent-root slot keeping the cached frame object alive while this
+    /// activation runs. [`frame_leave`] releases it (and clears `object`), so a
+    /// throwaway traceback built for a caught exception does not leave a
+    /// permanent root (and its FrameData↔frame reference cycle) behind; only a
+    /// frame object still referenced by a retained traceback survives.
+    pub(crate) object_root: Mutex<Option<usize>>,
+    /// Whether this activation is still on the call stack. Ended records are
+    /// materialised lazily (e.g. `f_back`) and keep the older permanent-root
+    /// behaviour, since no later [`frame_leave`] can release them.
+    pub(crate) live: AtomicBool,
 }
 
 impl FrameData {
@@ -1884,6 +1895,31 @@ pub(crate) fn frame_leave() {
     let Some(data) = activation.cached.take() else {
         return;
     };
+    // This record has left the stack: release the frame-object cache slot and
+    // clear the cache before the retention check below. A traceback that the
+    // program did not keep then stops pinning the FrameData↔frame cycle, while
+    // a retained frame (still referenced by a traceback) leaves the strong
+    // count above one and keeps its locals snapshot.
+    data.live.store(false, Ordering::Relaxed);
+    let had_object = {
+        let mut slot = data
+            .object_root
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = slot.take();
+        let mut cache = data
+            .object
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(index) = index {
+            let cached = cache.1;
+            if cached != NONE {
+                crate::heap::release_persistent_root(index, cached);
+            }
+        }
+        *cache = (0, NONE);
+        index.is_some()
+    };
     let base = data.locals.base.swap(0, Ordering::Relaxed);
     let slots = data.locals.slots.swap(0, Ordering::Relaxed);
     if base == 0 || slots == 0 {
@@ -1895,10 +1931,14 @@ pub(crate) fn frame_leave() {
     // leaves the precise frame registered until after `hydro_frame_leave`).
     if Arc::strong_count(&data) > 1 {
         let dict = build_locals_dict(&data.locals.names, base as *mut i64, slots);
-        // The record is native memory outside the collector's graph, so the
-        // snapshot is registered as a process-wide root. It stays valid until
-        // the runtime reset, exactly like a cached module value.
-        crate::heap::add_global_root(dict);
+        // A materialised frame object exposes the snapshot to the collector
+        // (`ObjDataRef::Frame`), so a retained traceback keeps it alive without
+        // a process-wide root. A record kept alive only by a child's `parent`
+        // link has no frame object to trace it, so that rarer case still needs
+        // the global root until `f_back` materialises one.
+        if !had_object {
+            crate::heap::add_global_root(dict);
+        }
         *data
             .locals
             .snapshot
@@ -2045,12 +2085,17 @@ pub(crate) fn getframe(depth: usize) -> i64 {
 /// CPython's frame objects are singletons per activation (`sys._getframe() is
 /// tb.tb_frame`), so every materialisation of the same record returns the same
 /// heap value. The cache lives in the record itself and is validated against
-/// the heap generation, which is what a runtime reset changes; the value is
-/// rooted permanently because that Rust-side slot is invisible to the
-/// collector.
+/// the heap generation, which is what a runtime reset changes.
+///
+/// A *live* activation owns its cached object through a persistent-root slot
+/// (`object_root`) that [`frame_leave`] releases, so the FrameData↔frame cycle
+/// left by a throwaway traceback (the common case: an exception is caught and
+/// dropped by the same call) is collected instead of leaking a permanent root
+/// per raise. An already-ended record (lazily materialised `f_back`) has no
+/// later leave to release a slot, so it keeps the permanent root it always had.
 pub(crate) fn frame_object(data: Arc<FrameData>) -> i64 {
     let generation = crate::heap::generation();
-    {
+    if !data.live.load(Ordering::Relaxed) {
         let cache = data
             .object
             .lock()
@@ -2060,9 +2105,42 @@ pub(crate) fn frame_object(data: Arc<FrameData>) -> i64 {
             crate::heap::add_thread_root(cached);
             return cached;
         }
+        drop(cache);
+        let frame = value::frame_new(data.clone());
+        crate::heap::add_thread_root(frame);
+        *data
+            .object
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = (generation, frame);
+        return frame;
+    }
+    // Live activation: keep the cache in a persistent slot owned by this record
+    // and released by `frame_leave`.
+    let mut slot = data
+        .object_root
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    {
+        let cache = data
+            .object
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (cached_generation, cached) = *cache;
+        if cached_generation == generation && cached != NONE {
+            return cached;
+        }
+        // A reset clears the persistent table; an old slot index is meaningless.
+        if cached_generation != generation {
+            *slot = None;
+        }
     }
     let frame = value::frame_new(data.clone());
-    crate::heap::add_thread_root(frame);
+    let roots = crate::heap::root_values(std::slice::from_ref(&frame));
+    match *slot {
+        Some(index) => crate::heap::set_persistent_root(index, frame),
+        None => *slot = Some(crate::heap::add_persistent_root(frame)),
+    }
+    crate::heap::release_roots(roots);
     *data
         .object
         .lock()
@@ -2346,23 +2424,19 @@ pub(crate) fn current_frames() -> i64 {
 /// keywords are not traced.
 const EXC_SIDE_ID_KEY: &str = "$exc_id";
 
+/// Reserved payload keyword holding the exception's `__traceback__`.
+///
+/// Storing the chain on the exception (a traced GC edge) means its lifetime
+/// follows the exception's; a side table would need a permanent thread root for
+/// every caught exception and grow without bound.
+const EXC_TRACEBACK_KEY: &str = "$exc_tb";
+
 /// Next exception side id. Global (not thread-local) so ids stay unique when
 /// an exception object is observed from another thread; the side tables are
 /// per-thread, but a foreign id can then never alias a local entry.
 static NEXT_SIDE_ID: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    /// `__traceback__` values assigned explicitly (`with_traceback(...)` or
-    /// `e.__traceback__ = tb`) or materialised while the exception unwinds.
-    /// CPython stores the traceback on the exception; Hydro's payload keeps
-    /// only the raise location, so the chain lives in this side table keyed by
-    /// the exception's [`EXC_SIDE_ID_KEY`] identity. Keying by the tagged value
-    /// (a reused heap address) would let an unrelated exception observe a
-    /// stale entry. Every entry is a permanent thread root (the table is
-    /// Rust-side state the collector cannot see) and the table is cleared by
-    /// [`init`].
-    static TRACEBACKS: RefCell<HashMap<i64, i64>> = RefCell::new(HashMap::new());
-
     /// The cached `traceback` class together with the heap generation it
     /// belongs to.
     static TRACEBACK_CLASS_CACHE: RefCell<Option<(u64, i64)>> = const { RefCell::new(None) };
@@ -2479,33 +2553,28 @@ fn exception_side_id(exception: i64) -> Option<i64> {
 /// differs from "never assigned": a payload that records a raise location would
 /// otherwise report a synthesised chain again.
 fn explicit_traceback(exception: i64) -> Option<i64> {
-    let id = exception_side_id(exception)?;
-    TRACEBACKS.with(|tracebacks| tracebacks.borrow().get(&id).copied())
+    value::exception_data(exception).and_then(|data| keyword_value(data, EXC_TRACEBACK_KEY))
 }
 
 /// Stores (or clears, with `None`) the explicitly assigned `__traceback__` of
 /// `exception`. The `None` value is remembered so an explicit clear hides the
-/// synthesised raise-location chain.
+/// synthesised raise-location chain. The chain is a payload keyword, so the
+/// collector keeps it alive exactly as long as the exception.
 pub(crate) fn set_exception_traceback(exception: i64, traceback: i64) {
-    let Some(id) = ensure_exception_side_id(exception) else {
-        return;
-    };
-    if traceback != NONE {
-        crate::heap::add_thread_root(traceback);
+    let roots = crate::heap::root_values(&[exception, traceback]);
+    if let Some(data) = exception_data_mut(exception) {
+        set_exception_keyword(data, EXC_TRACEBACK_KEY, traceback);
     }
-    TRACEBACKS.with(|tracebacks| {
-        tracebacks.borrow_mut().insert(id, traceback);
-    });
+    crate::heap::release_roots(roots);
 }
 
 /// Drops an explicit "no traceback" marker when the exception is raised again:
 /// the new raise records a location, so the synthesised chain applies again.
 fn clear_explicit_none(exception: i64) {
     if explicit_traceback(exception) == Some(NONE) {
-        if let Some(id) = exception_side_id(exception) {
-            TRACEBACKS.with(|tracebacks| {
-                tracebacks.borrow_mut().remove(&id);
-            });
+        if let Some(data) = exception_data_mut(exception) {
+            data.keywords
+                .retain(|(keyword, _)| keyword != EXC_TRACEBACK_KEY);
         }
     }
 }
@@ -2562,6 +2631,8 @@ fn traceback_site_frame(data: &ExcData) -> i64 {
             snapshot: Mutex::new(None),
         },
         object: Mutex::new((0, NONE)),
+        object_root: Mutex::new(None),
+        live: AtomicBool::new(false),
     }))
 }
 
@@ -3218,7 +3289,6 @@ pub(crate) fn init() {
     // heap that is about to be freed.
     STAR_SESSIONS.with(|sessions| sessions.borrow_mut().clear());
     NOTES.with(|notes| notes.borrow_mut().clear());
-    TRACEBACKS.with(|tracebacks| tracebacks.borrow_mut().clear());
     NEXT_SIDE_ID.store(0, Ordering::Relaxed);
     PRESERVED_RERAISE.with(|slot| *slot.borrow_mut() = None);
     TRACEBACK_CLASS_CACHE.with(|cache| *cache.borrow_mut() = None);

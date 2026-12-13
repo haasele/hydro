@@ -1051,6 +1051,18 @@ class EnumType(type):
         for chain in bases:
             if getattr(chain, '__name__', None) in ('int', 'str', 'float', 'bytes', 'complex'):
                 return chain
+            # Hydro's native data-type classes (for example `datetime.date`)
+            # have no implicit `object` ancestor in `__mro__`, unlike classes
+            # defined in Python, and do not expose `__new__` in `__dict__`.
+            # Such a base is the enum's data type, which CPython discovers
+            # through the native `__new__` slot below.
+            if (
+                    chain is not object
+                    and not isinstance(chain, EnumType)
+                    and getattr(chain, '__mro__', None)
+                    and object not in chain.__mro__
+                    ):
+                return chain
         # a datatype has a __new__ method, or a __dataclass_fields__ attribute
         data_types = set()
         base_chain = set()

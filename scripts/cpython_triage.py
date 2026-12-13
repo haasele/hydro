@@ -95,6 +95,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -123,7 +124,14 @@ DEFAULT_WORKERS = 2
 MAX_WORKERS = 2
 # Cache schema tag: bumped when the oracle invocation itself changes so stale
 # script-mode results are not reused for the module-mode fallback.
-ORACLE_RUNNER = "module-fallback-v1"
+ORACLE_RUNNER = "home-prewarm-v2"
+# The uv-provided CPython interpreter ships no ``test`` package (and no
+# ``_testcapi``/``_testlimitedcapi``), so the official suite cannot run against
+# it as-is.  The helpers below rebuild those test-only pieces from the pinned
+# source tree and expose them together with the source ``test`` package, which
+# lets the oracle behave like an in-place CPython build.
+ORACLE_ENV_ROOT = OUT_ROOT / "oracle-env"
+ORACLE_MODULES_ROOT = OUT_ROOT / "oracle-modules"
 DEFAULT_TIMEOUT = 60.0
 DEFAULT_IDLE_SECONDS = 15.0
 DEFAULT_STUCK_SECONDS = 45.0
@@ -828,6 +836,7 @@ def write_log(
     cpython: Path,
     tea: Path,
     cpython_cmd: list[str],
+    hydro_cmd: list[str],
     cpython_run: dict,
     hydro_run: dict,
     cpython_stdout: Path,
@@ -866,7 +875,7 @@ def write_log(
                 ),
                 (
                     "Hydro",
-                    [str(tea), "infuse", "--color=never", str(test_path)],
+                    hydro_cmd,
                     ROOT,
                     hydro_run,
                     hydro_stdout,
@@ -996,6 +1005,24 @@ def evaluate_test(
     oracle_version: str = compat.TARGET_PYTHON,
 ) -> dict:
     lib_dir = source / "Lib"
+    name = subject_name(path)
+    module = oracle_module_name(path)
+    # With ``PYTHONHOME`` set the oracle runs through the prewarm driver: this
+    # keeps ``test.support.script_helper`` from isolating child processes, which
+    # otherwise cannot import the source ``test`` package.
+    use_driver = bool(cpython_env.get("PYTHONHOME"))
+    oracle_cwd = ORACLE_ENV_ROOT if use_driver else lib_dir
+    if path.is_dir():
+        # Package tests (``test_json``, ``test_unittest``) ship a ``load_tests``
+        # hook; Hydro cannot run that protocol yet, so drive it explicitly and
+        # let the run report zero executed tests.
+        hydro_cmd = [
+            str(tea),
+            "-c",
+            f"import unittest\nunittest.main(module={module!r}, argv=[{module!r}])\n",
+        ]
+    else:
+        hydro_cmd = [str(tea), "infuse", "--color=never", str(path)]
     workdir = Path(tempfile.mkdtemp(prefix=f"{path.stem}.", dir=str(log_path.parent)))
     cpython_stdout = workdir / "cpython.stdout"
     cpython_stderr = workdir / "cpython.stderr"
@@ -1004,39 +1031,48 @@ def evaluate_test(
     try:
         key = None
         cached = None
-        if oracle_cache is not None:
+        if oracle_cache is not None and path.is_file():
             try:
                 digest = triage_cache.file_digest(path)
             except OSError as exc:
                 log(f"warning: cannot hash {path} for the oracle cache: {exc}")
             else:
                 key = triage_cache.cache_key(
-                    f"{oracle_version}|{ORACLE_RUNNER}", path.name, digest
+                    f"{oracle_version}|{ORACLE_RUNNER}", name, digest
                 )
                 cached = oracle_cache.get(key)
-        cpython_cmd = [str(cpython), str(path)]
+        if use_driver:
+            driver = (
+                "from test.support import script_helper as _sh\n"
+                "_sh.interpreter_requires_environment()\n"
+                "import unittest\n"
+                f"unittest.main(module={module!r}, argv=[{module!r}])\n"
+            )
+            cpython_cmd = [str(cpython), "-c", driver]
+        else:
+            cpython_cmd = [str(cpython), str(path)]
         oracle_stdout = cpython_stdout
         oracle_stderr = cpython_stderr
         if cached is not None:
             cpython_run = cached_oracle_run(cached, cpython_stderr)
-            log(f"oracle cache: {path.name} hit ({cached.get('duration_ms')} ms)")
+            log(f"oracle cache: {name} hit ({cached.get('duration_ms')} ms)")
         else:
             cpython_run = run_in_group(
                 cpython_cmd,
-                cwd=lib_dir,
+                cwd=oracle_cwd,
                 env=cpython_env,
                 timeout=timeout,
                 min_avail_mb=min_avail_mb,
                 stdout_path=cpython_stdout,
                 stderr_path=cpython_stderr,
             )
-            if retry_oracle_as_module(cpython_run):
+            if not use_driver and retry_oracle_as_module(cpython_run):
                 # CPython imports tests as ``test.test_<name>``; a script-mode
                 # failure can be a ``__module__`` artifact, so retry through the
                 # proper module runner before trusting the failure.
                 module_stdout = workdir / "cpython_module.stdout"
                 module_stderr = workdir / "cpython_module.stderr"
-                module_cmd = [str(cpython), "-m", "unittest", f"test.{path.stem}"]
+                module_cmd = [str(cpython), "-m", "unittest", module]
                 module_run = run_in_group(
                     module_cmd,
                     cwd=lib_dir,
@@ -1085,7 +1121,7 @@ def evaluate_test(
             }
         else:
             hydro_run = run_in_group(
-                [str(tea), "infuse", "--color=never", str(path)],
+                hydro_cmd,
                 cwd=ROOT,
                 env=hydro_env,
                 timeout=timeout,
@@ -1119,6 +1155,7 @@ def evaluate_test(
             cpython=cpython,
             tea=tea,
             cpython_cmd=cpython_cmd,
+            hydro_cmd=hydro_cmd,
             cpython_run=cpython_run,
             hydro_run=hydro_run,
             cpython_stdout=oracle_stdout,
@@ -1129,7 +1166,7 @@ def evaluate_test(
             error=error,
         )
         return {
-            "name": path.name,
+            "name": name,
             "status": status,
             "error": error,
             "module": module_from_error(error),
@@ -1175,14 +1212,14 @@ def failed_record(
         try:
             log_path.parent.mkdir(parents=True, exist_ok=True)
             log_path.write_text(
-                f"# {path.name}\nstatus: {ERROR_STATUS}\n"
+                f"# {subject_name(path)}\nstatus: {ERROR_STATUS}\n"
                 f"first error: harness: {error}\n",
                 encoding="utf-8",
             )
         except OSError as exc:
             log(f"warning: cannot write harness log {log_path}: {exc}")
     return {
-        "name": path.name,
+        "name": subject_name(path),
         "status": ERROR_STATUS,
         "error": f"harness: {error}"[: compat.MAX_ERROR_CHARS],
         "module": "(harness)",
@@ -1374,6 +1411,159 @@ def build_payload(
     }
 
 
+# ------------------------------------------------------------ oracle test layer
+def subject_name(path: Path) -> str:
+    """Return the ``test_*.py``-style name used in records and manifests.
+
+    Package tests (``Lib/test/test_json/``) are directories; their manifest and
+    record names keep the ``.py`` suffix so they match the task's test list.
+    """
+    return path.name if path.is_file() else f"{path.name}.py"
+
+
+def oracle_module_name(path: Path) -> str:
+    """Return the dotted ``test.*`` module name for the oracle and Hydro."""
+    stem = path.name if path.is_dir() else path.stem
+    return f"test.{stem}"
+
+
+def _compile_oracle_module(
+    compiler: str, output: Path, sources: list[Path], includes: list[Path]
+) -> bool:
+    """Compile one test-only extension module; return whether it was produced."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        compiler,
+        "-shared",
+        "-fPIC",
+        "-O2",
+        *(f"-I{include}" for include in includes),
+        "-o",
+        str(output),
+        *(str(source) for source in sources),
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if result.returncode != 0:
+        log(f"warning: compiling {output.name} failed: {result.stderr.strip()[:300]}")
+        return False
+    return output.is_file()
+
+
+def ensure_oracle_modules(source: Path) -> Path | None:
+    """Build ``_testcapi``/``_testlimitedcapi`` from the pinned source.
+
+    The uv-managed CPython interpreter omits the test-only extension modules, so
+    the official suite cannot run against it.  They are small and only depend on
+    the public headers, so they are compiled once into ``.hydro`` and reused.
+    Returns the directory holding them, or ``None`` when no compiler is present.
+    """
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    needed = {
+        name: ORACLE_MODULES_ROOT / f"{name}{suffix}"
+        for name in ("_testcapi", "_testlimitedcapi")
+    }
+    if all(path.is_file() for path in needed.values()):
+        return ORACLE_MODULES_ROOT
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if compiler is None:
+        return None
+
+    includes: list[Path] = []
+    include_dir = sysconfig.get_config_var("INCLUDEPY")
+    if include_dir:
+        includes.append(Path(include_dir))
+    includes.extend(
+        [source / "Include", source / "Include" / "internal", source / "Modules"]
+    )
+    # The interpreter's pyconfig advertises HAVE_SYS_SYSCTL_H even where glibc
+    # has no such header; provide a declaration-only shim so the module builds.
+    if not Path("/usr/include/sys/sysctl.h").exists():
+        shim = ORACLE_ENV_ROOT / "include" / "sys"
+        shim.mkdir(parents=True, exist_ok=True)
+        (shim / "sysctl.h").write_text(
+            "#pragma once\n#include <stddef.h>\n"
+            "int sysctlbyname(const char *name, void *oldp, size_t *oldlenp,"
+            " void *newp, size_t newlen);\n",
+            encoding="utf-8",
+        )
+        includes.append(ORACLE_ENV_ROOT / "include")
+
+    limited = [source / "Modules" / "_testlimitedcapi.c"] + sorted(
+        (source / "Modules" / "_testlimitedcapi").rglob("*.c")
+    )
+    if not _compile_oracle_module(
+        compiler,
+        needed["_testlimitedcapi"],
+        limited,
+        includes + [source / "Modules" / "_testlimitedcapi"],
+    ):
+        return None
+    capi = [source / "Modules" / "_testcapimodule.c"] + sorted(
+        (source / "Modules" / "_testcapi").rglob("*.c")
+    )
+    if not _compile_oracle_module(
+        compiler,
+        needed["_testcapi"],
+        capi,
+        includes + [source / "Modules" / "_testcapi"],
+    ):
+        return None
+    return ORACLE_MODULES_ROOT
+
+
+def ensure_oracle_env(source: Path) -> tuple[str | None, str | None]:
+    """Prepare a runnable oracle environment; return (PYTHONHOME, PYTHONPATH).
+
+    CPython's ``test.support.script_helper`` documents ``PYTHONHOME`` as the way
+    to run the suite from an installed interpreter: it makes subprocess helpers
+    inherit the environment instead of isolating it (``-I``), which otherwise
+    cannot import the source ``test`` package.  A neutral ``test`` view keeps
+    ``sys._stdlib_dir`` consistent with ``os.__file__``.
+    """
+    prefix = sysconfig.get_config_var("prefix")
+    if not prefix:
+        return None, None
+    env_root = ORACLE_ENV_ROOT
+    env_root.mkdir(parents=True, exist_ok=True)
+    source_test = source / "Lib" / "test"
+    if not (env_root / "test").exists():
+        os.symlink(str(source_test), str(env_root / "test"))
+    # test_unittest's functional test spawns ``python -E -m unittest discover``
+    # with cwd=Lib/test/test_unittest, so ``import test`` must resolve there.
+    # A stub package (not a symlink to Lib/test, which would make discovery
+    # recurse forever) forwards its ``__path__`` to the real package and defines
+    # ``load_tests`` so discovery does not descend into it.
+    unittest_dir = source_test / "test_unittest"
+    inner = unittest_dir / "test"
+    if unittest_dir.is_dir() and not inner.is_dir():
+        if inner.is_symlink():
+            inner.unlink()
+        inner.mkdir()
+        (inner / "__init__.py").write_text(
+            "import os\n"
+            "__path__ = [os.path.abspath(os.path.join("
+            "os.path.dirname(__file__), '..', '..'))]\n\n"
+            "def load_tests(loader, tests, pattern):\n"
+            "    return tests\n",
+            encoding="utf-8",
+        )
+
+    entries = [str(env_root)]
+    modules = ensure_oracle_modules(source)
+    if modules is not None:
+        entries.append(str(modules))
+    return str(prefix), os.pathsep.join(entries)
+
+
 # ------------------------------------------------------------------------ main
 def env_for_runs(source: Path) -> tuple[dict[str, str], dict[str, str]]:
     env = dict(os.environ)
@@ -1381,7 +1571,12 @@ def env_for_runs(source: Path) -> tuple[dict[str, str], dict[str, str]]:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.setdefault("NO_COLOR", "1")
     cpython_env = dict(env)
-    cpython_env["PYTHONPATH"] = str(source / "Lib")
+    oracle_home, oracle_path = ensure_oracle_env(source)
+    if oracle_home and oracle_path:
+        cpython_env["PYTHONHOME"] = oracle_home
+        cpython_env["PYTHONPATH"] = oracle_path
+    else:
+        cpython_env["PYTHONPATH"] = str(source / "Lib")
     hydro_env = dict(env)
     # Hydro resolves its standard library from the vendored ``stdlib/py`` tree.
     # The helper root supplies only the source tree's ``test.test_<x>`` helper
@@ -1520,6 +1715,18 @@ def main(argv: list[str] | None = None) -> int:
     # With --relevant the limit must count *kept* tests, not discovered ones.
     discovery_limit = None if args.relevant else args.limit
     paths, unknown = compat.discover_tests(test_dir, args.only, discovery_limit)
+    if args.only:
+        # ``test_json`` and ``test_unittest`` are packages (``test_*/__init__.py``)
+        # with a ``load_tests`` hook, not top-level ``test_*.py`` files.
+        for part in (piece.strip() for piece in args.only.split(",")):
+            name = part[:-3] if part.endswith(".py") else part
+            package = test_dir / name
+            if name and package.is_dir() and (package / "__init__.py").is_file():
+                if package not in paths:
+                    paths.append(package)
+        paths.sort(key=lambda path: path.name)
+        known = {path.name for path in paths}
+        unknown = [name for name in unknown if name not in known]
     for name in unknown:
         log(f"warning: test not found in {test_dir}: {name}")
     if not paths:
@@ -1535,7 +1742,7 @@ def main(argv: list[str] | None = None) -> int:
             log("hint: write it with `python3 tools/orch/baseline.py relevant`")
             return 2
         kept, skipped_irrelevant = triage_cache.select_relevant(
-            [path.name for path in paths], relevant
+            [subject_name(path) for path in paths], relevant
         )
         if skipped_irrelevant:
             log(
@@ -1543,7 +1750,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"{DEFAULT_RELEVANT.relative_to(ROOT)}"
             )
         kept_names = set(kept)
-        paths = [path for path in paths if path.name in kept_names]
+        paths = [path for path in paths if subject_name(path) in kept_names]
         if args.limit is not None:
             paths = paths[: args.limit]
         if not paths:
@@ -1587,14 +1794,17 @@ def main(argv: list[str] | None = None) -> int:
             min_avail_mb=args.min_avail_mb,
         )
     }
-    selected_names = [path.name for path in paths]
+    selected_names = [subject_name(path) for path in paths]
     results: dict[str, dict] = {
         name: resumable[name] for name in selected_names if name in resumable
     }
-    pending = [path for path in paths if path.name not in results]
+    pending = [path for path in paths if subject_name(path) not in results]
 
     if resumable:
-        log(f"resume: {sum(1 for p in paths if p.name in resumable)} test(s) already recorded")
+        log(
+            f"resume: {sum(1 for p in paths if subject_name(p) in resumable)} "
+            "test(s) already recorded"
+        )
     if not pending:
         log("nothing to run; rebuilding reports from the checkpoint")
 
@@ -1621,7 +1831,7 @@ def main(argv: list[str] | None = None) -> int:
                         stuck_seconds=args.stuck_seconds,
                         cpython_env=cpython_env,
                         hydro_env=hydro_env,
-                        log_path=log_dir / f"{path.stem}.log",
+                        log_path=log_dir / f"{subject_name(path)[:-3]}.log",
                         oracle_cache=oracle_cache,
                         oracle_version=cpython_version,
                     )
@@ -1631,7 +1841,7 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     record = future.result()
                 except Exception as exc:  # a worker bug must not lose the run
-                    log(f"error: {path.name} crashed the worker: {exc}")
+                    log(f"error: {subject_name(path)} crashed the worker: {exc}")
                     record = failed_record(
                         path,
                         source=source,
@@ -1639,16 +1849,16 @@ def main(argv: list[str] | None = None) -> int:
                         min_avail_mb=args.min_avail_mb,
                         idle_seconds=args.idle_seconds,
                         stuck_seconds=args.stuck_seconds,
-                        log_path=log_dir / f"{path.stem}.log",
+                        log_path=log_dir / f"{subject_name(path)[:-3]}.log",
                         error=str(exc),
                     )
-                results[path.name] = record
+                results[subject_name(path)] = record
                 try:
                     append_checkpoint(checkpoint_path, record)
                 except OSError as exc:
                     log(f"error: cannot append checkpoint {checkpoint_path}: {exc}")
                 log(
-                    f"[{index}/{total}] {path.name}: {record['status']}"
+                    f"[{index}/{total}] {subject_name(path)}: {record['status']}"
                     + (f" — {record['error']}" if record.get("error") else "")
                 )
         except KeyboardInterrupt:

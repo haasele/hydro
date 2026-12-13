@@ -232,12 +232,12 @@
     "status": "hydro_fail"
   },
   "test_bufio.py": {
-    "error": "FAILED <__main__.CBufferSizeTest testMethod=test_nullpat>: OSError: unlink: No such file or directory (os error 2): '@test_1314351_tmpæ'",
+    "error": "Ran 4 test(s)",
     "errors": null,
-    "failed": 4,
+    "failed": null,
     "ran": 4,
     "skipped": null,
-    "status": "hydro_fail"
+    "status": "hydro_pass"
   },
   "test_build_details.py": {
     "error": "error[HYD0103]: pathlib.Path() takes 0 to 1 argument(s) (4 given)",
@@ -256,12 +256,12 @@
     "status": "hydro_fail"
   },
   "test_bytes.py": {
-    "error": "error[HYD0102]: unsupported operand type(s) for +: 'int' and 'str'",
+    "error": "Skipped: No module named '_testlimitedcapi'",
     "errors": null,
     "failed": null,
     "ran": null,
     "skipped": null,
-    "status": "expected_fail"
+    "status": "hydro_pass"
   },
   "test_bz2.py": {
     "error": "AttributeError: 'generator' object has no attribute 'close'",
@@ -288,12 +288,12 @@
     "status": "hydro_fail"
   },
   "test_call.py": {
-    "error": "ImportError: /usr/lib/python3.14/lib-dynload/_testcapi.cpython-314-x86_64-linux-gnu.so: undefined symbol: PyRun_InteractiveLoop",
+    "error": "error[HYD0201]: module '_testcapi' has no attribute 'pyvectorcall_call'",
     "errors": null,
     "failed": null,
     "ran": null,
     "skipped": null,
-    "status": "expected_fail"
+    "status": "hydro_fail"
   },
   "test_charmapcodec.py": {
     "error": "FAILED <__main__.CharmapCodecTest testMethod=test_constructorx>: ModuleNotFoundError: No module named 'test.testcodec'",
@@ -840,12 +840,12 @@
     "status": "hydro_fail"
   },
   "test_enum.py": {
-    "error": "AttributeError: 'function' object has no attribute '__str__'",
+    "error": "Hydro timed out after 120s — hard cap: still running after 120 s",
     "errors": null,
     "failed": null,
     "ran": null,
     "skipped": null,
-    "status": "expected_fail"
+    "status": "timeout"
   },
   "test_enumerate.py": {
     "error": "TypeError: class base of 'MyEnum' must be a class object or None, got 'function'",
@@ -912,12 +912,12 @@
     "status": "hydro_pass"
   },
   "test_exceptions.py": {
-    "error": "error[HYD0102]: unsupported operand type(s) for +: 'list' and 'tuple'",
+    "error": "ValueError: test message",
     "errors": null,
-    "failed": null,
-    "ran": null,
+    "failed": 143,
+    "ran": 113,
     "skipped": null,
-    "status": "expected_fail"
+    "status": "hydro_fail"
   },
   "test_extcall.py": {
     "error": "CPython oracle exited 1 while Hydro passed",
@@ -1104,12 +1104,12 @@
     "status": "hydro_fail"
   },
   "test_gc.py": {
-    "error": "error[HYD0201]: module '_socket' has no attribute 'CAPI'",
+    "error": "ModuleNotFoundError: No module named '_testlimitedcapi'",
     "errors": null,
     "failed": null,
     "ran": null,
     "skipped": null,
-    "status": "expected_fail"
+    "status": "hydro_fail"
   },
   "test_generated_cases.py": {
     "error": "FAILED <__main__.TestGeneratedAbstractCases testMethod=test_missing_override_failure>: ModuleNotFoundError: No module named 'parser'",
@@ -1368,12 +1368,12 @@
     "status": "hydro_pass"
   },
   "test_io.py": {
-    "error": "error[HYD0102]: bytes() argument must be an int, str or iterable of ints, not bytes",
+    "error": "AttributeError: module 'io' has no attribute 'BlockingIOError'",
     "errors": null,
     "failed": null,
     "ran": null,
     "skipped": null,
-    "status": "expected_fail"
+    "status": "hydro_fail"
   },
   "test_ioctl.py": {
     "error": "error[HYD0102]: type mismatch: bytes result used where str is expected",
@@ -1422,6 +1422,14 @@
     "ran": null,
     "skipped": null,
     "status": "hydro_fail"
+  },
+  "test_json.py": {
+    "error": "Hydro exited 0 but executed 0 tests",
+    "errors": null,
+    "failed": null,
+    "ran": 0,
+    "skipped": null,
+    "status": "zero_tests"
   },
   "test_keyword.py": {
     "error": "Ran 11 test(s)",
@@ -1552,12 +1560,12 @@
     "status": "hydro_fail"
   },
   "test_math.py": {
-    "error": "ModuleNotFoundError: No module named 'doctest'",
+    "error": "Hydro timed out after 120s — hard cap: still running after 120 s",
     "errors": null,
     "failed": null,
     "ran": null,
     "skipped": null,
-    "status": "hydro_fail"
+    "status": "timeout"
   },
   "test_math_property.py": {
     "error": "NameError: name 'hypothesis' is not defined",
@@ -1752,12 +1760,12 @@
     "status": "hydro_fail"
   },
   "test_os.py": {
-    "error": "error[HYD0103]: call() got an unexpected keyword argument 'creationflags'",
+    "error": "error[HYD0201]: module '_ctypes' has no attribute 'CopyComPointer'",
     "errors": null,
     "failed": null,
     "ran": null,
     "skipped": null,
-    "status": "expected_fail"
+    "status": "hydro_fail"
   },
   "test_osx_env.py": {
     "error": "Ran 1 test(s)",
@@ -1773,7 +1781,7 @@
     "failed": null,
     "ran": null,
     "skipped": null,
-    "status": "expected_fail"
+    "status": "hydro_fail"
   },
   "test_pdb.py": {
     "error": "error[HYD0201]: module 'asyncio.events' has no attribute '_set_event_loop_policy'",
@@ -2472,12 +2480,12 @@
     "status": "hydro_fail"
   },
   "test_sys.py": {
-    "error": "error[HYD0201]: module 'builtins' has no attribute '_'",
+    "error": "error[HYD0201]: module '_testcapi' has no attribute 'err_writeunraisable'",
     "errors": null,
     "failed": null,
     "ran": null,
     "skipped": null,
-    "status": "expected_fail"
+    "status": "hydro_fail"
   },
   "test_sys_setprofile.py": {
     "error": "FAILED <__main__.TestGetProfile testMethod=test_setget>: AssertionError: None is not <function fn>",
@@ -2584,12 +2592,12 @@
     "status": "hydro_pass"
   },
   "test_threading.py": {
-    "error": "error[HYD0201]: module '_thread' has no attribute 'error'",
+    "error": "AttributeError: module 'threading' has no attribute '_PyRLock'",
     "errors": null,
     "failed": null,
     "ran": null,
     "skipped": null,
-    "status": "expected_fail"
+    "status": "hydro_fail"
   },
   "test_threading_local.py": {
     "error": "AttributeError: module '_thread' has no attribute '_local'",
@@ -2815,13 +2823,21 @@
     "skipped": null,
     "status": "hydro_fail"
   },
+  "test_unittest.py": {
+    "error": "Hydro exited 0 but executed 0 tests",
+    "errors": null,
+    "failed": null,
+    "ran": 0,
+    "skipped": null,
+    "status": "zero_tests"
+  },
   "test_univnewlines.py": {
     "error": "Skipped: This Python does not have universal newline support",
     "errors": null,
     "failed": null,
     "ran": null,
     "skipped": null,
-    "status": "hydro_fail"
+    "status": "hydro_pass"
   },
   "test_unpack.py": {
     "error": "CPython oracle exited 1 while Hydro passed",
@@ -2984,12 +3000,12 @@
     "status": "hydro_fail"
   },
   "test_weakref.py": {
-    "error": "error[HYD0103]: C() missing 1 required positional argument: 'parent'",
+    "error": "Hydro timed out after 120s — hard cap: still running after 120 s",
     "errors": null,
     "failed": null,
     "ran": null,
     "skipped": null,
-    "status": "expected_fail"
+    "status": "timeout"
   },
   "test_weakset.py": {
     "error": "FAILED <__main__.TestWeakSet testMethod=test_clear>: AssertionError: <WeakSet object> != <WeakSet object>",

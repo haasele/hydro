@@ -784,6 +784,20 @@ fn math_ldexp_scales_by_powers_of_two() {
     exc::clear();
 }
 
+#[test]
+fn math_comb_uses_symmetry_for_large_n() {
+    exc::init();
+    // `comb(n, n)` and `comb(n, n-k)` must use `comb(n, k) == comb(n, n-k)`
+    // instead of iterating `n` times; `2**1000` would never finish otherwise.
+    let n = big("10715086071862673209484250490600018105614048117055336074437503883703510511249361224931983788156958581275946729175531468251871452856923140435984577574698574803934567774824230985421074605062371141877954182153046474983581941267398767559165543946077062914571196477686542167660429831652624386837205668069376");
+    assert_eq!(as_int(call("math", "comb", &[n, n])), 1);
+    assert_eq!(as_int(call("math", "comb", &[int(5), int(2)])), 10);
+    assert_eq!(as_int(call("math", "comb", &[int(10), int(0)])), 1);
+    assert_eq!(as_int(call("math", "comb", &[int(10), int(10)])), 1);
+    assert_eq!(as_int(call("math", "comb", &[int(1), int(2)])), 0);
+    assert_eq!(as_int(call("math", "comb", &[int(6), int(4)])), 15);
+}
+
 fn big(text: &str) -> i64 {
     value::bigint_new(text.parse::<num_bigint::BigInt>().expect("big literal"))
 }
