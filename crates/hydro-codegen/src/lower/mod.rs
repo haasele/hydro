@@ -5,8 +5,9 @@
 //! implementation and the target flags. All runtime entry points are declared
 //! as imports with the exact signatures from `docs/ARCHITECTURE.md` §3.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
+use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     self, types, AbiParam, Block, FuncRef, InstBuilder, MemFlags, Signature, StackSlot,
@@ -15,7 +16,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_module::{DataId, FuncId, Linkage, Module};
+use cranelift_module::{DataId, FuncId, Linkage, Module, ModuleReloc};
 use hydro_ir::{
     BinOp, BoolOp, Builtin, Callee, CompClause, CompTarget, Const, DeleteTarget, ExcKind, Expr,
     ExprKind, Function, FunctionId, Handler, LocalId, LocalInfo, Param, ParamKind, Program, Stmt,
@@ -79,6 +80,18 @@ const TAGGED_INT_SPAN: i64 = TAGGED_INT_MAX - TAGGED_INT_MIN;
 /// The JIT requires position-dependent code (`is_pic=false`); the object file
 /// is linked into a PIE and therefore uses `is_pic=true`.
 pub(crate) fn build_isa(pic: bool) -> Result<OwnedTargetIsa, CodegenError> {
+    build_isa_with_opt(pic, "speed")
+}
+
+/// Build the AOT target ISA with the size-oriented optimization tier used for
+/// cold functions (HS5b). Cranelift 0.120 has no per-function flags, so cold
+/// bodies are compiled through this separate ISA and emitted with
+/// `define_function_bytes`.
+pub(crate) fn build_cold_isa(pic: bool) -> Result<OwnedTargetIsa, CodegenError> {
+    build_isa_with_opt(pic, "speed_and_size")
+}
+
+fn build_isa_with_opt(pic: bool, opt_level: &str) -> Result<OwnedTargetIsa, CodegenError> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("is_pic", if pic { "true" } else { "false" })
@@ -91,7 +104,7 @@ pub(crate) fn build_isa(pic: bool) -> Result<OwnedTargetIsa, CodegenError> {
             ))
         })?;
     flag_builder
-        .set("opt_level", "speed")
+        .set("opt_level", opt_level)
         .map_err(|e| CodegenError::new(format!("invalid cranelift flag opt_level: {e}")))?;
     // Every generated prologue reports its exact native frame extent to the
     // collector, so a preserved frame pointer is required: the caller's stack
@@ -985,6 +998,21 @@ pub(crate) fn lower_program<M: Module>(
     program: &Program,
     options: &CodegenOptions,
 ) -> Result<FuncId, CodegenError> {
+    let cold = BTreeSet::new();
+    lower_program_with_cold(module, program, options, &cold)
+}
+
+pub(crate) fn lower_program_with_cold<M: Module>(
+    module: &mut M,
+    program: &Program,
+    options: &CodegenOptions,
+    cold_functions: &BTreeSet<String>,
+) -> Result<FuncId, CodegenError> {
+    let cold_isa = if cold_functions.is_empty() {
+        None
+    } else {
+        Some(build_cold_isa(module.isa().flags().is_pic())?)
+    };
     if program.functions.is_empty() {
         return Err(CodegenError::new(
             "program contains no functions (module body missing)",
@@ -1093,6 +1121,9 @@ pub(crate) fn lower_program<M: Module>(
             &wrappers,
             &full_wrappers,
             &runtime,
+            cold_isa
+                .as_ref()
+                .filter(|_| cold_functions.contains(&function.name)),
         )?;
     }
 
@@ -1213,6 +1244,7 @@ fn lower_function<M: Module>(
     wrappers: &HashMap<FunctionId, FuncId>,
     full_wrappers: &HashMap<FunctionId, FuncId>,
     runtime: &Runtime,
+    cold_isa: Option<&OwnedTargetIsa>,
 ) -> Result<(), CodegenError> {
     let func_id = *symbols.get(&index).ok_or_else(|| {
         CodegenError::new(format!("internal error: function {index} was not declared"))
@@ -1292,9 +1324,29 @@ fn lower_function<M: Module>(
             function.params.len()
         );
     }
-    module
-        .define_function(func_id, &mut ctx)
-        .map_err(|e| module_error(&format!("cannot define function {index}"), e))
+    if let Some(cold_isa) = cold_isa {
+        let mut ctrl_plane = ControlPlane::default();
+        let compiled = ctx.compile(&**cold_isa, &mut ctrl_plane).map_err(|e| {
+            module_error(
+                &format!("cannot compile cold function {index}"),
+                format!("{e:?}"),
+            )
+        })?;
+        let alignment = compiled.buffer.alignment as u64;
+        let buffer = &ctx.compiled_code().expect("compiled code").buffer;
+        let relocs: Vec<ModuleReloc> = buffer
+            .relocs()
+            .iter()
+            .map(|reloc| ModuleReloc::from_mach_reloc(reloc, &ctx.func, func_id))
+            .collect();
+        module
+            .define_function_bytes(func_id, alignment, buffer.data(), &relocs)
+            .map_err(|e| module_error(&format!("cannot define function {index}"), e))
+    } else {
+        module
+            .define_function(func_id, &mut ctx)
+            .map_err(|e| module_error(&format!("cannot define function {index}"), e))
+    }
 }
 
 /// Shadow frame used by the generated call wrappers.

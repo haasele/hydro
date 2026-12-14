@@ -1,13 +1,15 @@
 # Hydro Semantics
 
-> **Status: HS1, HS2, HS3, HS4 and HS5 implemented.** HS1 delivers the mode, `hydro.toml`, the
+> **Status: HS1, HS2, HS3, HS4, HS5 and HS5b implemented.** HS1 delivers the mode, `hydro.toml`, the
 > init scaffolding API, the layer checker and the static dependency graph. HS2 adds `run` syntax,
 > the composable registry and the application entry point. HS3 adds the opt-in runtime execution
 > graph, static source-map provenance, graph-linking/Mermaid tooling and the Tea contract. HS4
 > adds the deterministic convention proposal, the `[conventions]` table, per-rule severities,
 > closed-world graph rules and `--fix` suggestions. HS5 adds graph-based dead-code elimination
 > (reachability pruning, `[build] prune`, the deterministic `.hydro/graphs/pruned.json` report
-> and codegen function sections) in Hydro-native mode only. This document is the contract those
+> and codegen function sections) in Hydro-native mode only; HS5b makes the reachability pass
+> precise (scoped per-function dynamic access, stdlib/module reachability, size attribution,
+> cold-function size tier and the link-level contract). This document is the contract those
 > slices implement; update it together with the code. Nothing here changes the default
 > Hydro/Python behaviour.
 
@@ -431,42 +433,56 @@ its pipeline output is byte-for-byte unchanged.
 - **Reachability pass on the IR.** After the layer check, registry resolution
   and lowering, the frontend builds the typed `Program` and computes the
   reachable functions before codegen. Roots are the `[app] entry` module body,
-  every loaded module initializer, every decorated definition and decorator,
-  dunder/`__init_subclass__`/`__set_name__` functions, `__all__` entries,
-  entry hooks (`load_tests`), composable addresses referenced as values and
-  every function in a module kept by dynamic access. The walk follows:
-  - `Callee::Function`, `FunctionRef` values (callbacks passed as values) and
+  module initializers that are actually imported by reachable code, decorated
+  definitions and decorators, module protocol hooks (`__getattr__`, `__dir__`,
+  `load_tests`), `__all__` entries of star-imported modules, composable
+  addresses referenced as values, and dynamic-access targets reached from a
+  reachable function. The walk follows:
+  - `Callee::Function`, `FunctionRef` values (callbacks passed as values),
     `ClassCall::init`, `Closure` nested functions and `GlobalGet`/`ModuleAttr`
     lookups into the module global tables;
   - decorator application and `run ns.fn(...)` edges (lowered to ordinary
     imports/calls by HS2);
-  - class instantiation/reference: all methods of a reachable (instantiable)
-    class stay (conservative), bases/attributes are followed, and an
-    unreachable class keeps only its dunder methods and any method reached
-    another way;
+  - class instantiation/reference and class bases (including class values held
+    in module-body locals), which keep all methods of a reachable class
+    (conservative); an unreachable class keeps only methods reached another
+    way and no unconditional dunder roots;
+  - module-hard import edges (`unit.deps` minus `deferred_deps`) keep the
+    imported module initializer, while a nested import linked ahead of lowering
+    initializes its module only when its enclosing function is reachable or a
+    symbol from that module is reachable;
   - any name, attribute chain or string constant that can address a registered
     composable (its address, module-qualified function, simple name or module
-    namespace), including `api/` registration values. Until HS6 records
-    reference edges explicitly, any such occurrence counts as a use.
-  Unreachable functions are removed from `Program::functions`; every remaining
-  `FunctionId` (`main`, `initializers`, calls, closures, class methods,
-  `FunctionRef`, `ClassCall::init`) is remapped by filtering only. No IR node
-  or ABI entry is added and codegen runs on the pruned program.
-- **Conservative rules (no silent miscompile).** A module/function that uses
-  dynamic access with a computed name keeps everything it can reach that way:
-  - `getattr`/`hasattr`/`setattr`/`delattr` with a non-literal name; when the
-    receiver is a known module alias that target module stays whole; an
-    unresolved receiver in a project module keeps the project modules;
-  - `globals()`/`locals()`/`vars()` keep the containing module (`vars(obj)` on
-    a known module alias keeps that module);
-  - `eval`/`exec` keep the containing module; `importlib`/`__import__` keep the
-    containing module and, when computed, project modules or direct
-    dependencies;
-  - literal `getattr` on a module alias and string/name/attribute occurrences
-    that match composables are treated as uses.
-  In doubt the function is kept. Decorators, `__all__`,
-  `__init_subclass__`, dunder methods and entry points always stay. Sources
-  and source maps/provenance for retained functions are unchanged.
+    namespace), including `api/` registration values. String constants in an
+    `__all__` assignment are excluded unless the module is star-imported.
+  Unreachable functions and unreferenced module initializers are removed from
+  `Program::functions`/`Program::initializers`; every remaining `FunctionId`
+  (`main`, `initializers`, calls, closures, class methods, `FunctionRef`,
+  `ClassCall::init`) is remapped by filtering only. No IR node or ABI entry is
+  added and codegen runs on the pruned program.
+- **Scoped dynamic access (HS5b, no silent miscompile).** Dynamic analysis is
+  attached to each IR function and only runs for functions the reachability
+  walk actually keeps:
+  - literal `getattr`/`hasattr` on a module alias (`getattr(m, "f")`),
+    literal `__import__("m")`/`importlib.import_module("m")` assigned to a
+    local alias followed by literal attributes (`mod.f`), and literal
+    `globals()["name"]` resolve to one exact module symbol (and its unit);
+  - computed `getattr`/`hasattr`/`setattr`/`delattr` on a known module alias,
+    `globals()`/`locals()` at module scope, `vars(module)` and `eval`/`exec`
+    keep every top-level symbol of that one namespace (`dynamic access keeps
+    module`); computed `__import__`/`import_module` keeps the enclosing
+    module and its direct dependencies (or the project modules in a project
+    unit);
+  - an unresolved computed attribute receiver keeps the project modules only
+    when it occurs in a project unit (the bounded fallback, because a project
+    object parameter may be a module); in stdlib units a computed receiver is
+    treated as an object attribute whose class methods stay with reachable
+    classes, never as a reason to keep the whole stdlib module;
+  - an unreachable function's dynamic access has no effect, and a plain
+    import binding (`m = __import__("m")` stored in a module local/global) is
+    not itself an escape.
+  In doubt the reachable function is kept. Sources and source maps/provenance
+  for retained functions are unchanged.
 - **Report.** `.hydro/graphs/pruned.json` is written (only when pruning runs)
   in deterministic sorted order:
 
@@ -487,40 +503,86 @@ its pipeline output is byte-for-byte unchanged.
   `module initializer`, `reachable`, `decorator`, `dunder`, `__all__`,
   `address reference`, `dynamic access keeps module`, or `unreachable`.
   `PrunedReport::read`/`prune::read` parses the file.
+- **Size attribution (HS5b).** Pruning also writes
+  `.hydro/graphs/size.json` with deterministic per-module and per-reason
+  `kept_functions`, `removed_functions`, `code_bytes` and
+  `removed_code_bytes` (plus totals). The frontend writes the `ir-estimate`
+  version (`code_bytes` is the serialized IR size of kept functions); after an
+  AOT object is emitted, `hydro-codegen` reads the ELF symbol sizes for
+  `__hydro_fn_<i>` and its wrappers and rewrites the report with
+  `kind: "elf-symbols"`, `measured: true` and the real object bytes. The
+  internal ordered map is `.hydro/graphs/.pruned-map.tsv`.
 - **Opt-out.** `[build] prune = false` in `hydro.toml` or
   `CompileOptions::prune(false)` skips the pass entirely, writes no
-  `pruned.json`, and leaves the program identical to pre-HS5 lowering (all
-  functions compiled and registered).
+  `pruned.json`/`size.json`, and leaves the program identical to pre-HS5
+  lowering (all functions compiled and registered).
 - **Soundness oracle.** `crates/hydro-codegen/tests/hydro_semantics_prune.rs`
   compiles a project with decorators, class hierarchies, callbacks and a
   computed-name `getattr` module with `CompileOptions { graph: true, prune:
   true }`, runs it under JIT and AOT, and asserts every function recorded in
   `execution.ndjson` is present in the pruned report and its file is a
   `LinkedGraph` node id. JIT and AOT execution graphs must agree.
-- **Size test and measurements.** `tests/prune_project/` is a multi-layer
-  Hydro project importing `shlex`; `pruned_aot_is_smaller_with_identical_output`
-  compiles it with and without pruning, links both AOT binaries and asserts a
-  smaller object and identical stdout/exit code. Recorded measurement from that
-  test run: **pruned object 347848 bytes vs 430520 bytes unpruned** (26 vs 41
-  functions, about 19 % smaller). The numbers are produced by the test; only
-  relative reduction is asserted (`pruned < full` and > 1 KiB saved).
-- **Codegen / Tea contract (cheap extras).** `hydro_codegen::AotOptions`
-  wraps `CodegenOptions` and exposes `function_sections: bool` (default
-  `false`, builder `AotOptions::function_sections(bool)`). AOT-only switches
-  live in `AotOptions` rather than new `CodegenOptions` fields so existing
-  struct-literal callers stay source-compatible. When true,
-  `compile_object_with_aot_options` places each generated function in its own
-  section; the JIT ignores it. Tea owns the linker command: for AOT builds it
-  passes `-Wl,--gc-sections` and strips symbols (`strip`) after linking,
-  multiplying the function-section layout and the HS5 pruning.
-  `aot_cache_key_with_aot_options` includes the option when enabled (the
-  historical default `aot_cache_key` is unchanged). An `opt-level = size`
-  choice for functions the runtime graph reports as never executed ("cold") is
-  documented as a **follow-up only** and is not implemented in HS5; codegen
-  still uses its normal `speed` optimization.
+- **Fixtures and tests (HS5b).** `tests/prune_project/` is the original
+  multi-layer fixture importing `shlex`; `tests/prune_stdlib_project/` is the
+  small stdlib-heavy stand-in (`argparse`, `email.*`, `socket`, `ssl`,
+  `urllib.*`, `smtplib`, `subprocess` paths). Both compile with and without
+  pruning, link AOT binaries, and assert a smaller object with identical
+  stdout/exit code plus relative-reduction-only size assertions. Frontend tests
+  cover literal vs computed and per-function dynamic access, `__all__` only
+  with star consumers, reachable-only class dunders, stdlib function removal,
+  `size.json` determinism, opt-out and Python-mode invariance.
+- **Cold-code size mode (HS5b).** `hydro_codegen::AotOptions::cold_functions`
+  (builder `cold_functions(iter)`) marks functions the runtime graph reports as
+  cold. Their bodies are compiled with Cranelift's size-oriented
+  `speed_and_size` tier through a separate ISA and emitted with
+  `define_function_bytes`; the option is included in
+  `aot_cache_key_with_aot_options` only when non-empty. Cranelift 0.120 exposes
+  `opt_level` per ISA (not per function) and has no inlining pass setting, so
+  the cold tier changes the optimization/register-allocation strategy rather
+  than a per-function inliner; this is the documented codegen limit.
+- **Codegen / Tea contract.** `hydro_codegen::AotOptions` wraps
+  `CodegenOptions` and exposes `function_sections` (default `false`) and
+  `cold_functions`; AOT-only switches live there so existing
+  `CodegenOptions` struct-literal callers stay source-compatible. When
+  `function_sections` is true, `compile_object_with_aot_options` places each
+  generated function in its own section; the JIT ignores it. Tea owns the
+  linker command: for Hydro-native AOT builds it should compile with
+  `compile_object_with_aot_options(..., AotOptions::default()
+  .function_sections(true))`, link with `-Wl,--gc-sections`, and strip symbols
+  (`strip`/`-s`) after linking. The static runtime archive already pulls only
+  referenced members, and `--gc-sections` additionally drops unused
+  function-level sections from pulled runtime and C objects; unreferenced
+  archive members and runtime modules that the generated `hydro_main` does not
+  reference are therefore dropped, while modules reachable from the runtime's
+  dispatch table remain (reported as the link-level limit). The historical
+  `aot_cache_key` default is unchanged.
+- **Measured size (HS5b, real local builds, 2026-12-14).** All numbers are
+  object/binary bytes from actual builds on this host.
 
-Still open: the cold-function `opt-level size` follow-up above and Tea's CLI
-wiring/linker flags (Tea side).
+  | Target / build | Functions | Object bytes | Linked binary | vs baseline |
+  |---|---:|---:|---:|---:|
+  | `preflight_hs`, HS5 baseline (unpruned, given) | 1413 | — | 49,357,072 | — |
+  | `preflight_hs`, HS5 pruning (given) | 1365 | — | 48,982,632 | -0.8 % |
+  | `preflight_hs`, current unpruned | 1413 | 24,500,296 | 48,595,248 | -1.5 % |
+  | `preflight_hs`, HS5b pruned, raw `tea build` | 555 | 10,710,232 | 37,303,976 | -24.4 % |
+  | `preflight_hs`, HS5b pruned + `-Wl,--gc-sections -s` | 555 | 10,710,232 | 34,174,040 | **-30.8 %** |
+  | `tests/prune_project/` fixture, unpruned / pruned | 41 / 23 | 430,520 / 325,136 | — | -24.5 % |
+  | `tests/prune_stdlib_project/` fixture, unpruned / pruned | 38 / 28 | 474,032 / 376,128 | — | -20.6 % |
+
+  `preflight_hs` `size.json` breakdown after HS5b: 8,347,249 code bytes across
+  555 kept functions (465 `reachable`, 45 `decorator`, 44 `module initializer`,
+  1 `entry`), 858 removed functions; the largest remaining modules are
+  `ipaddress.py` (1,483,412 B), `urllib/request.py` (1,270,370 B),
+  `urllib/parse.py` (709,480 B) and `ftplib.py` (663,971 B), retained because
+  the reachable `urllib` handlers/classes reference them or their module
+  initializers run at import time. The baseline row is the HS5 report on the
+  unmodified tree; the current unpruned row is the same source built with this
+  revision (the linked baseline differs slightly with the local runtime archive
+  state, so both comparisons are shown honestly). Against the current unpruned
+  build the raw pruned binary is -23.2 % and the gc/strip binary is -29.7 %.
+
+Still open: Tea's CLI wiring/linker flags and passing cold function sets from
+the runtime graph (Tea side); the bounded runtime-dispatch-table link limit.
 
 ## Graphs and provenance
 
@@ -537,7 +599,9 @@ wiring/linker flags (Tea side).
   `# SOURCE: <file>` view on demand without rewriting the source.
 - Pruning report: `.hydro/graphs/pruned.json` lists kept/removed functions and
   reasons when HS5 pruning runs (`[build] prune` default true in Hydro-native
-  mode); see the HS5 section for the format and conservative rules.
+  mode); `.hydro/graphs/size.json` attributes code bytes per module and reason
+  (IR estimate from the frontend, ELF symbol sizes after AOT codegen); see the
+  HS5/HS5b sections for the formats and scoped rules.
 - The full record, JSON and API contract is in the HS3/HS5 sections above.
 
 ## Compatibility rules

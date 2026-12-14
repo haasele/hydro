@@ -102,33 +102,87 @@ fn decorators_dunders_and_all_stay() {
                 "composables/auth.py",
                 "__all__ = [\"exported\"]\n\n@decorators.retry\ndef login():\n    return 1\n\ndef exported():\n    return 2\n\ndef __helper__():\n    return 3\n\ndef unused():\n    return 4\n",
             ),
-            ("executors/main.py", "print(run auth.login())\n"),
+            (
+                "helpers_starred.py",
+                "__all__ = [\"star_exported\", \"star_extra\"]\n\ndef star_exported():\n    return 10\n\ndef star_extra():\n    return 20\n\ndef unlisted():\n    return 30\n",
+            ),
+            (
+                "helpers_plain.py",
+                "__all__ = [\"hidden\"]\n\ndef hidden():\n    return 40\n",
+            ),
+            (
+                "executors/main.py",
+                "from helpers_starred import *\n\nprint(star_exported())\nprint(run auth.login())\n",
+            ),
         ],
     );
     let program = compile_project(&root).expect("compile");
     let names = function_names(&program);
     for kept in [
         "composables.auth.login",
-        "composables.auth.exported",
-        "composables.auth.__helper__",
         "composables.decorators.retry.retry",
+        "helpers_starred.star_exported",
+        "helpers_starred.star_extra",
     ] {
         assert!(names.contains(kept), "missing {kept}: {names:?}");
     }
-    assert!(!names.contains("composables.auth.unused"), "{names:?}");
+    for removed in [
+        "composables.auth.exported",
+        "composables.auth.__helper__",
+        "composables.auth.unused",
+        "helpers_starred.unlisted",
+        "helpers_plain.hidden",
+    ] {
+        assert!(
+            !names.contains(removed),
+            "unexpectedly kept {removed}: {names:?}"
+        );
+    }
     let report = report(&root);
     assert!(report
         .kept
         .iter()
         .any(|entry| entry.name == "composables.auth.login" && entry.reason == "decorator"));
-    assert!(report
-        .kept
-        .iter()
-        .any(|entry| entry.name == "composables.auth.exported" && entry.reason == "__all__"));
-    assert!(report
-        .kept
-        .iter()
-        .any(|entry| entry.name == "composables.auth.__helper__" && entry.reason == "dunder"));
+    for name in [
+        "helpers_starred.star_exported",
+        "helpers_starred.star_extra",
+    ] {
+        assert!(report
+            .kept
+            .iter()
+            .any(|entry| entry.name == name && entry.reason == "__all__"));
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn class_dunder_stays_only_when_class_is_reachable() {
+    let root = temp_project(
+        "class-dunder",
+        &[
+            ("hydro.toml", &hydro_toml("")),
+            (
+                "models/classes/widget.py",
+                "class Widget:\n    def __init__(self, value):\n        self.value = value\n    def __repr__(self):\n        return str(self.value)\n\nclass Dead:\n    def __init__(self):\n        pass\n    def __repr__(self):\n        return 'dead'\n",
+            ),
+            (
+                "executors/main.py",
+                "from models.classes.widget import Widget\nprint(Widget(3))\n",
+            ),
+        ],
+    );
+    let program = compile_project(&root).expect("compile");
+    let names = function_names(&program);
+    assert!(names.contains("models.classes.widget.Widget.__init__"));
+    assert!(names.contains("models.classes.widget.Widget.__repr__"));
+    assert!(
+        !names.contains("models.classes.widget.Dead.__init__"),
+        "{names:?}"
+    );
+    assert!(
+        !names.contains("models.classes.widget.Dead.__repr__"),
+        "{names:?}"
+    );
     let _ = fs::remove_dir_all(root);
 }
 
@@ -229,6 +283,48 @@ def unused():
     assert!(report.kept.iter().any(
         |entry| entry.name == "composables.strref.held" && entry.reason == "address reference"
     ));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn literal_dynamic_access_is_scoped_and_per_function() {
+    let root = temp_project(
+        "literal-dynamic",
+        &[
+            ("hydro.toml", &hydro_toml("")),
+            (
+                "composables/dyn_literal.py",
+                "import shlex\n\ndef split_literal():\n    return getattr(shlex, \"split\")(\"a b\")\n\ndef never_called(name):\n    return getattr(shlex, name)(\"a b\")\n",
+            ),
+            (
+                "composables/dyn_import.py",
+                "def split_imported():\n    mod = __import__(\"shlex\")\n    return mod.split(\"a b\")\n",
+            ),
+            (
+                "composables/dyn_computed.py",
+                "import difflib\n\ndef convert(name):\n    return getattr(difflib, name)\n",
+            ),
+            (
+                "executors/main.py",
+                "print(run dyn_literal.split_literal())\nprint(run dyn_import.split_imported())\nprint(run dyn_computed.convert(\"rgb_to_hls\"))\n",
+            ),
+        ],
+    );
+    let program = compile_project(&root).expect("compile");
+    let names = function_names(&program);
+    for kept in ["shlex.split", "difflib.restore"] {
+        assert!(names.contains(kept), "missing {kept}: {names:?}");
+    }
+    for removed in ["shlex.quote", "composables.dyn_literal.never_called"] {
+        assert!(
+            !names.contains(removed),
+            "unexpectedly kept {removed}: {names:?}"
+        );
+    }
+    let report = report(&root);
+    assert!(report.kept.iter().any(|entry| {
+        entry.name == "difflib.restore" && entry.reason == "dynamic access keeps module"
+    }));
     let _ = fs::remove_dir_all(root);
 }
 
@@ -408,5 +504,58 @@ fn python_compatible_mode_ignores_prune() {
     assert_eq!(format!("{base:?}"), format!("{without_prune:?}"));
     assert!(function_names(&with_prune).contains("helper.unused"));
     assert!(!root.join(".hydro/graphs/pruned.json").exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn stdlib_functions_are_reachable_not_module_wide() {
+    let root = temp_project(
+        "stdlib-reach",
+        &[
+            ("hydro.toml", &hydro_toml("")),
+            (
+                "executors/main.py",
+                "import shlex\nprint(shlex.split(\"a b\"))\n",
+            ),
+        ],
+    );
+    let program = compile_project(&root).expect("compile");
+    let names = function_names(&program);
+    assert!(names.contains("shlex.<module>"), "{names:?}");
+    assert!(names.contains("shlex.split"), "{names:?}");
+    assert!(
+        !names.contains("shlex.quote"),
+        "unreachable stdlib function kept: {names:?}"
+    );
+    let report = report(&root);
+    assert!(report
+        .kept
+        .iter()
+        .any(|entry| entry.name == "shlex.split" && entry.reason == "reachable"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn size_report_is_written_and_deterministic() {
+    let root = temp_project(
+        "size-report",
+        &[
+            ("hydro.toml", &hydro_toml("")),
+            (
+                "composables/calc.py",
+                "def used():\n    return 1\n\ndef unused():\n    return 2\n",
+            ),
+            ("executors/main.py", "print(run calc.used())\n"),
+        ],
+    );
+    compile_project(&root).expect("compile");
+    let first = fs::read_to_string(root.join(".hydro/graphs/size.json")).expect("size report");
+    assert!(first.contains("\"modules\""), "{first}");
+    assert!(first.contains("composables/calc.py"), "{first}");
+    assert!(first.contains("\"kept_functions\""), "{first}");
+    assert!(first.contains("\"removed_functions\""), "{first}");
+    compile_project(&root).expect("recompile");
+    let second = fs::read_to_string(root.join(".hydro/graphs/size.json")).expect("size report");
+    assert_eq!(first, second);
     let _ = fs::remove_dir_all(root);
 }

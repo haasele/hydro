@@ -152,6 +152,42 @@ initial state of the first runnable core.
 - Documented the Tea contract (`lint --init-conventions [--write]`, `--fix`,
   `--deny`) and the `_` (not `-`) rule for directory and file names.
 
+### Hydro Semantics — HS5b (precise pruning and real size reduction)
+
+- Scoped dynamic access per IR function: literal `getattr(module, "name")`,
+  `__import__("module")`/`importlib.import_module("module")` local aliases
+  followed by literal attributes, and `globals()["name"]` resolve exactly;
+  computed module-alias access keeps only that module namespace; the whole
+  project fallback is bounded to project units with unresolved non-module
+  receivers (stdlib computed receivers never keep a module whole); unreachable
+  functions' dynamic access has no effect.
+- Precise module/initializer reachability: loaded module initializers stay
+  only for hard imports and reachable enclosing functions of nested imports;
+  unreachable stdlib modules (`logging`, `pickle`, `traceback`, `difflib`,
+  `pprint`, `tokenize`, `weakref`, ...) are dropped; `__all__` roots only for
+  star-import consumers; dunder methods stay only with reachable classes;
+  decorated methods keep only themselves; class values held in module locals
+  (bases/instantiations) mark their class reachable; string constants in
+  `__all__` are not address references.
+- Added deterministic `.hydro/graphs/size.json` size attribution per module and
+  reason: frontend IR-estimate rows (`code_bytes`), rewritten by
+  `hydro-codegen` with measured ELF symbol bytes (`kind: "elf-symbols"`,
+  `measured: true`, `object_bytes`) and deterministic totals.
+- Implemented cold-function code size: `AotOptions::cold_functions(...)` marks
+  functions for Cranelift's `speed_and_size` tier via a separate ISA and
+  `define_function_bytes`; included in `aot_cache_key_with_aot_options` when
+  non-empty. Documented the Cranelift 0.120 per-ISA/no-inlining limit.
+- Link-level contract and fixture: `AotOptions::function_sections(true)` +
+  `-Wl,--gc-sections` + `strip` documented for Tea; added the committed
+  stdlib-heavy fixture `tests/prune_stdlib_project/` and size report/parity
+  tests. Real local builds: `preflight_hs` pruned raw binary 37,303,976 bytes
+  (48,595,248 unpruned, -23.2 %) and 34,174,040 bytes with
+  `-Wl,--gc-sections -s` (-29.7 % vs current unpruned, -30.8 % vs the
+  49,357,072 B HS5 baseline); fixture objects `tests/prune_project/` 430,520 ->
+  325,136 bytes (-24.5 %) and `tests/prune_stdlib_project/` 474,032 -> 376,128
+  bytes (-20.6 %). `prune = false` and Python-compatible output remain
+  unchanged.
+
 ### Hydro Semantics — HS5 (graph-based dead-code elimination)
 
 - Added the Hydro-native reachability pass on the typed IR, run before codegen
