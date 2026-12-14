@@ -1940,6 +1940,10 @@ pub(crate) enum FileEncoding {
     Utf32Le,
     Utf32Be,
     Latin1,
+    // ISO-8859-15 (Latin-9): Latin-1 with eight code points replaced by
+    // Euro/short-s/Ž/Œ/Ÿ forms. `io.TextIOWrapper(..., encoding=...)` needs it
+    // for `xml.dom.minidom.toprettyxml(..., encoding='iso-8859-15')`.
+    Iso8859_15,
     Ascii,
 }
 
@@ -2000,6 +2004,9 @@ impl FileEncoding {
             "ascii" | "us_ascii" | "us" | "646" | "ansi_x3.4_1968" => FileEncoding::Ascii,
             "latin_1" | "latin1" | "latin" | "iso8859_1" | "iso_8859_1" | "iso_latin_1" | "l1"
             | "cp819" | "8859" | "819" | "iso8859" | "cp28591" => FileEncoding::Latin1,
+            "iso8859_15" | "iso_8859_15" | "latin9" | "l9" | "iso_latin_9" => {
+                FileEncoding::Iso8859_15
+            }
             "utf_16" | "utf16" | "u16" | "unicodelittleunmarked" => FileEncoding::Utf16,
             "utf_16_le" | "utf16_le" | "utf_16le" | "utf16le" | "unicodelittle" => {
                 FileEncoding::Utf16Le
@@ -2027,6 +2034,7 @@ impl FileEncoding {
             FileEncoding::Utf32Be => 7,
             FileEncoding::Latin1 => 8,
             FileEncoding::Ascii => 9,
+            FileEncoding::Iso8859_15 => 10,
         }
     }
 
@@ -2043,6 +2051,7 @@ impl FileEncoding {
             7 => FileEncoding::Utf32Be,
             8 => FileEncoding::Latin1,
             9 => FileEncoding::Ascii,
+            10 => FileEncoding::Iso8859_15,
             _ => return None,
         })
     }
@@ -2058,6 +2067,7 @@ impl FileEncoding {
             FileEncoding::Utf32Le => "utf-32-le",
             FileEncoding::Utf32Be => "utf-32-be",
             FileEncoding::Latin1 => "latin-1",
+            FileEncoding::Iso8859_15 => "iso8859-15",
             FileEncoding::Ascii => "ascii",
         }
     }
@@ -2133,7 +2143,9 @@ impl FileEncoding {
     fn byte_len(self, text: &str) -> usize {
         match self.native() {
             FileEncoding::Utf8 | FileEncoding::Utf8Sig => text.len(),
-            FileEncoding::Ascii | FileEncoding::Latin1 => text.chars().count(),
+            FileEncoding::Ascii | FileEncoding::Latin1 | FileEncoding::Iso8859_15 => {
+                text.chars().count()
+            }
             FileEncoding::Utf16Le | FileEncoding::Utf16Be => str_codes(text)
                 .map(|code| if code <= 0xFFFF { 2 } else { 4 })
                 .sum(),
@@ -2180,6 +2192,40 @@ fn encode_failure(encoding: FileEncoding, code: u32, position: usize) -> FileErr
     ))
 }
 
+/// ISO-8859-15 byte for a code point, including the eight differences from
+/// Latin-1 (Euro, Š, š, Ž, ž, Œ, œ, Ÿ). Latin-1's own characters at those byte
+/// values (¤, ¦, ¨, ´, ¸, ¼, ½, ¾) are not representable in Latin-9.
+fn iso8859_15_byte(code: u32) -> Option<u8> {
+    Some(match code {
+        0x20AC => 0xA4,
+        0x0160 => 0xA6,
+        0x0161 => 0xA8,
+        0x017D => 0xB4,
+        0x017E => 0xB8,
+        0x0152 => 0xBC,
+        0x0153 => 0xBD,
+        0x0178 => 0xBE,
+        0x00A4 | 0x00A6 | 0x00A8 | 0x00B4 | 0x00B8 | 0x00BC | 0x00BD | 0x00BE => return None,
+        code if code <= 0xFF => code as u8,
+        _ => return None,
+    })
+}
+
+/// ISO-8859-15 code point for a byte.
+fn iso8859_15_char(byte: u8) -> char {
+    match byte {
+        0xA4 => '\u{20AC}',
+        0xA6 => '\u{0160}',
+        0xA8 => '\u{0161}',
+        0xB4 => '\u{017D}',
+        0xB8 => '\u{017E}',
+        0xBC => '\u{0152}',
+        0xBD => '\u{0153}',
+        0xBE => '\u{0178}',
+        other => other as char,
+    }
+}
+
 /// Encodes `text` with a concrete codec (the BOM is written separately).
 pub(crate) fn encode_file_text(text: &str, encoding: FileEncoding) -> Result<Vec<u8>, FileError> {
     let encoding = encoding.native();
@@ -2205,6 +2251,14 @@ pub(crate) fn encode_file_text(text: &str, encoding: FileEncoding) -> Result<Vec
                     return Err(encode_failure(encoding, code, position));
                 }
                 out.push(code as u8);
+            }
+        }
+        FileEncoding::Iso8859_15 => {
+            for (position, code) in str_codes(text).enumerate() {
+                match iso8859_15_byte(code) {
+                    Some(byte) => out.push(byte),
+                    None => return Err(encode_failure(encoding, code, position)),
+                }
             }
         }
         FileEncoding::Utf16Le | FileEncoding::Utf16Be => {
@@ -2313,6 +2367,7 @@ pub(crate) fn decode_file_text(bytes: &[u8], encoding: FileEncoding) -> Result<S
             }
             Ok(bytes.iter().map(|byte| *byte as char).collect())
         }
+        FileEncoding::Iso8859_15 => Ok(bytes.iter().map(|byte| iso8859_15_char(*byte)).collect()),
         FileEncoding::Utf16Le | FileEncoding::Utf16Be => {
             if !bytes.len().is_multiple_of(2) {
                 return Err(decode_failure(
@@ -2836,7 +2891,26 @@ impl FileState {
     /// Only a `+` mode (`FileBody::ReadWrite`) does; plain read and write modes
     /// are one-way. `io.BufferedRandom` needs both.
     pub(crate) fn is_read_write(&self) -> bool {
-        matches!(self.lock().body.as_ref(), Some(FileBody::ReadWrite(_)))
+        let inner = self.lock();
+        match inner.body.as_ref() {
+            Some(FileBody::ReadWrite(file)) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::io::AsRawFd as _;
+                    // A live read-only descriptor also uses the `ReadWrite`
+                    // body (so `os.lseek` repositions it); the access mode
+                    // decides whether a `BufferedRandom` wrapper is legal.
+                    // SAFETY: `fcntl(F_GETFL)` only reads descriptor flags.
+                    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+                    flags >= 0 && (flags & libc::O_ACCMODE) != libc::O_RDONLY
+                }
+                #[cfg(not(unix))]
+                {
+                    true
+                }
+            }
+            _ => false,
+        }
     }
 
     /// Whether this object reads a live, non-seekable stream.
@@ -3468,6 +3542,32 @@ impl FileState {
     /// Repositions the read cursor. `whence` is `0` (start), `1` (current) or
     /// `2` (end). Seeking past the end succeeds (reads then return `""`);
     /// a negative target raises `OSError`, like CPython's text layer.
+    /// `file.truncate(size=None)`: resizes the file, keeping the position.
+    pub(crate) fn truncate(&self, size: Option<i64>) -> Result<usize, FileError> {
+        let mut inner = self.lock();
+        let FileInner { body, cursor, .. } = &mut *inner;
+        let size = match size {
+            Some(limit) if limit >= 0 => usize::try_from(limit).unwrap_or(usize::MAX),
+            Some(_) => {
+                return Err(FileError::Value(
+                    "negative size value in truncate".to_string(),
+                ))
+            }
+            None => *cursor,
+        };
+        match body {
+            Some(FileBody::ReadWrite(file)) | Some(FileBody::Write(file)) => {
+                file.set_len(u64::try_from(size).unwrap_or(u64::MAX))
+                    .map_err(|error| FileError::Os(error.to_string()))?;
+                Ok(size)
+            }
+            Some(_) => Err(FileError::Value(
+                "truncate() on a read-only file".to_string(),
+            )),
+            None => Err(FileError::Closed),
+        }
+    }
+
     pub(crate) fn seek(&self, offset: i64, whence: i64) -> Result<(), FileError> {
         let mut inner = self.lock();
         let FileInner {
@@ -13730,6 +13830,30 @@ pub(crate) fn file_new_read_bytes(path: String, content: Vec<u8>) -> i64 {
     )
 }
 
+/// Allocates a binary read-mode file object backed by a live descriptor.
+///
+/// Unlike [`file_new_read_bytes`] the payload is not snapshotted, so an
+/// `os.lseek` on `fileno()` repositions the following `read()` exactly as it
+/// does in CPython (`test_largefile.test_lseek`).
+pub(crate) fn file_new_read_binary_live(path: String, file: std::fs::File) -> i64 {
+    let state = FileState {
+        inner: Arc::new(Mutex::new(FileInner {
+            body: Some(FileBody::ReadWrite(file)),
+            cursor: 0,
+            resolved: FileEncoding::Utf8,
+            bom: 0,
+            descriptor: None,
+        })),
+        path,
+        mode: 'r',
+        binary: true,
+        encoding: FileEncoding::Utf8,
+        class: AtomicU8::new(FileClass::BufferedReader.tag()),
+        newline_mask: AtomicU8::new(0),
+    };
+    alloc(KIND_FILE, ObjData::File(state))
+}
+
 /// Allocates a read-only file object backed by a child process pipe.
 pub(crate) fn file_new_pipe(reader: std::process::ChildStdout, binary: bool) -> i64 {
     alloc(
@@ -13853,6 +13977,30 @@ pub(crate) fn file_new_read_write_encoded(
 /// Allocates a second view of `source` that reports `class` but shares the
 /// same cursor and body. The buffered constructors use this so the raw stream
 /// keeps its own class identity while both objects observe one stream.
+/// Binary view of a text file, as `TextIOWrapper.buffer` exposes.
+///
+/// The view shares the file body (and therefore the OS position) but reads
+/// and writes raw bytes. `mailbox` unwraps a text-mode file with
+/// `message.buffer` before reading it as bytes.
+pub(crate) fn file_binary_view(source: i64) -> Option<i64> {
+    let file = as_file(source)?;
+    let class = if file.mode() == 'r' {
+        FileClass::BufferedReader
+    } else {
+        FileClass::BufferedWriter
+    };
+    let wrapped = FileState {
+        inner: Arc::clone(&file.inner),
+        path: file.path.clone(),
+        mode: file.mode,
+        binary: true,
+        encoding: file.encoding,
+        class: AtomicU8::new(class.tag()),
+        newline_mask: AtomicU8::new(file.newline_mask.load(std::sync::atomic::Ordering::Acquire)),
+    };
+    Some(alloc(KIND_FILE, ObjData::File(wrapped)))
+}
+
 pub(crate) fn file_wrap(source: i64, class: FileClass) -> Option<i64> {
     let file = as_file(source)?;
     let wrapped = FileState {
@@ -16979,11 +17127,49 @@ fn repr_depth(v: i64) -> String {
         // builtin-container subclass that inherits it (through `list`,
         // `dict`, ...) renders like its native base via the payload fallback
         // below, and a plain instance gets the default `<Name object>`.
-        match class_lookup(class, "__repr__") {
-            Some(ClassEntry::Method(hydro_ir::MethodKind::Normal, function))
+        // A nested class body stores `@staticmethod __repr__` as a descriptor
+        // attribute rather than a method entry; normalise it so the
+        // receiver-less call below applies.
+        let repr_entry = class_lookup(class, "__repr__").map(|entry| match entry {
+            ClassEntry::Attr(item)
+                if as_descriptor(item)
+                    .is_some_and(|state| state.kind == DescriptorKind::Staticmethod) =>
+            {
+                let target = as_descriptor(item)
+                    .map(|state| state.target)
+                    .unwrap_or(item);
+                ClassEntry::Method(hydro_ir::MethodKind::Staticmethod, target)
+            }
+            other => other,
+        });
+        match repr_entry {
+            Some(ClassEntry::Method(kind, function))
                 if function_native_name(function) != Some("__object_repr__") =>
             {
-                let result = call_instance_dunder(v, function);
+                let result = match kind {
+                    hydro_ir::MethodKind::Normal | hydro_ir::MethodKind::Property => {
+                        // A `@staticmethod __repr__` on a class defined inside
+                        // a function loses its binding kind in the dynamic
+                        // class namespace; its zero-parameter signature still
+                        // identifies it as receiver-less.
+                        if function_signature(function).is_empty()
+                            && function_full_entry(function) != 0
+                        {
+                            crate::core::builtins::call(function, 0, std::ptr::null())
+                        } else {
+                            call_instance_dunder(v, function)
+                        }
+                    }
+                    // A `@staticmethod __repr__` takes no receiver;
+                    // `test_list.test_repr_mutate` defines one that mutates
+                    // the list while it is being rendered.
+                    hydro_ir::MethodKind::Staticmethod => {
+                        crate::core::builtins::call(function, 0, std::ptr::null())
+                    }
+                    hydro_ir::MethodKind::Classmethod => {
+                        crate::core::builtins::call(function, 1, [class].as_ptr())
+                    }
+                };
                 if !crate::exc::pending() {
                     if let Some(text) = as_str(result) {
                         return text.to_string();
@@ -17058,13 +17244,18 @@ fn repr_depth(v: i64) -> String {
         };
     }
     let _repr_guard = repr_guard;
-    if let Some(items) = as_list(v) {
+    if as_list(v).is_some() {
+        // CPython's `list_repr` re-reads the live size after every element
+        // repr: an element whose `__repr__` mutates the list truncates the
+        // rendering (`test_list.test_repr_mutate`).
         let mut out = String::from("[");
-        for (index, item) in items.iter().enumerate() {
+        let mut index = 0usize;
+        while let Some(item) = as_list(v).and_then(|items| items.get(index)).copied() {
             if index > 0 {
                 out.push_str(", ");
             }
-            out.push_str(&repr_depth(*item));
+            out.push_str(&repr_depth(item));
+            index += 1;
         }
         out.push(']');
         return out;

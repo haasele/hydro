@@ -2838,6 +2838,7 @@ pub(crate) fn method_name(name: &str) -> bool {
             | "connect_ex"
             | "send"
             | "sendall"
+            | "sendfile"
             | "sendto"
             | "recv"
             | "recvfrom"
@@ -2936,6 +2937,16 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
                 return err;
             }
             send_all(state, args)
+        }
+        // `socket.sendfile(file, offset=0, count=None)`: CPython's fallback
+        // path. The file object is read through its Python `read` method and
+        // the bytes are sent in chunks, which keeps TLS/datagram sockets and
+        // user file-likes working.
+        "sendfile" => {
+            if let Some(err) = arity(name, args, 1, 3) {
+                return err;
+            }
+            sendfile(state, args)
         }
         "sendto" => {
             if let Some(err) = arity(name, args, 2, 3) {
@@ -3201,6 +3212,7 @@ pub(crate) fn attribute(obj: i64, name: &str) -> Option<i64> {
         "connect_ex",
         "send",
         "sendall",
+        "sendfile",
         "sendto",
         "recv",
         "recvfrom",
@@ -5034,6 +5046,65 @@ fn send(state: &SocketState, args: &[i64]) -> i64 {
             }
         }
     }
+}
+
+/// `socket.sendfile(file, offset=0, count=None)` fallback implementation.
+///
+/// Reads the file through its Python `read` method and transmits each chunk
+/// with the socket's `sendall`, so binary files, TLS streams and datagram
+/// sockets follow the same path.
+fn sendfile(state: &SocketState, args: &[i64]) -> i64 {
+    const CHUNK: i64 = 1 << 20;
+    let file = args[0];
+    let offset = match args.get(1).copied() {
+        None | Some(value::NONE) => 0,
+        Some(raw) => match value::as_integer(raw) {
+            Some(offset) => offset,
+            None => return type_error("offset must be an integer"),
+        },
+    };
+    let count = match args.get(2).copied() {
+        None | Some(value::NONE) => None,
+        Some(raw) => match value::as_integer(raw) {
+            Some(count) if count >= 0 => Some(count),
+            Some(_) => return value_error("count must be a non-negative integer"),
+            None => return type_error("count must be an integer"),
+        },
+    };
+    if offset != 0 {
+        let offset_value = encode_int(offset);
+        let whence = encode_int(0);
+        let seek_args = [offset_value, whence];
+        let _ = crate::methods::call(file, b"seek".as_ptr(), 4, 2, seek_args.as_ptr());
+        if crate::exc::pending() {
+            return NONE;
+        }
+    }
+    let mut total: i64 = 0;
+    loop {
+        let wanted = match count {
+            Some(limit) if total >= limit => break,
+            Some(limit) => (limit - total).min(CHUNK),
+            None => CHUNK,
+        };
+        let size = encode_int(wanted);
+        let data = crate::methods::call(file, b"read".as_ptr(), 4, 1, &size as *const i64);
+        if crate::exc::pending() {
+            return NONE;
+        }
+        let Some(length) = value::as_bytes(data).map(<[u8]>::len) else {
+            return type_error("sendfile() file must be opened in binary mode");
+        };
+        if length == 0 {
+            break;
+        }
+        let _ = send_all(state, &[data]);
+        if crate::exc::pending() {
+            return NONE;
+        }
+        total += length as i64;
+    }
+    encode_int(total)
 }
 
 fn send_all(state: &SocketState, args: &[i64]) -> i64 {

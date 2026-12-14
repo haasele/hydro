@@ -239,6 +239,99 @@ fn lookup_names_built_in_codecs_and_rejects_unknown_names() {
 }
 
 #[test]
+fn iso_8859_15_aliases_resolve_and_roundtrip_the_euro_sign() {
+    let _guard = init();
+    for alias in [
+        "iso-8859-15",
+        "iso8859_15",
+        "iso_8859_15",
+        "latin9",
+        "l9",
+        "ISO-8859-15",
+        "ISO8859-15",
+    ] {
+        // Every CPython spelling must reach the native iconv-backed charset
+        // codec, not a Python `encodings.*` charmap module.
+        let encode = info_entry(alias, 0);
+        assert_eq!(
+            value::as_function(encode).map(|function| function.name.as_str()),
+            Some("iso8859_15_encode"),
+            "{alias} resolves to the native charset encoder"
+        );
+        let decode = info_entry(alias, 1);
+        assert_eq!(
+            value::as_function(decode).map(|function| function.name.as_str()),
+            Some("iso8859_15_decode"),
+            "{alias} resolves to the native charset decoder"
+        );
+        assert_eq!(str_of(info_entry(alias, 6)), "iso8859-15", "{alias}");
+
+        // 0xA4 is the Euro sign in ISO-8859-15, and U+20AC encodes back to it.
+        let decoded = super::call("decode", &[bytes(b"\xa4"), text(alias), text("strict")]);
+        assert!(!exc::pending(), "{alias} decode must not fail");
+        assert_eq!(str_of(decoded), "\u{20ac}", "{alias} decode");
+        let encoded = super::call("encode", &[text("\u{20ac}"), text(alias), text("strict")]);
+        assert!(!exc::pending(), "{alias} encode must not fail");
+        assert_eq!(bytes_of(encoded), vec![0xa4], "{alias} encode");
+    }
+}
+
+#[test]
+fn iso_8859_15_covers_the_latin9_letter_differences() {
+    let _guard = init();
+    // The bytes where ISO-8859-15 replaces a Latin-1 symbol with a letter.
+    let bytes_in: &[u8] = &[0xa4, 0xa6, 0xa8, 0xb4, 0xb8, 0xbc, 0xbd, 0xbe];
+    let expected = "\u{20ac}\u{0160}\u{0161}\u{017d}\u{017e}\u{0152}\u{0153}\u{0178}";
+    let decoded = super::call(
+        "decode",
+        &[bytes(bytes_in), text("iso-8859-15"), text("strict")],
+    );
+    assert!(!exc::pending());
+    assert_eq!(str_of(decoded), expected);
+    let encoded = super::call(
+        "encode",
+        &[text(expected), text("iso-8859-15"), text("strict")],
+    );
+    assert!(!exc::pending());
+    assert_eq!(bytes_of(encoded), bytes_in.to_vec());
+
+    // Latin-1 reads 0xA4 as the currency sign, so the two codecs differ.
+    let latin = super::call("decode", &[bytes(b"\xa4"), text("latin-1"), text("strict")]);
+    assert_eq!(str_of(latin), "\u{a4}");
+    // ISO-8859-15 has no currency sign, so strict encoding rejects it.
+    super::call(
+        "encode",
+        &[text("\u{a4}"), text("iso-8859-15"), text("strict")],
+    );
+    assert_eq!(exc::pending_tag(), i64::from(UNICODE_ENCODE_ERROR));
+    exc::clear();
+}
+
+#[test]
+fn charset_aliases_reach_the_direct_decoder_and_encoder() {
+    let _guard = init();
+    // `Path.read_text`/`write_text` call these helpers directly (not through
+    // `lookup`), so the alias table has to resolve there as well.
+    assert_eq!(
+        decode_with(b"\xa4", "latin9", None).expect("latin9 decodes"),
+        "\u{20ac}"
+    );
+    assert_eq!(
+        decode_with(b"\xa4", "l9", None).expect("l9 decodes"),
+        "\u{20ac}"
+    );
+    assert_eq!(
+        encode_with("\u{20ac}", "iso_8859_15", None).expect("iso_8859_15 encodes"),
+        vec![0xa4]
+    );
+    // A non-ISO alias from the same table resolves through the same path.
+    assert_eq!(
+        decode_with(b"\x80", "windows-1252", None).expect("cp1252 decodes"),
+        "\u{20ac}"
+    );
+}
+
+#[test]
 fn registered_handlers_apply_to_encode_and_decode() {
     let _guard = init();
     let handler = super::call("lookup_error", &[text("ignore")]);

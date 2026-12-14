@@ -2334,6 +2334,12 @@ struct Lower<'a, 'b, M: Module> {
     /// Definition line published as the frame code's `co_firstlineno` (`0`
     /// when the function has no definition statement in the IR).
     first_line: u32,
+    /// Local slots that have been assigned so far in the linear lowering
+    /// order. CPython's `locals()` only reports bound names, so the
+    /// materialiser skips slots that are still uninitialised. This is a
+    /// deliberately conservative approximation across control-flow merges:
+    /// a slot assigned on any lowered path is reported.
+    assigned_locals: std::collections::HashSet<LocalId>,
     loops: Vec<LoopTargets>,
     /// Active `finally` blocks, innermost last.
     cleanups: Vec<CleanupId>,
@@ -2436,6 +2442,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             scratch_next: 0,
             scratch_peak: 0,
             first_line,
+            assigned_locals: std::collections::HashSet::new(),
             loops: Vec::new(),
             cleanups: Vec::new(),
             cleanup_infos: Vec::new(),
@@ -2488,6 +2495,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         for index in 0..self.locals.len() {
             self.define_var(Variable::from_u32(index as u32), none)?;
         }
+        // The prologue initialisation above does not count as a Python
+        // binding; parameters (defined next) and body assignments do.
+        self.assigned_locals.clear();
         self.define_var(self.ret_var, none)?;
         let zero = self.builder.ins().iconst(types::I64, 0);
         self.builder.def_var(self.safepoint_counter, zero);
@@ -2657,6 +2667,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
 
     /// Define a tagged variable and mirror the value into its shadow slot.
     fn define_var(&mut self, var: Variable, value: Value) -> Result<(), CodegenError> {
+        let index = var.as_u32() as usize;
+        if index < self.locals.len() {
+            self.assigned_locals.insert(index as LocalId);
+        }
         self.builder.def_var(var, value);
         if let Some(index) = self.root_index(var) {
             if index >= self.temp_root_base {
@@ -3517,6 +3531,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 self.define_var(var, value)?;
             }
             StmtKind::CellInit { target, value } => {
+                // Creating an empty cell for a captured name is not a Python
+                // binding: `locals()` must not report it until the cell is
+                // actually written (a walrus inside a generator expression
+                // is still unbound when the generator object is created).
+                let initially_bound = value.is_some();
                 let value = match value {
                     Some(expr) => {
                         // Park the initial value in a stack slot so a
@@ -3533,6 +3552,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 let cell = self.call_rt(id, &[value])?;
                 self.emit_exc_check()?;
                 self.define_var(var, cell)?;
+                if !initially_bound {
+                    self.assigned_locals.remove(target);
+                }
             }
             StmtKind::CellAssign { target, value } => {
                 let value = self.lower_expr(value)?;
@@ -4075,6 +4097,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                             let var = self.local_var(*local)?;
                             let none = self.none();
                             self.define_var(var, none)?;
+                            self.assigned_locals.remove(local);
                         }
                         DeleteTarget::Global { module, name } => {
                             let module_args = self.module_name_args(module)?;
@@ -7771,7 +7794,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let holder = self.temp_var()?;
         self.define_var(holder, dict)?;
         self.emit_exc_check()?;
-        for (name, id) in self.visible_locals() {
+        let visible: Vec<(String, LocalId)> = self
+            .visible_locals()
+            .into_iter()
+            .filter(|(_, id)| self.assigned_locals.contains(id))
+            .collect();
+        for (name, id) in visible {
             let value = self.builder.use_var(self.local_var(id)?);
             let key = self.materialize_str(&name)?;
             let dict = self.builder.use_var(holder);
@@ -7794,6 +7822,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let mut names: Vec<String> = self
             .visible_locals()
             .into_iter()
+            .filter(|(_, id)| self.assigned_locals.contains(id))
             .map(|(name, _)| name)
             .collect();
         names.sort_unstable();

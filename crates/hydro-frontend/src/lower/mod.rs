@@ -29218,11 +29218,21 @@ impl<'a> Lowerer<'a> {
             }
         }
         // Report every missing required argument at once, in signature order,
-        // with CPython's wording.
+        // with CPython's wording. Outside strict mode the call stays dynamic:
+        // a constructor call with a missing argument is legal Python that
+        // must raise `TypeError` at run time (`assertRaises(TypeError, C)`),
+        // and a metaclass or `__new__` may still accept the operands.
         if let Some(message) =
             missing_arguments_message(class, &missing_positional, &missing_keyword_only)
         {
-            self.error_at_code(call.range, codes::CALL, message);
+            // A module-level constructor call keeps the static diagnostic. In
+            // a function body a missing argument is legal Python that raises
+            // `TypeError` at run time (a metaclass or `__new__` may still
+            // accept the operands), so the call stays dynamic outside strict
+            // mode (`assertRaises(TypeError, C)`).
+            if self.strict_checks || fs.is_module {
+                self.error_at_code(call.range, codes::CALL, message);
+            }
             return None;
         }
         Some(args)

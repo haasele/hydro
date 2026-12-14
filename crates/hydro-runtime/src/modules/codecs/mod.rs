@@ -62,6 +62,23 @@ thread_local! {
     /// Guards against a recursive import of `encodings` while its body is
     /// still loading and the package is not yet in `sys.modules`.
     static ENCODINGS_IMPORTING: RefCell<bool> = const { RefCell::new(false) };
+    /// Whether the `encodings` package registered its search function.
+    static ENCODINGS_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the codec registry holds no search functions besides the ones the
+/// `encodings` package registers at import.
+///
+/// In that state a native codec's stateless entry point is exactly what the
+/// Python `encodings.<name>` wrapper would call, so the hot `str.encode` path
+/// may invoke it directly. A user search function may override any codec name
+/// (and `test_codecs` exercises registering/unregistering them), so the fast
+/// path steps aside as soon as one exists.
+fn only_encodings_search_functions() -> bool {
+    let encodings_registered = ENCODINGS_REGISTERED.with(std::cell::Cell::get);
+    SEARCH_FUNCTIONS.with(|functions| {
+        functions.borrow().len() == usize::from(encodings_registered)
+    })
 }
 
 /// Imports the `encodings` package on first use.
@@ -83,9 +100,13 @@ fn ensure_encodings_registered() {
     ENCODINGS_IMPORTING.with(|flag| *flag.borrow_mut() = true);
     let name = value::str_alloc("encodings".to_string());
     let roots = heap::root_values(std::slice::from_ref(&name));
-    crate::modules::importlib::import_module(name, NONE);
+    let imported = crate::modules::importlib::import_module(name, NONE);
+    let loaded = !exc::pending() && imported != NONE;
     heap::release_roots(roots);
     ENCODINGS_IMPORTING.with(|flag| *flag.borrow_mut() = false);
+    if loaded {
+        ENCODINGS_REGISTERED.with(|flag| flag.set(true));
+    }
     // A missing `encodings` package just means no extra codecs are available;
     // the caller still reports `LookupError` for the requested name.
     if exc::pending() {
@@ -306,6 +327,384 @@ const CHARSET_CODECS: &[(&str, &str, &str)] = &[
     ("tis_620", "tis-620", "TIS-620"),
 ];
 
+/// CPython's alias names for [`CHARSET_CODECS`] and [`MULTIBYTE_CODECS`].
+///
+/// Every key is already in the normalized form [`normalize_encoding`] produces
+/// (lowercase ASCII alphanumerics and `.`, every other run collapsed to one
+/// `_`). This mirrors `Lib/encodings/aliases.py` for exactly the codecs this
+/// runtime serves natively, so `codecs.lookup("latin9")`, `str.encode(...,
+/// "windows_1252")` and the direct `decode_with`/`encode_with` path used by
+/// `Path.read_text`/`write_text` all resolve the same spellings CPython does
+/// instead of only the canonical programmatic names.
+const CODEC_ALIASES: &[(&str, &str)] = &[
+    // big5
+    ("big5_tw", "big5"),
+    ("csbig5", "big5"),
+    ("x_mac_trad_chinese", "big5"),
+    // big5hkscs
+    ("big5_hkscs", "big5hkscs"),
+    ("hkscs", "big5hkscs"),
+    // cp037
+    ("037", "cp037"),
+    ("csibm037", "cp037"),
+    ("ebcdic_cp_ca", "cp037"),
+    ("ebcdic_cp_nl", "cp037"),
+    ("ebcdic_cp_us", "cp037"),
+    ("ebcdic_cp_wt", "cp037"),
+    ("ibm037", "cp037"),
+    ("ibm039", "cp037"),
+    // cp1026
+    ("1026", "cp1026"),
+    ("csibm1026", "cp1026"),
+    ("ibm1026", "cp1026"),
+    // cp1125
+    ("1125", "cp1125"),
+    ("cp866u", "cp1125"),
+    ("ibm1125", "cp1125"),
+    ("ruscii", "cp1125"),
+    // cp1140
+    ("1140", "cp1140"),
+    ("cp01140", "cp1140"),
+    ("csibm01140", "cp1140"),
+    ("ebcdic_us_37_euro", "cp1140"),
+    ("ibm01140", "cp1140"),
+    ("ibm1140", "cp1140"),
+    // cp1250
+    ("1250", "cp1250"),
+    ("windows_1250", "cp1250"),
+    // cp1251
+    ("1251", "cp1251"),
+    ("windows_1251", "cp1251"),
+    // cp1252
+    ("1252", "cp1252"),
+    ("windows_1252", "cp1252"),
+    // cp1253
+    ("1253", "cp1253"),
+    ("windows_1253", "cp1253"),
+    // cp1254
+    ("1254", "cp1254"),
+    ("windows_1254", "cp1254"),
+    // cp1255
+    ("1255", "cp1255"),
+    ("windows_1255", "cp1255"),
+    // cp1256
+    ("1256", "cp1256"),
+    ("windows_1256", "cp1256"),
+    // cp1257
+    ("1257", "cp1257"),
+    ("windows_1257", "cp1257"),
+    // cp1258
+    ("1258", "cp1258"),
+    ("windows_1258", "cp1258"),
+    // cp273
+    ("273", "cp273"),
+    ("csibm273", "cp273"),
+    ("ibm273", "cp273"),
+    // cp424
+    ("424", "cp424"),
+    ("csibm424", "cp424"),
+    ("ebcdic_cp_he", "cp424"),
+    ("ibm424", "cp424"),
+    // cp437
+    ("437", "cp437"),
+    ("cspc8codepage437", "cp437"),
+    ("ibm437", "cp437"),
+    // cp500
+    ("500", "cp500"),
+    ("csibm500", "cp500"),
+    ("ebcdic_cp_be", "cp500"),
+    ("ebcdic_cp_ch", "cp500"),
+    ("ibm500", "cp500"),
+    // cp775
+    ("775", "cp775"),
+    ("cspc775baltic", "cp775"),
+    ("ibm775", "cp775"),
+    // cp850
+    ("850", "cp850"),
+    ("cspc850multilingual", "cp850"),
+    ("ibm850", "cp850"),
+    // cp852
+    ("852", "cp852"),
+    ("cspcp852", "cp852"),
+    ("ibm852", "cp852"),
+    // cp855
+    ("855", "cp855"),
+    ("csibm855", "cp855"),
+    ("ibm855", "cp855"),
+    // cp857
+    ("857", "cp857"),
+    ("csibm857", "cp857"),
+    ("ibm857", "cp857"),
+    // cp858
+    ("858", "cp858"),
+    ("cp00858", "cp858"),
+    ("csibm00858", "cp858"),
+    ("csibm858", "cp858"),
+    ("ibm00858", "cp858"),
+    ("ibm858", "cp858"),
+    ("pc_multilingual_850_euro", "cp858"),
+    // cp860
+    ("860", "cp860"),
+    ("csibm860", "cp860"),
+    ("ibm860", "cp860"),
+    // cp861
+    ("861", "cp861"),
+    ("cp_is", "cp861"),
+    ("csibm861", "cp861"),
+    ("ibm861", "cp861"),
+    // cp862
+    ("862", "cp862"),
+    ("cspc862latinhebrew", "cp862"),
+    ("ibm862", "cp862"),
+    // cp863
+    ("863", "cp863"),
+    ("csibm863", "cp863"),
+    ("ibm863", "cp863"),
+    // cp864
+    ("864", "cp864"),
+    ("csibm864", "cp864"),
+    ("ibm864", "cp864"),
+    // cp865
+    ("865", "cp865"),
+    ("csibm865", "cp865"),
+    ("ibm865", "cp865"),
+    // cp866
+    ("866", "cp866"),
+    ("csibm866", "cp866"),
+    ("ibm866", "cp866"),
+    // cp869
+    ("869", "cp869"),
+    ("cp_gr", "cp869"),
+    ("csibm869", "cp869"),
+    ("ibm869", "cp869"),
+    // cp874
+    ("874", "cp874"),
+    ("ms874", "cp874"),
+    ("windows_874", "cp874"),
+    // cp932
+    ("932", "cp932"),
+    ("ms932", "cp932"),
+    ("ms_kanji", "cp932"),
+    ("mskanji", "cp932"),
+    ("windows_31j", "cp932"),
+    // cp949
+    ("949", "cp949"),
+    ("ms949", "cp949"),
+    ("uhc", "cp949"),
+    // cp950
+    ("950", "cp950"),
+    ("ms950", "cp950"),
+    // euc_jis_2004
+    ("euc_jis2004", "euc_jis_2004"),
+    ("eucjis2004", "euc_jis_2004"),
+    ("jisx0213", "euc_jis_2004"),
+    // euc_jisx0213
+    ("eucjisx0213", "euc_jisx0213"),
+    // euc_jp
+    ("eucjp", "euc_jp"),
+    ("u_jis", "euc_jp"),
+    ("ujis", "euc_jp"),
+    // euc_kr
+    ("cseuckr", "euc_kr"),
+    ("euckr", "euc_kr"),
+    ("korean", "euc_kr"),
+    ("ks_c_5601", "euc_kr"),
+    ("ks_c_5601_1987", "euc_kr"),
+    ("ks_x_1001", "euc_kr"),
+    ("ksc5601", "euc_kr"),
+    ("ksx1001", "euc_kr"),
+    ("x_mac_korean", "euc_kr"),
+    // gb18030
+    ("gb18030_2000", "gb18030"),
+    // gb2312
+    ("chinese", "gb2312"),
+    ("csiso58gb231280", "gb2312"),
+    ("euc_cn", "gb2312"),
+    ("euccn", "gb2312"),
+    ("eucgb2312_cn", "gb2312"),
+    ("gb2312_1980", "gb2312"),
+    ("gb2312_80", "gb2312"),
+    ("iso_ir_58", "gb2312"),
+    ("x_mac_simp_chinese", "gb2312"),
+    // gbk
+    ("936", "gbk"),
+    ("cp936", "gbk"),
+    ("ms936", "gbk"),
+    // hp_roman8
+    ("cp1051", "hp_roman8"),
+    ("cshproman8", "hp_roman8"),
+    ("ibm1051", "hp_roman8"),
+    ("r8", "hp_roman8"),
+    ("roman8", "hp_roman8"),
+    // hz
+    ("hz_gb", "hz"),
+    ("hz_gb_2312", "hz"),
+    ("hzgb", "hz"),
+    // iso2022_jp
+    ("csiso2022jp", "iso2022_jp"),
+    ("iso2022jp", "iso2022_jp"),
+    ("iso_2022_jp", "iso2022_jp"),
+    // iso2022_jp_1
+    ("iso2022jp_1", "iso2022_jp_1"),
+    ("iso_2022_jp_1", "iso2022_jp_1"),
+    // iso2022_jp_2
+    ("iso2022jp_2", "iso2022_jp_2"),
+    ("iso_2022_jp_2", "iso2022_jp_2"),
+    // iso2022_jp_2004
+    ("iso2022jp_2004", "iso2022_jp_2004"),
+    ("iso_2022_jp_2004", "iso2022_jp_2004"),
+    // iso2022_jp_3
+    ("iso2022jp_3", "iso2022_jp_3"),
+    ("iso_2022_jp_3", "iso2022_jp_3"),
+    // iso2022_jp_ext
+    ("iso2022jp_ext", "iso2022_jp_ext"),
+    ("iso_2022_jp_ext", "iso2022_jp_ext"),
+    // iso2022_kr
+    ("csiso2022kr", "iso2022_kr"),
+    ("iso2022kr", "iso2022_kr"),
+    ("iso_2022_kr", "iso2022_kr"),
+    // iso8859_10
+    ("csisolatin6", "iso8859_10"),
+    ("iso_8859_10", "iso8859_10"),
+    ("iso_8859_10_1992", "iso8859_10"),
+    ("iso_ir_157", "iso8859_10"),
+    ("l6", "iso8859_10"),
+    ("latin6", "iso8859_10"),
+    // iso8859_11
+    ("iso_8859_11", "iso8859_11"),
+    ("iso_8859_11_2001", "iso8859_11"),
+    ("thai", "iso8859_11"),
+    // iso8859_13
+    ("iso_8859_13", "iso8859_13"),
+    ("l7", "iso8859_13"),
+    ("latin7", "iso8859_13"),
+    // iso8859_14
+    ("iso_8859_14", "iso8859_14"),
+    ("iso_8859_14_1998", "iso8859_14"),
+    ("iso_celtic", "iso8859_14"),
+    ("iso_ir_199", "iso8859_14"),
+    ("l8", "iso8859_14"),
+    ("latin8", "iso8859_14"),
+    // iso8859_15
+    ("iso_8859_15", "iso8859_15"),
+    ("l9", "iso8859_15"),
+    ("latin9", "iso8859_15"),
+    // iso8859_16
+    ("iso_8859_16", "iso8859_16"),
+    ("iso_8859_16_2001", "iso8859_16"),
+    ("iso_ir_226", "iso8859_16"),
+    ("l10", "iso8859_16"),
+    ("latin10", "iso8859_16"),
+    // iso8859_2
+    ("csisolatin2", "iso8859_2"),
+    ("iso_8859_2", "iso8859_2"),
+    ("iso_8859_2_1987", "iso8859_2"),
+    ("iso_ir_101", "iso8859_2"),
+    ("l2", "iso8859_2"),
+    ("latin2", "iso8859_2"),
+    // iso8859_3
+    ("csisolatin3", "iso8859_3"),
+    ("iso_8859_3", "iso8859_3"),
+    ("iso_8859_3_1988", "iso8859_3"),
+    ("iso_ir_109", "iso8859_3"),
+    ("l3", "iso8859_3"),
+    ("latin3", "iso8859_3"),
+    // iso8859_4
+    ("csisolatin4", "iso8859_4"),
+    ("iso_8859_4", "iso8859_4"),
+    ("iso_8859_4_1988", "iso8859_4"),
+    ("iso_ir_110", "iso8859_4"),
+    ("l4", "iso8859_4"),
+    ("latin4", "iso8859_4"),
+    // iso8859_5
+    ("csisolatincyrillic", "iso8859_5"),
+    ("cyrillic", "iso8859_5"),
+    ("iso_8859_5", "iso8859_5"),
+    ("iso_8859_5_1988", "iso8859_5"),
+    ("iso_ir_144", "iso8859_5"),
+    // iso8859_6
+    ("arabic", "iso8859_6"),
+    ("asmo_708", "iso8859_6"),
+    ("csisolatinarabic", "iso8859_6"),
+    ("ecma_114", "iso8859_6"),
+    ("iso_8859_6", "iso8859_6"),
+    ("iso_8859_6_1987", "iso8859_6"),
+    ("iso_ir_127", "iso8859_6"),
+    // iso8859_7
+    ("csisolatingreek", "iso8859_7"),
+    ("ecma_118", "iso8859_7"),
+    ("elot_928", "iso8859_7"),
+    ("greek", "iso8859_7"),
+    ("greek8", "iso8859_7"),
+    ("iso_8859_7", "iso8859_7"),
+    ("iso_8859_7_1987", "iso8859_7"),
+    ("iso_ir_126", "iso8859_7"),
+    // iso8859_8
+    ("csisolatinhebrew", "iso8859_8"),
+    ("hebrew", "iso8859_8"),
+    ("iso_8859_8", "iso8859_8"),
+    ("iso_8859_8_1988", "iso8859_8"),
+    ("iso_8859_8_e", "iso8859_8"),
+    ("iso_8859_8_i", "iso8859_8"),
+    ("iso_ir_138", "iso8859_8"),
+    // iso8859_9
+    ("csisolatin5", "iso8859_9"),
+    ("iso_8859_9", "iso8859_9"),
+    ("iso_8859_9_1989", "iso8859_9"),
+    ("iso_ir_148", "iso8859_9"),
+    ("l5", "iso8859_9"),
+    ("latin5", "iso8859_9"),
+    // johab
+    ("cp1361", "johab"),
+    ("ms1361", "johab"),
+    // koi8_r
+    ("cskoi8r", "koi8_r"),
+    // kz1048
+    ("kz_1048", "kz1048"),
+    ("rk1048", "kz1048"),
+    ("strk1048_2002", "kz1048"),
+    // mac_cyrillic
+    ("maccyrillic", "mac_cyrillic"),
+    // mac_greek
+    ("macgreek", "mac_greek"),
+    // mac_iceland
+    ("maciceland", "mac_iceland"),
+    // mac_latin2
+    ("mac_centeuro", "mac_latin2"),
+    ("maccentraleurope", "mac_latin2"),
+    ("maclatin2", "mac_latin2"),
+    // mac_roman
+    ("macintosh", "mac_roman"),
+    ("macroman", "mac_roman"),
+    // mac_turkish
+    ("macturkish", "mac_turkish"),
+    // ptcp154
+    ("cp154", "ptcp154"),
+    ("csptcp154", "ptcp154"),
+    ("cyrillic_asian", "ptcp154"),
+    ("pt154", "ptcp154"),
+    // shift_jis
+    ("csshiftjis", "shift_jis"),
+    ("s_jis", "shift_jis"),
+    ("shiftjis", "shift_jis"),
+    ("sjis", "shift_jis"),
+    ("x_mac_japanese", "shift_jis"),
+    // shift_jis_2004
+    ("s_jis_2004", "shift_jis_2004"),
+    ("shiftjis2004", "shift_jis_2004"),
+    ("sjis_2004", "shift_jis_2004"),
+    // shift_jisx0213
+    ("s_jisx0213", "shift_jisx0213"),
+    ("shiftjisx0213", "shift_jisx0213"),
+    ("sjisx0213", "shift_jisx0213"),
+    // tis_620
+    ("iso_ir_166", "tis_620"),
+    ("tis620", "tis_620"),
+    ("tis_620_0", "tis_620"),
+    ("tis_620_2529_0", "tis_620"),
+    ("tis_620_2529_1", "tis_620"),
+];
+
 /// CJK codecs implemented by [`crate::modules::codecs_native`].
 const MULTIBYTE_CODECS: &[&str] = &[
     "big5",
@@ -367,28 +766,46 @@ fn codec_for_name(name: &str) -> Option<Codec> {
     if let Some(codec) = fixed_codec(&normalized) {
         return Some(codec);
     }
-    if let Some(entry) = CHARSET_CODECS.iter().find(|entry| entry.0 == normalized) {
+    if let Some(codec) = codec_for_program(&normalized) {
+        return Some(codec);
+    }
+    // CPython resolves the spelling through `encodings.aliases` before it
+    // imports the canonical `encodings.<name>` module. Serve the same aliases
+    // directly so the one-shot decoder/encoder path (`bytes.decode`,
+    // `Path.read_text`, ...) accepts them too, not just `codecs.lookup`.
+    if let Some(codec) = CODEC_ALIASES
+        .iter()
+        .find(|entry| entry.0 == normalized.as_str())
+        .and_then(|entry| codec_for_program(entry.1))
+    {
+        return Some(codec);
+    }
+    // The `iso_8859_N` alias of the `iso8859_N` table entries. The alias table
+    // above covers every `iso8859_N` CPython ships; this keeps the rule for a
+    // future table entry that has no `encodings` alias module.
+    if let Some(rest) = normalized.strip_prefix("iso_8859_") {
+        let wanted = format!("iso8859_{rest}");
+        if let Some(codec) = codec_for_program(&wanted) {
+            return Some(codec);
+        }
+    }
+    None
+}
+
+/// Resolves a canonical programmatic name (`iso8859_15`, `gb2312`, ...) to the
+/// codec that serves it, without consulting [`CODEC_ALIASES`].
+fn codec_for_program(program: &str) -> Option<Codec> {
+    if let Some(entry) = CHARSET_CODECS.iter().find(|entry| entry.0 == program) {
         return Some(Codec::Charset {
             prog: entry.0,
             name: entry.1,
             charset: entry.2,
         });
     }
-    if let Some(prog) = MULTIBYTE_CODECS.iter().find(|prog| **prog == normalized) {
-        return Some(Codec::Multibyte { prog });
-    }
-    // The `iso_8859_N` alias of the `iso8859_N` table entries.
-    if let Some(rest) = normalized.strip_prefix("iso_8859_") {
-        let wanted = format!("iso8859_{rest}");
-        if let Some(entry) = CHARSET_CODECS.iter().find(|entry| entry.0 == wanted) {
-            return Some(Codec::Charset {
-                prog: entry.0,
-                name: entry.1,
-                charset: entry.2,
-            });
-        }
-    }
-    None
+    MULTIBYTE_CODECS
+        .iter()
+        .find(|prog| **prog == program)
+        .map(|prog| Codec::Multibyte { prog })
 }
 
 /// The codecs with fixed names, including the CPython aliases.
@@ -788,6 +1205,13 @@ fn registered_error(name: &str) -> Option<i64> {
     })
 }
 
+/// Whether a user handler registered through `codecs.register_error` shadows
+/// the built-in handler of this name. Accelerator codecs use it to take the
+/// allocation-free built-in fast path only when no override exists.
+pub(crate) fn registered_error_override(name: &str) -> bool {
+    registered_error(name).is_some()
+}
+
 // encode / decode
 
 /// `codecs.encode(obj, encoding='utf-8', errors='strict')`.
@@ -834,6 +1258,30 @@ fn codec_call(args: &[i64], member: &str) -> i64 {
             value
         }
     };
+    // The common `str.encode(x, errors=...)` shape: the built-in codec table
+    // has the same stateless encoder the `encodings` wrapper would call, and
+    // no user search function can override it while only the package's own
+    // search function is registered. Skipping the Python `CodecInfo` lookup
+    // here removes an interpreter callback and its temporaries from the hot
+    // encode path.
+    if member == "encode" {
+        if let (Some(text), Some(errors_name)) = (value::as_str(object), value::as_str(errors)) {
+            if let Some(encoding_name) = value::as_str(encoding) {
+                if let Some(codec) = codec_for_name(encoding_name) {
+                    if only_encodings_search_functions() {
+                        let mode = match error_mode(errors_name) {
+                            Ok(mode) => mode,
+                            Err(error) => return error,
+                        };
+                        return match encode_text(text, codec, &mode) {
+                            Ok(bytes) => value::bytes_new(bytes),
+                            Err(error) => error,
+                        };
+                    }
+                }
+            }
+        }
+    }
     let info = lookup(&[encoding]);
     if exc::pending() {
         return NONE;
@@ -4007,8 +4455,15 @@ fn drop_codec_prefix(input: i64, consumed: i64) -> i64 {
     NONE
 }
 
-/// `getdecoder(encoding)` / `getencoder(encoding)`: the `decode`/`encode`
-/// member of the `CodecInfo` returned by `lookup`.
+/// `getdecoder(encoding)` / `getencoder(encoding)` / `getreader(encoding)` /
+/// `getwriter(encoding)`: the matching member of the `CodecInfo` returned by
+/// `lookup`.
+///
+/// The native single-byte `CodecInfo` is stateless: only `encode`/`decode` are
+/// set, while `streamreader`/`streamwriter` are `None`. Their real stream
+/// classes live in the vendored `encodings.<name>` module, so a missing member
+/// is read from `getregentry()` instead of returning `None` (which would make
+/// `codecs.getwriter("utf-8")` unusable).
 fn codec_member(args: &[i64], member: &str) -> i64 {
     let info = lookup(args);
     if exc::pending() {
@@ -4016,8 +4471,21 @@ fn codec_member(args: &[i64], member: &str) -> i64 {
     }
     let roots = crate::heap::root_values(&[info]);
     let result = crate::core::methods::getattr(info, member.as_ptr(), member.len());
+    if exc::pending() {
+        crate::heap::release_roots(roots);
+        return result;
+    }
+    let output = if result == NONE {
+        let encoding = args
+            .first()
+            .and_then(|argument| value::as_str(*argument))
+            .unwrap_or("");
+        encoding_incremental_member(encoding, member).unwrap_or(NONE)
+    } else {
+        result
+    };
     crate::heap::release_roots(roots);
-    result
+    output
 }
 
 /// `getincrementaldecoder(encoding)` / `getincrementalencoder(encoding)`.
@@ -4068,7 +4536,14 @@ fn encoding_incremental_member(encoding: &str, member: &str) -> Option<i64> {
     if normalized.is_empty() {
         return None;
     }
-    let module_name = format!("encodings.{normalized}");
+    // The incremental classes live in the canonical `encodings.<program>`
+    // module, so an alias (`latin9`, `sjis`, ...) must be mapped to its
+    // programmatic name before the import; `encodings.latin9` does not exist.
+    let program = CODEC_ALIASES
+        .iter()
+        .find(|entry| entry.0 == normalized.as_str())
+        .map_or(normalized.as_str(), |entry| entry.1);
+    let module_name = format!("encodings.{program}");
     let module_value = value::str_alloc(module_name.clone());
     let roots = heap::root_values(std::slice::from_ref(&module_value));
     crate::modules::importlib::import_module(module_value, NONE);

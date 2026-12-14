@@ -119,6 +119,17 @@ impl Spec {
             && self.precision.is_none()
             && self.ty.is_none()
     }
+
+    /// Whether this numeric field is zero-filled, i.e. resolves to a `'0'` fill
+    /// character with `'='` alignment. The `0` flag supplies both when no
+    /// alignment is given; an explicit `=` alignment only counts when the fill
+    /// character is also `'0'` (`=10,d` pads with spaces, `0=10,d` with zeros).
+    fn zero_fill_equals(&self) -> bool {
+        match self.align {
+            Some(align) => align == '=' && self.fill == '0',
+            None => self.zero,
+        }
+    }
 }
 
 fn parse_spec(text: &str) -> Result<Spec, FormatError> {
@@ -1403,6 +1414,29 @@ fn validate_grouping(spec: &Spec, ty: char) -> Result<(), FormatError> {
     }
 }
 
+/// Applies an integer presentation's grouping, inserting zero fill into the
+/// digits first when CPython's zero-fill rule applies.
+fn group_integer_body(body: String, spec: &Spec, ty: char, prefix_len: usize) -> String {
+    if spec.grouping == Grouping::None {
+        return body;
+    }
+    // Decimal groups every three digits; PEP 515 uses four for b/o/x/X.
+    let group_width = if ty == 'd' { 3 } else { 4 };
+    let body = if spec.zero_fill_equals() {
+        match spec.width {
+            Some(width) => zero_pad_grouped_digits(&body, prefix_len, width, group_width),
+            None => body,
+        }
+    } else {
+        body
+    };
+    match spec.grouping {
+        Grouping::None => body,
+        Grouping::Comma => group_int(&body, ','),
+        Grouping::Underscore => group_digits(&body, '_', group_width),
+    }
+}
+
 fn format_int(number: i64, spec: &Spec, type_name: &str) -> Result<String, FormatError> {
     let ty = spec.ty.unwrap_or('d');
     validate_grouping(spec, ty)?;
@@ -1446,12 +1480,6 @@ fn format_int(number: i64, spec: &Spec, type_name: &str) -> Result<String, Forma
         'X' => format!("{magnitude:X}"),
         _ => magnitude.to_string(),
     };
-    let body = match spec.grouping {
-        Grouping::None => body,
-        Grouping::Comma => group_int(&body, ','),
-        // PEP 515 groups binary/octal/hex every four digits.
-        Grouping::Underscore => group_digits(&body, '_', if ty == 'd' { 3 } else { 4 }),
-    };
     let base_prefix = match ty {
         'b' if spec.alternate => "0b",
         'o' if spec.alternate => "0o",
@@ -1469,6 +1497,7 @@ fn format_int(number: i64, spec: &Spec, type_name: &str) -> Result<String, Forma
         }
     };
     let prefix = format!("{sign}{base_prefix}");
+    let body = group_integer_body(body, spec, ty, prefix.chars().count());
     pad(&prefix, &body, "", spec, '>', true)
 }
 
@@ -1523,11 +1552,6 @@ fn format_bigint(number: &num_bigint::BigInt, spec: &Spec) -> Result<String, For
     if ty == 'X' {
         body.make_ascii_uppercase();
     }
-    let body = match spec.grouping {
-        Grouping::None => body,
-        Grouping::Comma => group_int(&body, ','),
-        Grouping::Underscore => group_digits(&body, '_', if ty == 'd' { 3 } else { 4 }),
-    };
     let base_prefix = match ty {
         'b' if spec.alternate => "0b",
         'o' if spec.alternate => "0o",
@@ -1545,6 +1569,7 @@ fn format_bigint(number: &num_bigint::BigInt, spec: &Spec) -> Result<String, For
         }
     };
     let prefix = format!("{sign}{base_prefix}");
+    let body = group_integer_body(body, spec, ty, prefix.chars().count());
     pad(&prefix, &body, "", spec, '>', true)
 }
 
@@ -1745,6 +1770,51 @@ fn pad(
     })
 }
 
+/// CPython inserts zero fill into the digits *before* adding grouping
+/// separators, so the separators count toward the requested width. Given the
+/// raw digit string, the rendered prefix length (sign and base prefix) and the
+/// group width, return the digits with just enough leading zeros for the
+/// grouped result to reach `width`.
+///
+/// The grouped length of `n` digits is `n + (n - 1) / group_width`. A width
+/// that falls inside a group is rounded up: CPython renders
+/// `format(1234, "08,d")` as `0,001,234` (length 9), not `00,001,234`.
+fn zero_pad_grouped_digits(
+    digits: &str,
+    prefix_len: usize,
+    width: usize,
+    group_width: usize,
+) -> String {
+    let base_len = digits.len();
+    let Some(target) = width.checked_sub(prefix_len) else {
+        return digits.to_string();
+    };
+    if target <= 1 || group_width == 0 {
+        return digits.to_string();
+    }
+    let grouped_len = |count: usize| count + count.saturating_sub(1) / group_width;
+    if grouped_len(base_len) >= target {
+        return digits.to_string();
+    }
+    // Smallest `count >= base_len` with `count + (count - 1) / group_width >=
+    // target`. Writing `target = groups * (group_width + 1) + remainder`,
+    // a remainder of zero needs `groups * group_width + 1` digits, and any
+    // other remainder needs exactly `groups * group_width + remainder` digits.
+    let step = group_width + 1;
+    let groups = target / step;
+    let remainder = target % step;
+    let within = remainder.saturating_sub(1);
+    let count = groups
+        .saturating_mul(group_width)
+        .saturating_add(within)
+        .saturating_add(1)
+        .max(base_len);
+    let mut out = String::with_capacity(count);
+    out.extend(std::iter::repeat_n('0', count - base_len));
+    out.push_str(digits);
+    out
+}
+
 /// Inserts `separator` every three digits from the right.
 fn group_int(digits: &str, separator: char) -> String {
     group_digits(digits, separator, 3)
@@ -1752,7 +1822,8 @@ fn group_int(digits: &str, separator: char) -> String {
 
 /// Inserts `separator` every `width` digits from the right.
 fn group_digits(digits: &str, separator: char, width: usize) -> String {
-    if width == 0 || !digits.chars().all(|c| c.is_ascii_digit()) {
+    // Integer bodies may be decimal, octal or hex; hex contains `a`-`f`.
+    if width == 0 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
         return digits.to_string();
     }
     let mut out = String::with_capacity(digits.len() + digits.len() / width);
@@ -2110,6 +2181,60 @@ mod tests {
             error_tag(format_value(int(5), "5s", 0)),
             crate::exc::VALUE_ERROR
         );
+    }
+
+    #[test]
+    fn integer_zero_fill_with_grouping() {
+        // CPython inserts the zero fill into the digits *before* adding
+        // grouping separators, so the separators count toward the field width.
+        // This is the shape test_ipaddress uses (`format(value, "0039_b")`).
+        assert_eq!(
+            text(format_value(int(0x0102_032a), "0039_b", 0)),
+            "0000_0001_0000_0010_0000_0011_0010_1010"
+        );
+        assert_eq!(
+            text(format_value(int(0), "0039_b", 0)),
+            "0000_0000_0000_0000_0000_0000_0000_0000"
+        );
+        // Verified against CPython 3.14: the zeros are grouped with the
+        // digits (`0000001000000` grouped as `01,000,000`), not prepended to
+        // the already-grouped text.
+        assert_eq!(text(format_value(int(1_000_000), "010,d", 0)), "01,000,000");
+        assert_eq!(text(format_value(int(1234), "010_d", 0)), "00_001_234");
+        assert_eq!(text(format_value(int(1234), "+010,d", 0)), "+0,001,234");
+        // A width that falls inside a group rounds up to the next separator
+        // boundary: CPython renders `08,d` as `0,001,234` (length 9).
+        assert_eq!(text(format_value(int(1234), "08,d", 0)), "0,001,234");
+
+        // Signs and base prefixes stay outside the digit padding.
+        assert_eq!(text(format_value(int(-1234), "010,d", 0)), "-0,001,234");
+        assert_eq!(text(format_value(int(-1234), "010_d", 0)), "-0_001_234");
+        assert_eq!(text(format_value(int(255), "#010_x", 0)), "0x000_00ff");
+        assert_eq!(text(format_value(int(-255), "#010_x", 0)), "-0x00_00ff");
+        assert_eq!(text(format_value(int(-255), "#010_X", 0)), "-0X00_00FF");
+
+        // Grouping must accept hex letters as digits, not only `0`-`9`.
+        assert_eq!(text(format_value(int(0x1_a2b3), "_x", 0)), "1_a2b3");
+        // test_ipaddress's IPv4 `_x` presentation: width 9, hex digits.
+        assert_eq!(text(format_value(int(0x0102_032a), "09_x", 0)), "0102_032a");
+
+        // An explicit alignment other than `=` ignores the zero flag, and an
+        // explicit `=` with the default space fill never zero-pads.
+        assert_eq!(
+            text(format_value(int(0x0102_032a), "0>39_b", 0)),
+            "000000001_0000_0010_0000_0011_0010_1010"
+        );
+        assert_eq!(text(format_value(int(1234), "=10,d", 0)), "     1,234");
+
+        let big = |literal: &str| {
+            value::bigint_new(literal.parse::<num_bigint::BigInt>().expect("literal"))
+        };
+        assert_eq!(
+            text(format_value(big("16909098"), "0039_b", 0)),
+            "0000_0001_0000_0010_0000_0011_0010_1010"
+        );
+        assert_eq!(text(format_value(big("-1234"), "010,d", 0)), "-0,001,234");
+        assert_eq!(text(format_value(big("255"), "#010_x", 0)), "0x000_00ff");
     }
 
     #[test]

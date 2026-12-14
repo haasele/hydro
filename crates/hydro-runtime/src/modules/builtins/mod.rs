@@ -210,7 +210,14 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             None => NONE,
         },
         "__object_dir__" => dir(args),
-        "__object_sizeof__" => value::encode_int(0).unwrap_or(NONE),
+        // `object.__sizeof__` is the inherited slot for instances; when the
+        // receiver is an exact integer (including `bool` and an `int` subclass
+        // instance) CPython reports `int.__sizeof__`, and `object.__sizeof__(1)`
+        // follows the same rule without crashing.
+        "__object_sizeof__" => match args.first().and_then(|arg| methods::int_sizeof(*arg)) {
+            Some(size) => ops::int_result(size),
+            None => value::encode_int(0).unwrap_or(NONE),
+        },
         "__object_reduce_ex__" => NONE,
         // `format(N(3), 'd')` formats the wrapped scalar, not the instance.
         "__scalar_format__" => {
@@ -1511,6 +1518,28 @@ mod object_init_tests {
         );
         let instance = value::instance_new(custom);
         assert_eq!(call("__object_init__", &[instance, extra]), NONE);
+        assert!(!exc::pending(), "{}", value::to_string(exc::pending_value()));
+    }
+}
+
+#[cfg(test)]
+mod sizeof_tests {
+    use super::*;
+
+    fn int(n: i64) -> i64 {
+        value::encode_int(n).expect("representable")
+    }
+
+    #[test]
+    fn object_sizeof_of_an_int_matches_int_layout() {
+        let _guard = crate::heap::heap_reset_test_guard();
+        exc::init();
+        // `object.__sizeof__(1)` (GH-117195) must not crash and reports the
+        // same size as `int.__sizeof__`.
+        assert_eq!(call("__object_sizeof__", &[int(0)]), int(36));
+        assert_eq!(call("__object_sizeof__", &[int(1)]), int(36));
+        let power = value::bigint_new(BigInt::from(1) << 30usize);
+        assert_eq!(call("__object_sizeof__", &[power]), int(40));
         assert!(!exc::pending(), "{}", value::to_string(exc::pending_value()));
     }
 }

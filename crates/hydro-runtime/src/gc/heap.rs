@@ -970,6 +970,9 @@ pub(crate) fn weakref_supported(target: i64) -> bool {
             | ObjDataRef::Code(_)
             // Exception instances are ordinary weak-referenceable objects.
             | ObjDataRef::ExcInstance(_)
+            // CPython's `memoryview` supports weak references; `test_memoryio`
+            // uses one to observe that a released buffer is collected.
+            | ObjDataRef::MemoryView(_)
     )
 }
 

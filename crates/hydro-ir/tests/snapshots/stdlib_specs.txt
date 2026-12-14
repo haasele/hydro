@@ -268,6 +268,7 @@ module operator
   fn __sub__ min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn __truediv__ min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn __xor__ min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  const __all__ ty=List
 module _operator
   fn add min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn sub min=2 max=2 ret=Any params=[] dynamic_keywords=false
@@ -2940,6 +2941,15 @@ module mimetypes
   fn _default_mime_types min=0 max=0 ret=None params=[] dynamic_keywords=false
   fn _parse_args min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _main min=0 max=1 ret=List params=["args"] dynamic_keywords=false
+  fn MimeTypes.__init__ min=1 max=3 ret=None params=["self", "filenames", "strict"] dynamic_keywords=false
+  fn MimeTypes.add_type min=2 max=4 ret=None params=["self", "type", "ext", "strict"] dynamic_keywords=false
+  fn MimeTypes.guess_type min=2 max=3 ret=Tuple params=["self", "url", "strict"] dynamic_keywords=false
+  fn MimeTypes.guess_file_type min=2 max=3 ret=Tuple params=["self", "path", "strict"] dynamic_keywords=false
+  fn MimeTypes.guess_all_extensions min=2 max=3 ret=List params=["self", "type", "strict"] dynamic_keywords=false
+  fn MimeTypes.guess_extension min=2 max=3 ret=Str params=["self", "type", "strict"] dynamic_keywords=false
+  fn MimeTypes.read min=2 max=3 ret=None params=["self", "filename", "strict"] dynamic_keywords=false
+  fn MimeTypes.readfp min=2 max=3 ret=None params=["self", "fp", "strict"] dynamic_keywords=false
+  fn MimeTypes.read_windows_registry min=1 max=2 ret=None params=["self", "strict"] dynamic_keywords=false
   const types_map ty=Dict
   const common_types ty=Dict
   const encodings_map ty=Dict
