@@ -120,6 +120,24 @@ compute-bound comparison.
 - Rust **1.85+** (edition 2021).
 - A C compiler (`cc`): the runtime build script compiles the C-variadic
   `PyArg_ParseTuple` bridge; Tea also uses `cc` to link AOT binaries.
+- System libraries with development files (zlib, bzip2, xz, zstd, expat, sqlite3, gdbm, OpenSSL
+  headers). One line per distro:
+
+  ```bash
+  # Debian / Ubuntu
+  sudo apt-get install -y build-essential pkg-config libbz2-dev liblzma-dev libgdbm-dev libgdbm-compat-dev libexpat1-dev libsqlite3-dev zlib1g-dev libzstd-dev libssl-dev
+  # Fedora / RHEL 9+ / Alma / Rocky (RHEL 8: enable the PowerTools/CRB repo first)
+  sudo dnf install -y gcc make pkgconf-pkg-config bzip2-devel xz-devel gdbm-devel expat-devel sqlite-devel zlib-devel libzstd-devel openssl-devel
+  # Arch / CachyOS / Manjaro
+  sudo pacman -S --needed base-devel pkgconf bzip2 xz gdbm expat sqlite zlib zstd openssl
+  # openSUSE
+  sudo zypper install -y gcc make pkg-config libbz2-devel xz-devel gdbm-devel libexpat-devel sqlite3-devel zlib-devel libzstd-devel libopenssl-devel
+  # Alpine
+  sudo apk add build-base pkgconf bzip2-dev xz-dev gdbm-dev expat-dev sqlite-dev zlib-dev zstd-dev openssl-dev
+  ```
+
+  `hydro-sqlite-hna` is the only crate that needs `libsqlite3`; without it build with
+  `cargo build --workspace --exclude hydro-sqlite-hna`.
 - **Tea** (separate repository) is the CLI/toolchain; the local development
   layout expects `../tea`.
 - Python 3 is used only by the benchmark harnesses and compatibility scripts
