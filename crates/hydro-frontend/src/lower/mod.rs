@@ -2583,6 +2583,12 @@ pub struct Lowerer<'a> {
     /// carries a reserved placeholder `Name` for each literal; lowering
     /// resolves it through this table and never treats it as a variable.
     templates: Vec<TemplateString>,
+    /// Hydro-native `run` expression start offset -> generated import alias.
+    /// Empty in the default mode.
+    run_calls: HashMap<usize, String>,
+    /// Start offsets of `run name():` definitions. Reusing the same file-local
+    /// name is a legal redefinition (the old static binding is dropped).
+    run_def_offsets: HashSet<usize>,
     functions: Vec<HFunction>,
     fn_ids: HashMap<String, FunctionId>,
     /// Source offset of each top-level `def`, so a star import only binds a
@@ -3405,6 +3411,8 @@ impl<'a> Lowerer<'a> {
             filename,
             infer,
             templates: Vec::new(),
+            run_calls: HashMap::new(),
+            run_def_offsets: HashSet::new(),
             functions: vec![HFunction {
                 name: MODULE_NAME.to_string(),
                 params: Vec::new(),
@@ -3564,6 +3572,21 @@ impl<'a> Lowerer<'a> {
     /// read: a template must never silently become an ordinary name.
     pub fn set_templates(&mut self, templates: &[TemplateString]) {
         self.templates = templates.to_vec();
+    }
+
+    /// Installs the Hydro-native `run` markers of this unit.
+    ///
+    /// The source rewrite turned `run composable(...)` into an `await`
+    /// expression at the same byte offset. The lowerer replaces that await with
+    /// the statically resolved imported call instead of treating it as
+    /// asynchronous code.
+    pub fn set_run_calls(&mut self, run_calls: HashMap<usize, String>) {
+        self.run_calls = run_calls;
+    }
+
+    /// Installs the file-local `run name():` definition offsets.
+    pub fn set_run_def_offsets(&mut self, offsets: HashSet<usize>) {
+        self.run_def_offsets = offsets;
     }
 
     /// Sets the string bound to `__name__` in the module body.
@@ -9460,9 +9483,16 @@ impl<'a> Lowerer<'a> {
         // so CPython's last-definition-wins rule is representable: both a
         // decorated existing binding and a decorated new one resolve through
         // `decorated_functions`/the module global table.
+        // `run name():` is a file-local definition plus a call. Writing the
+        // same name again is an ordinary Python redefinition, not a linkage
+        // collision: the previous static binding is replaced.
+        let run_redefinition = global
+            && self
+                .run_def_offsets
+                .contains(&(u32::from(decl.range.start()) as usize));
         let decorated_rebind = self.decorated_functions.contains_key(&name)
             || self.has_runtime_function_decorators(decl.decorators);
-        if global && self.fn_ids.contains_key(&name) && !decorated_rebind {
+        if global && self.fn_ids.contains_key(&name) && !decorated_rebind && !run_redefinition {
             self.error_at_code(
                 decl.range,
                 codes::DECL,
@@ -9470,7 +9500,7 @@ impl<'a> Lowerer<'a> {
             );
             return None;
         }
-        if decorated_rebind {
+        if decorated_rebind || run_redefinition {
             // Drop the previous statically linked value before the new
             // definition registers its own.
             self.fn_ids.remove(&name);
@@ -24745,6 +24775,24 @@ impl<'a> Lowerer<'a> {
                 }
             }
             ast::Expr::Await(a) => {
+                // Hydro-native `run composable(...)`: the source rewrite
+                // produced an await token at the original byte offset. Replace
+                // it with the statically resolved imported call (the import was
+                // injected by `composables::prepare_module`).
+                if let Some(alias) = self.run_calls.get(&usize::from(a.range.start())).cloned() {
+                    let mut value = (*a.value).clone();
+                    if !retarget_run_callee(&mut value, &alias) {
+                        self.error_at_code(
+                            a.range,
+                            codes::CALL,
+                            "`run` must be followed by a composable call",
+                        );
+                        return self.error_expr(a.range);
+                    }
+                    // The call now goes to the injected import; any `.field`
+                    // or `[index]` written after it stays ordinary syntax.
+                    return self.expr(&value, fs);
+                }
                 if !fs.is_async {
                     self.error_at_code(
                         a.range,
@@ -32716,6 +32764,28 @@ fn collect_module_function_free_names(stmts: &[ast::Stmt], out: &mut Vec<String>
 
 /// True when a call has a starred positional operand or a `**` keyword. Such
 /// operands cannot be expanded at compile time.
+/// Rewrites the leftmost call of a `run` postfix chain to the injected import
+/// alias. Returns false when the expression contains no call at all.
+fn retarget_run_callee(expr: &mut ast::Expr, alias: &str) -> bool {
+    match expr {
+        ast::Expr::Call(call) => {
+            if retarget_run_callee(&mut call.func, alias) {
+                return true;
+            }
+            let range = call.func.range();
+            *call.func = ast::Expr::Name(ast::ExprName {
+                range,
+                id: ast::Identifier::new(alias.to_string()),
+                ctx: ast::ExprContext::Load,
+            });
+            true
+        }
+        ast::Expr::Attribute(attribute) => retarget_run_callee(&mut attribute.value, alias),
+        ast::Expr::Subscript(subscript) => retarget_run_callee(&mut subscript.value, alias),
+        _ => false,
+    }
+}
+
 fn call_has_dynamic_arguments(call: &ast::ExprCall) -> bool {
     call.args
         .iter()

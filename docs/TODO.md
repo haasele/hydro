@@ -117,7 +117,7 @@ exceptions and native output. No full Python compatibility yet.
       user input.
 - [x] P1-12 Reject unsupported constructs cleanly (no silent miscompile).
 
-### Hydro Semantics (HS1 done, HS2/HS3 open)
+### Hydro Semantics (HS1/HS2 done, HS3 open)
 - [x] HS1-01 `SemanticsMode` (`PythonCompatible` default, `HydroNative`),
       `CompileOptions::semantics`, and default-pipeline equality coverage.
 - [x] HS1-02 Strict `hydro.toml` loader with project-root discovery, tests and
@@ -130,8 +130,20 @@ exceptions and native output. No full Python compatibility yet.
       and violating projects.
 - [x] HS1-06 AOT cache key includes the mode; Hydro-native objects embed the
       mode marker and `HYD0407` rejects a mismatch.
-- [ ] HS2: `run name():` syntax, composable registry/auto-import, global
+- [x] HS2: `run name():` syntax, composable registry/auto-import, global
       application entry point.
+      Delivered: contextual `run` token rewrite with original spans (default
+      mode keeps `run` as an identifier); `composables::Registry` recursive
+      discovery, static signatures, `<path>.<function>` plus file shorthand,
+      private names, global `decorators/`, ambiguity errors; static
+      arity/keyword/simple-annotation checks; file-local `run name():`
+      including cross-file import rejection; explicit composable imports and
+      direct composable execution are errors; `compile_project(root)` with
+      `[app] entry` (default `executors.main`); init scaffolding uses `run`.
+      Run calls lower to ordinary calls, so interpreter/JIT/AOT are identical
+      with no IR/ABI change. Tests: `crates/hydro-frontend/tests/hydro_semantics.rs`,
+      `crates/hydro-codegen/tests/hydro_semantics_modes.rs` and
+      `crates/hydro-interp/tests/hydro_semantics.rs`.
 - [ ] HS3: runtime execution graph, source maps, Tea `--use-hydro-semantics`
       flags and `tea init` wiring.
 

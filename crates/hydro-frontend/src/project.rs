@@ -25,14 +25,13 @@ def greeting(name: str) -> str:
 
 /// The application entry point.
 ///
-/// HS1 has no auto-import registry yet, so this uses an ordinary import and
-/// call. HS2 introduces `run` and will update this constant in one place.
+/// HS2 resolves composables through the registry, so no import is needed.
+/// `greeting` is the shorthand address of `composables/greeting.py`'s
+/// `greeting()` function.
 pub const MAIN_SOURCE: &str = "\
 \"\"\"Application entry point.\"\"\"
 
-from composables.greeting import greeting
-
-print(greeting(\"Hydro\"))
+print(run greeting(\"Hydro\"))
 ";
 
 /// Model directories created by init, one per checked kind.
