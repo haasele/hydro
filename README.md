@@ -49,8 +49,8 @@ rows split the import matrix by implementation layer. Exact case lists live in
 Current state of work (Cargo version 0.1.0, no public release yet): the runtime
 monorepo carries the unit/integration suites; CLI/E2E/AOT tests live in Tea.
 Compatibility target: **CPython 3.14.9**. The latest triage of the official
-`Lib/test` suite (2026-12-12; 398 files, of which 54 are n/a: platform-specific or failing under CPython itself) has **106 of 344 testable** files
-passing under Hydro (31 at the start of the fix-loop clusters, 66 after the first wave); the
+`Lib/test` suite (2026-12-14; 357 relevant files, of which 6 are n/a: failing under CPython itself or expected to fail) has **111 of 351 testable** files
+passing under Hydro (31 at the start of the fix-loop clusters, 106 after the last full wave); the
 remaining backlog is grouped by first error in
 [`docs/CPYTHON_TESTS.md`](docs/CPYTHON_TESTS.md). The generated stdlib import
 matrix is **288/297** ([`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md)).
@@ -214,14 +214,24 @@ tea new/init/check/test/fmt/lint/clean/gc/doctor/completions/help
 See the Tea repository for the complete command reference, flavor storage
 (`.tea/flavors/<name>.json`), merge semantics and AOT profile use.
 
-## Hydro Semantics (opt-in, in design)
+## Hydro Semantics (opt-in)
 
 An optional second semantics mode (`--use-hydro-semantics` or `semantics = "hydro"` in
 `hydro.toml`) that fixes where code lives: functions in `composables/` (auto-discovered, no
 imports), types in `models/`, calls in `executors/`, orchestration in `connectors/`, interfaces in
 `api/`, with a native `run` construct and compiler-enforced layer rules, dependency graphs and
-source-origin maps. The default mode is unchanged. Design and status:
-[`docs/HYDRO_SEMANTICS.md`](docs/HYDRO_SEMANTICS.md) (not implemented yet).
+source-origin maps. The default mode is unchanged. Slices HS1 to HS5b are implemented; the CLI
+wiring lives in Tea. Design and status: [`docs/HYDRO_SEMANTICS.md`](docs/HYDRO_SEMANTICS.md).
+
+Because the project structure is fixed and the call graph is closed, Hydro-native builds can drop
+code nothing reaches (graph-based dead-code elimination, `[build] prune`, on by default in this
+mode only). On the Hydro-Semantics port of a real 33-file project (`preflight_hs`) the pruned binary
+is **26 % smaller than the same project built without pruning** (39.8 MB against 53.8 MB, Arch
+Linux build server, 2026-12-14; 858 of 1413 functions removed) and about 41 % smaller than the plain
+Python version (67.2 MB). With linker `--gc-sections` and `strip` the HS5b report measured up to
+-31 %. Plain-Python mode keeps every module and is unchanged. Known issue (HS5c, in progress): the
+pruned binary can drop a private helper that another module imports by name; set `prune = false` in
+`hydro.toml` as a workaround.
 
 ## Language and Stdlib Scope
 
@@ -342,7 +352,7 @@ plus the benchmark-critical `subprocess`, `tempfile`, `shutil`, `textwrap`,
 `timeit`).
 
 `enum` is not native: CPython 3.14.9's `Lib/enum.py` is vendored with documented
-Hydro adaptations in `stdlib/enum.py` (PSF license notice in `stdlib/LICENSE`), so `Enum`,
+Hydro adaptations in `stdlib/py/enum.py` (PSF license notice in `stdlib/py/LICENSE`), so `Enum`,
 `IntEnum`, `IntFlag`, `Flag`, `StrEnum` and `auto()` follow CPython semantics.
 
 **Concurrency and memory**

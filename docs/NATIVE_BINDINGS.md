@@ -566,7 +566,7 @@ source. The response is:
    compatibility.
 5. **Only document adaptations in the vendored `stdlib/` tree**, with a
    provenance header and a drift check against the pinned 3.14.9 tree
-   (P7-02). `stdlib/enum.py` is the only vendored adaptation today; the tree
+   (P7-02). `stdlib/py/enum.py` is the only vendored adaptation today; the tree
    is not a place to fork packages.
 
 Current state: 233/297 stdlib modules import; pydantic-core loads through the Tier 3 extension, but importing `pydantic`

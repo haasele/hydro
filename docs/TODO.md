@@ -171,6 +171,13 @@ exceptions and native output. No full Python compatibility yet.
       (-23.2 %) and 34,174,040 bytes with `-Wl,--gc-sections -s` (-29.7 % vs
       current unpruned, -30.8 % vs the 49,357,072 B HS5 baseline). Docs:
       `docs/HYDRO_SEMANTICS.md` HS5/HS5b.
+- [ ] HS5c: pruning must keep names imported across modules. Reproduction on an
+      Arch build server: pruned `preflight_hs` fails on an error path with
+      `ImportError: cannot import name '_has_surrogates' from 'email.utils'`
+      (the unpruned build works). Spec queued; independent size re-measurement
+      53,802,328 -> 39,795,408 bytes (-26.0 %) is in `docs/HYDRO_SEMANTICS.md`.
+- [ ] HS6: `api/` interface bindings (references allowed, calls via connectors,
+      HYD0507); design is in `docs/HYDRO_SEMANTICS.md`, not implemented.
 - [x] HS3: runtime execution graph, source maps, graph tooling and Tea contract.
       Delivered: opt-in `CompileOptions::graph` (compiled out when disabled),
       `.hydro/graphs/execution.ndjson` start/end records with caller/callee
@@ -695,7 +702,7 @@ ecosystem benchmarks show where Hydro is faster, equal or slower than CPython
 ## P5 — Performance & JIT
 
 - [x] P5-01 Benchmarks vs. CPython/PyPy/Go (startup time, throughput, memory).
-      Readiness matrix `benchmarks/HYD.md`; Hydro micro harness and baseline
+      Readiness matrix `benchmarks/HYDRO.md`; Hydro micro harness and baseline
       (`benchmarks/hydro/results/latest.{json,md}`) cover throughput, RSS and
       build/startup time, incl. comprehensions, map/filter, lambda calls,
       reduce, math loop, JSON dumps/loads and thread/process/pool scaling.
@@ -718,12 +725,18 @@ ecosystem benchmarks show where Hydro is faster, equal or slower than CPython
 - [ ] P5-01b Benchmark readiness per benchmark: loops (comprehensions/lambdas/
       builtins), csv (modules/IO/with), startup (AOT/JIT subprocess),
       request (async/socket/json), fastapi (framework/C API).
-      Delivered: matrix in `benchmarks/HYD.md`; loops and startup (JIT/AOT)
+      Delivered: matrix in `benchmarks/HYDRO.md`; loops and startup (JIT/AOT)
       measurable; csv rows documented. Program: request needs non-blocking I/O
       (P7-17/P2-13); fastapi needs decorators + C API (P4-02/P4-04c) and the
       adapter from P5-01a. Acceptance: every matrix row has a measured,
       output-validated CPython/Hydro result or an explicit blocker with the
       blocking item.
+- [x] P5-12 Tight integer/list/string loops (Levenshtein). Guarded codegen fast
+      paths, fast views for lists/ASCII strings, fused range kernel; parallel
+      wavefront and independent-pair variants and `compare_levenshtein.py`.
+      Quiet-server measurement 25000 x 25000: Hydro AOT 1.63 s sequential and
+      0.41 s with threads against CPython 44.3 s / 6.97 s (free-threaded);
+      numbers and method in `docs/PERFORMANCE.md`.
 - [x] P5-01c CI regression thresholds + baseline artifacts for Hydro.
       Baseline artifacts + `benchmarks/hydro/thresholds.json` +
       `scripts/check_benchmarks.py` (`--check`/`--update`) as a local/release

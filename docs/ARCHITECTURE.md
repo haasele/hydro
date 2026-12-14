@@ -811,14 +811,14 @@ Central specification in `hydro_ir::stdlib` (`MODULES` in
 
 Pure-Python standard library modules that need no native ABI are vendored from
 CPython 3.14.x in the repository's `stdlib/` directory and imported like any
-user module. `stdlib/enum.py` replaces the former placeholder native `enum`
+user module. `stdlib/py/enum.py` replaces the former placeholder native `enum`
 module; the tree also carries the pure-Python compatibility modules needed by
 real-world AOT programs without an installed CPython (`email/`, `urllib/`,
 `smtplib`, `getpass`, `signal`, `ipaddress`, `copy`/`copyreg`, `string`,
 `weakref`/`_weakrefset`, `hmac`, `ftplib`/`netrc`, and the
 `http.cookiejar` source chain). A vendored file may carry documented Hydro
 adaptations. The directory is a default import root; see the import search
-order above. `stdlib/LICENSE` holds the PSF License notice and the provenance
+order above. `stdlib/py/LICENSE` holds the PSF License notice and the provenance
 list for the vendored files.
 
 - `json`: `dumps`/`loads` with CPython defaults (ensure_ascii, separators,

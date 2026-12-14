@@ -70,7 +70,7 @@ python3 benchmarks/compare_engines.py  # CPython/Hydro/PyPy/Go loop + startup
 ```
 
 Both validate outputs and report missing tools/engines as skipped rather than
-fabricating numbers; see `benchmarks/HYD.md`.
+fabricating numbers; see `benchmarks/HYDRO.md`.
 
 ## Releases
 

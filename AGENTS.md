@@ -16,7 +16,7 @@ tiers, HNA, roadmap), `docs/DIAGNOSTICS.md` (diagnostics),
 `docs/LAYOUT.md` (source tree), `docs/COMPAT_STRATEGY.md` (long-running
 compatibility program) and `docs/FULL_COMPAT.md` (exhaustive 100 % gap
 inventory and gate definition), `docs/STRICT_TYPING.md` (type modes) and
-`docs/HYDRO_SEMANTICS.md` (opt-in project-structure mode; design only, slices HS1–HS4 queued).
+`docs/HYDRO_SEMANTICS.md` (opt-in project-structure mode; HS1–HS5b implemented, HS5c pruning fix and HS6 `api/` bindings queued).
 
 ## Current State
 

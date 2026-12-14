@@ -195,3 +195,30 @@ Runtime serialization findings and effects:
   process pair results and threaded/process wavefront results all equal the
   sequential DP under CPython/JIT/AOT.
 * `cargo nextest`, clippy and formatting are checked by the repository gate.
+
+## Levenshtein on a quiet build server (2026-12-14)
+
+Intel Core Ultra 7 255H (16 logical CPUs), Arch Linux, no other load, `tea build` AOT after P12.
+One run per variant for the parallel table; five runs for the sequential reference.
+
+| 25000 x 25000, sequential | Time |
+|---|---:|
+| Hydro AOT (5 runs: 1.59 to 1.66 s) | **1.63 s median** (~2.6 ns/cell) |
+| CPython 3.14.9 | 44.3 s |
+
+| 25000 x 25000 single, 16 workers, tile 512 | CPython 3.14.9 (GIL) | CPython 3.14.11 free-threaded | Hydro AOT |
+|---|---:|---:|---:|
+| sequential | 45.8 s | 52.1 s | 1.63 s |
+| threads, wavefront | 54.2 s | 6.97 s | **0.41 s** |
+| processes, wavefront | 5.66 s | 7.01 s | 0.51 s |
+
+| 16 pairs x 8000 | CPython (GIL) | CPython free-threaded | Hydro AOT |
+|---|---:|---:|---:|
+| sequential | 73.6 s | 83.9 s | 2.72 s |
+| threads | 90.2 s | 11.3 s | **0.57 s** |
+| processes | 9.70 s | 11.3 s | 0.56 s |
+
+CPython threads are slower than sequential (GIL); the free-threaded build scales but is ~14 %
+slower sequentially. Hydro uses 7 to 8 of 16 cores here (wavefront/pair limits, not a GIL).
+Reproduce: `compare_levenshtein.py --repeats 1 --size 25000 --pairs 16 --pairs-size 8000
+--workers 16 --tile 512`. The free-threaded interpreter came from `uv python install 3.14t`.

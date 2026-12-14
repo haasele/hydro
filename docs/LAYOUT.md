@@ -1,6 +1,6 @@
 # Hydro — Source Layout
 
-As of 2026-10-26 (after the P2 completion slice). The crates remain the
+Updated 2026-12-14 (top-level directories, docs and the orchestrator tooling; the per-crate file lists below date from the P2 slice and are not exhaustive). The crates remain the
 only Frontend↔Codegen contract; inside the crates, the formerly flat
 `src/*.rs` files are split into topic folders. Paths are relative to the
 repository root.
@@ -30,11 +30,21 @@ repository root.
 │   └── hydro/                 micro-benchmarks, run_micro.py, results/, thresholds.json
 ├── spikes/p4_04/              embedded-CPython/abi3 probes + measurements
 ├── fuzz/                      libFuzzer targets + stable fallback harness
-├── tests/compat/              pinned CPython test manifests (3.14.9)
+├── include/                   hydro_native.h (HNA C header)
+├── tests/
+│   ├── compat/                pinned CPython test manifests (3.14.9)
+│   ├── modules/               one behaviour program per stdlib module (differential vs CPython)
+│   ├── packages/              one app per top-100 PyPI package (differential vs CPython)
+│   ├── orch/                  official-suite triage results and gate baselines (see its README)
+│   ├── triage/                test_liveness.py (triage runner liveness test)
+│   ├── prune_project/         Hydro Semantics pruning fixture (HS5)
+│   └── prune_stdlib_project/  stdlib-heavy pruning fixture (HS5b)
+├── tools/orch/                orchestrator: dispatcher (orch.py, orchlib/), cargo build-slot shim and
+│                              remote release builds, monitor/ (web UI on :8765), specs/tests
 ├── examples/                  JIT/AOT examples + expected/*.txt
 ├── stdlib/                    vendored pure-Python stdlib modules (CPython 3.14.9)
-│   ├── enum.py                CPython `enum` + provenance header and Hydro adaptations
-│   └── LICENSE                PSF License notice for the vendored sources
+│   ├── py/                    vendored pure-Python modules; enum.py has Hydro adaptations (see PATCHES.md)
+│   └── py/LICENSE             PSF License notice for the vendored sources
 ├── docs/
 │   ├── ARCHITECTURE.md        binding contract (IR/ABI, GC, modules)
 │   ├── C_API.md               P4-04 decision, probes, milestones
@@ -42,6 +52,16 @@ repository root.
 │   ├── CPYTHON_TESTS.md       official-test gate policy + baseline
 │   ├── FULL_COMPAT.md         exhaustive 100 % coverage gap inventory
 │   ├── DIAGNOSTICS.md         diagnostic codes/spans/JSON, CLI flags, exit codes
+│   ├── NATIVE_BINDINGS.md     binding tiers, HNA, bindgen, sidecar
+│   ├── STDLIB.md              stdlib policy (vendored .py allowed, C extensions become Rust)
+│   ├── STRICT_TYPING.md       type modes and what annotations unlock
+│   ├── HYDRO_SEMANTICS.md     opt-in project-structure mode (HS1-HS5b, pruning)
+│   ├── PERFORMANCE.md         benchmark methods and measurements (P12 Levenshtein, engine comparison)
+│   ├── ECOSYSTEM.md           pinned wheels (NumPy/pandas/pydantic) differential gate
+│   ├── COMPAT_STRATEGY.md     long-running compatibility program
+│   ├── FORGE_TRIAL.md         dated evaluation of the Forge Rust backend (record, not a plan)
+│   ├── LICENSING.md           licence overview; see also LICENSE*, THIRD_PARTY_LICENSES.md, TRADEMARKS.md
+│   ├── progress.svg           generated compatibility chart (scripts/progress.py)
 │   ├── TODO.md                single work list
 │   └── LAYOUT.md              this file
 └── crates/
