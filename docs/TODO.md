@@ -117,6 +117,24 @@ exceptions and native output. No full Python compatibility yet.
       user input.
 - [x] P1-12 Reject unsupported constructs cleanly (no silent miscompile).
 
+### Hydro Semantics (HS1 done, HS2/HS3 open)
+- [x] HS1-01 `SemanticsMode` (`PythonCompatible` default, `HydroNative`),
+      `CompileOptions::semantics`, and default-pipeline equality coverage.
+- [x] HS1-02 Strict `hydro.toml` loader with project-root discovery, tests and
+      `check_file_resolved`; presence alone activates nothing.
+- [x] HS1-03 `init_project`/`scaffold_files` example layout that refuses to
+      overwrite and passes the layer checker.
+- [x] HS1-04 Layer checker (`HYD0402`–`HYD0406`): placement, model kinds,
+      composable addresses, dependency direction and cycles.
+- [x] HS1-05 Deterministic `.hydro/graphs/dependencies.{json,mmd}` for valid
+      and violating projects.
+- [x] HS1-06 AOT cache key includes the mode; Hydro-native objects embed the
+      mode marker and `HYD0407` rejects a mismatch.
+- [ ] HS2: `run name():` syntax, composable registry/auto-import, global
+      application entry point.
+- [ ] HS3: runtime execution graph, source maps, Tea `--use-hydro-semantics`
+      flags and `tea init` wiring.
+
 ### Runtime
 - [x] P1-13 Value representation (tagged i64) + heap objects (`Str`, `Float`, `Exception`).
 - [x] P1-14 Dynamic operators: int/float numerics, string concatenation/comparison.

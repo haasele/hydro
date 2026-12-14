@@ -1,10 +1,11 @@
 # Hydro Semantics
 
-> **Status: design, not implemented yet.** The work is split into three slices (HS1: mode,
-> `hydro.toml`, init, layer checker, static dependency graph; HS2: `run` syntax, composable
-> registry, application entry point; HS3: runtime graph, source maps, Tea CLI). This document is
-> the contract those slices implement; update it together with the code. Nothing here changes the
-> default Hydro/Python behaviour.
+> **Status: HS1 implemented; HS2 and HS3 are design.** HS1 delivers the mode, `hydro.toml`, the
+> init scaffolding API, the layer checker and the static dependency graph (see
+> [Implemented status](#implemented-status-hs1)). HS2 adds `run` syntax, the composable registry
+> and the application entry point; HS3 adds the runtime graph, source maps and the Tea CLI wiring.
+> This document is the contract those slices implement; update it together with the code. Nothing
+> here changes the default Hydro/Python behaviour.
 
 Hydro Semantics is an **opt-in second semantics mode**. Its purpose is to make the place of every
 piece of code predictable: where a thing is *defined* and where it is *called* are fixed by the
@@ -114,6 +115,61 @@ entry = "executors.main"
 ```
 
 Precedence for typing: module pragma > `hydro.toml` > default.
+
+The parser is strict: unknown sections, unknown keys, duplicate keys, unknown
+`semantics`/`types.mode` values and malformed lines are errors. `semantics` is
+accepted in `[project]` (as shown) or as a top-level key; a `hydro.toml` without
+the key activates nothing. Project-root discovery walks up from the entry file
+to the directory containing `hydro.toml`.
+
+## Diagnostics (`HYD04xx`)
+
+Hydro-semantics diagnostics use their own stable block. Like every other
+diagnostic they are rendered cargo-style with an exact span and an optional
+`help:` line; the JSON form is unchanged.
+
+| Code | Meaning |
+|---|---|
+| `HYD0401` | Malformed `hydro.toml`, unknown section/key/value, duplicate key, or a refused `init` overwrite/IO failure. |
+| `HYD0402` | `def` outside `composables/` or `class` outside `models/` (methods inside a model class and lambdas stay allowed). |
+| `HYD0403` | Invalid or ambiguous composable address: `-` in a file name, file-vs-directory clash, duplicate public function or address clash. |
+| `HYD0404` | Model kind mismatch (`@dataclass` under `classes/`, …) or one model address defined in more than one kind. |
+| `HYD0405` | Dependency direction violation; the help names the allowed targets for the importing layer. |
+| `HYD0406` | Dependency cycle; the span points at the import that closes the reported cycle. |
+| `HYD0407` | An AOT artifact was built for a different semantics mode than the current compilation. |
+
+## Implemented status (HS1)
+
+- `hydro_ir::SemanticsMode` has `PythonCompatible` (default) and `HydroNative`.
+  `CompileOptions::semantics` carries it; the default pipeline output is
+  unchanged.
+- `hydro_frontend::config` discovers and strictly parses `hydro.toml`.
+  `check_file_with_options` activates Hydro semantics from the explicit option
+  or from `semantics = "hydro"`; `check_file_resolved` is the Tea-side
+  convenience for the configuration half of the contract. The explicit flag
+  `--use-hydro-semantics` maps to `CompileOptions::with_semantics(HydroNative)`
+  in Tea; there is no environment variable.
+- `hydro_frontend::layers::check_project` validates the five root directories,
+  model kinds, composable addresses, dependency direction and cycles. It writes
+  `.hydro/graphs/dependencies.json` and `dependencies.mmd` for valid and
+  violating projects. Files that fail to parse are left to the compiler's
+  syntax diagnostics.
+- `hydro_frontend::project::init_project`/`scaffold_files` write the example
+  layout, refuse to overwrite, and validate their own output with the layer
+  checker. The example lives in one place so HS2 can replace the ordinary
+  composable call with `run`.
+- `hydro_codegen` exposes the mode in the AOT cache key and embeds a
+  `.hydro.aot` metadata marker in Hydro-native objects
+  (`check_aot_semantics` rejects a mismatch with `HYD0407`). Default objects are
+  byte-for-byte unchanged. `hydro_interp::InterpOptions` and the JIT entry point
+  carry the same mode for symmetry.
+- Hydro-native project compilation adds the project root to the module search
+  path, so the example can import `composables.greeting` from `executors/`
+  before HS2 removes the import.
+
+Still open in HS2/HS3: `run name():` syntax, the auto-import/registry, the
+runtime execution graph and source maps. Tea CLI flags and `tea init
+--use-hydro-semantics` are a separate Tea task.
 
 ## Graphs and provenance
 

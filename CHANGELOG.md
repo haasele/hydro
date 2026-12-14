@@ -8,6 +8,28 @@ initial state of the first runnable core.
 
 ## [Unreleased]
 
+### Hydro Semantics — HS1 (opt-in project mode)
+
+- Added `SemanticsMode` (`PythonCompatible` default, `HydroNative`) and
+  `CompileOptions::semantics`; the default pipeline output is unchanged.
+- Added a strict `hydro.toml` loader (`[project]`, `[types]`, `[app]`) with
+  project-root discovery and unknown-key/value diagnostics. A configuration
+  file without `semantics = "hydro"` (and a bare `composables/` directory)
+  activates nothing; there is no environment variable.
+- Added the `HYD0402`–`HYD0406` layer checker: `def`/`class` placement, model
+  kind and duplicate checks, composable addresses, dependency direction and
+  cycles, all with exact spans and `help:` lines.
+- Added deterministic `.hydro/graphs/dependencies.json` and
+  `dependencies.mmd`, written for valid and violating projects.
+- Added the `init_project`/`scaffold_files` library API for
+  `tea init --use-hydro-semantics`: example layout, refusal to overwrite, and
+  self-checking output.
+- Added the mode to the AOT cache key and a `.hydro.aot` marker in
+  Hydro-native objects; `HYD0407` rejects a mismatched artifact. Default
+  objects are byte-for-byte unchanged.
+- Hydro-native compilation adds the project root to the module search path so
+  the example can import `composables.greeting` before HS2's registry.
+
 ### License — FSL-1.1-ALv2 with compiled-output exception
 - Hydro (and Tea) move from `MIT OR Apache-2.0` to the **Functional Source License 1.1,
   ALv2 future license**: free to use, modify and redistribute for any purpose except a

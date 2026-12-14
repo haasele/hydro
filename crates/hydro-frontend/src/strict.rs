@@ -24,6 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use hydro_ir::SemanticsMode;
 use rustpython_parser::ast::{self, Ranged};
 use rustpython_parser::text_size::TextRange;
 
@@ -92,11 +93,23 @@ impl TypeMode {
 pub struct CompileOptions {
     /// Typing mode. Defaults to [`TypeMode::Strict`].
     pub types: TypeMode,
+    /// Semantics mode. Defaults to [`SemanticsMode::PythonCompatible`]; the
+    /// layer checker only runs for [`SemanticsMode::HydroNative`].
+    pub semantics: SemanticsMode,
 }
 
 impl CompileOptions {
     pub fn with_types(types: TypeMode) -> CompileOptions {
-        CompileOptions { types }
+        CompileOptions {
+            types,
+            semantics: SemanticsMode::default(),
+        }
+    }
+
+    /// Turns on Hydro's project semantics for this compilation.
+    pub fn with_semantics(mut self, semantics: SemanticsMode) -> CompileOptions {
+        self.semantics = semantics;
+        self
     }
 }
 
