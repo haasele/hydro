@@ -865,6 +865,15 @@ fn pickle_call(function: &str, args: &[i64]) -> i64 {
             };
             pickle_buffer_new(source)
         }
+        "PickleBuffer.__new__" => {
+            let Some(&source) = args.get(1) else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "PickleBuffer() takes exactly 1 positional argument (0 given)",
+                );
+            };
+            pickle_buffer_new(source)
+        }
         "PickleBuffer.raw" => pickle_buffer_raw(args[0]),
         "PickleBuffer.release" => pickle_buffer_release(args[0]),
         "PickleBuffer.__bytes__" => pickle_buffer_bytes(args[0]),
@@ -883,16 +892,26 @@ fn pickle_buffer_class() -> i64 {
     if let Some(cached) = globals::registry_get(KEY) {
         return cached;
     }
+    let new = value::native_function_new("pickle", "PickleBuffer.__new__", 2);
     let raw = value::native_function_new("pickle", "PickleBuffer.raw", 1);
     let release = value::native_function_new("pickle", "PickleBuffer.release", 1);
     let to_bytes = value::native_function_new("pickle", "PickleBuffer.__bytes__", 1);
     let methods = vec![
-        ("raw".to_string(), raw),
-        ("release".to_string(), release),
-        ("__bytes__".to_string(), to_bytes),
+        (
+            "__new__".to_string(),
+            new,
+            hydro_ir::MethodKind::Staticmethod,
+        ),
+        ("raw".to_string(), raw, hydro_ir::MethodKind::Normal),
+        ("release".to_string(), release, hydro_ir::MethodKind::Normal),
+        (
+            "__bytes__".to_string(),
+            to_bytes,
+            hydro_ir::MethodKind::Normal,
+        ),
     ];
-    let method_roots = heap::root_values(&[raw, release, to_bytes]);
-    let class = value::class_new("PickleBuffer".to_string(), NONE, methods);
+    let method_roots = heap::root_values(&[new, raw, release, to_bytes]);
+    let class = value::class_new_full("PickleBuffer".to_string(), NONE, methods, Vec::new());
     let class_roots = heap::root_values(std::slice::from_ref(&class));
     globals::registry_set(KEY, class);
     heap::release_roots(class_roots);

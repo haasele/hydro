@@ -108,8 +108,9 @@ pub(crate) fn array_class() -> i64 {
         return cached;
     }
     // Method name, native dispatch name, and maximum arity (including `self`).
-    let specs: [(&str, &'static str, usize); 40] = [
+    let specs: [(&str, &'static str, usize); 41] = [
         ("__init__", "array.__init__", 3),
+        ("clear", "array.clear", 1),
         ("append", "array.append", 2),
         ("extend", "array.extend", 2),
         ("insert", "array.insert", 3),
@@ -1119,6 +1120,23 @@ fn slice_set(obj: i64, descr: Descr, slice: i64, new_value: i64) -> i64 {
     NONE
 }
 
+fn clear_method(args: &[i64]) -> i64 {
+    let Some(&obj) = args.first() else {
+        return type_error("clear() missing self");
+    };
+    if value::buffer_has_exports(obj) {
+        return exc::raise_with_message(
+            exc::BUFFER_ERROR,
+            "cannot resize an array that is exporting buffers",
+        );
+    }
+    if code_of(obj).is_none() {
+        return type_error("array payload is unavailable");
+    }
+    store_raw(obj, Vec::new());
+    NONE
+}
+
 fn append_method(args: &[i64]) -> i64 {
     let Ok((obj, descr)) = receiver(args, "array.append") else {
         return NONE;
@@ -1645,6 +1663,14 @@ pub(crate) fn buffer_length(value_arg: i64) -> Option<usize> {
         return None;
     }
     raw_of(value_arg).map(<[u8]>::len)
+}
+
+/// Buffer format character and item size of an `array.array` payload.
+pub(crate) fn buffer_format(value_arg: i64) -> Option<(char, usize)> {
+    if !is_array(value_arg) {
+        return None;
+    }
+    code_of(value_arg).map(|descr| (descr.code, descr.itemsize))
 }
 
 /// Writes `payload` into the packed representation of `value_arg`.
@@ -2336,6 +2362,7 @@ fn sizeof_method(args: &[i64]) -> i64 {
 pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     match function {
         "array" => construct(args),
+        "array.clear" => clear_method(args),
         "array.__init__" => {
             let Some(&obj) = args.first() else {
                 return type_error("array.__init__() missing self");

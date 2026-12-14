@@ -92,6 +92,14 @@ fn write_default_stdout(text: String, flush: bool) -> i64 {
 /// `print(*argv)`: space-separated `str()` output plus a newline, written to
 /// the current `sys.stdout`. Returns `None`.
 pub(crate) fn print(argc: usize, argv: *const i64) -> i64 {
+    if let Some(overridden) = crate::core::globals::attribute_override("builtins", "print") {
+        let same_builtin = value::as_function(overridden).is_some_and(|function| {
+            matches!(&function.body, value::FunctionBody::Builtin(Builtin::Print))
+        });
+        if !same_builtin {
+            return call(overridden, argc, argv);
+        }
+    }
     let args: &[i64] = if argc == 0 || argv.is_null() {
         &[]
     } else {
@@ -368,6 +376,30 @@ pub(crate) fn hash(v: i64) -> i64 {
             container::identity_hash(v),
         ));
     }
+    if let Some(view) = value::as_memoryview(v) {
+        let hold = if view.readonly && !view.released && view.cached_hash.is_none() {
+            value::hold_buffer_export(view.buffer)
+        } else {
+            0
+        };
+        if hold != 0 {
+            // CPython validates the exporter's own hash protocol before the
+            // view bytes; a re-entrant exporter hook may release/resize it.
+            let _ = hash(view.buffer);
+            if exc::pending() {
+                value::release_buffer_export(hold);
+                return NONE;
+            }
+        }
+        let result = match value::memoryview_hash(v) {
+            Ok(hash) => ops::int_result(if hash == -1 { -2 } else { hash }),
+            Err(message) => exc::raise_with_message(VALUE_ERROR, message),
+        };
+        if hold != 0 {
+            value::release_buffer_export(hold);
+        }
+        return result;
+    }
     if let Some(name) = container::unhashable_name(v) {
         return exc::raise_with_message(TYPE_ERROR, &container::unhashable_message(name));
     }
@@ -556,6 +588,9 @@ pub(crate) fn len(v: i64) -> i64 {
         return ops::int_result(bytes.len() as i64);
     }
     if let Some(view) = value::as_memoryview(v) {
+        if view.released {
+            return exc::raise_with_message(exc::VALUE_ERROR, value::MEMORYVIEW_RELEASED);
+        }
         return ops::int_result(view.len() as i64);
     }
     if let Some(view) = value::as_dict_view(v) {
@@ -1537,6 +1572,12 @@ pub(crate) fn bytes_build(argc: usize, argv: *const i64) -> i64 {
             Ok(bytes) => value::bytes_new(bytes),
             Err(message) => exc::raise_with_message(exc::VALUE_ERROR, message),
         };
+    }
+    // PEP 688: a Python object exposing `__buffer__` is a bytes-like source.
+    match methods::bytes_like_bytes(args[0]) {
+        Ok(Some(bytes)) => return value::bytes_new(bytes),
+        Err(error) => return error,
+        Ok(None) => {}
     }
     // `bytes(path)` is `PurePath.__bytes__`, which returns
     // `os.fsencode(self)`; Hydro stores POSIX path text as UTF-8.
@@ -9890,6 +9931,24 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
     } else {
         unsafe { std::slice::from_raw_parts(argv, argc) }
     };
+    // A program may rebind a builtin through the module namespace
+    // (`unittest.mock.patch("builtins.print")`); direct compiled builtin calls
+    // must observe the override.
+    if let Some(overridden) = crate::core::globals::attribute_override("builtins", builtin.name()) {
+        let same_builtin = value::as_function(overridden).is_some_and(|function| {
+            matches!(&function.body, value::FunctionBody::Builtin(inner) if *inner == builtin)
+                || matches!(
+                    &function.body,
+                    value::FunctionBody::Native {
+                        module: "builtins",
+                        name,
+                    } if *name == builtin.name()
+                )
+        });
+        if !same_builtin {
+            return call(overridden, argc, argv);
+        }
+    }
     match builtin {
         Builtin::Print => print(argc, argv),
         Builtin::Bytes => bytes_build(argc, argv),

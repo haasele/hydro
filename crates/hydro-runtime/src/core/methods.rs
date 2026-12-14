@@ -100,6 +100,13 @@ pub(crate) fn call(
                 value::FunctionBody::Builtin(builtin)
                     if builtin_repr_type_name(*builtin).is_some()
             ) {
+                if argc > 0 && !argv.is_null() {
+                    // SAFETY: ABI contract guarantees one readable value.
+                    let receiver = unsafe { *argv };
+                    if let Some(text) = value::base_container_repr(receiver) {
+                        return value::str_alloc(text);
+                    }
+                }
                 return builtins::call_builtin(hydro_ir::Builtin::Repr, argc, argv);
             }
         }
@@ -632,6 +639,11 @@ pub(crate) fn call(
             // The universal protocol slots are implemented once on the
             // receiver; unbound spelling (`str.__str__(value)`,
             // `int.__format__(value, spec)`) forwards to the same dispatcher.
+            if method == "__repr__" {
+                if let Some(text) = value::base_container_repr(receiver) {
+                    return value::str_alloc(text);
+                }
+            }
             if matches!(method.as_str(), "__str__" | "__repr__" | "__format__") {
                 return call(
                     receiver,
@@ -4156,6 +4168,9 @@ fn cached_repr_type_name(class: i64) -> Option<&'static str> {
 /// [`crate::heap::reset`] bumps the generation and drops the roots, so a later
 /// access allocates a fresh callable instead of returning a freed object.
 fn builtin_type_repr(name: &'static str) -> i64 {
+    if let Some(wrapper) = cached_native_type_method(name, "__repr__") {
+        return wrapper;
+    }
     let generation = crate::heap::generation();
     let cached = BUILTIN_TYPE_REPRS.with(|cache| {
         cache
@@ -4167,11 +4182,6 @@ fn builtin_type_repr(name: &'static str) -> i64 {
     if let Some(value) = cached {
         return value;
     }
-    // Each builtin type exposes its *own* `__repr__` wrapper object, like
-    // CPython's per-type `slot wrapper 'repr'`. A shared `builtin_function`
-    // value would make `str.__repr__ is bytearray.__repr__` true, and
-    // `pprint` keys its dispatch table on these wrappers, so distinct identity
-    // is observable.
     let wrapper = value::builtin_function_fresh(hydro_ir::Builtin::Repr);
     crate::heap::add_thread_root(wrapper);
     BUILTIN_TYPE_REPRS.with(|cache| {
@@ -4766,6 +4776,32 @@ thread_local! {
 /// like CPython's method descriptors (`str.islower is str.islower`). The
 /// callable carries the type spelling as its receiver: invoking it applies the
 /// method to the first argument (see the forwarding arm in [`call`]).
+/// Canonical builtin type spelling function value for a cached native type.
+fn builtin_type_spelling(type_name: &str) -> Option<i64> {
+    if let Some(builtin) = hydro_ir::Builtin::from_name(type_name) {
+        return Some(value::builtin_function_new(builtin));
+    }
+    match type_name {
+        "object" => Some(value::native_function_new("builtins", "object", 1)),
+        "complex" => Some(value::native_function_new(
+            "builtins",
+            "complex",
+            usize::MAX,
+        )),
+        "slice" => Some(value::native_function_new("builtins", "slice", usize::MAX)),
+        _ => None,
+    }
+}
+
+/// Stable unbound method for a cached native class attribute.
+fn cached_native_type_method(type_name: &str, method: &str) -> Option<i64> {
+    let spelling = builtin_type_spelling(type_name)?;
+    let roots = crate::heap::root_values(&[spelling]);
+    let result = builtin_type_method(spelling, type_name, method);
+    crate::heap::release_roots(roots);
+    Some(result)
+}
+
 fn builtin_type_method(obj: i64, type_name: &str, method: &str) -> i64 {
     let generation = crate::heap::generation();
     let cached = BUILTIN_TYPE_METHODS.with(|cache| {
@@ -6196,13 +6232,12 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     // bound methods: `''.join`, `b''.join`, `(1).bit_length`, ...
     // A plain class instance never matches a builtin type spelling, so skip the
     // `type_name_of` allocation for it and fall through to the instance branch.
-    if value::as_instance(obj).is_none() {
+    if value::as_instance(obj).is_none() && value::as_class(obj).is_none() {
         // The `object` protocol slots every value type exposes. Builtin type
         // spellings (`str`, `int`, ...) are function values in this runtime but
         // real type objects in Python, so they take the type-surface path
         // below instead of receiving these bound to the type value.
         if matches!(attr, "__format__" | "__str__" | "__repr__")
-            && value::as_class(obj).is_none()
             && value::builtin_type_class(obj).is_none()
         {
             return value::bound_method_new(obj, attr.to_string());
@@ -7069,6 +7104,27 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             if let Some(name) = cached_repr_type_name(obj) {
                 return builtin_type_repr(name);
             }
+            if let Some(base) = native_class_base_name(obj) {
+                let owner = value::class_lookup_owner(obj, "__repr__");
+                let inherits_native_repr = owner != Some(obj)
+                    && (owner.is_some_and(value::is_cached_type_class) || owner.is_none());
+                if inherits_native_repr
+                    && matches!(
+                        base,
+                        "dict"
+                            | "list"
+                            | "set"
+                            | "frozenset"
+                            | "tuple"
+                            | "str"
+                            | "bytes"
+                            | "bytearray"
+                            | "int"
+                    )
+                {
+                    return builtin_type_repr(base);
+                }
+            }
         }
         // Every class object knows its Python-visible name; its attributes
         // were frozen when the class statement ran and later assignments live
@@ -7191,6 +7247,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 let pairs = value::class_namespace_entries(obj);
                 let dict = value::dict_new(Vec::new());
                 let root = crate::heap::root_values(&[dict]);
+                let mut seen: Vec<String> = Vec::with_capacity(pairs.len());
                 for (name, entry) in pairs {
                     let item = match entry {
                         value::ClassEntry::Attr(item) => item,
@@ -7199,8 +7256,33 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                         }
                         value::ClassEntry::Method(_, function) => function,
                     };
+                    seen.push(name.clone());
                     let key = value::str_alloc(name);
                     container::dict_set(dict, key, item);
+                }
+                if value::is_cached_type_class(obj) {
+                    let type_name = value::class_display_name(obj).unwrap_or_default();
+                    for (name, text) in [
+                        ("__name__", type_name),
+                        ("__qualname__", type_name),
+                        ("__module__", "builtins"),
+                    ] {
+                        if !seen.iter().any(|existing| existing == name) {
+                            let key = value::str_alloc(name.to_string());
+                            container::dict_set(dict, key, value::str_alloc(text.to_string()));
+                        }
+                    }
+                    if let Some(methods) = builtin_type_method_names(type_name) {
+                        for &method in methods {
+                            if seen.iter().any(|existing| existing == method) {
+                                continue;
+                            }
+                            if let Some(item) = cached_native_type_method(type_name, method) {
+                                let key = value::str_alloc(method.to_string());
+                                container::dict_set(dict, key, item);
+                            }
+                        }
+                    }
                 }
                 crate::heap::release_roots(root);
                 return dict;
@@ -7305,9 +7387,16 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             return value::partial_new(register, vec![obj]);
         }
         // A subclass of a native builtin inherits its method descriptors:
-        // `ByteArraySubclass.fromhex`, `BytesSubclass.join`, ...
+        // `ByteArraySubclass.fromhex`, `BytesSubclass.join`, ... The cached
+        // native class itself uses the same unbound wrapper as its spelling
+        // (`int.__add__`), so `type(1).__dict__` and attribute reads agree.
         if let Some(base) = native_class_base_name(obj) {
             if builtin_type_method_names(base).is_some_and(|names| names.contains(&attr)) {
+                if value::is_cached_type_class(obj) {
+                    if let Some(item) = cached_native_type_method(base, attr) {
+                        return item;
+                    }
+                }
                 return value::bound_method_new(obj, attr.to_string());
             }
         }
@@ -7490,26 +7579,50 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     }
     if let Some(view) = value::as_memoryview(obj) {
         if view.released {
+            if attr == "obj" {
+                return value::NONE;
+            }
             return exc::raise_with_message(exc::VALUE_ERROR, value::MEMORYVIEW_RELEASED);
         }
         return match attr {
             "format" => value::str_alloc(view.format.to_string()),
-            "itemsize" => ops::int_result(memoryview_element_size(view) as i64),
+            "itemsize" => ops::int_result(view.itemsize as i64),
             "ndim" => ops::int_result(view.ndim as i64),
             "shape" => {
-                value::tuple_new(vec![ops::int_result(memoryview_element_count(view) as i64)])
+                let dims = view.shape_dims();
+                value::tuple_new(
+                    dims.iter()
+                        .map(|dim| ops::int_result(*dim as i64))
+                        .collect(),
+                )
             }
-            "strides" => value::tuple_new(vec![ops::int_result(if view.stride == 1 {
-                memoryview_element_size(view) as i64
-            } else {
-                view.stride as i64
-            })]),
+            "strides" => {
+                let dims = view.shape_dims();
+                let mut strides = Vec::with_capacity(dims.len());
+                let mut stride = view.stride;
+                for _ in 0..dims.len() {
+                    strides.push(ops::int_result(stride as i64));
+                    stride = stride.saturating_mul(dims.first().copied().unwrap_or(1) as isize);
+                }
+                strides.reverse();
+                value::tuple_new(strides)
+            }
+            "suboffsets" => value::tuple_new(Vec::new()),
             "readonly" => value::bool_value(view.readonly),
             "nbytes" => ops::int_result(view.nbytes() as i64),
-            "contiguous" => value::TRUE,
-            "obj" => view.buffer,
-            "tobytes" | "tolist" | "release" | "cast" | "__len__" | "__getitem__"
-            | "__setitem__" | "__contains__" | "__enter__" | "__exit__" => {
+            "contiguous" | "c_contiguous" | "f_contiguous" => {
+                value::bool_value(view.len() <= 1 || view.stride == view.itemsize as isize)
+            }
+            "obj" => {
+                if view.owner != value::NONE {
+                    view.owner
+                } else {
+                    view.buffer
+                }
+            }
+            "tobytes" | "tolist" | "release" | "cast" | "count" | "index" | "toreadonly"
+            | "__len__" | "__getitem__" | "__setitem__" | "__contains__" | "__enter__"
+            | "__exit__" | "__hash__" | "__buffer__" => {
                 value::bound_method_new(obj, attr.to_string())
             }
             _ => attribute_error(obj, attr),
@@ -11296,7 +11409,12 @@ fn str_method(obj: i64, s: String, method: &str, args: &[i64]) -> i64 {
                 "rstrip" => (false, true),
                 _ => (true, true),
             };
-            value::str_alloc(strip_str(&s, chars.as_deref(), left, right))
+            let stripped = strip_str(&s, chars.as_deref(), left, right);
+            if stripped == s && value::as_instance(obj).is_none() {
+                obj
+            } else {
+                value::str_alloc(stripped)
+            }
         }
         "rjust" | "ljust" | "center" => {
             if let Some(err) = check_arity("str", method, args.len(), 1, 2) {
@@ -13477,7 +13595,15 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                         "rstrip" => (false, true),
                         _ => (true, true),
                     };
-                    value::bytes_new(strip_bytes(&data, chars.as_deref(), left, right))
+                    let stripped = strip_bytes(&data, chars.as_deref(), left, right);
+                    if stripped == data
+                        && value::as_instance(obj).is_none()
+                        && value::as_bytearray(obj).is_none()
+                    {
+                        obj
+                    } else {
+                        value::bytes_new(stripped)
+                    }
                 }
             }
         }
@@ -14097,6 +14223,12 @@ fn bytearray_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("bytearray", method, args.len(), 0, 0) {
                 return err;
             }
+            if value::buffer_has_exports(obj) {
+                return exc::raise_with_message(
+                    exc::BUFFER_ERROR,
+                    "Existing exports of data: object cannot be re-sized",
+                );
+            }
             if let Some(bytes) = value::bytearray_bytes_mut(obj) {
                 bytes.clear();
             }
@@ -14355,17 +14487,6 @@ fn memoryview_element_size(view: &value::MemoryViewState) -> usize {
     memoryview_native_itemsize(view.format).unwrap_or(1)
 }
 
-/// Number of elements the view reports for `shape`/`strides`.
-///
-/// A strided (sliced) view keeps the runtime's byte-oriented window, so it
-/// reports one element per visible byte.
-fn memoryview_element_count(view: &value::MemoryViewState) -> usize {
-    if view.stride != 1 {
-        return view.len();
-    }
-    view.len() / memoryview_element_size(view)
-}
-
 /// Decodes one element of a native format from its native-endian bytes.
 fn memoryview_element_from_bytes(code: char, bytes: &[u8]) -> Option<i64> {
     // Unsigned 64-bit values can exceed the tagged `int` range.
@@ -14487,14 +14608,15 @@ fn memoryview_cast(view: &value::MemoryViewState, args: &[i64]) -> i64 {
     // Every view the runtime builds is contiguous only with a unit byte
     // stride; slices with a step are rejected like CPython's non-C-contiguous
     // views.
-    if view.stride != 1 {
+    if view.len() > 1 && view.stride != view.itemsize as isize {
         return type_error("memoryview: casts are restricted to C-contiguous views".to_string());
     }
     if !memoryview_is_byte_format(code) && !memoryview_is_byte_format(view.format) {
         return type_error("memoryview: cannot cast between two non-byte formats".to_string());
     }
     let nbytes = view.nbytes();
-    let mut ndim = 1usize;
+    let mut shape_dims: Vec<usize> = Vec::new();
+    let mut elements = nbytes / itemsize.max(1);
     if let Some(shape) = args.get(1) {
         // CPython rejects any explicit shape on an empty view before it looks
         // at the shape's contents.
@@ -14510,7 +14632,6 @@ fn memoryview_cast(view: &value::MemoryViewState, args: &[i64]) -> i64 {
         } else {
             return type_error("shape must be a list or a tuple".to_string());
         };
-        ndim = dimensions.len();
         let mut product: usize = 1;
         for dimension in dimensions {
             let Some(dimension) = value::as_integer(dimension) else {
@@ -14529,6 +14650,7 @@ fn memoryview_cast(view: &value::MemoryViewState, args: &[i64]) -> i64 {
                     "memoryview: product(shape) * itemsize != buffer size".to_string(),
                 );
             };
+            shape_dims.push(dimension);
             product = match product.checked_mul(dimension) {
                 Some(product) => product,
                 None => {
@@ -14541,10 +14663,66 @@ fn memoryview_cast(view: &value::MemoryViewState, args: &[i64]) -> i64 {
         if product.checked_mul(itemsize) != Some(nbytes) {
             return type_error("memoryview: product(shape) * itemsize != buffer size".to_string());
         }
+        elements = product;
     } else if !nbytes.is_multiple_of(itemsize) {
         return type_error("memoryview: length is not a multiple of itemsize".to_string());
     }
-    value::memoryview_with_window(view.buffer, view.offset, view.len(), 1, code, ndim)
+    value::memoryview_view(
+        view.buffer,
+        view.offset,
+        elements,
+        itemsize as isize,
+        code,
+        shape_dims,
+        Some(view.readonly),
+    )
+}
+
+/// Releases a memoryview and invokes its Python buffer owner's
+/// `__release_buffer__` when it was created over a `__buffer__` object.
+fn memoryview_release_object(obj: i64) {
+    let Some(view) = value::as_memoryview(obj) else {
+        return;
+    };
+    if view.released {
+        return;
+    }
+    if view.export_key != 0 && value::buffer_has_pin(view.buffer) {
+        exc::raise_with_message(exc::BUFFER_ERROR, "memoryview has 1 exported buffer");
+        return;
+    }
+    let owner = view.owner;
+    let owned = view.owned_view;
+    if let Some(state) = value::memoryview_mut(obj) {
+        state.release_export();
+        state.released = true;
+        state.buffer = NONE;
+        state.length = 0;
+        state.owner = NONE;
+        state.owned_view = NONE;
+    }
+    if owned != NONE {
+        if let Some(state) = value::memoryview_mut(owned) {
+            state.release_export();
+            state.released = true;
+            state.buffer = NONE;
+            state.length = 0;
+            state.owner = NONE;
+            state.owned_view = NONE;
+        }
+    }
+    if owner != NONE && owned != NONE {
+        let method = getattr(owner, b"__release_buffer__".as_ptr(), 18);
+        if exc::pending() {
+            if exc::pending_tag() == i64::from(ATTRIBUTE_ERROR) {
+                exc::clear();
+            }
+            return;
+        }
+        let roots = crate::heap::root_values(&[owner, method, owned]);
+        let _ = crate::core::builtins::call(method, 1, &owned as *const i64);
+        crate::heap::release_roots(roots);
+    }
 }
 
 /// Methods and data attributes of a `memoryview`.
@@ -14552,6 +14730,9 @@ fn memoryview_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     let Some(view) = value::as_memoryview(obj) else {
         return attribute_error(obj, method);
     };
+    if view.released && matches!(method, "release" | "__exit__") {
+        return NONE;
+    }
     if view.released {
         return exc::raise_with_message(VALUE_ERROR, value::MEMORYVIEW_RELEASED);
     }
@@ -14578,24 +14759,112 @@ fn memoryview_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("memoryview", method, args.len(), 0, 2) {
                 return err;
             }
-            match value::memoryview_bytes(view) {
+            let hold = value::hold_buffer_export(view.buffer);
+            let result = match value::memoryview_bytes(view) {
                 Ok(bytes) => hex_method(&bytes, args.first().copied(), args.get(1).copied()),
                 Err(message) => container::memoryview_error(message),
+            };
+            if hold != 0 {
+                value::release_buffer_export(hold);
             }
+            result
         }
         "release" => {
             if let Some(err) = check_arity("memoryview", method, args.len(), 0, 0) {
                 return err;
             }
-            if let Some(state) = value::memoryview_mut(obj) {
-                state.release_export();
-                state.released = true;
-                state.buffer = NONE;
-                state.length = 0;
-            }
+            memoryview_release_object(obj);
             NONE
         }
         "cast" => memoryview_cast(view, args),
+        "toreadonly" => {
+            if let Some(err) = check_arity("memoryview", method, args.len(), 0, 0) {
+                return err;
+            }
+            value::memoryview_readonly_copy(view)
+        }
+        "count" => {
+            if let Some(err) = check_arity("memoryview", method, args.len(), 1, 1) {
+                return err;
+            }
+            let target = args[0];
+            let mut count = 0i64;
+            for index in 0..view.len() {
+                match value::memoryview_get(view, index) {
+                    Ok(item) => {
+                        if container::equals(item, target) {
+                            count += 1;
+                        }
+                    }
+                    Err(message) => return container::memoryview_error(message),
+                }
+            }
+            ops::int_result(count)
+        }
+        "index" => {
+            if let Some(err) = check_arity("memoryview", method, args.len(), 1, 3) {
+                return err;
+            }
+            let target = args[0];
+            let len = view.len() as i64;
+            let bound = |arg: Option<&i64>, default: i64| -> Option<i64> {
+                match arg {
+                    None | Some(&NONE) => Some(default),
+                    Some(&value) => value::as_integer(value),
+                }
+            };
+            let Some(mut start) = bound(args.get(1), 0) else {
+                if exc::pending() {
+                    return NONE;
+                }
+                return type_error(
+                    "slice indices must be integers or None or have an __index__ method"
+                        .to_string(),
+                );
+            };
+            let Some(mut stop) = bound(args.get(2), len) else {
+                if exc::pending() {
+                    return NONE;
+                }
+                return type_error(
+                    "slice indices must be integers or None or have an __index__ method"
+                        .to_string(),
+                );
+            };
+            if start < 0 {
+                start = (start + len).max(0);
+            } else {
+                start = start.min(len);
+            }
+            if stop < 0 {
+                stop = (stop + len).max(0);
+            } else {
+                stop = stop.min(len);
+            }
+            for index in start.max(0)..stop.max(0) {
+                match value::memoryview_get(view, index as usize) {
+                    Ok(item) => {
+                        if container::equals(item, target) {
+                            return ops::int_result(index);
+                        }
+                    }
+                    Err(message) => return container::memoryview_error(message),
+                }
+            }
+            exc::raise_with_message(VALUE_ERROR, "memoryview.index(x): x not found")
+        }
+        "__hash__" => {
+            if let Some(err) = check_arity("memoryview", method, args.len(), 0, 0) {
+                return err;
+            }
+            crate::core::builtins::hash(obj)
+        }
+        "__buffer__" => {
+            if let Some(err) = check_arity("memoryview", method, args.len(), 1, 1) {
+                return err;
+            }
+            value::memoryview_abi(obj)
+        }
         // `memoryview` is its own context manager: `with mv as view` yields
         // the view and `__exit__` releases it. `__exit__` returns `None`, so
         // it never suppresses an exception.
@@ -14609,12 +14878,7 @@ fn memoryview_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("memoryview", method, args.len(), 3, 3) {
                 return err;
             }
-            if let Some(state) = value::memoryview_mut(obj) {
-                state.release_export();
-                state.released = true;
-                state.buffer = NONE;
-                state.length = 0;
-            }
+            memoryview_release_object(obj);
             NONE
         }
         "__len__" => {

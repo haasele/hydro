@@ -45,6 +45,10 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         native_member("Unpickler.load", 1, 1),
     ),
     (
+        "PickleBuffer.__new__",
+        native_member("PickleBuffer.__new__", 2, 2),
+    ),
+    (
         "PickleBuffer.raw",
         native_member("PickleBuffer.raw", 1, 1),
     ),

@@ -1199,6 +1199,15 @@ pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> O
             // binds through `__get__`; a plain function class attribute binds
             // like a class-body method.
             if let Some(resolved) = crate::core::methods::descriptor_get(entry, instance, class) {
+                if exc::pending() {
+                    if exc::pending_tag() == i64::from(exc::ATTRIBUTE_ERROR) {
+                        // A property getter raising AttributeError behaves as a
+                        // missing special method for CPython's slot lookup.
+                        exc::clear();
+                        return None;
+                    }
+                    return Some(resolved);
+                }
                 let rest = args.get(1..).unwrap_or_default();
                 return Some(builtins::call(resolved, rest.len(), rest.as_ptr()));
             }

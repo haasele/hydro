@@ -140,7 +140,13 @@ pub(crate) fn category_of(ch: char) -> &'static str {
 }
 
 fn category_in(db: &'static Tables, ch: char) -> &'static str {
-    let index = range_index(db.category_starts, ch as u32);
+    // Lone surrogates live in the reserved mirror block; their Python code
+    // point `U+D800..U+DFFF` is a surrogate in every Unicode version.
+    let code = value::storage_char_to_code(ch);
+    if value::is_surrogate_code(code) {
+        return "Cs";
+    }
+    let index = range_index(db.category_starts, code);
     db.category_names[db.category_ids[index] as usize]
 }
 
