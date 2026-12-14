@@ -1,11 +1,11 @@
 # Hydro Semantics
 
-> **Status: HS1 implemented; HS2 and HS3 are design.** HS1 delivers the mode, `hydro.toml`, the
-> init scaffolding API, the layer checker and the static dependency graph (see
-> [Implemented status](#implemented-status-hs1)). HS2 adds `run` syntax, the composable registry
-> and the application entry point; HS3 adds the runtime graph, source maps and the Tea CLI wiring.
-> This document is the contract those slices implement; update it together with the code. Nothing
-> here changes the default Hydro/Python behaviour.
+> **Status: HS1 and HS2 implemented; HS3 is design.** HS1 delivers the mode, `hydro.toml`, the
+> init scaffolding API, the layer checker and the static dependency graph. HS2 adds `run` syntax,
+> the composable registry and the application entry point (see
+> [Implemented status](#implemented-status-hs1hs2)). HS3 adds the runtime graph, source maps and
+> the Tea CLI wiring. This document is the contract those slices implement; update it together
+> with the code. Nothing here changes the default Hydro/Python behaviour.
 
 Hydro Semantics is an **opt-in second semantics mode**. Its purpose is to make the place of every
 piece of code predictable: where a thing is *defined* and where it is *called* are fixed by the
@@ -132,13 +132,13 @@ diagnostic they are rendered cargo-style with an exact span and an optional
 |---|---|
 | `HYD0401` | Malformed `hydro.toml`, unknown section/key/value, duplicate key, or a refused `init` overwrite/IO failure. |
 | `HYD0402` | `def` outside `composables/` or `class` outside `models/` (methods inside a model class and lambdas stay allowed). |
-| `HYD0403` | Invalid or ambiguous composable address: `-` in a file name, file-vs-directory clash, duplicate public function or address clash. |
+| `HYD0403` | Invalid or ambiguous composable address; `run` misuse; explicit import of a composable; direct execution of a composable file. |
 | `HYD0404` | Model kind mismatch (`@dataclass` under `classes/`, …) or one model address defined in more than one kind. |
 | `HYD0405` | Dependency direction violation; the help names the allowed targets for the importing layer. |
 | `HYD0406` | Dependency cycle; the span points at the import that closes the reported cycle. |
 | `HYD0407` | An AOT artifact was built for a different semantics mode than the current compilation. |
 
-## Implemented status (HS1)
+## Implemented status (HS1/HS2)
 
 - `hydro_ir::SemanticsMode` has `PythonCompatible` (default) and `HydroNative`.
   `CompileOptions::semantics` carries it; the default pipeline output is
@@ -164,12 +164,57 @@ diagnostic they are rendered cargo-style with an exact span and an optional
   byte-for-byte unchanged. `hydro_interp::InterpOptions` and the JIT entry point
   carry the same mode for symmetry.
 - Hydro-native project compilation adds the project root to the module search
-  path, so the example can import `composables.greeting` from `executors/`
-  before HS2 removes the import.
+  path, so a project module can still resolve ordinary `models/` imports from
+  `executors/`; HS2's scaffold uses `run` and needs no composable import.
 
-Still open in HS2/HS3: `run name():` syntax, the auto-import/registry, the
-runtime execution graph and source maps. Tea CLI flags and `tea init
---use-hydro-semantics` are a separate Tea task.
+### HS2: `run`, registry and application entry point
+
+- **Grammar.** `run` is a contextual keyword only in `HydroNative`. The
+  ordinary Python parser is untouched, so `run` remains an identifier in the
+  default mode and in explicit `PythonCompatible` compiles. In Hydro mode the
+  lexer token is rewritten with the **same byte span**: `run composable(...)`
+  becomes an `await` token (the AST marker `hydro_frontend::run_syntax` looks
+  for), and `run name():` becomes a `def` token. That keeps every diagnostic,
+  traceback and source map on the original text. Any other use of `run` is a
+  keyword diagnostic. The forms are exactly (a) a registered composable call,
+  usable as an expression, and (b) `run name(): body`, which lowers to the
+  definition followed by an immediate `name()` call.
+- **Registry.** `hydro_frontend::composables::Registry` scans `composables/`
+  recursively, parses signatures only (bodies are never executed), and maps
+  `<path>.<function>` plus the file shorthand when the function matches the
+  file name. `_`-prefixed functions/path components are private. Files below
+  `composables/decorators/` are usable as decorators without an import
+  (`@decorators.retry`). Clashing addresses are ambiguous and rejected with
+  `HYD0403`; no random pick exists.
+- **Lowering and IR.** A `run` call is rewritten to an ordinary imported
+  function call; `run name():` becomes a normal function definition plus a
+  call. The injected import is placed after the module docstring and
+  `__future__` imports, so it is bound before the first decorator/run executes.
+  No IR node or ABI entry was added: `hydro-ir`, the interpreter and Cranelift
+  codegen execute the same `Call`/`Function` nodes as hand-written code, which
+  is why interpreter, JIT and AOT results are identical.
+- **Static call checks.** Arity and keyword binding are validated against the
+  registry signature before lowering (unknown keyword, duplicate binding,
+  missing required parameter, too many positional arguments). In
+  `strict`/`implied` mode a literal argument is also checked against a simple
+  annotation (`int`, `str`, `float`, `bool`, `bytes`, `None`).
+- **Errors.** A `run name():` function is file-local: importing it from another
+  file or addressing it through `run` is an error that tells the user to write
+  a composable. Ordinary Python imports of `composables...` (including relative
+  imports inside `composables/`) are errors. Executing a composable file
+  directly is an error.
+- **Entry point.** `hydro_frontend::compile_project(root)` reads `[app] entry`
+  (default `executors.main`), resolves it below the project root and compiles
+  the entry together with everything reachable through imports and `run`.
+  `init_project` now scaffolds `print(run greeting("Hydro"))`.
+- **Coverage.** Frontend tests cover every form and error; JIT, AOT and the IR
+  interpreter run the same `run` application and agree. A default-mode
+  program that uses `run` as an ordinary variable is unchanged.
+
+Still open in HS3: the runtime execution graph, source maps and the Tea CLI
+flags/wiring (`tea --use-hydro-semantics`, `tea init --use-hydro-semantics`).
+Tea remains responsible for the CLI surface; the frontend API above is its
+entry point.
 
 ## Graphs and provenance
 

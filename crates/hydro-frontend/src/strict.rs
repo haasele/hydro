@@ -473,6 +473,24 @@ pub fn analyze(source: &str, filename: &str, mode: TypeMode) -> Vec<Diagnostic> 
     analysis.diagnostics
 }
 
+/// Like [`analyze`], but parses with the Hydro-native `run` syntax first.
+///
+/// The default analysis keeps the ordinary Python parser, so `run` stays an
+/// identifier there. A Hydro project needs the contextual rewrite to see the
+/// entry module at all.
+pub fn analyze_hydro(source: &str, filename: &str, mode: TypeMode) -> Vec<Diagnostic> {
+    if mode == TypeMode::None {
+        return Vec::new();
+    }
+    let mut analysis = Analysis::new(source, filename, mode);
+    if let Ok((module, _templates, _syntax)) =
+        crate::run_syntax::parse_hydro_module(source, filename)
+    {
+        analysis.run_module(&module);
+    }
+    analysis.diagnostics
+}
+
 /// Render diagnostics in the cargo/rustc style used by the snapshots and by
 /// `tea check` (which has its own renderer with the same contract).
 pub fn render_diagnostics(diagnostics: &[Diagnostic], source: &str) -> String {
@@ -556,6 +574,10 @@ impl<'a> Analysis<'a> {
         let Ok((module, _templates)) = crate::parse_module(self.source, self.filename) else {
             return;
         };
+        self.run_module(&module);
+    }
+
+    fn run_module(&mut self, module: &ast::ModModule) {
         self.collect_functions(&module.body);
         self.collect_calls(&module.body);
         self.analyze_block(&module.body, Scope::Module);

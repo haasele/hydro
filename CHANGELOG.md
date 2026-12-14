@@ -30,6 +30,21 @@ initial state of the first runnable core.
 - Hydro-native compilation adds the project root to the module search path so
   the example can import `composables.greeting` before HS2's registry.
 
+### Hydro Semantics — HS2 (`run`, registry, application entry point)
+
+- Added the Hydro-native `run` construct (`run ns.path.fn(args...)` as an
+  expression and `run name(): body` as a file-local definition plus call) with
+  a contextual token rewrite that keeps the original byte spans. Default-mode
+  programs keep `run` as an ordinary identifier; no IR or ABI contract changed.
+- Added the recursive composable registry with static signatures, path/function
+  addresses, file shorthand, private names, global `decorators/`, ambiguity
+  detection and static arity/keyword/annotation checks.
+- Added `compile_project(root)` and `[app] entry` (default `executors.main`), so
+  the frontend can compile a whole application through its `run` graph.
+- Added errors for importing a file-local `run name():` function from another
+  file, explicitly importing composables and executing a composable directly.
+- Updated the init scaffold to `print(run greeting("Hydro"))`.
+
 ### License — FSL-1.1-ALv2 with compiled-output exception
 - Hydro (and Tea) move from `MIT OR Apache-2.0` to the **Functional Source License 1.1,
   ALv2 future license**: free to use, modify and redistribute for any purpose except a

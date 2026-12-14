@@ -12,15 +12,18 @@
 //! on top of the same parser, lowerer and type checker, preserving modules,
 //! import bindings and session globals between fragments.
 
+pub mod composables;
 pub mod config;
 pub mod diag;
 pub mod layers;
 mod lower;
 pub mod project;
+mod run_syntax;
 mod sema;
 pub mod session;
 pub mod strict;
 
+pub use composables::Registry;
 pub use config::{parse_hydro_toml, ProjectConfig};
 pub use diag::Diagnostic;
 use hydro_ir::SemanticsMode;
@@ -80,6 +83,9 @@ pub fn check_source_with_options(
     options: &CompileOptions,
 ) -> Result<Program, Vec<Diagnostic>> {
     let mode = mode_pragma(source).unwrap_or(options.types);
+    if options.semantics.is_hydro() {
+        return check_source_hydro(source, filename, mode);
+    }
     let mut strict_diagnostics = strict::analyze(source, filename, mode);
     let result = check_source(source, filename);
     match result {
@@ -95,6 +101,57 @@ pub fn check_source_with_options(
             Err(strict_diagnostics)
         }
     }
+}
+
+/// Hydro-native variant of [`check_source`]: parses `run` contextually and,
+/// when the filename sits in a project, resolves composable addresses.
+fn check_source_hydro(
+    source: &str,
+    filename: &str,
+    mode: TypeMode,
+) -> Result<Program, Vec<Diagnostic>> {
+    let mut diagnostics = strict::analyze_hydro(source, filename, mode);
+    let path = Path::new(filename);
+    let root = config::discover(path)
+        .ok()
+        .flatten()
+        .map(|discovered| discovered.root)
+        .or_else(|| {
+            path.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    let registry = Registry::discover(&root);
+    let (mut module, templates, syntax) = run_syntax::parse_hydro_module(source, filename)?;
+    let info = composables::prepare_module(
+        &mut module,
+        source,
+        filename,
+        &syntax,
+        &registry,
+        mode,
+        false,
+        &mut diagnostics,
+    );
+    if !diagnostics.is_empty() {
+        diagnostics.sort_by_key(|a| (a.file.clone(), a.line, a.col));
+        diagnostics.dedup();
+        return Err(diagnostics);
+    }
+
+    let mut infer = Infer::new();
+    let mut lowerer = Lowerer::new(source, filename, &mut infer);
+    lowerer.set_templates(&templates);
+    lowerer.set_run_calls(info.run_calls);
+    let hir = lowerer.lower_module(&module);
+    let diags = std::mem::take(&mut lowerer.diags);
+    drop(lowerer);
+    if !diags.is_empty() {
+        return Err(diags);
+    }
+    sema::check(&hir, &mut infer, filename)?;
+    Ok(sema::emit(&hir, &mut infer))
 }
 
 /// Like [`check_file`], but with an explicit typing mode for the entry unit.
@@ -120,6 +177,7 @@ pub fn check_file_with_options(
     let project_root = discovered
         .as_ref()
         .map(|found| found.root.clone())
+        .or_else(|| hydro_project_root(path))
         .or_else(|| path.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
     let mut diagnostics = Vec::new();
@@ -133,11 +191,31 @@ pub fn check_file_with_options(
     let mode = mode_pragma(&entry)
         .or_else(|| discovered.as_ref().and_then(|found| found.config.types))
         .unwrap_or(options.types);
-    diagnostics.extend(strict::analyze(&entry, &display, mode));
+    if semantics.is_hydro() {
+        diagnostics.extend(strict::analyze_hydro(&entry, &display, mode));
+    } else {
+        diagnostics.extend(strict::analyze(&entry, &display, mode));
+    }
     let result = if semantics.is_hydro() {
+        if composables::is_composable_path(&project_root, path) {
+            diagnostics.push(
+                Diagnostic::new(
+                    &display,
+                    1,
+                    1,
+                    "a composable file cannot be executed directly",
+                )
+                .with_code(composables::COMPOSABLE)
+                .with_help("run the application entry point; composables are called with `run`"),
+            );
+        }
         // Hydro projects import `composables`/`models` from the project root,
         // not only from the entry file's directory.
-        check_file_uncached_with_root(path, Some(&project_root))
+        let hydro = HydroCompile {
+            registry: composables::Registry::discover(&project_root),
+            types: mode,
+        };
+        check_file_uncached_with_root(path, Some(&project_root), Some(hydro))
     } else {
         check_file(path)
     };
@@ -167,6 +245,83 @@ pub fn check_file_with_options(
 pub fn check_file_resolved(path: &Path) -> Result<Program, Vec<Diagnostic>> {
     let options = config::options_for_path(path)?;
     check_file_with_options(path, &options)
+}
+
+/// Compiles a whole Hydro application from its project root.
+///
+/// The `[app] entry` (default `executors.main`) is resolved below `root` and
+/// compiled together with every module reachable through imports and `run`.
+/// This is the frontend half of `tea build`/`tea brew`; it deliberately owns no
+/// CLI or packaging logic.
+pub fn compile_project(root: &Path) -> Result<Program, Vec<Diagnostic>> {
+    let config_path = root.join(config::CONFIG_FILE);
+    if !config_path.is_file() {
+        return Err(vec![Diagnostic::new(
+            &config_path.to_string_lossy(),
+            1,
+            1,
+            "project root has no `hydro.toml`",
+        )
+        .with_code(config::config_codes::CONFIG)
+        .with_help(
+            "run `tea init --use-hydro-semantics` or pass the directory that contains `hydro.toml`",
+        )]);
+    }
+    let discovered = config::discover(&config_path)?;
+    let Some(discovered) = discovered else {
+        return Err(vec![Diagnostic::new(
+            &config_path.to_string_lossy(),
+            1,
+            1,
+            "project root has no `hydro.toml`",
+        )
+        .with_code(config::config_codes::CONFIG)]);
+    };
+    let entry = discovered
+        .config
+        .app_entry
+        .clone()
+        .or_else(|| discovered.config.entry.clone())
+        .unwrap_or_else(|| "executors.main".to_string());
+    let mut options = CompileOptions::default();
+    if let Some(semantics) = discovered.config.semantics {
+        options.semantics = semantics;
+    }
+    if let Some(types) = discovered.config.types {
+        options.types = types;
+    }
+
+    let relative = entry.replace('.', "/");
+    let candidates = [
+        root.join(format!("{relative}.py")),
+        root.join(&relative).join("__init__.py"),
+    ];
+    let Some(path) = candidates.iter().find(|candidate| candidate.is_file()) else {
+        return Err(vec![Diagnostic::new(
+            &config_path.to_string_lossy(),
+            1,
+            1,
+            format!("application entry `{entry}` was not found"),
+        )
+        .with_code(config::config_codes::CONFIG)
+        .with_help(
+            "set `[app] entry` to an existing module such as `executors.main`",
+        )]);
+    };
+    check_file_with_options(path, &options)
+}
+
+/// Finds the project root for an explicit `--use-hydro-semantics` compile that
+/// has no `hydro.toml`: the nearest ancestor with a `composables/` directory.
+fn hydro_project_root(path: &Path) -> Option<PathBuf> {
+    let mut current = path.parent();
+    while let Some(directory) = current {
+        if directory.join("composables").is_dir() || directory.join(config::CONFIG_FILE).is_file() {
+            return Some(directory.to_path_buf());
+        }
+        current = directory.parent();
+    }
+    None
 }
 
 /// Whether the entry-unit compile-time checks are enabled for a project
@@ -278,8 +433,23 @@ pub fn check_file(path: &Path) -> Result<Program, Vec<Diagnostic>> {
 }
 
 fn check_file_uncached(path: &Path) -> Result<Program, Vec<Diagnostic>> {
-    check_file_uncached_with_root(path, None)
+    check_file_uncached_with_root(path, None, None)
 }
+
+/// The Hydro-native half of a project compile: the statically discovered
+/// composables and the typing mode used for run-call checks.
+#[derive(Clone)]
+struct HydroCompile {
+    registry: composables::Registry,
+    types: TypeMode,
+}
+
+/// Parsed, `run`-prepared module plus its template side table.
+type PreparedModule = (
+    ast::ModModule,
+    Vec<TemplateString>,
+    composables::HydroModule,
+);
 
 /// Like [`check_file_uncached`], with an optional project root added to the
 /// module search path.
@@ -291,8 +461,12 @@ fn check_file_uncached(path: &Path) -> Result<Program, Vec<Diagnostic>> {
 fn check_file_uncached_with_root(
     path: &Path,
     module_root: Option<&Path>,
+    hydro: Option<HydroCompile>,
 ) -> Result<Program, Vec<Diagnostic>> {
-    let mut loader = ModuleLoader::default();
+    let mut loader = ModuleLoader {
+        hydro,
+        ..ModuleLoader::default()
+    };
     let display = path.to_path_buf();
     let key = fs::canonicalize(path).unwrap_or_else(|_| display.clone());
     let root = module_root
@@ -345,7 +519,68 @@ fn check_file_uncached_with_root(
         )]);
     }
 
+    let run_local = check_run_local_imports(&loader.units, &loader.by_name);
+    if !run_local.is_empty() {
+        return Err(run_local);
+    }
+
     lower_modules(&loader.units, &loader.namespaces, compat_runtime_errors())
+}
+
+/// Rejects importing a `run name():` function from another file. Such a name is
+/// file-local by contract and never becomes a composable address.
+fn check_run_local_imports(
+    units: &[LoadedModule],
+    by_name: &HashMap<String, usize>,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for unit in units {
+        for import in composables::from_imports(&unit.module) {
+            let Some(module) = imported_module_name(unit, &import) else {
+                continue;
+            };
+            let Some(&target) = by_name.get(&module) else {
+                continue;
+            };
+            let names = &units[target].run_def_names;
+            for (name, span) in &import.names {
+                if names.iter().any(|local| local == name) {
+                    diagnostics.push(composables::file_local_error(
+                        &unit.source,
+                        &unit.display,
+                        *span,
+                    ));
+                }
+            }
+        }
+    }
+    diagnostics
+}
+
+fn imported_module_name(unit: &LoadedModule, import: &composables::FromImport) -> Option<String> {
+    if import.level == 0 {
+        return import.module.clone();
+    }
+    let base = if unit.package.is_empty() {
+        unit.name
+            .rsplit_once('.')
+            .map(|(package, _)| package.to_string())
+            .unwrap_or_default()
+    } else {
+        unit.package.clone()
+    };
+    let mut parts: Vec<&str> = base.split('.').filter(|part| !part.is_empty()).collect();
+    for _ in 1..import.level {
+        parts.pop();
+    }
+    let mut full = parts.join(".");
+    if let Some(module) = &import.module {
+        if !full.is_empty() {
+            full.push('.');
+        }
+        full.push_str(module);
+    }
+    (!full.is_empty()).then_some(full)
 }
 
 /// Directory for the opt-in compile-diagnostics cache.
@@ -690,6 +925,14 @@ pub(crate) struct LoadedModule {
     /// loader links the declaration-only siblings of each referenced
     /// extension (see [`ModuleLoader::preload_extension_support_modules`]).
     extensions: Vec<(String, String)>,
+    /// Hydro-native `run` expression offsets mapped to the generated import
+    /// alias. Empty in the default mode.
+    run_calls: HashMap<usize, String>,
+    /// Names declared by `run name():` in this unit, which are file-local.
+    run_def_names: Vec<String>,
+    /// Start offsets of those definitions, so a repeated name is a legal
+    /// redefinition rather than a static-linkage collision.
+    run_def_offsets: HashSet<usize>,
 }
 
 /// One module's import scan: linked dependencies, failure state and the
@@ -812,10 +1055,44 @@ struct ModuleLoader {
     /// unit; the lowerer exposes them as empty user modules so `import pkg`
     /// and `from pkg import sub` bind like CPython.
     namespaces: Vec<String>,
+    /// Hydro-native project context; `None` keeps the default parser and every
+    /// historical behaviour exactly.
+    hydro: Option<HydroCompile>,
     diags: Vec<Diagnostic>,
 }
 
 impl ModuleLoader {
+    /// Parses one module with the mode-appropriate parser and, in Hydro mode,
+    /// resolves `run`/decorator references and injects the ordinary imports.
+    fn parse_and_prepare(
+        &self,
+        source: &str,
+        filename: &str,
+        display: &Path,
+    ) -> Result<PreparedModule, Vec<Diagnostic>> {
+        let Some(hydro) = &self.hydro else {
+            let (module, templates) = parse_module(source, filename)?;
+            return Ok((module, templates, composables::HydroModule::default()));
+        };
+        let (mut module, templates, syntax) = run_syntax::parse_hydro_module(source, filename)?;
+        let mut diagnostics = Vec::new();
+        let info = composables::prepare_module(
+            &mut module,
+            source,
+            filename,
+            &syntax,
+            &hydro.registry,
+            hydro.types,
+            composables::is_composable_path(hydro.registry.root(), display),
+            &mut diagnostics,
+        );
+        if diagnostics.is_empty() {
+            Ok((module, templates, info))
+        } else {
+            Err(diagnostics)
+        }
+    }
+
     /// Loads one source unit that has no file on disk (a REPL fragment,
     /// `<stdin>` or `<tea -c>`) and resolves its module-level imports.
     ///
@@ -853,9 +1130,9 @@ impl ModuleLoader {
     ) -> Result<usize, Vec<Diagnostic>> {
         let diags_before = self.diags.len();
         let file = filename.clone();
-        let (module, templates) = parse_module(&source, &file)?;
-
         let display = PathBuf::from(&filename);
+        let (module, templates, hydro) = self.parse_and_prepare(&source, &file, &display)?;
+
         self.stack
             .push((virtual_key.clone(), "__main__".to_string()));
         let mut scan = ImportScan::default();
@@ -890,6 +1167,9 @@ impl ModuleLoader {
             conditional_members: scan.conditional_members,
             star_imports: scan.star_imports,
             extensions: scan.extensions,
+            run_calls: hydro.run_calls,
+            run_def_names: hydro.run_def_names,
+            run_def_offsets: hydro.run_def_offsets,
         });
         // The key is not registered in `loaded`: a session deliberately
         // compiles every fragment as a new unit, even when it reuses a
@@ -938,7 +1218,7 @@ impl ModuleLoader {
             }
         };
         let file = display.to_string_lossy().into_owned();
-        let (module, templates) = match parse_module(&source, &file) {
+        let (module, templates, hydro) = match self.parse_and_prepare(&source, &file, &display) {
             Ok(parsed) => parsed,
             Err(mut diagnostics) => {
                 self.diags.append(&mut diagnostics);
@@ -994,6 +1274,9 @@ impl ModuleLoader {
             conditional_members: scan.conditional_members,
             star_imports: scan.star_imports,
             extensions: scan.extensions,
+            run_calls: hydro.run_calls,
+            run_def_names: hydro.run_def_names,
+            run_def_offsets: hydro.run_def_offsets,
         });
         self.loaded.insert(key, index);
         self.by_name.insert(name, index);
@@ -5380,6 +5663,8 @@ fn lower_modules(
         let mut lowerer = Lowerer::new(&unit.source, &unit.display, &mut infer);
         lowerer.set_strict_checks(entry_checks);
         lowerer.set_templates(&unit.templates);
+        lowerer.set_run_calls(unit.run_calls.clone());
+        lowerer.set_run_def_offsets(unit.run_def_offsets.clone());
         lowerer.set_fid_base(base);
         // Imported units may be read by name from their global table while
         // they are still initializing, so they mirror every module-level
@@ -10471,10 +10756,7 @@ def __getattr__(name):
             "composables/greeting.py",
             "def greeting(name: str) -> str:\n    return 'Hi ' + name\n",
         );
-        let main = dir.write(
-            "executors/main.py",
-            "from composables.greeting import greeting\n\nprint(greeting('Hydro'))\n",
-        );
+        let main = dir.write("executors/main.py", "print(run greeting('Hydro'))\n");
         // `check_file_resolved` reads hydro.toml; the explicit options entry
         // point is exercised below. Neither calls `check_file` (default mode).
         let options = hydro_options();
