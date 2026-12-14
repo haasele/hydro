@@ -1,9 +1,52 @@
 use std::os::raw::c_uchar;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use num_traits::ToPrimitive;
 
 use crate::gc::roots;
 use crate::{builtins, container, exc, fiber, format, heap, iter, methods, modules, ops, value};
+
+// Codegen data symbols
+
+/// Exported Latin-1 one-character string cache read directly by generated
+/// string-indexing fast paths (see `value::HYDRO_CHAR_CACHE`).
+#[doc(hidden)]
+pub use crate::value::HYDRO_CHAR_CACHE;
+
+/// Non-zero while any thread has a `sys.settrace` callback installed.
+///
+/// Generated code checks this inline before emitting a `line` event through
+/// [`hydro_set_line`]; with tracing off, pure fast-path statements do not pay
+/// a runtime call. The runtime still updates source lines lazily before calls
+/// that can raise or observe `f_lineno`.
+#[no_mangle]
+pub static HYDRO_TRACE_LINE_ACTIVE: AtomicU64 = AtomicU64::new(0);
+
+/// Returns whether any thread has a line trace active (used by tests/diagnostics).
+pub(crate) fn trace_line_active() -> bool {
+    HYDRO_TRACE_LINE_ACTIVE.load(Ordering::Relaxed) != 0
+}
+
+/// Adjusts the global line-trace-active counter by one install/uninstall.
+pub(crate) fn adjust_trace_line_active(delta: i64) {
+    if delta > 0 {
+        HYDRO_TRACE_LINE_ACTIVE.fetch_add(delta as u64, Ordering::Relaxed);
+    } else if delta < 0 {
+        let mut current = HYDRO_TRACE_LINE_ACTIVE.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_sub((-delta) as u64);
+            match HYDRO_TRACE_LINE_ACTIVE.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
 
 // Constants (tagged representation, see ARCHITECTURE §3.1)
 

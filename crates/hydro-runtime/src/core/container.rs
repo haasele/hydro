@@ -1594,6 +1594,26 @@ pub(crate) fn dict_set(dict: i64, key: i64, new_value: i64) -> i64 {
 
 /// `object[index]` for lists, strings, tuples, dicts, bytes-likes and views.
 pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
+    // A native container subclass instance (`class L(list)`, `class S(str)`)
+    // may override `__getitem__`; the Python-level protocol takes precedence
+    // over the inherited native payload before the fast paths below.
+    if value::as_instance(obj).is_some() {
+        if let Some(item) = crate::modules::codecs::codecinfo_subscript(obj, index) {
+            return item;
+        }
+        let entry = value::as_instance(obj)
+            .and_then(|state| value::class_lookup(state.class, "__getitem__"));
+        if matches!(entry, Some(value::ClassEntry::Method(_, _))) {
+            let args = [index];
+            return crate::core::methods::call(
+                obj,
+                b"__getitem__".as_ptr(),
+                11,
+                args.len(),
+                args.as_ptr(),
+            );
+        }
+    }
     // Fast path for the hot `sequence[int]` shape: an immediate integer index
     // resolves lists, strings and tuples directly, without walking the
     // slice/`re.Match`/bytearray/memoryview chain that the fully generic
@@ -1924,6 +1944,20 @@ fn metaclass_subscript(class: i64, index: i64) -> Option<i64> {
 /// `object[index] = value` for lists, dicts, bytearrays and writable views.
 /// Always returns `None`; errors are reported through the pending exception.
 pub(crate) fn subscript_set(obj: i64, index: i64, new_value: i64) -> i64 {
+    if value::as_instance(obj).is_some() {
+        let entry = value::as_instance(obj)
+            .and_then(|state| value::class_lookup(state.class, "__setitem__"));
+        if matches!(entry, Some(value::ClassEntry::Method(_, _))) {
+            let args = [index, new_value];
+            return crate::core::methods::call(
+                obj,
+                b"__setitem__".as_ptr(),
+                11,
+                args.len(),
+                args.as_ptr(),
+            );
+        }
+    }
     // A real `slice` object on a builtin mutable sequence is a slice
     // assignment (`xs[i:j] = values`); user classes receive the slice object
     // through their own `__setitem__` (handled inside [`slice_set`]).
@@ -2024,6 +2058,9 @@ pub(crate) fn subscript_set(obj: i64, index: i64, new_value: i64) -> i64 {
         };
     }
     if value::as_list(obj).is_some() {
+        if value::as_bigint(index).is_some() {
+            return exc::raise_with_message(INDEX_ERROR, "list assignment index out of range");
+        }
         // Resolve `__index__` before taking the graph lock: user code may
         // allocate or collect.
         let Some(raw) = index_or_none(index) else {

@@ -15,7 +15,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_module::{FuncId, Linkage, Module};
+use cranelift_module::{DataId, FuncId, Linkage, Module};
 use hydro_ir::{
     BinOp, BoolOp, Builtin, Callee, CompClause, CompTarget, Const, DeleteTarget, ExcKind, Expr,
     ExprKind, Function, FunctionId, Handler, LocalId, LocalInfo, Param, ParamKind, Program, Stmt,
@@ -47,6 +47,20 @@ const INT_TAG_SHIFT: i64 = 3;
 /// keep them clear and the special immediates use `0b001`.
 const TAG_MASK: i64 = 0b111;
 const TAG_INT: i64 = 0b000;
+const TAG_HEAP: i64 = 0b010;
+
+/// Heap object kinds and cached fast-view offsets, mirroring
+/// `hydro_runtime::value::HydroObj` (kept in sync by compile-time asserts in
+/// the runtime). Generated fast paths load these directly after guarding the
+/// dynamic kind; every fallback takes the unchanged runtime entry point.
+const KIND_STR: u32 = 0;
+const KIND_LIST: u32 = 3;
+const OBJ_KIND_OFFSET: i32 = 0;
+const OBJ_FAST_FLAGS_OFFSET: i32 = 6;
+const OBJ_FAST_PTR_OFFSET: i32 = 16;
+const OBJ_FAST_LEN_OFFSET: i32 = 24;
+const OBJ_FAST_AUX_OFFSET: i32 = 32;
+const FAST_FLAG_ASCII: i64 = 1;
 
 /// Payload bounds of a tagged immediate, mirroring `value::MIN_INT` and
 /// `value::MAX_INT` in `hydro-runtime` (`i64::MIN >> 3` and `i64::MAX >> 3`, i.e.
@@ -54,6 +68,11 @@ const TAG_INT: i64 = 0b000;
 /// must go through `hydro_binop`, which returns a heap `BigInt` instead.
 const TAGGED_INT_MIN: i64 = i64::MIN >> INT_TAG_SHIFT;
 const TAGGED_INT_MAX: i64 = i64::MAX >> INT_TAG_SHIFT;
+/// `-TAGGED_INT_MIN`: shifts a payload into an unsigned range where one
+/// unsigned compare checks both tagged-result bounds.
+const TAGGED_INT_OFFSET: i64 = -TAGGED_INT_MIN;
+/// `TAGGED_INT_MAX - TAGGED_INT_MIN`.
+const TAGGED_INT_SPAN: i64 = TAGGED_INT_MAX - TAGGED_INT_MIN;
 
 /// Build the native target ISA with the flags appropriate for the backend.
 ///
@@ -141,8 +160,19 @@ fn declare_runtime<M: Module>(
         .map_err(|e| module_error(&format!("cannot declare runtime symbol {name}"), e))
 }
 
+/// Declares an immutable imported data symbol (a runtime static read by
+/// generated fast paths).
+fn declare_data_symbol<M: Module>(module: &mut M, name: &str) -> Result<DataId, CodegenError> {
+    module
+        .declare_data(name, Linkage::Import, false, false)
+        .map_err(|e| module_error(&format!("cannot declare runtime data symbol {name}"), e))
+}
+
 /// Declared runtime entry points used by the generated code.
 struct Runtime {
+    /// Exported data symbols read directly by generated fast paths.
+    char_cache: DataId,
+    trace_line_active: DataId,
     str_new: FuncId,
     /// Internal string accumulator (`StrBuilderNew/Append/Finish`).
     str_builder_new: FuncId,
@@ -352,7 +382,11 @@ impl Runtime {
         let ptr = module.target_config().pointer_type();
         let i64t = types::I64;
         let i32t = types::I32;
+        let char_cache = declare_data_symbol(module, "HYDRO_CHAR_CACHE")?;
+        let trace_line_active = declare_data_symbol(module, "HYDRO_TRACE_LINE_ACTIVE")?;
         Ok(Runtime {
+            char_cache,
+            trace_line_active,
             str_new: declare_runtime(module, "hydro_str_new", &[ptr, ptr], Some(i64t))?,
             // String accumulator for a proved `s += ...` loop: build (seed,
             // value) -> builder, append (builder, value) -> builder, finish
@@ -2189,6 +2223,360 @@ fn count_stmt(stmt: &Stmt) -> usize {
     }
 }
 
+/// Collects a comprehension target's local bindings (conservatively marking
+/// them assigned for fast-loop view analysis).
+fn collect_comp_target_locals(
+    target: &CompTarget,
+    assigned: &mut std::collections::HashSet<LocalId>,
+) {
+    match target {
+        CompTarget::Name(id) => {
+            assigned.insert(*id);
+        }
+        CompTarget::Unpack(targets) => {
+            for target in targets {
+                collect_unpack_target_locals(target, assigned);
+            }
+        }
+    }
+}
+
+fn collect_unpack_target_locals(
+    target: &UnpackTarget,
+    assigned: &mut std::collections::HashSet<LocalId>,
+) {
+    match target {
+        UnpackTarget::Name(id) | UnpackTarget::Cell(id) => {
+            assigned.insert(*id);
+        }
+        UnpackTarget::Global { .. } => {}
+        UnpackTarget::Attr { .. } => { /* receiver expression is scanned by the caller */ }
+        UnpackTarget::Subscript { .. } => {}
+        UnpackTarget::Nested(targets) => {
+            for target in targets {
+                collect_unpack_target_locals(target, assigned);
+            }
+        }
+        UnpackTarget::Star(inner) => collect_unpack_target_locals(inner, assigned),
+    }
+}
+
+/// Walks one expression for fast-loop analysis: records referenced locals,
+/// locals assigned through `:=`/comprehension targets, and local receivers
+/// that are subscripted (candidates for a hoisted loop view).
+fn scan_fast_expr(
+    expr: &Expr,
+    used: &mut std::collections::HashSet<LocalId>,
+    assigned: &mut std::collections::HashSet<LocalId>,
+    subscript_locals: &mut std::collections::HashSet<LocalId>,
+) {
+    match &expr.kind {
+        ExprKind::Const(_)
+        | ExprKind::CellGet(_)
+        | ExprKind::FunctionRef(_)
+        | ExprKind::BuiltinRef(_)
+        | ExprKind::ExceptionClass(_)
+        | ExprKind::ModuleRef { .. }
+        | ExprKind::ExtensionModuleRef { .. }
+        | ExprKind::DeferredImport { .. }
+        | ExprKind::ModuleAttr { .. }
+        | ExprKind::GlobalGet { .. }
+        | ExprKind::ExtensionAttr { .. } => {}
+        ExprKind::Local(id) => {
+            used.insert(*id);
+        }
+        ExprKind::CellSet { target, value } => {
+            assigned.insert(*target);
+            scan_fast_expr(value, used, assigned, subscript_locals);
+        }
+        ExprKind::NamedExpr { target, value } => {
+            assigned.insert(*target);
+            scan_fast_expr(value, used, assigned, subscript_locals);
+        }
+        ExprKind::GlobalSet { value, .. } => {
+            scan_fast_expr(value, used, assigned, subscript_locals);
+        }
+        ExprKind::StrBuilderNew { init } => scan_fast_expr(init, used, assigned, subscript_locals),
+        ExprKind::StrBuilderAppend { builder, value } => {
+            scan_fast_expr(builder, used, assigned, subscript_locals);
+            scan_fast_expr(value, used, assigned, subscript_locals);
+        }
+        ExprKind::StrBuilderFinish { builder } => {
+            scan_fast_expr(builder, used, assigned, subscript_locals)
+        }
+        ExprKind::Bin { lhs, rhs, .. } | ExprKind::BoolOp { lhs, rhs, .. } => {
+            scan_fast_expr(lhs, used, assigned, subscript_locals);
+            scan_fast_expr(rhs, used, assigned, subscript_locals);
+        }
+        ExprKind::Un { operand, .. } => scan_fast_expr(operand, used, assigned, subscript_locals),
+        ExprKind::IfExp { test, then, orelse } => {
+            scan_fast_expr(test, used, assigned, subscript_locals);
+            scan_fast_expr(then, used, assigned, subscript_locals);
+            scan_fast_expr(orelse, used, assigned, subscript_locals);
+        }
+        ExprKind::List(items) | ExprKind::Tuple(items) | ExprKind::Set(items) => {
+            for item in items {
+                scan_fast_expr(item, used, assigned, subscript_locals);
+            }
+        }
+        ExprKind::Dict(pairs) => {
+            for (key, value) in pairs {
+                scan_fast_expr(key, used, assigned, subscript_locals);
+                scan_fast_expr(value, used, assigned, subscript_locals);
+            }
+        }
+        ExprKind::Subscript { object, index } => {
+            if let ExprKind::Local(id) = &object.kind {
+                used.insert(*id);
+                subscript_locals.insert(*id);
+            } else {
+                scan_fast_expr(object, used, assigned, subscript_locals);
+            }
+            scan_fast_expr(index, used, assigned, subscript_locals);
+        }
+        ExprKind::Slice {
+            object,
+            start,
+            stop,
+            step,
+        } => {
+            scan_fast_expr(object, used, assigned, subscript_locals);
+            for bound in [start, stop, step].into_iter().flatten() {
+                scan_fast_expr(bound, used, assigned, subscript_locals);
+            }
+        }
+        ExprKind::ModuleCall { args, keywords, .. } => {
+            for arg in args {
+                scan_fast_expr(arg, used, assigned, subscript_locals);
+            }
+            for (_, value) in keywords {
+                scan_fast_expr(value, used, assigned, subscript_locals);
+            }
+        }
+        ExprKind::GetAttr { object, .. } => {
+            scan_fast_expr(object, used, assigned, subscript_locals)
+        }
+        ExprKind::IndirectCall { callee, args, star } => {
+            scan_fast_expr(callee, used, assigned, subscript_locals);
+            for arg in args {
+                scan_fast_expr(arg, used, assigned, subscript_locals);
+            }
+            if let Some(star) = star {
+                scan_fast_expr(star, used, assigned, subscript_locals);
+            }
+        }
+        ExprKind::ListComp { element, clauses } => {
+            scan_fast_comp(element, None, clauses, used, assigned, subscript_locals);
+        }
+        ExprKind::SetComp { element, clauses } => {
+            scan_fast_comp(element, None, clauses, used, assigned, subscript_locals);
+        }
+        ExprKind::DictComp {
+            key,
+            value,
+            clauses,
+        } => {
+            scan_fast_comp(key, Some(value), clauses, used, assigned, subscript_locals);
+        }
+        ExprKind::MethodCall {
+            object,
+            args,
+            star,
+            keywords,
+            double_star,
+            ..
+        } => {
+            scan_fast_expr(object, used, assigned, subscript_locals);
+            for arg in args {
+                scan_fast_expr(arg, used, assigned, subscript_locals);
+            }
+            if let Some(star) = star {
+                scan_fast_expr(star, used, assigned, subscript_locals);
+            }
+            for (_, value) in keywords {
+                scan_fast_expr(value, used, assigned, subscript_locals);
+            }
+            if let Some(double) = double_star {
+                scan_fast_expr(double, used, assigned, subscript_locals);
+            }
+        }
+        ExprKind::Call { args, .. } => {
+            for arg in args {
+                scan_fast_expr(arg, used, assigned, subscript_locals);
+            }
+        }
+        ExprKind::CallKw {
+            callee,
+            args,
+            keywords,
+        } => {
+            scan_fast_expr(callee, used, assigned, subscript_locals);
+            for arg in args {
+                scan_fast_expr(arg, used, assigned, subscript_locals);
+            }
+            for (_, value) in keywords {
+                scan_fast_expr(value, used, assigned, subscript_locals);
+            }
+        }
+        ExprKind::CallFull {
+            callee,
+            args,
+            star,
+            keywords,
+            double_star,
+        } => {
+            scan_fast_expr(callee, used, assigned, subscript_locals);
+            for arg in args {
+                scan_fast_expr(arg, used, assigned, subscript_locals);
+            }
+            if let Some(star) = star {
+                scan_fast_expr(star, used, assigned, subscript_locals);
+            }
+            for (_, value) in keywords {
+                scan_fast_expr(value, used, assigned, subscript_locals);
+            }
+            if let Some(double) = double_star {
+                scan_fast_expr(double, used, assigned, subscript_locals);
+            }
+        }
+        ExprKind::ClassCall {
+            class,
+            args,
+            dynamic_kwargs,
+            ..
+        } => {
+            scan_fast_expr(class, used, assigned, subscript_locals);
+            for arg in args {
+                scan_fast_expr(arg, used, assigned, subscript_locals);
+            }
+            if let Some(double) = dynamic_kwargs {
+                scan_fast_expr(double, used, assigned, subscript_locals);
+            }
+        }
+        ExprKind::DeferredCall { callee, args } => {
+            if let Some(callee) = callee {
+                scan_fast_expr(callee, used, assigned, subscript_locals);
+            }
+            for arg in args {
+                scan_fast_expr(arg, used, assigned, subscript_locals);
+            }
+        }
+        ExprKind::Await { value } | ExprKind::YieldFrom { value } => {
+            scan_fast_expr(value, used, assigned, subscript_locals)
+        }
+        ExprKind::Yield { value } => {
+            if let Some(value) = value {
+                scan_fast_expr(value, used, assigned, subscript_locals);
+            }
+        }
+        ExprKind::Template { interpolations, .. } => {
+            for interpolation in interpolations {
+                scan_fast_expr(&interpolation.value, used, assigned, subscript_locals);
+                if let Some(spec) = &interpolation.format_spec {
+                    scan_fast_expr(spec, used, assigned, subscript_locals);
+                }
+            }
+        }
+    }
+}
+
+fn scan_fast_comp(
+    element: &Expr,
+    second: Option<&Expr>,
+    clauses: &[CompClause],
+    used: &mut std::collections::HashSet<LocalId>,
+    assigned: &mut std::collections::HashSet<LocalId>,
+    subscript_locals: &mut std::collections::HashSet<LocalId>,
+) {
+    scan_fast_expr(element, used, assigned, subscript_locals);
+    if let Some(second) = second {
+        scan_fast_expr(second, used, assigned, subscript_locals);
+    }
+    for clause in clauses {
+        collect_comp_target_locals(&clause.target, assigned);
+        scan_fast_expr(&clause.iterable, used, assigned, subscript_locals);
+        for condition in &clause.conditions {
+            scan_fast_expr(condition, used, assigned, subscript_locals);
+        }
+    }
+}
+
+/// True when every statement in a loop body is one of the straight-line /
+/// single-`if` shapes whose exits never bypass the loop-exit root flush.
+fn simple_fast_loop_body(body: &[Stmt]) -> bool {
+    body.iter().all(|stmt| match &stmt.kind {
+        StmtKind::Expr(_)
+        | StmtKind::Assign { .. }
+        | StmtKind::AugAssign { .. }
+        | StmtKind::SetSubscript { .. }
+        | StmtKind::Pass
+        | StmtKind::Assert { .. } => true,
+        StmtKind::If {
+            then_body,
+            else_body,
+            ..
+        } => simple_fast_loop_body(then_body) && simple_fast_loop_body(else_body),
+        _ => false,
+    })
+}
+
+fn scan_fast_loop_body(
+    body: &[Stmt],
+    used: &mut std::collections::HashSet<LocalId>,
+    assigned: &mut std::collections::HashSet<LocalId>,
+    subscript_locals: &mut std::collections::HashSet<LocalId>,
+) -> bool {
+    let mut ok = true;
+    for stmt in body {
+        match &stmt.kind {
+            StmtKind::Expr(expr) => {
+                scan_fast_expr(expr, used, assigned, subscript_locals);
+            }
+            StmtKind::Assign { target, value } => {
+                assigned.insert(*target);
+                scan_fast_expr(value, used, assigned, subscript_locals);
+            }
+            StmtKind::AugAssign { target, value, .. } => {
+                assigned.insert(*target);
+                used.insert(*target);
+                scan_fast_expr(value, used, assigned, subscript_locals);
+            }
+            StmtKind::SetSubscript {
+                object,
+                index,
+                value,
+            } => {
+                if let ExprKind::Local(id) = &object.kind {
+                    used.insert(*id);
+                    subscript_locals.insert(*id);
+                } else {
+                    scan_fast_expr(object, used, assigned, subscript_locals);
+                }
+                scan_fast_expr(index, used, assigned, subscript_locals);
+                scan_fast_expr(value, used, assigned, subscript_locals);
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                scan_fast_expr(cond, used, assigned, subscript_locals);
+                ok &= scan_fast_loop_body(then_body, used, assigned, subscript_locals);
+                ok &= scan_fast_loop_body(else_body, used, assigned, subscript_locals);
+            }
+            StmtKind::Assert { test, msg } => {
+                scan_fast_expr(test, used, assigned, subscript_locals);
+                if let Some(msg) = msg {
+                    scan_fast_expr(msg, used, assigned, subscript_locals);
+                }
+            }
+            StmtKind::Pass => {}
+            _ => ok = false,
+        }
+    }
+    ok
+}
+
 fn count_body(body: &[Stmt]) -> usize {
     body.iter().map(count_stmt).sum()
 }
@@ -2275,6 +2663,83 @@ fn root_layout(function: &Function, program: &Program) -> (usize, usize, usize) 
     (capacity, temp_roots, scratch_roots)
 }
 
+/// Hoisted, loop-invariant view of a local's heap object used by the fast
+/// loop body. `obj_ptr` is the untagged object pointer; `list_ok`/`str_ok`
+/// guard the exact list / ASCII-str shapes; `str_ptr`/`str_len` cache the
+/// immutable string data (lists reload `fast_ptr`/`fast_len` from the header
+/// on every access so mutations inside the body stay visible).
+#[derive(Clone, Copy)]
+struct FastView {
+    obj_ptr: Variable,
+    list_ok: Variable,
+    str_ok: Variable,
+    str_ptr: Variable,
+    str_len: Variable,
+}
+
+/// Expected heap shape of an object local referenced by a hot loop kernel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KernelViewKind {
+    List,
+    Str,
+}
+
+#[derive(Clone, Copy)]
+struct KernelViewPlan {
+    kind: KernelViewKind,
+    /// Smallest index offset added to the loop variable (`j - 1` is `-1`).
+    min_offset: i64,
+    /// Largest index offset added to the loop variable.
+    max_offset: i64,
+    /// The local is compared as a one-character ASCII string.
+    one_char: bool,
+}
+
+struct KernelPlan {
+    views: HashMap<LocalId, KernelViewPlan>,
+    assigned: Vec<LocalId>,
+}
+
+/// True when a kernel-supported expression reads local `id`. Unsupported
+/// shapes answer conservatively `true` so callers bail out of planning.
+fn kernel_expr_reads_local(expr: &Expr, id: LocalId) -> bool {
+    match &expr.kind {
+        ExprKind::Local(local) => *local == id,
+        ExprKind::Const(_) => false,
+        ExprKind::Bin { lhs, rhs, .. } => {
+            kernel_expr_reads_local(lhs, id) || kernel_expr_reads_local(rhs, id)
+        }
+        ExprKind::IfExp { test, then, orelse } => {
+            kernel_expr_reads_local(test, id)
+                || kernel_expr_reads_local(then, id)
+                || kernel_expr_reads_local(orelse, id)
+        }
+        ExprKind::Subscript { object, index } => {
+            kernel_expr_reads_local(object, id) || kernel_expr_reads_local(index, id)
+        }
+        ExprKind::Call { args, .. } => args.iter().any(|arg| kernel_expr_reads_local(arg, id)),
+        _ => true,
+    }
+}
+
+/// Per-loop state for the innermost simple `for range` loop: hoisted object
+/// views plus deferred shadow-root updates. Fast paths do no shadow-frame
+/// stores; locals and pending expression operands are flushed only before a
+/// runtime call, a safepoint poll or loop exit (and scratch slots are cleared
+/// again inside the slow block after the call), so the fast path has the same
+/// GC-root obligations at every collection point with far fewer stores.
+struct FastLoopState {
+    views: HashMap<LocalId, FastView>,
+    dirty_locals: Vec<(usize, Variable)>,
+    dirty_seen: std::collections::HashSet<usize>,
+    pending_scratch: Vec<(usize, Value)>,
+    /// Latest SSA value of a local assigned earlier in this kernel body block
+    /// (straight-line kernel bodies have no statement branches).
+    kernel_values: HashMap<LocalId, Value>,
+    /// Hoisted one-character byte codes for char-compare locals.
+    char_codes: HashMap<LocalId, Variable>,
+}
+
 struct Lower<'a, 'b, M: Module> {
     module: &'a mut M,
     program: &'a Program,
@@ -2298,6 +2763,22 @@ struct Lower<'a, 'b, M: Module> {
     /// Per-function counter for loop safepoint polling. Generated loops call
     /// the runtime only every 64th iteration instead of on every backedge.
     safepoint_counter: Variable,
+    /// Address of the exported Latin-1 character cache, loaded once per
+    /// function entry for inline `str[int]`.
+    char_cache_var: Variable,
+    /// Address of the global line-trace-active flag, loaded once per function
+    /// entry so statements only call `hydro_set_line` when tracing is on.
+    trace_flag_var: Variable,
+    /// Data symbol addresses materialised inside this function.
+    data_values: HashMap<DataId, ir::GlobalValue>,
+    /// Active fast-loop state (innermost simple range loop), if any.
+    fast_loop: Option<FastLoopState>,
+    /// Re-entrancy guard for flushing fast-loop roots around one runtime call.
+    fast_in_call: bool,
+    /// Fused-kernel bailout target and the variable carrying the tagged loop
+    /// value the generic tail loop must resume from.
+    kernel_fallback_var: Option<Variable>,
+    kernel_fallback_block: Option<Block>,
     exc_target: ExcTarget,
     /// Exception object handled by the enclosing `except` arm, for bare `raise`.
     current_exc: Option<Variable>,
@@ -2315,6 +2796,9 @@ struct Lower<'a, 'b, M: Module> {
     /// static statement repeatedly; comparing against this cache avoids a
     /// TLS/runtime call per iteration.
     line_cache: Variable,
+    /// Source line of the statement currently being lowered; used to publish
+    /// the line lazily before runtime calls that can raise or observe it.
+    current_line: u32,
     /// Number of tagged shadow slots (`root_slot` size / 8).
     root_capacity: usize,
     /// Highest number of temporary slots any single statement reserved.
@@ -2386,7 +2870,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let handler_base = Variable::from_u32(locals as u32 + 2);
         let line_cache = Variable::from_u32(locals as u32 + 3);
         let root_token = Variable::from_u32(locals as u32 + 4);
-        let temp_var_base = locals as u32 + 5;
+        let char_cache_var = Variable::from_u32(locals as u32 + 5);
+        let trace_flag_var = Variable::from_u32(locals as u32 + 6);
+        let temp_var_base = locals as u32 + 7;
 
         let (capacity, temp_roots, scratch_roots) = layout;
         let capacity = capacity.max(1);
@@ -2425,6 +2911,13 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             epilogue: None,
             ret_var,
             safepoint_counter,
+            char_cache_var,
+            trace_flag_var,
+            data_values: HashMap::new(),
+            fast_loop: None,
+            fast_in_call: false,
+            kernel_fallback_var: None,
+            kernel_fallback_block: None,
             exc_target: ExcTarget::Function,
             current_exc: None,
             handler_base,
@@ -2432,6 +2925,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             root_slot,
             root_token,
             line_cache,
+            current_line: 0,
             root_capacity: capacity,
             temp_peak: 0,
             declared_temps: 0,
@@ -2487,6 +2981,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.builder.declare_var(self.ret_var, types::I64);
         self.builder.declare_var(self.safepoint_counter, types::I64);
         self.builder.declare_var(self.line_cache, types::I64);
+        self.builder.declare_var(self.char_cache_var, self.ptr_ty);
+        self.builder.declare_var(self.trace_flag_var, self.ptr_ty);
         for index in 0..self.locals.len() {
             self.builder
                 .declare_var(Variable::from_u32(index as u32), types::I64);
@@ -2502,6 +2998,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let zero = self.builder.ins().iconst(types::I64, 0);
         self.builder.def_var(self.safepoint_counter, zero);
         self.builder.def_var(self.line_cache, zero);
+        let char_cache = self.data_addr(self.runtime.char_cache);
+        self.builder.def_var(self.char_cache_var, char_cache);
+        let trace_flag = self.data_addr(self.runtime.trace_line_active);
+        self.builder.def_var(self.trace_flag_var, trace_flag);
         // Handler contexts of enclosing callers stay on the runtime stack;
         // leaving this function unwinds only to this baseline. Functions
         // without a `try` cannot push a handler, so they skip both runtime
@@ -2550,6 +3050,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // ending a frame may materialise a locals snapshot, and the values it
         // copies must stay rooted during that allocation. The shadow frame is
         // unregistered afterwards, before the epilogue returns.
+        self.sync_line()?;
         let id = self.runtime.frame_leave;
         self.call_void(id, &[]);
         let token = self.builder.use_var(self.root_token);
@@ -2650,6 +3151,24 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         Ok(var)
     }
 
+    /// Allocates a Cranelift variable that is deliberately not mirrored into
+    /// the precise shadow frame. Used for untagged loop scaffolding (payload
+    /// counters, stop bounds, mode flags) that never holds a heap pointer.
+    fn scratch_variable(&mut self, _ty: ir::Type) -> Variable {
+        let var = Variable::from_u32(self.next_temp);
+        self.next_temp += 1;
+        let ordinal = (var.as_u32() - self.temp_var_base) as usize;
+        self.temp_peak = self.temp_peak.max(ordinal + 1);
+        if ordinal >= self.declared_temps as usize {
+            self.declared_temps = ordinal as u32 + 1;
+            // Temporary ids are reused by later statements, so every scratch
+            // variable uses the universal I64 declaration; booleans are kept
+            // as 0/1 I64 words and materialised as I8 only for branches.
+            self.builder.declare_var(var, types::I64);
+        }
+        var
+    }
+
     /// Map a Cranelift variable to its shadow-frame slot, if it carries a
     /// tagged value. Control variables (`safepoint_counter`, `handler_base`,
     /// the frame token and cleanup actions) have no root slot.
@@ -2666,6 +3185,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     }
 
     /// Define a tagged variable and mirror the value into its shadow slot.
+    ///
+    /// Inside a fast loop, function-local slots are deferred: the value stays
+    /// in the Cranelift variable and is published to the shadow frame before
+    /// the next runtime call/safepoint (or at loop exit). Temporaries keep the
+    /// eager path.
     fn define_var(&mut self, var: Variable, value: Value) -> Result<(), CodegenError> {
         let index = var.as_u32() as usize;
         if index < self.locals.len() {
@@ -2676,7 +3200,61 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             if index >= self.temp_root_base {
                 self.ensure_frame_wide();
             }
+            let is_local = (var.as_u32() as usize) < self.locals.len();
+            if is_local {
+                if let Some(state) = self.fast_loop.as_mut() {
+                    if state.dirty_seen.insert(index) {
+                        state.dirty_locals.push((index, var));
+                    }
+                    return Ok(());
+                }
+            }
             self.write_root(index, value)?;
+        }
+        Ok(())
+    }
+
+    /// Publishes every deferred fast-loop local and pending scratch operand
+    /// into the precise shadow frame before a call that may collect.
+    fn fast_flush_roots(&mut self) -> Result<(), CodegenError> {
+        if self.terminated {
+            return Ok(());
+        }
+        let (locals, pending) = match self.fast_loop.as_ref() {
+            Some(state) => (state.dirty_locals.clone(), state.pending_scratch.clone()),
+            None => return Ok(()),
+        };
+        let mut writes = Vec::with_capacity(locals.len() + pending.len());
+        for (index, var) in locals {
+            let value = self.builder.use_var(var);
+            writes.push((index, value));
+        }
+        writes.extend(pending);
+        for (index, value) in writes {
+            self.write_root(index, value)?;
+        }
+        Ok(())
+    }
+
+    /// Clears scratch slots written by the last fast-loop runtime call.
+    fn fast_clear_pending_roots(&mut self) -> Result<(), CodegenError> {
+        if self.terminated {
+            return Ok(());
+        }
+        let indices: Vec<usize> = match self.fast_loop.as_ref() {
+            Some(state) => state
+                .pending_scratch
+                .iter()
+                .map(|(index, _)| *index)
+                .collect(),
+            None => return Ok(()),
+        };
+        if indices.is_empty() {
+            return Ok(());
+        }
+        let none = self.none();
+        for index in indices {
+            self.write_root(index, none)?;
         }
         Ok(())
     }
@@ -2787,6 +3365,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     fn scratch_push(&mut self, value: Value) -> Result<usize, CodegenError> {
         let index = self.scratch_reserve(1)?;
         self.ensure_frame_wide();
+        if let Some(state) = self.fast_loop.as_mut() {
+            state.pending_scratch.push((index, value));
+            return Ok(index);
+        }
         self.write_root(index, value)?;
         Ok(index)
     }
@@ -2799,6 +3381,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 "internal error: unbalanced GC scratch release in function {}",
                 self.name
             )));
+        }
+        if let Some(state) = self.fast_loop.as_mut() {
+            state.pending_scratch.retain(|(index, _)| *index < mark);
+            self.scratch_next = mark - self.scratch_base;
+            return Ok(());
         }
         if !self.terminated {
             let none = self.none();
@@ -2844,18 +3431,545 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     }
 
     fn call_rt(&mut self, id: FuncId, args: &[Value]) -> Result<Value, CodegenError> {
+        let fast = self.fast_loop.is_some() && !self.fast_in_call;
+        if fast {
+            self.fast_in_call = true;
+            self.fast_flush_roots()?;
+        }
+        // Publish the current statement line before any runtime helper that
+        // may raise or expose `f_lineno`. Fast paths emit no calls at all, so
+        // this cost is confined to real runtime entry points and slow paths.
+        self.sync_line()?;
         let reference = self.func_ref(id);
         let inst = self.builder.ins().call(reference, args);
-        self.builder
+        let result = self
+            .builder
             .inst_results(inst)
             .first()
             .copied()
-            .ok_or_else(|| CodegenError::new("internal error: runtime call returned no value"))
+            .ok_or_else(|| CodegenError::new("internal error: runtime call returned no value"));
+        if fast {
+            self.fast_clear_pending_roots()?;
+            self.fast_in_call = false;
+        }
+        result
     }
 
     fn call_void(&mut self, id: FuncId, args: &[Value]) {
+        let fast = self.fast_loop.is_some() && !self.fast_in_call;
+        if fast {
+            self.fast_in_call = true;
+            if self.fast_flush_roots().is_err() {
+                self.fast_in_call = false;
+                return;
+            }
+        }
         let reference = self.func_ref(id);
         self.builder.ins().call(reference, args);
+        if fast {
+            let _ = self.fast_clear_pending_roots();
+            self.fast_in_call = false;
+        }
+    }
+
+    /// Materialises the address of an imported data symbol inside the current
+    /// function (cached per symbol so repeated loads share one GlobalValue).
+    fn data_addr(&mut self, id: DataId) -> Value {
+        let gv = if let Some(existing) = self.data_values.get(&id) {
+            *existing
+        } else {
+            let gv = self
+                .module
+                .declare_data_in_func(id, &mut *self.builder.func);
+            self.data_values.insert(id, gv);
+            gv
+        };
+        self.builder.ins().symbol_value(self.ptr_ty, gv)
+    }
+
+    /// Condition: `value` carries the heap tag (`0b010`).
+    fn is_heap_value(&mut self, value: Value) -> Value {
+        let tag = self.builder.ins().band_imm(value, TAG_MASK);
+        self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_HEAP)
+    }
+
+    /// Loads a pointer-sized word from `base + offset`.
+    fn load_word(&mut self, base: Value, offset: i32) -> Value {
+        self.builder
+            .ins()
+            .load(types::I64, MemFlags::new(), base, offset)
+    }
+
+    /// Loads a 32-bit kind word from `base + offset`.
+    fn load_kind(&mut self, base: Value, offset: i32) -> Value {
+        self.builder
+            .ins()
+            .load(types::I32, MemFlags::new(), base, offset)
+    }
+
+    /// Loads an unsigned byte from `base + offset`, widened to I64.
+    fn load_byte_u64(&mut self, base: Value, offset: i32) -> Value {
+        let byte = self
+            .builder
+            .ins()
+            .load(types::I8, MemFlags::new(), base, offset);
+        self.builder.ins().uextend(types::I64, byte)
+    }
+
+    /// Normalizes a negative tagged-int payload by `len` and branches to
+    /// `slow` unless the resulting position is in `0..len`.
+    ///
+    /// Returns the normalized position, which dominates `valid` because it is
+    /// computed in the caller's block before the branch.
+    fn guard_index_bounds(
+        &mut self,
+        index: Value,
+        len: Value,
+        slow: Block,
+        valid: Block,
+    ) -> Result<Value, CodegenError> {
+        let raw = self.builder.ins().sshr_imm(index, INT_TAG_SHIFT);
+        let negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, raw, 0);
+        let adjusted = self.builder.ins().iadd(raw, len);
+        let position = self.builder.ins().select(negative, adjusted, raw);
+        let in_bounds = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, position, len);
+        self.builder.ins().brif(in_bounds, valid, &[], slow, &[]);
+        Ok(position)
+    }
+
+    fn fast_view_for(&self, id: LocalId) -> Option<FastView> {
+        self.fast_loop
+            .as_ref()
+            .and_then(|state| state.views.get(&id).copied())
+    }
+
+    /// Emits the loop-preheader guard/cache for a loop-invariant local used as
+    /// a subscript receiver. The resulting `FastView` has `list_ok`/`str_ok`
+    /// flags derived from the object's immutable kind and string ASCII flag;
+    /// strings additionally cache the immutable data pointer/length.
+    fn emit_loop_view(&mut self, id: LocalId) -> Result<FastView, CodegenError> {
+        let local = self.local_var(id)?;
+        let value = self.builder.use_var(local);
+        let obj_ptr = self.scratch_variable(types::I64);
+        let list_ok = self.scratch_variable(types::I8);
+        let str_ok = self.scratch_variable(types::I8);
+        let str_ptr = self.scratch_variable(types::I64);
+        let str_len = self.scratch_variable(types::I64);
+        let zero64 = self.builder.ins().iconst(types::I64, 0);
+        self.builder.def_var(obj_ptr, zero64);
+        self.builder.def_var(str_ptr, zero64);
+        self.builder.def_var(str_len, zero64);
+        self.builder.def_var(list_ok, zero64);
+        self.builder.def_var(str_ok, zero64);
+
+        let heap = self.is_heap_value(value);
+        let check = self.builder.create_block();
+        let after = self.builder.create_block();
+        self.builder.ins().brif(heap, check, &[], after, &[]);
+        self.switch_to(check);
+        let ptr = self.builder.ins().band_imm(value, !TAG_MASK);
+        self.builder.def_var(obj_ptr, ptr);
+        let kind = self.load_kind(ptr, OBJ_KIND_OFFSET);
+        let is_list = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, kind, i64::from(KIND_LIST));
+        let is_list = self.builder.ins().uextend(types::I64, is_list);
+        self.builder.def_var(list_ok, is_list);
+        let is_str = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, kind, i64::from(KIND_STR));
+        let flags = self.load_byte_u64(ptr, OBJ_FAST_FLAGS_OFFSET);
+        let ascii = self.builder.ins().band_imm(flags, FAST_FLAG_ASCII);
+        let is_ascii = self.builder.ins().icmp_imm(IntCC::NotEqual, ascii, 0);
+        let str_ok_value = self.builder.ins().band(is_str, is_ascii);
+        let str_ok_value = self.builder.ins().uextend(types::I64, str_ok_value);
+        self.builder.def_var(str_ok, str_ok_value);
+        let raw_ptr = self.load_word(ptr, OBJ_FAST_PTR_OFFSET);
+        let raw_len = self.load_word(ptr, OBJ_FAST_LEN_OFFSET);
+        self.builder.def_var(str_ptr, raw_ptr);
+        self.builder.def_var(str_len, raw_len);
+        self.jump(after);
+        self.switch_to(after);
+        Ok(FastView {
+            obj_ptr,
+            list_ok,
+            str_ok,
+            str_ptr,
+            str_len,
+        })
+    }
+
+    /// Subscript lowering for a hoisted loop-invariant receiver view. The
+    /// dynamic kind/tag checks are replaced by the preheader flags; list
+    /// data pointer/length still come from the refreshed header so mutations
+    /// inside the loop are respected.
+    fn lower_subscript_view(
+        &mut self,
+        view: FastView,
+        object: Value,
+        index: Value,
+        object_ty: Type,
+    ) -> Result<Value, CodegenError> {
+        let try_list = matches!(object_ty, Type::List | Type::Any);
+        let try_str = matches!(object_ty, Type::Str | Type::Any);
+        let slow_id = match object_ty {
+            Type::List => self.runtime.list_get,
+            Type::Str => self.runtime.str_index,
+            _ => self.runtime.subscript,
+        };
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+        let slow = self.builder.create_block();
+        let list_fast = self.builder.create_block();
+        let str_check = self.builder.create_block();
+        let str_fast = self.builder.create_block();
+
+        let idx_tag = self.builder.ins().band_imm(index, TAG_MASK);
+        let idx_ok = self.builder.ins().icmp_imm(IntCC::Equal, idx_tag, TAG_INT);
+        if try_list && !try_str {
+            let ok = self.builder.use_var(view.list_ok);
+            let ok = self.builder.ins().icmp_imm(IntCC::NotEqual, ok, 0);
+            let guard = self.builder.ins().band(idx_ok, ok);
+            self.builder.ins().brif(guard, list_fast, &[], slow, &[]);
+        } else if try_str && !try_list {
+            let ok = self.builder.use_var(view.str_ok);
+            let ok = self.builder.ins().icmp_imm(IntCC::NotEqual, ok, 0);
+            let guard = self.builder.ins().band(idx_ok, ok);
+            self.builder.ins().brif(guard, str_fast, &[], slow, &[]);
+        } else {
+            let dispatch = self.builder.create_block();
+            self.builder.ins().brif(idx_ok, dispatch, &[], slow, &[]);
+            self.switch_to(dispatch);
+            let list_ok = self.builder.use_var(view.list_ok);
+            let list_ok = self.builder.ins().icmp_imm(IntCC::NotEqual, list_ok, 0);
+            self.builder
+                .ins()
+                .brif(list_ok, list_fast, &[], str_check, &[]);
+            self.switch_to(str_check);
+            let str_ok = self.builder.use_var(view.str_ok);
+            let str_ok = self.builder.ins().icmp_imm(IntCC::NotEqual, str_ok, 0);
+            self.builder.ins().brif(str_ok, str_fast, &[], slow, &[]);
+        }
+
+        if try_list {
+            let load_block = self.builder.create_block();
+            self.switch_to(list_fast);
+            let obj_ptr = self.builder.use_var(view.obj_ptr);
+            let ptr = self.load_word(obj_ptr, OBJ_FAST_PTR_OFFSET);
+            let len = self.load_word(obj_ptr, OBJ_FAST_LEN_OFFSET);
+            let position = self.guard_index_bounds(index, len, slow, load_block)?;
+            self.switch_to(load_block);
+            let offset = self.builder.ins().ishl_imm(position, 3);
+            let addr = self.builder.ins().iadd(ptr, offset);
+            let element = self.load_word(addr, 0);
+            self.builder
+                .ins()
+                .jump(join, &[ir::BlockArg::from(element)]);
+            self.terminated = true;
+        }
+        if try_str {
+            let char_load = self.builder.create_block();
+            let char_cached = self.builder.create_block();
+            self.switch_to(str_fast);
+            let ptr = self.builder.use_var(view.str_ptr);
+            let len = self.builder.use_var(view.str_len);
+            let position = self.guard_index_bounds(index, len, slow, char_load)?;
+            self.switch_to(char_load);
+            let byte_addr = self.builder.ins().iadd(ptr, position);
+            let code = self.load_byte_u64(byte_addr, 0);
+            let cache_addr = self.builder.use_var(self.char_cache_var);
+            let slot_offset = self.builder.ins().ishl_imm(code, 3);
+            let slot_addr = self.builder.ins().iadd(cache_addr, slot_offset);
+            let cached = self.load_word(slot_addr, 0);
+            let hit = self.builder.ins().icmp_imm(IntCC::NotEqual, cached, 0);
+            self.builder.ins().brif(hit, char_cached, &[], slow, &[]);
+            self.switch_to(char_cached);
+            self.builder.ins().jump(join, &[ir::BlockArg::from(cached)]);
+            self.terminated = true;
+        }
+
+        self.switch_to(slow);
+        let result = self.call_rt(slow_id, &[object, index])?;
+        self.emit_exc_check()?;
+        if !self.terminated {
+            self.builder.ins().jump(join, &[ir::BlockArg::from(result)]);
+            self.terminated = true;
+        }
+        self.switch_to(join);
+        self.block_param(join)
+    }
+
+    /// Lowers `object[index]` with inline fast paths for exact `list` and
+    /// ASCII `str` receivers, falling back to the runtime for everything else
+    /// (negative/out-of-range errors, subclasses, big/int-like indexes,
+    /// non-ASCII strings, non-sequence receivers).
+    fn lower_subscript_fast(
+        &mut self,
+        object: Value,
+        index: Value,
+        object_ty: Type,
+        view: Option<FastView>,
+    ) -> Result<Value, CodegenError> {
+        if let Some(view) = view {
+            return self.lower_subscript_view(view, object, index, object_ty);
+        }
+        let try_list = matches!(object_ty, Type::List | Type::Any);
+        let try_str = matches!(object_ty, Type::Str | Type::Any);
+        let slow_id = match object_ty {
+            Type::List => self.runtime.list_get,
+            Type::Str => self.runtime.str_index,
+            _ => self.runtime.subscript,
+        };
+        if !try_list && !try_str {
+            // No useful fast path for this static receiver kind.
+            let result = self.call_rt(slow_id, &[object, index])?;
+            self.emit_exc_check()?;
+            return Ok(result);
+        }
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+        let slow = self.builder.create_block();
+
+        // Common guard: heap receiver and tagged-int index. Heap pointers are
+        // masked only after the heap-tag branch, so a non-pointer value is
+        // never dereferenced.
+        let heap_ok = self.is_heap_value(object);
+        let idx_tag = self.builder.ins().band_imm(index, TAG_MASK);
+        let idx_ok = self.builder.ins().icmp_imm(IntCC::Equal, idx_tag, TAG_INT);
+        let guard = self.builder.ins().band(heap_ok, idx_ok);
+        let dispatch = self.builder.create_block();
+        self.builder.ins().brif(guard, dispatch, &[], slow, &[]);
+
+        // Prepare the fast blocks.
+        let list_fast = if try_list {
+            Some(self.builder.create_block())
+        } else {
+            None
+        };
+        let str_check = if try_str {
+            Some(self.builder.create_block())
+        } else {
+            None
+        };
+        let str_fast = if try_str {
+            Some(self.builder.create_block())
+        } else {
+            None
+        };
+
+        self.switch_to(dispatch);
+        let object_ptr = self.builder.ins().band_imm(object, !TAG_MASK);
+        let kind = self.load_kind(object_ptr, OBJ_KIND_OFFSET);
+        if let Some(list_fast) = list_fast {
+            let is_list = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::Equal, kind, i64::from(KIND_LIST));
+            let next = if try_str { str_check.unwrap() } else { slow };
+            self.builder.ins().brif(is_list, list_fast, &[], next, &[]);
+        } else if let Some(str_check) = str_check {
+            self.jump(str_check);
+        } else {
+            self.jump(slow);
+        }
+
+        if let Some(list_fast) = list_fast {
+            let list_load = self.builder.create_block();
+            self.switch_to(list_fast);
+            let ptr = self.load_word(object_ptr, OBJ_FAST_PTR_OFFSET);
+            let len = self.load_word(object_ptr, OBJ_FAST_LEN_OFFSET);
+            let position = self.guard_index_bounds(index, len, slow, list_load)?;
+            self.switch_to(list_load);
+            let offset = self.builder.ins().ishl_imm(position, 3);
+            let addr = self.builder.ins().iadd(ptr, offset);
+            let element = self.load_word(addr, 0);
+            self.builder
+                .ins()
+                .jump(join, &[ir::BlockArg::from(element)]);
+            self.terminated = true;
+        }
+
+        if let Some(str_check) = str_check {
+            self.switch_to(str_check);
+            let is_str = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::Equal, kind, i64::from(KIND_STR));
+            let ascii_check = self.builder.create_block();
+            self.builder.ins().brif(is_str, ascii_check, &[], slow, &[]);
+            self.switch_to(ascii_check);
+            let flags = self.load_byte_u64(object_ptr, OBJ_FAST_FLAGS_OFFSET);
+            let ascii = self.builder.ins().band_imm(flags, FAST_FLAG_ASCII);
+            let is_ascii = self.builder.ins().icmp_imm(IntCC::NotEqual, ascii, 0);
+            let str_fast = str_fast.unwrap();
+            self.builder.ins().brif(is_ascii, str_fast, &[], slow, &[]);
+
+            let char_load = self.builder.create_block();
+            let char_cached = self.builder.create_block();
+            self.switch_to(str_fast);
+            let ptr = self.load_word(object_ptr, OBJ_FAST_PTR_OFFSET);
+            let len = self.load_word(object_ptr, OBJ_FAST_LEN_OFFSET);
+            let position = self.guard_index_bounds(index, len, slow, char_load)?;
+            self.switch_to(char_load);
+            let byte_addr = self.builder.ins().iadd(ptr, position);
+            let code = self.load_byte_u64(byte_addr, 0);
+            let cache_addr = self.builder.use_var(self.char_cache_var);
+            let slot_offset = self.builder.ins().ishl_imm(code, 3);
+            let slot_addr = self.builder.ins().iadd(cache_addr, slot_offset);
+            let cached = self.load_word(slot_addr, 0);
+            let hit = self.builder.ins().icmp_imm(IntCC::NotEqual, cached, 0);
+            self.builder.ins().brif(hit, char_cached, &[], slow, &[]);
+            self.switch_to(char_cached);
+            self.builder.ins().jump(join, &[ir::BlockArg::from(cached)]);
+            self.terminated = true;
+        }
+
+        // Slow path: exact runtime semantics, including exception checks.
+        self.switch_to(slow);
+        let result = self.call_rt(slow_id, &[object, index])?;
+        self.emit_exc_check()?;
+        if !self.terminated {
+            self.builder.ins().jump(join, &[ir::BlockArg::from(result)]);
+            self.terminated = true;
+        }
+
+        self.switch_to(join);
+        self.block_param(join)
+    }
+
+    fn block_param(&mut self, block: Block) -> Result<Value, CodegenError> {
+        self.builder
+            .block_params(block)
+            .first()
+            .copied()
+            .ok_or_else(|| CodegenError::new("internal error: join block has no parameter"))
+    }
+
+    /// List-store fast path using a hoisted loop view for the receiver.
+    fn lower_subscript_set_view(
+        &mut self,
+        view: FastView,
+        object: Value,
+        index: Value,
+        value: Value,
+        typed_list: bool,
+    ) -> Result<(), CodegenError> {
+        let slow_id = if typed_list {
+            self.runtime.list_set
+        } else {
+            self.runtime.subscript_set
+        };
+        let join = self.builder.create_block();
+        let slow = self.builder.create_block();
+        let fast = self.builder.create_block();
+        let store_block = self.builder.create_block();
+        let idx_tag = self.builder.ins().band_imm(index, TAG_MASK);
+        let idx_ok = self.builder.ins().icmp_imm(IntCC::Equal, idx_tag, TAG_INT);
+        let value_tag = self.builder.ins().band_imm(value, TAG_MASK);
+        let value_immediate = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, value_tag, TAG_HEAP);
+        let list_ok = self.builder.use_var(view.list_ok);
+        let list_ok = self.builder.ins().icmp_imm(IntCC::NotEqual, list_ok, 0);
+        let guard = self.builder.ins().band(idx_ok, value_immediate);
+        let guard = self.builder.ins().band(guard, list_ok);
+        self.builder.ins().brif(guard, fast, &[], slow, &[]);
+
+        self.switch_to(fast);
+        let obj_ptr = self.builder.use_var(view.obj_ptr);
+        let ptr = self.load_word(obj_ptr, OBJ_FAST_PTR_OFFSET);
+        let len = self.load_word(obj_ptr, OBJ_FAST_LEN_OFFSET);
+        let position = self.guard_index_bounds(index, len, slow, store_block)?;
+        self.switch_to(store_block);
+        let offset = self.builder.ins().ishl_imm(position, 3);
+        let addr = self.builder.ins().iadd(ptr, offset);
+        self.builder.ins().store(MemFlags::new(), value, addr, 0);
+        self.jump(join);
+
+        self.switch_to(slow);
+        let _ = self.call_rt(slow_id, &[object, index, value])?;
+        self.emit_exc_check()?;
+        if !self.terminated {
+            self.jump(join);
+        }
+        self.switch_to(join);
+        Ok(())
+    }
+
+    /// Lowers `object[index] = value` with an inline fast path for exact
+    /// `list` receivers and immediate stored values. Heap values and every
+    /// other receiver use the runtime (which publishes the GC insertion
+    /// barrier and the graph lock in shared-heap mode); out-of-range indexes
+    /// and non-integer indexes always take the runtime path for exact errors.
+    fn lower_subscript_set_fast(
+        &mut self,
+        object: Value,
+        index: Value,
+        value: Value,
+        typed_list: bool,
+        view: Option<FastView>,
+    ) -> Result<(), CodegenError> {
+        if let Some(view) = view {
+            return self.lower_subscript_set_view(view, object, index, value, typed_list);
+        }
+        let slow_id = if typed_list {
+            self.runtime.list_set
+        } else {
+            self.runtime.subscript_set
+        };
+        let join = self.builder.create_block();
+        let slow = self.builder.create_block();
+        let dispatch = self.builder.create_block();
+        let fast = self.builder.create_block();
+        let store_block = self.builder.create_block();
+
+        let heap_ok = self.is_heap_value(object);
+        let idx_tag = self.builder.ins().band_imm(index, TAG_MASK);
+        let idx_ok = self.builder.ins().icmp_imm(IntCC::Equal, idx_tag, TAG_INT);
+        let value_tag = self.builder.ins().band_imm(value, TAG_MASK);
+        // Immediate values need no GC insertion barrier; heap values take the
+        // runtime path where the graph lock and barrier are published.
+        let value_immediate = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, value_tag, TAG_HEAP);
+        let guard = self.builder.ins().band(heap_ok, idx_ok);
+        let guard = self.builder.ins().band(guard, value_immediate);
+        self.builder.ins().brif(guard, dispatch, &[], slow, &[]);
+
+        self.switch_to(dispatch);
+        let object_ptr = self.builder.ins().band_imm(object, !TAG_MASK);
+        let kind = self.load_kind(object_ptr, OBJ_KIND_OFFSET);
+        let is_list = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, kind, i64::from(KIND_LIST));
+        self.builder.ins().brif(is_list, fast, &[], slow, &[]);
+
+        self.switch_to(fast);
+        let ptr = self.load_word(object_ptr, OBJ_FAST_PTR_OFFSET);
+        let len = self.load_word(object_ptr, OBJ_FAST_LEN_OFFSET);
+        let position = self.guard_index_bounds(index, len, slow, store_block)?;
+        self.switch_to(store_block);
+        let offset = self.builder.ins().ishl_imm(position, 3);
+        let addr = self.builder.ins().iadd(ptr, offset);
+        self.builder.ins().store(MemFlags::new(), value, addr, 0);
+        self.jump(join);
+
+        self.switch_to(slow);
+        let _ = self.call_rt(slow_id, &[object, index, value])?;
+        self.emit_exc_check()?;
+        if !self.terminated {
+            self.jump(join);
+        }
+        self.switch_to(join);
+        Ok(())
     }
 
     /// Emit a cooperative GC safepoint poll.
@@ -3077,6 +4191,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// Transfer control out of the current function, running every active
     /// `finally` on the way.
     fn emit_return(&mut self) -> Result<(), CodegenError> {
+        self.sync_line()?;
         if self.suppress_pending > 0 {
             self.clear_pending()?;
         }
@@ -3297,10 +4412,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         Ok(())
     }
 
-    fn set_line(&mut self, line: u32) -> Result<(), CodegenError> {
-        // The same static statement runs on every loop iteration. Only call
-        // the runtime when the source line actually changed; exceptions and
-        // `f_lineno` still observe the current line at every point.
+    /// Emits a runtime `hydro_set_line` call when `line` differs from the
+    /// last line published in this function (the line cache is a Cranelift
+    /// variable, so repeated statements on one line pay only a compare).
+    fn emit_set_line_cached(&mut self, line: u32) -> Result<(), CodegenError> {
         let cached = self.builder.use_var(self.line_cache);
         let changed = self
             .builder
@@ -3315,6 +4430,37 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let line_value = self.builder.ins().iconst(types::I64, i64::from(line));
         self.builder.def_var(self.line_cache, line_value);
         self.jump(after);
+        self.switch_to(after);
+        Ok(())
+    }
+
+    /// Publishes the current statement line unconditionally (subject to the
+    /// line cache) before a runtime call that may raise or read `f_lineno`.
+    fn sync_line(&mut self) -> Result<(), CodegenError> {
+        if self.terminated || self.current_line == 0 {
+            return Ok(());
+        }
+        self.emit_set_line_cached(self.current_line)
+    }
+
+    /// Emits a line event only when a `sys.settrace` callback is installed
+    /// (checked inline against the exported global flag). With tracing off a
+    /// pure fast-path statement pays one load and branch, not a runtime call.
+    fn emit_trace_line(&mut self, line: u32) -> Result<(), CodegenError> {
+        if self.terminated {
+            return Ok(());
+        }
+        let flag_addr = self.builder.use_var(self.trace_flag_var);
+        let active = self.load_word(flag_addr, 0);
+        let is_active = self.builder.ins().icmp_imm(IntCC::NotEqual, active, 0);
+        let call = self.builder.create_block();
+        let after = self.builder.create_block();
+        self.builder.ins().brif(is_active, call, &[], after, &[]);
+        self.switch_to(call);
+        self.emit_set_line_cached(line)?;
+        if !self.terminated {
+            self.jump(after);
+        }
         self.switch_to(after);
         Ok(())
     }
@@ -3450,6 +4596,20 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.call_rt(id, &[ptr, len_value])
     }
 
+    /// Truthiness of an expression value. A statically `bool` expression is
+    /// already one of the `True`/`False` sentinels (compared results, bool
+    /// literals), so testing it is one compare instead of the general
+    /// immediate/heap truthiness dispatch.
+    fn truthy_cond_typed(&mut self, expr: &Expr, value: Value) -> Result<Value, CodegenError> {
+        if expr.ty == Type::Bool {
+            return Ok(self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::NotEqual, value, FALSE_TAG));
+        }
+        self.truthy_cond(value)
+    }
+
     fn truthy_cond(&mut self, value: Value) -> Result<Value, CodegenError> {
         // The immediates decide truthiness without the runtime: `None`,
         // `False` and the integer `0` are false, `True` and every other tagged
@@ -3520,7 +4680,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // temporaries an enclosing statement still holds live.
         let temp_snapshot = self.next_temp;
         let scratch_snapshot = self.scratch_next;
-        self.set_line(stmt.line)?;
+        let previous_line = self.current_line;
+        self.current_line = stmt.line;
+        self.emit_trace_line(stmt.line)?;
         match &stmt.kind {
             StmtKind::Expr(expr) => {
                 self.lower_expr(expr)?;
@@ -3601,7 +4763,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 else_body,
             } => {
                 let condition = self.lower_expr(cond)?;
-                let branch = self.truthy_cond(condition)?;
+                let branch = self.truthy_cond_typed(cond, condition)?;
                 let then_block = self.builder.create_block();
                 let else_block = self.builder.create_block();
                 let after = self.builder.create_block();
@@ -3644,7 +4806,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 // re-checking the condition (or on first entry).
                 self.emit_loop_safepoint();
                 let condition = self.lower_expr(cond)?;
-                let branch = self.truthy_cond(condition)?;
+                let branch = self.truthy_cond_typed(cond, condition)?;
                 self.builder
                     .ins()
                     .brif(branch, body_block, &[], else_block, &[]);
@@ -3706,6 +4868,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 // typed store; the runtime falls back to the generic path when
                 // the dynamic value is not a list.
                 let typed_list = object.ty == Type::List && index.ty == Type::Int;
+                let view = match &object.kind {
+                    ExprKind::Local(id) => self.fast_view_for(*id),
+                    _ => None,
+                };
                 let mark = self.scratch_mark();
                 let value = self.lower_expr(value)?;
                 self.scratch_push(value)?;
@@ -3713,14 +4879,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 self.scratch_push(object)?;
                 let index = self.lower_expr(index)?;
                 self.scratch_push(index)?;
-                let id = if typed_list {
-                    self.runtime.list_set
-                } else {
-                    self.runtime.subscript_set
-                };
-                let _ = self.call_rt(id, &[object, index, value])?;
+                self.lower_subscript_set_fast(object, index, value, typed_list, view)?;
                 self.scratch_release(mark)?;
-                self.emit_exc_check()?;
             }
             StmtKind::SetSlice {
                 target,
@@ -4031,8 +5191,54 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 self.emit_exc_check()?;
             }
             StmtKind::Unpack { targets, value } => {
-                let value = self.lower_expr(value)?;
-                self.bind_unpack(targets.as_slice(), value)?;
+                // `a, b = b, a` / `a, b = 0, 1`: when the right-hand side is a
+                // literal tuple/list of the same length and every target is a
+                // plain local/cell binding, evaluate each element once into a
+                // rooted scratch slot and bind left to right. This keeps
+                // CPython's evaluation/binding order without allocating the
+                // intermediate tuple or calling the unpack runtime.
+                let literal_items = match &value.kind {
+                    ExprKind::Tuple(items) | ExprKind::List(items) => Some(items.as_slice()),
+                    _ => None,
+                };
+                let simple_targets = targets.len() == literal_items.map_or(0, |items| items.len())
+                    && targets.iter().all(|target| {
+                        matches!(target, UnpackTarget::Name(_) | UnpackTarget::Cell(_))
+                    });
+                if simple_targets {
+                    if let Some(items) = literal_items {
+                        let mark = self.scratch_mark();
+                        let mut values = Vec::with_capacity(items.len());
+                        for item in items {
+                            let item_value = self.lower_expr(item)?;
+                            self.scratch_push(item_value)?;
+                            values.push(item_value);
+                        }
+                        for (target, item_value) in targets.iter().zip(values) {
+                            match target {
+                                UnpackTarget::Name(local) => {
+                                    let var = self.local_var(*local)?;
+                                    self.define_var(var, item_value)?;
+                                }
+                                UnpackTarget::Cell(local) => {
+                                    let var = self.local_var(*local)?;
+                                    let cell = self.builder.use_var(var);
+                                    let id = self.runtime.cell_set;
+                                    self.call_void(id, &[cell, item_value]);
+                                }
+                                _ => {
+                                    return Err(CodegenError::new(
+                                        "internal error: filtered unpack target",
+                                    ));
+                                }
+                            }
+                        }
+                        self.scratch_release(mark)?;
+                    }
+                } else {
+                    let value = self.lower_expr(value)?;
+                    self.bind_unpack(targets.as_slice(), value)?;
+                }
             }
             StmtKind::Return(value) => {
                 let value = match value {
@@ -4189,6 +5395,1071 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         if !self.terminated {
             self.release_statement_temps(temp_snapshot, scratch_snapshot)?;
         }
+        self.current_line = previous_line;
+        Ok(())
+    }
+
+    /// Plans the fused kernel for a simple positive-step range loop. The
+    /// plan records the exact expected list/ASCII-str shapes of invariant
+    /// receivers and the index offsets relative to the loop variable; `None`
+    /// keeps the generic loop lowering (which remains fully correct).
+    fn plan_kernel_loop(
+        &mut self,
+        var: LocalId,
+        body: &[Stmt],
+    ) -> Result<Option<KernelPlan>, CodegenError> {
+        if !simple_fast_loop_body(body) {
+            return Ok(None);
+        }
+        let mut used = std::collections::HashSet::new();
+        let mut assigned = std::collections::HashSet::new();
+        let mut subscript_locals = std::collections::HashSet::new();
+        if !scan_fast_loop_body(body, &mut used, &mut assigned, &mut subscript_locals) {
+            return Ok(None);
+        }
+        if assigned.contains(&var) {
+            return Ok(None);
+        }
+        // Kernel bodies are straight-line local assignments followed by at
+        // most one final subscript store. That makes a mid-iteration bailout
+        // safe: re-running the iteration in the generic tail loop overwrites
+        // the same locals before observing them, and no heap side effect has
+        // happened yet.
+        let Some((last, prefix)) = body.split_last() else {
+            return Ok(None);
+        };
+        if !matches!(last.kind, StmtKind::SetSubscript { .. }) {
+            return Ok(None);
+        }
+        if !prefix
+            .iter()
+            .all(|stmt| matches!(stmt.kind, StmtKind::Assign { .. }))
+        {
+            return Ok(None);
+        }
+        for (index, stmt) in prefix.iter().enumerate() {
+            if let StmtKind::Assign { target, value } = &stmt.kind {
+                if kernel_expr_reads_local(value, *target) {
+                    return Ok(None);
+                }
+                for earlier in &prefix[..index] {
+                    if let StmtKind::Assign { value, .. } = &earlier.kind {
+                        if kernel_expr_reads_local(value, *target) {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
+        let mut plan = KernelPlan {
+            views: HashMap::new(),
+            assigned: Vec::new(),
+        };
+        for stmt in body {
+            if !self.plan_kernel_stmt(stmt, var, &mut plan) {
+                return Ok(None);
+            }
+        }
+        if plan
+            .views
+            .keys()
+            .any(|id| assigned.contains(id) || *id == var)
+        {
+            return Ok(None);
+        }
+        let mut assigned_ids: Vec<LocalId> = assigned.into_iter().collect();
+        assigned_ids.sort_unstable();
+        plan.assigned = assigned_ids;
+        Ok(Some(plan))
+    }
+
+    fn plan_kernel_view(
+        &mut self,
+        plan: &mut KernelPlan,
+        id: LocalId,
+        kind: KernelViewKind,
+        offsets: (i64, i64),
+        one_char: bool,
+    ) -> bool {
+        let entry = plan.views.entry(id).or_insert(KernelViewPlan {
+            kind,
+            min_offset: offsets.0,
+            max_offset: offsets.1,
+            one_char,
+        });
+        if entry.kind != kind {
+            return false;
+        }
+        entry.min_offset = entry.min_offset.min(offsets.0);
+        entry.max_offset = entry.max_offset.max(offsets.1);
+        entry.one_char |= one_char;
+        true
+    }
+
+    fn kernel_index_offsets(&self, expr: &Expr, var: LocalId) -> Option<(i64, i64)> {
+        match &expr.kind {
+            ExprKind::Local(id) if *id == var => Some((0, 0)),
+            ExprKind::Bin {
+                op: BinOp::Sub,
+                lhs,
+                rhs,
+            } if matches!(&lhs.kind, ExprKind::Local(id) if *id == var) => match &rhs.kind {
+                ExprKind::Const(Const::Int(value)) if *value >= 0 => Some((-*value, -*value)),
+                _ => None,
+            },
+            ExprKind::Bin {
+                op: BinOp::Add,
+                lhs,
+                rhs,
+            } if matches!(&lhs.kind, ExprKind::Local(id) if *id == var) => match &rhs.kind {
+                ExprKind::Const(Const::Int(value)) if *value >= 0 => Some((*value, *value)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn plan_kernel_expr(&mut self, expr: &Expr, var: LocalId, plan: &mut KernelPlan) -> bool {
+        match &expr.kind {
+            ExprKind::Local(_) => true,
+            ExprKind::Const(Const::Int(_) | Const::Bool(_) | Const::None) => true,
+            ExprKind::Bin { op, lhs, rhs } => match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                    self.plan_kernel_expr(lhs, var, plan) && self.plan_kernel_expr(rhs, var, plan)
+                }
+                BinOp::Eq | BinOp::Ne => match (&lhs.kind, &rhs.kind) {
+                    (ExprKind::Local(id), ExprKind::Subscript { object, index }) => {
+                        let object_id = match &object.kind {
+                            ExprKind::Local(object_id) => *object_id,
+                            _ => return false,
+                        };
+                        let Some(offsets) = self.kernel_index_offsets(index, var) else {
+                            return false;
+                        };
+                        self.plan_kernel_view(plan, *id, KernelViewKind::Str, (0, 0), true)
+                            && self.plan_kernel_view(
+                                plan,
+                                object_id,
+                                KernelViewKind::Str,
+                                offsets,
+                                false,
+                            )
+                    }
+                    (ExprKind::Subscript { object, index }, ExprKind::Local(id)) => {
+                        let object_id = match &object.kind {
+                            ExprKind::Local(object_id) => *object_id,
+                            _ => return false,
+                        };
+                        let Some(offsets) = self.kernel_index_offsets(index, var) else {
+                            return false;
+                        };
+                        self.plan_kernel_view(plan, *id, KernelViewKind::Str, (0, 0), true)
+                            && self.plan_kernel_view(
+                                plan,
+                                object_id,
+                                KernelViewKind::Str,
+                                offsets,
+                                false,
+                            )
+                    }
+                    _ => false,
+                },
+                _ => false,
+            },
+            ExprKind::IfExp { test, then, orelse } => {
+                self.plan_kernel_expr(test, var, plan)
+                    && self.plan_kernel_expr(then, var, plan)
+                    && self.plan_kernel_expr(orelse, var, plan)
+            }
+            ExprKind::Subscript { object, index } => {
+                let object_id = match &object.kind {
+                    ExprKind::Local(object_id) => *object_id,
+                    _ => return false,
+                };
+                let Some(offsets) = self.kernel_index_offsets(index, var) else {
+                    return false;
+                };
+                self.plan_kernel_view(plan, object_id, KernelViewKind::List, offsets, false)
+            }
+            ExprKind::Call { callee, args } => match callee {
+                Callee::Builtin(Builtin::Min | Builtin::Max) => {
+                    if !(3..=4).contains(&args.len()) {
+                        return false;
+                    }
+                    if !matches!(args[args.len() - 1].kind, ExprKind::Const(Const::None)) {
+                        return false;
+                    }
+                    args[..args.len() - 1]
+                        .iter()
+                        .all(|arg| self.plan_kernel_expr(arg, var, plan))
+                }
+                Callee::Builtin(Builtin::Len) if args.len() == 1 => {
+                    self.plan_kernel_expr(&args[0], var, plan)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn plan_kernel_stmt(&mut self, stmt: &Stmt, var: LocalId, plan: &mut KernelPlan) -> bool {
+        match &stmt.kind {
+            StmtKind::Assign { target, value } => {
+                *target != var && self.plan_kernel_expr(value, var, plan)
+            }
+            StmtKind::SetSubscript {
+                object,
+                index,
+                value,
+            } => {
+                let object_id = match &object.kind {
+                    ExprKind::Local(object_id) => *object_id,
+                    _ => return false,
+                };
+                let Some(offsets) = self.kernel_index_offsets(index, var) else {
+                    return false;
+                };
+                self.plan_kernel_view(plan, object_id, KernelViewKind::List, offsets, false)
+                    && self.plan_kernel_expr(value, var, plan)
+            }
+            _ => false,
+        }
+    }
+
+    fn kernel_index(
+        &mut self,
+        expr: &Expr,
+        var: LocalId,
+        payload: Value,
+    ) -> Result<(Value, Value), CodegenError> {
+        let payload_value = match &expr.kind {
+            ExprKind::Local(id) if *id == var => payload,
+            ExprKind::Bin {
+                op: BinOp::Sub,
+                lhs,
+                rhs,
+            } if matches!(&lhs.kind, ExprKind::Local(id) if *id == var) => match &rhs.kind {
+                ExprKind::Const(Const::Int(value)) => self.builder.ins().iadd_imm(payload, -*value),
+                _ => return Err(CodegenError::new("internal error: kernel index shape")),
+            },
+            ExprKind::Bin {
+                op: BinOp::Add,
+                lhs,
+                rhs,
+            } if matches!(&lhs.kind, ExprKind::Local(id) if *id == var) => match &rhs.kind {
+                ExprKind::Const(Const::Int(value)) => self.builder.ins().iadd_imm(payload, *value),
+                _ => return Err(CodegenError::new("internal error: kernel index shape")),
+            },
+            _ => return Err(CodegenError::new("internal error: kernel index shape")),
+        };
+        let tagged = self.builder.ins().ishl_imm(payload_value, INT_TAG_SHIFT);
+        Ok((payload_value, tagged))
+    }
+
+    /// Emits an unconditional transfer from a kernel guard failure to the
+    /// shared generic tail loop, resuming this iteration at `payload`.
+    fn emit_kernel_bailout(&mut self, payload: Value) -> Result<(), CodegenError> {
+        let var = self
+            .kernel_fallback_var
+            .ok_or_else(|| CodegenError::new("internal error: kernel bailout target missing"))?;
+        let block = self
+            .kernel_fallback_block
+            .ok_or_else(|| CodegenError::new("internal error: kernel bailout block missing"))?;
+        let tagged = self.builder.ins().ishl_imm(payload, INT_TAG_SHIFT);
+        self.builder.def_var(var, tagged);
+        self.jump(block);
+        Ok(())
+    }
+
+    fn kernel_bail_block(&mut self) -> Block {
+        self.builder.create_block()
+    }
+
+    fn kernel_subscript(
+        &mut self,
+        object: &Expr,
+        index: &Expr,
+        var: LocalId,
+        payload: Value,
+        kind: KernelViewKind,
+    ) -> Result<Value, CodegenError> {
+        let id = match &object.kind {
+            ExprKind::Local(id) => *id,
+            _ => {
+                return Err(CodegenError::new(
+                    "internal error: kernel subscript receiver",
+                ))
+            }
+        };
+        let view = self
+            .fast_view_for(id)
+            .ok_or_else(|| CodegenError::new("internal error: missing kernel view"))?;
+        let (position, _tagged_index) = self.kernel_index(index, var, payload)?;
+        let obj_ptr = self.builder.use_var(view.obj_ptr);
+        let ptr = self.load_word(obj_ptr, OBJ_FAST_PTR_OFFSET);
+        let len = self.load_word(obj_ptr, OBJ_FAST_LEN_OFFSET);
+        let in_bounds = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, position, len);
+        let fail = self.kernel_bail_block();
+        let fast = self.builder.create_block();
+        self.builder.ins().brif(in_bounds, fast, &[], fail, &[]);
+        self.switch_to(fail);
+        self.emit_kernel_bailout(payload)?;
+        self.switch_to(fast);
+        match kind {
+            KernelViewKind::List => {
+                let offset = self.builder.ins().ishl_imm(position, 3);
+                let addr = self.builder.ins().iadd(ptr, offset);
+                Ok(self.load_word(addr, 0))
+            }
+            KernelViewKind::Str => {
+                let addr = self.builder.ins().iadd(ptr, position);
+                let code = self.load_byte_u64(addr, 0);
+                let cache_addr = self.builder.use_var(self.char_cache_var);
+                let slot_offset = self.builder.ins().ishl_imm(code, 3);
+                let slot_addr = self.builder.ins().iadd(cache_addr, slot_offset);
+                let cached = self.load_word(slot_addr, 0);
+                let hit = self.builder.ins().icmp_imm(IntCC::NotEqual, cached, 0);
+                let miss = self.kernel_bail_block();
+                let ok = self.builder.create_block();
+                self.builder.ins().brif(hit, ok, &[], miss, &[]);
+                self.switch_to(miss);
+                self.emit_kernel_bailout(payload)?;
+                self.switch_to(ok);
+                Ok(cached)
+            }
+        }
+    }
+
+    fn kernel_char_condition(
+        &mut self,
+        char_expr: &Expr,
+        subscript: &Expr,
+        var: LocalId,
+        payload: Value,
+    ) -> Result<Value, CodegenError> {
+        let char_id = match &char_expr.kind {
+            ExprKind::Local(id) => *id,
+            _ => return Err(CodegenError::new("internal error: kernel char equality")),
+        };
+        let (object, index) = match &subscript.kind {
+            ExprKind::Subscript { object, index } => (object, index),
+            _ => return Err(CodegenError::new("internal error: kernel char equality")),
+        };
+        let object_id = match &object.kind {
+            ExprKind::Local(id) => *id,
+            _ => return Err(CodegenError::new("internal error: kernel char equality")),
+        };
+        let str_view = self
+            .fast_view_for(object_id)
+            .ok_or_else(|| CodegenError::new("internal error: missing str view"))?;
+        let (position, _tagged_index) = self.kernel_index(index, var, payload)?;
+        let obj_ptr = self.builder.use_var(str_view.obj_ptr);
+        let ptr = self.load_word(obj_ptr, OBJ_FAST_PTR_OFFSET);
+        let len = self.load_word(obj_ptr, OBJ_FAST_LEN_OFFSET);
+        let in_bounds = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, position, len);
+        let fail = self.kernel_bail_block();
+        let fast = self.builder.create_block();
+        self.builder.ins().brif(in_bounds, fast, &[], fail, &[]);
+        self.switch_to(fail);
+        self.emit_kernel_bailout(payload)?;
+        self.switch_to(fast);
+        let addr = self.builder.ins().iadd(ptr, position);
+        let rhs_byte = self.load_byte_u64(addr, 0);
+        let char_code = self
+            .fast_loop
+            .as_ref()
+            .and_then(|state| state.char_codes.get(&char_id).copied());
+        let lhs_byte = match char_code {
+            Some(var) => self.builder.use_var(var),
+            None => {
+                let char_view = self
+                    .fast_view_for(char_id)
+                    .ok_or_else(|| CodegenError::new("internal error: missing char view"))?;
+                let lhs_ptr = self.builder.use_var(char_view.str_ptr);
+                self.load_byte_u64(lhs_ptr, 0)
+            }
+        };
+        Ok(self.builder.ins().icmp(IntCC::Equal, lhs_byte, rhs_byte))
+    }
+
+    fn kernel_char_equality(
+        &mut self,
+        char_expr: &Expr,
+        subscript: &Expr,
+        var: LocalId,
+        payload: Value,
+        is_eq: bool,
+    ) -> Result<Value, CodegenError> {
+        let condition = self.kernel_char_condition(char_expr, subscript, var, payload)?;
+        let condition = if is_eq {
+            condition
+        } else {
+            self.builder.ins().icmp_imm(IntCC::Equal, condition, 0)
+        };
+        let truthy = self.builder.ins().iconst(types::I64, TRUE_TAG);
+        let falsy = self.builder.ins().iconst(types::I64, FALSE_TAG);
+        Ok(self.builder.ins().select(condition, truthy, falsy))
+    }
+
+    /// Tagged-integer `+`/`-` with a small integer constant in a loop kernel.
+    /// A tagged operand's low bits are zero, so the result is computed by
+    /// adding the tagged delta directly; one signed bound check catches both
+    /// overflow and promotion out of the tagged range. Any non-int or overflow
+    /// bails out to the generic tail loop.
+    fn lower_kernel_const_arith(
+        &mut self,
+        op: BinOp,
+        lhs: Value,
+        rhs_const: i64,
+        payload: Value,
+    ) -> Result<Value, CodegenError> {
+        let delta = rhs_const << INT_TAG_SHIFT;
+        let max_tagged = TAGGED_INT_MAX << INT_TAG_SHIFT;
+        let join_fast = self.builder.create_block();
+        let fail_tag = self.kernel_bail_block();
+        let tag = self.builder.ins().band_imm(lhs, TAG_MASK);
+        let is_int = self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_INT);
+        self.builder
+            .ins()
+            .brif(is_int, join_fast, &[], fail_tag, &[]);
+        self.switch_to(fail_tag);
+        self.emit_kernel_bailout(payload)?;
+        self.switch_to(join_fast);
+        let retag = self.builder.create_block();
+        let fail_range = self.kernel_bail_block();
+        let in_range = if delta >= 0 {
+            let limit = max_tagged
+                .checked_sub(delta)
+                .ok_or_else(|| CodegenError::new("internal error: constant add overflow"))?;
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::SignedLessThanOrEqual, lhs, limit)
+        } else {
+            let lower_bound = i64::MIN
+                .checked_sub(delta)
+                .ok_or_else(|| CodegenError::new("internal error: constant add overflow"))?;
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::SignedGreaterThanOrEqual, lhs, lower_bound)
+        };
+        self.builder
+            .ins()
+            .brif(in_range, retag, &[], fail_range, &[]);
+        self.switch_to(fail_range);
+        self.emit_kernel_bailout(payload)?;
+        self.switch_to(retag);
+        let _ = op;
+        Ok(self.builder.ins().iadd_imm(lhs, delta))
+    }
+
+    fn lower_kernel_arith(
+        &mut self,
+        op: BinOp,
+        lhs: Value,
+        rhs: Value,
+        payload: Value,
+    ) -> Result<Value, CodegenError> {
+        let combined = self.builder.ins().bor(lhs, rhs);
+        let tag = self.builder.ins().band_imm(combined, TAG_MASK);
+        let operands_tagged = self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_INT);
+        let fast = self.builder.create_block();
+        let fail_tag = self.kernel_bail_block();
+        self.builder
+            .ins()
+            .brif(operands_tagged, fast, &[], fail_tag, &[]);
+        self.switch_to(fail_tag);
+        self.emit_kernel_bailout(payload)?;
+        self.switch_to(fast);
+        let a = self.builder.ins().sshr_imm(lhs, INT_TAG_SHIFT);
+        let b = self.builder.ins().sshr_imm(rhs, INT_TAG_SHIFT);
+        let (result, in_range) = match op {
+            BinOp::Add | BinOp::Sub => {
+                let result = if op == BinOp::Add {
+                    self.builder.ins().iadd(a, b)
+                } else {
+                    self.builder.ins().isub(a, b)
+                };
+                let shifted = self.builder.ins().iadd_imm(result, TAGGED_INT_OFFSET);
+                let ok = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedLessThanOrEqual,
+                    shifted,
+                    TAGGED_INT_SPAN,
+                );
+                (result, ok)
+            }
+            BinOp::Mul => {
+                let (result, overflowed) = self.builder.ins().smul_overflow(a, b);
+                let no_overflow = self.builder.ins().icmp_imm(IntCC::Equal, overflowed, 0);
+                let shifted = self.builder.ins().iadd_imm(result, TAGGED_INT_OFFSET);
+                let range = self.builder.ins().icmp_imm(
+                    IntCC::UnsignedLessThanOrEqual,
+                    shifted,
+                    TAGGED_INT_SPAN,
+                );
+                let ok = self.builder.ins().band(no_overflow, range);
+                (result, ok)
+            }
+            _ => return Err(CodegenError::new("internal error: kernel arithmetic op")),
+        };
+        let retag = self.builder.create_block();
+        let fail_range = self.kernel_bail_block();
+        self.builder
+            .ins()
+            .brif(in_range, retag, &[], fail_range, &[]);
+        self.switch_to(fail_range);
+        self.emit_kernel_bailout(payload)?;
+        self.switch_to(retag);
+        let tagged = self.builder.ins().ishl_imm(result, INT_TAG_SHIFT);
+        Ok(tagged)
+    }
+
+    fn kernel_extremum(
+        &mut self,
+        builtin: Builtin,
+        candidates: &[Value],
+        payload: Value,
+    ) -> Result<Value, CodegenError> {
+        let mut combined = candidates[0];
+        for candidate in &candidates[1..] {
+            combined = self.builder.ins().bor(combined, *candidate);
+        }
+        let tag = self.builder.ins().band_imm(combined, TAG_MASK);
+        let all_ints = self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_INT);
+        let fast = self.builder.create_block();
+        let fail = self.kernel_bail_block();
+        self.builder.ins().brif(all_ints, fast, &[], fail, &[]);
+        self.switch_to(fail);
+        self.emit_kernel_bailout(payload)?;
+        self.switch_to(fast);
+        let want_max = builtin == Builtin::Max;
+        let cmp = if want_max {
+            IntCC::SignedGreaterThan
+        } else {
+            IntCC::SignedLessThan
+        };
+        let mut best = candidates[0];
+        for candidate in &candidates[1..] {
+            let better = self.builder.ins().icmp(cmp, *candidate, best);
+            best = self.builder.ins().select(better, *candidate, best);
+        }
+        Ok(best)
+    }
+
+    fn lower_kernel_expr(
+        &mut self,
+        expr: &Expr,
+        var: LocalId,
+        payload: Value,
+    ) -> Result<Value, CodegenError> {
+        match &expr.kind {
+            ExprKind::Const(value) => self.lower_const(value),
+            ExprKind::Local(id) => {
+                if *id == var {
+                    return Ok(self.builder.ins().ishl_imm(payload, INT_TAG_SHIFT));
+                }
+                if let Some(value) = self
+                    .fast_loop
+                    .as_ref()
+                    .and_then(|state| state.kernel_values.get(id).copied())
+                {
+                    return Ok(value);
+                }
+                Ok(self.builder.use_var(self.local_var(*id)?))
+            }
+            ExprKind::Bin { op, lhs, rhs } => match op {
+                BinOp::Eq | BinOp::Ne => match (&lhs.kind, &rhs.kind) {
+                    (ExprKind::Local(_), ExprKind::Subscript { .. }) => {
+                        self.kernel_char_equality(lhs, rhs, var, payload, *op == BinOp::Eq)
+                    }
+                    (ExprKind::Subscript { .. }, ExprKind::Local(_)) => {
+                        self.kernel_char_equality(rhs, lhs, var, payload, *op == BinOp::Eq)
+                    }
+                    _ => Err(CodegenError::new("internal error: kernel equality shape")),
+                },
+                BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                    if *op != BinOp::Mul {
+                        if let ExprKind::Const(Const::Int(constant)) = &rhs.kind {
+                            let lhs_value = self.lower_kernel_expr(lhs, var, payload)?;
+                            return self
+                                .lower_kernel_const_arith(*op, lhs_value, *constant, payload);
+                        }
+                        if *op == BinOp::Add {
+                            if let ExprKind::Const(Const::Int(constant)) = &lhs.kind {
+                                let rhs_value = self.lower_kernel_expr(rhs, var, payload)?;
+                                return self
+                                    .lower_kernel_const_arith(*op, rhs_value, *constant, payload);
+                            }
+                        }
+                    }
+                    let lhs_value = self.lower_kernel_expr(lhs, var, payload)?;
+                    let rhs_value = self.lower_kernel_expr(rhs, var, payload)?;
+                    self.lower_kernel_arith(*op, lhs_value, rhs_value, payload)
+                }
+                _ => Err(CodegenError::new("internal error: kernel binary op")),
+            },
+            ExprKind::IfExp { test, then, orelse } => {
+                let condition = match &test.kind {
+                    ExprKind::Bin {
+                        op: op @ (BinOp::Eq | BinOp::Ne),
+                        lhs,
+                        rhs,
+                    } if matches!(
+                        (&lhs.kind, &rhs.kind),
+                        (ExprKind::Local(_), ExprKind::Subscript { .. })
+                            | (ExprKind::Subscript { .. }, ExprKind::Local(_))
+                    ) =>
+                    {
+                        let (char_expr, subscript, is_eq) = match (&lhs.kind, &rhs.kind) {
+                            (ExprKind::Local(_), ExprKind::Subscript { .. }) => {
+                                (&**lhs, &**rhs, *op == BinOp::Eq)
+                            }
+                            _ => (&**rhs, &**lhs, *op == BinOp::Eq),
+                        };
+                        let equal =
+                            self.kernel_char_condition(char_expr, subscript, var, payload)?;
+                        if is_eq {
+                            equal
+                        } else {
+                            self.builder.ins().icmp_imm(IntCC::Equal, equal, 0)
+                        }
+                    }
+                    _ => {
+                        let value = self.lower_kernel_expr(test, var, payload)?;
+                        self.truthy_cond_typed(test, value)?
+                    }
+                };
+                let then_const = matches!(
+                    then.kind,
+                    ExprKind::Const(Const::Int(_) | Const::Bool(_) | Const::None)
+                );
+                let else_const = matches!(
+                    orelse.kind,
+                    ExprKind::Const(Const::Int(_) | Const::Bool(_) | Const::None)
+                );
+                if then_const && else_const {
+                    let then_value = self.lower_kernel_expr(then, var, payload)?;
+                    let else_value = self.lower_kernel_expr(orelse, var, payload)?;
+                    return Ok(self.builder.ins().select(condition, then_value, else_value));
+                }
+                let then_block = self.builder.create_block();
+                let else_block = self.builder.create_block();
+                let after = self.builder.create_block();
+                self.builder.append_block_param(after, types::I64);
+                self.builder
+                    .ins()
+                    .brif(condition, then_block, &[], else_block, &[]);
+                self.switch_to(then_block);
+                let then_value = self.lower_kernel_expr(then, var, payload)?;
+                self.builder
+                    .ins()
+                    .jump(after, &[ir::BlockArg::from(then_value)]);
+                self.terminated = true;
+                self.switch_to(else_block);
+                let else_value = self.lower_kernel_expr(orelse, var, payload)?;
+                self.builder
+                    .ins()
+                    .jump(after, &[ir::BlockArg::from(else_value)]);
+                self.terminated = true;
+                self.switch_to(after);
+                self.block_param(after)
+            }
+            ExprKind::Subscript { object, index } => {
+                self.kernel_subscript(object, index, var, payload, KernelViewKind::List)
+            }
+            ExprKind::Call { callee, args } => match callee {
+                Callee::Builtin(builtin @ (Builtin::Min | Builtin::Max)) => {
+                    let mut values = Vec::with_capacity(args.len() - 1);
+                    for arg in &args[..args.len() - 1] {
+                        values.push(self.lower_kernel_expr(arg, var, payload)?);
+                    }
+                    self.kernel_extremum(*builtin, &values, payload)
+                }
+                _ => Err(CodegenError::new("internal error: unsupported kernel call")),
+            },
+            _ => Err(CodegenError::new(
+                "internal error: unsupported kernel expression",
+            )),
+        }
+    }
+
+    fn lower_kernel_stmt(
+        &mut self,
+        stmt: &Stmt,
+        var: LocalId,
+        payload: Value,
+    ) -> Result<(), CodegenError> {
+        match &stmt.kind {
+            StmtKind::Assign { target, value } => {
+                let value = self.lower_kernel_expr(value, var, payload)?;
+                let local = self.local_var(*target)?;
+                self.define_var(local, value)?;
+                if let Some(state) = self.fast_loop.as_mut() {
+                    state.kernel_values.insert(*target, value);
+                }
+            }
+            StmtKind::SetSubscript {
+                object,
+                index,
+                value,
+            } => {
+                let id = match &object.kind {
+                    ExprKind::Local(id) => *id,
+                    _ => return Err(CodegenError::new("internal error: kernel store receiver")),
+                };
+                let view = self
+                    .fast_view_for(id)
+                    .ok_or_else(|| CodegenError::new("internal error: missing store view"))?;
+                let value = self.lower_kernel_expr(value, var, payload)?;
+                let (position, _tagged_index) = self.kernel_index(index, var, payload)?;
+                let value_tag = self.builder.ins().band_imm(value, TAG_MASK);
+                let immediate = self
+                    .builder
+                    .ins()
+                    .icmp_imm(IntCC::NotEqual, value_tag, TAG_HEAP);
+                let obj_ptr = self.builder.use_var(view.obj_ptr);
+                let ptr = self.load_word(obj_ptr, OBJ_FAST_PTR_OFFSET);
+                let len = self.load_word(obj_ptr, OBJ_FAST_LEN_OFFSET);
+                let in_bounds = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, position, len);
+                let guard = self.builder.ins().band(in_bounds, immediate);
+                let fast = self.builder.create_block();
+                let fail = self.kernel_bail_block();
+                self.builder.ins().brif(guard, fast, &[], fail, &[]);
+                self.switch_to(fail);
+                self.emit_kernel_bailout(payload)?;
+                self.switch_to(fast);
+                let offset = self.builder.ins().ishl_imm(position, 3);
+                let addr = self.builder.ins().iadd(ptr, offset);
+                self.builder.ins().store(MemFlags::new(), value, addr, 0);
+            }
+            _ => {
+                return Err(CodegenError::new(
+                    "internal error: unsupported kernel statement",
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_for_range_kernel(
+        &mut self,
+        var: LocalId,
+        step: Option<&'a Expr>,
+        body: &'a [Stmt],
+        start_value: Value,
+        stop_value: Value,
+        step_value: Value,
+        step_const: Option<i64>,
+        mark: usize,
+        plan: KernelPlan,
+    ) -> Result<(), CodegenError> {
+        let local = self.local_var(var)?;
+        let shared_after = self.builder.create_block();
+        let kernel_entry = self.builder.create_block();
+        let fallback = self.builder.create_block();
+        let fallback_start_var = self.scratch_variable(types::I64);
+        self.builder.def_var(fallback_start_var, start_value);
+
+        let start_payload = self.builder.ins().sshr_imm(start_value, INT_TAG_SHIFT);
+        let stop_payload = self.builder.ins().sshr_imm(stop_value, INT_TAG_SHIFT);
+        let stop_var = self.scratch_variable(types::I64);
+        let payload_var = self.scratch_variable(types::I64);
+        self.builder.def_var(stop_var, stop_payload);
+        self.builder.def_var(payload_var, start_payload);
+        let step_payload_var = if step_const.is_none() {
+            let step_payload = self.builder.ins().sshr_imm(step_value, INT_TAG_SHIFT);
+            let var = self.scratch_variable(types::I64);
+            self.builder.def_var(var, step_payload);
+            Some(var)
+        } else {
+            None
+        };
+
+        // Entry guard: immediate integer bounds, positive step, no overflow of
+        // the historical post-loop counter, no active line tracing, and every
+        // planned view has the expected exact kind / sufficient length.
+        let combined = self.builder.ins().bor(start_value, stop_value);
+        let combined = self.builder.ins().bor(combined, step_value);
+        let tag = self.builder.ins().band_imm(combined, TAG_MASK);
+        let mut guard = self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_INT);
+        if step_const.is_none() {
+            let step_payload = self.builder.use_var(step_payload_var.unwrap());
+            let positive = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::SignedGreaterThan, step_payload, 0);
+            guard = self.builder.ins().band(guard, positive);
+        }
+        let room = self.builder.ins().iadd_imm(stop_payload, -TAGGED_INT_MAX);
+        let no_overflow = if let Some(constant) = step_const {
+            let limit = TAGGED_INT_MAX.checked_sub(constant).ok_or_else(|| {
+                CodegenError::new("internal error: range step outside tagged bounds")
+            })?;
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::SignedLessThanOrEqual, stop_payload, limit)
+        } else {
+            let step_payload = self.builder.use_var(step_payload_var.unwrap());
+            let negative_step = self.builder.ins().ineg(step_payload);
+            self.builder
+                .ins()
+                .icmp(IntCC::SignedLessThanOrEqual, room, negative_step)
+        };
+        guard = self.builder.ins().band(guard, no_overflow);
+        let trace_addr = self.builder.use_var(self.trace_flag_var);
+        let trace_value = self.load_word(trace_addr, 0);
+        let no_trace = self.builder.ins().icmp_imm(IntCC::Equal, trace_value, 0);
+        guard = self.builder.ins().band(guard, no_trace);
+
+        let mut view_ids: Vec<LocalId> = plan.views.keys().copied().collect();
+        view_ids.sort_unstable();
+        let mut views = HashMap::new();
+        for id in view_ids {
+            let plan_view = plan.views[&id];
+            let view = self.emit_loop_view(id)?;
+            let kind_ok = match plan_view.kind {
+                KernelViewKind::List => self.builder.use_var(view.list_ok),
+                KernelViewKind::Str => self.builder.use_var(view.str_ok),
+            };
+            let kind_ok = self.builder.ins().icmp_imm(IntCC::NotEqual, kind_ok, 0);
+            guard = self.builder.ins().band(guard, kind_ok);
+            if !plan_view.one_char {
+                let required = self
+                    .builder
+                    .ins()
+                    .iadd_imm(stop_payload, plan_view.max_offset);
+                let view_len = self.builder.use_var(view.str_len);
+                let long_enough =
+                    self.builder
+                        .ins()
+                        .icmp(IntCC::SignedGreaterThanOrEqual, view_len, required);
+                guard = self.builder.ins().band(guard, long_enough);
+                if plan_view.min_offset < 0 {
+                    let enough_start = self.builder.ins().icmp_imm(
+                        IntCC::SignedGreaterThanOrEqual,
+                        start_payload,
+                        -plan_view.min_offset,
+                    );
+                    guard = self.builder.ins().band(guard, enough_start);
+                }
+            }
+            if plan_view.one_char {
+                let view_len = self.builder.use_var(view.str_len);
+                let is_one = self.builder.ins().icmp_imm(IntCC::Equal, view_len, 1);
+                guard = self.builder.ins().band(guard, is_one);
+            }
+            views.insert(id, view);
+        }
+        self.builder
+            .ins()
+            .brif(guard, kernel_entry, &[], fallback, &[]);
+
+        self.switch_to(kernel_entry);
+        self.scratch_release(mark)?;
+        self.define_var(local, start_value)?;
+        let mut char_codes = HashMap::new();
+        let one_char_ids: Vec<LocalId> = plan
+            .views
+            .iter()
+            .filter_map(|(id, view)| view.one_char.then_some(*id))
+            .collect();
+        for id in one_char_ids {
+            let view = views[&id];
+            let var = self.scratch_variable(types::I64);
+            let ptr = self.builder.use_var(view.str_ptr);
+            let code = self.load_byte_u64(ptr, 0);
+            self.builder.def_var(var, code);
+            char_codes.insert(id, var);
+        }
+        let count_var = if step_const == Some(1) {
+            None
+        } else {
+            let var = self.scratch_variable(types::I64);
+            let zero = self.builder.ins().iconst(types::I64, 0);
+            self.builder.def_var(var, zero);
+            Some(var)
+        };
+        let mut save_vars = vec![payload_var, stop_var];
+        if let Some(var) = step_payload_var {
+            save_vars.push(var);
+        }
+        if let Some(var) = count_var {
+            save_vars.push(var);
+        }
+        for view in views.values() {
+            if !save_vars.contains(&view.obj_ptr) {
+                save_vars.push(view.obj_ptr);
+            }
+        }
+        for var in char_codes.values() {
+            if !save_vars.contains(var) {
+                save_vars.push(*var);
+            }
+        }
+        let save_slot = self.stack_array_slot(save_vars.len(), "kernel loop state")?;
+
+        let condition = self.builder.create_block();
+        let body_block = self.builder.create_block();
+        self.builder.append_block_param(body_block, types::I64);
+        let increment = self.builder.create_block();
+        let kernel_exit = self.builder.create_block();
+        self.jump(condition);
+        self.switch_to(condition);
+        let current = self.builder.use_var(payload_var);
+        let limit = self.builder.use_var(stop_var);
+        let go = self
+            .builder
+            .ins()
+            .icmp(IntCC::SignedLessThan, current, limit);
+        self.builder.ins().brif(
+            go,
+            body_block,
+            &[ir::BlockArg::from(current)],
+            kernel_exit,
+            &[],
+        );
+
+        let mut dirty_locals = Vec::new();
+        let mut dirty_seen = std::collections::HashSet::new();
+        for id in plan.assigned.iter().copied() {
+            let local = self.local_var(id)?;
+            if let Some(index) = self.root_index(local) {
+                if dirty_seen.insert(index) {
+                    dirty_locals.push((index, local));
+                }
+            }
+        }
+        self.fast_loop = Some(FastLoopState {
+            views,
+            dirty_locals,
+            dirty_seen,
+            pending_scratch: Vec::new(),
+            kernel_values: HashMap::new(),
+            char_codes,
+        });
+        self.kernel_fallback_var = Some(fallback_start_var);
+        self.kernel_fallback_block = Some(fallback);
+
+        self.switch_to(body_block);
+        if let Some(state) = self.fast_loop.as_mut() {
+            state.kernel_values.clear();
+        }
+        let iteration_payload = self.block_param(body_block)?;
+        let line = self.current_line;
+        for stmt in body {
+            self.current_line = stmt.line;
+            self.lower_kernel_stmt(stmt, var, iteration_payload)?;
+        }
+        self.current_line = line;
+        if !self.terminated {
+            self.jump(increment);
+        }
+
+        self.switch_to(increment);
+        let current = self.builder.use_var(payload_var);
+        let next = if let Some(constant) = step_const {
+            self.builder.ins().iadd_imm(current, constant)
+        } else {
+            let step_current = self.builder.use_var(step_payload_var.unwrap());
+            self.builder.ins().iadd(current, step_current)
+        };
+        self.builder.def_var(payload_var, next);
+        let due = if let Some(counter) = count_var {
+            let count = self.builder.use_var(counter);
+            let count = self.builder.ins().iadd_imm(count, 1);
+            self.builder.def_var(counter, count);
+            let low = self.builder.ins().band_imm(count, 63);
+            self.builder.ins().icmp_imm(IntCC::Equal, low, 0)
+        } else {
+            let low = self.builder.ins().band_imm(next, 63);
+            self.builder.ins().icmp_imm(IntCC::Equal, low, 0)
+        };
+        let poll = self.builder.create_block();
+        self.builder.ins().brif(due, poll, &[], condition, &[]);
+        // Safepoint chunk boundary: spill the untagged loop state into an
+        // explicit stack slot, call the collector, then reload fresh SSA
+        // values. No SSA value used by the inner loop is live across the call,
+        // so the hot loop stays in registers.
+        self.switch_to(poll);
+        for (index, var) in save_vars.iter().enumerate() {
+            let value = self.builder.use_var(*var);
+            self.builder
+                .ins()
+                .stack_store(value, save_slot, (index * 8) as i32);
+        }
+        let safepoint = self.runtime.safepoint;
+        self.call_void(safepoint, &[]);
+        for (index, var) in save_vars.iter().enumerate() {
+            let value = self
+                .builder
+                .ins()
+                .stack_load(types::I64, save_slot, (index * 8) as i32);
+            self.builder.def_var(*var, value);
+        }
+        let trace_addr = self.builder.use_var(self.trace_flag_var);
+        let trace_value = self.load_word(trace_addr, 0);
+        let tracing = self.builder.ins().icmp_imm(IntCC::NotEqual, trace_value, 0);
+        let resume = self.builder.create_block();
+        let bail = self.builder.create_block();
+        self.builder.ins().brif(tracing, bail, &[], resume, &[]);
+        self.switch_to(bail);
+        let current_payload = self.builder.use_var(payload_var);
+        let tagged = self.builder.ins().ishl_imm(current_payload, INT_TAG_SHIFT);
+        let fallback_var = self
+            .kernel_fallback_var
+            .ok_or_else(|| CodegenError::new("internal error: kernel bailout target missing"))?;
+        let fallback_block = self
+            .kernel_fallback_block
+            .ok_or_else(|| CodegenError::new("internal error: kernel bailout block missing"))?;
+        self.builder.def_var(fallback_var, tagged);
+        self.jump(fallback_block);
+        self.switch_to(resume);
+        if let Some(counter) = count_var {
+            let zero = self.builder.ins().iconst(types::I64, 0);
+            self.builder.def_var(counter, zero);
+        }
+        self.jump(condition);
+
+        self.switch_to(kernel_exit);
+        if self.fast_loop.is_some() {
+            let next_payload = self.builder.use_var(payload_var);
+            let next_tagged = self.builder.ins().ishl_imm(next_payload, INT_TAG_SHIFT);
+            self.define_var(local, next_tagged)?;
+            self.fast_flush_roots()?;
+            self.fast_loop = None;
+        }
+        self.jump(shared_after);
+
+        self.switch_to(fallback);
+        if self.fast_loop.is_some() {
+            self.fast_flush_roots()?;
+            self.fast_clear_pending_roots()?;
+            self.fast_loop = None;
+        }
+        self.kernel_fallback_var = None;
+        self.kernel_fallback_block = None;
+        let fallback_start = self.builder.use_var(fallback_start_var);
+        self.lower_for_range_values(
+            var,
+            step,
+            body,
+            &[],
+            fallback_start,
+            stop_value,
+            step_value,
+            mark,
+        )?;
+        self.jump(shared_after);
+        self.switch_to(shared_after);
         Ok(())
     }
 
@@ -4201,7 +6472,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         body: &'a [Stmt],
         else_body: &'a [Stmt],
     ) -> Result<(), CodegenError> {
-        let local = self.local_var(var)?;
         let statically_zero = match step {
             Some(expr) => matches!(
                 &expr.kind,
@@ -4222,7 +6492,70 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             }
             None => self.tagged_int(8),
         };
+        let fast_direction = match step {
+            None => Some(true),
+            Some(expr) => match &expr.kind {
+                ExprKind::Const(Const::Int(value)) if *value > 0 => Some(true),
+                ExprKind::Const(Const::Int(value)) if *value < 0 => Some(false),
+                ExprKind::Const(Const::Bool(true)) => Some(true),
+                ExprKind::Const(Const::Bool(false)) => Some(false),
+                _ => None,
+            },
+        };
+        if !statically_zero && fast_direction == Some(true) && else_body.is_empty() {
+            let step_const = match step {
+                None => Some(1),
+                Some(expr) => match &expr.kind {
+                    ExprKind::Const(Const::Int(value)) if *value > 0 => Some(*value),
+                    _ => None,
+                },
+            };
+            if let Some(plan) = self.plan_kernel_loop(var, body)? {
+                return self.lower_for_range_kernel(
+                    var,
+                    step,
+                    body,
+                    start_value,
+                    stop_value,
+                    step_value,
+                    step_const,
+                    mark,
+                    plan,
+                );
+            }
+        }
+        self.lower_for_range_values(
+            var,
+            step,
+            body,
+            else_body,
+            start_value,
+            stop_value,
+            step_value,
+            mark,
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn lower_for_range_values(
+        &mut self,
+        var: LocalId,
+        step: Option<&'a Expr>,
+        body: &'a [Stmt],
+        else_body: &'a [Stmt],
+        start_value: Value,
+        stop_value: Value,
+        step_value: Value,
+        mark: usize,
+    ) -> Result<(), CodegenError> {
+        let local = self.local_var(var)?;
+        let statically_zero = match step {
+            Some(expr) => matches!(
+                &expr.kind,
+                ExprKind::Const(Const::Int(0)) | ExprKind::Const(Const::Bool(false))
+            ),
+            None => false,
+        };
         if statically_zero {
             let message = self.str_const("range() arg 3 must not be zero")?;
             let tag = self
@@ -4273,11 +6606,14 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // The bounds now live in permanent root slots.
         self.scratch_release(mark)?;
 
-        let condition = self.builder.create_block();
+        let condition_generic = self.builder.create_block();
         let positive = self.builder.create_block();
         let negative = self.builder.create_block();
+        let condition_fast = self.builder.create_block();
         let body_block = self.builder.create_block();
+        self.builder.append_block_param(body_block, types::I64);
         let increment = self.builder.create_block();
+        let loop_exit = self.builder.create_block();
         // Normal exhaustion enters `else`; `break` jumps to `after`, skipping
         // it. Loops without `else` keep their original shape.
         let has_else = !else_body.is_empty();
@@ -4290,40 +6626,156 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
 
         let handler_depth = self.capture_handler_depth()?;
 
-        // The step sign is loop-invariant, so decide the comparison direction
-        // once before entering the loop instead of re-testing `step > 0` on
-        // every iteration. The guarded int comparison falls back to the
-        // dynamic operator when the bounds are not integers.
+        // Hoist loop-invariant heap views and enable deferred shadow-root
+        // updates for simple innermost range loops. Nested loops keep the
+        // normal eager-root lowering for the outer body.
+        let fast_loop_allowed = self.fast_loop.is_none() && simple_fast_loop_body(body);
+        if fast_loop_allowed {
+            let mut used = std::collections::HashSet::new();
+            let mut assigned = std::collections::HashSet::new();
+            let mut subscript_locals = std::collections::HashSet::new();
+            let ok = scan_fast_loop_body(body, &mut used, &mut assigned, &mut subscript_locals);
+            if ok {
+                let mut view_ids: Vec<LocalId> = used
+                    .iter()
+                    .copied()
+                    .filter(|id| !assigned.contains(id))
+                    .collect();
+                view_ids.sort_unstable();
+                let mut views = HashMap::new();
+                for id in view_ids {
+                    let view = self.emit_loop_view(id)?;
+                    views.insert(id, view);
+                }
+                let mut dirty_locals = Vec::new();
+                let mut dirty_seen = std::collections::HashSet::new();
+                let mut dirty_ids: Vec<LocalId> = assigned.iter().copied().collect();
+                dirty_ids.push(var);
+                dirty_ids.sort_unstable();
+                dirty_ids.dedup();
+                for id in dirty_ids {
+                    if let Ok(local) = self.local_var(id) {
+                        if let Some(index) = self.root_index(local) {
+                            if dirty_seen.insert(index) {
+                                dirty_locals.push((index, local));
+                            }
+                        }
+                    }
+                }
+                self.fast_loop = Some(FastLoopState {
+                    views,
+                    dirty_locals,
+                    dirty_seen,
+                    pending_scratch: Vec::new(),
+                    kernel_values: HashMap::new(),
+                    char_codes: HashMap::new(),
+                });
+            }
+        }
+
+        // Fast tagged-int loop when the step direction is statically known
+        // (the overwhelmingly common `range(...)`/`range(..., step)`) and the
+        // entry bounds are tagged immediates. The condition compares untagged
+        // payloads and the increment adds payloads with one unsigned range
+        // check; overflow or a big-int bound transitions to the generic
+        // checked loop without duplicating the body.
+        let fast_direction = match step {
+            None => Some(true),
+            Some(expr) => match &expr.kind {
+                ExprKind::Const(Const::Int(value)) if *value > 0 => Some(true),
+                ExprKind::Const(Const::Int(value)) if *value < 0 => Some(false),
+                ExprKind::Const(Const::Bool(true)) => Some(true),
+                ExprKind::Const(Const::Bool(false)) => Some(false),
+                _ => None,
+            },
+        };
+        let fast_mode = self.scratch_variable(types::I8);
+        let counter_payload = self.scratch_variable(types::I64);
+        let stop_payload = self.scratch_variable(types::I64);
+        let step_payload = self.scratch_variable(types::I64);
+        let generic_init = self.builder.create_block();
+        let fast_init = self.builder.create_block();
+        if let Some(fast_positive) = fast_direction {
+            let combined = self.builder.ins().bor(start_value, stop_value);
+            let combined = self.builder.ins().bor(combined, step_value);
+            let tag = self.builder.ins().band_imm(combined, TAG_MASK);
+            let all_ints = self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_INT);
+            self.builder
+                .ins()
+                .brif(all_ints, fast_init, &[], generic_init, &[]);
+
+            self.switch_to(fast_init);
+            let start_payload = self.builder.ins().sshr_imm(start_value, INT_TAG_SHIFT);
+            let stop_value_payload = self.builder.ins().sshr_imm(stop_value, INT_TAG_SHIFT);
+            let step_value_payload = self.builder.ins().sshr_imm(step_value, INT_TAG_SHIFT);
+            self.builder.def_var(counter_payload, start_payload);
+            self.builder.def_var(stop_payload, stop_value_payload);
+            self.builder.def_var(step_payload, step_value_payload);
+            let on = self.builder.ins().iconst(types::I64, 1);
+            self.builder.def_var(fast_mode, on);
+            self.jump(condition_fast);
+            self.switch_to(condition_fast);
+            let current = self.builder.use_var(counter_payload);
+            let limit = self.builder.use_var(stop_payload);
+            let code = if fast_positive {
+                IntCC::SignedLessThan
+            } else {
+                IntCC::SignedGreaterThan
+            };
+            let go = self.builder.ins().icmp(code, current, limit);
+            let current_tagged = self.builder.ins().ishl_imm(current, INT_TAG_SHIFT);
+            self.builder.ins().brif(
+                go,
+                body_block,
+                &[ir::BlockArg::from(current_tagged)],
+                loop_exit,
+                &[],
+            );
+        } else {
+            self.jump(generic_init);
+        }
+
+        // Generic checked loop: direction and comparisons go through the
+        // guarded int fast paths and fall back to the dynamic operators for
+        // big/typed-dynamic bounds.
+        self.switch_to(generic_init);
+        let off = self.builder.ins().iconst(types::I64, 0);
+        self.builder.def_var(fast_mode, off);
+        self.jump(condition_generic);
+        self.switch_to(condition_generic);
         let step_current = self.builder.use_var(step_var);
         let zero = self.tagged_int(0);
         let positive_step = self.lower_int_comparison(BinOp::Gt, step_current, zero)?;
         let direction = self.truthy_cond(positive_step)?;
-        self.jump(condition);
-        self.switch_to(condition);
         self.builder
             .ins()
             .brif(direction, positive, &[], negative, &[]);
 
-        // Both directions share the checked tagged-int comparison and branch on
-        // the resulting `True`/`False` sentinel; a non-integer bound takes the
-        // dynamic slow block inside `lower_int_comparison`.
         self.switch_to(positive);
         let current = self.builder.use_var(counter_var);
         let limit = self.builder.use_var(stop_var);
         let comparison = self.lower_int_comparison(BinOp::Lt, current, limit)?;
         let branch = self.truthy_cond(comparison)?;
-        self.builder
-            .ins()
-            .brif(branch, body_block, &[], else_block, &[]);
+        self.builder.ins().brif(
+            branch,
+            body_block,
+            &[ir::BlockArg::from(current)],
+            loop_exit,
+            &[],
+        );
 
         self.switch_to(negative);
         let current = self.builder.use_var(counter_var);
         let limit = self.builder.use_var(stop_var);
         let comparison = self.lower_int_comparison(BinOp::Gt, current, limit)?;
         let branch = self.truthy_cond(comparison)?;
-        self.builder
-            .ins()
-            .brif(branch, body_block, &[], else_block, &[]);
+        self.builder.ins().brif(
+            branch,
+            body_block,
+            &[ir::BlockArg::from(current)],
+            loop_exit,
+            &[],
+        );
 
         self.loops.push(LoopTargets {
             break_block: after,
@@ -4335,7 +6787,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // Publish this iteration's counter value into the user-visible loop
         // variable; the rest of the iteration (and `continue`) may rebind it
         // without disturbing the counter used by the condition and increment.
-        let iteration_value = self.builder.use_var(counter_var);
+        let iteration_value = self.block_param(body_block)?;
         self.define_var(local, iteration_value)?;
         self.lower_stmts(body)?;
         if !self.terminated {
@@ -4345,6 +6797,55 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.switch_to(increment);
         // Loop backedge (also the `continue` target): poll before advancing.
         self.emit_loop_safepoint();
+        let mode = self.builder.use_var(fast_mode);
+        let is_fast = self.builder.ins().icmp_imm(IntCC::NotEqual, mode, 0);
+        let fast_increment = self.builder.create_block();
+        let generic_increment = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_fast, fast_increment, &[], generic_increment, &[]);
+
+        self.switch_to(fast_increment);
+        if let Some(fast_positive) = fast_direction {
+            let current = self.builder.use_var(counter_payload);
+            let step_current = self.builder.use_var(step_payload);
+            let next = self.builder.ins().iadd(current, step_current);
+            let shifted = self.builder.ins().iadd_imm(next, TAGGED_INT_OFFSET);
+            let in_range = self.builder.ins().icmp_imm(
+                IntCC::UnsignedLessThanOrEqual,
+                shifted,
+                TAGGED_INT_SPAN,
+            );
+            let advance = self.builder.create_block();
+            let overflow = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(in_range, advance, &[], overflow, &[]);
+
+            self.switch_to(advance);
+            self.builder.def_var(counter_payload, next);
+            let next_tagged = self.builder.ins().ishl_imm(next, INT_TAG_SHIFT);
+            self.define_var(local, next_tagged)?;
+            let _ = fast_positive;
+            self.jump(condition_fast);
+
+            self.switch_to(overflow);
+            // Promote to the generic loop once the next index no longer fits
+            // a tagged immediate; the runtime add produces a heap BigInt when
+            // needed and the generic condition handles it exactly.
+            let current_tagged = self.builder.ins().ishl_imm(current, INT_TAG_SHIFT);
+            let step_tagged = self.builder.use_var(step_var);
+            let next_value = self.lower_int_arith(BinOp::Add, current_tagged, step_tagged)?;
+            self.define_var(counter_var, next_value)?;
+            self.define_var(local, next_value)?;
+            let off = self.builder.ins().iconst(types::I64, 0);
+            self.builder.def_var(fast_mode, off);
+            self.jump(condition_generic);
+        } else {
+            self.jump(condition_generic);
+        }
+
+        self.switch_to(generic_increment);
         let current = self.builder.use_var(counter_var);
         let step_current = self.builder.use_var(step_var);
         let next = self.lower_int_arith(BinOp::Add, current, step_current)?;
@@ -4352,8 +6853,15 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // Keep the historical post-loop value of the loop variable (the value
         // the counter advanced to), matching the pre-existing behaviour.
         self.define_var(local, next)?;
-        self.jump(condition);
+        self.jump(condition_generic);
         self.loops.pop();
+
+        self.switch_to(loop_exit);
+        if self.fast_loop.is_some() {
+            self.fast_flush_roots()?;
+            self.fast_loop = None;
+        }
+        self.jump(else_block);
 
         if has_else {
             // `else` is outside the loop: `break`/`continue` inside it target
@@ -5633,7 +8141,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         BinOp::Add | BinOp::Sub | BinOp::Mul if expr.ty == Type::Int => {
                             self.lower_int_arith(*op, lhs, rhs)
                         }
-                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        BinOp::Eq | BinOp::Ne => self.lower_equality(*op, lhs, rhs),
+                        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                             self.lower_int_comparison(*op, lhs, rhs)
                         }
                         _ => self.lower_binop(*op, lhs, rhs),
@@ -5641,7 +8150,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 } else {
                     match op {
                         BinOp::Add | BinOp::Sub | BinOp::Mul => self.lower_int_arith(*op, lhs, rhs),
-                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        BinOp::Eq | BinOp::Ne => self.lower_equality(*op, lhs, rhs),
+                        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                             self.lower_int_comparison(*op, lhs, rhs)
                         }
                         _ => self.lower_binop(*op, lhs, rhs),
@@ -5838,31 +8348,21 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 clauses,
             } => self.lower_comprehension(clauses.as_slice(), CompEmit::Dict(key, value)),
             ExprKind::Subscript { object, index } => {
-                // The receiver's static type selects a typed fast path: a
-                // proved `str` uses the O(1) interned-character lookup, a
-                // proved `list` skips the receiver-kind chain. The runtime
-                // falls back to the generic path if the dynamic value does not
-                // match, so this preserves CPython semantics.
+                // Guarded inline fast paths for list/str indexing; every
+                // non-matching shape falls back to the unchanged runtime
+                // subscript, so semantics stay exact.
                 let object_ty = object.ty;
-                let index_ty = index.ty;
-                let id = if index_ty == Type::Int {
-                    match object_ty {
-                        Type::Str => Some(self.runtime.str_index),
-                        Type::List => Some(self.runtime.list_get),
-                        _ => None,
-                    }
-                } else {
-                    None
+                let view = match &object.kind {
+                    ExprKind::Local(id) => self.fast_view_for(*id),
+                    _ => None,
                 };
                 let mark = self.scratch_mark();
                 let object = self.lower_expr(object)?;
                 self.scratch_push(object)?;
                 let index = self.lower_expr(index)?;
                 self.scratch_push(index)?;
-                let id = id.unwrap_or(self.runtime.subscript);
-                let result = self.call_rt(id, &[object, index])?;
+                let result = self.lower_subscript_fast(object, index, object_ty, view)?;
                 self.scratch_release(mark)?;
-                self.emit_exc_check()?;
                 Ok(result)
             }
             ExprKind::Slice {
@@ -6063,17 +8563,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.builder.ins().sshr_imm(value, INT_TAG_SHIFT)
     }
 
-    /// Condition: `true` when `value` is a tagged integer immediate.
-    ///
-    /// Only `TAG_INT` values may be untagged as payloads. `None`, `True` and
-    /// `False` use the special tag (`0b001`) and compare/arithmetic on them
-    /// must go through the runtime operator, which applies Python's bool-int
-    /// and `None` rules instead of shifting the special payload as a number.
-    fn is_tagged_int(&mut self, value: Value) -> Value {
-        let tag = self.builder.ins().band_imm(value, TAG_MASK);
-        self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_INT)
-    }
-
     /// Condition: `true` when `value` is a tagged `int` with a non-negative
     /// payload. Bools carry the special tag, so they take the generic path.
     fn tagged_non_negative_int(&mut self, value: Value) -> Value {
@@ -6093,9 +8582,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// (`0b010`) and the special immediates (`None`, `True`, `False`) at
     /// `0b001`, so neither may be shifted as a number.
     fn int_operands_tagged(&mut self, lhs: Value, rhs: Value) -> Value {
-        let lhs_tagged = self.is_tagged_int(lhs);
-        let rhs_tagged = self.is_tagged_int(rhs);
-        self.builder.ins().band(lhs_tagged, rhs_tagged)
+        // Both tags are 000 exactly when the bitwise OR of their low three
+        // bits is zero (valid tags are 000/001/010; one OR + one mask saves a
+        // compare and a band over the separate-tag form).
+        let combined = self.builder.ins().bor(lhs, rhs);
+        let tag = self.builder.ins().band_imm(combined, TAG_MASK);
+        self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_INT)
     }
 
     /// `int op int` for `+`, `-` and `*` with statically `int` operands and
@@ -6127,32 +8619,53 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.switch_to(fast_block);
         let a = self.untag_int(lhs);
         let b = self.untag_int(rhs);
-        let (result, overflowed) = match op {
-            BinOp::Add => self.builder.ins().sadd_overflow(a, b),
-            BinOp::Sub => self.builder.ins().ssub_overflow(a, b),
-            BinOp::Mul => self.builder.ins().smul_overflow(a, b),
+        // Both tagged payloads lie in `-2^60..=2^60-1`, so an add/sub cannot
+        // overflow i64; only the tagged-result range matters. The unsigned
+        // offset check tests both bounds in one compare. Multiplication can
+        // overflow i64 and keeps the checked multiply.
+        let (result, in_range) = match op {
+            BinOp::Add => {
+                let result = self.builder.ins().iadd(a, b);
+                let shifted = self.builder.ins().iadd_imm(result, TAGGED_INT_OFFSET);
+                let spans = TAGGED_INT_SPAN;
+                let ok =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::UnsignedLessThanOrEqual, shifted, spans);
+                (result, ok)
+            }
+            BinOp::Sub => {
+                let result = self.builder.ins().isub(a, b);
+                let shifted = self.builder.ins().iadd_imm(result, TAGGED_INT_OFFSET);
+                let spans = TAGGED_INT_SPAN;
+                let ok =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::UnsignedLessThanOrEqual, shifted, spans);
+                (result, ok)
+            }
+            BinOp::Mul => {
+                let (result, overflowed) = self.builder.ins().smul_overflow(a, b);
+                let no_i64_overflow = self.builder.ins().icmp_imm(IntCC::Equal, overflowed, 0);
+                let shifted = self.builder.ins().iadd_imm(result, TAGGED_INT_OFFSET);
+                let spans = TAGGED_INT_SPAN;
+                let tagged_range =
+                    self.builder
+                        .ins()
+                        .icmp_imm(IntCC::UnsignedLessThanOrEqual, shifted, spans);
+                let ok = self.builder.ins().band(no_i64_overflow, tagged_range);
+                (result, ok)
+            }
             _ => unreachable!("operator was checked above"),
         };
 
-        let no_i64_overflow = self.builder.ins().icmp_imm(IntCC::Equal, overflowed, 0);
-        let above_min =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::SignedGreaterThanOrEqual, result, TAGGED_INT_MIN);
-        let below_max =
-            self.builder
-                .ins()
-                .icmp_imm(IntCC::SignedLessThanOrEqual, result, TAGGED_INT_MAX);
-        let tagged_range = self.builder.ins().band(above_min, below_max);
-        let fast = self.builder.ins().band(no_i64_overflow, tagged_range);
-
         let retag_block = self.builder.create_block();
-        // Overflow and out-of-range results join the heap-guard slow path, so
-        // the runtime promotion (`value::int_result`) is the single authority
-        // for values that do not fit a tagged immediate.
+        // Out-of-range results join the heap-guard slow path, so the runtime
+        // promotion (`value::int_result`) is the single authority for values
+        // that do not fit a tagged immediate.
         self.builder
             .ins()
-            .brif(fast, retag_block, &[], slow_block, &[]);
+            .brif(in_range, retag_block, &[], slow_block, &[]);
 
         self.switch_to(retag_block);
         let tagged = self.builder.ins().ishl_imm(result, INT_TAG_SHIFT);
@@ -6179,6 +8692,137 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .first()
             .copied()
             .ok_or_else(|| CodegenError::new("internal error: int arith join has no parameter"))
+    }
+
+    /// `a == b` / `a != b` with inline fast paths for tagged ints and plain
+    /// strings. Strings compare identity first, then byte length and the single
+    /// byte of one-character strings (the shape produced by string indexing,
+    /// which is served from the Latin-1 cache with no allocation). Everything
+    /// else, including str subclasses with an overridden `__eq__`, takes the
+    /// runtime operator unchanged.
+    fn lower_equality(&mut self, op: BinOp, lhs: Value, rhs: Value) -> Result<Value, CodegenError> {
+        let is_eq = op == BinOp::Eq;
+        let condition_code = if is_eq { IntCC::Equal } else { IntCC::NotEqual };
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+        let slow = self.builder.create_block();
+
+        let int_guard = self.int_operands_tagged(lhs, rhs);
+        let int_fast = self.builder.create_block();
+        let non_int = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(int_guard, int_fast, &[], non_int, &[]);
+
+        self.switch_to(int_fast);
+        let a = self.untag_int(lhs);
+        let b = self.untag_int(rhs);
+        let condition = self.builder.ins().icmp(condition_code, a, b);
+        let truthy = self.builder.ins().iconst(types::I64, TRUE_TAG);
+        let falsy = self.builder.ins().iconst(types::I64, FALSE_TAG);
+        let result = self.builder.ins().select(condition, truthy, falsy);
+        self.builder.ins().jump(join, &[ir::BlockArg::from(result)]);
+        self.terminated = true;
+
+        // Non-int: only two plain strings enter the inline string path.
+        self.switch_to(non_int);
+        let lhs_heap = self.is_heap_value(lhs);
+        let rhs_heap = self.is_heap_value(rhs);
+        let both_heap = self.builder.ins().band(lhs_heap, rhs_heap);
+        let str_dispatch = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(both_heap, str_dispatch, &[], slow, &[]);
+
+        self.switch_to(str_dispatch);
+        let lhs_ptr = self.builder.ins().band_imm(lhs, !TAG_MASK);
+        let rhs_ptr = self.builder.ins().band_imm(rhs, !TAG_MASK);
+        let lhs_kind = self.load_kind(lhs_ptr, OBJ_KIND_OFFSET);
+        let rhs_kind = self.load_kind(rhs_ptr, OBJ_KIND_OFFSET);
+        let lhs_is_str = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, lhs_kind, i64::from(KIND_STR));
+        let rhs_is_str = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, rhs_kind, i64::from(KIND_STR));
+        let both_str = self.builder.ins().band(lhs_is_str, rhs_is_str);
+        let str_fast = self.builder.create_block();
+        let len_check_block = self.builder.create_block();
+        let byte_block = self.builder.create_block();
+        let true_block = self.builder.create_block();
+        let false_block = self.builder.create_block();
+        self.builder.ins().brif(both_str, str_fast, &[], slow, &[]);
+
+        self.switch_to(str_fast);
+        // Pointer identity is enough for immutable strings and is the common
+        // hit for cached one-character strings.
+        let same_ptr = self.builder.ins().icmp(IntCC::Equal, lhs, rhs);
+        self.builder
+            .ins()
+            .brif(same_ptr, true_block, &[], len_check_block, &[]);
+
+        self.switch_to(len_check_block);
+        let lhs_len = self.load_word(lhs_ptr, OBJ_FAST_LEN_OFFSET);
+        let rhs_len = self.load_word(rhs_ptr, OBJ_FAST_LEN_OFFSET);
+        let same_len = self.builder.ins().icmp(IntCC::Equal, lhs_len, rhs_len);
+        let len_equal_block = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(same_len, len_equal_block, &[], false_block, &[]);
+
+        self.switch_to(len_equal_block);
+        let is_one = self.builder.ins().icmp_imm(IntCC::Equal, lhs_len, 1);
+        let is_zero = self.builder.ins().icmp_imm(IntCC::Equal, lhs_len, 0);
+        let not_one = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(is_one, byte_block, &[], not_one, &[]);
+        self.switch_to(not_one);
+        // Two empty strings are equal; longer equal-length strings use the
+        // runtime content comparison.
+        self.builder.ins().brif(is_zero, true_block, &[], slow, &[]);
+
+        self.switch_to(byte_block);
+        let lhs_ptr_data = self.load_word(lhs_ptr, OBJ_FAST_PTR_OFFSET);
+        let rhs_ptr_data = self.load_word(rhs_ptr, OBJ_FAST_PTR_OFFSET);
+        let lhs_byte = self.load_byte_u64(lhs_ptr_data, 0);
+        let rhs_byte = self.load_byte_u64(rhs_ptr_data, 0);
+        let same_byte = self.builder.ins().icmp(IntCC::Equal, lhs_byte, rhs_byte);
+        self.builder
+            .ins()
+            .brif(same_byte, true_block, &[], false_block, &[]);
+
+        // true_block / false_block produce the Eq/Ne result directly.
+        let eq_truth = if is_eq { TRUE_TAG } else { FALSE_TAG };
+        let eq_false = if is_eq { FALSE_TAG } else { TRUE_TAG };
+        self.switch_to(true_block);
+        let truth_val = self.builder.ins().iconst(types::I64, eq_truth);
+        self.builder
+            .ins()
+            .jump(join, &[ir::BlockArg::from(truth_val)]);
+        self.terminated = true;
+        self.switch_to(false_block);
+        let false_val = self.builder.ins().iconst(types::I64, eq_false);
+        self.builder
+            .ins()
+            .jump(join, &[ir::BlockArg::from(false_val)]);
+        self.terminated = true;
+
+        self.switch_to(slow);
+        let code = self.builder.ins().iconst(types::I32, op.code() as i64);
+        let slow_value = self.call_rt(self.runtime.binop, &[code, lhs, rhs])?;
+        self.emit_exc_check()?;
+        if !self.terminated {
+            self.builder
+                .ins()
+                .jump(join, &[ir::BlockArg::from(slow_value)]);
+            self.terminated = true;
+        }
+
+        self.switch_to(join);
+        self.block_param(join)
     }
 
     /// `int cmp int` for the six comparison operators.
@@ -6319,7 +8963,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     ) -> Result<(), CodegenError> {
         let ExprKind::BoolOp { op, lhs, rhs } = &expr.kind else {
             let value = self.lower_expr(expr)?;
-            let condition = self.truthy_cond(value)?;
+            let condition = self.truthy_cond_typed(expr, value)?;
             let value_arg = [ir::BlockArg::from(value)];
             self.builder.ins().brif(
                 condition,
@@ -6358,7 +9002,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         orelse: &'a Expr,
     ) -> Result<Value, CodegenError> {
         let condition = self.lower_expr(test)?;
-        let condition = self.truthy_cond(condition)?;
+        let condition = self.truthy_cond_typed(test, condition)?;
         let then_block = self.builder.create_block();
         let else_block = self.builder.create_block();
         let after = self.builder.create_block();
@@ -8591,6 +11235,171 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         Ok(result)
     }
 
+    /// `len(value)` with an inline fast path for exact lists and strings;
+    /// every other receiver (including subclasses with `__len__`) and lengths
+    /// that would not fit a tagged immediate fall back to the runtime.
+    fn lower_len_fast(&mut self, value: Value) -> Result<Value, CodegenError> {
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+        let slow = self.builder.create_block();
+        let dispatch = self.builder.create_block();
+        let list_fast = self.builder.create_block();
+        let list_ret = self.builder.create_block();
+        let str_check = self.builder.create_block();
+        let str_fast = self.builder.create_block();
+        let str_ret = self.builder.create_block();
+
+        let heap_ok = self.is_heap_value(value);
+        self.builder.ins().brif(heap_ok, dispatch, &[], slow, &[]);
+
+        self.switch_to(dispatch);
+        let ptr = self.builder.ins().band_imm(value, !TAG_MASK);
+        let kind = self.load_kind(ptr, OBJ_KIND_OFFSET);
+        let is_list = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, kind, i64::from(KIND_LIST));
+        self.builder
+            .ins()
+            .brif(is_list, list_fast, &[], str_check, &[]);
+
+        self.switch_to(list_fast);
+        let len = self.load_word(ptr, OBJ_FAST_LEN_OFFSET);
+        let fits = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThanOrEqual, len, TAGGED_INT_MAX);
+        self.builder.ins().brif(fits, list_ret, &[], slow, &[]);
+        self.switch_to(list_ret);
+        let tagged = self.builder.ins().ishl_imm(len, INT_TAG_SHIFT);
+        self.builder.ins().jump(join, &[ir::BlockArg::from(tagged)]);
+        self.terminated = true;
+
+        self.switch_to(str_check);
+        let is_str = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, kind, i64::from(KIND_STR));
+        self.builder.ins().brif(is_str, str_fast, &[], slow, &[]);
+        self.switch_to(str_fast);
+        let char_len = self.load_word(ptr, OBJ_FAST_AUX_OFFSET);
+        let fits =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedLessThanOrEqual, char_len, TAGGED_INT_MAX);
+        self.builder.ins().brif(fits, str_ret, &[], slow, &[]);
+        self.switch_to(str_ret);
+        let tagged = self.builder.ins().ishl_imm(char_len, INT_TAG_SHIFT);
+        self.builder.ins().jump(join, &[ir::BlockArg::from(tagged)]);
+        self.terminated = true;
+
+        self.switch_to(slow);
+        let result = self.call_rt(self.runtime.len, &[value])?;
+        self.emit_exc_check()?;
+        if !self.terminated {
+            self.builder.ins().jump(join, &[ir::BlockArg::from(result)]);
+            self.terminated = true;
+        }
+
+        self.switch_to(join);
+        self.block_param(join)
+    }
+
+    /// Lowers `min`/`max` with 2-3 immediate integer candidates and no key
+    /// through inline comparisons; any other shape (key callable, non-int,
+    /// bool/float/BigInt, iterable form, more candidates) takes the runtime
+    /// implementation unchanged.
+    fn lower_extremum_fast(
+        &mut self,
+        builtin: Builtin,
+        values: &[Value],
+    ) -> Result<Value, CodegenError> {
+        let name = builtin.name();
+        if values.len() < 2 {
+            let actual = values.len();
+            return Err(CodegenError::new(format!(
+                "builtin {name} expects the candidates and the trailing key slot, got {actual} argument(s)"
+            )));
+        }
+        let candidate_count = values.len() - 1;
+        if !(2..=3).contains(&candidate_count) {
+            let slot = self.stack_array_slot(values.len(), name)?;
+            for (index, value) in values.iter().enumerate() {
+                self.builder
+                    .ins()
+                    .stack_store(*value, slot, (index * 8) as i32);
+            }
+            let argc_value = self.builder.ins().iconst(self.ptr_ty, values.len() as i64);
+            let argv_ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+            let id = match builtin {
+                Builtin::Max => self.runtime.max,
+                _ => self.runtime.min,
+            };
+            let result = self.call_rt(id, &[argc_value, argv_ptr]);
+            self.clear_stack_array(slot, values.len())?;
+            let result = result?;
+            self.emit_exc_check()?;
+            return Ok(result);
+        }
+
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+        let slow = self.builder.create_block();
+        let fast = self.builder.create_block();
+
+        // Guard: trailing key slot is None and every candidate is a tagged
+        // int (a OR of all low tag bits is zero exactly for tagged ints).
+        let key = values[values.len() - 1];
+        let key_none = self.builder.ins().icmp_imm(IntCC::Equal, key, NONE_TAG);
+        let mut combined = values[0];
+        for candidate in &values[1..candidate_count] {
+            combined = self.builder.ins().bor(combined, *candidate);
+        }
+        let tag = self.builder.ins().band_imm(combined, TAG_MASK);
+        let all_ints = self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_INT);
+        let guard = self.builder.ins().band(key_none, all_ints);
+        self.builder.ins().brif(guard, fast, &[], slow, &[]);
+
+        self.switch_to(fast);
+        let want_max = builtin == Builtin::Max;
+        let cmp = if want_max {
+            IntCC::SignedGreaterThan
+        } else {
+            IntCC::SignedLessThan
+        };
+        let mut best = values[0];
+        for candidate in &values[1..candidate_count] {
+            let better = self.builder.ins().icmp(cmp, *candidate, best);
+            best = self.builder.ins().select(better, *candidate, best);
+        }
+        self.builder.ins().jump(join, &[ir::BlockArg::from(best)]);
+        self.terminated = true;
+
+        self.switch_to(slow);
+        let slot = self.stack_array_slot(values.len(), name)?;
+        for (index, value) in values.iter().enumerate() {
+            self.builder
+                .ins()
+                .stack_store(*value, slot, (index * 8) as i32);
+        }
+        let argc_value = self.builder.ins().iconst(self.ptr_ty, values.len() as i64);
+        let argv_ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+        let id = match builtin {
+            Builtin::Max => self.runtime.max,
+            _ => self.runtime.min,
+        };
+        let result = self.call_rt(id, &[argc_value, argv_ptr])?;
+        self.clear_stack_array(slot, values.len())?;
+        self.emit_exc_check()?;
+        if !self.terminated {
+            self.builder.ins().jump(join, &[ir::BlockArg::from(result)]);
+            self.terminated = true;
+        }
+
+        self.switch_to(join);
+        self.block_param(join)
+    }
+
     fn lower_builtin(&mut self, builtin: Builtin, values: &[Value]) -> Result<Value, CodegenError> {
         match builtin {
             Builtin::Bool
@@ -8642,42 +11451,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     "builtin vars expects 0 or 1 argument, got {actual}"
                 ))),
             },
-            Builtin::Max | Builtin::Min => {
-                // The frontend always appends the key slot as the final
-                // argument (`None` without `key=`, the callable otherwise) and
-                // the runtime treats it as such. Call the direct ABI entry
-                // point instead of materialising the builtin value and
-                // dispatching through `hydro_call`: `min(a, b, c)` is a hot
-                // loop operation.
-                if values.len() < 2 {
-                    let name = builtin.name();
-                    let actual = values.len();
-                    return Err(CodegenError::new(format!(
-                        "builtin {name} expects the candidates and the trailing key slot, got {actual} argument(s)"
-                    )));
-                }
-                let slot = self.stack_array_slot(values.len(), builtin.name())?;
-                for (index, value) in values.iter().enumerate() {
-                    self.builder
-                        .ins()
-                        .stack_store(*value, slot, (index * 8) as i32);
-                }
-                let argc_value = self.builder.ins().iconst(self.ptr_ty, values.len() as i64);
-                let argv_ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
-                // Every candidate is already rooted in this frame's scratch
-                // region by `lower_call`, so the argument copy does not need a
-                // second GC scope: publishing a scope costs two runtime calls
-                // per `min`/`max` in the hot loop.
-                let id = match builtin {
-                    Builtin::Max => self.runtime.max,
-                    _ => self.runtime.min,
-                };
-                let result = self.call_rt(id, &[argc_value, argv_ptr]);
-                self.clear_stack_array(slot, values.len())?;
-                let result = result?;
-                self.emit_exc_check()?;
-                Ok(result)
-            }
+            Builtin::Max | Builtin::Min => self.lower_extremum_fast(builtin, values),
             Builtin::Sorted => {
                 // Direct lowering always supplies `(iterable, key, reverse)`;
                 // first-class calls pass one to three arguments. The generic
@@ -9125,12 +11899,16 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 self.lower_builtin_values(builtin, values)
             }
             Builtin::Float if values.is_empty() => self.lower_builtin_values(builtin, values),
-            Builtin::Len
-            | Builtin::Str
-            | Builtin::Repr
-            | Builtin::Int
-            | Builtin::Float
-            | Builtin::Abs => {
+            Builtin::Len => {
+                if values.len() != 1 {
+                    let actual = values.len();
+                    return Err(CodegenError::new(format!(
+                        "builtin len expects 1 argument, got {actual}"
+                    )));
+                }
+                self.lower_len_fast(values[0])
+            }
+            Builtin::Str | Builtin::Repr | Builtin::Int | Builtin::Float | Builtin::Abs => {
                 if values.len() != 1 {
                     let name = builtin.name();
                     let actual = values.len();
@@ -9139,7 +11917,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     )));
                 }
                 let id = match builtin {
-                    Builtin::Len => self.runtime.len,
                     Builtin::Str => self.runtime.to_str,
                     Builtin::Repr => self.runtime.to_repr,
                     Builtin::Int => self.runtime.to_int,

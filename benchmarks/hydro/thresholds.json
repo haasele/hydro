@@ -3,6 +3,7 @@
   "factors": {
     "json_dumps": 2.0,
     "json_loads": 2.0,
+    "levenshtein": 2.0,
     "pool_map": 3.0,
     "pool_parallel": 3.0,
     "pool_serial": 3.0,
@@ -12,7 +13,7 @@
     "threads_serial": 3.0
   },
   "floor_ms": 2.0,
-  "generated": "2026-10-29 01:58:53",
+  "generated": "2026-12-14 17:14:56",
   "note": "Generated from the Hydro micro-benchmark baseline. max_ms is the allowed median for a failing run; regenerate with `python3 scripts/check_benchmarks.py --update`.",
   "schema": 1,
   "source": "benchmarks/hydro/results/latest.json",
@@ -85,6 +86,16 @@
       "hydro-jit": {
         "baseline_ms": 14.917,
         "max_ms": 26.105
+      }
+    },
+    "levenshtein": {
+      "hydro-aot": {
+        "baseline_ms": 42.2,
+        "max_ms": 84.4
+      },
+      "hydro-jit": {
+        "baseline_ms": 65.9,
+        "max_ms": 131.8
       }
     },
     "list_append": {

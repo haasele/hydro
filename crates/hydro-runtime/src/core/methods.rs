@@ -2947,115 +2947,132 @@ fn call_user_method_kw(
         ));
     }
 
-    let vararg_index = signature
-        .iter()
-        .position(|param| param.kind == ParamKind::VarArg);
-    if let Some(index) = vararg_index {
-        // Generated Python methods bind `*args` as a tuple (CPython
-        // semantics); native full-entry methods keep the historical list
-        // representation their C-style entries read.
-        let native = value::as_function(function)
-            .is_some_and(|func| matches!(&func.body, value::FunctionBody::Native { .. }));
-        slots[index] = Some(if native {
-            value::list_new(vararg_items)
-        } else {
-            value::tuple_new(vararg_items)
-        });
-    }
-    let kwargs_index = signature
-        .iter()
-        .position(|param| param.kind == ParamKind::KwArg);
-    if let Some(index) = kwargs_index {
-        // The keyword names are freshly allocated, and `extra_keywords` is
-        // native memory the collector cannot scan: root each name (and its
-        // value) before the next allocation, then release the whole batch.
-        let mark = crate::heap::root_values(&[]);
-        let mut pairs: Vec<(i64, i64)> = Vec::with_capacity(extra_keywords.len());
-        for (name, item) in &extra_keywords {
-            let name_value = value::str_alloc(name.clone());
-            crate::heap::root_values(std::slice::from_ref(&name_value));
-            crate::heap::root_values(std::slice::from_ref(item));
-            pairs.push((name_value, *item));
+    // Values bound into `slots` live only in Rust memory while the varargs
+    // tuple, kwargs dict and defaults allocate; root them (and the native
+    // keyword/value vectors) until the callee has copied the argument vector
+    // into its own frame.
+    let bind_mark = crate::heap::root_values(&[]);
+    let mut input_roots: Vec<i64> = slots.iter().flatten().copied().collect();
+    input_roots.extend_from_slice(&vararg_items);
+    input_roots.extend(extra_keywords.iter().map(|(_, item)| *item));
+    crate::heap::root_values(&input_roots);
+    let bound = (|| -> i64 {
+        let vararg_index = signature
+            .iter()
+            .position(|param| param.kind == ParamKind::VarArg);
+        if let Some(index) = vararg_index {
+            // Generated Python methods bind `*args` as a tuple (CPython
+            // semantics); native full-entry methods keep the historical list
+            // representation their C-style entries read.
+            let native = value::as_function(function)
+                .is_some_and(|func| matches!(&func.body, value::FunctionBody::Native { .. }));
+            let vararg_value = if native {
+                value::list_new(vararg_items)
+            } else {
+                value::tuple_new(vararg_items)
+            };
+            crate::heap::push_scoped_root(vararg_value);
+            slots[index] = Some(vararg_value);
         }
-        slots[index] = Some(value::dict_new(pairs));
-        crate::heap::release_roots(mark);
-    }
+        let kwargs_index = signature
+            .iter()
+            .position(|param| param.kind == ParamKind::KwArg);
+        if let Some(index) = kwargs_index {
+            // The keyword names are freshly allocated, and `extra_keywords` is
+            // native memory the collector cannot scan: root each name (and its
+            // value) before the next allocation.
+            let mut pairs: Vec<(i64, i64)> = Vec::with_capacity(extra_keywords.len());
+            for (name, item) in &extra_keywords {
+                let name_value = value::str_alloc(name.clone());
+                crate::heap::push_scoped_root(name_value);
+                pairs.push((name_value, *item));
+            }
+            let kwargs_value = value::dict_new(pairs);
+            crate::heap::push_scoped_root(kwargs_value);
+            slots[index] = Some(kwargs_value);
+        }
 
-    // Fill every unbound slot from its default. This includes the hidden
-    // prefix: a runtime-compiled function carries its tagged body id, globals
-    // and captured environments as keyword-only defaults, and its full entry
-    // reads them before the explicit parameters. Missing explicit arguments
-    // still report CPython's positional-arity error.
-    for (index, param) in signature.iter().enumerate() {
-        if slots[index].is_some() {
-            continue;
-        }
-        match value::default_for_param(assigned_kwdefaults, param) {
-            Some(default) => slots[index] = Some(default),
-            None => {
-                return type_error(format!(
-                    "{receiver_name}.{method}() missing required argument '{}'",
-                    param.name
-                ))
+        // Fill every unbound slot from its default. This includes the hidden
+        // prefix: a runtime-compiled function carries its tagged body id, globals
+        // and captured environments as keyword-only defaults, and its full entry
+        // reads them before the explicit parameters. Missing explicit arguments
+        // still report CPython's positional-arity error.
+        for (index, param) in signature.iter().enumerate() {
+            if slots[index].is_some() {
+                continue;
+            }
+            match value::default_for_param(assigned_kwdefaults, param) {
+                Some(default) => {
+                    crate::heap::push_scoped_root(default);
+                    slots[index] = Some(default);
+                }
+                None => {
+                    return type_error(format!(
+                        "{receiver_name}.{method}() missing required argument '{}'",
+                        param.name
+                    ))
+                }
             }
         }
-    }
 
-    let full: Vec<i64> = slots.into_iter().map(|slot| slot.unwrap_or(NONE)).collect();
-    if let Some(func) = value::as_function(function) {
-        if let value::FunctionBody::Host { token, captures } = &func.body {
-            return crate::host::call_slots(*token, captures, &full, func.flags, &func.name);
-        }
-    }
-    if let Some(func) = value::as_function(function) {
-        if func.flags & (value::FUNCTION_FLAG_GENERATOR | value::FUNCTION_FLAG_ASYNC) != 0 {
-            if signature.iter().all(|param| param.kind.is_positional()) {
-                return builtins::call(function, full.len(), full.as_ptr());
+        let full: Vec<i64> = slots.into_iter().map(|slot| slot.unwrap_or(NONE)).collect();
+        if let Some(func) = value::as_function(function) {
+            if let value::FunctionBody::Host { token, captures } = &func.body {
+                return crate::host::call_slots(*token, captures, &full, func.flags, &func.name);
             }
-            // A keyword-bearing signature (captures or the runtime-compiled
-            // hidden prefix) cannot be re-bound by the generated prologue, so
-            // create the suspended fiber from the fully bound vector, exactly
-            // like the shared binder's keyword path.
-            if entry != 0 {
-                let roots = crate::heap::root_values(&full);
-                let name = func.name.clone();
-                let created = if func.flags & value::FUNCTION_FLAG_ASYNC != 0 {
-                    if func.flags & value::FUNCTION_FLAG_GENERATOR != 0 {
-                        value::fiber_async_generator_new(entry, name, full)
-                    } else {
-                        value::fiber_coroutine_new(entry, name, full)
-                    }
-                } else {
-                    value::fiber_generator_new(entry, name, full)
-                };
-                crate::heap::release_roots(roots);
-                return match created {
-                    Some(fiber) => {
-                        // `@types.coroutine` marks a generator function as an
-                        // awaitable; the marker lives on the function, so copy
-                        // it onto the freshly created fiber before it can be
-                        // awaited.
-                        if func.flags & value::FUNCTION_FLAG_GENERATOR != 0
-                            && func.flags & value::FUNCTION_FLAG_ASYNC == 0
-                            && crate::fiber::function_is_coroutine_marked(function)
-                        {
-                            crate::fiber::mark_iterable_coroutine(fiber);
+        }
+        if let Some(func) = value::as_function(function) {
+            if func.flags & (value::FUNCTION_FLAG_GENERATOR | value::FUNCTION_FLAG_ASYNC) != 0 {
+                if signature.iter().all(|param| param.kind.is_positional()) {
+                    return builtins::call(function, full.len(), full.as_ptr());
+                }
+                // A keyword-bearing signature (captures or the runtime-compiled
+                // hidden prefix) cannot be re-bound by the generated prologue, so
+                // create the suspended fiber from the fully bound vector, exactly
+                // like the shared binder's keyword path.
+                if entry != 0 {
+                    let roots = crate::heap::root_values(&full);
+                    let name = func.name.clone();
+                    let created = if func.flags & value::FUNCTION_FLAG_ASYNC != 0 {
+                        if func.flags & value::FUNCTION_FLAG_GENERATOR != 0 {
+                            value::fiber_async_generator_new(entry, name, full)
+                        } else {
+                            value::fiber_coroutine_new(entry, name, full)
                         }
-                        crate::core::builtins::attach_generator_code(function, fiber);
-                        fiber
-                    }
-                    None => exc::raise_with_message(
-                        RUNTIME_ERROR,
-                        "cannot allocate a generator/coroutine stack",
-                    ),
-                };
+                    } else {
+                        value::fiber_generator_new(entry, name, full)
+                    };
+                    crate::heap::release_roots(roots);
+                    return match created {
+                        Some(fiber) => {
+                            // `@types.coroutine` marks a generator function as an
+                            // awaitable; the marker lives on the function, so copy
+                            // it onto the freshly created fiber before it can be
+                            // awaited.
+                            if func.flags & value::FUNCTION_FLAG_GENERATOR != 0
+                                && func.flags & value::FUNCTION_FLAG_ASYNC == 0
+                                && crate::fiber::function_is_coroutine_marked(function)
+                            {
+                                crate::fiber::mark_iterable_coroutine(fiber);
+                            }
+                            crate::core::builtins::attach_generator_code(function, fiber);
+                            fiber
+                        }
+                        None => exc::raise_with_message(
+                            RUNTIME_ERROR,
+                            "cannot allocate a generator/coroutine stack",
+                        ),
+                    };
+                }
+                return type_error(format!(
+                    "{receiver_name}.{method}() cannot bind keywords for a generator"
+                ));
             }
-            return type_error(format!(
-                "{receiver_name}.{method}() cannot bind keywords for a generator"
-            ));
         }
-    }
-    crate::core::builtins::call_full_entry(entry, &full)
+        crate::core::builtins::call_full_entry(entry, &full)
+    })();
+    crate::heap::release_roots(bind_mark);
+    bound
 }
 
 /// Keyword arguments decoded from the `[name, value, ...]` buffer passed by

@@ -11882,6 +11882,30 @@ impl<'a> Lowerer<'a> {
             ast::Expr::Constant(c) if matches!(c.value, ast::Constant::None) => {
                 Ty::Concrete(Type::None)
             }
+            // Parameterized builtin containers keep their runtime receiver
+            // kind even though the IR type carries no element type: `list[int]`
+            // is a `list` (so subscripting and `len` take the typed list fast
+            // path), `dict[str, int]` a `dict`, and so on. The element types
+            // are validated by the strict checker, not encoded in the IR.
+            ast::Expr::Subscript(subscript) => {
+                if self.future_annotations {
+                    return Ty::Concrete(Type::Any);
+                }
+                let base = match &*subscript.value {
+                    ast::Expr::Name(name) => match name.id.as_str() {
+                        "list" | "List" => Some(Type::List),
+                        "dict" | "Dict" => Some(Type::Dict),
+                        "tuple" | "Tuple" => Some(Type::Tuple),
+                        "set" | "Set" => Some(Type::Set),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match base {
+                    Some(ty) => Ty::Concrete(ty),
+                    None => Ty::Concrete(Type::Any),
+                }
+            }
             _ => Ty::Concrete(Type::Any),
         }
     }

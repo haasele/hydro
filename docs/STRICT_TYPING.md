@@ -36,3 +36,29 @@ Selection, in order: the `# hydro: types=<mode>` pragma in the file, the
 formatting, CRLF and UTF-8 are preserved), `analyze` returns the `HYD03xx`
 diagnostics and `render_diagnostics` prints them cargo style. Tea exposes them
 through `tea check` and `tea lint`.
+
+## What written types unlock in codegen
+
+The frontend still erases element types in the IR (`Type::List`, `Type::Str`,
+`Type::Int`), but the written annotation now preserves the receiver kind for
+parameterized builtin containers (`list[int]`, `list[str]`, `dict[str, int]`,
+`tuple[int, ...]`, `set[int]`) instead of treating the annotation as `Any`.
+Codegen uses that type information to select specialized lowering:
+
+* `str` receivers choose the ASCII string-index, single-character equality and
+  `len` fast paths without the generic runtime dispatch chain.
+* `list[int]` / `list[str]` receivers keep their `list` kind and take the typed
+  element load/store, `len` and loop-view fast paths; the written element type
+  is checked by the strict diagnostics (`HYD0304`/`HYD0306`).
+* `int` operands choose the checked tagged-int arithmetic/comparison fast paths,
+  and a positive constant-step `for i in range(...)` lowers to an untagged
+  payload counter with one range check per increment.
+
+The runtime tag/kind guards are deliberately **not** skipped for annotations:
+Python annotations are not enforced at runtime, a `list` value may be a
+subclass with an overridden `__getitem__`/`__setitem__`, an `int` may promote
+to a heap `BigInt`, and a `str` may be a subclass with its own `__eq__`.
+Every fast path therefore guards the exact representation it needs (including
+negative indices, bool/big-int indexes, non-ASCII text and keyed/mixed
+`min`/`max`) and branches to the unchanged runtime implementation on any
+mismatch, so `none`, `implied` and `strict` keep identical CPython semantics.

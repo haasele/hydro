@@ -2,8 +2,9 @@
 //!
 //! Every object the collector owns has two allocations from the same pool:
 //!
-//! * a fixed 16-byte [`HydroObj`] header holding `kind`, the collector colour,
-//!   the payload size class and the payload pointer;
+//! * a fixed 40-byte [`HydroObj`] header holding `kind`, the collector colour,
+//!   the payload size class, the payload pointer and the codegen fast-view
+//!   cache;
 //! * a payload block sized for the concrete payload type selected by `kind`
 //!   (`String`, `f64`, `Vec<i64>`, `DictData`, `Box<FiberState>`, ...).
 //!
@@ -81,7 +82,7 @@ const MAX_SLAB_OBJECTS: usize = 512;
 /// Fixed header size; asserted below.
 const HEADER_SIZE: usize = std::mem::size_of::<HydroObj>();
 
-const _: () = assert!(HEADER_SIZE == 16, "HydroObj header must stay 16 bytes");
+const _: () = assert!(HEADER_SIZE == 40, "HydroObj header must stay 40 bytes");
 const _: () = assert!(
     HEADER_SIZE.is_multiple_of(MIN_ALIGN),
     "HydroObj header must satisfy the minimum payload alignment"
@@ -435,9 +436,15 @@ impl ObjectPool {
                     kind,
                     marked: AtomicU8::new(WHITE),
                     class,
+                    fast_flags: 0,
+                    _pad: 0,
                     data: payload,
+                    fast_ptr: ptr::null_mut(),
+                    fast_len: 0,
+                    fast_aux: 0,
                 },
             );
+            (*header).refresh_fast_fields();
         }
         self.live += 1;
         header
