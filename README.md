@@ -126,12 +126,12 @@ compute-bound comparison.
   ```bash
   # Debian / Ubuntu
   sudo apt-get install -y build-essential pkg-config libbz2-dev liblzma-dev libgdbm-dev libgdbm-compat-dev libexpat1-dev libsqlite3-dev zlib1g-dev libzstd-dev libssl-dev
-  # Fedora / RHEL 9+ / Alma / Rocky (RHEL 8: enable the PowerTools/CRB repo first)
+  # Fedora / RHEL 8 / Alma 8 / Rocky 8 (RHEL/Alma/Rocky 9: insert --enablerepo=crb after -y, gdbm-devel lives there)
   sudo dnf install -y gcc make pkgconf-pkg-config bzip2-devel xz-devel gdbm-devel expat-devel sqlite-devel zlib-devel libzstd-devel openssl-devel
   # Arch / CachyOS / Manjaro
   sudo pacman -S --needed base-devel pkgconf bzip2 xz gdbm expat sqlite zlib zstd openssl
   # openSUSE
-  sudo zypper install -y gcc make pkg-config libbz2-devel xz-devel gdbm-devel libexpat-devel sqlite3-devel zlib-devel libzstd-devel libopenssl-devel
+  sudo zypper install -y gcc make pkgconf libbz2-devel xz-devel gdbm-devel libexpat-devel sqlite3-devel zlib-devel libzstd-devel libopenssl-devel
   # Alpine
   sudo apk add build-base pkgconf bzip2-dev xz-dev gdbm-dev expat-dev sqlite-dev zlib-dev zstd-dev openssl-dev
   ```
