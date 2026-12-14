@@ -553,7 +553,7 @@ pub extern "C" fn hydro_bind_class_kwargs(
             "class constructor keyword slot index is out of range",
         );
     }
-    let Some(dict) = value::as_dict_data(mapping) else {
+    let Some(mapping) = value::mapping_pairs(mapping) else {
         return exc::raise_with_message(
             exc::TYPE_ERROR,
             &format!(
@@ -564,7 +564,7 @@ pub extern "C" fn hydro_bind_class_kwargs(
     };
     // Snapshot before mutating: `slots`/the kwargs dict may be updated while
     // iterating, and the mapping itself is merely a live argument.
-    let entries = dict.entries().to_vec();
+    let entries = mapping.to_vec();
     let kwargs = if kwarg_index >= 0 {
         Some(slots.wrapping_add(kwarg_index as usize))
     } else {

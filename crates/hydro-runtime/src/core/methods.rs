@@ -3406,11 +3406,46 @@ pub(crate) fn call_kw(
     if value::as_class(obj).is_some() {
         match value::class_lookup(obj, &method) {
             Some(value::ClassEntry::Method(kind, function))
-                if matches!(kind, MethodKind::Classmethod | MethodKind::Staticmethod)
-                    && !value::function_signature(function).is_empty()
-                    && value::function_full_entry(function) != 0 =>
+                if matches!(kind, MethodKind::Classmethod | MethodKind::Staticmethod) =>
             {
-                return call_user_method(obj, obj, kind, function, &method, &args, &keywords.items);
+                // A native classmethod/staticmethod may declare dynamic
+                // keywords even when it carries no generated signature (the
+                // `_testcapi.MethClass`/`MethStatic` calling-convention
+                // holders). Dispatch the class-bound receiver through the
+                // module's keyword entry, exactly like the instance path.
+                if let Some(func) = value::as_function(function) {
+                    if let value::FunctionBody::Native { module, name } = &func.body {
+                        if crate::modules::native_accepts_keywords(module, name) {
+                            let mut call_args = Vec::with_capacity(args.len() + 1);
+                            if matches!(kind, MethodKind::Classmethod) {
+                                call_args.push(obj);
+                            }
+                            call_args.extend_from_slice(&args);
+                            return crate::modules::call_native_kw(
+                                module,
+                                name,
+                                call_args.len(),
+                                call_args.as_ptr(),
+                                kwargc,
+                                kw_argv,
+                            );
+                        }
+                    }
+                }
+                if !value::function_signature(function).is_empty()
+                    && value::function_full_entry(function) != 0
+                {
+                    return call_user_method(
+                        obj,
+                        obj,
+                        kind,
+                        function,
+                        &method,
+                        &args,
+                        &keywords.items,
+                    );
+                }
+                return keywords.reject("class", &method);
             }
             // A dynamically built class stores `staticmethod(...)` and
             // `classmethod(...)` results as descriptor attributes. Resolve
@@ -3501,7 +3536,11 @@ pub(crate) fn call_kw(
                     if let value::FunctionBody::Native { module, name } = &func.body {
                         if crate::modules::native_accepts_keywords(module, name) {
                             let mut call_args = Vec::with_capacity(args.len() + 1);
-                            call_args.push(obj);
+                            match kind {
+                                MethodKind::Staticmethod => {}
+                                MethodKind::Classmethod => call_args.push(state.class),
+                                _ => call_args.push(obj),
+                            }
                             call_args.extend_from_slice(&args);
                             return crate::modules::call_native_kw(
                                 module,
@@ -3842,7 +3881,10 @@ pub(crate) fn method_star_kw(
         }
     }
     if star_map != NONE {
-        let Some(mapping) = value::as_dict(star_map) else {
+        // Accept every mapping operand, matching CPython's `**` unpacking
+        // (native `OrderedDict`/`defaultdict`/dict-subclass instances do not
+        // expose plain dict storage but do implement the mapping protocol).
+        let Some(mapping) = value::mapping_pairs(star_map) else {
             return type_error(format!(
                 "argument after ** must be a mapping, not '{}'",
                 value::type_name(star_map)
@@ -16273,11 +16315,18 @@ fn thread_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 }
                 let deadline =
                     std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds);
+                // A timed join may block for its whole deadline. Park for the
+                // stop-the-world collector while it waits (the loop only reads
+                // atomics and sleeps, so it never allocates or mutates while
+                // parked); otherwise a collection triggered by a worker cannot
+                // find this thread at a safepoint and the two wait forever.
+                crate::heap::blocking_enter();
                 while !thread.finished.load(Ordering::Acquire)
                     && std::time::Instant::now() < deadline
                 {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
+                crate::heap::blocking_leave();
                 return NONE;
             }
             let id = thread.id.load(Ordering::Acquire);

@@ -4504,6 +4504,18 @@ pub(crate) fn active_threads() -> usize {
     ACTIVE_THREADS.load(Ordering::Acquire)
 }
 
+/// The ids of every registered live thread, sorted ascending.
+///
+/// `threading.enumerate()` maps these to its identity-stable `Thread` objects.
+/// A thread is removed from the registry by [`leave_thread`] before it exits,
+/// so the list never names a dead worker.
+pub(crate) fn thread_ids() -> Vec<i64> {
+    let registry = lock_thread_registry();
+    let mut ids: Vec<i64> = registry.keys().copied().collect();
+    ids.sort_unstable();
+    ids
+}
+
 /// Resets the collector and thread registry in a freshly forked child.
 ///
 /// `fork` only duplicates the calling thread, so every registration of a

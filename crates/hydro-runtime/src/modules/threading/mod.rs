@@ -114,6 +114,7 @@ fn threading_call(function: &str, args: &[i64]) -> i64 {
         "current_thread" => threading_current_thread(),
         "main_thread" => threading_thread_for_ident(1),
         "active_count" => encode_int(heap::active_threads() as i64),
+        "enumerate" => threading_enumerate(),
         "_threadbase_init" => NONE,
         "_threadbase_run" => NONE,
         "_threadbase_start" => crate::modules::_thread::threadbase_start(args),
@@ -169,6 +170,62 @@ fn current_thread_daemon() -> bool {
 /// `threading.current_thread()`: the `Thread` object for the running thread.
 fn threading_current_thread() -> i64 {
     threading_thread_for_ident(heap::current_thread_id())
+}
+
+/// `threading.enumerate()`: the live `Thread` objects, main thread first.
+///
+/// `test.support.threading_helper` and the official `test_threading`/
+/// `test_os` suite list running threads this way, so the result must be a real
+/// list of the same identity-stable objects `current_thread()` returns. The
+/// registry already drops a worker before it exits, so no dead thread leaks
+/// into the snapshot.
+/// The live thread ids used by `enumerate()`/`_active`.
+///
+/// The registry is authoritative once the runtime has installed its main
+/// registration; a fresh unit-test process may not have done so yet, and the
+/// calling thread is always an observable live thread.
+fn live_thread_ids() -> Vec<i64> {
+    let mut ids = heap::thread_ids();
+    let current = heap::current_thread_id();
+    if !ids.contains(&current) {
+        ids.push(current);
+        ids.sort_unstable();
+    }
+    ids
+}
+
+fn threading_enumerate() -> i64 {
+    let ids = live_thread_ids();
+    let roots = heap::root_values(&[]);
+    let mut threads = Vec::with_capacity(ids.len());
+    for id in ids {
+        let thread = threading_thread_for_ident(id);
+        heap::push_scoped_root(thread);
+        threads.push(thread);
+    }
+    let list = value::list_new(threads);
+    heap::release_roots(roots);
+    list
+}
+
+/// `threading._active`: the `{ident: Thread}` snapshot of live threads.
+///
+/// CPython updates this mapping as threads start and exit; Hydro derives it
+/// from the live thread registry on each read, so an exited worker disappears
+/// and every value is the same identity-stable `Thread` object
+/// `current_thread()` returns.
+fn threading_active() -> i64 {
+    let ids = live_thread_ids();
+    let roots = heap::root_values(&[]);
+    let mut pairs = Vec::with_capacity(ids.len());
+    for id in ids {
+        let thread = threading_thread_for_ident(id);
+        heap::push_scoped_root(thread);
+        pairs.push((encode_int(id), thread));
+    }
+    let dict = value::dict_new(pairs);
+    heap::release_roots(roots);
+    dict
 }
 
 // threading.Thread
@@ -1947,6 +2004,7 @@ fn threading_constant(name: &str) -> Option<i64> {
         "local" => Some(threading_local_class()),
         "BrokenBarrierError" => Some(broken_barrier_class()),
         "_dangling" => Some(threading_dangling()),
+        "_active" => Some(threading_active()),
         // `threading.TIMEOUT_MAX`, matching CPython's `PY_TIMEOUT_MAX` seconds.
         "TIMEOUT_MAX" => Some(value::float_new(9_223_372_036.854_775)),
         // `threading._PyRLock` is the pure-Python reentrant lock class; Hydro

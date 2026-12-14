@@ -6385,7 +6385,7 @@ impl Interp {
             match &keyword.arg {
                 Some(argument) => keywords.push((argument.to_string(), item)),
                 None => {
-                    let Some(entries) = value::as_dict(item) else {
+                    let Some(entries) = value::mapping_pairs(item) else {
                         return Err(type_error("argument after ** must be a mapping"));
                     };
                     let entries = entries.to_vec();
@@ -6605,7 +6605,7 @@ impl Interp {
                 None => {
                     let mapping = self.eval(value)?;
                     self.roots.push(mapping);
-                    let Some(entries) = value::as_dict(mapping) else {
+                    let Some(entries) = value::mapping_pairs(mapping) else {
                         return Err(type_error("a mapping is required after **"));
                     };
                     let entries = entries.to_vec();
@@ -7597,9 +7597,20 @@ pub(crate) fn builtin_compile(args: &[i64]) -> i64 {
         }
     };
     let flags = if args.len() > 3 && args[3] != value::NONE {
-        match value::as_integer(args[3]) {
-            Some(flags) => flags,
-            None => {
+        // `flags` goes through `PyNumber_Index`: an object with `__index__`
+        // (test_call's `IntWithDict`) is accepted even when it is not an
+        // exact `int`.
+        match container::index_bigint(args[3]) {
+            Ok(Some(value)) => match i64::try_from(value) {
+                Ok(flags) => flags,
+                Err(_) => {
+                    return exc::raise_with_message(
+                        ExcKind::OverflowError.tag(),
+                        "compile(): flags do not fit in a C long",
+                    )
+                }
+            },
+            Ok(None) => {
                 return exc::raise_with_message(
                     ExcKind::TypeError.tag(),
                     &format!(
@@ -7608,6 +7619,7 @@ pub(crate) fn builtin_compile(args: &[i64]) -> i64 {
                     ),
                 )
             }
+            Err(()) => return value::NONE,
         }
     } else {
         0
@@ -7623,14 +7635,27 @@ pub(crate) fn builtin_compile(args: &[i64]) -> i64 {
         .unwrap_or(false);
     if let Some(optimize) = args.get(5) {
         if *optimize != value::NONE {
-            let Some(level) = value::as_integer(*optimize) else {
-                return exc::raise_with_message(
-                    ExcKind::TypeError.tag(),
-                    &format!(
-                        "'{}' object cannot be interpreted as an integer",
-                        value::type_name(*optimize)
-                    ),
-                );
+            // `optimize` is also `PyNumber_Index`-converted.
+            let level = match container::index_bigint(*optimize) {
+                Ok(Some(value)) => match i64::try_from(value) {
+                    Ok(level) => level,
+                    Err(_) => {
+                        return exc::raise_with_message(
+                            ExcKind::OverflowError.tag(),
+                            "compile(): optimize does not fit in a C long",
+                        )
+                    }
+                },
+                Ok(None) => {
+                    return exc::raise_with_message(
+                        ExcKind::TypeError.tag(),
+                        &format!(
+                            "'{}' object cannot be interpreted as an integer",
+                            value::type_name(*optimize)
+                        ),
+                    )
+                }
+                Err(()) => return value::NONE,
             };
             if !(-1..=2).contains(&level) {
                 return exc::raise_with_message(

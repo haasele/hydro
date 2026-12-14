@@ -3444,7 +3444,10 @@ pub(crate) fn call_star_kw(
         }
     }
     if star_map != NONE {
-        let Some(mapping) = value::as_dict(star_map) else {
+        // `**` accepts any mapping, not just an exact `dict`: native
+        // `OrderedDict`, `defaultdict` and dict-subclass instances implement
+        // the mapping protocol too (CPython calls `keys()`/`__getitem__`).
+        let Some(mapping) = value::mapping_pairs(star_map) else {
             return exc::raise_with_message(
                 TYPE_ERROR,
                 &format!(
@@ -3453,7 +3456,7 @@ pub(crate) fn call_star_kw(
                 ),
             );
         };
-        // Copy before allocating: the slice borrows the dict.
+        // Copy before allocating: the slice borrows the mapping.
         let entries: Vec<(i64, i64)> = mapping.to_vec();
         for (key, item) in entries {
             let Some(keyword) = value::as_str(key) else {
@@ -4370,6 +4373,73 @@ pub(crate) fn call_kw(
                             "{}() got multiple values for argument '{keyword}'",
                             builtin.name()
                         ),
+                    );
+                }
+                slots[index] = Some(pair[1]);
+                provided = provided.max(index + 1);
+            }
+            let bound: Vec<i64> = slots
+                .into_iter()
+                .take(provided)
+                .map(|slot| slot.unwrap_or(NONE))
+                .collect();
+            return call_builtin_traced(*builtin, function, bound.len(), bound.as_ptr());
+        }
+        // `compile(source, filename, mode, flags=0, dont_inherit=False,
+        // optimize=-1, *, _feature_version=-1)`: CPython accepts the first
+        // six parameters by name; `_feature_version` is a keyword-only
+        // compatibility knob with no effect here (the parser already targets
+        // 3.14). The AST/bytecode path still runs through the positional
+        // `builtin_compile` below.
+        if matches!(builtin, Builtin::Compile) {
+            let args = if argc == 0 {
+                Vec::new()
+            } else {
+                // SAFETY: nil with argc > 0 was rejected by the caller.
+                unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
+            };
+            const COMPILE_PARAMS: [&str; 6] = [
+                "source",
+                "filename",
+                "mode",
+                "flags",
+                "dont_inherit",
+                "optimize",
+            ];
+            if args.len() > COMPILE_PARAMS.len() {
+                return builtin_arity_error("compile", "3 to 6", args.len());
+            }
+            let mut slots: Vec<Option<i64>> = vec![None; COMPILE_PARAMS.len()];
+            for (index, argument) in args.into_iter().enumerate() {
+                slots[index] = Some(argument);
+            }
+            let pairs = if kwargc == 0 {
+                &[][..]
+            } else {
+                // SAFETY: the caller validated the buffer and its length.
+                unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) }
+            };
+            let mut provided = slots
+                .iter()
+                .rposition(Option::is_some)
+                .map_or(0, |index| index + 1);
+            for pair in pairs.as_chunks::<2>().0 {
+                let Some(keyword) = value::as_str(pair[0]) else {
+                    return exc::raise_with_message(TYPE_ERROR, "keyword name must be str");
+                };
+                if keyword == "_feature_version" {
+                    continue;
+                }
+                let Some(index) = COMPILE_PARAMS.iter().position(|param| *param == keyword) else {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("compile() got an unexpected keyword argument '{keyword}'"),
+                    );
+                };
+                if slots[index].is_some() {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("compile() got multiple values for argument '{keyword}'"),
                     );
                 }
                 slots[index] = Some(pair[1]);

@@ -1188,6 +1188,7 @@ module os
   const supports_fd ty=Set
   const supports_follow_symlinks ty=Set
   const supports_effective_ids ty=Set
+  const supports_bytes_environ ty=Bool
 module os.path
   fn join min=0 max=18446744073709551615 ret=Str params=[] dynamic_keywords=false
   fn basename min=1 max=1 ret=Str params=[] dynamic_keywords=false
@@ -1751,6 +1752,7 @@ module threading
   fn Condition min=0 max=1 ret=Any params=[] dynamic_keywords=false
   fn get_ident min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn active_count min=0 max=0 ret=Int params=[] dynamic_keywords=false
+  fn enumerate min=0 max=0 ret=List params=[] dynamic_keywords=false
   fn current_thread min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn main_thread min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn _threadbase_init min=1 max=4 ret=None params=[] dynamic_keywords=false
@@ -1765,6 +1767,7 @@ module threading
   const local ty=Any
   const BrokenBarrierError ty=Any
   const _dangling ty=List
+  const _active ty=Dict
   const TIMEOUT_MAX ty=Float
   const _PyRLock ty=Any
   const _CRLock ty=Any
@@ -5633,6 +5636,7 @@ module posix
   const supports_fd ty=Set
   const supports_follow_symlinks ty=Set
   const supports_effective_ids ty=Set
+  const supports_bytes_environ ty=Bool
 module posixpath
   fn join min=0 max=18446744073709551615 ret=Str params=[] dynamic_keywords=false
   fn basename min=1 max=1 ret=Str params=[] dynamic_keywords=false
@@ -7215,6 +7219,7 @@ module _testcapi
   fn config_get min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn err_formatunraisable min=2 max=12 ret=None params=[] dynamic_keywords=false
   fn pyobject_vectorcall min=3 max=3 ret=Any params=[] dynamic_keywords=false
+  fn pyobject_fastcalldict min=2 max=3 ret=Any params=[] dynamic_keywords=false
   fn pyvectorcall_call min=2 max=3 ret=Any params=[] dynamic_keywords=false
   fn function_setvectorcall min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn remove_mem_hooks min=0 max=0 ret=None params=[] dynamic_keywords=false
@@ -7222,6 +7227,30 @@ module _testcapi
   fn run_in_subinterp min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn awaitType.__init__ min=2 max=2 ret=None params=[] dynamic_keywords=false
   fn awaitType.__await__ min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn meth_varargs min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn meth_varargs_keywords min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn meth_fastcall min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn meth_fastcall_keywords min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn meth_noargs min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn meth_o min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethInstance.meth_varargs min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethInstance.meth_varargs_keywords min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethInstance.meth_fastcall min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethInstance.meth_fastcall_keywords min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethInstance.meth_noargs min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethInstance.meth_o min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethClass.meth_varargs min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethClass.meth_varargs_keywords min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethClass.meth_fastcall min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethClass.meth_fastcall_keywords min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethClass.meth_noargs min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethClass.meth_o min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethStatic.meth_varargs min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethStatic.meth_varargs_keywords min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethStatic.meth_fastcall min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethStatic.meth_fastcall_keywords min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethStatic.meth_noargs min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
+  fn MethStatic.meth_o min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
   const WITH_PYMALLOC ty=Bool
   const WITH_MIMALLOC ty=Bool
   const UCHAR_MAX ty=Int
@@ -7240,6 +7269,9 @@ module _testcapi
   const PY_SSIZE_T_MIN ty=Int
   const PY_SSIZE_T_MAX ty=Int
   const awaitType ty=Any
+  const MethInstance ty=Any
+  const MethClass ty=Any
+  const MethStatic ty=Any
 module _testlimitedcapi
   fn sequence_getitem min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn sequence_setitem min=3 max=3 ret=None params=[] dynamic_keywords=false

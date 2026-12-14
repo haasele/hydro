@@ -124,6 +124,8 @@ pub static THREADING: ModuleSpec = ModuleSpec {
         f("Condition", 0, 1, Type::Any),
         f("get_ident", 0, 0, Type::Int),
         f("active_count", 0, 0, Type::Int),
+        // `enumerate()`: the live `Thread` objects, main thread first.
+        f("enumerate", 0, 0, Type::List),
         // `current_thread()`/`main_thread()`: `Thread` objects representing the
         // running and the interpreter's main thread.
         f("current_thread", 0, 0, Type::Any),
@@ -156,6 +158,8 @@ pub static THREADING: ModuleSpec = ModuleSpec {
         // weak set for introspection. Hydro exposes a list holding the main
         // thread, which is what `list(threading._dangling)` iterates.
         c("_dangling", Type::List),
+        // `threading._active`: `{ident: Thread}` for the live threads.
+        c("_active", Type::Dict),
         // `threading.TIMEOUT_MAX`: the largest accepted blocking timeout.
         c("TIMEOUT_MAX", Type::Float),
         // `threading._PyRLock`/`._CRLock`: the pure-Python and C reentrant
