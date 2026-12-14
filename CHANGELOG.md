@@ -109,6 +109,39 @@ initial state of the first runnable core.
 - Documented the Tea contract (`lint --init-conventions [--write]`, `--fix`,
   `--deny`) and the `_` (not `-`) rule for directory and file names.
 
+### Hydro Semantics — HS5 (graph-based dead-code elimination)
+
+- Added the Hydro-native reachability pass on the typed IR, run before codegen
+  only for `semantics = "hydro"`: functions reachable from `[app] entry`, the
+  loaded module initializers, `run` edges, decorators, class instantiation,
+  callbacks and address/name/string references are kept; unreachable functions
+  are removed from `Program::functions` and all `FunctionId`s are remapped
+  without changing the IR or ABI contracts. `PythonCompatible` is untouched.
+- Added the conservative rules: computed-name dynamic access keeps the module
+  it can reach (`getattr`/`setattr`, `globals`/`locals`/`vars`, `eval`/`exec`,
+  `importlib`, `__import__`), decorated definitions, dunders, `__init_subclass__`,
+  `__all__` entries and entry points stay; unreachable classes keep only their
+  dunder/reachable methods.
+- Added `[build] prune` to `hydro.toml` (strict boolean, default `true`) and the
+  `CompileOptions::prune(bool)` opt-out; `prune = false` leaves the pre-HS5
+  output unchanged.
+- Added deterministic `.hydro/graphs/pruned.json` with sorted `kept`/`removed`
+  entries (`name`, `file`, `reason`: `unreachable`, `dynamic access keeps
+  module`, `reachable`, `entry`, `module initializer`, `decorator`, `dunder`,
+  `__all__`, `address reference`).
+- Added codegen `AotOptions::function_sections` (with
+  `compile_object_with_aot_options` and `aot_cache_key_with_aot_options`) for
+  per-function sections so Tea can link AOT binaries with `strip` and
+  `-Wl,--gc-sections`; kept `CodegenOptions` struct-literal-compatible with
+  existing callers. Documented the size-oriented cold-function follow-up
+  without implementing it.
+- Tests: reachability/report determinism/opt-out/Python-compatible invariance
+  (`crates/hydro-frontend/tests/hydro_semantics_prune.rs`), runtime-graph
+  soundness oracle under JIT and AOT plus a multi-layer stdlib fixture size and
+  output parity test (`crates/hydro-codegen/tests/hydro_semantics_prune.rs`,
+  `tests/prune_project/`). The fixture's pruned AOT object is 347848 bytes
+  versus 430520 bytes unpruned (26 versus 41 functions).
+
 ### License — FSL-1.1-ALv2 with compiled-output exception
 - Hydro (and Tea) move from `MIT OR Apache-2.0` to the **Functional Source License 1.1,
   ALv2 future license**: free to use, modify and redistribute for any purpose except a

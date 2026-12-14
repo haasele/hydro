@@ -90,7 +90,7 @@ impl TypeMode {
 
 /// Per-compilation options. Extend additively; the toolchain maps CLI flags and
 /// project configuration onto this.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct CompileOptions {
     /// Typing mode. Defaults to [`TypeMode::Strict`].
     pub types: TypeMode,
@@ -102,14 +102,28 @@ pub struct CompileOptions {
     /// so `hydro-runtime` can append start/end records to
     /// `.hydro/graphs/execution.ndjson`.
     pub graph: bool,
+    /// Graph-based dead-code pruning (HS5), default `true`. It only applies in
+    /// [`SemanticsMode::HydroNative`]; the default
+    /// [`SemanticsMode::PythonCompatible`] pipeline ignores it completely.
+    pub prune: bool,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        CompileOptions {
+            types: TypeMode::default(),
+            semantics: SemanticsMode::default(),
+            graph: false,
+            prune: true,
+        }
+    }
 }
 
 impl CompileOptions {
     pub fn with_types(types: TypeMode) -> CompileOptions {
         CompileOptions {
             types,
-            semantics: SemanticsMode::default(),
-            graph: false,
+            ..CompileOptions::default()
         }
     }
 
@@ -122,6 +136,15 @@ impl CompileOptions {
     /// Turns on the opt-in runtime execution graph.
     pub fn with_graph(mut self, graph: bool) -> CompileOptions {
         self.graph = graph;
+        self
+    }
+
+    /// Enables or disables graph-based dead-code pruning (HS5).
+    ///
+    /// `false` disables the pass; `true` keeps the default. It only has an
+    /// effect in [`SemanticsMode::HydroNative`].
+    pub fn prune(mut self, prune: bool) -> CompileOptions {
+        self.prune = prune;
         self
     }
 }

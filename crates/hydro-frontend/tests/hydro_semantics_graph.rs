@@ -80,6 +80,7 @@ fn provenance_resolves_every_run_call_with_exact_spans() {
         types: hydro_frontend::TypeMode::None,
         semantics: SemanticsMode::HydroNative,
         graph: false,
+        prune: true,
     };
     check_file_with_options(&root.join("executors/main.py"), &options).expect("compile");
 

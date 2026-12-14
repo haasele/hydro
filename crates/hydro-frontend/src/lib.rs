@@ -21,6 +21,7 @@ pub mod layers;
 mod lower;
 pub mod project;
 pub mod provenance;
+pub mod prune;
 mod run_syntax;
 mod sema;
 pub mod session;
@@ -41,6 +42,7 @@ pub use layers::{
 };
 pub use project::{init_project, scaffold_files, ScaffoldFile};
 pub use provenance::{annotate, ProvenanceCall};
+pub use prune::{PrunedFunction, PrunedReport};
 pub use session::{
     is_incomplete, SessionCompiler, SessionEntry, SessionFragment, SessionImport, SessionOptions,
 };
@@ -223,10 +225,16 @@ pub fn check_file_with_options(
         }
         // Hydro projects import `composables`/`models` from the project root,
         // not only from the entry file's directory.
+        let prune_enabled = options.prune
+            && discovered
+                .as_ref()
+                .and_then(|found| found.config.prune)
+                .unwrap_or(true);
         let hydro = HydroCompile {
             registry: composables::Registry::discover(&project_root),
             types: mode,
             graph: options.graph,
+            prune: prune_enabled,
         };
         check_file_uncached_with_root(path, Some(&project_root), Some(hydro))
     } else {
@@ -313,6 +321,9 @@ pub fn compile_project_with_options(
     }
     if let Some(types) = discovered.config.types {
         compile_options.types = types;
+    }
+    if let Some(prune) = discovered.config.prune {
+        compile_options.prune = compile_options.prune && prune;
     }
 
     let relative = entry.replace('.', "/");
@@ -468,6 +479,9 @@ struct HydroCompile {
     types: TypeMode,
     /// Opt-in runtime execution graph (HS3).
     graph: bool,
+    /// Graph-based dead-code pruning (HS5), after `[build] prune` and
+    /// `CompileOptions::prune`.
+    prune: bool,
 }
 
 /// Parsed, `run`-prepared module plus its template side table.
@@ -563,7 +577,20 @@ fn check_file_uncached_with_root(
         let _ = crate::provenance::write(hydro.registry.root(), &calls);
     }
 
-    lower_modules(&loader.units, &loader.namespaces, compat_runtime_errors())
+    let prune_request = loader
+        .hydro
+        .as_ref()
+        .filter(|hydro| hydro.prune)
+        .map(|hydro| prune::PruneRequest {
+            root: hydro.registry.root(),
+            registry: &hydro.registry,
+        });
+    lower_modules(
+        &loader.units,
+        &loader.namespaces,
+        compat_runtime_errors(),
+        prune_request,
+    )
 }
 
 /// Rejects importing a `run name():` function from another file. Such a name is
@@ -907,7 +934,12 @@ pub fn check_pytest_file(path: &Path) -> Result<Program, Vec<Diagnostic>> {
             "cannot read module",
         )]);
     }
-    lower_modules(&loader.units, &loader.namespaces, compat_runtime_errors())
+    lower_modules(
+        &loader.units,
+        &loader.namespaces,
+        compat_runtime_errors(),
+        None,
+    )
 }
 
 /// A parsed module in dependency order (dependencies before importers).
@@ -5776,6 +5808,7 @@ fn lower_modules(
     units: &[LoadedModule],
     namespaces: &[String],
     compat_runtime_errors: bool,
+    prune_request: Option<prune::PruneRequest<'_>>,
 ) -> Result<Program, Vec<Diagnostic>> {
     let entry_index = units.len() - 1;
     // Reversed package/submodule cycles and the initializer order they imply.
@@ -5789,6 +5822,11 @@ fn lower_modules(
         .map(|(index, unit)| (unit.name.clone(), index))
         .collect();
     let mut all_functions: Vec<hydro_ir::Function> = Vec::new();
+    // Per-unit function-id ranges, top-level module function bindings and
+    // module global keys, carried to the HS5 pruning pass.
+    let mut unit_ranges: Vec<(usize, usize)> = Vec::with_capacity(units.len());
+    let mut unit_top_level: Vec<HashMap<String, FunctionId>> = Vec::with_capacity(units.len());
+    let mut unit_module_keys: Vec<String> = Vec::with_capacity(units.len());
     let mut exports: Vec<HashMap<String, lower::UserExport>> = vec![HashMap::new(); units.len()];
     // Whether each unit installs names into its own namespace at runtime;
     // importers of such a module bind unknown members late.
@@ -5952,6 +5990,7 @@ fn lower_modules(
         let module_aliases = lowerer.exported_module_aliases();
         let exported_classes = lowerer.exported_class_signatures();
         let exported_functions = lowerer.exported_function_signatures();
+        let top_level_functions = lowerer.global_function_ids();
         let lower_diags = std::mem::take(&mut lowerer.diags);
         drop(lowerer);
         for (class, init, mut signature) in exported_classes {
@@ -6017,6 +6056,13 @@ fn lower_modules(
         };
         let emitted = sema::emit(&module_hir, &mut infer);
         all_functions.extend(emitted.functions);
+        unit_ranges.push((base as usize, all_functions.len()));
+        unit_top_level.push(top_level_functions);
+        unit_module_keys.push(if index == entry_index {
+            "__main__".to_string()
+        } else {
+            unit.name.clone()
+        });
         if index == entry_index {
             entry_main = base;
         }
@@ -6032,11 +6078,23 @@ fn lower_modules(
         0,
     );
 
-    Ok(Program {
+    let program = Program {
         source_name: units[entry_index].display.clone(),
         functions: all_functions,
         main: entry_main,
         initializers,
+    };
+    Ok(match prune_request {
+        Some(request) => crate::prune::prune_program(
+            program,
+            units,
+            &unit_ranges,
+            &unit_top_level,
+            &unit_module_keys,
+            entry_index,
+            request,
+        ),
+        None => program,
     })
 }
 
@@ -10863,6 +10921,7 @@ def __getattr__(name):
             types: TypeMode::None,
             semantics: SemanticsMode::HydroNative,
             graph: false,
+            prune: true,
         }
     }
 
@@ -10871,6 +10930,7 @@ def __getattr__(name):
             types: TypeMode::None,
             semantics: SemanticsMode::PythonCompatible,
             graph: false,
+            prune: true,
         }
     }
 

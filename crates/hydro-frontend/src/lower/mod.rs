@@ -3994,6 +3994,13 @@ impl<'a> Lowerer<'a> {
     /// [`Self::exported_names`] to a runtime read of that module's global
     /// table instead of reporting a missing export, see
     /// [`UserModule::dynamic_globals`].
+    /// Top-level module function bindings, keyed by their module-global name.
+    /// The ids are already absolute (`fid_base` applied). Used by HS5 pruning
+    /// to map `GlobalGet` calls back to their static function targets.
+    pub(crate) fn global_function_ids(&self) -> HashMap<String, FunctionId> {
+        self.fn_ids.clone()
+    }
+
     pub fn exports_dynamic_globals(&self) -> bool {
         self.dynamic_module_globals
     }

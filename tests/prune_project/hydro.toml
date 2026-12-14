@@ -1,0 +1,9 @@
+[project]
+name = "prune_project"
+semantics = "hydro"
+
+[types]
+mode = "none"
+
+[app]
+entry = "executors.main"
