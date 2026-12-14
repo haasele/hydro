@@ -143,9 +143,13 @@ jobs:
         if: steps.version.outputs.publish == 'true'
         run: cargo build --release --locked -p hydro-runtime
 
+      - name: Install cargo-nextest
+        if: steps.version.outputs.publish == 'true'
+        uses: taiki-e/install-action@nextest
+
       - name: Tests
         if: steps.version.outputs.publish == 'true'
-        run: cargo test --workspace --locked
+        run: cargo nextest run --workspace --locked
 
       - name: Package
         if: steps.version.outputs.publish == 'true'
