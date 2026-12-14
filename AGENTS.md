@@ -83,8 +83,9 @@ was not regenerated after this slice.
 
 ### Test counts (canonical — update only here)
 
-`cargo nextest run --workspace` on 2026-12-13: **4055 tests run
-(4055 passed, 1 skipped)**; the per-crate breakdown below sums to 4055:
+`cargo nextest run --workspace` on 2026-12-14: **4184 tests run
+(4184 passed, 1 skipped)**; the per-crate breakdown below is from 2026-12-13 (4055)
+and is refreshed with the next full count:
 
 | Crate | Tests |
 |---|---:|
@@ -110,11 +111,10 @@ Other docs must link here instead of repeating the total.
   harness now sets `HYDRO_STDLIB` to the pinned CPython `Lib` tree; the earlier
   159 count used the toolchain's default subset. Report: `docs/COMPATIBILITY.md`, JSON
   `benchmarks/compat/latest.json`.
-- **Official suite:** **106/346 relevant `Lib/test` files pass** under Hydro
-  (triage 2026-12-12 after clusters C12-C21, `tests/orch/triage-round3.{json,md}`;
-  31 → 66 → 83 → 84 → 95 → 106 over the day's waves). Backlog: 222 `hydro_fail`,
-  16 `timeout`, 2 `expected_fail` (the oracle fails too). `test_bufio` and
-  `test_univnewlines` passed in round 2 and fail now (queued for repair). The
+- **Official suite:** **111/357 relevant `Lib/test` files pass** under Hydro
+  (triage 2026-12-14 after clusters up to C31, `tests/orch/triage-round4.{json,md}`;
+  31 → 66 → 83 → 84 → 95 → 106 → 111). Backlog: 216 `hydro_fail`,
+  24 `timeout`, 5 `expected_fail` (the oracle fails too), 1 `cpython_fail`. The
   strict inventory is [`docs/FULL_COMPAT.md`](docs/FULL_COMPAT.md); the generated
   backlog is `docs/CPYTHON_TESTS.md`. Behaviour suites beyond the official tests:
   `tests/modules` (stdlib programs, `scripts/module_compat.py`) and `tests/packages`
