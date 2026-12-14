@@ -2409,6 +2409,17 @@ enum FileBody {
     Raw(InterruptibleReader),
 }
 
+/// Whether an OS handle refers to a regular, seekable file.
+///
+/// Terminals, pipes and sockets are character devices or special files whose
+/// `lseek(2)` fails with `ESPIPE`; read paths must not call `seek`/`tell` on
+/// them and must return as soon as a raw read delivers data.
+fn file_is_seekable(file: &std::fs::File) -> bool {
+    file.metadata()
+        .map(|metadata| metadata.file_type().is_file())
+        .unwrap_or(false)
+}
+
 /// `Read` adapter for live pipes and descriptors that runs pending Python
 /// signal handlers when a blocking read is interrupted.
 ///
@@ -2723,8 +2734,11 @@ impl FileState {
         encoding: FileEncoding,
     ) -> FileState {
         use std::io::{Read as _, Seek as _};
+        let seekable = file_is_seekable(&file);
         let (resolved, bom) = if binary {
             (FileEncoding::Utf8, 0)
+        } else if !seekable {
+            (encoding.native(), 0)
         } else {
             let mut head = [0u8; 4];
             let mut filled = 0;
@@ -2740,10 +2754,13 @@ impl FileState {
             encoding.detect(&head[..filled])
         };
         // The probe above moved the handle; read/write modes start at the
-        // beginning (append repositions to end below).
-        let _ = file.seek(std::io::SeekFrom::Start(0));
+        // beginning (append repositions to end below). A terminal, pipe or
+        // socket has no seek position, so never probe or reposition it.
+        if seekable {
+            let _ = file.seek(std::io::SeekFrom::Start(0));
+        }
         let mut cursor = 0;
-        if mode == 'a' {
+        if seekable && mode == 'a' {
             if let Ok(end) = file.seek(std::io::SeekFrom::End(0)) {
                 cursor = usize::try_from(end).unwrap_or(usize::MAX);
                 if !binary {
@@ -2842,15 +2859,49 @@ impl FileState {
     /// Whether this object reads a live, non-seekable stream.
     ///
     /// `FileBody::Pipe` covers pipes and every buffered descriptor wrapped by
-    /// `io.open(fd, ...)`; `FileBody::Raw` covers the unbuffered form. Those
-    /// cannot be repositioned, so text wrappers consume them incrementally
-    /// instead of reading to end: reading a single line must stop at the
-    /// newline, not wait for the writer to close.
+    /// `io.open(fd, ...)`; `FileBody::Raw` covers the unbuffered form, and a
+    /// read/write descriptor over a terminal, pipe or socket is also a live
+    /// stream. Those cannot be repositioned, so text wrappers consume them
+    /// incrementally instead of reading to end: reading a single line must
+    /// stop at the newline, not wait for the writer to close.
     pub(crate) fn is_pipe(&self) -> bool {
+        let inner = self.lock();
+        match inner.body.as_ref() {
+            Some(FileBody::Pipe(_)) | Some(FileBody::Raw(_)) => true,
+            Some(FileBody::ReadWrite(file)) => !file_is_seekable(file),
+            _ => false,
+        }
+    }
+
+    /// Whether this stream can report and change its position.
+    pub(crate) fn is_seekable(&self) -> bool {
+        let inner = self.lock();
+        match inner.body.as_ref() {
+            Some(FileBody::Read(_)) | Some(FileBody::ReadBytes(_)) => true,
+            Some(FileBody::Write(file)) | Some(FileBody::ReadWrite(file)) => file_is_seekable(file),
+            Some(FileBody::Pipe(_)) | Some(FileBody::Raw(_)) | None => false,
+        }
+    }
+
+    /// Whether this stream's mode permits reading.
+    pub(crate) fn is_readable(&self) -> bool {
         let inner = self.lock();
         matches!(
             inner.body.as_ref(),
-            Some(FileBody::Pipe(_)) | Some(FileBody::Raw(_))
+            Some(FileBody::Read(_))
+                | Some(FileBody::ReadBytes(_))
+                | Some(FileBody::ReadWrite(_))
+                | Some(FileBody::Pipe(_))
+                | Some(FileBody::Raw(_))
+        )
+    }
+
+    /// Whether this stream's mode permits writing.
+    pub(crate) fn is_writable(&self) -> bool {
+        let inner = self.lock();
+        matches!(
+            inner.body.as_ref(),
+            Some(FileBody::Write(_)) | Some(FileBody::ReadWrite(_))
         )
     }
 
@@ -2967,11 +3018,29 @@ impl FileState {
     }
 
     pub(crate) fn tell(&self) -> Result<usize, FileError> {
-        let inner = self.lock();
-        if inner.body.is_none() {
-            return Err(FileError::Closed);
+        let mut inner = self.lock();
+        match &mut inner.body {
+            None => Err(FileError::Closed),
+            // Seekable regular files keep their cursor in `FileInner`. A
+            // non-seekable descriptor has no position to report: ask the OS
+            // only for the regular-file form and report ESPIPE otherwise.
+            Some(FileBody::ReadWrite(file)) if !file_is_seekable(file) => {
+                use std::io::Seek as _;
+                file.stream_position()
+                    .map(|position| usize::try_from(position).unwrap_or(usize::MAX))
+                    .map_err(|error| FileError::Os(error.to_string()))
+            }
+            Some(FileBody::Write(file)) if !file_is_seekable(file) => {
+                use std::io::Seek as _;
+                file.stream_position()
+                    .map(|position| usize::try_from(position).unwrap_or(usize::MAX))
+                    .map_err(|error| FileError::Os(error.to_string()))
+            }
+            Some(FileBody::Pipe(_)) | Some(FileBody::Raw(_)) => {
+                Err(FileError::Os("Illegal seek (os error 29)".to_string()))
+            }
+            Some(_) => Ok(inner.cursor),
         }
-        Ok(inner.cursor)
     }
 
     /// Reads up to `limit` characters (all remaining when `None` or
@@ -2998,6 +3067,26 @@ impl FileState {
                 return Err(FileError::Value(
                     "cannot read binary file as text".to_string(),
                 ));
+            }
+            if !file_is_seekable(file) {
+                let max = limit.and_then(|n| {
+                    if n < 0 {
+                        None
+                    } else {
+                        Some(usize::try_from(n).unwrap_or(usize::MAX))
+                    }
+                });
+                if max == Some(0) {
+                    return Ok(String::new());
+                }
+                let bytes = raw_read(file, limit)?;
+                let text = decode_file_text(&bytes, *resolved)?;
+                let taken: String = match max {
+                    Some(max) => text.chars().take(max).collect(),
+                    None => text,
+                };
+                *cursor = cursor.saturating_add(taken.chars().count());
+                return Ok(taken);
             }
             use std::io::{Read as _, Seek as _};
             let start = file
@@ -3075,6 +3164,11 @@ impl FileState {
                     "cannot read text file as bytes".to_string(),
                 ));
             }
+            if !file_is_seekable(file) {
+                let data = raw_read(file, limit)?;
+                *cursor = cursor.saturating_add(data.len());
+                return Ok(data);
+            }
             use std::io::Read as _;
             let mut data = Vec::new();
             match limit {
@@ -3097,6 +3191,104 @@ impl FileState {
         let start = *cursor;
         if start >= bytes.len() {
             // A seek may position past the end; reads then yield b"".
+            return Ok(Vec::new());
+        }
+        let end = match limit {
+            Some(n) if n >= 0 => start
+                .saturating_add(usize::try_from(n).unwrap_or(usize::MAX))
+                .min(bytes.len()),
+            _ => bytes.len(),
+        };
+        let data = bytes[start..end].to_vec();
+        *cursor = end;
+        Ok(data)
+    }
+
+    /// Buffered-style positional read that performs at most one raw read.
+    ///
+    /// `read1(n)` on a buffered stream must return whatever the descriptor
+    /// delivered without waiting for `n` bytes or end-of-stream; that is what
+    /// keeps line-oriented interactive streams responsive.
+    pub(crate) fn read1_bytes(&self, limit: Option<i64>) -> Result<Vec<u8>, FileError> {
+        let mut inner = self.lock();
+        let FileInner { body, cursor, .. } = &mut *inner;
+        if let Some(FileBody::Pipe(reader)) = body {
+            use std::io::BufRead as _;
+            let max = limit.and_then(|n| {
+                if n < 0 {
+                    None
+                } else {
+                    Some(usize::try_from(n).unwrap_or(usize::MAX))
+                }
+            });
+            if max == Some(0) {
+                return Ok(Vec::new());
+            }
+            let action = loop {
+                match reader.fill_buf() {
+                    Ok(available) => {
+                        if available.is_empty() {
+                            break None;
+                        }
+                        let take = max.map_or(available.len(), |max| available.len().min(max));
+                        break Some((available[..take].to_vec(), take));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(FileError::Os(error.to_string())),
+                }
+            };
+            let Some((data, consumed)) = action else {
+                return Ok(Vec::new());
+            };
+            reader.consume(consumed);
+            *cursor = cursor.saturating_add(data.len());
+            return Ok(data);
+        }
+        if let Some(FileBody::Raw(reader)) = body {
+            let effective = match limit {
+                Some(n) if n >= 0 => Some(n),
+                _ => Some(RAW_READ_CHUNK as i64),
+            };
+            let data = raw_read(reader, effective)?;
+            *cursor = cursor.saturating_add(data.len());
+            return Ok(data);
+        }
+        if let Some(FileBody::ReadWrite(file)) = body {
+            if !self.binary {
+                return Err(FileError::Value(
+                    "cannot read text file as bytes".to_string(),
+                ));
+            }
+            if !file_is_seekable(file) {
+                let effective = match limit {
+                    Some(n) if n >= 0 => Some(n),
+                    _ => Some(RAW_READ_CHUNK as i64),
+                };
+                let data = raw_read(file, effective)?;
+                *cursor = cursor.saturating_add(data.len());
+                return Ok(data);
+            }
+            use std::io::Read as _;
+            let mut data = Vec::new();
+            match limit {
+                Some(n) if n >= 0 => {
+                    let take = u64::try_from(n).unwrap_or(u64::MAX);
+                    (&mut *file)
+                        .take(take)
+                        .read_to_end(&mut data)
+                        .map_err(|error| FileError::Os(error.to_string()))?;
+                }
+                _ => {
+                    file.read_to_end(&mut data)
+                        .map_err(|error| FileError::Os(error.to_string()))?;
+                }
+            }
+            *cursor = cursor.saturating_add(data.len());
+            return Ok(data);
+        }
+        let bytes = read_bytes_body(body)?;
+        let start = *cursor;
+        if start >= bytes.len() {
             return Ok(Vec::new());
         }
         let end = match limit {
@@ -3141,6 +3333,29 @@ impl FileState {
                 return Err(FileError::Value(
                     "cannot read binary file as text".to_string(),
                 ));
+            }
+            if !file_is_seekable(file) {
+                let max = limit.and_then(|n| {
+                    if n < 0 {
+                        None
+                    } else {
+                        Some(usize::try_from(n).unwrap_or(usize::MAX))
+                    }
+                });
+                if max == Some(0) {
+                    return Ok(Some(String::new()));
+                }
+                let bytes = raw_read_line(file, limit)?;
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                let text = decode_file_text(&bytes, *resolved)?;
+                let taken: String = match max {
+                    Some(max) => text.chars().take(max).collect(),
+                    None => text,
+                };
+                *cursor = cursor.saturating_add(taken.chars().count());
+                return Ok(Some(taken));
             }
             use std::io::{Read as _, Seek as _};
             let start = file
@@ -3237,6 +3452,17 @@ impl FileState {
                 return Err(FileError::Value(
                     "cannot read text file as bytes".to_string(),
                 ));
+            }
+            if !file_is_seekable(file) {
+                if limit == Some(0) {
+                    return Ok(Some(Vec::new()));
+                }
+                let data = raw_read_line(file, limit)?;
+                if data.is_empty() {
+                    return Ok(None);
+                }
+                *cursor = cursor.saturating_add(data.len());
+                return Ok(Some(data));
             }
             use std::io::{Read as _, Seek as _};
             let start = file
@@ -3344,7 +3570,8 @@ impl FileState {
                 "cannot write text to binary file".to_string(),
             ));
         }
-        let at_eof = if read_write && append {
+        let seekable = file_is_seekable(file);
+        let at_eof = if read_write && append && seekable {
             use std::io::Seek as _;
             let position = file
                 .stream_position()
@@ -3360,7 +3587,7 @@ impl FileState {
         // The BOM is written once, when this codec needs one and the stream is
         // empty at its first byte. An append to a non-empty stream therefore
         // keeps the existing byte order and adds no second mark.
-        let include_bom = encoding.writes_bom() && !text.is_empty() && {
+        let include_bom = encoding.writes_bom() && !text.is_empty() && seekable && {
             use std::io::Seek as _;
             let position = file
                 .stream_position()
@@ -3407,15 +3634,18 @@ impl FileState {
             // stream's start, matching the existing `tell()` contract; update
             // modes advance the same way when the write stayed at the cursor.
             *cursor = cursor.saturating_add(count);
-        } else {
+        } else if seekable {
             // A seek may have repositioned a write-only stream, so follow the
-            // descriptor's byte position. Non-seekable writers (pipes) have no
-            // position: keep the character count instead of raising ESPIPE.
+            // descriptor's byte position. Non-seekable writers (pipes and
+            // terminals) have no position: keep the character count instead
+            // of issuing an ESPIPE-raising tell.
             use std::io::Seek as _;
-            match file.stream_position() {
-                Ok(position) => *cursor = usize::try_from(position).unwrap_or(usize::MAX),
-                Err(_) => *cursor = cursor.saturating_add(count),
-            }
+            *cursor = file
+                .stream_position()
+                .map(|position| usize::try_from(position).unwrap_or(usize::MAX))
+                .unwrap_or_else(|_| cursor.saturating_add(count));
+        } else {
+            *cursor = cursor.saturating_add(count);
         }
         Ok(count)
     }
@@ -3438,12 +3668,16 @@ impl FileState {
         let count = data.len();
         // Follow the OS position: append mode writes at end-of-file and a
         // write-only stream may have been repositioned by `seek`. Non-seekable
-        // writers (pipes) have no position, so count the bytes instead of
-        // raising ESPIPE.
-        use std::io::Seek as _;
-        match file.stream_position() {
-            Ok(position) => *cursor = usize::try_from(position).unwrap_or(usize::MAX),
-            Err(_) => *cursor = cursor.saturating_add(count),
+        // writers (pipes and terminals) have no position, so count the bytes
+        // instead of issuing an ESPIPE-raising tell.
+        if file_is_seekable(file) {
+            use std::io::Seek as _;
+            *cursor = file
+                .stream_position()
+                .map(|position| usize::try_from(position).unwrap_or(usize::MAX))
+                .unwrap_or_else(|_| cursor.saturating_add(count));
+        } else {
+            *cursor = cursor.saturating_add(count);
         }
         Ok(count)
     }
@@ -3612,8 +3846,7 @@ const RAW_READ_CHUNK: usize = 8192;
 /// never consumes more, so bytes past the requested count stay in the kernel
 /// (`select()` keeps reporting the descriptor readable). A negative or absent
 /// limit reads to end of file.
-fn raw_read(reader: &mut InterruptibleReader, limit: Option<i64>) -> Result<Vec<u8>, FileError> {
-    use std::io::Read as _;
+fn raw_read<R: std::io::Read>(reader: &mut R, limit: Option<i64>) -> Result<Vec<u8>, FileError> {
     let max = match limit {
         Some(n) if n >= 0 => Some(usize::try_from(n).unwrap_or(usize::MAX)),
         _ => None,
@@ -3662,11 +3895,10 @@ fn raw_read(reader: &mut InterruptibleReader, limit: Option<i64>) -> Result<Vec<
 ///
 /// The bytes are fetched one at a time, like CPython's raw `FileIO.readline`,
 /// so a later read of the same descriptor sees everything after the line.
-fn raw_read_line(
-    reader: &mut InterruptibleReader,
+fn raw_read_line<R: std::io::Read>(
+    reader: &mut R,
     limit: Option<i64>,
 ) -> Result<Vec<u8>, FileError> {
-    use std::io::Read as _;
     let max = limit.and_then(|limit| {
         if limit < 0 {
             None
@@ -3751,6 +3983,11 @@ fn body_len(
     resolved: FileEncoding,
     bom: usize,
 ) -> Result<usize, FileError> {
+    if let Some(FileBody::ReadWrite(file)) | Some(FileBody::Write(file)) = body {
+        if !file_is_seekable(file) {
+            return Err(FileError::Os("Illegal seek (os error 29)".to_string()));
+        }
+    }
     match body {
         Some(FileBody::Read(chars)) => Ok(chars.len()),
         Some(FileBody::ReadBytes(bytes)) => Ok(bytes.len()),

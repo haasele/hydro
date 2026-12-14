@@ -2394,7 +2394,7 @@ fn buffered_reader_new(args: &[i64]) -> i64 {
             "BufferedReader() raw must be a binary file object",
         );
     }
-    if file.mode() != 'r' {
+    if !file.is_readable() {
         return exc::raise_with_message(VALUE_ERROR, "underlying stream is not readable");
     }
     if file.closed() {
@@ -2491,7 +2491,7 @@ fn buffered_writer_new(args: &[i64]) -> i64 {
             "BufferedWriter() raw must be a binary file object",
         );
     }
-    if file.mode() == 'r' {
+    if !file.is_writable() {
         return exc::raise_with_message(VALUE_ERROR, "underlying stream is not writable");
     }
     if file.closed() {
@@ -3570,18 +3570,21 @@ fn text_io_wrapper_method(method: &str, args: &[i64]) -> i64 {
             let Some(file) = tw_file(instance) else {
                 return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
             };
-            let mode = file.mode();
             value::bool_value(match method {
-                "readable" => mode == 'r',
-                "writable" => mode != 'r',
-                _ => true,
+                "readable" => file.is_readable(),
+                "writable" => file.is_writable(),
+                _ => file.is_seekable(),
             })
         }
         "isatty" => {
             if let Some(error) = tw_check_open(instance) {
                 return error;
             }
-            FALSE
+            match tw_file(instance).map(|file| file.isatty()) {
+                Some(Ok(tty)) => value::bool_value(tty),
+                Some(Err(error)) => value::raise_file_error(error),
+                None => FALSE,
+            }
         }
         "fileno" => tw_fileno(instance),
         "detach" => {

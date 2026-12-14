@@ -8,6 +8,25 @@ initial state of the first runnable core.
 
 ## [Unreleased]
 
+### Interactive terminal reads — `getpass` on a PTY
+
+- Fixed `io.FileIO`, `io.BufferedReader` and `io.TextIOWrapper` reads over
+  non-seekable descriptors (TTYs, pipes, sockets): `readline()` stops at the
+  newline, `read1()` returns after one raw read, and raw `read(n)` returns
+  short data instead of waiting for `n` bytes or EOF. Non-regular
+  read/write descriptors no longer probe or update seek positions, so
+  `tell()`/`seek()` report `ESPIPE` instead of `readline()` failing with
+  `Illegal seek`.
+- `getpass.getpass()` and `getpass.getpass(prompt, stream)` now work on a
+  TTY (echo disabled while reading and restored afterwards, newline written
+  on return), including the stdin-pipe fallback with a `GetPassWarning`.
+- User-defined `Warning` subclasses are instantiated as themselves when
+  recorded by `warnings.catch_warnings`, so fallback `GetPassWarning`s keep
+  their type.
+- Added pty/pipe integration tests with hard timeouts for `getpass`,
+  `FileIO.readline`, `TextIOWrapper.readline`, short raw reads and
+  `BufferedReader.read1`.
+
 ### Hydro Semantics — HS1 (opt-in project mode)
 
 - Added `SemanticsMode` (`PythonCompatible` default, `HydroNative`) and
