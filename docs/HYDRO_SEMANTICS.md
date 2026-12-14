@@ -1,10 +1,12 @@
 # Hydro Semantics
 
-> **Status: HS1, HS2 and HS3 implemented.** HS1 delivers the mode, `hydro.toml`, the
+> **Status: HS1, HS2, HS3 and HS4 implemented.** HS1 delivers the mode, `hydro.toml`, the
 > init scaffolding API, the layer checker and the static dependency graph. HS2 adds `run` syntax,
 > the composable registry and the application entry point. HS3 adds the opt-in runtime execution
-> graph, static source-map provenance, graph-linking/Mermaid tooling and the Tea contract (see
-> [Implemented status](#implemented-status-hs1hs3)). This document is the contract those slices
+> graph, static source-map provenance, graph-linking/Mermaid tooling and the Tea contract. HS4
+> adds the deterministic convention proposal, the `[conventions]` table, per-rule severities,
+> closed-world graph rules and `--fix` suggestions (see
+> [Implemented status](#implemented-status-hs1hs4)). This document is the contract those slices
 > implement; update it together with the code. Nothing here changes the default Hydro/Python
 > behaviour.
 
@@ -138,8 +140,14 @@ diagnostic they are rendered cargo-style with an exact span and an optional
 | `HYD0405` | Dependency direction violation; the help names the allowed targets for the importing layer. |
 | `HYD0406` | Dependency cycle; the span points at the import that closes the reported cycle. |
 | `HYD0407` | An AOT artifact was built for a different semantics mode than the current compilation. |
+| `HYD0501` | A name does not follow the configured convention style for its kind/category. |
+| `HYD0502` | A composable is never referenced by the closed project world (dead code). |
+| `HYD0503` | Two composables have the same or a near-identical signature. |
+| `HYD0504` | A `run` call skips a layer of the dependency direction (`api`/`models` calling composables directly). |
+| `HYD0505` | A namespace mixes annotated and unannotated public composables. |
+| `HYD0506` | An invalid `[conventions]` key, naming style or severity. |
 
-## Implemented status (HS1/HS3)
+## Implemented status (HS1/HS4)
 
 - `hydro_ir::SemanticsMode` has `PythonCompatible` (default) and `HydroNative`.
   `CompileOptions::semantics` carries it; the default pipeline output is
@@ -278,6 +286,93 @@ diagnostic they are rendered cargo-style with an exact span and an optional
 Still open: nothing in the HS1–HS3 contract. Tea's CLI flags and commands remain
 Tea-side work; the frontend API above is their entry point.
 
+### HS4: deterministic conventions
+
+There is no hidden learning in the compiler. `suggest_conventions(project)`
+computes a **proposal** once from the existing project; `check_conventions`
+enforces **only** the `[conventions]` table in `hydro.toml`. Writing the table is
+an explicit confirmation step, so builds stay reproducible and a proposal has no
+effect until it is written.
+
+- **Proposal.** For each kind (`composables`, `models/<kind>`, `executors`,
+  `connectors`, `api`) and category (`functions`, `classes`, `variables`,
+  `constants`, `files`, `directories`) the detector records the distinct names,
+  the exact counts per style and the outliers of the dominant style. A style is
+  proposed only for a strict majority of at least two names; ties and single
+  samples are reported but not proposed. There are no percentages or confidence
+  numbers. `Proposal::render()` is the human view and `Proposal::to_toml()`
+  renders the canonical table.
+- **Styles.** `snake_case`, `pascal_case`, `upper_snake_case`, `camel_case` and
+  `kebab_case` are recognized. A module- or class-level literal binding is a
+  constant; every other collected binding is a variable (function locals are not
+  profiled). `models/<kind>/` is one kind per directory.
+  Directory and file names use `_`, not `-`; a kebab-case majority is therefore
+  reported but never proposed.
+- **Configuration.** The table is strict like the rest of `hydro.toml`:
+
+  ```toml
+  [conventions]
+  composables.functions = "snake_case"
+  composables.files = "snake_case"
+  models.classes.classes = "pascal_case"
+  executors.variables = "snake_case"
+
+  severity.naming = "warn"
+  severity.unused_composable = "warn"
+  severity.duplicate_signature = "warn"
+  severity.layer_skip = "error"
+  severity.return_annotation = "warn"
+  ```
+
+  Naming keys are `<kind>.<category>` (the category is the last component).
+  Severity keys are `severity.<rule>` (a bare rule name is accepted as an
+  alias). Severity values are `error`, `warn`, `note` and `off`; absent rules
+  use the conservative defaults shown above. `error` fails a build, `warn` only
+  with an explicit `--deny`, and `note`/`off` never fail. Unknown keys, styles
+  and severities are `HYD0506`. Only the categories that apply to a kind are
+  accepted (`functions` only for `composables`, `classes` only for
+  `models.<kind>`).
+- **Closed-world rules.** These use the five checked roots and the `run`
+  registry; nothing outside them is guessed:
+  - `HYD0502` unused composables: no `run` call, decorator reference or
+    same-file direct call reaches the definition. Both the full and the file
+    shorthand address count.
+  - `HYD0503` duplicate/near-duplicate signatures: composables with the same
+    annotated parameter shape and return annotation; a near duplicate differs
+    only in parameter names. Signatures without any annotation are not grouped.
+  - `HYD0504` layer-skipping `run` calls: the caller role must be allowed to
+    depend on `composables` by the HS1 direction. `api` and `models` calls must
+    go through `connectors`/stay inside `models`.
+  - `HYD0505` inconsistent return annotations: a composable namespace (file)
+    mixes annotated and unannotated public functions. If the annotated
+    functions share one annotation, the fix inserts it.
+- **Suggestions and `--fix`.** Findings carry the S2 suggestion type
+  (`start`/`end`, verbatim `replacement`, `applicable` flag, owning `file`).
+  Renames of functions/classes/variables are machine-applicable and update the
+  declaration plus the resolvable references (`run` addresses, decorators,
+  same-file uses, class imports). File/directory renames and shorthand-address
+  cases are reported-only because renaming them cannot be expressed as a safe
+  source edit. `apply_convention_suggestions` applies the applicable edits per
+  file; re-running the check is the round-trip verification.
+- **Tea contract.** Tea owns the CLI:
+  - `tea lint --init-conventions [--use-hydro-semantics]` calls
+    `suggest_conventions` and prints `Proposal::render()`; nothing is written.
+  - `tea lint --init-conventions --write` calls `write_conventions` after the
+    explicit confirmation flag. Existing `severity.*` lines are preserved.
+  - `tea lint --use-hydro-semantics` calls `check_conventions`, renders the
+    findings in the normal diagnostic format with the severity, and applies the
+    `--fix` suggestions through `apply_convention_suggestions`. The exit status
+    follows `ConventionsReport::fails(deny)`; `--deny` upgrades warnings.
+  - The graph/provenance commands and flags from HS3 are unchanged.
+- **Coverage.** Frontend tests cover proposal counts/outliers, strict-majority
+  thresholds, enforcement only from `hydro.toml`, the severity matrix, dead
+  composables, duplicate signatures, layer skips, return annotations, the
+  file/directory `_` rule, config validation and the `--fix` round trip:
+  `crates/hydro-frontend/tests/hydro_semantics_conventions.rs` plus unit tests
+  in `crates/hydro-frontend/src/conventions.rs`.
+
+Still open: nothing in the HS4 contract. Tea's CLI wiring remains Tea-side work.
+
 ## Graphs and provenance
 
 - Static dependency graph: `.hydro/graphs/dependencies.json` and
@@ -299,3 +394,5 @@ Tea-side work; the frontend API above is their entry point.
 2. Both modes can be used in one project independently.
 3. `run` stays an ordinary identifier in the default mode.
 4. No silent fallback for invalid `run` targets or project structure.
+5. Conventions are enforced only from the `[conventions]` table; a proposal is
+   never applied without explicit confirmation.

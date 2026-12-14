@@ -35,7 +35,7 @@ pub mod layer_codes {
 /// The five project root directories, in deterministic order.
 pub const ROOTS: [&str; 5] = ["composables", "models", "executors", "connectors", "api"];
 
-const MODEL_KINDS: [&str; 6] = [
+pub const MODEL_KINDS: [&str; 6] = [
     "classes",
     "dataclasses",
     "enums",
@@ -56,7 +56,8 @@ pub enum Role {
 }
 
 impl Role {
-    fn from_component(component: &str) -> Option<Role> {
+    /// Maps the first path component below the project root to its role.
+    pub fn from_component(component: &str) -> Option<Role> {
         Some(match component {
             "composables" => Role::Composables,
             "models" => Role::Models,
@@ -83,7 +84,7 @@ impl Role {
     /// `models/` is usable from every layer and depends only on itself. The
     /// documented direction is `api -> connectors -> executors -> composables`
     /// with `connectors -> composables` and models available everywhere.
-    fn allows(self, target: Role) -> bool {
+    pub fn allows(self, target: Role) -> bool {
         if target == Role::Models {
             return true;
         }
@@ -936,7 +937,7 @@ fn last_name(expression: &ast::Expr) -> Option<&str> {
 }
 
 /// All `.py` files below the five roots, as `/`-separated relative paths.
-fn project_files(root: &Path) -> Vec<String> {
+pub(crate) fn project_files(root: &Path) -> Vec<String> {
     let mut files = Vec::new();
     for role in ROOTS {
         let directory = root.join(role);

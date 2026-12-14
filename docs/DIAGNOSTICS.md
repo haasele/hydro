@@ -77,9 +77,19 @@ actionable hint exists.
 | `HYD0405` | Hydro semantics: dependency direction violation |
 | `HYD0406` | Hydro semantics: dependency cycle |
 | `HYD0407` | Hydro semantics: AOT artifact built for a different mode |
+| `HYD0501` | Hydro conventions: a name does not follow its configured style |
+| `HYD0502` | Hydro conventions: unused composable (dead code) |
+| `HYD0503` | Hydro conventions: duplicate or near-duplicate composable signature |
+| `HYD0504` | Hydro conventions: `run` call skips a layer |
+| `HYD0505` | Hydro conventions: inconsistent return annotations in a namespace |
+| `HYD0506` | Hydro conventions: invalid `[conventions]` key/style/severity |
 
 Codes are stable: tests and tooling may match them. The `HYD04xx` block is
-documented in [`HYDRO_SEMANTICS.md`](HYDRO_SEMANTICS.md#diagnostics-hyd04xx).
+documented in [`HYDRO_SEMANTICS.md`](HYDRO_SEMANTICS.md#diagnostics-hyd04xx) and
+the `HYD05xx` conventions rules in
+[`HYDRO_SEMANTICS.md`](HYDRO_SEMANTICS.md#hs4-deterministic-conventions).
+Convention findings also carry a per-rule severity (`error`, `warn`, `note` or
+`off`); `warn` only fails with an explicit `--deny`, and `note` never fails.
 
 ## JSON schema
 

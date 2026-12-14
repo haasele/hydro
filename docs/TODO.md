@@ -117,7 +117,7 @@ exceptions and native output. No full Python compatibility yet.
       user input.
 - [x] P1-12 Reject unsupported constructs cleanly (no silent miscompile).
 
-### Hydro Semantics (HS1/HS2/HS3 done)
+### Hydro Semantics (HS1/HS2/HS3/HS4 done)
 - [x] HS1-01 `SemanticsMode` (`PythonCompatible` default, `HydroNative`),
       `CompileOptions::semantics`, and default-pipeline equality coverage.
 - [x] HS1-02 Strict `hydro.toml` loader with project-root discovery, tests and
@@ -155,6 +155,21 @@ exceptions and native output. No full Python compatibility yet.
       contract. Tests: `crates/hydro-frontend/tests/hydro_semantics_graph.rs`,
       `crates/hydro-interp/tests/hydro_semantics_graph.rs`,
       `crates/hydro-codegen/tests/hydro_semantics_graph.rs`.
+- [x] HS4: deterministic conventions (proposal, `[conventions]`, severities, fixes).
+      Delivered: `suggest_conventions(project) -> Proposal` with exact per-kind
+      counts and outliers (strict majority of at least two names; no confidence
+      numbers); the strict `[conventions]` table (`<kind>.<category>` naming
+      keys and `severity.<rule>` with `error|warn|note|off`); `write_conventions`
+      as the explicit confirmation seam (existing severity lines preserved);
+      `check_conventions` enforcing only the table in `hydro.toml`;
+      HYD0501–HYD0505 for naming, unused composables, duplicate/near-duplicate
+      signatures, layer-skipping `run` calls and inconsistent return
+      annotations, plus HYD0506 for invalid `[conventions]` entries; S2
+      suggestions with verbatim replacements and
+      `apply_convention_suggestions` for `--fix`; documented Tea
+      `lint --init-conventions`/`--write`/`--fix`/`--deny` contract. Tests:
+      `crates/hydro-frontend/tests/hydro_semantics_conventions.rs` plus unit
+      tests in `crates/hydro-frontend/src/conventions.rs`.
 
 ### Runtime
 - [x] P1-13 Value representation (tagged i64) + heap objects (`Str`, `Float`, `Exception`).

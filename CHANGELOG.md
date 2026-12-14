@@ -66,6 +66,30 @@ initial state of the first runnable core.
 - Documented the Tea API/CLI contract for `--use-hydro-semantics`, the graph
   flag, graph/annotate commands and `tea init --use-hydro-semantics`.
 
+### Hydro Semantics — HS4 (deterministic conventions)
+
+- Added `suggest_conventions(project) -> Proposal`: exact per-kind/per-category
+  name counts and outliers, with a strict-majority threshold and no confidence
+  numbers. `Proposal::to_toml()` renders the canonical table;
+  `write_conventions` is the explicit confirmation seam and preserves existing
+  `severity.*` lines.
+- Added the strict `[conventions]` table to `hydro.toml`: `<kind>.<category>`
+  naming keys and `severity.<rule>` values `error|warn|note|off`. Only this
+  table is enforced, so builds stay reproducible; no convention is learned at
+  compile time.
+- Added `check_conventions`/`check_conventions_with_config`, the
+  `HYD0501`–`HYD0505` rules (naming per kind, unused composables (dead code),
+  duplicate/near-duplicate composable signatures, layer-skipping `run` calls
+  and inconsistent return annotations within a namespace) and `HYD0506` for an
+  invalid `[conventions]` entry. Heuristic style rules are deliberately
+  excluded.
+- Extended the S2 suggestion type with a verbatim `replacement` and owning
+  `file`; naming and return-annotation fixes are machine-applicable, and
+  `apply_convention_suggestions` implements the `--fix` round trip. Warnings
+  never fail a build unless `--deny`.
+- Documented the Tea contract (`lint --init-conventions [--write]`, `--fix`,
+  `--deny`) and the `_` (not `-`) rule for directory and file names.
+
 ### License — FSL-1.1-ALv2 with compiled-output exception
 - Hydro (and Tea) move from `MIT OR Apache-2.0` to the **Functional Source License 1.1,
   ALv2 future license**: free to use, modify and redistribute for any purpose except a

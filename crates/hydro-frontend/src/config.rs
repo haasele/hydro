@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use hydro_ir::SemanticsMode;
 
+use crate::conventions::{convention_codes, ConventionConfig};
 use crate::diag::Diagnostic;
 use crate::strict::{CompileOptions, TypeMode};
 
@@ -48,6 +49,8 @@ pub struct ProjectConfig {
     pub types: Option<TypeMode>,
     /// `[app] entry` (the predefined application entry point).
     pub app_entry: Option<String>,
+    /// `[conventions]` naming keys and per-rule severities.
+    pub conventions: Option<ConventionConfig>,
 }
 
 /// A configuration file found by walking up from an entry path.
@@ -152,12 +155,13 @@ pub fn parse_hydro_toml(source: &str, path: &str) -> Result<ProjectConfig, Vec<D
                 "project" => Section::Project,
                 "types" => Section::Types,
                 "app" => Section::App,
+                "conventions" => Section::Conventions,
                 _ => {
                     diagnostics.push(config_error(
                         path,
                         line_number,
                         format!("unknown section `[{name}]`"),
-                        "known sections are `[project]`, `[types]` and `[app]`",
+                        "known sections are `[project]`, `[types]`, `[app]` and `[conventions]`",
                     ));
                     Section::Unknown
                 }
@@ -247,6 +251,18 @@ pub fn parse_hydro_toml(source: &str, path: &str) -> Result<ProjectConfig, Vec<D
                 )),
             },
             (Section::App, "entry") => config.app_entry = Some(value),
+            (Section::Conventions, _) => {
+                let conventions = config
+                    .conventions
+                    .get_or_insert_with(ConventionConfig::default);
+                if let Err((message, help)) = conventions.insert(key, &value) {
+                    diagnostics.push(
+                        Diagnostic::new(path, line_number, 1, message)
+                            .with_code(convention_codes::CONFIG)
+                            .with_help(help),
+                    );
+                }
+            }
             (Section::Unknown, _) => {}
             (_, _) => {
                 let known = match section {
@@ -254,6 +270,7 @@ pub fn parse_hydro_toml(source: &str, path: &str) -> Result<ProjectConfig, Vec<D
                     Section::Project => "`name`, `entry`, `semantics`",
                     Section::Types => "`mode`",
                     Section::App => "`entry`",
+                    Section::Conventions => "",
                     Section::Unknown => "",
                 };
                 diagnostics.push(config_error(
@@ -281,6 +298,7 @@ enum Section {
     Project,
     Types,
     App,
+    Conventions,
     Unknown,
 }
 
