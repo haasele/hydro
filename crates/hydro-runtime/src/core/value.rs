@@ -11300,10 +11300,10 @@ pub(crate) fn pattern_new(source: String, flags: i64) -> i64 {
 }
 
 pub(crate) fn match_new(
-    pattern: String,
-    text: String,
+    pattern: Arc<str>,
+    text: Arc<str>,
     groups: Vec<Option<(usize, usize)>>,
-    names: Vec<Option<String>>,
+    names: Arc<[Option<String>]>,
 ) -> i64 {
     alloc(
         KIND_MATCH,
@@ -13020,7 +13020,7 @@ pub(crate) fn function_clear_defaults(function: i64) {
 pub(crate) fn function_kwdefaults(function: i64) -> i64 {
     let mut pairs = Vec::new();
     for param in function_signature(function) {
-        if param.kind == ParamKind::KwOnly {
+        if param.kind == ParamKind::KwOnly && !param.name.starts_with('\0') {
             if let Some(default) = param.default {
                 pairs.push((str_alloc(param.name.clone()), default));
             }
@@ -13056,7 +13056,9 @@ pub(crate) fn function_set_kwdefaults(function: i64, defaults: i64) -> bool {
     // precedence over the signature's literal defaults.
     func.metadata.lock().kwdefaults = Some(defaults);
     for param in &mut func.signature {
-        if param.kind != ParamKind::KwOnly {
+        // Hidden closure-capture slots are not Python keyword-only parameters;
+        // writing `__kwdefaults__` must never make them required.
+        if param.kind != ParamKind::KwOnly || param.name.starts_with('\0') {
             continue;
         }
         param.default = pairs
@@ -13073,7 +13075,7 @@ pub(crate) fn function_set_kwdefaults(function: i64, defaults: i64) -> bool {
 pub(crate) fn function_clear_kwdefaults(function: i64) {
     if let Some(func) = function_object_mut(function) {
         for param in &mut func.signature {
-            if param.kind == ParamKind::KwOnly {
+            if param.kind == ParamKind::KwOnly && !param.name.starts_with('\0') {
                 param.default = None;
             }
         }

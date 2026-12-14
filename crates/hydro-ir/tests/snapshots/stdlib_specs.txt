@@ -4921,6 +4921,7 @@ module http
   const client ty=Any
   const cookies ty=Any
   const cookiejar ty=Any
+  const server ty=Any
 module http.client
   fn _create_https_context min=1 max=1 ret=Any params=["http_version"] dynamic_keywords=true
   const HTTPException ty=Any
@@ -6550,6 +6551,8 @@ module hashlib
   fn file_digest min=2 max=2 ret=Any params=["fileobj", "digest"] dynamic_keywords=false
   fn get_fips_mode min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn _is_fips_mode min=0 max=0 ret=Bool params=[] dynamic_keywords=false
+  fn __get_builtin_constructor min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn __get_openssl_constructor min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn uuid1 min=0 max=2 ret=Bytes params=["node", "clock_seq"] dynamic_keywords=false
   fn uuid4 min=0 max=0 ret=Bytes params=[] dynamic_keywords=false
   fn uuid5 min=2 max=2 ret=Bytes params=["namespace", "name"] dynamic_keywords=false

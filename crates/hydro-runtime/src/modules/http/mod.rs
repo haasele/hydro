@@ -482,8 +482,14 @@ pub(crate) fn constant(name: &str) -> i64 {
         "parse_headers" => {
             // The function value carries its trampoline directly, so it works
             // even though `http.client` has no module-call dispatch arm.
-            let function = value::native_function_new("http", "client_parse_headers", 1);
-            value::function_set_signature(function, vec![client_positional("fp")]);
+            let function = value::native_function_new("http", "client_parse_headers", 2);
+            value::function_set_signature(
+                function,
+                vec![
+                    client_positional("fp"),
+                    client_optional("_class", message_class()),
+                ],
+            );
             value::function_set_full_entry(
                 function,
                 client_parse_headers_entry as *const () as usize,
@@ -6235,7 +6241,7 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
 fn getattr_module(module: &str, name: &str) -> Option<i64> {
     match (module, name) {
         ("http", "HTTPStatus") => Some(http_status_class()),
-        ("http", "cookies" | "cookiejar") => {
+        ("http", "cookies" | "cookiejar" | "server") => {
             let full = format!("http.{name}");
             if let Some(loaded) = crate::modules::registry_lookup(&full) {
                 return Some(loaded);

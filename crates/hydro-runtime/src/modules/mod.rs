@@ -633,6 +633,22 @@ fn module_get_named(module: &str, name: &str) -> i64 {
     if let Some(overridden) = globals::attribute_override(module, name) {
         return overridden;
     }
+    // `builtins.__dict__` is the same mapping `globals()[...]` consults, so a
+    // direct item assignment (`gettext.install` writes `builtins._`) must be
+    // visible to attribute and name lookup. Other native modules keep their
+    // spec table as the source of truth.
+    if module == "builtins" {
+        if let Some(dict) = globals::registry_get("module.dict:builtins") {
+            if let Some(pairs) = value::as_dict(dict) {
+                if let Some((_, item)) = pairs
+                    .iter()
+                    .find(|(key, _)| value::as_str(*key) == Some(name))
+                {
+                    return *item;
+                }
+            }
+        }
+    }
     module_get_default_named(module, name)
 }
 
@@ -1617,9 +1633,25 @@ pub(crate) fn module_del_attr(module: &value::ModuleState, name: &str) -> i64 {
     // A user module mirrors assignments into its globals store; drop that
     // binding too. Native modules never have one for the same name.
     let had_global = !native && globals::remove(&module_name, name);
-    if had_override || had_global {
+    // A direct namespace write (`builtins.__dict__["x"] = value`, as
+    // `gettext.install` does) exists only in the cached mapping.
+    let had_dict = native
+        && cached_module_dict(&module_name).is_some_and(|dict| {
+            value::as_dict(dict).is_some_and(|pairs| {
+                pairs
+                    .iter()
+                    .any(|(key, _)| value::as_str(*key) == Some(name))
+            })
+        });
+    if had_override || had_global || had_dict {
         if native {
-            refresh_module_dict_after_delete(&module_name, name);
+            if had_dict && !had_override {
+                if let Some(dict) = cached_module_dict(&module_name) {
+                    remove_namespace_entry(dict, name);
+                }
+            } else {
+                refresh_module_dict_after_delete(&module_name, name);
+            }
         }
         return NONE;
     }

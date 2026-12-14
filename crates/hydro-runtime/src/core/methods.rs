@@ -3808,6 +3808,16 @@ pub(crate) fn call_kw(
         }
         return queue_method(obj, &method, &args);
     }
+    // A callable value can carry attributes (`unittest.mock.patch.object`);
+    // CPython evaluates `f.name(...)` as `getattr(f, "name")(...)`, so the
+    // resolved attribute's own keyword binder must see the call keywords.
+    if value::as_function(obj).is_some() {
+        let callee = getattr(obj, method.as_ptr(), method.len());
+        if exc::pending() {
+            return NONE;
+        }
+        return builtins::call_kw(callee, argc, argv, kwargc, kw_argv);
+    }
     // Native objects whose methods take no keyword parameters (and every
     // other receiver kind) reject the keywords explicitly.
     keywords.reject(value::type_name(obj), &method)
@@ -18050,6 +18060,9 @@ fn glob_match_chars(pattern: &[char], text: &[char]) -> bool {
 /// `DeprecationWarning`, and an instance may not carry a separate value.
 fn generator_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     match method {
+        "__reduce__" | "__reduce_ex__" => {
+            type_error("cannot pickle 'generator' object".to_string())
+        }
         // Generators are their own iterators.
         "__iter__" => {
             if let Some(err) = check_arity("generator", method, args.len(), 0, 0) {
@@ -18097,6 +18110,9 @@ fn generator_method(obj: i64, method: &str, args: &[i64]) -> i64 {
 /// Methods of an async generator object.
 fn async_generator_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     match method {
+        "__reduce__" | "__reduce_ex__" => {
+            type_error("cannot pickle 'async_generator' object".to_string())
+        }
         "__aiter__" => {
             if let Some(err) = check_arity("async_generator", method, args.len(), 0, 0) {
                 return err;
@@ -19065,6 +19081,9 @@ fn coroutine_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     // object drives these same primitives.
     if value::as_fiber(obj).is_some_and(|fiber| !fiber.owned) {
         match method {
+            "__reduce__" | "__reduce_ex__" => {
+                return type_error("cannot pickle 'coroutine' object".to_string())
+            }
             "send" => {
                 if let Some(err) = check_arity("coroutine", method, args.len(), 1, 1) {
                     return err;

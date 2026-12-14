@@ -1232,11 +1232,24 @@ fn protocol_method(object: i64, name: &str) -> Option<(i64, i64)> {
                 };
                 (target, exposed)
             }
-            value::ClassEntry::Attr(item) if value::as_function(item).is_some() => (
-                value::partial_new(item, vec![object]),
-                value::bound_method_new(object, name.to_string()),
-            ),
-            value::ClassEntry::Attr(item) => (item, item),
+            value::ClassEntry::Attr(item) => {
+                // A descriptor installed as a class attribute (`unittest.mock`'s
+                // `MagicProxy`) must run `__get__(None, owner)` for the special
+                // method lookup, exactly like the `with` statement and `getattr`.
+                if let Some(resolved) =
+                    crate::core::methods::descriptor_get(item, object, class)
+                {
+                    return Some((resolved, resolved));
+                }
+                if value::as_function(item).is_some() {
+                    (
+                        value::partial_new(item, vec![object]),
+                        value::bound_method_new(object, name.to_string()),
+                    )
+                } else {
+                    (item, item)
+                }
+            }
         });
     }
     // Native receivers without a Hydro class (files, sockets, ...) expose

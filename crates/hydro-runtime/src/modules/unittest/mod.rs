@@ -3379,8 +3379,14 @@ fn assert_regex(args: &[i64], expected: bool) -> i64 {
     let (Some(&text), Some(&pattern)) = (args.get(1), args.get(2)) else {
         return missing_arguments("assertRegex");
     };
-    let search_args = vec![pattern, text];
-    let found = crate::modules::re::call("search", &search_args);
+    // A compiled pattern carries its flags; search through the pattern value
+    // rather than re-parsing its source (which would drop `re.IGNORECASE`).
+    let found = if value::as_pattern(pattern).is_some() {
+        crate::modules::re::pattern_method(pattern, "search", &[text])
+    } else {
+        let search_args = vec![pattern, text];
+        crate::modules::re::call("search", &search_args)
+    };
     if exc::pending() {
         return found;
     }

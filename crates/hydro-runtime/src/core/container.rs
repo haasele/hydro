@@ -1764,7 +1764,7 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
         }
         let entry = value::as_instance(obj)
             .and_then(|state| value::class_lookup(state.class, "__getitem__"));
-        if matches!(entry, Some(value::ClassEntry::Method(_, _))) {
+        if entry.is_some() {
             let args = [index];
             return crate::core::methods::call(
                 obj,
@@ -2047,7 +2047,7 @@ pub(crate) fn subscript_set(obj: i64, index: i64, new_value: i64) -> i64 {
     if value::as_instance(obj).is_some() {
         let entry = value::as_instance(obj)
             .and_then(|state| value::class_lookup(state.class, "__setitem__"));
-        if matches!(entry, Some(value::ClassEntry::Method(_, _))) {
+        if entry.is_some() {
             let args = [index, new_value];
             return crate::core::methods::call(
                 obj,
@@ -2161,7 +2161,7 @@ pub(crate) fn delete_subscript(obj: i64, index: i64) -> i64 {
     if value::as_instance(obj).is_some() {
         let entry = value::as_instance(obj)
             .and_then(|state| value::class_lookup(state.class, "__delitem__"));
-        if matches!(entry, Some(value::ClassEntry::Method(_, _))) {
+        if entry.is_some() {
             let args = [index];
             return crate::core::methods::call(
                 obj,
@@ -2700,11 +2700,7 @@ fn str_slice_text(data: &value::StrData, start: i64, stop: i64, step: i64) -> St
 /// an instance with a `__getitem__` method, letting [`slice`] report its usual
 /// error.
 fn instance_slice_get(obj: i64, start: i64, stop: i64, step: i64) -> Option<i64> {
-    let entry = value::as_instance(obj)
-        .and_then(|state| value::class_lookup(state.class, "__getitem__"))?;
-    if !matches!(entry, value::ClassEntry::Method(_, _)) {
-        return None;
-    }
+    value::as_instance(obj).and_then(|state| value::class_lookup(state.class, "__getitem__"))?;
     // The slice object and the bounds must survive the user call, which may
     // allocate and collect.
     let bounds = crate::heap::root_values(&[start, stop, step]);
@@ -2723,11 +2719,7 @@ fn instance_slice_get(obj: i64, start: i64, stop: i64, step: i64) -> Option<i64>
 /// item-assignment protocol. Returns `None` when `obj` is not an instance with
 /// a `__setitem__` method so [`slice_set`] reports its usual error.
 fn instance_slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i64) -> Option<i64> {
-    let entry = value::as_instance(obj)
-        .and_then(|state| value::class_lookup(state.class, "__setitem__"))?;
-    if !matches!(entry, value::ClassEntry::Method(_, _)) {
-        return None;
-    }
+    value::as_instance(obj).and_then(|state| value::class_lookup(state.class, "__setitem__"))?;
     // The slice object, the bounds and the right-hand side must survive the
     // user call, which may allocate and collect.
     let bounds = crate::heap::root_values(&[start, stop, step, new_value]);
@@ -2748,11 +2740,7 @@ fn instance_slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i64
 /// `del obj[1]`. Returns `None` when `obj` is not an instance with a
 /// `__delitem__` method, letting [`delete_slice`] report its usual error.
 fn instance_slice_delete(obj: i64, start: i64, stop: i64, step: i64) -> Option<i64> {
-    let entry = value::as_instance(obj)
-        .and_then(|state| value::class_lookup(state.class, "__delitem__"))?;
-    if !matches!(entry, value::ClassEntry::Method(_, _)) {
-        return None;
-    }
+    value::as_instance(obj).and_then(|state| value::class_lookup(state.class, "__delitem__"))?;
     // The slice object and its bounds must survive the user call, which may
     // allocate and collect.
     let bounds = crate::heap::root_values(&[start, stop, step]);

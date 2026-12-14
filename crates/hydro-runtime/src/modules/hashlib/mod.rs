@@ -2954,6 +2954,22 @@ fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// CPython's `hashlib.__get_builtin_constructor(name)`: the native
+/// constructor function for a supported algorithm, without importing a
+/// separate accelerator module.
+fn builtin_constructor(args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    if let Some(err) = extra_keyword(keywords, "__get_builtin_constructor") {
+        return err;
+    }
+    let Some(name) = args.first().and_then(|value| value::as_str(*value)) else {
+        return type_error("__get_builtin_constructor() argument must be str");
+    };
+    let Some(algo) = Algo::from_name(name) else {
+        return value_error("unknown hash function");
+    };
+    value::native_function_new("hashlib", algo.name(), 1)
+}
+
 fn algorithm_set() -> i64 {
     let names = [
         "md5",
@@ -3179,6 +3195,9 @@ pub(crate) fn call_named_kw(
         return uuid_generate_time_safe(args, &mut keywords);
     }
     match bare {
+        "__get_builtin_constructor" | "__get_openssl_constructor" => {
+            builtin_constructor(args, &keywords)
+        }
         "new" => new_call(args, &mut keywords),
         "md5" => construct(Algo::Md5, args, &mut keywords),
         "sha1" => construct(Algo::Sha1, args, &mut keywords),
