@@ -2439,6 +2439,25 @@ fn class_member_method(class: i64, method: &str, argc: usize, argv: *const i64) 
     builtins::call(function, call_args.len(), call_args.as_ptr())
 }
 
+/// Calls a slot defined on a class's metaclass, binding the class as receiver.
+///
+/// The `in` operator on a class object (`x in EnumClass`) resolves
+/// `__contains__` on `type(cls)`, not through the class's own MRO. The generic
+/// class-call path (`methods::call`) prefers the class namespace, which would
+/// pick an inherited instance `__contains__` (for example `Flag.__contains__`)
+/// and bind the class as `self`. This helper reaches the metaclass entry
+/// directly, matching CPython's slot lookup.
+pub(crate) fn metaclass_slot_call(class: i64, method: &str, args: &[i64]) -> i64 {
+    let metaclass = lookup_metaclass(class);
+    let Some(entry) = value::class_lookup(metaclass, method) else {
+        return attribute_error(class, method);
+    };
+    if matches!(&entry, value::ClassEntry::Method(MethodKind::Property, _)) {
+        return attribute_error(class, method);
+    }
+    call_bound_entry(class, metaclass, entry, method, args, &[])
+}
+
 /// Whether the class's metaclass defines its own `__new__`.
 ///
 /// The native `type.__new__` entry is the default allocator, not a custom

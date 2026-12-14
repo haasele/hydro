@@ -11,6 +11,7 @@ pub static _TESTCAPI: ModuleSpec = ModuleSpec {
     name: "_testcapi",
     functions: &[
         f("config_get", 1, 1, Type::Any),
+        f("err_formatunraisable", 2, 12, Type::None),
         f("pyobject_vectorcall", 3, 3, Type::Any),
         f("remove_mem_hooks", 0, 0, Type::None),
         f("set_nomemory", 1, 2, Type::None),

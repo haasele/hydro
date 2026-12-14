@@ -12,6 +12,9 @@ pub static IO: ModuleSpec = ModuleSpec {
         c("TextIOBase", Type::Any),
         c("BufferedIOBase", Type::Any),
         c("UnsupportedOperation", Type::Any),
+        // `_io` re-exports the OSError subclasses that non-blocking streams
+        // raise; `test_io` aliases `io.BlockingIOError`.
+        c("BlockingIOError", Type::Any),
         // `io.Reader`/`io.Writer` are the ABCs from `Lib/io.py`;
         // `typing_extensions` uses them as its generic I/O protocols.
         c("Reader", Type::Any),

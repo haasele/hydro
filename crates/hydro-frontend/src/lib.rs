@@ -1001,6 +1001,11 @@ struct ImportScan {
     /// stay after the importer even when the target reads the importer's
     /// namespace at module level (see `unit_initializer_order`).
     deferred_deps: Vec<usize>,
+    /// The unit is a command-line script that dispatches on `sys.argv`
+    /// (`Lib/test/audit-tests.py`): its function-local imports are branch
+    /// bodies that a given run never reaches, so keep them deferred instead of
+    /// compiling every branch's dependency tree.
+    lazy_nested: bool,
 }
 
 impl ImportScan {
@@ -1694,11 +1699,26 @@ impl ModuleLoader {
         self.link_already_linked_deferred_modules(root, only_from);
         let candidates: Vec<String> = self.units[only_from..]
             .iter()
-            .flat_map(|unit| unit.deferred.iter())
-            .map(|(module, _)| module.clone())
+            .flat_map(|unit| {
+                // `test.support` keeps its function-local imports of optional
+                // stdlib packages in the deferred list (see `scan_stmts`), as
+                // does a `sys.argv`-dispatched script. Do not pull those into
+                // the program eagerly.
+                let lazy_script =
+                    unit.name == "__main__" && lower::dispatches_from_sys_argv(&unit.module.body);
+                let lazy_support = unit.name.starts_with("test.support");
+                unit.deferred.iter().filter_map(move |(module, _)| {
+                    if lazy_script || (lazy_support && test_support_lazy_target(module)) {
+                        None
+                    } else {
+                        Some(module.clone())
+                    }
+                })
+            })
             .filter(|module| {
                 let basic = !self.by_name.contains_key(module)
                     && hydro_ir::stdlib::module(module).is_none()
+                    && !native_provides_child(module)
                     && self.preloadable_nested_module(module, root, root);
                 basic && self.preload_dependencies_available(module, root, &mut HashSet::new())
             })
@@ -2344,6 +2364,11 @@ impl ModuleLoader {
         if native_without_source(name) {
             return true;
         }
+        if native_provides_child(name) {
+            // The child is a native attribute of its parent, not a compilable
+            // vendored unit.
+            return true;
+        }
         if let Some(&index) = self.by_name.get(name) {
             if !scan.deps.contains(&index) {
                 scan.deps.push(index);
@@ -2451,6 +2476,13 @@ impl ModuleLoader {
         scan: &mut ImportScan,
     ) -> bool {
         if native_without_source(name) {
+            return false;
+        }
+        if native_provides_child(name) {
+            // The parent module materialises this child at run time; there is
+            // no vendored unit to link. Keep the nested import deferred so a
+            // platform-only body that never runs does not compile the parent's
+            // pure-Python initializer.
             return false;
         }
         let roots = module_search_roots(importer_dir, module_root);
@@ -2653,6 +2685,7 @@ impl ModuleLoader {
         package: &str,
         scan: &mut ImportScan,
     ) {
+        scan.lazy_nested = current == "__main__" && lower::dispatches_from_sys_argv(&module.body);
         self.scan_stmts(
             &module.body,
             source,
@@ -2727,16 +2760,38 @@ impl ModuleLoader {
         // `deferred` too but does run at import time, so `optional` keeps it
         // hard.
         let lazy = deferred && !optional;
+        // Two kinds of module keep some function-local imports deferred:
+        // `test.support` (imported by every test child, but most helpers name
+        // optional stdlib packages and other support modules only inside
+        // rarely-used functions) and a command-line script that dispatches on
+        // `sys.argv`, where a given run reaches only one branch. Native modules
+        // still resolve through the builtin table.
+        let lazy_support = deferred && current.starts_with("test.support");
+        let lazy_script = deferred && scan.lazy_nested;
         let deps_before = scan.deps.len();
         for stmt in stmts {
             match stmt {
                 ast::Stmt::Import(s) => {
                     for alias in &s.names {
                         if deferred {
+                            if (lazy_script
+                                || (lazy_support && test_support_lazy_target(alias.name.as_str())))
+                                && !native_provides_child(alias.name.as_str())
+                                && hydro_ir::stdlib::module(alias.name.as_str()).is_none()
+                            {
+                                scan.record_deferred(alias.name.as_str(), None);
+                                continue;
+                            }
                             // Native modules bind without loading anything.
                             // Preload an existing user module quietly so the
                             // lowerer can link it; an optional module that
                             // fails to resolve stays deferred.
+                            if native_provides_child(alias.name.as_str()) {
+                                // The native parent builds this child on
+                                // demand; there is no compilable unit.
+                                scan.record_deferred(alias.name.as_str(), None);
+                                continue;
+                            }
                             if !native_without_source(alias.name.as_str()) {
                                 if optional {
                                     if !self.optional_import(
@@ -2803,6 +2858,19 @@ impl ModuleLoader {
                             continue;
                         }
                     };
+                    if (lazy_script || (lazy_support && test_support_lazy_target(&module_name)))
+                        && hydro_ir::stdlib::module(&module_name).is_none()
+                    {
+                        for alias in &s.names {
+                            if alias.name.as_str() == "*" {
+                                scan.record_deferred(&module_name, None);
+                                continue;
+                            }
+                            scan.record_deferred(&format!("{module_name}.{}", alias.name), None);
+                        }
+                        scan.record_deferred(&module_name, None);
+                        continue;
+                    }
                     if hydro_ir::stdlib::module(&module_name).is_some() {
                         // `from unittest import mock`: `mock` is not a native
                         // table entry but a vendored pure-Python submodule of
@@ -3452,6 +3520,13 @@ impl ModuleLoader {
         if native_without_source(name) {
             return false;
         }
+        if native_provides_child(name) && !conditional {
+            // The native parent builds this child on demand, so there is no
+            // vendored unit to compile. Bind through the runtime module table
+            // when the statement actually runs.
+            scan.record_deferred(name, None);
+            return true;
+        }
         if name == "__main__" {
             // The entry module is never loaded as a dependency: the runtime
             // publishes its module value under the canonical name, and the
@@ -3751,6 +3826,25 @@ fn is_bundled_stdlib_path(path: &Path) -> bool {
     let root = fs::canonicalize(&root).unwrap_or(root);
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     canonical.starts_with(root)
+}
+
+/// First dotted component of a module name (`test.support` -> `test`).
+fn top_package(name: &str) -> &str {
+    name.split('.').next().unwrap_or(name)
+}
+
+/// Whether a nested import inside `test.support` should stay deferred.
+///
+/// Only `test` and `test.support` itself stay linked (the package and module
+/// are already part of the program). Every helper module and optional stdlib
+/// package is reached only by a rarely-used function; `force_color()` keeps its
+/// environment save/restore inline so importing `test.support` does not pull
+/// `os_helper` and its dependency tree.
+fn test_support_lazy_target(name: &str) -> bool {
+    if matches!(name, "test" | "test.support") {
+        return false;
+    }
+    top_package(name) != "test" || name.starts_with("test.support")
 }
 
 /// Directories searched for user modules, in order: the importing file's
@@ -4078,6 +4172,13 @@ fn vendored_native_member(module: &str, names: &[ast::Alias]) -> Vec<String> {
                 return None;
             }
             let full = format!("{module}.{}", alias.name);
+            if native_provides_child(&full) {
+                // The native parent already answers this child (for example
+                // `ctypes.wintypes`); linking the vendored file would compile
+                // a package initializer whose platform-only imports do not
+                // exist here.
+                return None;
+            }
             if vendored_native_submodule(&full).is_some()
                 || vendored_native_source(&full).is_some()
                 || vendored_native_child_exists(&full)
@@ -4088,6 +4189,17 @@ fn vendored_native_member(module: &str, names: &[ast::Alias]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// Nested submodules the native runtime exposes through a parent attribute.
+///
+/// The central spec table only names top-level modules, so the loader would
+/// otherwise fall back to the vendored `pkg/child.py` and compile the package
+/// initializer. `ctypes.wintypes` is the platform example: the native
+/// `ctypes` module builds it on demand, and the vendored source is only the
+/// Windows spelling.
+fn native_provides_child(name: &str) -> bool {
+    matches!(name, "ctypes.wintypes")
 }
 
 /// Whether the vendored `stdlib/py` tree ships a source file for `name`.

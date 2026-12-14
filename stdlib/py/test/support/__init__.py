@@ -7,7 +7,6 @@ import annotationlib
 import contextlib
 import functools
 import inspect
-import logging
 import _opcode
 import os
 import re
@@ -426,6 +425,7 @@ def thread_unsafe(reason):
 def skip_if_buildbot(reason=None):
     """Decorator raising SkipTest if running on a buildbot."""
     import getpass
+    import logging
     if not reason:
         reason = 'not suitable for buildbots'
     try:
@@ -3059,15 +3059,24 @@ def iter_slot_wrappers(cls):
 @contextlib.contextmanager
 def force_color(color: bool):
     import _colorize
-    from .os_helper import EnvironmentVarGuard
 
-    with (
-        swap_attr(_colorize, "can_colorize", lambda *, file=None: color),
-        EnvironmentVarGuard() as env,
-    ):
-        env.unset("FORCE_COLOR", "NO_COLOR", "PYTHON_COLORS")
-        env.set("FORCE_COLOR" if color else "NO_COLOR", "1")
-        yield
+    with swap_attr(_colorize, "can_colorize", lambda *, file=None: color):
+        # Hydro: `EnvironmentVarGuard` lives in `os_helper`, which this module
+        # imports lazily.  Keep the same save/restore contract inline so
+        # importing `test.support` does not pull the helper tree.
+        names = ("FORCE_COLOR", "NO_COLOR", "PYTHON_COLORS")
+        saved = {name: os.environ.get(name) for name in names}
+        try:
+            for name in names:
+                os.environ.pop(name, None)
+            os.environ["FORCE_COLOR" if color else "NO_COLOR"] = "1"
+            yield
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
 
 
 def force_colorized(func):

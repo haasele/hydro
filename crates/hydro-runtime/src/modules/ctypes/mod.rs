@@ -3977,6 +3977,8 @@ pub(crate) fn constant(name: &str) -> i64 {
         "c_double" => simple_class(Simple::F64),
         "c_longdouble" => simple_class(Simple::LongDouble),
         "c_void_p" => simple_class(Simple::VoidP),
+        // CPython exposes both spellings; `c_voidp` is the shorter alias.
+        "c_voidp" => simple_class(Simple::VoidP),
         "c_char_p" => simple_class(Simple::CharP),
         "c_wchar_p" => simple_class(Simple::WCharP),
 

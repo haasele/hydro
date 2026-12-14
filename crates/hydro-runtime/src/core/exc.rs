@@ -3530,6 +3530,16 @@ pub(crate) fn report_unraisable(exception: i64, object: i64, err_msg: &str) {
         ("object".to_string(), object),
     ]);
     crate::heap::root_values(std::slice::from_ref(&unraisable));
+    // CPython raises ``sys.unraisablehook`` before calling the hook
+    // (``_PySys_Audit`` in ``_PyErr_FormatUnraisable``). An audit-hook failure
+    // is itself unraisable and suppresses the user hook.
+    let audit_arguments = [hook, unraisable];
+    crate::modules::sys::audit_event("sys.unraisablehook", &audit_arguments);
+    if pending() {
+        let _ = clear();
+        crate::heap::release_roots(roots);
+        return;
+    }
     let arguments = [unraisable];
     let _ = crate::core::builtins::call(hook, 1, arguments.as_ptr());
     if pending() {

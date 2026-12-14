@@ -69,6 +69,7 @@ module io
   fn BufferedReader min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
   fn BufferedWriter min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
   fn BufferedRandom min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
+  fn BufferedRWPair min=2 max=3 ret=Any params=["reader", "writer", "buffer_size"] dynamic_keywords=false
   fn TextIOWrapper min=1 max=6 ret=Any params=["buffer", "encoding", "errors", "newline", "line_buffering", "write_through"] dynamic_keywords=false
   fn IncrementalNewlineDecoder min=2 max=3 ret=Any params=["decoder", "translate", "errors"] dynamic_keywords=false
   fn _IOBase min=0 max=0 ret=Any params=[] dynamic_keywords=false
@@ -85,6 +86,7 @@ module io
   const TextIOBase ty=Any
   const BufferedIOBase ty=Any
   const UnsupportedOperation ty=Any
+  const BlockingIOError ty=Any
   const Reader ty=Any
   const Writer ty=Any
   const SEEK_SET ty=Int
@@ -102,6 +104,7 @@ module _io
   fn BufferedReader min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
   fn BufferedWriter min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
   fn BufferedRandom min=1 max=2 ret=Any params=["raw", "buffer_size"] dynamic_keywords=false
+  fn BufferedRWPair min=2 max=3 ret=Any params=["reader", "writer", "buffer_size"] dynamic_keywords=false
   fn TextIOWrapper min=1 max=6 ret=Any params=["buffer", "encoding", "errors", "newline", "line_buffering", "write_through"] dynamic_keywords=false
   fn IncrementalNewlineDecoder min=2 max=3 ret=Any params=["decoder", "translate", "errors"] dynamic_keywords=false
   fn _IOBase min=0 max=0 ret=Any params=[] dynamic_keywords=false
@@ -756,7 +759,7 @@ module builtins
   fn dict min=0 max=1 ret=Dict params=[] dynamic_keywords=true
   fn sum min=1 max=2 ret=Any params=[] dynamic_keywords=false
   fn enumerate min=1 max=2 ret=Any params=["iterable", "start"] dynamic_keywords=false
-  fn zip min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
+  fn zip min=0 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
   fn map min=2 max=18446744073709551615 ret=Any params=[] dynamic_keywords=true
   fn filter min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn bytes min=0 max=3 ret=Bytes params=[] dynamic_keywords=false
@@ -1707,6 +1710,8 @@ module threading
   fn _timer_cancel min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn Lock min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn RLock min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn _PyRLock min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn _CRLock min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn Event min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn Semaphore min=0 max=1 ret=Any params=["value"] dynamic_keywords=false
   fn BoundedSemaphore min=0 max=1 ret=Any params=["value"] dynamic_keywords=false
@@ -4322,6 +4327,7 @@ module ctypes
   const c_double ty=Any
   const c_longdouble ty=Any
   const c_void_p ty=Any
+  const c_voidp ty=Any
   const c_char_p ty=Any
   const c_wchar_p ty=Any
   const cdll ty=Any
@@ -4432,6 +4438,7 @@ module _ctypes
   const c_double ty=Any
   const c_longdouble ty=Any
   const c_void_p ty=Any
+  const c_voidp ty=Any
   const c_char_p ty=Any
   const c_wchar_p ty=Any
   const cdll ty=Any
@@ -6405,6 +6412,8 @@ module _testinternalcapi
   fn write_perf_map_entry min=3 max=3 ret=Int params=[] dynamic_keywords=false
   fn perf_map_state_teardown min=0 max=0 ret=None params=[] dynamic_keywords=false
   fn get_tlbc min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn get_long_lived_total min=0 max=0 ret=Int params=[] dynamic_keywords=false
+  fn get_tracked_heap_size min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn get_tlbc_id min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn get_stack_pointer min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn get_stack_margin min=0 max=0 ret=Int params=[] dynamic_keywords=false
@@ -7168,6 +7177,7 @@ module _posixshmem
   fn shm_unlink min=1 max=2 ret=None params=["path", "dir_fd"] dynamic_keywords=false
 module _testcapi
   fn config_get min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn err_formatunraisable min=2 max=12 ret=None params=[] dynamic_keywords=false
   fn pyobject_vectorcall min=3 max=3 ret=Any params=[] dynamic_keywords=false
   fn remove_mem_hooks min=0 max=0 ret=None params=[] dynamic_keywords=false
   fn set_nomemory min=1 max=2 ret=None params=[] dynamic_keywords=false

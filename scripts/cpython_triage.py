@@ -124,7 +124,7 @@ DEFAULT_WORKERS = 2
 MAX_WORKERS = 2
 # Cache schema tag: bumped when the oracle invocation itself changes so stale
 # script-mode results are not reused for the module-mode fallback.
-ORACLE_RUNNER = "home-prewarm-v2"
+ORACLE_RUNNER = "home-prewarm-v3"
 # The uv-provided CPython interpreter ships no ``test`` package (and no
 # ``_testcapi``/``_testlimitedcapi``), so the official suite cannot run against
 # it as-is.  The helpers below rebuild those test-only pieces from the pinned
@@ -1459,17 +1459,21 @@ def _compile_oracle_module(
 
 
 def ensure_oracle_modules(source: Path) -> Path | None:
-    """Build ``_testcapi``/``_testlimitedcapi`` from the pinned source.
+    """Build the test-only extension modules from the pinned source.
 
-    The uv-managed CPython interpreter omits the test-only extension modules, so
-    the official suite cannot run against it.  They are small and only depend on
-    the public headers, so they are compiled once into ``.hydro`` and reused.
+    The uv-managed CPython interpreter omits ``_testcapi``,
+    ``_testlimitedcapi`` and ``_testbuffer``, so the official suite cannot run
+    against it.  They are small and only depend on the public headers, so they
+    are compiled once into ``.hydro`` and reused.  ``_testbuffer`` matters
+    beyond its buffer helpers: ``test_buffer`` imports its ``PyBUF_*``
+    constants with ``from _testbuffer import *``, and without the module those
+    names are undefined even though CPython passes.
     Returns the directory holding them, or ``None`` when no compiler is present.
     """
     suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
     needed = {
         name: ORACLE_MODULES_ROOT / f"{name}{suffix}"
-        for name in ("_testcapi", "_testlimitedcapi")
+        for name in ("_testcapi", "_testlimitedcapi", "_testbuffer")
     }
     if all(path.is_file() for path in needed.values()):
         return ORACLE_MODULES_ROOT
@@ -1517,6 +1521,13 @@ def ensure_oracle_modules(source: Path) -> Path | None:
         includes + [source / "Modules" / "_testcapi"],
     ):
         return None
+    if not _compile_oracle_module(
+        compiler,
+        needed["_testbuffer"],
+        [source / "Modules" / "_testbuffer.c"],
+        includes,
+    ):
+        return None
     return ORACLE_MODULES_ROOT
 
 
@@ -1537,6 +1548,14 @@ def ensure_oracle_env(source: Path) -> tuple[str | None, str | None]:
     source_test = source / "Lib" / "test"
     if not (env_root / "test").exists():
         os.symlink(str(source_test), str(env_root / "test"))
+    # `test.test_tools` derives the source root by walking four parents up from
+    # its ``__file__``.  Through the ``test`` symlink above that lands on the
+    # directory *containing* the oracle view, so expose the source ``Tools``
+    # tree there; otherwise ``test_clinic`` reports "clinic directory could not
+    # be found" even though CPython passes.
+    tools_link = ORACLE_ENV_ROOT.parent / "Tools"
+    if (source / "Tools").is_dir() and not os.path.lexists(tools_link):
+        os.symlink(str(source / "Tools"), str(tools_link))
     # test_unittest's functional test spawns ``python -E -m unittest discover``
     # with cwd=Lib/test/test_unittest, so ``import test`` must resolve there.
     # A stub package (not a symlink to Lib/test, which would make discovery
