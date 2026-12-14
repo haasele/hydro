@@ -2123,10 +2123,27 @@ fn apply_file_actions(
 }
 
 /// `POSIX_SPAWN_CLOSEFROM` support: glibc's `addclosefrom_np` only.
+///
+/// The function exists since glibc 2.34. It is looked up at run time so a
+/// binary built against a newer glibc still starts on older systems (RHEL 8
+/// ships 2.28); there the action reports `ENOSYS` like other platforms.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn closefrom_action(actions: &mut libc::posix_spawn_file_actions_t, fd: libc::c_int) -> libc::c_int {
+    type AddCloseFrom =
+        unsafe extern "C" fn(*mut libc::posix_spawn_file_actions_t, libc::c_int) -> libc::c_int;
+    // SAFETY: `dlsym` is given a NUL-terminated name; a non-null result is the
+    // glibc function with exactly this signature.
+    let symbol = unsafe {
+        libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"posix_spawn_file_actions_addclosefrom_np".as_ptr(),
+        )
+    };
+    if symbol.is_null() {
+        return libc::ENOSYS;
+    }
     // SAFETY: `actions` is initialised and `fd` is a plain integer.
-    unsafe { libc::posix_spawn_file_actions_addclosefrom_np(actions, fd) }
+    unsafe { std::mem::transmute::<*mut libc::c_void, AddCloseFrom>(symbol)(actions, fd) }
 }
 
 #[cfg(all(unix, not(all(target_os = "linux", target_env = "gnu"))))]
