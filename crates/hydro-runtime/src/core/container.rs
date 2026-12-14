@@ -545,6 +545,21 @@ impl DictData {
         None
     }
 
+    /// Value of the entry whose key is the string `target`, without allocating
+    /// a key value. String keys hash by their bytes, so the bucket is reachable
+    /// directly from the borrowed text (`sys.modules` lookups run in tight
+    /// loops and must not scan or allocate).
+    pub(crate) fn get_str(&self, target: &str) -> Option<i64> {
+        let bucket = self.index.get(&(py_hash_bytes(target.as_bytes()) as u64))?;
+        for &position in bucket {
+            let (key, value) = self.entries[position as usize];
+            if value::as_str(key) == Some(target) {
+                return Some(value);
+            }
+        }
+        None
+    }
+
     /// Overwrites the value of an existing key (keeping its position) or
     /// appends a new entry. Returns `true` when a new entry was appended.
     pub(crate) fn set(&mut self, key: i64, value: i64) -> bool {
@@ -1934,6 +1949,12 @@ pub(crate) fn subscript_set(obj: i64, index: i64, new_value: i64) -> i64 {
         }
     }
     // Checked before `as_bytes`, which also accepts a `bytearray`.
+    // `a[slice(...)] = value` (the explicit slice object path; syntax slices
+    // reach the dedicated `hydro_slice_set`, but `a.__setitem__(slice(...),
+    // value)` dispatches here).
+    if let Some((start, stop, step)) = crate::builtins::slice_bounds(index) {
+        return slice_set(obj, start, stop, step, new_value);
+    }
     if value::as_bytearray(obj).is_some() {
         if crate::builtins::slice_bounds(index).is_some() && value::buffer_has_exports(obj) {
             return exc::raise_with_message(
@@ -3428,6 +3449,13 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
     if a == b {
         return true;
     }
+    // A builtin type spelling (`bytes`) and the cached type class returned by
+    // `type(b'')` denote one Python type object; container membership and
+    // structural comparison use the same identity rule as `is`.
+    if let (Some(left), Some(right)) = (value::builtin_type_token(a), value::builtin_type_token(b))
+    {
+        return left == right;
+    }
     // Opaque extension handles own their equality: `tp_richcompare` when the
     // type implements one, identity otherwise.
     if value::is_ext_object(a) || value::is_ext_object(b) {
@@ -3574,12 +3602,43 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
     {
         return left == right;
     }
-    if let (Some(xs), Some(ys)) = (value::as_list(a), value::as_list(b)) {
-        return xs.len() == ys.len()
-            && xs
-                .iter()
-                .zip(ys.iter())
-                .all(|(x, y)| equals_depth(*x, *y, depth + 1));
+    if value::as_list(a).is_some() && value::as_list(b).is_some() {
+        // CPython's `list_richcompare` re-reads both live sizes each step; an
+        // element `__eq__` may clear either operand, and the comparison then
+        // succeeds if the loop ran past both (now shorter) lists
+        // (`test_list.test_equal_operator_modifying_operand`).
+        let mut index = 0usize;
+        loop {
+            let left_len = value::as_list(a).map_or(0, <[i64]>::len);
+            let right_len = value::as_list(b).map_or(0, <[i64]>::len);
+            if index >= left_len || index >= right_len {
+                break;
+            }
+            let left = value::as_list(a)
+                .and_then(|items| items.get(index))
+                .copied();
+            let right = value::as_list(b)
+                .and_then(|items| items.get(index))
+                .copied();
+            let (Some(left), Some(right)) = (left, right) else {
+                break;
+            };
+            // CPython's `list_richcompare_impl` skips identical items without
+            // consulting `__eq__`.
+            if left != right && !equals_depth(left, right, depth + 1) {
+                if exc::pending() {
+                    return false;
+                }
+                break;
+            }
+            index += 1;
+        }
+        let left_len = value::as_list(a).map_or(0, <[i64]>::len);
+        let right_len = value::as_list(b).map_or(0, <[i64]>::len);
+        if index >= left_len || index >= right_len {
+            return left_len == right_len;
+        }
+        return false;
     }
     if let (Some(xs), Some(ys)) = (value::as_tuple(a), value::as_tuple(b)) {
         return xs.len() == ys.len()

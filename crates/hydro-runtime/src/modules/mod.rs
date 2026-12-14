@@ -586,7 +586,7 @@ fn alias_target(module: &str) -> Option<&'static str> {
         // so both spellings expose and dispatch the same surface.
         "_ssl" => "ssl",
         "posix" => "os",
-        "ntpath" | "posixpath" => "os.path",
+        "posixpath" => "os.path",
         "_frozen_importlib" => "importlib",
         "_frozen_importlib_external" => "importlib.machinery",
         // `importlib` re-exports the frozen external bootstrap module under
@@ -628,6 +628,12 @@ fn alias_target(module: &str) -> Option<&'static str> {
 }
 
 fn module_get_named(module: &str, name: &str) -> i64 {
+    if attribute_is_deleted(module, name) {
+        return exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!("module '{module}' has no attribute '{name}'"),
+        );
+    }
     // A program assignment (`module.name = value`) shadows the native spec
     // default: reads, calls and constants all resolve the override first.
     if let Some(overridden) = globals::attribute_override(module, name) {
@@ -648,6 +654,14 @@ fn module_get_named(module: &str, name: &str) -> i64 {
                 }
             }
         }
+    }
+    // A source module loaded under a name that also has a native spec (the
+    // official tests import a fresh pure `operator` next to the native one)
+    // must expose its own namespace, not the spec's members. Native modules
+    // have no body bindings in the user globals store, so an entry there is
+    // always the authoritative Python binding.
+    if let Some(bound) = globals::lookup(module, name) {
+        return bound;
     }
     module_get_default_named(module, name)
 }
@@ -742,16 +756,6 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
             }
             _ => {}
         }
-    }
-    // `ntpath.splitroot` is the one member whose result is defined by the
-    // Windows path grammar rather than the platform's own `os.path`: the
-    // module must analyse drive/UNC prefixes even when the interpreter runs
-    // on POSIX. The value stays bound to the `ntpath` spelling so the call
-    // dispatch can route it to the Windows implementation (every other
-    // `ntpath` member keeps sharing `os.path`'s platform behaviour through
-    // the alias below).
-    if module == "ntpath" && name == "splitroot" {
-        return value::native_function_cached("ntpath", "splitroot", 1);
     }
     // Accelerator and platform alias modules (`_abc`, `_types`, `posix`,
     // `posixpath`, `_frozen_importlib_external`, ...) expose the members of
@@ -1314,15 +1318,6 @@ fn call_native_kw_at(
 /// Keyword-aware dispatch; `functools.partial` and `dataclasses.replace` bind
 /// names.
 fn dispatch_kw(module: &str, function: &str, args: &[i64], keywords: Vec<(String, i64)>) -> i64 {
-    if module == "ntpath" && function == "splitroot" {
-        if let Some((name, _)) = keywords.first() {
-            return exc::raise_with_message(
-                TYPE_ERROR,
-                &format!("splitroot() got an unexpected keyword argument '{name}'"),
-            );
-        }
-        return os::ntpath_splitroot(args);
-    }
     let module = alias_target(module).unwrap_or(module);
     // Directory-owned modules own their keyword dispatch; the registry is the
     // only source of per-module arms.
@@ -1350,12 +1345,6 @@ fn dispatch_kw(module: &str, function: &str, args: &[i64], keywords: Vec<(String
 /// Materialises an iterable into a list, keeping the growing list rooted so
 /// elements stay traceable while later steps allocate.
 fn dispatch(module: &str, function: &str, args: &[i64]) -> i64 {
-    // `ntpath.splitroot` keeps the Windows drive/UNC grammar even on POSIX
-    // (its name, not the platform, selects the path flavour). Every other
-    // `ntpath` member is aliased to the platform `os.path` below.
-    if module == "ntpath" && function == "splitroot" {
-        return os::ntpath_splitroot(args);
-    }
     let module = alias_target(module).unwrap_or(module);
     // Directory-owned modules own their positional dispatch; the registry is
     // the only source of per-module arms.
@@ -1458,11 +1447,7 @@ fn sync_user_modules(modules: i64) {
 
 /// Whether the registry dict already maps `name`, without rebuilding it.
 fn registry_contains(modules: i64, name: &str) -> bool {
-    value::as_dict(modules).is_some_and(|entries| {
-        entries
-            .iter()
-            .any(|(key, _)| value::as_str(*key) == Some(name))
-    })
+    value::as_dict_data(modules).is_some_and(|entries| entries.get_str(name).is_some())
 }
 
 /// Looks up a loaded module by name in the runtime registry.
@@ -1471,9 +1456,7 @@ fn registry_contains(modules: i64, name: &str) -> bool {
 /// in `sys.modules`, so importers and attribute access share one identity.
 pub(crate) fn registry_lookup(name: &str) -> Option<i64> {
     let modules = sys_modules();
-    value::as_dict(modules)?
-        .iter()
-        .find_map(|(key, value)| (value::as_str(*key) == Some(name)).then_some(*value))
+    value::as_dict_data(modules)?.get_str(name)
 }
 
 /// Module object for `name`, cached in `sys.modules`.
@@ -1569,6 +1552,14 @@ pub(crate) fn replace_module(name: &str, module: i64) {
 /// An extension module resolves the attribute through the shared-object path
 /// stored in the value, so `getattr(ext, n)` and `ext.n` behave identically.
 pub(crate) fn module_attr(module: &value::ModuleState, name: &str) -> i64 {
+    // A `del module.name` tombstone hides the spec default until the program
+    // assigns the name again.
+    if attribute_is_deleted(module.name(), name) {
+        return exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!("module '{}' has no attribute '{name}'", module.name()),
+        );
+    }
     // Program assignments shadow both the spec default and an extension
     // module's exported attribute.
     if let Some(overridden) = globals::attribute_override(module.name(), name) {
@@ -1611,6 +1602,8 @@ pub(crate) fn module_attr_names(
 /// namespace (`globals()`, `vars(module)`, static global reads).
 pub(crate) fn module_set_attr(module: &value::ModuleState, name: &str, new_value: i64) -> i64 {
     let module_name = module.name().to_string();
+    // Re-creating a deleted native attribute makes it visible again.
+    clear_deleted_attribute(&module_name, name);
     globals::set_attribute_override(&module_name, name, new_value);
     if stdlib::module(&module_name).is_none() {
         globals::set(&module_name, name, new_value);
@@ -1655,10 +1648,47 @@ pub(crate) fn module_del_attr(module: &value::ModuleState, name: &str) -> i64 {
         }
         return NONE;
     }
+    // A native spec attribute is part of the module's initial namespace, so
+    // CPython allows `del` on it. Record a tombstone: later reads must raise
+    // `AttributeError` instead of falling back to the spec default
+    // (`test_locale` deletes `_locale._getdefaultlocale` before exercising
+    // the fallback path).
+    if native {
+        let existed = module_get_default_named(&module_name, name);
+        if !exc::pending() {
+            let _ = existed;
+            mark_deleted_attribute(&module_name, name);
+            refresh_module_dict_after_delete(&module_name, name);
+            return NONE;
+        }
+        // Not a native name: restore the pending AttributeError below after
+        // clearing the probe's state.
+        exc::clear();
+    }
     exc::raise_with_message(
         ATTRIBUTE_ERROR,
         &format!("module '{module_name}' has no attribute '{name}'"),
     )
+}
+
+/// Registry key of the tombstone for a deleted native module attribute.
+fn deleted_attribute_key(module: &str, name: &str) -> String {
+    format!("module.deleted:{module}:{name}")
+}
+
+fn mark_deleted_attribute(module: &str, name: &str) {
+    globals::registry_set(&deleted_attribute_key(module, name), value::TRUE);
+}
+
+fn clear_deleted_attribute(module: &str, name: &str) {
+    let key = deleted_attribute_key(module, name);
+    if globals::registry_get(&key).is_some() {
+        globals::registry_set(&key, value::NONE);
+    }
+}
+
+fn attribute_is_deleted(module: &str, name: &str) -> bool {
+    globals::registry_get(&deleted_attribute_key(module, name)).is_some_and(|v| v == value::TRUE)
 }
 
 /// Name of a source module whose value is a plain namespace object.

@@ -1913,7 +1913,19 @@ fn text_io_wrapper_class() -> i64 {
     value::function_set_signature(init, params);
     value::function_set_full_entry(init, text_io_wrapper_init_entry as *const () as usize);
     methods.push(("__init__".to_string(), init));
-    in_memory_class("TextIOWrapper", io_base_class("TextIOBase"), methods)
+    let mut kinds: Vec<(String, i64, hydro_ir::MethodKind)> = methods
+        .into_iter()
+        .map(|(name, function)| (name, function, hydro_ir::MethodKind::Normal))
+        .collect();
+    // `TextIOWrapper.buffer`: the underlying binary buffer. `mailbox` checks
+    // `hasattr(message, 'buffer')` to unwrap a text-mode file before reading
+    // bytes (and warns about text mode).
+    kinds.push((
+        "buffer".to_string(),
+        native("TextIOWrapper.buffer", 1),
+        hydro_ir::MethodKind::Property,
+    ));
+    in_memory_class_kinds("TextIOWrapper", io_base_class("TextIOBase"), kinds)
 }
 
 /// Snapshot of the remaining buffer content and the position it started at.
@@ -3352,10 +3364,36 @@ fn tw_write(instance: i64, argument: i64) -> i64 {
     let newline = tw_newline(instance);
     let translated = tw_translate_write(&text, newline.as_deref());
     if let Some(stream) = tw_buffer(instance).and_then(bytes_io_instance) {
-        let bytes = match tw_encode(instance, &translated) {
+        let mut bytes = match tw_encode(instance, &translated) {
             Ok(bytes) => bytes,
             Err(error) => return error,
         };
+        // A BOM-form codec writes its marker once, at the start of the
+        // stream. BytesIO has no BOM state of its own, so suppress the marker
+        // on every later write (the minidom encoding test catches repeated
+        // `utf-16` BOMs inside one document).
+        let position = value::as_integer(bytes_io_method("tell", &[stream])).unwrap_or(0);
+        if position > 0 {
+            let bom = match tw_encoding(instance).name() {
+                "utf-8-sig" => 3,
+                "utf-16" => 2,
+                "utf-32" => 4,
+                _ => 0,
+            };
+            if bom > 0
+                && bytes.len() >= bom
+                && matches!(
+                    &bytes[..bom],
+                    [0xEF, 0xBB, 0xBF]
+                        | [0xFF, 0xFE]
+                        | [0xFE, 0xFF]
+                        | [0xFF, 0xFE, 0x00, 0x00]
+                        | [0x00, 0x00, 0xFE, 0xFF]
+                )
+            {
+                bytes.drain(..bom);
+            }
+        }
         let chunk = value::bytes_new(bytes);
         // A Python subclass of `io.BytesIO` may override `write` (click's
         // `BytesIOCopy` mirrors every chunk into another stream). Dispatch
@@ -3562,6 +3600,15 @@ fn text_io_wrapper_method(method: &str, args: &[i64]) -> i64 {
                 Some(Err(error)) => value::raise_file_error(error),
                 None => exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file."),
             }
+        }
+        // `TextIOWrapper.buffer` is a read-only getset returning the wrapped
+        // binary stream. It stays available while the wrapper is open; a
+        // detached wrapper has no buffer left.
+        "buffer" => {
+            if let Some(error) = tw_check_open(instance) {
+                return error;
+            }
+            value::instance_attr(instance, "buffer").unwrap_or(NONE)
         }
         "readable" | "writable" | "seekable" => {
             if let Some(error) = tw_check_open(instance) {
@@ -3903,8 +3950,14 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
     }
 
     let opened = match (mode.base, mode.binary, mode.plus) {
-        ('r', binary, false) => match std::fs::read(&path) {
-            Ok(content) if binary => value::file_new_read_bytes(path, content),
+        // Binary read mode keeps a live descriptor so `os.lseek(fd, ...)`
+        // affects subsequent reads; text mode decodes the snapshot once for
+        // universal-newline handling.
+        ('r', true, false) => match std::fs::File::open(&path) {
+            Ok(file) => value::file_new_read_binary_live(path, file),
+            Err(error) => os_failure(&path, &error),
+        },
+        ('r', false, false) => match std::fs::read(&path) {
             Ok(content) => value::file_new_read_encoded(path, content, file_encoding),
             Err(error) => os_failure(&path, &error),
         },

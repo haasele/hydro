@@ -56,6 +56,24 @@ fn thread_rlock_and_thread_object_registry() {
 }
 
 #[test]
+fn threading_enumerate_and_active_describe_live_threads() {
+    exc::init();
+    let current = call("threading", "current_thread", &[]);
+    let list = call("threading", "enumerate", &[]);
+    let threads = value::as_list(list).expect("enumerate returns a list");
+    assert!(threads.contains(&current));
+    assert_eq!(threads.first().copied(), Some(current));
+
+    // `_active` maps every live ident to the same identity-stable object.
+    let active = get("threading", "_active");
+    let entries = value::as_dict(active).expect("_active is a dict");
+    let ident = as_int(call("threading", "get_ident", &[]));
+    assert!(entries
+        .iter()
+        .any(|(key, thread)| as_int(*key) == ident && *thread == current));
+}
+
+#[test]
 fn threading_barrier_trips_times_out_resets_and_aborts() {
     fn invoke(obj: i64, method: &str, args: &[i64]) -> i64 {
         let argv = if args.is_empty() {

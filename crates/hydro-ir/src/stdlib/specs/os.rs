@@ -344,7 +344,7 @@ pub(crate) static OS_FUNCTIONS: [FunctionSpec; 115] = [
         ),
 ];
 
-pub(crate) static OS_CONSTANTS: [ConstantSpec; 77] = [
+pub(crate) static OS_CONSTANTS: [ConstantSpec; 78] = [
         c("name", Type::Str),
         c("sep", Type::Str),
         c("pathsep", Type::Str),
@@ -444,6 +444,9 @@ pub(crate) static OS_CONSTANTS: [ConstantSpec; 77] = [
         c("supports_fd", Type::Set),
         c("supports_follow_symlinks", Type::Set),
         c("supports_effective_ids", Type::Set),
+        // `supports_bytes_environ`: whether `os.environb` exists. True on
+        // POSIX, False on Windows.
+        c("supports_bytes_environ", Type::Bool),
 ];
 
 pub static OS: ModuleSpec = ModuleSpec {

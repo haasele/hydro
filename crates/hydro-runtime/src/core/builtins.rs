@@ -822,7 +822,7 @@ pub(crate) fn to_int(v: i64) -> i64 {
         }
         if f.is_infinite() {
             return exc::raise_with_message(
-                VALUE_ERROR,
+                OVERFLOW_ERROR,
                 "cannot convert float infinity to integer",
             );
         }
@@ -837,7 +837,7 @@ pub(crate) fn to_int(v: i64) -> i64 {
         return ops::int_result(f.trunc() as i64);
     }
     if let Some((text, display)) = int_literal_text(v) {
-        return match value::parse_decimal_int(text.trim()) {
+        return match parse_decimal_literal(&text) {
             Some(n) => value::bigint_new(n),
             None => exc::raise_with_message(
                 VALUE_ERROR,
@@ -875,17 +875,111 @@ pub(crate) fn to_int(v: i64) -> i64 {
 /// Bytes-like input must decode as UTF-8 to form digits; invalid UTF-8 is
 /// returned as empty text so the caller reports the `b'...'` repr as an
 /// invalid literal, exactly like CPython. A `bytearray` operand is formatted
-/// as `b'...'` too (CPython never prints `bytearray(...)` here).
+/// as `b'...'` too (CPython never prints `bytearray(...)` here). `memoryview`
+/// and `array.array` participate through their buffer contents for the
+/// implicit-base constructor (`int(memoryview(b'23'))`).
 fn int_literal_text(v: i64) -> Option<(String, String)> {
     if let Some(text) = value::as_str(v) {
         return Some((text.to_string(), value::repr(v)));
     }
-    let bytes = value::as_bytes(v)?;
-    let display = value::repr(value::bytes_new(bytes.to_vec()));
-    match std::str::from_utf8(bytes) {
+    let bytes = if let Some(bytes) = value::as_bytes(v) {
+        bytes.to_vec()
+    } else if let Some(view) = value::as_memoryview(v) {
+        // A released (or otherwise unreadable) view is not bytes-like input;
+        // fall through so `int()` reports the ordinary type error.
+        match value::memoryview_bytes(view) {
+            Ok(bytes) => bytes,
+            Err(_) => return None,
+        }
+    } else {
+        crate::modules::array_mod::buffer_snapshot(v)?
+    };
+    let display = value::repr(value::bytes_new(bytes.clone()));
+    match std::str::from_utf8(&bytes) {
         Ok(text) => Some((text.to_string(), display)),
         Err(_) => Some((String::new(), display)),
     }
+}
+
+/// Whether `v` is one of the string operands CPython accepts with an explicit
+/// base. Buffers (`memoryview`, `array.array`) are accepted only by the
+/// implicit-base constructor; `int(buffer, base)` raises `TypeError`.
+fn int_string_operand(v: i64) -> bool {
+    value::as_str(v).is_some() || value::as_bytes(v).is_some()
+}
+
+/// Validates PEP 515 digit separators and returns the digits without
+/// underscores, or `None` when the placement is invalid.
+///
+/// An underscore is accepted only between two digits. `prefix_before` marks
+/// the case where a base prefix (`0x`, `0o`, `0b`) immediately precedes the
+/// run, which CPython treats as an adjacent digit for this purpose
+/// (`0x_f` is valid, `0x_` and `0x__f` are not).
+fn strip_digit_separators(digits: &str, radix: u32, prefix_before: bool) -> Option<String> {
+    if digits.is_empty() {
+        return None;
+    }
+    let digit_value = |ch: char| {
+        if radix == 10 {
+            decimal_digit_value(ch)
+        } else {
+            ch.to_digit(radix)
+        }
+    };
+    let chars: Vec<char> = digits.chars().collect();
+    let mut out = String::with_capacity(digits.len());
+    let mut previous_is_digit = prefix_before;
+    for (index, &ch) in chars.iter().enumerate() {
+        if ch == '_' {
+            if !previous_is_digit {
+                return None;
+            }
+            chars.get(index + 1).and_then(|next| digit_value(*next))?;
+            previous_is_digit = false;
+        } else {
+            let value = digit_value(ch)?;
+            out.push(char::from_digit(value, radix)?);
+            previous_is_digit = true;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Decimal value of a Unicode `Nd` (decimal digit) character.
+///
+/// CPython's `int()` accepts any Unicode decimal digit for base 10 (and for
+/// base 0 when no radix prefix selects a different base), e.g.
+/// `int('१२३') == 123`. Rust's `char::to_digit` is ASCII-only, so the
+/// contiguous `Nd` blocks are listed by their zero code point.
+fn decimal_digit_value(ch: char) -> Option<u32> {
+    let code = ch as u32;
+    if ('0' as u32..='9' as u32).contains(&code) {
+        return Some(code - '0' as u32);
+    }
+    const STARTS: &[u32] = &[
+        0x0660, 0x06F0, 0x07C0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66, 0x0CE6,
+        0x0D66, 0x0DE6, 0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946, 0x19D0,
+        0x1A80, 0x1A90, 0x1B50, 0x1BB0, 0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xA9D0, 0xA9F0,
+        0xAA50, 0xABF0, 0xFF10, 0x104A0, 0x10D30, 0x11066, 0x110F0, 0x11136, 0x111D0, 0x112F0,
+        0x11450, 0x114D0, 0x11650, 0x116C0, 0x11730, 0x118E0, 0x11950, 0x11C50, 0x11D50, 0x11DA0,
+        0x11F50, 0x16A60, 0x16AC0, 0x16B50, 0x1D7CE, 0x1D7D8, 0x1D7E2, 0x1D7EC, 0x1D7F6, 0x1E140,
+        0x1E2F0, 0x1E4F0, 0x1E950, 0x1FBF0,
+    ];
+    STARTS
+        .iter()
+        .find_map(|&start| (start..start + 10).contains(&code).then(|| code - start))
+}
+
+/// Parses the base-10 literal grammar of `int(text)` (no base prefix, but
+/// PEP 515 underscores between digits, including `int('0_100')`).
+fn parse_decimal_literal(text: &str) -> Option<BigInt> {
+    let text = text.trim();
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let digits = strip_digit_separators(digits, 10, false)?;
+    value::bigint_from_radix(&digits, 10, negative)
 }
 
 /// `int(string, base)` for an explicit base (2..36, or 0 with prefixes).
@@ -926,8 +1020,9 @@ fn to_int_base(value_arg: i64, base_arg: i64) -> i64 {
     if base == 10 {
         // An explicit base only accepts strings and bytes (CPython:
         // "int() can't convert non-string with explicit base"); in particular
-        // it never runs the `__int__`/`__index__` protocol.
-        if int_literal_text(value_arg).is_some() {
+        // it never runs the `__int__`/`__index__` protocol, and it rejects
+        // buffer objects such as `memoryview`/`array.array`.
+        if int_string_operand(value_arg) {
             return to_int(value_arg);
         }
         return exc::raise_with_message(
@@ -937,6 +1032,12 @@ fn to_int_base(value_arg: i64, base_arg: i64) -> i64 {
     }
     if !(base == 0 || (2..=36).contains(&base)) {
         return exc::raise_with_message(VALUE_ERROR, "int() base must be >= 2 and <= 36, or 0");
+    }
+    if !int_string_operand(value_arg) {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "int() can't convert non-string with explicit base",
+        );
     }
     let Some((text, display)) = int_literal_text(value_arg) else {
         return exc::raise_with_message(
@@ -949,26 +1050,38 @@ fn to_int_base(value_arg: i64, base_arg: i64) -> i64 {
         Some(rest) => (true, rest),
         None => (false, text.strip_prefix('+').unwrap_or(text)),
     };
-    let (radix, digits) = if base == 0 {
+    // Resolve the radix and the digit run, remembering whether an explicit
+    // base prefix precedes it (PEP 515 allows one underscore immediately after
+    // the prefix: `0x_f`, `0b_0`).
+    let (radix, digits, after_prefix) = if base == 0 {
         if let Some(rest) = digits
             .strip_prefix("0x")
             .or_else(|| digits.strip_prefix("0X"))
         {
-            (16, rest)
+            (16, rest, true)
         } else if let Some(rest) = digits
             .strip_prefix("0o")
             .or_else(|| digits.strip_prefix("0O"))
         {
-            (8, rest)
+            (8, rest, true)
         } else if let Some(rest) = digits
             .strip_prefix("0b")
             .or_else(|| digits.strip_prefix("0B"))
         {
-            (2, rest)
+            (2, rest, true)
         } else if digits.len() > 1 && digits.starts_with('0') {
-            (8, &digits[1..])
+            // Old-style octal literals are invalid in Python 3. A leading zero
+            // is accepted only when the entire literal is zero (`000`,
+            // `0_0_0`); the separator pass below still validates placement.
+            if !digits.chars().all(|ch| ch == '0' || ch == '_') {
+                return exc::raise_with_message(
+                    VALUE_ERROR,
+                    &format!("invalid literal for int() with base {base}: {display}"),
+                );
+            }
+            (10, digits, false)
         } else {
-            (10, digits)
+            (10, digits, false)
         }
     } else {
         // An explicit base still accepts the matching radix prefix:
@@ -977,29 +1090,21 @@ fn to_int_base(value_arg: i64, base_arg: i64) -> i64 {
         // when the base is 16).
         let radix = base as u32;
         match radix {
-            16 if digits.starts_with("0x") || digits.starts_with("0X") => (16, &digits[2..]),
-            8 if digits.starts_with("0o") || digits.starts_with("0O") => (8, &digits[2..]),
-            2 if digits.starts_with("0b") || digits.starts_with("0B") => (2, &digits[2..]),
-            _ => (radix, digits),
+            16 if digits.starts_with("0x") || digits.starts_with("0X") => (16, &digits[2..], true),
+            8 if digits.starts_with("0o") || digits.starts_with("0O") => (8, &digits[2..], true),
+            2 if digits.starts_with("0b") || digits.starts_with("0B") => (2, &digits[2..], true),
+            _ => (radix, digits, false),
         }
     };
-    if digits.is_empty() {
+    let Some(digits) = strip_digit_separators(digits, radix, after_prefix) else {
         return exc::raise_with_message(
             VALUE_ERROR,
             &format!("invalid literal for int() with base {base}: {display}"),
         );
-    }
-    for ch in digits.chars() {
-        if ch.to_digit(radix).is_none() {
-            return exc::raise_with_message(
-                VALUE_ERROR,
-                &format!("invalid literal for int() with base {base}: {display}"),
-            );
-        }
-    }
+    };
     // Accumulate with arbitrary precision: an explicit base no longer turns a
     // large literal into `OverflowError`.
-    match value::bigint_from_radix(digits, radix, negative) {
+    match value::bigint_from_radix(&digits, radix, negative) {
         Some(n) => value::bigint_new(n),
         None => exc::raise_with_message(
             VALUE_ERROR,
@@ -3444,7 +3549,10 @@ pub(crate) fn call_star_kw(
         }
     }
     if star_map != NONE {
-        let Some(mapping) = value::as_dict(star_map) else {
+        // `**` accepts any mapping, not just an exact `dict`: native
+        // `OrderedDict`, `defaultdict` and dict-subclass instances implement
+        // the mapping protocol too (CPython calls `keys()`/`__getitem__`).
+        let Some(mapping) = value::mapping_pairs(star_map) else {
             return exc::raise_with_message(
                 TYPE_ERROR,
                 &format!(
@@ -3453,7 +3561,7 @@ pub(crate) fn call_star_kw(
                 ),
             );
         };
-        // Copy before allocating: the slice borrows the dict.
+        // Copy before allocating: the slice borrows the mapping.
         let entries: Vec<(i64, i64)> = mapping.to_vec();
         for (key, item) in entries {
             let Some(keyword) = value::as_str(key) else {
@@ -4380,6 +4488,73 @@ pub(crate) fn call_kw(
                             "{}() got multiple values for argument '{keyword}'",
                             builtin.name()
                         ),
+                    );
+                }
+                slots[index] = Some(pair[1]);
+                provided = provided.max(index + 1);
+            }
+            let bound: Vec<i64> = slots
+                .into_iter()
+                .take(provided)
+                .map(|slot| slot.unwrap_or(NONE))
+                .collect();
+            return call_builtin_traced(*builtin, function, bound.len(), bound.as_ptr());
+        }
+        // `compile(source, filename, mode, flags=0, dont_inherit=False,
+        // optimize=-1, *, _feature_version=-1)`: CPython accepts the first
+        // six parameters by name; `_feature_version` is a keyword-only
+        // compatibility knob with no effect here (the parser already targets
+        // 3.14). The AST/bytecode path still runs through the positional
+        // `builtin_compile` below.
+        if matches!(builtin, Builtin::Compile) {
+            let args = if argc == 0 {
+                Vec::new()
+            } else {
+                // SAFETY: nil with argc > 0 was rejected by the caller.
+                unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
+            };
+            const COMPILE_PARAMS: [&str; 6] = [
+                "source",
+                "filename",
+                "mode",
+                "flags",
+                "dont_inherit",
+                "optimize",
+            ];
+            if args.len() > COMPILE_PARAMS.len() {
+                return builtin_arity_error("compile", "3 to 6", args.len());
+            }
+            let mut slots: Vec<Option<i64>> = vec![None; COMPILE_PARAMS.len()];
+            for (index, argument) in args.into_iter().enumerate() {
+                slots[index] = Some(argument);
+            }
+            let pairs = if kwargc == 0 {
+                &[][..]
+            } else {
+                // SAFETY: the caller validated the buffer and its length.
+                unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) }
+            };
+            let mut provided = slots
+                .iter()
+                .rposition(Option::is_some)
+                .map_or(0, |index| index + 1);
+            for pair in pairs.as_chunks::<2>().0 {
+                let Some(keyword) = value::as_str(pair[0]) else {
+                    return exc::raise_with_message(TYPE_ERROR, "keyword name must be str");
+                };
+                if keyword == "_feature_version" {
+                    continue;
+                }
+                let Some(index) = COMPILE_PARAMS.iter().position(|param| *param == keyword) else {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("compile() got an unexpected keyword argument '{keyword}'"),
+                    );
+                };
+                if slots[index].is_some() {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("compile() got multiple values for argument '{keyword}'"),
                     );
                 }
                 slots[index] = Some(pair[1]);
@@ -10684,6 +10859,37 @@ pub(crate) fn sorted(argc: usize, argv: *const i64) -> i64 {
 
 /// `round(value[, ndigits])`. `ndigits` is `NONE` for the one-argument form.
 pub(crate) fn round_value(value: i64, ndigits: i64) -> i64 {
+    // An arbitrarily large `ndigits` still has a well-defined answer: a huge
+    // positive precision returns the number unchanged, a huge negative one
+    // rounds any integer to zero (`test_long.test_round`).
+    if let Some(n) = value::as_bigint(ndigits) {
+        return match n.sign() {
+            num_bigint::Sign::Plus => {
+                if value::as_float(value).is_some()
+                    || value::as_integer(value).is_some()
+                    || value::as_bigint(value).is_some()
+                {
+                    value
+                } else {
+                    exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!(
+                            "type {} doesn't define __round__ method",
+                            value::type_name_of(value)
+                        ),
+                    )
+                }
+            }
+            num_bigint::Sign::Minus => {
+                if value::as_float(value).is_some() {
+                    value::float_new(0.0)
+                } else {
+                    ops::int_result(0)
+                }
+            }
+            num_bigint::Sign::NoSign => value,
+        };
+    }
     let digits = if ndigits == NONE {
         None
     } else {
@@ -10710,6 +10916,13 @@ pub(crate) fn round_value(value: i64, ndigits: i64) -> i64 {
     }
     if let Some(f) = value::as_float(value) {
         return round_float(f, digits);
+    }
+    if let Some(n) = value::as_bigint(value) {
+        return match digits {
+            None => value::bigint_new(n.clone()),
+            Some(digits) if digits >= 0 => value::bigint_new(n.clone()),
+            Some(digits) => round_bigint_digits(n, digits),
+        };
     }
     // Generic delegation to the type's `__round__` slot, like CPython's
     // `PyNumber_Round`. `round(x)`/`round(x, None)` pass no ndigits and
@@ -10751,6 +10964,40 @@ fn round_int_digits(n: i64, digits: i64) -> i64 {
         quotient
     };
     ops::int_result((rounded * place) as i64)
+}
+
+/// Rounds an arbitrary-precision integer to a negative number of digits with
+/// CPython's round-half-to-even rule.
+fn round_bigint_digits(n: &BigInt, digits: i64) -> i64 {
+    let exponent = digits.unsigned_abs();
+    // A power of ten larger than the value rounds to zero without building
+    // the (potentially enormous) divisor.
+    if exponent > n.bits() / 3 + 2 {
+        return ops::int_result(0);
+    }
+    let Ok(exponent) = u32::try_from(exponent) else {
+        return ops::int_result(0);
+    };
+    let place = BigInt::from(10).pow(exponent);
+    let quotient = n / &place;
+    let remainder = n % &place;
+    let magnitude = if remainder < BigInt::from(0) {
+        -remainder
+    } else {
+        remainder
+    };
+    let twice = magnitude * 2u32;
+    let round_up = twice > place || (twice == place && (&quotient % 2u32) != BigInt::from(0));
+    let rounded = if round_up {
+        if n.sign() == num_bigint::Sign::Minus {
+            quotient - 1u32
+        } else {
+            quotient + 1u32
+        }
+    } else {
+        quotient
+    };
+    value::bigint_new(rounded * place)
 }
 
 /// Rounds a float. Without `ndigits` the result is an `int` (ties to even);
@@ -12195,6 +12442,12 @@ pub(crate) fn complex_new(args: &[i64]) -> i64 {
             }
             match numeric_f64(*single) {
                 Some(real) => build_complex(real, 0.0),
+                // An integer beyond `i64` is still a number; converting one
+                // that does not fit `f64` raises `OverflowError`, not the
+                // unsupported-type `TypeError`.
+                None if value::as_bigint(*single).is_some() => {
+                    exc::raise_with_message(OVERFLOW_ERROR, "int too large to convert to float")
+                }
                 None => exc::raise_with_message(
                     TYPE_ERROR,
                     &format!(
@@ -12206,9 +12459,21 @@ pub(crate) fn complex_new(args: &[i64]) -> i64 {
         }
         [real, imag] => {
             let Some(real) = numeric_f64(*real) else {
+                if value::as_bigint(*real).is_some() {
+                    return exc::raise_with_message(
+                        OVERFLOW_ERROR,
+                        "int too large to convert to float",
+                    );
+                }
                 return complex_argument_error(*real, "real");
             };
             let Some(imag) = numeric_f64(*imag) else {
+                if value::as_bigint(*imag).is_some() {
+                    return exc::raise_with_message(
+                        OVERFLOW_ERROR,
+                        "int too large to convert to float",
+                    );
+                }
                 return complex_argument_error(*imag, "imag");
             };
             build_complex(real, imag)
@@ -13394,6 +13659,92 @@ mod tests {
             value::as_integer(to_int_base(string("0b10"), int(16))),
             Some(0xb10)
         );
+    }
+
+    #[test]
+    fn int_accepts_buffers_and_pep515_underscores() {
+        exc::init();
+        // `int(memoryview(b'123')[1:3])`: the buffer contents are the digits.
+        let bytes = value::bytes_new(b"1234".to_vec());
+        let view = value::memoryview_with_window(bytes, 1, 2, 1, 'B', 1);
+        assert_eq!(value::as_integer(to_int(view)), Some(23));
+        // `int(array('B', b'100'))`.
+        let array = crate::modules::array_mod::call(
+            "array",
+            &[string("B"), value::bytes_new(b"100".to_vec())],
+        );
+        assert!(!exc::pending(), "{}", pending_message());
+        assert_eq!(value::as_integer(to_int(array)), Some(100));
+        // A non-digit buffer is an invalid literal, not a type error.
+        let non_digits =
+            value::memoryview_with_window(value::bytes_new(b"A".repeat(0x10)), 0, 0x10, 1, 'B', 1);
+        exc::init();
+        assert_eq!(to_int(non_digits), NONE);
+        assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+
+        // Explicit bases reject buffers, exactly like CPython.
+        exc::init();
+        assert_eq!(to_int_base(view, int(2)), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        exc::init();
+        assert_eq!(to_int_base(array, int(10)), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+
+        // PEP 515 underscores between digits, in every constructor form.
+        assert_eq!(value::as_integer(to_int(string("1_000"))), Some(1000));
+        assert_eq!(value::as_integer(to_int(string("0_100"))), Some(100));
+        assert_eq!(value::as_integer(to_int(string("+1_0"))), Some(10));
+        assert_eq!(
+            value::as_integer(to_int_base(string("1_0_1_0"), int(2))),
+            Some(10)
+        );
+        assert_eq!(
+            value::as_integer(to_int_base(string("1_2_3_4_5_6_7_8_9"), int(16))),
+            Some(0x123456789)
+        );
+        assert_eq!(
+            value::as_integer(to_int_base(string("1_2_3_4_5_6_7"), int(32))),
+            Some(1_144_132_807)
+        );
+        // A single underscore right after a base prefix is valid.
+        assert_eq!(
+            value::as_integer(to_int_base(string("0x_f"), int(0))),
+            Some(15)
+        );
+        assert_eq!(
+            value::as_integer(to_int_base(string("0b_1_0"), int(0))),
+            Some(2)
+        );
+        // A prefix-less leading zero is decimal zero only.
+        assert_eq!(
+            value::as_integer(to_int_base(string("0_0_0"), int(0))),
+            Some(0)
+        );
+
+        // Invalid separator placement stays an invalid literal.
+        for (literal, base) in [
+            ("_100", 10),
+            ("+_100", 10),
+            ("1__00", 10),
+            ("100_", 10),
+            ("0_100", 0),
+            ("0_b0", 0),
+            ("09_99", 0),
+            ("0x_", 0),
+            ("0b__0", 0),
+        ] {
+            exc::init();
+            assert_eq!(
+                to_int_base(string(literal), int(base)),
+                NONE,
+                "{literal:?} base {base}"
+            );
+            assert_eq!(
+                exc::pending_tag(),
+                VALUE_ERROR as i64,
+                "{literal:?} base {base}"
+            );
+        }
     }
 
     #[test]

@@ -146,8 +146,22 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
         // iterator (`iter(SequenceClass(3))`). An explicit
         // `__iter__ = None` disables that fallback, exactly like the C slot
         // staying empty.
-        if iter_entry.is_none() && sequence_protocol_class(instance.class) {
-            return iter_new_sequence(obj);
+        if iter_entry.is_none() {
+            // A subclass of a native sequence that does not override
+            // `__iter__` inherits the native iterator, not the legacy
+            // `__getitem__` sequence protocol (`class T(list): def
+            // __getitem__(...)` still iterates the list payload).
+            if value::as_list(obj).is_some()
+                || value::as_tuple(obj).is_some()
+                || value::as_str(obj).is_some()
+                || value::as_bytes(obj).is_some()
+                || value::as_bytearray(obj).is_some()
+            {
+                return value::iter_new(obj);
+            }
+            if sequence_protocol_class(instance.class) {
+                return iter_new_sequence(obj);
+            }
         }
         // Bind the `__iter__` the class namespace actually holds. A runtime
         // assignment (`LazyList.__iter__ = _lazy`, pytz's lazily filled list)

@@ -220,6 +220,7 @@ fn operator_call(function: &str, args: &[i64]) -> i64 {
     // function object.
     let function = canonical_name(function).unwrap_or(function);
     match function {
+        "call" => return operator_forward_call(args[0], &args[1..], &[]),
         "attrgetter" => {
             let mut names = Vec::with_capacity(args.len());
             for &arg in args {
@@ -351,15 +352,76 @@ fn operator_call(function: &str, args: &[i64]) -> i64 {
     }
 }
 
+/// `operator.call(obj, /, *args, **kwargs)`: exactly `obj(*args, **kwargs)`.
+///
+/// The module binder moves a keyword spelling of `obj` into the first
+/// positional slot only when the call has no positional target. Any other
+/// keyword (including `obj` when the target was positional) belongs to the
+/// callee, so only `args[0]` names the target and every trailing keyword is
+/// forwarded unchanged.
+fn operator_forward_call(target: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    // The positional and keyword values live in native memory the collector
+    // cannot scan; root them before the keyword-name allocations below.
+    let mut roots_source = Vec::with_capacity(1 + args.len() + keywords.len());
+    roots_source.push(target);
+    roots_source.extend_from_slice(args);
+    roots_source.extend(keywords.iter().map(|(_, item)| *item));
+    let roots = crate::heap::root_values(&roots_source);
+    let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
+    for (name, item) in keywords {
+        let name_value = value::str_alloc(name.clone());
+        // Root the freshly allocated name before the next allocation.
+        crate::heap::push_scoped_root(name_value);
+        pairs.push(name_value);
+        pairs.push(*item);
+    }
+    // `call_kw` also binds a callable's declared positional/default slots when
+    // no keywords are supplied, so it is the exact `obj(*args, **kwargs)`
+    // path for every call shape.
+    let result = crate::builtins::call_kw(
+        target,
+        args.len(),
+        args.as_ptr(),
+        keywords.len(),
+        if keywords.is_empty() {
+            std::ptr::null()
+        } else {
+            pairs.as_ptr()
+        },
+    );
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// Keyword-aware dispatch for `operator.call`. Every other `operator`
+/// function declares only positional parameters, so the shared binder rejects
+/// a keyword before this hook is reached.
+fn operator_call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    let function = canonical_name(function).unwrap_or(function);
+    match function {
+        "call" => operator_forward_call(args[0], &args[1..], keywords),
+        _ if keywords.is_empty() => operator_call(function, args),
+        _ => exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("operator.{function}() does not accept keyword arguments"),
+        ),
+    }
+}
+
 /// `operator.length_hint(obj, default=0)`: `len(obj)` when available, then
 /// `obj.__length_hint__()`, and finally the caller's default.
 fn operator_length_hint(args: &[i64]) -> i64 {
     let object = args[0];
-    let default = args
-        .get(1)
-        .copied()
-        .filter(|value| *value != NONE)
-        .unwrap_or_else(|| encode_int(0));
+    // CPython's argument parser converts `default` through `PyNumber_Index`
+    // before the length protocol runs, so an invalid default is reported even
+    // when the object itself has a usable length.
+    let default = match args.get(1) {
+        Some(&default) => operator_index(default),
+        None => ops::int_result(0),
+    };
+    if exc::pending() {
+        return NONE;
+    }
     let length = crate::core::builtins::len(object);
     if !exc::pending() {
         return length;
@@ -371,16 +433,29 @@ fn operator_length_hint(args: &[i64]) -> i64 {
     let hint =
         crate::core::methods::getattr(object, b"__length_hint__".as_ptr(), "__length_hint__".len());
     if exc::pending() {
-        exc::clear();
-        return default;
+        // A missing hint is not an error; a lookup that failed for any other
+        // reason propagates (`__getattr__` may raise, for example).
+        if exc::pending_tag() == i64::from(exc::ATTRIBUTE_ERROR) {
+            exc::clear();
+            return default;
+        }
+        return NONE;
     }
     let result = crate::core::builtins::call(hint, 0, std::ptr::null());
     if exc::pending() {
-        exc::clear();
+        // `__length_hint__` raising `TypeError` means "no usable hint"; every
+        // other exception (LookupError, ValueError, ...) propagates.
+        if exc::pending_tag() == i64::from(TYPE_ERROR) {
+            exc::clear();
+            return default;
+        }
+        return NONE;
+    }
+    if result == value::NOT_IMPLEMENTED {
         return default;
     }
     match value::as_integer(result) {
-        Some(hint) if hint >= 0 => result,
+        Some(hint) if hint >= 0 => ops::int_result(hint),
         Some(_) => exc::raise_with_message(VALUE_ERROR, "__length_hint__() should return >= 0"),
         None => exc::raise_with_message(
             TYPE_ERROR,
@@ -507,8 +582,51 @@ fn getattr_module(module: &str, name: &str) -> Option<i64> {
     ))
 }
 
+/// Names exported by `operator.__all__`: every public (non-`__dunder__`)
+/// function the module namespace serves.
+///
+/// `Lib/test/test_operator.py` derives the expected set from `vars(operator)`
+/// and `value.__module__`, so the list follows this module's own function
+/// table, including `_operator`-only helpers such as `_compare_digest`,
+/// `aiter` and `next`.
+fn operator_all_names() -> Vec<&'static str> {
+    stdlib::module("operator")
+        .map(|spec| {
+            spec.functions
+                .iter()
+                .map(|function| function.name)
+                .filter(|name| !name.starts_with("__"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `operator.__all__` as a fresh string list.
+fn operator_all() -> i64 {
+    let list = value::list_new(Vec::new());
+    let roots = crate::heap::root_values(&[list]);
+    for name in operator_all_names() {
+        let text = value::str_alloc(name.to_string());
+        crate::heap::push_scoped_root(text);
+        container::list_append(list, text);
+    }
+    crate::heap::release_roots(roots);
+    list
+}
+
+/// Constants served outside the function table; only `__all__` is runtime
+/// materialised.
+fn operator_constant(name: &str) -> Option<i64> {
+    match name {
+        "__all__" => Some(operator_all()),
+        _ => None,
+    }
+}
+
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(operator_call),
+    call_kw: Some(operator_call_kw),
+    constant: Some(operator_constant),
     getattr_module: Some(getattr_module),
     ..ModuleDef::EMPTY
 };

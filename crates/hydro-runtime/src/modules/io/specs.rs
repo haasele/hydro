@@ -692,6 +692,17 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         },
     ),
     (
+        "TextIOWrapper.buffer",
+        stdlib::FunctionSpec {
+            name: "TextIOWrapper.buffer",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
         "TextIOWrapper.__enter__",
         stdlib::FunctionSpec {
             name: "TextIOWrapper.__enter__",

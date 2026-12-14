@@ -20,6 +20,10 @@
 //!   because Hydro cannot fail individual allocations on demand and runs a
 //!   single interpreter; faking success would make memory-error and
 //!   subinterpreter tests run against behaviour that does not exist.
+//! * The `METH_*` calling-convention surface (`meth_varargs`,
+//!   `meth_fastcall`, `meth_o`, ...) is real: `test_call` obtains the
+//!   receiver each convention receives, so the module-level, instance, class
+//!   and static spellings report the `self` CPython reports.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -73,6 +77,8 @@ use crate::core::globals;
 use crate::exc::{self, NOT_IMPLEMENTED_ERROR, TYPE_ERROR, VALUE_ERROR};
 use crate::value::{self, NONE};
 
+use hydro_ir::MethodKind;
+
 /// Reads a required string argument, reporting CPython's `TypeError` shape.
 fn string_argument(args: &[i64], index: usize, function: &str) -> Option<String> {
     let raw = args.get(index).copied().unwrap_or(NONE);
@@ -111,58 +117,122 @@ fn config_get(args: &[i64]) -> i64 {
     }
 }
 
-/// `_testcapi.pyobject_vectorcall(callable, args, kwargs)`: invokes
-/// `callable` with a positional tuple/None and a keyword dict/None.
-fn pyobject_vectorcall(args: &[i64]) -> i64 {
-    let Some(&callable) = args.first() else {
-        return exc::raise_with_message(TYPE_ERROR, "pyobject_vectorcall() missing callable");
-    };
-    let positionals: Vec<i64> = match args.get(1).copied() {
-        None | Some(NONE) => Vec::new(),
-        Some(value) => {
-            if let Some(items) = value::as_tuple(value).or_else(|| value::as_list(value)) {
-                items.to_vec()
-            } else {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    "pyobject_vectorcall() argument 2 must be a tuple or None",
-                );
-            }
-        }
-    };
-    let mut keywords: Vec<i64> = Vec::new();
-    match args.get(2).copied() {
-        None | Some(NONE) => {}
-        Some(value) => {
-            let Some(pairs) = value::as_dict(value) else {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    "pyobject_vectorcall() argument 3 must be a dict or None",
-                );
-            };
-            for (key, value) in pairs {
-                let Some(name) = value::as_str(*key) else {
-                    return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
-                };
-                keywords.push(value::str_alloc(name.to_string()));
-                keywords.push(*value);
-            }
+/// Decodes an optional tuple/list argument (CPython's `args` operand).
+fn call_sequence(value: i64, function: &str, index: usize) -> Option<Vec<i64>> {
+    if value == NONE {
+        return Some(Vec::new());
+    }
+    match value::as_tuple(value).or_else(|| value::as_list(value)) {
+        Some(items) => Some(items.to_vec()),
+        None => {
+            exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("{function}() argument {index} must be a tuple or None"),
+            );
+            None
         }
     }
-    let mut roots: Vec<i64> = Vec::with_capacity(positionals.len() + keywords.len() + 1);
+}
+
+/// Invokes `callable` with positional values and `(name, value)` keywords.
+fn call_with_keyword_pairs(
+    callable: i64,
+    positionals: &[i64],
+    keywords: &[(i64, i64)],
+) -> i64 {
+    let mut flat: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
+    for (name, value) in keywords {
+        flat.push(*name);
+        flat.push(*value);
+    }
+    let mut roots: Vec<i64> = Vec::with_capacity(positionals.len() + flat.len() + 1);
     roots.push(callable);
-    roots.extend_from_slice(&positionals);
-    roots.extend_from_slice(&keywords);
+    roots.extend_from_slice(positionals);
+    roots.extend_from_slice(&flat);
     let roots = crate::heap::root_values(&roots);
     let result = crate::builtins::call_kw(
         callable,
         positionals.len(),
         positionals.as_ptr(),
-        keywords.len() / 2,
-        keywords.as_ptr(),
+        keywords.len(),
+        flat.as_ptr(),
     );
     crate::heap::release_roots(roots);
     result
+}
+
+/// `_testcapi.pyobject_vectorcall(callable, args, kwnames)`: CPython's
+/// `PyObject_Vectorcall`. `args` holds the positional values followed by the
+/// keyword values; `kwnames` names (in order) the trailing keyword values.
+fn pyobject_vectorcall(args: &[i64]) -> i64 {
+    let Some(&callable) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "pyobject_vectorcall() missing callable");
+    };
+    let Some(values) = call_sequence(args.get(1).copied().unwrap_or(NONE), "pyobject_vectorcall", 2)
+    else {
+        return NONE;
+    };
+    let names = match args.get(2).copied() {
+        None | Some(NONE) => Vec::new(),
+        Some(value) => match value::as_tuple(value).or_else(|| value::as_list(value)) {
+            Some(items) => items.to_vec(),
+            None => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "pyobject_vectorcall() argument 3 must be a tuple or None",
+                )
+            }
+        },
+    };
+    let keyword_count = names.len();
+    if keyword_count > values.len() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "pyobject_vectorcall() keyword names exceed the argument tuple",
+        );
+    }
+    let positional_count = values.len() - keyword_count;
+    let mut keywords: Vec<(i64, i64)> = Vec::with_capacity(keyword_count);
+    for (name, value) in names.iter().zip(&values[positional_count..]) {
+        let Some(text) = value::as_str(*name) else {
+            return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
+        };
+        keywords.push((value::str_alloc(text.to_string()), *value));
+    }
+    call_with_keyword_pairs(callable, &values[..positional_count], &keywords)
+}
+
+/// `_testcapi.pyobject_fastcalldict(callable, args, kwargs)`:
+/// `PyObject_VectorcallDict`; `kwargs` is a mapping or `None`.
+fn pyobject_fastcalldict(args: &[i64]) -> i64 {
+    let Some(&callable) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "pyobject_fastcalldict() missing callable");
+    };
+    let Some(positionals) =
+        call_sequence(args.get(1).copied().unwrap_or(NONE), "pyobject_fastcalldict", 2)
+    else {
+        return NONE;
+    };
+    let keywords: Vec<(i64, i64)> = match args.get(2).copied() {
+        None | Some(NONE) => Vec::new(),
+        Some(value) => {
+            let Some(pairs) = value::mapping_pairs(value) else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "pyobject_fastcalldict() argument 3 must be a dict or None",
+                );
+            };
+            for (key, _) in pairs {
+                if value::as_str(*key).is_none() {
+                    return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
+                }
+                // The key object itself is a valid keyword-name value.
+                // `call_kw` reads names through `value::as_str`.
+            }
+            pairs.to_vec()
+        }
+    };
+    call_with_keyword_pairs(callable, &positionals, &keywords)
 }
 
 /// `_testcapi.err_formatunraisable(exc, format, *args)`: reports `exc`
@@ -295,12 +365,16 @@ fn function_setvectorcall(args: &[i64]) -> i64 {
 
 /// Dispatches a native `_testcapi` function.
 fn testcapi_call(function: &str, args: &[i64]) -> i64 {
+    if let Some(result) = meth_call(function, args, &[]) {
+        return result;
+    }
     match function {
         "config_get" => config_get(args),
         "awaitType.__init__" => await_type_init(args),
         "awaitType.__await__" => await_type_await(args),
         "err_formatunraisable" => err_formatunraisable(args),
         "pyobject_vectorcall" => pyobject_vectorcall(args),
+        "pyobject_fastcalldict" => pyobject_fastcalldict(args),
         "pyvectorcall_call" => pyvectorcall_call(args),
         "function_setvectorcall" => function_setvectorcall(args),
         "remove_mem_hooks" => NONE,
@@ -315,6 +389,23 @@ fn testcapi_call(function: &str, args: &[i64]) -> i64 {
              and no subinterpreter can be created or executed",
         ),
         _ => missing_attribute("_testcapi", function),
+    }
+}
+
+/// Keyword-aware dispatch for the calling-convention methods.
+///
+/// Only the `METH_VARARGS|METH_KEYWORDS`/`METH_FASTCALL|METH_KEYWORDS`
+/// spellings keep the keywords; the other conventions reproduce CPython's
+/// `takes no keyword arguments` refusal, which the generic spec binder cannot
+/// phrase without naming the dotted dispatch spelling.
+fn testcapi_call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    match meth_call(function, args, keywords) {
+        Some(result) => result,
+        None if keywords.is_empty() => testcapi_call(function, args),
+        None => exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("_testcapi.{function}() does not accept keyword arguments"),
+        ),
     }
 }
 
@@ -373,6 +464,276 @@ fn await_type_await(args: &[i64]) -> i64 {
     value::instance_attr(receiver, AWAIT_TYPE_VALUE).unwrap_or(NONE)
 }
 
+/// Cached `_testcapi.MethInstance`/`MethClass`/`MethStatic` classes.
+const METH_INSTANCE_CLASS_KEY: &str = "_testcapi.MethInstance.class";
+const METH_CLASS_CLASS_KEY: &str = "_testcapi.MethClass.class";
+const METH_STATIC_CLASS_KEY: &str = "_testcapi.MethStatic.class";
+
+/// The six calling-convention methods, in CPython's declaration order.
+const METH_METHOD_NAMES: [&str; 6] = [
+    "meth_varargs",
+    "meth_varargs_keywords",
+    "meth_fastcall",
+    "meth_fastcall_keywords",
+    "meth_noargs",
+    "meth_o",
+];
+
+// Dispatch spellings for each binding kind. The receiver is always the first
+// positional argument for instance and class methods (the latter binds the
+// owner class), while static methods receive only the explicit arguments.
+const METH_INSTANCE_DISPATCH: [&str; 6] = [
+    "MethInstance.meth_varargs",
+    "MethInstance.meth_varargs_keywords",
+    "MethInstance.meth_fastcall",
+    "MethInstance.meth_fastcall_keywords",
+    "MethInstance.meth_noargs",
+    "MethInstance.meth_o",
+];
+const METH_CLASS_DISPATCH: [&str; 6] = [
+    "MethClass.meth_varargs",
+    "MethClass.meth_varargs_keywords",
+    "MethClass.meth_fastcall",
+    "MethClass.meth_fastcall_keywords",
+    "MethClass.meth_noargs",
+    "MethClass.meth_o",
+];
+const METH_STATIC_DISPATCH: [&str; 6] = [
+    "MethStatic.meth_varargs",
+    "MethStatic.meth_varargs_keywords",
+    "MethStatic.meth_fastcall",
+    "MethStatic.meth_fastcall_keywords",
+    "MethStatic.meth_noargs",
+    "MethStatic.meth_o",
+];
+
+/// Builds (or returns the cached) `MethInstance`/`MethClass`/`MethStatic`.
+///
+/// `MethInstance`'s methods are plain method slots (the instance binds the
+/// receiver). `MethClass`/`MethStatic` store real `classmethod`/`staticmethod`
+/// descriptor attributes, exactly like the CPython module: the keyword call
+/// path resolves those descriptors with the correct owner, while a native
+/// method slot would hand the call the instance it was read from.
+///
+/// Identity is cached in the global registry like [`await_type_class`],
+/// because `test_call` compares `MethClass` itself to the `self` the methods
+/// report.
+fn meth_class(
+    key: &'static str,
+    name: &'static str,
+    dispatch: &'static [&'static str; 6],
+    kind: MethodKind,
+) -> i64 {
+    if let Some(class) = globals::registry_get(key) {
+        return class;
+    }
+    let functions: Vec<i64> = dispatch
+        .iter()
+        .map(|dispatch_name| value::native_function_new("_testcapi", dispatch_name, usize::MAX))
+        .collect();
+    let roots = crate::heap::root_values(&functions);
+    let class = if kind == MethodKind::Normal {
+        let methods: Vec<(String, i64, MethodKind)> = METH_METHOD_NAMES
+            .iter()
+            .zip(functions.iter())
+            .map(|(method, function)| ((*method).to_string(), *function, kind))
+            .collect();
+        value::class_new_full(name.to_string(), NONE, methods, Vec::new())
+    } else {
+        let descriptors: Vec<i64> = functions
+            .iter()
+            .map(|function| match kind {
+                MethodKind::Classmethod => value::classmethod_new(*function),
+                _ => value::staticmethod_new(*function),
+            })
+            .collect();
+        let descriptor_roots = crate::heap::root_values(&descriptors);
+        let attrs: Vec<(String, i64)> = METH_METHOD_NAMES
+            .iter()
+            .zip(descriptors.iter())
+            .map(|(method, descriptor)| ((*method).to_string(), *descriptor))
+            .collect();
+        let class = value::class_new_full(name.to_string(), NONE, Vec::new(), attrs);
+        crate::heap::release_roots(descriptor_roots);
+        class
+    };
+    let class_roots = crate::heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(key, class);
+    crate::heap::release_roots(class_roots);
+    crate::heap::release_roots(roots);
+    class
+}
+
+/// `_testcapi.MethInstance`: methods bind the instance.
+fn meth_instance_class() -> i64 {
+    meth_class(
+        METH_INSTANCE_CLASS_KEY,
+        "MethInstance",
+        &METH_INSTANCE_DISPATCH,
+        MethodKind::Normal,
+    )
+}
+
+/// `_testcapi.MethClass`: methods bind the owner class, whether they are read
+/// from the class or from an instance.
+fn meth_owner_class() -> i64 {
+    meth_class(
+        METH_CLASS_CLASS_KEY,
+        "MethClass",
+        &METH_CLASS_DISPATCH,
+        MethodKind::Classmethod,
+    )
+}
+
+/// `_testcapi.MethStatic`: methods bind no receiver.
+fn meth_static_class() -> i64 {
+    meth_class(
+        METH_STATIC_CLASS_KEY,
+        "MethStatic",
+        &METH_STATIC_DISPATCH,
+        MethodKind::Staticmethod,
+    )
+}
+
+/// The `_testcapi` module object, used as `self` by module-level methods.
+///
+/// `sys.modules` owns the identity, so `meth_varargs()` reports the same
+/// module value the test's `import _testcapi` binds.
+fn testcapi_module() -> i64 {
+    crate::modules::module_value_by_name("_testcapi")
+}
+
+/// Splits a calling-convention dispatch name into `(self, args, method)`.
+///
+/// `MethInstance.`/`MethClass.` names carry the bound receiver in `args[0]`,
+/// `MethStatic.` names carry none, and the module-level names take the
+/// `_testcapi` module object as `self`.
+fn meth_call(function: &str, args: &[i64], keywords: &[(String, i64)]) -> Option<i64> {
+    let (receiver, positional, method) =
+        if let Some(method) = function.strip_prefix("MethInstance.") {
+            let Some((receiver, positional)) = args.split_first() else {
+                return Some(exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("{method}() missing the receiver argument"),
+                ));
+            };
+            (*receiver, positional, method)
+        } else if let Some(method) = function.strip_prefix("MethClass.") {
+            let Some((receiver, positional)) = args.split_first() else {
+                return Some(exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("{method}() missing the class argument"),
+                ));
+            };
+            (*receiver, positional, method)
+        } else if let Some(method) = function.strip_prefix("MethStatic.") {
+            (NONE, args, method)
+        } else if function.starts_with("meth_") {
+            (testcapi_module(), args, function)
+        } else {
+            return None;
+        };
+    if !METH_METHOD_NAMES.contains(&method) {
+        return None;
+    }
+    Some(meth_result(method, receiver, positional, keywords))
+}
+
+/// Builds the CPython return value for one calling convention.
+fn meth_result(
+    method: &str,
+    receiver: i64,
+    positional: &[i64],
+    keywords: &[(String, i64)],
+) -> i64 {
+    // The receiver, the positional values and the keyword values arrive in
+    // native memory that the collector cannot scan; root them across the
+    // result allocations.
+    let mut roots_source: Vec<i64> = Vec::with_capacity(positional.len() + keywords.len() + 1);
+    roots_source.push(receiver);
+    roots_source.extend_from_slice(positional);
+    roots_source.extend(keywords.iter().map(|(_, item)| *item));
+    let roots = crate::heap::root_values(&roots_source);
+    let result = match method {
+        // `METH_VARARGS`/`METH_FASTCALL`: `(self, args)`.
+        "meth_varargs" | "meth_fastcall" => {
+            if keywords.is_empty() {
+                value::tuple_new(vec![
+                    receiver,
+                    value::tuple_new(positional.to_vec()),
+                ])
+            } else {
+                takes_no_keywords(method)
+            }
+        }
+        // `*_keywords`: `(self, args, kwargs)`; CPython passes `NULL` when no
+        // keyword names reached the callee, which surfaces as `None`.
+        "meth_varargs_keywords" | "meth_fastcall_keywords" => value::tuple_new(vec![
+            receiver,
+            value::tuple_new(positional.to_vec()),
+            keyword_dict(keywords),
+        ]),
+        // `METH_NOARGS`: `self`.
+        "meth_noargs" => {
+            if !keywords.is_empty() {
+                takes_no_keywords(method)
+            } else if positional.is_empty() {
+                receiver
+            } else {
+                exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "{method}() takes no arguments ({} given)",
+                        positional.len()
+                    ),
+                )
+            }
+        }
+        // `METH_O`: `(self, obj)`.
+        "meth_o" => {
+            if !keywords.is_empty() {
+                takes_no_keywords(method)
+            } else if let [argument] = positional {
+                value::tuple_new(vec![receiver, *argument])
+            } else {
+                exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "{method}() takes exactly one argument ({} given)",
+                        positional.len()
+                    ),
+                )
+            }
+        }
+        _ => exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("_testcapi.{method}() is not a calling-convention method"),
+        ),
+    };
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// CPython's `METH_*` refusal of keyword arguments.
+fn takes_no_keywords(method: &str) -> i64 {
+    exc::raise_with_message(
+        TYPE_ERROR,
+        &format!("{method}() takes no keyword arguments"),
+    )
+}
+
+/// `{name: value}` for a `*_keywords` method, or `None` when empty.
+fn keyword_dict(keywords: &[(String, i64)]) -> i64 {
+    if keywords.is_empty() {
+        return NONE;
+    }
+    let pairs: Vec<(i64, i64)> = keywords
+        .iter()
+        .map(|(name, item)| (value::str_alloc(name.clone()), *item))
+        .collect();
+    value::dict_new(pairs)
+}
+
 /// Constant values that describe how this runtime allocates objects and the
 /// C integer limits of the platform it is built for.
 fn constant(name: &str) -> Option<i64> {
@@ -400,6 +761,10 @@ fn constant(name: &str) -> Option<i64> {
         "PY_SSIZE_T_MAX" => integer(isize::MAX),
         // The custom awaitable used by `test_coroutines`.
         "awaitType" => await_type_class(),
+        // `test_call`'s calling-convention holders.
+        "MethInstance" => meth_instance_class(),
+        "MethClass" => meth_owner_class(),
+        "MethStatic" => meth_static_class(),
         _ => return None,
     };
     Some(value)
@@ -409,6 +774,7 @@ fn constant(name: &str) -> Option<i64> {
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(testcapi_call),
+    call_kw: Some(testcapi_call_kw),
     constant: Some(constant),
     ..ModuleDef::EMPTY
 };

@@ -970,6 +970,9 @@ pub(crate) fn weakref_supported(target: i64) -> bool {
             | ObjDataRef::Code(_)
             // Exception instances are ordinary weak-referenceable objects.
             | ObjDataRef::ExcInstance(_)
+            // CPython's `memoryview` supports weak references; `test_memoryio`
+            // uses one to observe that a released buffer is collected.
+            | ObjDataRef::MemoryView(_)
     )
 }
 
@@ -4502,6 +4505,18 @@ pub(crate) fn leave_thread() {
 /// Number of live runtime threads, including the main thread.
 pub(crate) fn active_threads() -> usize {
     ACTIVE_THREADS.load(Ordering::Acquire)
+}
+
+/// The ids of every registered live thread, sorted ascending.
+///
+/// `threading.enumerate()` maps these to its identity-stable `Thread` objects.
+/// A thread is removed from the registry by [`leave_thread`] before it exits,
+/// so the list never names a dead worker.
+pub(crate) fn thread_ids() -> Vec<i64> {
+    let registry = lock_thread_registry();
+    let mut ids: Vec<i64> = registry.keys().copied().collect();
+    ids.sort_unstable();
+    ids
 }
 
 /// Resets the collector and thread registry in a freshly forked child.

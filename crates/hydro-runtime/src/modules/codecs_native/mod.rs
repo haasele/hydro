@@ -724,6 +724,13 @@ fn handle_decode_error(
     errors: &str,
     out: &mut Vec<u8>,
 ) -> Result<usize, i64> {
+    // The built-in `ignore` handler discards the offending input and resumes
+    // at `end`. Take that path directly (unless a user registered an override)
+    // instead of building a UnicodeDecodeError and calling through Python for
+    // every rejected character.
+    if errors == "ignore" && !crate::modules::codecs::registered_error_override("ignore") {
+        return Ok(end);
+    }
     let error = decode_exception(kind, data, start, end, reason);
     let (replacement, position) = call_error_handler(errors, error)?;
     match replacement {
@@ -767,6 +774,12 @@ fn handle_encode_error(
     out: &mut Vec<u8>,
     encode_replacement: EncodeReplacement<'_>,
 ) -> Result<usize, i64> {
+    // The built-in `ignore` handler drops the rejected character and resumes
+    // at `end`; avoid constructing an exception and invoking Python for every
+    // unmappable character unless a user handler overrides the name.
+    if errors == "ignore" && !crate::modules::codecs::registered_error_override("ignore") {
+        return Ok(end);
+    }
     let chars = offsets.len() - 1;
     let error = encode_exception(kind, text, start, end, reason);
     let (replacement, position) = call_error_handler(errors, error)?;
@@ -2252,6 +2265,12 @@ fn encode_designation(cs: Cs, character: char) -> Option<Vec<u8>> {
             }
         }
         Cs::Jis0208 => {
+            // JIS X 0208 is a BMP-only set; reject supplementary characters
+            // before opening an iconv descriptor for a conversion that cannot
+            // produce a valid two-byte sequence.
+            if (character as u32) > 0xFFFF {
+                return None;
+            }
             let bytes = convert_oneshot("UTF-8", "EUC-JP", character.to_string().as_bytes())?;
             if bytes.len() == 2 && bytes.iter().all(|b| (0xA1..=0xFE).contains(b)) {
                 Some(bytes)
@@ -2260,6 +2279,9 @@ fn encode_designation(cs: Cs, character: char) -> Option<Vec<u8>> {
             }
         }
         Cs::Jis0212 => {
+            if (character as u32) > 0xFFFF {
+                return None;
+            }
             let bytes = convert_oneshot("UTF-8", "EUC-JP", character.to_string().as_bytes())?;
             if bytes.len() == 3
                 && bytes[0] == 0x8F
@@ -2292,6 +2314,9 @@ fn encode_designation(cs: Cs, character: char) -> Option<Vec<u8>> {
             }
         }
         Cs::Gb2312 => {
+            if (character as u32) > 0xFFFF {
+                return None;
+            }
             let bytes = convert_oneshot("UTF-8", "GB2312", character.to_string().as_bytes())?;
             if bytes.len() == 2 && bytes.iter().all(|b| (0xA1..=0xFE).contains(b)) {
                 Some(bytes)
@@ -2300,6 +2325,9 @@ fn encode_designation(cs: Cs, character: char) -> Option<Vec<u8>> {
             }
         }
         Cs::Ksx1001 => {
+            if (character as u32) > 0xFFFF {
+                return None;
+            }
             let bytes = convert_oneshot("UTF-8", "EUC-KR", character.to_string().as_bytes())?;
             if bytes.len() == 2 && bytes.iter().all(|b| (0xA1..=0xFE).contains(b)) {
                 Some(bytes)

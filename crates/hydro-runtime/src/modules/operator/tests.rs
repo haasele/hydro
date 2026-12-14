@@ -1,5 +1,6 @@
 use super::*;
 use crate::modules::helpers::test_support::*;
+use std::collections::BTreeSet;
 
 #[test]
 fn operator_functions_cover_all_specs() {
@@ -250,4 +251,271 @@ fn operator_getters_and_functools_helpers() {
     assert_eq!(value::instance_attr(info, "hits"), Some(int(1)));
     assert_eq!(value::instance_attr(info, "misses"), Some(int(1)));
     assert!(!exc::pending());
+}
+
+/// Result of one `operator.call` probe: the callable's `*args` (bound as a
+/// list) and `**kwargs` (a dict) become a `(args, kwargs)` tuple.
+extern "C" fn collect_call_entry(argv: *const i64) -> i64 {
+    // SAFETY: the shared binder passes the two declared slots.
+    let positional = unsafe { *argv };
+    let keywords = unsafe { *argv.add(1) };
+    let items = value::as_list(positional).expect("vararg list").to_vec();
+    value::tuple_new(vec![value::tuple_new(items), keywords])
+}
+
+/// A `(*args, **kwargs)` callable that reports what `operator.call` forwarded.
+fn collecting_callable() -> i64 {
+    let function = value::native_function_new("operator", "collecting_callable", usize::MAX);
+    value::function_set_signature(
+        function,
+        vec![
+            value::ParamMeta {
+                name: "args".to_string(),
+                kind: hydro_ir::ParamKind::VarArg,
+                default: None,
+            },
+            value::ParamMeta {
+                name: "kwargs".to_string(),
+                kind: hydro_ir::ParamKind::KwArg,
+                default: None,
+            },
+        ],
+    );
+    value::function_set_full_entry(function, collect_call_entry as *const () as usize);
+    function
+}
+
+/// Splits a `(positional, keywords)` collector result into plain Rust values.
+fn call_parts(result: i64) -> (Vec<i64>, Vec<(String, i64)>) {
+    let pair = value::as_tuple(result).expect("collector result").to_vec();
+    let positional = value::as_tuple(pair[0]).expect("args tuple").to_vec();
+    let keywords = value::as_dict(pair[1])
+        .expect("kwargs dict")
+        .iter()
+        .map(|(key, item)| {
+            (
+                value::as_str(*key).expect("keyword name").to_string(),
+                *item,
+            )
+        })
+        .collect();
+    (positional, keywords)
+}
+
+extern "C" fn hint_two(_argv: *const i64) -> i64 {
+    int(2)
+}
+
+extern "C" fn hint_negative(_argv: *const i64) -> i64 {
+    int(-2)
+}
+
+extern "C" fn hint_string(_argv: *const i64) -> i64 {
+    string("abc")
+}
+
+extern "C" fn hint_not_implemented(_argv: *const i64) -> i64 {
+    value::NOT_IMPLEMENTED
+}
+
+extern "C" fn hint_type_error(_argv: *const i64) -> i64 {
+    exc::raise_with_message(TYPE_ERROR, "hint failed")
+}
+
+extern "C" fn hint_lookup_error(_argv: *const i64) -> i64 {
+    exc::raise_with_message(exc::LOOKUP_ERROR, "hint failed")
+}
+
+/// A fresh `X` instance whose `__length_hint__` is `entry`.
+fn hint_instance(entry: extern "C" fn(*const i64) -> i64) -> i64 {
+    let method = value::native_function_new("test", "__length_hint__", 1);
+    value::function_set_signature(
+        method,
+        vec![value::ParamMeta {
+            name: "self".to_string(),
+            kind: hydro_ir::ParamKind::Positional,
+            default: None,
+        }],
+    );
+    value::function_set_full_entry(method, entry as *const () as usize);
+    let class = value::class_new(
+        "X".to_string(),
+        NONE,
+        vec![("__length_hint__".to_string(), method)],
+    );
+    value::instance_new(class)
+}
+
+#[test]
+fn operator_all_matches_the_module_namespace() {
+    exc::init();
+    let actual: BTreeSet<String> = value::as_list(get("operator", "__all__"))
+        .expect("__all__ is a list")
+        .iter()
+        .map(|item| value::as_str(*item).expect("string name").to_string())
+        .collect();
+    assert!(actual.contains("call"));
+    assert!(actual.contains("length_hint"));
+    assert!(actual.contains("_compare_digest"));
+    assert!(!actual.iter().any(|name| name.starts_with("__")));
+
+    // Mirror `test___all__`: every non-dunder name whose value reports this
+    // module (or the accelerator spelling) must be in the list.
+    let namespace = get("operator", "__dict__");
+    let mut computed = BTreeSet::new();
+    for (key, _) in value::as_dict(namespace).expect("module dict") {
+        let name = value::as_str(*key).expect("string key");
+        if name.starts_with("__") {
+            continue;
+        }
+        let item = get("operator", name);
+        assert!(!exc::pending(), "{name} raised");
+        let module = attribute(item, "__module__");
+        assert!(!exc::pending(), "{name} has no __module__");
+        if matches!(value::as_str(module), Some("operator") | Some("_operator")) {
+            computed.insert(name.to_string());
+        }
+    }
+    assert_eq!(actual, computed);
+}
+
+#[test]
+fn operator_call_forwards_positional_and_keyword_arguments() {
+    exc::init();
+    let collector = collecting_callable();
+    let (args, keywords) = call_parts(call("operator", "call", &[collector]));
+    assert!(args.is_empty());
+    assert!(keywords.is_empty());
+
+    let (args, keywords) = call_parts(call(
+        "operator",
+        "call",
+        &[collector, int(0), int(1)],
+    ));
+    assert_eq!(args, vec![int(0), int(1)]);
+    assert!(keywords.is_empty());
+
+    let (args, keywords) = call_parts(call_kw(
+        "operator",
+        "call",
+        &[collector],
+        &[("a", int(2)), ("obj", int(3))],
+    ));
+    assert!(args.is_empty());
+    assert_eq!(
+        keywords,
+        vec![("a".to_string(), int(2)), ("obj".to_string(), int(3))]
+    );
+
+    // The positional target owns slot 0, so `obj=3` stays a callee keyword.
+    let (args, keywords) = call_parts(call_kw(
+        "operator",
+        "call",
+        &[collector, int(0), int(1)],
+        &[("a", int(2)), ("obj", int(3))],
+    ));
+    assert_eq!(args, vec![int(0), int(1)]);
+    assert_eq!(
+        keywords,
+        vec![("a".to_string(), int(2)), ("obj".to_string(), int(3))]
+    );
+
+    // Ordinary native functions forward positionally as well.
+    let add = get("operator", "add");
+    assert_eq!(as_int(call("operator", "call", &[add, int(2), int(3)])), 5);
+    let text = value::builtin_function_new(hydro_ir::Builtin::Str);
+    assert_eq!(
+        value::as_str(call("operator", "call", &[text, int(9)])),
+        Some("9")
+    );
+}
+
+#[test]
+fn operator_length_hint_follows_the_cpython_protocol() {
+    exc::init();
+    assert_eq!(
+        as_int(call(
+            "operator",
+            "length_hint",
+            &[value::list_new(vec![int(1)]), int(2)],
+        )),
+        1
+    );
+    assert_eq!(
+        as_int(call("operator", "length_hint", &[value::list_new(Vec::new())])),
+        0
+    );
+
+    assert_eq!(
+        as_int(call(
+            "operator",
+            "length_hint",
+            &[hint_instance(hint_two), int(4)],
+        )),
+        2
+    );
+    assert_eq!(
+        as_int(call(
+            "operator",
+            "length_hint",
+            &[hint_instance(hint_not_implemented), int(4)],
+        )),
+        4
+    );
+    assert_eq!(
+        as_int(call(
+            "operator",
+            "length_hint",
+            &[hint_instance(hint_type_error), int(12)],
+        )),
+        12
+    );
+
+    let plain = value::instance_new(value::class_new("Y".to_string(), NONE, Vec::new()));
+    assert_eq!(
+        as_int(call("operator", "length_hint", &[plain, TRUE])),
+        1
+    );
+    assert_eq!(
+        as_int(call("operator", "length_hint", &[plain, int(10)])),
+        10
+    );
+    assert_eq!(as_int(call("operator", "length_hint", &[plain])), 0);
+
+    let bad = call("operator", "length_hint", &[hint_instance(hint_string)]);
+    assert_eq!(bad, NONE);
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert_eq!(message(), "__length_hint__ must be an integer, not 'str'");
+
+    exc::init();
+    let negative = call("operator", "length_hint", &[hint_instance(hint_negative)]);
+    assert_eq!(negative, NONE);
+    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
+    assert_eq!(message(), "__length_hint__() should return >= 0");
+
+    // The default is converted through `__index__` before the length protocol
+    // runs, so an invalid default wins over a usable hint.
+    exc::init();
+    let invalid_default = call(
+        "operator",
+        "length_hint",
+        &[hint_instance(hint_two), string("abc")],
+    );
+    assert_eq!(invalid_default, NONE);
+    assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    assert_eq!(
+        message(),
+        "'str' object cannot be interpreted as an integer"
+    );
+
+    // Exceptions other than `TypeError` from `__length_hint__` propagate.
+    exc::init();
+    let lookup = call(
+        "operator",
+        "length_hint",
+        &[hint_instance(hint_lookup_error), int(3)],
+    );
+    assert_eq!(lookup, NONE);
+    assert_eq!(exc::pending_tag(), exc::LOOKUP_ERROR as i64);
+    assert_eq!(message(), "hint failed");
 }

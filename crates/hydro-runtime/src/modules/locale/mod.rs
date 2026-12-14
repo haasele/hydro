@@ -603,6 +603,29 @@ fn localeconv() -> i64 {
     dict
 }
 
+/// Decodes a `struct lconv` grouping string the way CPython's
+/// `Modules/_localemodule.c:copy_grouping` does.
+///
+/// A grouping string ends with either `0` ("repeat the previous interval")
+/// or `CHAR_MAX` ("stop"), and CPython keeps that terminator in the Python
+/// list. Dropping it makes `[3, 0]` look like a one-shot `[3]`, which groups
+/// `1000000` as `1000,000`; keeping it lets [`grouping_intervals`] reproduce
+/// the right-to-left repetition. An empty C string means "no grouping" and
+/// yields an empty list.
+fn decode_grouping(raw: &[u8]) -> Vec<i64> {
+    if raw.first().copied().unwrap_or(0) == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &byte in raw {
+        out.push(i64::from(byte));
+        if byte == 0 || byte == 127 {
+            break;
+        }
+    }
+    out
+}
+
 /// `localeconv()` without the `_override_localeconv` hook.
 fn base_localeconv() -> i64 {
     #[cfg(unix)]
@@ -626,20 +649,22 @@ fn base_localeconv() -> i64 {
             }
         };
         let grouping = |pointer: *const libc::c_char| -> Vec<i64> {
-            let mut out = Vec::new();
             if pointer.is_null() {
-                return out;
+                return Vec::new();
             }
+            // Read through the NUL terminator (inclusive): `decode_grouping`
+            // needs the `0`/`CHAR_MAX` byte CPython keeps in its result.
+            let mut raw = Vec::new();
             let mut index = 0isize;
             loop {
-                let byte = unsafe { *pointer.offset(index) };
+                let byte = unsafe { *pointer.offset(index) } as u8;
+                raw.push(byte);
                 if byte == 0 {
                     break;
                 }
-                out.push(encode(byte as i64));
                 index += 1;
             }
-            out
+            decode_grouping(&raw)
         };
         let keys: [(&str, i64); 23] = [
             (
@@ -650,7 +675,15 @@ fn base_localeconv() -> i64 {
                 "thousands_sep",
                 value::str_from_bytes(c_string(conv.thousands_sep).as_bytes()),
             ),
-            ("grouping", value::list_new(grouping(conv.grouping))),
+            (
+                "grouping",
+                value::list_new(
+                    grouping(conv.grouping)
+                        .into_iter()
+                        .map(|n| value::encode_int(n).unwrap_or(value::NONE))
+                        .collect(),
+                ),
+            ),
             (
                 "int_curr_symbol",
                 value::str_from_bytes(c_string(conv.int_curr_symbol).as_bytes()),
@@ -667,7 +700,15 @@ fn base_localeconv() -> i64 {
                 "mon_thousands_sep",
                 value::str_from_bytes(c_string(conv.mon_thousands_sep).as_bytes()),
             ),
-            ("mon_grouping", value::list_new(grouping(conv.mon_grouping))),
+            (
+                "mon_grouping",
+                value::list_new(
+                    grouping(conv.mon_grouping)
+                        .into_iter()
+                        .map(|n| value::encode_int(n).unwrap_or(value::NONE))
+                        .collect(),
+                ),
+            ),
             (
                 "positive_sign",
                 value::str_from_bytes(c_string(conv.positive_sign).as_bytes()),
@@ -1269,10 +1310,27 @@ fn currency(args: &[i64]) -> i64 {
 }
 
 /// The POSIX env-var search behind `getdefaultlocale`.
+/// Reads a variable from the live `os.environ` mapping (which
+/// `EnvironmentVarGuard` mutates) and falls back to the process environment
+/// only when that mapping was never materialised.
+fn environment_variable(name: &str) -> Option<String> {
+    if let Some(dict) = crate::core::globals::registry_get("os.environ") {
+        if let Some(pairs) = value::as_dict(dict) {
+            for (key, item) in pairs {
+                if value::as_str(*key) == Some(name) {
+                    return value::as_str(*item).map(str::to_string);
+                }
+            }
+            return None;
+        }
+    }
+    std::env::var(name).ok()
+}
+
 fn default_locale(envvars: &[String]) -> i64 {
     let mut localename = String::from("C");
     for variable in envvars {
-        if let Ok(text) = std::env::var(variable) {
+        if let Some(text) = environment_variable(variable) {
             if !text.is_empty() {
                 localename = if variable == "LANGUAGE" {
                     text.split(':').next().unwrap_or("").to_string()
@@ -1308,7 +1366,15 @@ fn env_var_names(value_arg: Option<i64>) -> Vec<String> {
     }
 }
 
-/// `getdefaultlocale([envvars])` / `_getdefaultlocale([envvars])`.
+/// `getdefaultlocale([envvars])` / `_getdefaultlocale([envvars])`: the
+/// environment-based default locale, without switching the libc locale.
+///
+/// CPython's `locale.py` first asks the `_locale` accelerator (only Windows
+/// exposes `_getdefaultlocale` there) and otherwise runs the POSIX search
+/// itself; Hydro's native module performs that search directly. The first
+/// non-empty `LC_ALL`, `LC_CTYPE`, `LANG` (or caller-supplied list) wins,
+/// `LANGUAGE` is reduced to its first colon-separated entry, and
+/// `_parse_localename` applies the alias/`C`/`UTF-8` rules.
 fn getdefaultlocale(args: &[i64]) -> i64 {
     let envvars = env_var_names(args.first().copied());
     default_locale(&envvars)

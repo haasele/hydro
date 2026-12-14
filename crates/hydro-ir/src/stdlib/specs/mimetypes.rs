@@ -25,6 +25,72 @@ pub static MIMETYPES: ModuleSpec = ModuleSpec {
         f("_default_mime_types", 0, 0, Type::None),
         f("_parse_args", 1, 1, Type::Any),
         kw("_main", 0, 1, Type::List, &["args"]),
+        // `MimeTypes` instance methods. The class stores a single native
+        // function per method name, so the central spec must declare the
+        // dotted spelling the class dispatch receives.
+        kw(
+            "MimeTypes.__init__",
+            1,
+            3,
+            Type::None,
+            &["self", "filenames", "strict"],
+        ),
+        kw(
+            "MimeTypes.add_type",
+            2,
+            4,
+            Type::None,
+            &["self", "type", "ext", "strict"],
+        ),
+        kw(
+            "MimeTypes.guess_type",
+            2,
+            3,
+            Type::Tuple,
+            &["self", "url", "strict"],
+        ),
+        kw(
+            "MimeTypes.guess_file_type",
+            2,
+            3,
+            Type::Tuple,
+            &["self", "path", "strict"],
+        ),
+        kw(
+            "MimeTypes.guess_all_extensions",
+            2,
+            3,
+            Type::List,
+            &["self", "type", "strict"],
+        ),
+        kw(
+            "MimeTypes.guess_extension",
+            2,
+            3,
+            Type::Str,
+            &["self", "type", "strict"],
+        ),
+        kw(
+            "MimeTypes.read",
+            2,
+            3,
+            Type::None,
+            &["self", "filename", "strict"],
+        ),
+        kw(
+            "MimeTypes.readfp",
+            2,
+            3,
+            Type::None,
+            &["self", "fp", "strict"],
+        ),
+        kw(
+            "MimeTypes.read_windows_registry",
+            1,
+            2,
+            Type::None,
+            &["self", "strict"],
+        ),
     ],
     constants: &[
         c("types_map", Type::Dict),

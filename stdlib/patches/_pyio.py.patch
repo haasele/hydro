@@ -1,0 +1,27 @@
+--- a/_pyio.py
++++ b/_pyio.py
+@@ -1716,7 +1716,23 @@
+         result = bytearray(bufsize)
+         bytes_read = 0
+         try:
+-            while n := os.readinto(self._fd, memoryview(result)[bytes_read:]):
++            while True:
++                # Hydro's collector is not reference-counted: a temporary
++                # memoryview survives this expression until the next
++                # collection, and its writable export would make the
++                # `result.resize()` below raise BufferError. Release both the
++                # slice and its parent before resizing.
++                view = memoryview(result)
++                try:
++                    window = view[bytes_read:]
++                    try:
++                        n = os.readinto(self._fd, window)
++                    finally:
++                        window.release()
++                finally:
++                    view.release()
++                if not n:
++                    break
+                 bytes_read += n
+                 if bytes_read >= len(result):
+                     result.resize(_new_buffersize(bytes_read))

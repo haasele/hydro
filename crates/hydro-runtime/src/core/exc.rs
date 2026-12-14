@@ -1020,6 +1020,9 @@ pub(crate) fn exception_keyword_names(tag: u32) -> &'static [&'static str] {
     match tag {
         ATTRIBUTE_ERROR => &["name", "obj"],
         NAME_ERROR => &["name"],
+        // CPython 3.7+ ImportError accepts the failing module name and path
+        // as keywords (`ImportError(msg, name=..., path=...)`).
+        IMPORT_ERROR | MODULE_NOT_FOUND_ERROR => &["name", "path"],
         SYNTAX_ERROR | INDENTATION_ERROR | TAB_ERROR => &[
             "msg",
             "filename",

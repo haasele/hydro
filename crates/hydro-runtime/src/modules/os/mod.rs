@@ -7848,6 +7848,9 @@ fn os_constant_by_name(name: &str) -> Option<i64> {
         "_Environ" => environ_class(),
         "supports_dir_fd" | "supports_fd" | "supports_follow_symlinks"
         | "supports_effective_ids" => value::set_new(Vec::new()),
+        // POSIX exposes the bytes environment (`os.environb`); Windows does
+        // not, and CPython reports the flag accordingly.
+        "supports_bytes_environ" => value::bool_value(!cfg!(windows)),
         // `os.pathconf_names`: the name table `pathconf` accepts.
         "pathconf_names" => pathconf_names(),
         // `posix._COPYFILE_DATA`: the `copy_file_range`/`sendfile` fastcopy

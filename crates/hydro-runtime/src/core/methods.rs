@@ -707,6 +707,14 @@ pub(crate) fn call(
     // surface is (`unittest.mock` publishes `patch.object` and friends this
     // way).
     if value::as_function(obj).is_some() {
+        // `operator.attrgetter`/`itemgetter`/`methodcaller` values carry
+        // their bound selector arguments in the function body, so their
+        // reduction is not the generic class/state form.
+        if matches!(method.as_str(), "__reduce__" | "__reduce_ex__") {
+            if let Some(result) = getter_reduce(obj) {
+                return result;
+            }
+        }
         let callee = getattr(obj, method.as_ptr(), method.len());
         if exc::pending() {
             return NONE;
@@ -3418,11 +3426,46 @@ pub(crate) fn call_kw(
     if value::as_class(obj).is_some() {
         match value::class_lookup(obj, &method) {
             Some(value::ClassEntry::Method(kind, function))
-                if matches!(kind, MethodKind::Classmethod | MethodKind::Staticmethod)
-                    && !value::function_signature(function).is_empty()
-                    && value::function_full_entry(function) != 0 =>
+                if matches!(kind, MethodKind::Classmethod | MethodKind::Staticmethod) =>
             {
-                return call_user_method(obj, obj, kind, function, &method, &args, &keywords.items);
+                // A native classmethod/staticmethod may declare dynamic
+                // keywords even when it carries no generated signature (the
+                // `_testcapi.MethClass`/`MethStatic` calling-convention
+                // holders). Dispatch the class-bound receiver through the
+                // module's keyword entry, exactly like the instance path.
+                if let Some(func) = value::as_function(function) {
+                    if let value::FunctionBody::Native { module, name } = &func.body {
+                        if crate::modules::native_accepts_keywords(module, name) {
+                            let mut call_args = Vec::with_capacity(args.len() + 1);
+                            if matches!(kind, MethodKind::Classmethod) {
+                                call_args.push(obj);
+                            }
+                            call_args.extend_from_slice(&args);
+                            return crate::modules::call_native_kw(
+                                module,
+                                name,
+                                call_args.len(),
+                                call_args.as_ptr(),
+                                kwargc,
+                                kw_argv,
+                            );
+                        }
+                    }
+                }
+                if !value::function_signature(function).is_empty()
+                    && value::function_full_entry(function) != 0
+                {
+                    return call_user_method(
+                        obj,
+                        obj,
+                        kind,
+                        function,
+                        &method,
+                        &args,
+                        &keywords.items,
+                    );
+                }
+                return keywords.reject("class", &method);
             }
             // A dynamically built class stores `staticmethod(...)` and
             // `classmethod(...)` results as descriptor attributes. Resolve
@@ -3533,7 +3576,11 @@ pub(crate) fn call_kw(
                     if let value::FunctionBody::Native { module, name } = &func.body {
                         if crate::modules::native_accepts_keywords(module, name) {
                             let mut call_args = Vec::with_capacity(args.len() + 1);
-                            call_args.push(obj);
+                            match kind {
+                                MethodKind::Staticmethod => {}
+                                MethodKind::Classmethod => call_args.push(state.class),
+                                _ => call_args.push(obj),
+                            }
                             call_args.extend_from_slice(&args);
                             return crate::modules::call_native_kw(
                                 module,
@@ -3884,7 +3931,10 @@ pub(crate) fn method_star_kw(
         }
     }
     if star_map != NONE {
-        let Some(mapping) = value::as_dict(star_map) else {
+        // Accept every mapping operand, matching CPython's `**` unpacking
+        // (native `OrderedDict`/`defaultdict`/dict-subclass instances do not
+        // expose plain dict storage but do implement the mapping protocol).
+        let Some(mapping) = value::mapping_pairs(star_map) else {
             return type_error(format!(
                 "argument after ** must be a mapping, not '{}'",
                 value::type_name(star_map)
@@ -4301,6 +4351,9 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
         "__trunc__",
         "__xor__",
         "bit_length",
+        "bit_count",
+        "as_integer_ratio",
+        "__sizeof__",
         "from_bytes",
         "is_integer",
         "to_bytes",
@@ -4813,6 +4866,13 @@ fn instance_attribute_hook(class: i64, name: &str) -> Option<value::ClassEntry> 
             MethodKind::Normal | MethodKind::Classmethod | MethodKind::Staticmethod,
             _,
         ) => Some(entry),
+        // A runtime class assignment (`C.__getattribute__ = hook`) stores a
+        // plain attribute; a callable value still implements the protocol.
+        entry @ value::ClassEntry::Attr(item)
+            if value::as_function(item).is_some() || value::as_ext_function(item).is_some() =>
+        {
+            Some(entry)
+        }
         _ => None,
     }
 }
@@ -5038,6 +5098,53 @@ fn reduce_container_iterator(self_value: i64) -> i64 {
 /// CPython's default reduction: protocol 0/1 returns the
 /// `(reconstructor, (cls, base, None), state)` form, protocol 2+ the
 /// `(__newobj__, (cls, ...), state, listiter, dictiter)` form.
+/// Reduction of the `operator` getter callables.
+///
+/// CPython's key objects pickle as `(operator.attrgetter, (names...))`,
+/// `(operator.itemgetter, (keys...))` and
+/// `(operator.methodcaller, (name, *args))`. The runtime stores those bodies
+/// on function values, so the generic function pickling (by module name)
+/// cannot reconstruct the bound arguments.
+fn getter_reduce(obj: i64) -> Option<i64> {
+    let function = value::as_function(obj)?;
+    let (constructor, arguments): (&str, i64) = match &function.body {
+        value::FunctionBody::AttributeGetter { names } => {
+            let values: Vec<i64> = names
+                .iter()
+                .map(|name| value::str_alloc(name.clone()))
+                .collect();
+            let roots = crate::heap::root_values(&values);
+            let arguments = value::tuple_new(values);
+            crate::heap::release_roots(roots);
+            ("attrgetter", arguments)
+        }
+        value::FunctionBody::ItemGetter { keys } => {
+            let roots = crate::heap::root_values(keys);
+            let arguments = value::tuple_new(keys.clone());
+            crate::heap::release_roots(roots);
+            ("itemgetter", arguments)
+        }
+        value::FunctionBody::MethodCaller { name, args } => {
+            let mut values = Vec::with_capacity(args.len() + 1);
+            values.push(value::str_alloc(name.clone()));
+            values.extend_from_slice(args);
+            let roots = crate::heap::root_values(&values);
+            let arguments = value::tuple_new(values);
+            crate::heap::release_roots(roots);
+            ("methodcaller", arguments)
+        }
+        _ => return None,
+    };
+    let constructor = crate::modules::module_get_by_name("operator", constructor);
+    if exc::pending() {
+        return Some(NONE);
+    }
+    let roots = crate::heap::root_values(&[constructor]);
+    let result = value::tuple_new(vec![constructor, arguments]);
+    crate::heap::release_roots(roots);
+    Some(result)
+}
+
 fn default_reduce(obj: i64, protocol: i64) -> i64 {
     let class = value::type_class(obj);
     let state = default_reduce_state(obj);
@@ -6152,6 +6259,16 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 }
             }
         }
+        // `int.__itemsize__`/`int.__basicsize__` are the type-level C layout
+        // parameters CPython exposes; `test_int.test___sizeof__` derives the
+        // expected `int.__sizeof__` from them. `bool` inherits `int`'s layout.
+        if matches!(value::builtin_type_name(obj), Some("int" | "bool")) {
+            match attr {
+                "__itemsize__" => return ops::int_result(INT_ITEMSIZE),
+                "__basicsize__" => return ops::int_result(INT_BASICSIZE),
+                _ => {}
+            }
+        }
         // The `int` builtin type value exposes its class-level methods as
         // callable attributes, like CPython's type objects.
         if matches!(
@@ -6159,7 +6276,14 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             value::FunctionBody::Builtin(hydro_ir::Builtin::Int)
         ) && matches!(
             attr,
-            "from_bytes" | "to_bytes" | "bit_length" | "__index__" | "__new__"
+            "from_bytes"
+                | "to_bytes"
+                | "bit_length"
+                | "bit_count"
+                | "as_integer_ratio"
+                | "__index__"
+                | "__sizeof__"
+                | "__new__"
         ) {
             return value::bound_method_new(obj, attr.to_string());
         }
@@ -6378,6 +6502,19 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             // `f.__call__(...)` drive `callable`-style dispatch in the
             // standard library (`unittest.mock._try_iter`).
             "__call__" => obj,
+            // The operator key callables reduce through their stored selector
+            // arguments (see `getter_reduce`); exposing the protocol slot lets
+            // `pickle`/`copy` find it.
+            "__reduce__" | "__reduce_ex__"
+                if matches!(
+                    &function.body,
+                    value::FunctionBody::AttributeGetter { .. }
+                        | value::FunctionBody::ItemGetter { .. }
+                        | value::FunctionBody::MethodCaller { .. }
+                ) =>
+            {
+                value::bound_method_new(obj, attr.to_string())
+            }
             "__name__" => value::function_name_value(obj),
             "__qualname__" => value::function_qualname_value(obj),
             // `str.__doc__`/`str.__module__` describe the type, not a plain
@@ -7015,6 +7152,20 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             // values inline while a variable-sized builtin base (a `tuple`
             // subclass) does not.
             "__flags__" => return ops::int_result(class_flags(obj)),
+            // An `int` subclass (and the cached native `int`/`bool` classes)
+            // inherits the C layout parameters of `int`.
+            "__itemsize__"
+                if value::native_scalar_base(obj)
+                    .is_some_and(|(name, _)| matches!(name, "int" | "bool")) =>
+            {
+                return ops::int_result(INT_ITEMSIZE)
+            }
+            "__basicsize__"
+                if value::native_scalar_base(obj)
+                    .is_some_and(|(name, _)| matches!(name, "int" | "bool")) =>
+            {
+                return ops::int_result(INT_BASICSIZE)
+            }
             "__dict__" => {
                 // `property` entries are exposed as descriptor objects, exactly
                 // like CPython: class consumers (attrs' slotted-class rebuild,
@@ -7409,8 +7560,10 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             "real" | "numerator" => return normalized(),
             "denominator" => return ops::int_result(1),
             "imag" => return ops::int_result(0),
-            "to_bytes" | "bit_length" | "__index__" | "__round__" | "__float__" | "conjugate"
-            | "is_integer" => return value::bound_method_new(obj, attr.to_string()),
+            "to_bytes" | "bit_length" | "bit_count" | "as_integer_ratio" | "__index__"
+            | "__round__" | "__float__" | "conjugate" | "is_integer" | "__sizeof__" => {
+                return value::bound_method_new(obj, attr.to_string())
+            }
             _ => {}
         }
     }
@@ -8629,6 +8782,7 @@ fn file_attr(obj: i64, attr: &str) -> i64 {
             | "flush"
             | "tell"
             | "seek"
+            | "truncate"
             | "fileno"
             | "isatty"
             | "readable"
@@ -8661,6 +8815,9 @@ fn file_attr(obj: i64, attr: &str) -> i64 {
             ops::int_result(size)
         }
         "name" => value::str_alloc(path),
+        // `TextIOWrapper.buffer`: the binary stream underneath a text file.
+        // Binary streams have no `.buffer` of their own.
+        "buffer" if !binary => value::file_binary_view(obj).unwrap_or(NONE),
         "mode" => value::str_alloc(format!("{mode}{}", if binary { "b" } else { "" })),
         "closed" => value::bool_value(closed),
         "encoding" => {
@@ -9766,6 +9923,66 @@ fn int_bit_length(obj: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     }
 }
 
+/// `int.__itemsize__`: the size of one CPython `PyLong` digit, in bytes.
+pub(crate) const INT_ITEMSIZE: i64 = 4;
+
+/// `int.__basicsize__`: the fixed overhead of an `int` object in this runtime.
+pub(crate) const INT_BASICSIZE: i64 = 32;
+
+/// `(n).bit_count()`: the number of set bits in the absolute value.
+///
+/// CPython counts the magnitude (`(-7).bit_count() == 3`) for both tagged
+/// integers and arbitrarily large heap values.
+fn int_bit_count(obj: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    if let Some(err) = check_arity("int", "bit_count", args.len(), 0, 0) {
+        return err;
+    }
+    if !keywords.is_empty() {
+        return type_error("bit_count() takes no keyword arguments".to_string());
+    }
+    match value::to_bigint(obj) {
+        Some(number) => ops::int_result(number.magnitude().count_ones() as i64),
+        None => type_error("descriptor 'bit_count' requires an 'int' object".to_string()),
+    }
+}
+
+/// `(n).as_integer_ratio()`: `(n, 1)` as exact plain `int` values.
+///
+/// `bool` normalizes to `0`/`1` and an `int` subclass instance returns the
+/// plain integer it wraps, matching CPython's return types.
+fn int_as_integer_ratio(obj: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    if let Some(err) = check_arity("int", "as_integer_ratio", args.len(), 0, 0) {
+        return err;
+    }
+    if !keywords.is_empty() {
+        return type_error("as_integer_ratio() takes no keyword arguments".to_string());
+    }
+    let Some(number) = value::to_bigint(obj) else {
+        return type_error("descriptor 'as_integer_ratio' requires an 'int' object".to_string());
+    };
+    let numerator = match value::as_integer(obj) {
+        Some(n) => ops::int_result(n),
+        None => value::bigint_new(number),
+    };
+    let roots = crate::heap::root_values(std::slice::from_ref(&numerator));
+    let result = value::tuple_new(vec![numerator, ops::int_result(1)]);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `int.__sizeof__` for `bits` magnitude bits: one 30-bit digit minimum, then
+/// `__basicsize__ + __itemsize__ * ndigits`.
+fn int_sizeof_from_bits(bits: u64) -> i64 {
+    let ndigits = bits.div_ceil(30).max(1);
+    INT_BASICSIZE + INT_ITEMSIZE * ndigits as i64
+}
+
+/// `int.__sizeof__` of an exact integer (including `bool` and int subclass
+/// instances); `None` for every other value.
+pub(crate) fn int_sizeof(value_arg: i64) -> Option<i64> {
+    value::to_bigint(value_arg).map(|number| int_sizeof_from_bits(number.bits()))
+}
+
 /// Class-level methods reached through the `int` builtin type value.
 ///
 /// `from_bytes` is the classmethod CPython exposes on the type; `to_bytes` and
@@ -9774,7 +9991,8 @@ fn int_bit_length(obj: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
 fn int_class_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     match method {
         "from_bytes" => int_from_bytes(args, keywords),
-        "to_bytes" | "bit_length" | "__index__" => {
+        "to_bytes" | "bit_length" | "bit_count" | "as_integer_ratio" | "__index__"
+        | "__sizeof__" => {
             let Some((receiver, rest)) = args.split_first() else {
                 return type_error(format!("unbound method int.{method}() needs an argument"));
             };
@@ -9826,6 +10044,20 @@ fn int_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, i64)]) 
         }
         "to_bytes" => int_to_bytes(obj, args, keywords),
         "bit_length" => int_bit_length(obj, args, keywords),
+        "bit_count" => int_bit_count(obj, args, keywords),
+        "as_integer_ratio" => int_as_integer_ratio(obj, args, keywords),
+        "__sizeof__" => {
+            if let Some(err) = check_arity("int", method, args.len(), 0, 0) {
+                return err;
+            }
+            if !keywords.is_empty() {
+                return type_error("__sizeof__() takes no keyword arguments".to_string());
+            }
+            match int_sizeof(obj) {
+                Some(size) => ops::int_result(size),
+                None => type_error("descriptor '__sizeof__' requires an 'int' object".to_string()),
+            }
+        }
         "__index__" => int_index(obj, args, keywords),
         "__round__" => int_round(obj, args, keywords),
         // `(1).__lt__(2)` binds the receiver and delegates to the same slot
@@ -14876,6 +15108,9 @@ fn list_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                     None => {
                         // Drop the graph lock before allocating the exception.
                         drop(items);
+                        if exc::pending() {
+                            return NONE;
+                        }
                         exc::raise_with_message(VALUE_ERROR, "list.remove(x): x not in list")
                     }
                 }
@@ -14945,11 +15180,15 @@ fn list_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 return err;
             }
             let target = args[0];
-            let n = value::as_list(obj)
-                .unwrap_or(&[])
-                .iter()
-                .filter(|&&item| container::equals(item, target))
-                .count();
+            let mut n = 0usize;
+            for &item in value::as_list(obj).unwrap_or(&[]) {
+                if container::equals(item, target) {
+                    n += 1;
+                }
+                if exc::pending() {
+                    return NONE;
+                }
+            }
             ops::int_result(n as i64)
         }
         "index" => {
@@ -14984,6 +15223,9 @@ fn list_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                     .and_then(|window| list_find(window, target))
                     .map(|offset| start + offset)
             });
+            if exc::pending() {
+                return NONE;
+            }
             match found {
                 Some(position) => ops::int_result(position as i64),
                 None => exc::raise_with_message(
@@ -14998,9 +15240,16 @@ fn list_method(obj: i64, method: &str, args: &[i64]) -> i64 {
 
 /// First position of `target` under Python equality.
 fn list_find(items: &[i64], target: i64) -> Option<usize> {
-    items
-        .iter()
-        .position(|&item| container::equals(item, target))
+    for (index, &item) in items.iter().enumerate() {
+        if container::equals(item, target) {
+            return Some(index);
+        }
+        // A raising `__eq__` must propagate, not be reported as "not found".
+        if exc::pending() {
+            return None;
+        }
+    }
+    None
 }
 
 // tuple
@@ -16316,11 +16565,18 @@ fn thread_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 }
                 let deadline =
                     std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds);
+                // A timed join may block for its whole deadline. Park for the
+                // stop-the-world collector while it waits (the loop only reads
+                // atomics and sleeps, so it never allocates or mutates while
+                // parked); otherwise a collection triggered by a worker cannot
+                // find this thread at a safepoint and the two wait forever.
+                crate::heap::blocking_enter();
                 while !thread.finished.load(Ordering::Acquire)
                     && std::time::Instant::now() < deadline
                 {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
+                crate::heap::blocking_leave();
                 return NONE;
             }
             let id = thread.id.load(Ordering::Acquire);
@@ -17267,6 +17523,22 @@ fn file_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             };
             match file.seek(offset, whence) {
                 Ok(()) => NONE,
+                Err(error) => value::raise_file_error(error),
+            }
+        }
+        "truncate" => {
+            if let Some(err) = check_arity("file", method, args.len(), 0, 1) {
+                return err;
+            }
+            let size = match args.first().copied() {
+                None | Some(NONE) => None,
+                Some(arg) => match seek_int_arg(arg) {
+                    Ok(size) => Some(size),
+                    Err(err) => return err,
+                },
+            };
+            match file.truncate(size) {
+                Ok(size) => ops::int_result(i64::try_from(size).unwrap_or(value::MAX_INT)),
                 Err(error) => value::raise_file_error(error),
             }
         }
@@ -20008,6 +20280,69 @@ mod tests {
         // The `round` builtin shares the same integer semantics.
         assert_eq!(crate::builtins::round_value(int(5), int(-1)), int(0));
         assert!(!crate::exc::pending());
+    }
+
+    #[test]
+    fn int_bit_count_ratio_and_sizeof() {
+        reset();
+        // `bit_count` counts the magnitude's set bits, at any precision.
+        assert_eq!(invoke(int(0), "bit_count", &[]), int(0));
+        assert_eq!(invoke(int(-7), "bit_count", &[]), int(3));
+        let power = value::bigint_new(BigInt::from(1) << 30usize);
+        assert_eq!(invoke(power, "bit_count", &[]), int(1));
+        let huge = value::bigint_new(
+            "123456789012345678901234567890"
+                .parse::<BigInt>()
+                .expect("big literal"),
+        );
+        assert_eq!(invoke(huge, "bit_count", &[]), int(54));
+        assert!(!crate::exc::pending(), "{}", message());
+
+        // `as_integer_ratio` is `(n, 1)` with plain `int` entries.
+        let ratio = invoke(int(-5), "as_integer_ratio", &[]);
+        assert_eq!(value::as_tuple(ratio), Some(&[int(-5), int(1)][..]));
+        let ratio = invoke(TRUE, "as_integer_ratio", &[]);
+        assert_eq!(value::as_tuple(ratio), Some(&[int(1), int(1)][..]));
+        assert!(!crate::exc::pending(), "{}", message());
+
+        // `__sizeof__` follows `__basicsize__ + __itemsize__ * ndigits`.
+        let int_builtin = value::builtin_function_new(hydro_ir::Builtin::Int);
+        assert_eq!(
+            value::as_integer(getattr(int_builtin, b"__itemsize__".as_ptr(), 12)),
+            Some(4)
+        );
+        assert_eq!(
+            value::as_integer(getattr(int_builtin, b"__basicsize__".as_ptr(), 13)),
+            Some(32)
+        );
+        assert_eq!(invoke(int(0), "__sizeof__", &[]), int(36));
+        assert_eq!(invoke(int(1), "__sizeof__", &[]), int(36));
+        let base = value::bigint_new(BigInt::from(1) << 30usize);
+        assert_eq!(invoke(base, "__sizeof__", &[]), int(40));
+        let below_base = value::bigint_new((BigInt::from(1) << 30usize) - 1);
+        assert_eq!(invoke(below_base, "__sizeof__", &[]), int(36));
+        assert!(!crate::exc::pending(), "{}", message());
+
+        // The unbound descriptor and an `int` subclass instance agree.
+        let unbound = getattr(int_builtin, b"__sizeof__".as_ptr(), 10);
+        assert_eq!(
+            crate::builtins::call(unbound, 1, [int(5)].as_ptr()),
+            int(36)
+        );
+        let subclass =
+            value::class_new("MyInt".to_string(), value::native_class("int"), Vec::new());
+        assert_eq!(
+            value::as_integer(getattr(subclass, b"__itemsize__".as_ptr(), 12)),
+            Some(4)
+        );
+        assert_eq!(
+            value::as_integer(getattr(subclass, b"__basicsize__".as_ptr(), 13)),
+            Some(32)
+        );
+        let instance = value::instance_new(subclass);
+        value::instance_set_scalar_payload(instance, int(7));
+        assert_eq!(invoke(instance, "__sizeof__", &[]), int(36));
+        assert!(!crate::exc::pending(), "{}", message());
     }
 
     #[test]

@@ -64,6 +64,19 @@ fn isqrt_bigint(n: &BigInt) -> BigInt {
     }
 }
 
+/// Natural logarithm of a positive arbitrary-precision integer.
+///
+/// Converting a 10**10000 magnitude to `f64` overflows, but `math.log` must
+/// still answer. The top 53 bits plus the exponent give a double with a
+/// relative error far below `test_long`'s `assertAlmostEqual` tolerance.
+fn bigint_ln(n: &BigInt) -> f64 {
+    let bits = n.bits();
+    let shift = bits.saturating_sub(53) as usize;
+    let top = n >> shift;
+    let top = value::bigint_to_f64(&top).unwrap_or(1.0);
+    top.ln() + (shift as f64) * std::f64::consts::LN_2
+}
+
 fn math_call(function: &str, args: &[i64]) -> i64 {
     match function {
         "sqrt" => match number(args[0]) {
@@ -381,15 +394,17 @@ fn math_call(function: &str, args: &[i64]) -> i64 {
         // `log2(x)` shares `log`/`log10`'s domain rules: a non-positive input
         // raises `ValueError: math domain error`, NaN propagates and infinity
         // maps to infinity.
-        "log" | "log10" | "log2" => match number(args[0]) {
-            Ok(x) if !x.is_nan() && x <= 0.0 => {
-                exc::raise_with_message(VALUE_ERROR, "expected a positive input")
-            }
-            Ok(x) => {
+        "log" | "log10" | "log2" => {
+            // An out-of-f64-range integer still has a logarithm.
+            if let Some(n) = value::as_bigint(args[0]) {
+                if n.sign() != num_bigint::Sign::Plus {
+                    return exc::raise_with_message(VALUE_ERROR, "expected a positive input");
+                }
+                let ln = bigint_ln(n);
                 let mut result = match function {
-                    "log" => x.ln(),
-                    "log10" => x.log10(),
-                    _ => x.log2(),
+                    "log" => ln,
+                    "log10" => ln / std::f64::consts::LN_10,
+                    _ => ln / std::f64::consts::LN_2,
                 };
                 if function == "log" && args.len() > 1 {
                     match number(args[1]) {
@@ -398,10 +413,30 @@ fn math_call(function: &str, args: &[i64]) -> i64 {
                         Err(err) => return err,
                     }
                 }
-                value::float_new(result)
+                return value::float_new(result);
             }
-            Err(err) => err,
-        },
+            match number(args[0]) {
+                Ok(x) if !x.is_nan() && x <= 0.0 => {
+                    exc::raise_with_message(VALUE_ERROR, "expected a positive input")
+                }
+                Ok(x) => {
+                    let mut result = match function {
+                        "log" => x.ln(),
+                        "log10" => x.log10(),
+                        _ => x.log2(),
+                    };
+                    if function == "log" && args.len() > 1 {
+                        match number(args[1]) {
+                            Ok(base) if !base.is_nan() && base <= 0.0 => return domain_error(),
+                            Ok(base) => result /= base.ln(),
+                            Err(err) => return err,
+                        }
+                    }
+                    value::float_new(result)
+                }
+                Err(err) => err,
+            }
+        }
         "pow" => {
             let base = match number(args[0]) {
                 Ok(value) => value,

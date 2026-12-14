@@ -131,9 +131,6 @@ fn float_overflow() -> i64 {
 /// (~1 MiB of magnitude). Larger results raise `OverflowError` instead of
 /// exhausting memory, mirroring CPython's `int`-size guards.
 const MAX_BIGINT_BITS: u64 = 1 << 23;
-/// Practical exponent cap for `BigInt ** BigInt` when the base is not one of
-/// `0`, `1`, `-1`; larger exponents raise `OverflowError`.
-const MAX_POW_EXP: u32 = 1 << 20;
 /// Extra quotient bits kept by true division of out-of-`f64` integers.
 const DIV_SCALE: u32 = 54;
 
@@ -448,6 +445,20 @@ pub(crate) fn inplace_binop(op: u32, a: i64, b: i64) -> i64 {
             return result;
         }
         return a;
+    }
+    // `list *= n` mutates the receiver and returns the same object
+    // (CPython's `list_inplace_repeat`); it is not `list * n` rebound.
+    if op == OP_MUL {
+        if let (Some(items), Some(n)) = (value::as_list(a), repeat_count(b)) {
+            let repeated = repeat_list(items, n);
+            let Some(new_items) = value::as_list(repeated).map(<[i64]>::to_vec) else {
+                return value::NONE;
+            };
+            if let Some(mut target) = value::list_items_mut(a) {
+                *target = new_items;
+            }
+            return a;
+        }
     }
     // `bytearray += bytes` and `bytearray *= n` mutate the receiver in place.
     if value::as_bytearray(a).is_some() {
@@ -1219,6 +1230,18 @@ pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> O
 /// `a + b` with full Python semantics (`__add__`/`__radd__`, big integers,
 /// numeric promotion, container concatenation). The string accumulator's
 /// generic path reuses it so `s += value` behaves exactly like `s + value`.
+/// The bytes a buffer-protocol operand exports, for the `+` concatenation
+/// paths (`bytearray + array.array`, `bytes + memoryview`).
+fn byte_like_payload(v: i64) -> Option<Vec<u8>> {
+    if let Some(bytes) = value::as_bytes(v) {
+        return Some(bytes.to_vec());
+    }
+    if let Some(view) = value::as_memoryview(v) {
+        return value::memoryview_bytes(view).ok();
+    }
+    crate::modules::array_mod::buffer_snapshot(v)
+}
+
 pub(crate) fn add(a: i64, b: i64) -> i64 {
     // Only heap instances can define `__add__`/`__radd__`; skip the method
     // lookup for the scalar/container fast paths entirely.
@@ -1262,29 +1285,33 @@ pub(crate) fn add(a: i64, b: i64) -> i64 {
     // `bytearray + bytes-like` keeps the mutable result type; `bytes +
     // bytearray` stays `bytes` (the generic branch below).
     if value::as_bytearray(a).is_some() {
-        if let (Some(xs), Some(ys)) = (value::as_bytes(a), value::as_bytes(b)) {
+        if let (Some(xs), Some(ys)) = (value::as_bytes(a), byte_like_payload(b)) {
             return match xs.len().checked_add(ys.len()) {
                 Some(n) if n <= isize::MAX as usize => {
                     let mut out = Vec::with_capacity(n);
                     out.extend_from_slice(xs);
-                    out.extend_from_slice(ys);
+                    out.extend_from_slice(&ys);
                     value::bytearray_new(out)
                 }
                 _ => overflow(),
             };
         }
     }
-    if let (Some(xs), Some(ys)) = (value::as_bytes(a), value::as_bytes(b)) {
-        // `bytes + bytes` concatenates into a fresh bytes object.
-        return match xs.len().checked_add(ys.len()) {
-            Some(n) if n <= isize::MAX as usize => {
-                let mut out = Vec::with_capacity(n);
-                out.extend_from_slice(xs);
-                out.extend_from_slice(ys);
-                value::bytes_new(out)
-            }
-            _ => overflow(),
-        };
+    if value::as_bytes(a).is_some() {
+        if let (Some(xs), Some(ys)) = (value::as_bytes(a), byte_like_payload(b)) {
+            // `bytes + bytes-like` concatenates into a fresh bytes object;
+            // `bytes + bytearray` stays `bytes`, and an `array.array` operand
+            // contributes the bytes it exports.
+            return match xs.len().checked_add(ys.len()) {
+                Some(n) if n <= isize::MAX as usize => {
+                    let mut out = Vec::with_capacity(n);
+                    out.extend_from_slice(xs);
+                    out.extend_from_slice(&ys);
+                    value::bytes_new(out)
+                }
+                _ => overflow(),
+            };
+        }
     }
     if let (Some(xs), Some(ys)) = (value::as_tuple(a), value::as_tuple(b)) {
         // `tuple + tuple` concatenates into a fresh tuple.
@@ -1456,11 +1483,18 @@ fn mul(a: i64, b: i64) -> i64 {
     if let (Some(n), Some(items)) = (repeat_count(a), value::as_list(b)) {
         return repeat_list(items, n);
     }
-    // `tuple * int` / `int * tuple`.
+    // `tuple * int` / `int * tuple`. An exact tuple is returned unchanged for
+    // `* 1` (CPython preserves identity).
     if let (Some(items), Some(n)) = (value::as_tuple(a), repeat_count(b)) {
+        if n == 1 && value::instance_class_value(a).is_none() {
+            return a;
+        }
         return repeat_tuple(items, n);
     }
     if let (Some(n), Some(items)) = (repeat_count(a), value::as_tuple(b)) {
+        if n == 1 && value::instance_class_value(b).is_none() {
+            return b;
+        }
         return repeat_tuple(items, n);
     }
     arithmetic_type_error("*", a, b)
@@ -2073,7 +2107,10 @@ fn big_int_pow(base: BigInt, exp: BigInt) -> i64 {
     let Some(exp) = exp.to_u32() else {
         return overflow();
     };
-    if exp > MAX_POW_EXP || (base.bits() as u128) * (exp as u128) > MAX_BIGINT_BITS as u128 {
+    // The result-size bound is authoritative: the iteration count is
+    // logarithmic, so a large exponent whose result still fits the bigint
+    // budget (for example `2 ** 1234567`) is valid.
+    if (base.bits() as u128) * (exp as u128) > MAX_BIGINT_BITS as u128 {
         return overflow();
     }
     value::bigint_new(big_pow_small(base, exp))
@@ -2430,6 +2467,17 @@ fn compare_cells(op: u32, a: i64, b: i64) -> i64 {
 }
 
 fn compare(op: u32, a: i64, b: i64) -> i64 {
+    // A builtin type spelling (`bytes`) and the cached class `type(b'')`
+    // returns name the same Python type object, so `==`/`!=` must agree with
+    // the identity rule (`type(b'') == bytes`).
+    if matches!(op, OP_EQ | OP_NE) {
+        if let (Some(left), Some(right)) =
+            (value::builtin_type_token(a), value::builtin_type_token(b))
+        {
+            let equal = left == right;
+            return value::bool_value(if op == OP_EQ { equal } else { !equal });
+        }
+    }
     // Plain-string equality is the hottest comparison in character-wise loops;
     // check it before the instance dispatch so a `str` operand pair never pays
     // for `__eq__` resolution. A `str` *subclass* is kind `INSTANCE` and keeps
