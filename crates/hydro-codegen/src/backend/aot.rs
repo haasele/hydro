@@ -15,10 +15,12 @@ pub(crate) fn compile(
     program: &Program,
     options: &CodegenOptions,
     semantics: SemanticsMode,
+    function_sections: bool,
 ) -> Result<Vec<u8>, CodegenError> {
     let isa = build_isa(true)?;
-    let builder = ObjectBuilder::new(isa, "hydro_module", default_libcall_names())
+    let mut builder = ObjectBuilder::new(isa, "hydro_module", default_libcall_names())
         .map_err(|e| CodegenError::new(format!("cannot create object builder: {e}")))?;
+    builder.per_function_section(function_sections);
     let mut module = ObjectModule::new(builder);
 
     lower_program(&mut module, program, options)?;

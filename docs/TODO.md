@@ -117,7 +117,7 @@ exceptions and native output. No full Python compatibility yet.
       user input.
 - [x] P1-12 Reject unsupported constructs cleanly (no silent miscompile).
 
-### Hydro Semantics (HS1/HS2/HS3/HS4 done)
+### Hydro Semantics (HS1/HS2/HS3/HS4/HS5 done)
 - [x] HS1-01 `SemanticsMode` (`PythonCompatible` default, `HydroNative`),
       `CompileOptions::semantics`, and default-pipeline equality coverage.
 - [x] HS1-02 Strict `hydro.toml` loader with project-root discovery, tests and
@@ -144,6 +144,18 @@ exceptions and native output. No full Python compatibility yet.
       with no IR/ABI change. Tests: `crates/hydro-frontend/tests/hydro_semantics.rs`,
       `crates/hydro-codegen/tests/hydro_semantics_modes.rs` and
       `crates/hydro-interp/tests/hydro_semantics.rs`.
+- [x] HS5: graph-based dead-code elimination (Hydro-native only).
+      Delivered: reachability pass on the typed IR seeded from `[app] entry`,
+      module initializers, `run`/decorator/class/callback edges, address
+      references and dynamic-access modules; conservative module rules for
+      computed `getattr`/`setattr`, `globals`/`locals`/`vars`,
+      `eval`/`exec`, `importlib`/`__import__`; dunders, `__all__`,
+      `__init_subclass__`, decorators and entries stay; `[build] prune`
+      (default true) and `CompileOptions::prune(bool)` opt-out; deterministic
+      `.hydro/graphs/pruned.json` (`kept`/`removed` with reasons); codegen
+      `AotOptions::function_sections` option; runtime-graph soundness oracle and
+      multi-layer stdlib fixture size/output test (pruned object 347848 vs
+      430520 bytes, 26 vs 41 functions). Docs: `docs/HYDRO_SEMANTICS.md` HS5.
 - [x] HS3: runtime execution graph, source maps, graph tooling and Tea contract.
       Delivered: opt-in `CompileOptions::graph` (compiled out when disabled),
       `.hydro/graphs/execution.ndjson` start/end records with caller/callee

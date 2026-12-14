@@ -105,6 +105,7 @@ fn runtime_graph_records_nesting_and_failure() {
         types: hydro_frontend::TypeMode::None,
         semantics: SemanticsMode::HydroNative,
         graph: true,
+        prune: true,
     };
     let program =
         compile_project_with_options(&root, &options).expect("the application must compile");

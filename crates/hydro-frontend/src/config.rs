@@ -1,9 +1,10 @@
 //! `hydro.toml` discovery and strict parsing (`docs/HYDRO_SEMANTICS.md`).
 //!
 //! Only the small, documented grammar is accepted: sections `[project]`,
-//! `[types]` and `[app]`, string values, comments and blank lines. Unknown
-//! sections, keys or values are errors instead of being ignored, so a typo
-//! cannot silently select the wrong semantics mode or typing mode.
+//! `[types]`, `[app]`, `[conventions]` and `[build]`, string values (and the
+//! boolean `[build] prune`), comments and blank lines. Unknown sections, keys
+//! or values are errors instead of being ignored, so a typo cannot silently
+//! select the wrong semantics mode or typing mode.
 //!
 //! Activation contract for the toolchain:
 //!
@@ -51,6 +52,8 @@ pub struct ProjectConfig {
     pub app_entry: Option<String>,
     /// `[conventions]` naming keys and per-rule severities.
     pub conventions: Option<ConventionConfig>,
+    /// `[build] prune` (default `true`): hydro native dead-code pruning.
+    pub prune: Option<bool>,
 }
 
 /// A configuration file found by walking up from an entry path.
@@ -123,6 +126,9 @@ pub fn options_for_path(entry: &Path) -> Result<CompileOptions, Vec<Diagnostic>>
         if let Some(types) = discovered.config.types {
             options.types = types;
         }
+        if let Some(prune) = discovered.config.prune {
+            options.prune = options.prune && prune;
+        }
     }
     Ok(options)
 }
@@ -156,12 +162,13 @@ pub fn parse_hydro_toml(source: &str, path: &str) -> Result<ProjectConfig, Vec<D
                 "types" => Section::Types,
                 "app" => Section::App,
                 "conventions" => Section::Conventions,
+                "build" => Section::Build,
                 _ => {
                     diagnostics.push(config_error(
                         path,
                         line_number,
                         format!("unknown section `[{name}]`"),
-                        "known sections are `[project]`, `[types]`, `[app]` and `[conventions]`",
+                        "known sections are `[project]`, `[types]`, `[app]`, `[conventions]` and `[build]`",
                     ));
                     Section::Unknown
                 }
@@ -174,7 +181,7 @@ pub fn parse_hydro_toml(source: &str, path: &str) -> Result<ProjectConfig, Vec<D
                 path,
                 line_number,
                 "expected `key = \"value\"`",
-                "each configuration line assigns a quoted string value",
+                "each configuration line assigns a quoted string value (or `true`/`false` for `[build] prune`)",
             ));
             continue;
         };
@@ -187,6 +194,28 @@ pub fn parse_hydro_toml(source: &str, path: &str) -> Result<ProjectConfig, Vec<D
                 "missing key before `=`",
                 "write a documented key such as `semantics`",
             ));
+            continue;
+        }
+        if section == Section::Build && key == "prune" {
+            let Some(prune) = parse_bool(value) else {
+                diagnostics.push(config_error(
+                    path,
+                    line_number,
+                    "value for `prune` must be `true` or `false`",
+                    "write `prune = false` to disable dead-code pruning",
+                ));
+                continue;
+            };
+            if !seen.insert((section, key.to_string())) {
+                diagnostics.push(config_error(
+                    path,
+                    line_number,
+                    format!("duplicate key `{key}`"),
+                    "remove the repeated assignment",
+                ));
+                continue;
+            }
+            config.prune = Some(prune);
             continue;
         }
         let Some(value) = parse_string(value) else {
@@ -251,6 +280,7 @@ pub fn parse_hydro_toml(source: &str, path: &str) -> Result<ProjectConfig, Vec<D
                 )),
             },
             (Section::App, "entry") => config.app_entry = Some(value),
+            (Section::Build, "prune") => unreachable!("handled before string parsing"),
             (Section::Conventions, _) => {
                 let conventions = config
                     .conventions
@@ -270,6 +300,7 @@ pub fn parse_hydro_toml(source: &str, path: &str) -> Result<ProjectConfig, Vec<D
                     Section::Project => "`name`, `entry`, `semantics`",
                     Section::Types => "`mode`",
                     Section::App => "`entry`",
+                    Section::Build => "`prune`",
                     Section::Conventions => "",
                     Section::Unknown => "",
                 };
@@ -299,6 +330,7 @@ enum Section {
     Types,
     App,
     Conventions,
+    Build,
     Unknown,
 }
 
@@ -331,6 +363,15 @@ fn strip_comment(line: &str) -> &str {
         }
     }
     line
+}
+
+/// Parses a bare TOML boolean (`true` or `false`).
+fn parse_bool(text: &str) -> Option<bool> {
+    match text {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
 }
 
 /// Parses one quoted TOML string. Returns `None` for anything else, including
@@ -488,6 +529,33 @@ entry = \"executors.main\"
         let options = options_for_path(&entry).expect("options");
         assert_eq!(options.semantics, SemanticsMode::HydroNative);
         assert_eq!(options.types, TypeMode::None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn build_prune_accepts_booleans_and_rejects_bad_values() {
+        let config = parse_hydro_toml("[build]\nprune = false\n", "hydro.toml").expect("config");
+        assert_eq!(config.prune, Some(false));
+        let config = parse_hydro_toml("[build]\nprune = true\n", "hydro.toml").expect("config");
+        assert_eq!(config.prune, Some(true));
+        for source in [
+            "[build]\nprune = yes\n",
+            "[build]\nprune = \"false\"\n",
+            "[build]\nother = true\n",
+        ] {
+            let diagnostics = parse_hydro_toml(source, "hydro.toml").expect_err(source);
+            assert!(
+                diagnostics
+                    .iter()
+                    .all(|diagnostic| diagnostic.code == config_codes::CONFIG),
+                "{diagnostics:?}"
+            );
+        }
+        let root = temp_project("build-prune", "[build]\nprune = false\n");
+        let entry = root.join("executors").join("main.py");
+        fs::write(&entry, "print('hi')\n").expect("write entry");
+        let options = options_for_path(&entry).expect("options");
+        assert!(!options.prune);
         let _ = fs::remove_dir_all(root);
     }
 

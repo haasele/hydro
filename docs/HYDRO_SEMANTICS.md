@@ -1,14 +1,15 @@
 # Hydro Semantics
 
-> **Status: HS1, HS2, HS3 and HS4 implemented.** HS1 delivers the mode, `hydro.toml`, the
+> **Status: HS1, HS2, HS3, HS4 and HS5 implemented.** HS1 delivers the mode, `hydro.toml`, the
 > init scaffolding API, the layer checker and the static dependency graph. HS2 adds `run` syntax,
 > the composable registry and the application entry point. HS3 adds the opt-in runtime execution
 > graph, static source-map provenance, graph-linking/Mermaid tooling and the Tea contract. HS4
 > adds the deterministic convention proposal, the `[conventions]` table, per-rule severities,
-> closed-world graph rules and `--fix` suggestions (see
-> [Implemented status](#implemented-status-hs1hs4)). This document is the contract those slices
-> implement; update it together with the code. Nothing here changes the default Hydro/Python
-> behaviour.
+> closed-world graph rules and `--fix` suggestions. HS5 adds graph-based dead-code elimination
+> (reachability pruning, `[build] prune`, the deterministic `.hydro/graphs/pruned.json` report
+> and codegen function sections) in Hydro-native mode only. This document is the contract those
+> slices implement; update it together with the code. Nothing here changes the default
+> Hydro/Python behaviour.
 
 Hydro Semantics is an **opt-in second semantics mode**. Its purpose is to make the place of every
 piece of code predictable: where a thing is *defined* and where it is *called* are fixed by the
@@ -153,7 +154,16 @@ mode = "strict"              # strict | implied | none (see STRICT_TYPING.md)
 
 [app]
 entry = "executors.main"
+
+[build]
+prune = true                 # graph-based dead-code pruning (default true)
 ```
+
+`[build] prune` is a bare boolean (`true`/`false`); any other value or key is
+`HYD0401`. It only has an effect in Hydro-native projects. The API opt-out is
+`CompileOptions::prune(false)`; either `prune = false` or the API option
+disables pruning (and suppresses `pruned.json`), leaving the pre-HS5 output
+byte-for-byte unchanged.
 
 Precedence for typing: module pragma > `hydro.toml` > default.
 
@@ -411,6 +421,107 @@ effect until it is written.
 
 Still open: nothing in the HS4 contract. Tea's CLI wiring remains Tea-side work.
 
+### HS5: graph-based dead-code elimination
+
+Pruning runs only for `semantics = "hydro"` (`SemanticsMode::HydroNative`) when
+`[build] prune` is true (the default) and `CompileOptions::prune` is not
+disabled. `PythonCompatible` never prunes and never writes a pruning report:
+its pipeline output is byte-for-byte unchanged.
+
+- **Reachability pass on the IR.** After the layer check, registry resolution
+  and lowering, the frontend builds the typed `Program` and computes the
+  reachable functions before codegen. Roots are the `[app] entry` module body,
+  every loaded module initializer, every decorated definition and decorator,
+  dunder/`__init_subclass__`/`__set_name__` functions, `__all__` entries,
+  entry hooks (`load_tests`), composable addresses referenced as values and
+  every function in a module kept by dynamic access. The walk follows:
+  - `Callee::Function`, `FunctionRef` values (callbacks passed as values) and
+    `ClassCall::init`, `Closure` nested functions and `GlobalGet`/`ModuleAttr`
+    lookups into the module global tables;
+  - decorator application and `run ns.fn(...)` edges (lowered to ordinary
+    imports/calls by HS2);
+  - class instantiation/reference: all methods of a reachable (instantiable)
+    class stay (conservative), bases/attributes are followed, and an
+    unreachable class keeps only its dunder methods and any method reached
+    another way;
+  - any name, attribute chain or string constant that can address a registered
+    composable (its address, module-qualified function, simple name or module
+    namespace), including `api/` registration values. Until HS6 records
+    reference edges explicitly, any such occurrence counts as a use.
+  Unreachable functions are removed from `Program::functions`; every remaining
+  `FunctionId` (`main`, `initializers`, calls, closures, class methods,
+  `FunctionRef`, `ClassCall::init`) is remapped by filtering only. No IR node
+  or ABI entry is added and codegen runs on the pruned program.
+- **Conservative rules (no silent miscompile).** A module/function that uses
+  dynamic access with a computed name keeps everything it can reach that way:
+  - `getattr`/`hasattr`/`setattr`/`delattr` with a non-literal name; when the
+    receiver is a known module alias that target module stays whole; an
+    unresolved receiver in a project module keeps the project modules;
+  - `globals()`/`locals()`/`vars()` keep the containing module (`vars(obj)` on
+    a known module alias keeps that module);
+  - `eval`/`exec` keep the containing module; `importlib`/`__import__` keep the
+    containing module and, when computed, project modules or direct
+    dependencies;
+  - literal `getattr` on a module alias and string/name/attribute occurrences
+    that match composables are treated as uses.
+  In doubt the function is kept. Decorators, `__all__`,
+  `__init_subclass__`, dunder methods and entry points always stay. Sources
+  and source maps/provenance for retained functions are unchanged.
+- **Report.** `.hydro/graphs/pruned.json` is written (only when pruning runs)
+  in deterministic sorted order:
+
+  ```json
+  {
+    "version": 1,
+    "kept": [
+      {"name": "composables.greeting.greeting", "file": "composables/greeting.py", "reason": "reachable"}
+    ],
+    "removed": [
+      {"name": "composables.greeting.unused", "file": "composables/greeting.py", "reason": "unreachable"}
+    ]
+  }
+  ```
+
+  Each entry is one IR function (module bodies included) or one registered
+  composable that was never loaded. `reason` is one of `entry`,
+  `module initializer`, `reachable`, `decorator`, `dunder`, `__all__`,
+  `address reference`, `dynamic access keeps module`, or `unreachable`.
+  `PrunedReport::read`/`prune::read` parses the file.
+- **Opt-out.** `[build] prune = false` in `hydro.toml` or
+  `CompileOptions::prune(false)` skips the pass entirely, writes no
+  `pruned.json`, and leaves the program identical to pre-HS5 lowering (all
+  functions compiled and registered).
+- **Soundness oracle.** `crates/hydro-codegen/tests/hydro_semantics_prune.rs`
+  compiles a project with decorators, class hierarchies, callbacks and a
+  computed-name `getattr` module with `CompileOptions { graph: true, prune:
+  true }`, runs it under JIT and AOT, and asserts every function recorded in
+  `execution.ndjson` is present in the pruned report and its file is a
+  `LinkedGraph` node id. JIT and AOT execution graphs must agree.
+- **Size test and measurements.** `tests/prune_project/` is a multi-layer
+  Hydro project importing `shlex`; `pruned_aot_is_smaller_with_identical_output`
+  compiles it with and without pruning, links both AOT binaries and asserts a
+  smaller object and identical stdout/exit code. Recorded measurement from that
+  test run: **pruned object 347848 bytes vs 430520 bytes unpruned** (26 vs 41
+  functions, about 19 % smaller). The numbers are produced by the test; only
+  relative reduction is asserted (`pruned < full` and > 1 KiB saved).
+- **Codegen / Tea contract (cheap extras).** `hydro_codegen::AotOptions`
+  wraps `CodegenOptions` and exposes `function_sections: bool` (default
+  `false`, builder `AotOptions::function_sections(bool)`). AOT-only switches
+  live in `AotOptions` rather than new `CodegenOptions` fields so existing
+  struct-literal callers stay source-compatible. When true,
+  `compile_object_with_aot_options` places each generated function in its own
+  section; the JIT ignores it. Tea owns the linker command: for AOT builds it
+  passes `-Wl,--gc-sections` and strips symbols (`strip`) after linking,
+  multiplying the function-section layout and the HS5 pruning.
+  `aot_cache_key_with_aot_options` includes the option when enabled (the
+  historical default `aot_cache_key` is unchanged). An `opt-level = size`
+  choice for functions the runtime graph reports as never executed ("cold") is
+  documented as a **follow-up only** and is not implemented in HS5; codegen
+  still uses its normal `speed` optimization.
+
+Still open: the cold-function `opt-level size` follow-up above and Tea's CLI
+wiring/linker flags (Tea side).
+
 ## Graphs and provenance
 
 - Static dependency graph: `.hydro/graphs/dependencies.json` and
@@ -424,7 +535,10 @@ Still open: nothing in the HS4 contract. Tea's CLI wiring remains Tea-side work.
 - Static provenance: `.hydro/graphs/provenance.json` maps every call site to the
   original composable definition; `provenance::annotate` renders a
   `# SOURCE: <file>` view on demand without rewriting the source.
-- The full record, JSON and API contract is in the HS3 section above.
+- Pruning report: `.hydro/graphs/pruned.json` lists kept/removed functions and
+  reasons when HS5 pruning runs (`[build] prune` default true in Hydro-native
+  mode); see the HS5 section for the format and conservative rules.
+- The full record, JSON and API contract is in the HS3/HS5 sections above.
 
 ## Compatibility rules
 

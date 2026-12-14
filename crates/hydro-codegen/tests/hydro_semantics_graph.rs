@@ -142,6 +142,7 @@ fn execution_graph_is_identical_under_jit_and_aot() {
         types: hydro_frontend::TypeMode::None,
         semantics: SemanticsMode::HydroNative,
         graph: true,
+        prune: true,
     };
     let program =
         compile_project_with_options(&root, &options).expect("the application must compile");

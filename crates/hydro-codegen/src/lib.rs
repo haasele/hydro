@@ -30,6 +30,42 @@ pub struct CodegenOptions {
     pub hot_functions: HashMap<String, u64>,
 }
 
+/// AOT-only code generation options layered on top of [`CodegenOptions`].
+///
+/// AOT-only switches live in this separate type so adding them does not break
+/// existing struct-literal [`CodegenOptions`] callers (notably Tea).
+#[derive(Clone, Debug, Default)]
+pub struct AotOptions {
+    /// Shared lowering options (profiling and hot-function order).
+    pub codegen: CodegenOptions,
+    /// Put each generated function into its own section so an AOT linker can
+    /// drop unreferenced code with `-Wl,--gc-sections` (alongside `strip`).
+    /// Defaults to `false`; the JIT ignores section placement.
+    pub function_sections: bool,
+}
+
+impl AotOptions {
+    /// Layers the default AOT settings over base codegen options.
+    pub fn new(codegen: CodegenOptions) -> AotOptions {
+        AotOptions {
+            codegen,
+            function_sections: false,
+        }
+    }
+
+    /// Enables or disables per-function section placement.
+    pub fn function_sections(mut self, enabled: bool) -> AotOptions {
+        self.function_sections = enabled;
+        self
+    }
+}
+
+impl From<CodegenOptions> for AotOptions {
+    fn from(codegen: CodegenOptions) -> AotOptions {
+        AotOptions::new(codegen)
+    }
+}
+
 /// Internal codegen failure (never used for user program errors; those are
 /// reported by the frontend or at runtime through the exception protocol).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +132,22 @@ pub fn compile_object_with_semantics(
     options: &CodegenOptions,
     semantics: SemanticsMode,
 ) -> Result<Vec<u8>, CodegenError> {
-    backend::aot::compile(program, options, semantics)
+    backend::aot::compile(program, options, semantics, false)
+}
+
+/// Compile the program to a relocatable native object file with AOT-specific
+/// options (for example per-function sections for `--gc-sections` linking).
+pub fn compile_object_with_aot_options(
+    program: &Program,
+    options: &AotOptions,
+    semantics: SemanticsMode,
+) -> Result<Vec<u8>, CodegenError> {
+    backend::aot::compile(
+        program,
+        &options.codegen,
+        semantics,
+        options.function_sections,
+    )
 }
 
 /// Build a stable cache key for an AOT compilation.
@@ -109,6 +160,33 @@ pub fn aot_cache_key(
     options: &CodegenOptions,
     semantics: SemanticsMode,
 ) -> String {
+    aot_cache_key_parts(program, options, semantics, false)
+}
+
+/// Build a stable cache key for AOT compilation with AOT-specific options.
+///
+/// The key covers the typed program, all codegen options (including
+/// `function_sections`) and the semantics mode. The historical default key
+/// (function sections disabled) is unchanged.
+pub fn aot_cache_key_with_aot_options(
+    program: &Program,
+    options: &AotOptions,
+    semantics: SemanticsMode,
+) -> String {
+    aot_cache_key_parts(
+        program,
+        &options.codegen,
+        semantics,
+        options.function_sections,
+    )
+}
+
+fn aot_cache_key_parts(
+    program: &Program,
+    options: &CodegenOptions,
+    semantics: SemanticsMode,
+    function_sections: bool,
+) -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
@@ -116,6 +194,11 @@ pub fn aot_cache_key(
     b"hydro-aot-cache-v1".hash(&mut hasher);
     format!("{program:?}").hash(&mut hasher);
     options.collect_profile.hash(&mut hasher);
+    // Keep the historical default key unchanged; enabling function sections
+    // changes the emitted object layout and therefore the key.
+    if function_sections {
+        function_sections.hash(&mut hasher);
+    }
     let mut hot: Vec<(&String, &u64)> = options.hot_functions.iter().collect();
     hot.sort();
     for (name, count) in hot {
@@ -317,6 +400,42 @@ mod tests {
         )
         .expect("cold-first object");
         assert_ne!(a, b, "different hotness must change emitted body order");
+    }
+
+    #[test]
+    fn function_sections_change_the_object_and_keep_semantics() {
+        let program = sample_program();
+        let default = compile_object(&program).expect("default object");
+        let sections = compile_object_with_aot_options(
+            &program,
+            &AotOptions::default().function_sections(true),
+            SemanticsMode::PythonCompatible,
+        )
+        .expect("function-section object");
+        assert!(!sections.is_empty());
+        assert_ne!(default, sections);
+        let mut hot = HashMap::new();
+        hot.insert("hot".to_string(), 1);
+        let options = CodegenOptions {
+            collect_profile: false,
+            hot_functions: hot,
+        };
+        let key = |sections| {
+            aot_cache_key_with_aot_options(
+                &program,
+                &AotOptions {
+                    codegen: options.clone(),
+                    function_sections: sections,
+                },
+                SemanticsMode::HydroNative,
+            )
+        };
+        assert_ne!(key(false), key(true));
+        assert_eq!(
+            key(false),
+            aot_cache_key(&program, &options, SemanticsMode::HydroNative),
+            "the default AOT key stays compatible"
+        );
     }
 
     #[test]
