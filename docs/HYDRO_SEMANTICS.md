@@ -78,6 +78,44 @@ api -> connectors -> executors -> composables
 `connectors` may run composables directly; `executors` use composables only; nothing depends on
 `api`. Violations and cycles are errors with file and line.
 
+## Interface bindings (`api/`): references, not calls
+
+> **Status: design (queued as HS6); not implemented yet.** It closes a gap left by HS1-HS4: how a
+> framework handler such as FastAPI's `@app.get("/users")` fits the layers.
+
+A handler is behaviour, so it is a **composable** (`composables/users.py` with
+`def list_users() -> list[User]`; its types are `models/`). *Binding* it to a route is
+configuration, not behaviour, and lives in `api/`. Two facts drive the rule:
+
+- `run name(): body` is `def` plus an **immediate call** and is file-local. `@app.get(...)` over a
+  `run` would execute the handler once at import and register its result, so `run` is never used for
+  handlers.
+- A framework decorator needs the framework object (`app`). Composables are the lowest layer and
+  must not know it (`api -> connectors -> executors -> composables`).
+
+Rules:
+
+1. **References are allowed in `api/`, calls are not.** A composable address used as a *value*
+   (`users.list_users`, not `users.list_users()`) may appear in `api/` registration statements, for
+   example a route table or `app.add_api_route("/users", users.list_users)`. Calling a composable
+   from `api/` stays `HYD0504`; calls still go through `connectors/`.
+2. **A reference outside `api/` (and outside decorator position) is `HYD0507`**, so a composable
+   cannot be smuggled into a layer that must not use it.
+3. **Decorator syntax stays possible without leaking `app`:** a decorator composable such as
+   `composables/decorators/route.py` (`route("GET", "/users")`) only records metadata (method, path)
+   in a registry table; `api/` hands that table to the framework. The decoration is data; the
+   framework object stays in `api/`.
+4. **Creating the framework object** (`FastAPI()`) is a call, so it happens in `connectors/` (or the
+   executor entry) and the object is passed to `api/`.
+5. **The static graph records references as edges** (kind `reference`), next to `run` calls and
+   decorator uses. Reachability analysis (graph-based pruning, HS5) and the dead-code rule `HYD0502`
+   treat a reference as a use; without this a handler registered only by reference would be
+   removed.
+
+| Code | Meaning |
+|---|---|
+| `HYD0507` | A composable address is used as a value outside `api/` registration or decorator position. |
+
 ## Composables and `run`
 
 Composables need no import. Their namespace is the directory path plus the file name; the address
