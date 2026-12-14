@@ -45,6 +45,27 @@ initial state of the first runnable core.
   file, explicitly importing composables and executing a composable directly.
 - Updated the init scaffold to `print(run greeting("Hydro"))`.
 
+### Hydro Semantics — HS3 (runtime graph, provenance, graph tooling)
+
+- Added the opt-in `CompileOptions::graph` (default off, compiled out when
+  disabled): generated `run` wrappers call a `hydro-runtime` sink that appends
+  flat start/end records to `.hydro/graphs/execution.ndjson`, including call-site
+  id, caller/callee file and span, depth and failure status. The same ordinary
+  IR runs under the interpreter, JIT and AOT; codegen and the IR/ABI are
+  unchanged.
+- Added static provenance: every `run` origin is resolved through the registry
+  and written to `.hydro/graphs/provenance.json` with stable call-site ids
+  shared by the runtime graph. `provenance::annotate` renders an on-demand
+  `# SOURCE: <file>` view without rewriting source files.
+- Added graph tooling: `graphs::read_execution`, deterministic Mermaid export
+  (`execution.mmd`), and linking onto the static dependency graph with the same
+  node ids (`linked.json`, `linked.mmd`).
+- The layer checker now parses Hydro-native `run` syntax and ignores
+  `run name():` pseudo-definitions, so files that call `run` participate in the
+  static graph.
+- Documented the Tea API/CLI contract for `--use-hydro-semantics`, the graph
+  flag, graph/annotate commands and `tea init --use-hydro-semantics`.
+
 ### License — FSL-1.1-ALv2 with compiled-output exception
 - Hydro (and Tea) move from `MIT OR Apache-2.0` to the **Functional Source License 1.1,
   ALv2 future license**: free to use, modify and redistribute for any purpose except a

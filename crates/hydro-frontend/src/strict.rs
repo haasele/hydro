@@ -96,6 +96,11 @@ pub struct CompileOptions {
     /// Semantics mode. Defaults to [`SemanticsMode::PythonCompatible`]; the
     /// layer checker only runs for [`SemanticsMode::HydroNative`].
     pub semantics: SemanticsMode,
+    /// Opt-in runtime execution graph (HS3). When false (the default) no
+    /// tracing code is generated at all; when true every `run` call is wrapped
+    /// so `hydro-runtime` can append start/end records to
+    /// `.hydro/graphs/execution.ndjson`.
+    pub graph: bool,
 }
 
 impl CompileOptions {
@@ -103,12 +108,19 @@ impl CompileOptions {
         CompileOptions {
             types,
             semantics: SemanticsMode::default(),
+            graph: false,
         }
     }
 
     /// Turns on Hydro's project semantics for this compilation.
     pub fn with_semantics(mut self, semantics: SemanticsMode) -> CompileOptions {
         self.semantics = semantics;
+        self
+    }
+
+    /// Turns on the opt-in runtime execution graph.
+    pub fn with_graph(mut self, graph: bool) -> CompileOptions {
+        self.graph = graph;
         self
     }
 }

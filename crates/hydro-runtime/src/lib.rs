@@ -101,6 +101,11 @@ pub mod test_support {
     pub fn unraisable_reports() -> u64 {
         crate::core::fiber::unraisable_reports()
     }
+
+    /// Drops the cached execution-graph writer for `output` (HS3 tests only).
+    pub fn reset_graph_sink(output: &str) {
+        crate::modules::_hydro_graph::reset(output);
+    }
 }
 
 /// Runs the tests registered by a compiled Hydro test module.

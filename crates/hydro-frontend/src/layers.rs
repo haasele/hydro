@@ -232,14 +232,26 @@ pub fn check_project(root: &Path) -> CheckedProject {
         let Ok(source) = fs::read_to_string(&display) else {
             continue;
         };
-        let Ok(module_source) =
-            rustpython_parser::parse_module_with_templates(&source, &display_name)
-        else {
-            continue;
-        };
-        let ast::Mod::Module(module) = module_source.module else {
-            continue;
-        };
+        // Parse ordinary Python first so `run` stays a legal identifier (a
+        // project file may define `def run()`); only source that the ordinary
+        // parser rejects is retried with the Hydro-native `run` grammar.
+        let (module, run_def_offsets) =
+            match rustpython_parser::parse_module_with_templates(&source, &display_name) {
+                Ok(module_source) => {
+                    let ast::Mod::Module(module) = module_source.module else {
+                        continue;
+                    };
+                    (module, HashSet::new())
+                }
+                Err(_) => {
+                    let Ok((module, _templates, syntax)) =
+                        crate::run_syntax::parse_hydro_module(&source, &display_name)
+                    else {
+                        continue;
+                    };
+                    (module, syntax.def_offsets)
+                }
+            };
         let mut info = FileInfo {
             rel: rel.clone(),
             display: display_name,
@@ -248,6 +260,7 @@ pub fn check_project(root: &Path) -> CheckedProject {
             functions: Vec::new(),
             classes: Vec::new(),
             imports: Vec::new(),
+            run_def_offsets,
         };
         walk_stmts(
             &module.body,
@@ -592,6 +605,9 @@ struct FileInfo {
     functions: Vec<PublicFunction>,
     classes: Vec<ModelClass>,
     imports: Vec<ImportRecord>,
+    /// `run name():` definitions are part of their construct and never count
+    /// as ordinary `def`s for placement.
+    run_def_offsets: HashSet<usize>,
 }
 
 struct PublicFunction {
@@ -626,15 +642,18 @@ fn walk_stmts(
     for statement in statements {
         match statement {
             ast::Stmt::FunctionDef(function) => {
-                check_function(
-                    &function.name,
-                    function.range,
-                    &function.body,
-                    function.decorator_list.as_slice(),
-                    file,
-                    context,
-                    diagnostics,
-                );
+                let offset = u32::from(function.range.start()) as usize;
+                if !file.run_def_offsets.contains(&offset) {
+                    check_function(
+                        &function.name,
+                        function.range,
+                        &function.body,
+                        function.decorator_list.as_slice(),
+                        file,
+                        context,
+                        diagnostics,
+                    );
+                }
                 let mut nested = WalkContext {
                     in_class: context.in_class,
                     in_function: true,
@@ -642,15 +661,18 @@ fn walk_stmts(
                 walk_stmts(&function.body, file, &mut nested, diagnostics);
             }
             ast::Stmt::AsyncFunctionDef(function) => {
-                check_function(
-                    &function.name,
-                    function.range,
-                    &function.body,
-                    function.decorator_list.as_slice(),
-                    file,
-                    context,
-                    diagnostics,
-                );
+                let offset = u32::from(function.range.start()) as usize;
+                if !file.run_def_offsets.contains(&offset) {
+                    check_function(
+                        &function.name,
+                        function.range,
+                        &function.body,
+                        function.decorator_list.as_slice(),
+                        file,
+                        context,
+                        diagnostics,
+                    );
+                }
                 let mut nested = WalkContext {
                     in_class: context.in_class,
                     in_function: true,
@@ -1219,7 +1241,7 @@ fn search_cycle(
     false
 }
 
-fn json_escape(value: &str) -> String {
+pub(crate) fn json_escape(value: &str) -> String {
     let mut out = String::new();
     for character in value.chars() {
         match character {

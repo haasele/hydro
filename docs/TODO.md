@@ -117,7 +117,7 @@ exceptions and native output. No full Python compatibility yet.
       user input.
 - [x] P1-12 Reject unsupported constructs cleanly (no silent miscompile).
 
-### Hydro Semantics (HS1/HS2 done, HS3 open)
+### Hydro Semantics (HS1/HS2/HS3 done)
 - [x] HS1-01 `SemanticsMode` (`PythonCompatible` default, `HydroNative`),
       `CompileOptions::semantics`, and default-pipeline equality coverage.
 - [x] HS1-02 Strict `hydro.toml` loader with project-root discovery, tests and
@@ -144,8 +144,17 @@ exceptions and native output. No full Python compatibility yet.
       with no IR/ABI change. Tests: `crates/hydro-frontend/tests/hydro_semantics.rs`,
       `crates/hydro-codegen/tests/hydro_semantics_modes.rs` and
       `crates/hydro-interp/tests/hydro_semantics.rs`.
-- [ ] HS3: runtime execution graph, source maps, Tea `--use-hydro-semantics`
-      flags and `tea init` wiring.
+- [x] HS3: runtime execution graph, source maps, graph tooling and Tea contract.
+      Delivered: opt-in `CompileOptions::graph` (compiled out when disabled),
+      `.hydro/graphs/execution.ndjson` start/end records with caller/callee
+      spans, depth and failure status from a `hydro-runtime` sink; the same
+      ordinary wrapper runs in interpreter/JIT/AOT; static
+      `.hydro/graphs/provenance.json` (shared call-site ids),
+      `provenance::annotate` on-demand `# SOURCE:` view, runtime Mermaid and
+      static/runtime linking with static node ids; documented Tea API/CLI
+      contract. Tests: `crates/hydro-frontend/tests/hydro_semantics_graph.rs`,
+      `crates/hydro-interp/tests/hydro_semantics_graph.rs`,
+      `crates/hydro-codegen/tests/hydro_semantics_graph.rs`.
 
 ### Runtime
 - [x] P1-13 Value representation (tagged i64) + heap objects (`Str`, `Float`, `Exception`).
