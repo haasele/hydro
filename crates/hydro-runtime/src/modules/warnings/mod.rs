@@ -589,7 +589,10 @@ fn raw_emit(
     // a program assignment to `warnings.showwarning` replaces it and receives
     // every subsequent warning instead of the recording list.
     if let Some(hook) = globals::attribute_override("warnings", "showwarning") {
-        let message = exc::exception_value(tag, &text, vec![text.to_string()]);
+        let message = warning_instance(category, tag, &text);
+        if exc::pending() {
+            return NONE;
+        }
         let filename_value = value::str_alloc(filename.to_string());
         let roots = heap::root_values(&[message, category, filename_value]);
         let args = [
@@ -634,6 +637,23 @@ fn raw_emit(
     }
 }
 
+/// Constructs the `Warning` instance passed to recording/showing hooks.
+///
+/// Built-in categories use the exception runtime's native constructor; a
+/// user subclass (`GetPassWarning`, `MyWarning`, ...) is instantiated through
+/// its own class so `type(warning)` and any custom `__init__` match CPython.
+fn warning_instance(category: i64, tag: u32, text: &str) -> i64 {
+    if category == exc::exception_class(tag) {
+        return exc::exception_value(tag, text, vec![text.to_string()]);
+    }
+    let argument = value::str_alloc(text.to_string());
+    let roots = heap::root_values(&[argument, category]);
+    let args = [argument];
+    let instance = crate::builtins::call(category, args.len(), args.as_ptr());
+    heap::release_roots(roots);
+    instance
+}
+
 /// Appends one `WarningMessage` to a recording list.
 ///
 /// The message attribute is the `Warning` instance (`category(text)`), the
@@ -652,7 +672,10 @@ fn record_warning(
 ) -> i64 {
     // The warning instance and the filename are fresh allocations; root the
     // parts while the class call binds and stores them.
-    let message = exc::exception_value(tag, text, vec![text.to_string()]);
+    let message = warning_instance(category, tag, text);
+    if exc::pending() {
+        return NONE;
+    }
     let filename_value = value::str_alloc(filename.to_string());
     let roots = heap::root_values(&[message, category, filename_value, source]);
     let warning = warning_message_new(

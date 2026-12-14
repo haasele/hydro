@@ -8631,9 +8631,12 @@ fn file_attr(obj: i64, attr: &str) -> i64 {
             | "seek"
             | "fileno"
             | "isatty"
+            | "readable"
+            | "writable"
+            | "seekable"
             | "__enter__"
             | "__exit__"
-    ) || (matches!(attr, "readall" | "readinto") && binary)
+    ) || (matches!(attr, "readall" | "readinto" | "read1") && binary)
     {
         return value::bound_method_new(obj, attr.to_string());
     }
@@ -17017,6 +17020,22 @@ fn file_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 }
             }
         }
+        "read1" => {
+            if let Some(err) = check_arity("file", method, args.len(), 0, 1) {
+                return err;
+            }
+            if !file.binary() {
+                return attribute_error(obj, method);
+            }
+            let limit = match file_count(method, args.first().copied()) {
+                Ok(limit) => limit,
+                Err(err) => return err,
+            };
+            match file.read1_bytes(limit) {
+                Ok(data) => value::bytes_new(data),
+                Err(error) => value::raise_file_error(error),
+            }
+        }
         "readall" => {
             if let Some(err) = check_arity("file", method, args.len(), 0, 0) {
                 return err;
@@ -17217,6 +17236,19 @@ fn file_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 Ok(tty) => value::bool_value(tty),
                 Err(error) => value::raise_file_error(error),
             }
+        }
+        "readable" | "writable" | "seekable" => {
+            if let Some(err) = check_arity("file", method, args.len(), 0, 0) {
+                return err;
+            }
+            if file.closed() {
+                return value::raise_file_error(value::FileError::Closed);
+            }
+            value::bool_value(match method {
+                "readable" => file.is_readable(),
+                "writable" => file.is_writable(),
+                _ => file.is_seekable(),
+            })
         }
         "seek" => {
             if let Some(err) = check_arity("file", method, args.len(), 1, 2) {
