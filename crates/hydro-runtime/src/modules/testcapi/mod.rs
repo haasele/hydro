@@ -126,12 +126,76 @@ fn pyobject_vectorcall(args: &[i64]) -> i64 {
     result
 }
 
+/// `_testcapi.err_formatunraisable(exc, format, *args)`: reports `exc`
+/// through `sys.unraisablehook` with a formatted context line.
+///
+/// This is `PyErr_FormatUnraisable`: the format supports `%` conversions for
+/// up to ten objects, the exception becomes the pending exception while the
+/// hook runs, and an empty/`None` format means "no context line".
+fn err_formatunraisable(args: &[i64]) -> i64 {
+    let exception = args.first().copied().unwrap_or(NONE);
+    let format = args.get(1).copied().unwrap_or(NONE);
+    let format_args = args.get(2..).unwrap_or(&[]);
+    let message = match unraisable_format(format, format_args) {
+        Some(message) => message,
+        None => return NONE,
+    };
+    if exception != NONE {
+        exc::restore_pending_value(exception);
+    }
+    exc::report_unraisable(exception, NONE, &message);
+    NONE
+}
+
+/// Renders the `format` operand of [`err_formatunraisable`].
+///
+/// `None` keeps CPython's "no message" spelling, a `str`/`bytes` template is
+/// filled from the variadic objects, and anything else is the same `TypeError`
+/// `PyArg_ParseTuple` raises.
+fn unraisable_format(format: i64, extra: &[i64]) -> Option<String> {
+    if format == NONE {
+        return Some(String::new());
+    }
+    let rhs = if extra.is_empty() {
+        NONE
+    } else {
+        value::tuple_new(extra.to_vec())
+    };
+    if let Some(template) = value::as_str(format) {
+        return match crate::core::format::percent_format(template, rhs) {
+            Ok(text) => Some(text),
+            Err(error) => {
+                exc::raise_with_message(error.tag, &error.message);
+                None
+            }
+        };
+    }
+    if let Some(template) = value::as_bytes(format) {
+        return match crate::core::format::bytes_percent_format(template, rhs) {
+            Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(error) => {
+                exc::raise_with_message(error.tag, &error.message);
+                None
+            }
+        };
+    }
+    exc::raise_with_message(
+        TYPE_ERROR,
+        &format!(
+            "err_formatunraisable(): argument 2 must be str, bytes or None, not {}",
+            value::type_name(format)
+        ),
+    );
+    None
+}
+
 /// Dispatches a native `_testcapi` function.
 fn testcapi_call(function: &str, args: &[i64]) -> i64 {
     match function {
         "config_get" => config_get(args),
         "awaitType.__init__" => await_type_init(args),
         "awaitType.__await__" => await_type_await(args),
+        "err_formatunraisable" => err_formatunraisable(args),
         "pyobject_vectorcall" => pyobject_vectorcall(args),
         "remove_mem_hooks" => NONE,
         "set_nomemory" => exc::raise_with_message(

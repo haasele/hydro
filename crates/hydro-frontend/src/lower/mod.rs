@@ -1326,8 +1326,26 @@ fn runtime_conditional_member(module: &str, name: &str) -> bool {
                 "ctypes",
                 "windll" | "oledll" | "WinDLL" | "WinError" | "pythonapi"
             )
+            // CPython's `ctypes` exposes the raw `memset`/`memmove` entry
+            // points and `_ctypes.call_function` when built with libffi;
+            // Hydro's memory-safe subset deliberately has no raw addresses.
+            // Resolve them at runtime so a module that only touches them in
+            // one branch still compiles (the read raises `AttributeError`
+            // instead of failing the whole unit).
+            | ("ctypes", "_memset_addr" | "_memmove_addr")
+            | ("_ctypes", "call_function")
+            // `_thread.start_joinable_thread` (3.13) joins through a handle;
+            // Hydro's thread module exposes the classic spawn API only.
+            | ("_thread", "start_joinable_thread")
+            // `multiprocessing.util` is a submodule published on the package
+            // by `import multiprocessing.util`; treat the dotted attribute as
+            // a runtime read when the loader did not link the child.
+            | ("multiprocessing", "util")
             | ("sysconfig", "customize_compiler")
             | ("os", "chflags" | "lchflags")
+            // `test_gc` reads the socket C-API capsule under `@cpython_only`;
+            // the runtime exposes no capsule, which the socket tests assert.
+            | ("_socket", "CAPI")
     )
 }
 
@@ -3380,6 +3398,136 @@ fn calls_unittest_main(body: &[ast::Stmt]) -> bool {
     calls_module_function(body, "unittest", "main")
 }
 
+/// Whether the module's `if __name__ == "__main__":` block dispatches on
+/// `sys.argv`.
+///
+/// Such a module is a command-line script (CPython's `Lib/test/audit-tests.py`
+/// is the motivating case): its `test*` functions are invoked explicitly with
+/// arguments, so they are ordinary callables and their parameters are not
+/// pytest fixtures. Only the block's executable statements are inspected;
+/// nested function/class bodies do not run at module scope.
+pub(crate) fn dispatches_from_sys_argv(body: &[ast::Stmt]) -> bool {
+    if calls_unittest_main(body) {
+        // A unittest module may inspect `sys.argv` for its own options and
+        // still drive every test through `unittest.main()`; it is not a
+        // one-branch command-line script.
+        return false;
+    }
+    fn expr_reads(expr: &ast::Expr) -> bool {
+        match expr {
+            ast::Expr::Attribute(attribute) => {
+                (attribute.attr.as_str() == "argv"
+                    && matches!(
+                        &*attribute.value,
+                        ast::Expr::Name(name) if name.id.as_str() == "sys"
+                    ))
+                    || expr_reads(&attribute.value)
+            }
+            ast::Expr::Subscript(subscript) => {
+                expr_reads(&subscript.value) || expr_reads(&subscript.slice)
+            }
+            ast::Expr::Call(call) => {
+                expr_reads(&call.func)
+                    || call.args.iter().any(expr_reads)
+                    || call.keywords.iter().any(|key| expr_reads(&key.value))
+            }
+            ast::Expr::BoolOp(bool_op) => bool_op.values.iter().any(expr_reads),
+            ast::Expr::NamedExpr(named) => expr_reads(&named.value),
+            ast::Expr::BinOp(bin) => expr_reads(&bin.left) || expr_reads(&bin.right),
+            ast::Expr::UnaryOp(unary) => expr_reads(&unary.operand),
+            ast::Expr::IfExp(if_exp) => {
+                expr_reads(&if_exp.test) || expr_reads(&if_exp.body) || expr_reads(&if_exp.orelse)
+            }
+            ast::Expr::Compare(compare) => {
+                expr_reads(&compare.left) || compare.comparators.iter().any(expr_reads)
+            }
+            ast::Expr::Starred(starred) => expr_reads(&starred.value),
+            ast::Expr::List(list) => list.elts.iter().any(expr_reads),
+            ast::Expr::Tuple(tuple) => tuple.elts.iter().any(expr_reads),
+            ast::Expr::Set(set) => set.elts.iter().any(expr_reads),
+            ast::Expr::Dict(dict) => {
+                dict.keys.iter().flatten().any(expr_reads) || dict.values.iter().any(expr_reads)
+            }
+            ast::Expr::Await(await_expr) => expr_reads(&await_expr.value),
+            ast::Expr::Yield(yield_expr) => yield_expr.value.as_deref().is_some_and(expr_reads),
+            ast::Expr::YieldFrom(yield_from) => expr_reads(&yield_from.value),
+            ast::Expr::JoinedStr(joined) => joined.values.iter().any(expr_reads),
+            ast::Expr::FormattedValue(value) => {
+                expr_reads(&value.value) || value.format_spec.as_deref().is_some_and(expr_reads)
+            }
+            ast::Expr::Slice(slice) => {
+                slice.lower.as_deref().is_some_and(expr_reads)
+                    || slice.upper.as_deref().is_some_and(expr_reads)
+                    || slice.step.as_deref().is_some_and(expr_reads)
+            }
+            _ => false,
+        }
+    }
+
+    fn stmt_reads(stmt: &ast::Stmt) -> bool {
+        match stmt {
+            ast::Stmt::Expr(stmt) => expr_reads(&stmt.value),
+            ast::Stmt::Assign(stmt) => expr_reads(&stmt.value),
+            ast::Stmt::AnnAssign(stmt) => stmt.value.as_deref().is_some_and(expr_reads),
+            ast::Stmt::AugAssign(stmt) => expr_reads(&stmt.value),
+            ast::Stmt::Return(stmt) => stmt.value.as_deref().is_some_and(expr_reads),
+            ast::Stmt::Raise(stmt) => {
+                stmt.exc.as_deref().is_some_and(expr_reads)
+                    || stmt.cause.as_deref().is_some_and(expr_reads)
+            }
+            ast::Stmt::Assert(stmt) => {
+                expr_reads(&stmt.test) || stmt.msg.as_deref().is_some_and(expr_reads)
+            }
+            ast::Stmt::Delete(stmt) => stmt.targets.iter().any(expr_reads),
+            ast::Stmt::If(stmt) => {
+                expr_reads(&stmt.test)
+                    || stmt.body.iter().any(stmt_reads)
+                    || stmt.orelse.iter().any(stmt_reads)
+            }
+            ast::Stmt::For(stmt) => {
+                expr_reads(&stmt.iter)
+                    || stmt.body.iter().any(stmt_reads)
+                    || stmt.orelse.iter().any(stmt_reads)
+            }
+            ast::Stmt::AsyncFor(stmt) => {
+                expr_reads(&stmt.iter)
+                    || stmt.body.iter().any(stmt_reads)
+                    || stmt.orelse.iter().any(stmt_reads)
+            }
+            ast::Stmt::While(stmt) => {
+                expr_reads(&stmt.test)
+                    || stmt.body.iter().any(stmt_reads)
+                    || stmt.orelse.iter().any(stmt_reads)
+            }
+            ast::Stmt::With(stmt) => {
+                stmt.items.iter().any(|item| expr_reads(&item.context_expr))
+                    || stmt.body.iter().any(stmt_reads)
+            }
+            ast::Stmt::AsyncWith(stmt) => {
+                stmt.items.iter().any(|item| expr_reads(&item.context_expr))
+                    || stmt.body.iter().any(stmt_reads)
+            }
+            ast::Stmt::Try(stmt) => {
+                stmt.body.iter().any(stmt_reads)
+                    || stmt.handlers.iter().any(|handler| {
+                        let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                        handler.body.iter().any(stmt_reads)
+                    })
+                    || stmt.orelse.iter().any(stmt_reads)
+                    || stmt.finalbody.iter().any(stmt_reads)
+            }
+            _ => false,
+        }
+    }
+
+    body.iter().any(|stmt| {
+        let ast::Stmt::If(node) = stmt else {
+            return false;
+        };
+        static_if_branch(&node.test, "__main__") == Some(true) && node.body.iter().any(stmt_reads)
+    })
+}
+
 /// Whether the unit exposes doctest/unittest metadata that test tooling reads
 /// from the module object.
 ///
@@ -4942,8 +5090,9 @@ impl<'a> Lowerer<'a> {
         // A module that ends in `unittest.main()` is driven by unittest, not
         // pytest: free `test*` helpers such as `test_factory(a, b)` are
         // ordinary callables, not fixture-taking tests. Pytest itself never
-        // collects a module's `unittest.main()` entrypoint this way.
-        if calls_unittest_main(body) {
+        // collects a module's `unittest.main()` entrypoint this way. A script
+        // that dispatches on `sys.argv` is likewise not a pytest module.
+        if calls_unittest_main(body) || dispatches_from_sys_argv(body) {
             return;
         }
         let mut fixtures: HashMap<String, (FunctionId, &'static str)> = HashMap::new();
@@ -7121,7 +7270,12 @@ impl<'a> Lowerer<'a> {
                 // failure. A conditional module-level import behaves the same
                 // way when the loader recorded it as deferred.
                 if self.may_defer_at(imported, nested) {
-                    self.record_deferred(binding, module, None, scope == ImportScope::Module);
+                    self.record_deferred(
+                        binding,
+                        module,
+                        None,
+                        scope == ImportScope::Module || self.collecting_optional_body,
+                    );
                     return;
                 }
                 self.error_incompatible_extension(alias.range, &path, &reason);
@@ -7160,7 +7314,12 @@ impl<'a> Lowerer<'a> {
         if self.may_defer_at(imported, nested) {
             // The loader did not execute the import, so the module is not
             // linked: bind the alias to the runtime error stub.
-            self.record_deferred(binding, module, None, scope == ImportScope::Module);
+            self.record_deferred(
+                binding,
+                module,
+                None,
+                scope == ImportScope::Module || self.collecting_optional_body,
+            );
             return;
         }
         self.error_unsupported_module(alias.range, imported);
@@ -12660,7 +12819,11 @@ impl<'a> Lowerer<'a> {
         let mut body = Vec::new();
         for alias in &s.names {
             let binding = import_binding(alias);
-            if !fs.is_global(&binding) && fs.lookup(&binding).is_none() {
+            let eager_deferred = self
+                .deferred_imports
+                .get(&binding)
+                .is_some_and(|deferred| deferred.eager);
+            if !fs.is_global(&binding) && fs.lookup(&binding).is_none() && !eager_deferred {
                 continue;
             }
             let value = if let Some(module) = self.user_module_aliases.get(&binding).cloned() {
@@ -25060,17 +25223,6 @@ impl<'a> Lowerer<'a> {
             );
         }
         if let Some(vararg) = &l.args.vararg {
-            // The entry-unit checks reject a lambda `*args` parameter: a
-            // lambda has no source signature to type its vararg element, and a
-            // user program that relies on one is outside the typed surface.
-            // Imported stdlib/ecosystem modules keep the runtime support.
-            if self.strict_checks {
-                self.error_at_code(
-                    vararg.range,
-                    codes::UNSUPPORTED,
-                    "lambda does not support a vararg (*args) parameter",
-                );
-            }
             // Omitted `*args` binds an empty tuple, exactly like a `def`.
             self.add_param(
                 vararg,

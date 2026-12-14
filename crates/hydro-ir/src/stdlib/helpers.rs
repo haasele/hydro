@@ -221,7 +221,7 @@ pub(crate) static OPERATOR_FUNCTIONS: [FunctionSpec; 106] = [
     f("__xor__", 2, 2, Type::Any),
 ];
 
-pub(crate) static IO_FUNCTIONS: [FunctionSpec; 18] = [
+pub(crate) static IO_FUNCTIONS: [FunctionSpec; 19] = [
     // `open(file, mode='r', buffering=-1, encoding=None, errors=None,
     // newline=None, closefd=True, opener=None)`: every CPython parameter is
     // declared in signature order so keyword calls bind to the right slot.
@@ -261,6 +261,14 @@ pub(crate) static IO_FUNCTIONS: [FunctionSpec; 18] = [
     // Read/write buffered stream over a seekable binary raw stream; the
     // runtime maps it to the same read/write file view.
     kw("BufferedRandom", 1, 2, Type::Any, &["raw", "buffer_size"]),
+    // Buffered read/write pair over independent reader and writer streams.
+    kw(
+        "BufferedRWPair",
+        2,
+        3,
+        Type::Any,
+        &["reader", "writer", "buffer_size"],
+    ),
     // `TextIOWrapper(buffer, encoding=None, errors=None, newline=None,
     // line_buffering=False, write_through=False)`: declared as a function so
     // calls lower as module calls; the runtime value is the cached class.
@@ -838,7 +846,7 @@ pub(crate) static CTYPES_FUNCTIONS: [FunctionSpec; 52] = [
     f("_com_error_details", 1, 1, Type::Any),
 ];
 
-pub(crate) static CTYPES_CONSTANTS: [ConstantSpec; 57] = [
+pub(crate) static CTYPES_CONSTANTS: [ConstantSpec; 58] = [
     c("_CData", Type::Any),
     c("_SimpleCData", Type::Any),
     c("_Pointer", Type::Any),
@@ -885,6 +893,8 @@ pub(crate) static CTYPES_CONSTANTS: [ConstantSpec; 57] = [
     c("c_double", Type::Any),
     c("c_longdouble", Type::Any),
     c("c_void_p", Type::Any),
+    // `ctypes.c_voidp` is CPython's spelling alias of `c_void_p`.
+    c("c_voidp", Type::Any),
     c("c_char_p", Type::Any),
     c("c_wchar_p", Type::Any),
     c("cdll", Type::Any),

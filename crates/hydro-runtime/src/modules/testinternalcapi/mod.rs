@@ -2161,6 +2161,9 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             *guard = None;
             NONE
         }
+        "get_long_lived_total" | "get_tracked_heap_size" => {
+            num(crate::heap::objects() as i64)
+        }
         "get_tlbc" | "get_tlbc_id" => exc::raise_with_message(
             NOT_IMPLEMENTED_ERROR,
             "this runtime does not execute CPython bytecode, so it has no thread-local bytecode",

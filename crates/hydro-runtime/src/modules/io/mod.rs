@@ -44,6 +44,9 @@ fn io_call(function: &str, args: &[i64]) -> i64 {
     if let Some(method) = function.strip_prefix("BufferedRandom.") {
         return buffered_random_method(method, args);
     }
+    if let Some(method) = function.strip_prefix("BufferedRWPair.") {
+        return buffered_rw_pair_method(method, args);
+    }
     if let Some(method) = function.strip_prefix("TextIOWrapper.") {
         return text_io_wrapper_method(method, args);
     }
@@ -63,6 +66,7 @@ fn io_call(function: &str, args: &[i64]) -> i64 {
         "BufferedReader" => buffered_reader_new(args),
         "BufferedWriter" => buffered_writer_new(args),
         "BufferedRandom" => buffered_random_new(args),
+        "BufferedRWPair" => buffered_rw_pair_new(args),
         "text_encoding" => io_text_encoding(args),
         "open_code" => io_open_code(args),
         "IOBase.__enter__" => io_base_enter(args),
@@ -114,6 +118,8 @@ pub(crate) fn io_instantiate(
         ("BufferedWriter", &["raw", "buffer_size"])
     } else if class == io_file_class(value::FileClass::BufferedRandom) {
         ("BufferedRandom", &["raw", "buffer_size"])
+    } else if class == buffered_rw_pair_class() {
+        ("BufferedRWPair", &["reader", "writer", "buffer_size"])
     } else if class == string_io_class() {
         ("StringIO", &["initial_value", "newline"])
     } else if class == bytes_io_class() {
@@ -173,6 +179,7 @@ fn io_all_list() -> i64 {
         "BufferedWriter",
         "BufferedReader",
         "BufferedRandom",
+        "BufferedRWPair",
         "FileIO",
         "IncrementalNewlineDecoder",
         "IOBase",
@@ -2462,6 +2469,224 @@ fn buffered_random_close(instance: i64) -> i64 {
     NONE
 }
 
+/// Cached `io.BufferedRWPair` class.
+///
+/// A read/write pair keeps a separate reader and writer stream. Unlike
+/// `BufferedRandom`, it has no shared seek position and is never seekable.
+/// The native methods delegate to the two raw objects, preserving the exact
+/// semantics of user-defined `RawIOBase` subclasses (the official tests use
+/// them heavily).
+fn buffered_rw_pair_class() -> i64 {
+    let native = |name: &'static str, arity: usize| value::native_function_new("io", name, arity);
+    in_memory_class(
+        "BufferedRWPair",
+        io_base_class("BufferedIOBase"),
+        vec![
+            ("__init__".to_string(), native("BufferedRWPair.__init__", 4)),
+            ("read".to_string(), native("BufferedRWPair.read", 2)),
+            ("read1".to_string(), native("BufferedRWPair.read1", 2)),
+            ("readinto".to_string(), native("BufferedRWPair.readinto", 2)),
+            ("readinto1".to_string(), native("BufferedRWPair.readinto1", 2)),
+            (
+                "readline".to_string(),
+                native("BufferedRWPair.readline", 2),
+            ),
+            (
+                "readlines".to_string(),
+                native("BufferedRWPair.readlines", 2),
+            ),
+            ("peek".to_string(), native("BufferedRWPair.peek", 2)),
+            ("write".to_string(), native("BufferedRWPair.write", 2)),
+            (
+                "writelines".to_string(),
+                native("BufferedRWPair.writelines", 2),
+            ),
+            ("flush".to_string(), native("BufferedRWPair.flush", 1)),
+            ("close".to_string(), native("BufferedRWPair.close", 1)),
+            (
+                "readable".to_string(),
+                native("BufferedRWPair.readable", 1),
+            ),
+            (
+                "writable".to_string(),
+                native("BufferedRWPair.writable", 1),
+            ),
+            (
+                "seekable".to_string(),
+                native("BufferedRWPair.seekable", 1),
+            ),
+            ("detach".to_string(), native("BufferedRWPair.detach", 1)),
+            (
+                "__enter__".to_string(),
+                native("BufferedRWPair.__enter__", 1),
+            ),
+            (
+                "__exit__".to_string(),
+                native("BufferedRWPair.__exit__", 4),
+            ),
+        ],
+    )
+}
+
+/// Calls `obj.name(*args)`, reporting a pending exception to the caller.
+fn call_stream_method(obj: i64, name: &str, args: &[i64]) -> i64 {
+    crate::core::methods::call(
+        obj,
+        name.as_ptr(),
+        name.len(),
+        args.len(),
+        args.as_ptr(),
+    )
+}
+
+/// `io.BufferedRWPair(reader, writer, buffer_size=DEFAULT_BUFFER_SIZE)`.
+fn buffered_rw_pair_new(args: &[i64]) -> i64 {
+    let instance = value::instance_new(buffered_rw_pair_class());
+    let roots = heap::root_values(&[instance]);
+    let result = buffered_rw_pair_init(instance, args);
+    heap::release_roots(roots);
+    if exc::pending() {
+        return result;
+    }
+    instance
+}
+
+/// The shared constructor body for `BufferedRWPair(...)` and its `__init__`.
+fn buffered_rw_pair_init(instance: i64, args: &[i64]) -> i64 {
+    let (Some(&reader), Some(&writer)) = (args.first(), args.get(1)) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "BufferedRWPair() missing required arguments 'reader' and 'writer'",
+        );
+    };
+    // CPython probes the two halves through `readable()`/`writable()`; a raw
+    // object that reports otherwise is rejected with OSError.
+    let readable = call_stream_method(reader, "readable", &[]);
+    if exc::pending() {
+        return readable;
+    }
+    if !value::truthy(readable) {
+        return exc::raise_with_message(OS_ERROR, "underlying stream is not readable");
+    }
+    let writable = call_stream_method(writer, "writable", &[]);
+    if exc::pending() {
+        return writable;
+    }
+    if !value::truthy(writable) {
+        return exc::raise_with_message(OS_ERROR, "underlying stream is not writable");
+    }
+    io_store(instance, "reader", reader);
+    io_store(instance, "writer", writer);
+    io_store(instance, IO_CLOSED, FALSE);
+    NONE
+}
+
+/// Closes both halves, matching CPython's ordered close semantics.
+fn buffered_rw_pair_close(instance: i64) -> i64 {
+    if value::instance_attr(instance, IO_CLOSED) == Some(TRUE) {
+        return NONE;
+    }
+    let reader = value::instance_attr(instance, "reader").unwrap_or(NONE);
+    let writer = value::instance_attr(instance, "writer").unwrap_or(NONE);
+    let mut reader_error = NONE;
+    if reader != NONE {
+        call_stream_method(reader, "close", &[]);
+        if exc::pending() {
+            reader_error = exc::take_pending_value();
+        }
+    }
+    if writer != NONE {
+        call_stream_method(writer, "close", &[]);
+        if exc::pending() {
+            let writer_error = exc::take_pending_value();
+            // A writer failure leaves the pair open, but the reader still
+            // closed; report the writer error (the first one observed).
+            exc::restore_pending_value(writer_error);
+            return NONE;
+        }
+    }
+    io_store(instance, IO_CLOSED, TRUE);
+    if reader_error != NONE {
+        exc::restore_pending_value(reader_error);
+        return NONE;
+    }
+    NONE
+}
+
+/// Dispatches `io.BufferedRWPair.<method>`; the receiver is `args[0]`.
+fn buffered_rw_pair_method(method: &str, args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("BufferedRWPair.{method}() missing self"),
+        );
+    };
+    if method == "__init__" {
+        return buffered_rw_pair_init(instance, args.get(1..).unwrap_or_default());
+    }
+    if method == "close" {
+        return buffered_rw_pair_close(instance);
+    }
+    if method == "__enter__" {
+        return io_open_check(instance).unwrap_or(instance);
+    }
+    if method == "__exit__" {
+        buffered_rw_pair_close(instance);
+        return FALSE;
+    }
+    if method == "seekable" {
+        return FALSE;
+    }
+    if method == "readable" || method == "writable" {
+        if value::instance_attr(instance, "reader").is_none() {
+            return exc::raise_with_message(VALUE_ERROR, "I/O operation on uninitialized object");
+        }
+        return TRUE;
+    }
+    if method == "detach" {
+        return exc::raise_with_message(
+            VALUE_ERROR,
+            "detach() not supported by BufferedRWPair",
+        );
+    }
+    if let Some(error) = io_open_check(instance) {
+        return error;
+    }
+    let Some(reader) = value::instance_attr(instance, "reader") else {
+        return exc::raise_with_message(VALUE_ERROR, "I/O operation on uninitialized object");
+    };
+    let mut call_args: Vec<i64> = Vec::new();
+    if let Some(argument) = args.get(1).copied() {
+        if argument != NONE {
+            call_args.push(argument);
+        }
+    }
+    match method {
+        "read" | "read1" | "readline" | "readlines" | "peek" | "readinto" | "readinto1" => {
+            call_stream_method(reader, method, &call_args)
+        }
+        "write" | "writelines" => {
+            let Some(writer) = value::instance_attr(instance, "writer") else {
+                return exc::raise_with_message(
+                    VALUE_ERROR,
+                    "I/O operation on uninitialized object",
+                );
+            };
+            call_stream_method(writer, method, &call_args)
+        }
+        "flush" => {
+            let Some(writer) = value::instance_attr(instance, "writer") else {
+                return exc::raise_with_message(
+                    VALUE_ERROR,
+                    "I/O operation on uninitialized object",
+                );
+            };
+            call_stream_method(writer, method, &[])
+        }
+        _ => missing_attribute("io", &format!("BufferedRWPair.{method}")),
+    }
+}
+
 /// Dispatches `io.BufferedRandom.<method>`; the receiver is `args[0]`.
 fn buffered_random_method(method: &str, args: &[i64]) -> i64 {
     let Some(&instance) = args.first() else {
@@ -3796,6 +4021,7 @@ fn io_getattr(module: &str, name: &str) -> Option<i64> {
             "BufferedReader" => return Some(io_file_class(value::FileClass::BufferedReader)),
             "BufferedWriter" => return Some(io_file_class(value::FileClass::BufferedWriter)),
             "BufferedRandom" => return Some(io_file_class(value::FileClass::BufferedRandom)),
+            "BufferedRWPair" => return Some(buffered_rw_pair_class()),
             // `Lib/io.py`'s simple blocking-I/O ABCs; pure Python, so `_io`
             // does not expose them.
             "Reader" if module == "io" => return Some(io_protocol_class("Reader")),
@@ -3824,6 +4050,7 @@ fn io_constant(module: &str, name: &str) -> Option<i64> {
     match name {
         "DEFAULT_BUFFER_SIZE" => Some(encode_int(8192)),
         "UnsupportedOperation" => Some(io_unsupported_operation_class()),
+        "BlockingIOError" => Some(exc::exception_class(exc::BLOCKING_IO_ERROR)),
         "__all__" => Some(io_all_list()),
         _ => None,
     }

@@ -887,13 +887,8 @@ fn contains(left: i64, right: i64, negate: bool) -> i64 {
             metaclass != value::NONE && value::class_lookup(metaclass, "__contains__").is_some();
         if has_contains {
             let argument = [left];
-            let result = crate::core::methods::call(
-                right,
-                b"__contains__".as_ptr(),
-                12,
-                1,
-                argument.as_ptr(),
-            );
+            let result =
+                crate::core::methods::metaclass_slot_call(right, "__contains__", &argument);
             if exc::pending() {
                 return result;
             }

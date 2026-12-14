@@ -29,6 +29,10 @@ pub static _TESTINTERNALCAPI: ModuleSpec = ModuleSpec {
         f("write_perf_map_entry", 3, 3, Type::Int),
         f("perf_map_state_teardown", 0, 0, Type::None),
         f("get_tlbc", 1, 1, Type::Any),
+        // Live-object counts the GC tests use to observe allocation and
+        // collection of tracked objects.
+        f("get_long_lived_total", 0, 0, Type::Int),
+        f("get_tracked_heap_size", 0, 0, Type::Int),
         f("get_tlbc_id", 1, 1, Type::Any),
         f("get_stack_pointer", 0, 0, Type::Int),
         f("get_stack_margin", 0, 0, Type::Int),

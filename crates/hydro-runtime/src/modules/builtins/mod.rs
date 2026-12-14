@@ -298,6 +298,24 @@ pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) 
         }
         return core_builtins::map_many_strict(args[0], &args[1..], strict);
     }
+    // `zip(*iterables, strict=...)`: same keyword-only flag as `map`.
+    if function == "zip" {
+        let mut strict = false;
+        let mut seen = false;
+        for (name, item) in keywords {
+            if name != "strict" {
+                return type_error(&format!(
+                    "zip() got an unexpected keyword argument '{name}'"
+                ));
+            }
+            if seen {
+                return type_error("zip() got multiple values for keyword argument 'strict'");
+            }
+            strict = value::truthy(*item);
+            seen = true;
+        }
+        return core_builtins::zip_strict(args.len(), args.as_ptr(), strict);
+    }
     if function == "dict" {
         if args.len() > 1 {
             return type_error(&format!(

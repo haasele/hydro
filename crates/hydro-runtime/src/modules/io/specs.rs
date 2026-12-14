@@ -922,6 +922,205 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
             dynamic_keywords: false,
         },
     ),
+    // BufferedRWPair: methods delegate to the wrapped reader/writer.
+    (
+        "BufferedRWPair.__init__",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.__init__",
+            min_args: 3,
+            max_args: 4,
+            ret: hydro_ir::Type::None,
+            params: &["self", "reader", "writer", "buffer_size"],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRWPair.read",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.read",
+            min_args: 1,
+            max_args: 2,
+            ret: hydro_ir::Type::Bytes,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRWPair.read1",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.read1",
+            min_args: 1,
+            max_args: 2,
+            ret: hydro_ir::Type::Bytes,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRWPair.readinto",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.readinto",
+            min_args: 2,
+            max_args: 2,
+            ret: hydro_ir::Type::Int,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRWPair.readinto1",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.readinto1",
+            min_args: 2,
+            max_args: 2,
+            ret: hydro_ir::Type::Int,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRWPair.readline",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.readline",
+            min_args: 1,
+            max_args: 2,
+            ret: hydro_ir::Type::Bytes,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRWPair.readlines",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.readlines",
+            min_args: 1,
+            max_args: 2,
+            ret: hydro_ir::Type::List,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRWPair.peek",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.peek",
+            min_args: 1,
+            max_args: 2,
+            ret: hydro_ir::Type::Bytes,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRWPair.write",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.write",
+            min_args: 2,
+            max_args: 2,
+            ret: hydro_ir::Type::Int,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRWPair.writelines",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.writelines",
+            min_args: 2,
+            max_args: 2,
+            ret: hydro_ir::Type::None,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRWPair.flush",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.flush",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::None,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRWPair.close",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.close",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::None,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRWPair.readable",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.readable",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Bool,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRWPair.writable",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.writable",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Bool,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRWPair.seekable",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.seekable",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Bool,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRWPair.detach",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.detach",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRWPair.__enter__",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.__enter__",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BufferedRWPair.__exit__",
+        stdlib::FunctionSpec {
+            name: "BufferedRWPair.__exit__",
+            min_args: 4,
+            max_args: 4,
+            ret: hydro_ir::Type::Bool,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
 ];
 
 /// Resolves a supplemental entry by its module-prefixed suffix.

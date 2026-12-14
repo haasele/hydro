@@ -1265,6 +1265,23 @@ fn sys_audit(args: &[i64]) -> i64 {
     NONE
 }
 
+/// Runs the process-wide audit hooks for a native runtime event.
+///
+/// The runtime raises audit events CPython emits from C (for example
+/// ``sys.unraisablehook``) without going through a Python ``sys.audit``
+/// attribute lookup. Keeping the event dispatch here means the hook list and
+/// its error behaviour stay identical to [`sys_audit`].
+pub(crate) fn audit_event(event: &str, args: &[i64]) -> i64 {
+    let event_value = value::str_alloc(event.to_string());
+    let mut arguments = Vec::with_capacity(args.len() + 1);
+    arguments.push(event_value);
+    arguments.extend_from_slice(args);
+    let roots = crate::heap::root_values(&arguments);
+    let result = sys_audit(&arguments);
+    crate::heap::release_roots(roots);
+    result
+}
+
 /// `sys.flags`: a cached namespace carrying every CPython 3.14 flag field.
 ///
 /// Hydro has no interpreter command line, so every flag keeps its default;

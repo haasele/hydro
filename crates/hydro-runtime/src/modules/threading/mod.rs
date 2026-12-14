@@ -66,6 +66,8 @@ fn threading_call(function: &str, args: &[i64]) -> i64 {
         "_timer_cancel" => timer_cancel(args),
         "Lock" => value::lock_new(),
         "RLock" => value::lock_new_reentrant(),
+        "_PyRLock" => value::lock_new_reentrant(),
+        "_CRLock" => value::lock_new_reentrant(),
         "Event" | "Condition" => value::event_new(),
         // `Semaphore`/`BoundedSemaphore` are class values (see
         // `semaphore_class`), so a module call constructs through the class

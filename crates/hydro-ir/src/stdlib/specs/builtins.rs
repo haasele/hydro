@@ -58,7 +58,10 @@ pub static BUILTINS: ModuleSpec = ModuleSpec {
         // `enumerate(iterable, start=0)`: the starting count may be passed by
         // name.
         kw("enumerate", 1, 2, Type::Any, &["iterable", "start"]),
-        f("zip", 0, usize::MAX, Type::Any),
+        // `zip(*iterables, strict=False)`: the keyword-only `strict` flag is
+        // kept for the runtime keyword dispatcher; every other keyword is
+        // rejected there.
+        kw_dynamic("zip", 0, usize::MAX, Type::Any, &[]),
         // `map(function, iterable, *iterables, strict=False)`: CPython 3.14
         // added the keyword-only `strict` flag. The name is preserved for the
         // runtime keyword dispatcher; every other keyword is rejected there.

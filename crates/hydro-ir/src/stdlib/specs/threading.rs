@@ -40,6 +40,11 @@ pub static THREADING: ModuleSpec = ModuleSpec {
         f("_timer_cancel", 1, 1, Type::None),
         f("Lock", 0, 0, Type::Any),
         f("RLock", 0, 0, Type::Any),
+        // The pure-Python reentrant lock class CPython exposes as
+        // `threading._PyRLock` (the fallback when `_thread.RLock` is absent).
+        f("_PyRLock", 0, 0, Type::Any),
+        // The C reentrant lock class exposed as `threading._CRLock`.
+        f("_CRLock", 0, 0, Type::Any),
         f("Event", 0, 0, Type::Any),
         // `Semaphore(value=1)`/`BoundedSemaphore(value=1)`: the value is the
         // cached class, while module calls lower here and construct through
