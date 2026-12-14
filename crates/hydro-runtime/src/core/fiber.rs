@@ -1626,15 +1626,21 @@ pub(crate) fn has_protocol_attr(value: i64, attr: &str) -> bool {
     let Some(fiber) = value::as_fiber(value) else {
         return false;
     };
+    // `copy`/`pickle` probe `__reduce_ex__`; CPython's fiber types expose it so
+    // the probe raises `TypeError` instead of falling through to a copy error.
+    let reduces = matches!(attr, "__reduce__" | "__reduce_ex__");
     match fiber.kind {
         FiberKind::Generator => {
-            matches!(attr, "send" | "throw" | "close" | "__next__" | "__iter__")
+            reduces || matches!(attr, "send" | "throw" | "close" | "__next__" | "__iter__")
         }
-        FiberKind::Coroutine => matches!(attr, "send" | "throw" | "close"),
-        FiberKind::AsyncGenerator => matches!(
-            attr,
-            "asend" | "athrow" | "aclose" | "__anext__" | "__aiter__"
-        ),
+        FiberKind::Coroutine => reduces || matches!(attr, "send" | "throw" | "close"),
+        FiberKind::AsyncGenerator => {
+            reduces
+                || matches!(
+                    attr,
+                    "asend" | "athrow" | "aclose" | "__anext__" | "__aiter__"
+                )
+        }
     }
 }
 

@@ -49,6 +49,10 @@ pub static HASHLIB: ModuleSpec = ModuleSpec {
         kw("file_digest", 2, 2, Type::Any, &["fileobj", "digest"]),
         f("get_fips_mode", 0, 0, Type::Int),
         f("_is_fips_mode", 0, 0, Type::Bool),
+        // CPython's pure-Python `hashlib` implementation re-exports these
+        // helpers; tests call them to build constructors by name.
+        f("__get_builtin_constructor", 1, 1, Type::Any),
+        f("__get_openssl_constructor", 1, 1, Type::Any),
         kw("uuid1", 0, 2, Type::Bytes, &["node", "clock_seq"]),
         f("uuid4", 0, 0, Type::Bytes),
         kw("uuid5", 2, 2, Type::Bytes, &["namespace", "name"]),

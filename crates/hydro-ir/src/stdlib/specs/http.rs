@@ -34,9 +34,10 @@ pub static HTTP: ModuleSpec = ModuleSpec {
         // `http.cookiejar` is the CPython pure-Python module linked as source
         // through the same native-package hook as `http.cookies`.
         c("cookiejar", Type::Any),
-        // `http.server` is deliberately absent: CPython's `http` package does
-        // not import the submodule, so `hasattr(http, "server")` is false until
-        // `import http.server`.
+        // `from http import server` imports the submodule on demand. The
+        // native runtime only binds the loaded module value, so the constant
+        // does not fabricate an attribute before the submodule is imported.
+        c("server", Type::Any),
     ],
 };
 

@@ -33,6 +33,8 @@
 
 use std::collections::VecDeque;
 
+use std::sync::Arc;
+
 use regex::{bytes as regex_bytes, Regex, RegexBuilder};
 
 use super::ModuleDef;
@@ -190,14 +192,18 @@ fn all_names() -> i64 {
 /// is always safe; the sentinel `Some((usize::MAX, usize::MAX))` appended to
 /// `groups` marks the bytes domain.
 pub(crate) struct MatchState {
-    pub(crate) pattern: String,
-    pub(crate) text: String,
+    pub(crate) pattern: Arc<str>,
+    /// The searched subject. Shared between every match produced from the same
+    /// subject (`re.finditer`/callable `re.sub`); CPython's `Match.string`
+    /// also references one subject object instead of copying it per match.
+    pub(crate) text: Arc<str>,
     pub(crate) groups: Vec<Option<(usize, usize)>>,
     /// Capture names indexed by group number, exactly as
     /// `Regex::capture_names()` reports them: entry 0 is the whole match and
     /// always `None`, unnamed groups are `None`. The name itself is always a
-    /// `str`, including for a bytes match.
-    pub(crate) names: Vec<Option<String>>,
+    /// `str`, including for a bytes match. Shared across matches from one
+    /// pattern.
+    pub(crate) names: Arc<[Option<String>]>,
 }
 
 /// Sentinel appended to `MatchState::groups` for a bytes match.
@@ -559,24 +565,83 @@ fn compile_source(source: &str, flags: i64) -> Result<Regex, i64> {
     normalized = rewrite_possessive_quantifiers(&rewrite_inline_ascii_flags(
         &rewrite_atomic_groups(&normalized),
     ));
-    let build = |pattern: &str| {
+    let ascii_casefold = flags & ASCII != 0 && flags & IGNORECASE != 0;
+    let ascii_pattern = ascii_casefold.then(|| format!("(?i-u){}", unicode_dots(&normalized)));
+    let build = |pattern: &str, case_insensitive: bool| {
         RegexBuilder::new(pattern)
-            .case_insensitive(flags & IGNORECASE != 0)
+            .case_insensitive(case_insensitive)
             .multi_line(flags & MULTILINE != 0)
             .dot_matches_new_line(flags & DOTALL != 0)
             .ignore_whitespace(flags & VERBOSE != 0)
             .build()
     };
-    match build(&normalized) {
+    let build_checked = |pattern: &str, case_insensitive: bool| match build(pattern, case_insensitive)
+    {
         Ok(regex) => Ok(regex),
-        Err(error) if error.to_string().contains("look-around") || has_lookaround(&normalized) => {
+        Err(error) if error.to_string().contains("look-around") || has_lookaround(pattern) => {
             // Rust's engine has no look-around. Highlighters and a few
             // libraries use assertions only to narrow a match; dropping them
             // keeps the expression usable (matching becomes more permissive).
-            build(&strip_lookarounds(&normalized)).map_err(|error| regex_error(error, source))
+            build(&strip_lookarounds(pattern), case_insensitive)
+                .map_err(|error| regex_error(error, source))
         }
         Err(error) => Err(regex_error(error, source)),
+    };
+    if let Some(pattern) = ascii_pattern.as_deref() {
+        // `(?-u)` turns off Unicode case folding, which is exactly CPython's
+        // `re.ASCII | re.IGNORECASE`; a pattern using constructs that need
+        // Unicode mode falls back to the ordinary engine.
+        if let Ok(regex) = build_checked(pattern, false) {
+            return Ok(regex);
+        }
     }
+    build_checked(&normalized, flags & IGNORECASE != 0)
+}
+
+/// Replaces unescaped `.` outside a character class with `(?u:.)`.
+///
+/// Used only by the ASCII-ignorecase path: the surrounding `(?i-u)` keeps
+/// literal case folding ASCII-only, while `.` must still match one Unicode
+/// scalar value as it does in CPython.
+fn unicode_dots(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len());
+    let mut index = 0usize;
+    let mut in_class = false;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            out.push(ch);
+            if let Some(&next) = chars.get(index + 1) {
+                out.push(next);
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if in_class {
+            if ch == ']' {
+                in_class = false;
+            }
+            out.push(ch);
+            index += 1;
+            continue;
+        }
+        if ch == '[' {
+            in_class = true;
+            out.push(ch);
+            index += 1;
+            continue;
+        }
+        if ch == '.' {
+            out.push_str("(?u:.)");
+        } else {
+            out.push(ch);
+        }
+        index += 1;
+    }
+    out
 }
 
 /// Rewrites the Unicode-aware shorthands `\w`, `\W`, `\d`, `\D`, `\s`, `\S`
@@ -902,6 +967,14 @@ struct CompiledBytes {
 }
 
 impl CompiledStr {
+    /// The capture-name table shared by every variant.
+    fn names(&self) -> Arc<[Option<String>]> {
+        self.variants
+            .first()
+            .map(|regex| regex_names(regex).into())
+            .unwrap_or_else(|| Arc::from(Vec::new()))
+    }
+
     /// Leftmost match from any variant, preferring the earliest variant when
     /// several start at the same offset.
     fn first<'a, 't>(
@@ -2343,32 +2416,53 @@ fn regex_names_bytes(regex: &regex_bytes::Regex) -> Vec<Option<String>> {
 }
 
 fn make_match(pattern: &str, text: &str, regex: &Regex, captures: &regex::Captures<'_>) -> i64 {
-    make_match_at(pattern, text, regex, captures, 0)
+    make_match_at(pattern, Arc::from(text), regex, captures, 0)
+}
+
+/// One match that shares the subject, pattern and capture-name table with the
+/// caller's iteration loop.
+fn make_match_shared(
+    pattern: &Arc<str>,
+    text: &Arc<str>,
+    names: &Arc<[Option<String>]>,
+    regex: &Regex,
+    captures: &regex::Captures<'_>,
+) -> i64 {
+    make_match_at_shared(pattern, text, names, regex, captures, 0)
 }
 
 fn make_match_at(
     pattern: &str,
-    text: &str,
+    text: Arc<str>,
     regex: &Regex,
     captures: &regex::Captures<'_>,
     base: usize,
 ) -> i64 {
+    let pattern: Arc<str> = Arc::from(pattern);
+    let names: Arc<[Option<String>]> = regex_names(regex).into();
+    make_match_at_shared(&pattern, &text, &names, regex, captures, base)
+}
+
+fn make_match_at_shared(
+    pattern: &Arc<str>,
+    text: &Arc<str>,
+    names: &Arc<[Option<String>]>,
+    _regex: &Regex,
+    captures: &regex::Captures<'_>,
+    base: usize,
+) -> i64 {
+    // Keep raw UTF-8 byte offsets in `state.text`. Converting each group to a
+    // character offset here made every match O(subject length), which turned
+    // callable `re.sub` over a large subject quadratic.
     let groups = captures
         .iter()
-        .map(|group| {
-            group.map(|m| {
-                (
-                    char_offset(text, m.start() + base),
-                    char_offset(text, m.end() + base),
-                )
-            })
-        })
+        .map(|group| group.map(|m| (m.start() + base, m.end() + base)))
         .collect();
     value::match_new(
-        pattern.to_string(),
-        text.to_string(),
+        Arc::clone(pattern),
+        Arc::clone(text),
         groups,
-        regex_names(regex),
+        Arc::clone(names),
     )
 }
 
@@ -2406,10 +2500,10 @@ fn make_match_bytes_at(
     // generic string slicing stays on character boundaries.
     groups.push(BYTES_MATCH);
     value::match_new(
-        latin1_string(source),
-        encoded,
+        Arc::from(latin1_string(source)),
+        Arc::from(encoded),
         groups,
-        regex_names_bytes(regex),
+        regex_names_bytes(regex).into(),
     )
 }
 
@@ -2586,8 +2680,11 @@ fn finditer(source: &Source, subject: &Subject, flags: i64) -> i64 {
                 Err(err) => return err,
             };
             let result = value::list_new(Vec::new());
+            let shared: Arc<str> = Arc::from(text.as_str());
+            let shared_pattern: Arc<str> = Arc::from(source.as_str());
+            let names = engine.names();
             engine.for_each(text, |regex, captures| {
-                let item = make_match(source, text, regex, captures);
+                let item = make_match_shared(&shared_pattern, &shared, &names, regex, captures);
                 if let Some(mut items) = value::list_items_mut(result) {
                     items.push(item);
                     crate::heap::write_barrier_edge(result, item);
@@ -2856,6 +2953,9 @@ fn replace_str_callable(
     let mut last = 0usize;
     let mut count = 0usize;
     let mut error = None;
+    let shared: Arc<str> = Arc::from(text);
+    let shared_pattern: Arc<str> = Arc::from(pattern);
+    let names = engine.names();
     engine.for_each(text, |regex, captures| {
         if limit != 0 && count >= limit {
             return false;
@@ -2864,7 +2964,8 @@ fn replace_str_callable(
             return true;
         };
         out.push_str(&text[last..whole.start()]);
-        let match_object = make_match(pattern, text, regex, captures);
+        let match_object =
+            make_match_shared(&shared_pattern, &shared, &names, regex, captures);
         let replacement_value = crate::core::builtins::call(function, 1, [match_object].as_ptr());
         if exc::pending() {
             error = Some(NONE);
@@ -3816,9 +3917,9 @@ pub(crate) fn match_attr(obj: i64, attr: &str) -> Option<i64> {
         "string" => Some(if bytes {
             value::bytes_new(latin1_bytes(&state.text))
         } else {
-            value::str_alloc(state.text.clone())
+            value::str_alloc(state.text.to_string())
         }),
-        "re" => Some(value::pattern_new(state.pattern.clone(), 0)),
+        "re" => Some(value::pattern_new(state.pattern.to_string(), 0)),
         // `Match.expand(template)` is a method; `getattr` reaches it here
         // because it is not part of the group/span name list.
         "expand" => Some(value::bound_method_new(obj, "expand".to_string())),
@@ -3866,8 +3967,8 @@ pub(crate) fn match_attr(obj: i64, attr: &str) -> Option<i64> {
             for position in state.groups.iter().take(match_group_count(state)) {
                 match position {
                     Some((start, end)) => {
-                        let start = match_offset(state, *start, bytes) as i64;
-                        let end = match_offset(state, *end, bytes) as i64;
+                        let start = match_offset(state, *start) as i64;
+                        let end = match_offset(state, *end) as i64;
                         spans.push(value::tuple_new(vec![
                             crate::ops::int_result(start),
                             crate::ops::int_result(end),
@@ -3951,7 +4052,7 @@ pub(crate) fn pattern_method(obj: i64, name: &str, args: &[i64]) -> i64 {
                     };
                     match engine.first(slice, 0) {
                         Some((regex, captures)) => {
-                            make_match_at(source, text, regex, &captures, base)
+                            make_match_at(source, Arc::from(text.as_str()), regex, &captures, base)
                         }
                         None => NONE,
                     }
@@ -4061,28 +4162,23 @@ fn pattern_arity(method: &str, argc: usize, expected: usize) -> Option<i64> {
 }
 
 /// Extracts one group, returning `str` or `bytes` according to the match
-/// domain.
+/// domain. Stored group positions are UTF-8 byte offsets into `state.text`.
 fn match_group_value(state: &MatchState, start: usize, end: usize, bytes: bool) -> i64 {
+    let start = start.min(state.text.len());
+    let end = end.min(state.text.len()).max(start);
+    let slice = &state.text[start..end];
     if bytes {
-        let start = start.min(state.text.len());
-        let end = end.min(state.text.len()).max(start);
-        value::bytes_new(latin1_bytes(&state.text[start..end]))
+        value::bytes_new(latin1_bytes(slice))
     } else {
-        value::str_alloc(
-            state.text[byte_offset(&state.text, start)..byte_offset(&state.text, end)].to_string(),
-        )
+        value::str_alloc(slice.to_string())
     }
 }
 
-/// Converts a stored group position to the Python-visible offset. Bytes
-/// matches store encoded-text offsets, so the byte offset is the number of
-/// encoded characters before it.
-fn match_offset(state: &MatchState, offset: usize, bytes: bool) -> usize {
-    if bytes {
-        char_offset(&state.text, offset)
-    } else {
-        offset
-    }
+/// Converts a stored group position to the Python-visible character offset.
+/// Bytes matches store a Latin-1 string with one character per byte, so this
+/// is the encoded byte offset for them as well.
+fn match_offset(state: &MatchState, offset: usize) -> usize {
+    char_offset(&state.text, offset)
 }
 
 /// Group number of a capture name, if the pattern declared that name.
@@ -4100,7 +4196,7 @@ fn group_index(state: &MatchState, name: &str) -> Option<usize> {
 /// participate), `\g<name>` inserts a named group, and any other `\x` inserts
 /// `x` literally. `text` is the Latin-1 payload, so a bytes match expands into
 /// Latin-1 text that [`latin1_bytes`] turns back into bytes.
-fn expand_template(state: &MatchState, template: &str, bytes: bool) -> String {
+fn expand_template(state: &MatchState, template: &str, _bytes: bool) -> String {
     let chars: Vec<char> = template.chars().collect();
     let mut out = String::new();
     let mut index = 0usize;
@@ -4127,7 +4223,7 @@ fn expand_template(state: &MatchState, template: &str, bytes: bool) -> String {
                     continue;
                 };
                 let name: String = chars[index + 2..close].iter().collect();
-                push_expanded_group(state, &name, bytes, &mut out);
+                push_expanded_group(state, &name, &mut out);
                 index = close + 1;
             }
             digit if digit.is_ascii_digit() => {
@@ -4137,7 +4233,7 @@ fn expand_template(state: &MatchState, template: &str, bytes: bool) -> String {
                     digits.push(chars[cursor]);
                     cursor += 1;
                 }
-                push_expanded_group(state, &digits, bytes, &mut out);
+                push_expanded_group(state, &digits, &mut out);
                 index = cursor;
             }
             other => {
@@ -4151,7 +4247,7 @@ fn expand_template(state: &MatchState, template: &str, bytes: bool) -> String {
 
 /// Appends one group's text to an expansion; an unknown or unmatched group
 /// contributes nothing, exactly like CPython.
-fn push_expanded_group(state: &MatchState, name: &str, bytes: bool, out: &mut String) {
+fn push_expanded_group(state: &MatchState, name: &str, out: &mut String) {
     let group = match name.parse::<usize>() {
         Ok(number) => Some(number),
         Err(_) => group_index(state, name),
@@ -4160,15 +4256,9 @@ fn push_expanded_group(state: &MatchState, name: &str, bytes: bool, out: &mut St
         return;
     };
     if let Some(Some((start, end))) = state.groups.get(group).copied() {
-        if bytes {
-            let start = start.min(state.text.len());
-            let end = end.min(state.text.len()).max(start);
-            out.push_str(&state.text[start..end]);
-        } else {
-            let start = byte_offset(&state.text, start);
-            let end = byte_offset(&state.text, end);
-            out.push_str(&state.text[start..end]);
-        }
+        let start = start.min(state.text.len());
+        let end = end.min(state.text.len()).max(start);
+        out.push_str(&state.text[start..end]);
     }
 }
 
@@ -4274,17 +4364,17 @@ pub(crate) fn match_method(obj: i64, name: &str, args: &[i64]) -> i64 {
             None => NONE,
         },
         "start" => match position {
-            Some((start, _)) => crate::ops::int_result(match_offset(state, start, bytes) as i64),
+            Some((start, _)) => crate::ops::int_result(match_offset(state, start) as i64),
             None => crate::ops::int_result(-1),
         },
         "end" => match position {
-            Some((_, end)) => crate::ops::int_result(match_offset(state, end, bytes) as i64),
+            Some((_, end)) => crate::ops::int_result(match_offset(state, end) as i64),
             None => crate::ops::int_result(-1),
         },
         "span" => match position {
             Some((start, end)) => value::tuple_new(vec![
-                crate::ops::int_result(match_offset(state, start, bytes) as i64),
-                crate::ops::int_result(match_offset(state, end, bytes) as i64),
+                crate::ops::int_result(match_offset(state, start) as i64),
+                crate::ops::int_result(match_offset(state, end) as i64),
             ]),
             None => value::tuple_new(vec![crate::ops::int_result(-1), crate::ops::int_result(-1)]),
         },

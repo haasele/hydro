@@ -73,6 +73,7 @@ fn io_call(function: &str, args: &[i64]) -> i64 {
         "IOBase.__exit__" => io_base_exit(args),
         "IOBase.close" => io_base_close(args),
         "IOBase.closed" => io_base_closed(args),
+        "IOBase.readlines" => io_base_readlines(args),
         _ => missing_attribute("io", function),
     }
 }
@@ -358,9 +359,12 @@ fn io_base_root_class() -> i64 {
     let closed = method("IOBase.closed", 1);
     let close = method("IOBase.close", 1);
     let flush = method("IOBase.flush", 1);
+    let readlines = method("IOBase.readlines", 2);
     let enter = method("IOBase.__enter__", 1);
     let exit = method("IOBase.__exit__", 4);
-    let method_roots = heap::root_values(&[closed, close, flush, enter, exit, module]);
+    let method_roots = heap::root_values(&[
+        closed, close, flush, readlines, enter, exit, module,
+    ]);
     let methods = vec![
         (
             "closed".to_string(),
@@ -369,6 +373,11 @@ fn io_base_root_class() -> i64 {
         ),
         ("close".to_string(), close, hydro_ir::MethodKind::Normal),
         ("flush".to_string(), flush, hydro_ir::MethodKind::Normal),
+        (
+            "readlines".to_string(),
+            readlines,
+            hydro_ir::MethodKind::Normal,
+        ),
         (
             "__enter__".to_string(),
             enter,
@@ -401,6 +410,7 @@ fn io_base_method(method: &str, args: &[i64]) -> i64 {
             NONE
         }
         "flush" => NONE,
+        "readlines" => io_base_readlines(args),
         "__enter__" => instance,
         "__exit__" => {
             // Run the *subclass's* `close` (zipfile's `_ZipWriteFile`, bz2's
@@ -961,6 +971,10 @@ fn string_io_class() -> i64 {
                 value::native_function_new("io", "StringIO.flush", 1),
             ),
             (
+                "fileno".to_string(),
+                value::native_function_new("io", "StringIO.fileno", 1),
+            ),
+            (
                 "readable".to_string(),
                 value::native_function_new("io", "StringIO.readable", 1),
             ),
@@ -1266,6 +1280,55 @@ fn io_base_close(args: &[i64]) -> i64 {
     NONE
 }
 
+/// `io.IOBase.readlines(hint=-1)`: repeatedly call the subclass's own
+/// `readline` until it reports end of stream.
+fn io_base_readlines(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return NONE;
+    };
+    let hint = args.get(1).copied().unwrap_or(NONE);
+    let hint = value::as_integer(hint).filter(|value| *value >= 0);
+    let result = value::list_new(Vec::new());
+    let roots = heap::root_values(&[result]);
+    let mut total = 0i64;
+    loop {
+        let line = crate::core::methods::call(
+            instance,
+            b"readline".as_ptr(),
+            8,
+            0,
+            std::ptr::null(),
+        );
+        if exc::pending() {
+            heap::release_roots(roots);
+            return line;
+        }
+        let length = if let Some(text) = value::as_str(line) {
+            if text.is_empty() {
+                break;
+            }
+            text.len() as i64
+        } else if let Some(bytes) = value::as_bytes(line) {
+            if bytes.is_empty() {
+                break;
+            }
+            bytes.len() as i64
+        } else {
+            0
+        };
+        if let Some(mut items) = value::list_items_mut(result) {
+            items.push(line);
+            crate::heap::write_barrier_edge(result, line);
+        }
+        total += length;
+        if hint.is_some_and(|limit| total >= limit) {
+            break;
+        }
+    }
+    heap::release_roots(roots);
+    result
+}
+
 /// `io.IOBase.closed` property: the closed flag a subclass sets through
 /// `close()`; open streams report `False`.
 fn io_base_closed(args: &[i64]) -> i64 {
@@ -1499,6 +1562,7 @@ fn string_io_method(method: &str, args: &[i64]) -> i64 {
         "tell" => io_tell(instance),
         "close" => io_close(instance),
         "flush" => NONE,
+        "fileno" => tw_raise_class(io_unsupported_operation_class(), "fileno"),
         "readable" | "writable" | "seekable" => io_probe(instance),
         "__enter__" => io_enter(instance),
         "__exit__" => io_exit(instance),
@@ -2355,6 +2419,15 @@ fn is_readable_stream(value: i64) -> bool {
         || value::class_lookup(class, "readinto").is_some()
 }
 
+/// Whether `value` is a pure-Python writable raw stream: an `io.RawIOBase`
+/// subclass that implements `write`.
+fn is_writable_stream(value: i64) -> bool {
+    let Some(class) = value::instance_class_value(value) else {
+        return false;
+    };
+    value::class_lookup(class, "write").is_some()
+}
+
 /// Whether `value` is an `io.BytesIO` instance. BytesIO stores its bytes in
 /// the same instance attribute table as the io classes; wrappers treat it as
 /// the raw binary stream.
@@ -2393,6 +2466,15 @@ fn buffered_writer_new(args: &[i64]) -> i64 {
         // preserves `wrapper.buffer.raw.getvalue()`.
         io_store(stream, "raw", stream);
         return stream;
+    }
+    // A pure-Python writable raw stream (`gzip._WriteBufferStream`) already
+    // implements the write protocol; hand it back unbuffered instead of
+    // rejecting a valid `io.RawIOBase` subclass.
+    if is_writable_stream(raw) {
+        if let Err(raised) = buffered_size_arg(args, "BufferedWriter") {
+            return raised;
+        }
+        return raw;
     }
     let Some(file) = value::as_file(raw) else {
         return exc::raise_with_message(

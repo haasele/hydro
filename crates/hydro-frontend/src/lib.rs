@@ -4241,6 +4241,9 @@ fn vendored_native_source_file(name: &str) -> Option<(&'static str, &'static str
     match name {
         "http.cookies" => Some(("http/cookies.py", "http")),
         "http.cookiejar" => Some(("http/cookiejar.py", "http")),
+        // The native `http.server` only covers the pydoc serving surface; the
+        // full request-handler/server classes are the vendored source.
+        "http.server" => Some(("http/server.py", "http")),
         // `statistics` and `decimal` keep their native spec for the runtime
         // ABI, but the vendored CPython 3.14 source is the implementation:
         // it covers the full public surface the module programs exercise.
@@ -4253,6 +4256,13 @@ fn vendored_native_source_file(name: &str) -> Option<(&'static str, &'static str
         "fractions" => Some(("fractions.py", "")),
         "pathlib" => Some(("pathlib/__init__.py", "pathlib")),
         "pickle" => Some(("pickle.py", "")),
+        // The native `html` module only covers `escape`/`unescape`; the full
+        // CPython source also loads the HTML5 entity table at import time, so
+        // the vendored implementation is the complete one.
+        "html" => Some(("html/__init__.py", "html")),
+        // The native `gzip` module only covers the decompression helpers;
+        // `GzipFile` and the text/iterator surface are the vendored source.
+        "gzip" => Some(("gzip.py", "")),
         _ => None,
     }
 }

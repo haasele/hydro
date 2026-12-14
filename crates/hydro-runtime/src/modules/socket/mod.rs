@@ -177,6 +177,9 @@ pub(crate) enum SocketKind {
     Unbound,
     /// Bound and listening for connections.
     Listener(TcpListener),
+    /// A listening socket wrapped with a server-side TLS context; `accept`
+    /// performs the TLS handshake on each accepted connection.
+    TlsListener(TcpListener, Arc<ServerConfig>),
     /// Connected (or accepted) stream.
     Stream(TcpStream),
     /// A non-blocking connect that has not completed yet.
@@ -347,6 +350,20 @@ impl SocketState {
         }
     }
 
+    /// A connected socket with an established TLS session.
+    pub(crate) fn tls(tls: Box<TlsStream>, family: i64, timeout: Option<Duration>) -> SocketState {
+        SocketState {
+            inner: Mutex::new(SocketInner {
+                kind: SocketKind::Tls(Some(tls)),
+                family,
+                sock_type: SOCK_STREAM,
+                timeout,
+                closed: false,
+                options: Vec::new(),
+            }),
+        }
+    }
+
     /// An unbound datagram socket.
     fn datagram(udp: Option<UdpSocket>, family: i64, timeout: Option<Duration>) -> SocketState {
         SocketState {
@@ -381,7 +398,7 @@ impl SocketState {
         }
         match &inner.kind {
             SocketKind::Unbound => "<socket object, unbound>".to_string(),
-            SocketKind::Listener(listener) => {
+            SocketKind::Listener(listener) | SocketKind::TlsListener(listener, _) => {
                 format!(
                     "<socket object, fd={}, listening>",
                     raw_fd_listener(listener)
@@ -405,7 +422,9 @@ impl SocketState {
 impl SocketInner {
     fn fd(&self) -> Option<i32> {
         match &self.kind {
-            SocketKind::Listener(listener) => Some(raw_fd_listener(listener)),
+            SocketKind::Listener(listener) | SocketKind::TlsListener(listener, _) => {
+                Some(raw_fd_listener(listener))
+            }
             SocketKind::Stream(stream) | SocketKind::Connecting(stream) => {
                 Some(raw_fd_stream(stream))
             }
@@ -2894,7 +2913,7 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
                 return descriptor_error();
             }
             match &inner.kind {
-                SocketKind::Listener(_) => NONE,
+                SocketKind::Listener(_) | SocketKind::TlsListener(..) => NONE,
                 SocketKind::Datagram(_) => os_error("[Errno 95] Operation not supported"),
                 _ => invalid_argument_error(),
             }
@@ -4429,14 +4448,19 @@ fn accept(state: &SocketState) -> i64 {
                 SocketKind::Listener(listener) => Some(
                     listener
                         .try_clone()
-                        .map(|copy| (copy, inner.timeout, inner.family)),
+                        .map(|copy| (copy, inner.timeout, inner.family, None)),
+                ),
+                SocketKind::TlsListener(listener, config) => Some(
+                    listener.try_clone().map(|copy| {
+                        (copy, inner.timeout, inner.family, Some(Arc::clone(config)))
+                    }),
                 ),
                 SocketKind::Datagram(_) => Some(Err(io::Error::from_raw_os_error(95))),
                 _ => Some(Err(io::Error::from_raw_os_error(22))),
             }
         }
     };
-    let (listener, timeout, family) = match snapshot {
+    let (listener, timeout, family, server_config) = match snapshot {
         None => return descriptor_error(),
         Some(Ok(snapshot)) => snapshot,
         Some(Err(error)) => return io_error(error),
@@ -4455,7 +4479,25 @@ fn accept(state: &SocketState) -> i64 {
     };
     match result {
         Ok((stream, addr)) => {
-            let sock = allocate_socket(SocketState::stream(stream, family, None));
+            let sock = if let Some(config) = server_config {
+                let connection = match ServerConnection::new(config) {
+                    Ok(connection) => TlsConn::Server(connection),
+                    Err(error) => {
+                        drop(stream);
+                        return map_net_error(
+                            io::Error::other(format!("[SSL] {error}")),
+                            timeout,
+                        );
+                    }
+                };
+                let tls = match establish_tls(stream, connection, timeout) {
+                    Ok(tls) => tls,
+                    Err(error) => return map_net_error(error, timeout),
+                };
+                allocate_socket(SocketState::tls(tls, family, None))
+            } else {
+                allocate_socket(SocketState::stream(stream, family, None))
+            };
             let address = tuple_addr(addr);
             value::tuple_new(vec![sock, address])
         }
@@ -4548,7 +4590,7 @@ fn connect(state: &SocketState, address: Address) -> i64 {
             SocketKind::Unbound => 0,
             SocketKind::Datagram(_) => 1,
             SocketKind::Stream(_) => 2,
-            SocketKind::Listener(_) => 3,
+            SocketKind::Listener(_) | SocketKind::TlsListener(..) => 3,
             SocketKind::Connecting(_) => 4,
             SocketKind::Tls(_) | SocketKind::Busy => 5,
         };
@@ -4637,7 +4679,7 @@ fn connect_ex(state: &SocketState, address: Address) -> i64 {
             SocketKind::Unbound => 0,
             SocketKind::Datagram(_) => 1,
             SocketKind::Stream(_) => 2,
-            SocketKind::Listener(_) => 3,
+            SocketKind::Listener(_) | SocketKind::TlsListener(..) => 3,
             SocketKind::Connecting(_) => 4,
             SocketKind::Tls(_) | SocketKind::Busy => 5,
         };
@@ -4769,7 +4811,9 @@ fn take_target(state: &SocketState) -> Result<Target, i64> {
                 Err(error) => Err(io_error(error)),
             }
         }
-        SocketKind::Listener(_) | SocketKind::Unbound => Err(io_error(not_connected_io())),
+        SocketKind::Listener(_) | SocketKind::TlsListener(..) | SocketKind::Unbound => {
+            Err(io_error(not_connected_io()))
+        }
     }
 }
 
@@ -5368,7 +5412,9 @@ fn getsockname(state: &SocketState) -> i64 {
                         Ok(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
                     }
                 }
-                SocketKind::Listener(listener) => listener.local_addr().map_err(Some),
+                SocketKind::Listener(listener) | SocketKind::TlsListener(listener, _) => {
+                    listener.local_addr().map_err(Some)
+                }
                 SocketKind::Stream(stream) | SocketKind::Connecting(stream) => {
                     stream.local_addr().map_err(Some)
                 }
@@ -5417,12 +5463,12 @@ fn detach(state: &SocketState) -> i64 {
     let kind = std::mem::replace(&mut inner.kind, SocketKind::Unbound);
     let fd = match kind {
         #[cfg(unix)]
-        SocketKind::Listener(listener) => {
+        SocketKind::Listener(listener) | SocketKind::TlsListener(listener, _) => {
             use std::os::unix::io::IntoRawFd;
             listener.into_raw_fd()
         }
         #[cfg(not(unix))]
-        SocketKind::Listener(_) => -1,
+        SocketKind::Listener(_) | SocketKind::TlsListener(..) => -1,
         #[cfg(unix)]
         SocketKind::Stream(stream) | SocketKind::Connecting(stream) => {
             use std::os::unix::io::IntoRawFd;
@@ -5474,6 +5520,10 @@ fn duplicate(state: &SocketState) -> i64 {
             SocketKind::Unbound => SocketKind::Unbound,
             SocketKind::Listener(listener) => match listener.try_clone() {
                 Ok(copy) => SocketKind::Listener(copy),
+                Err(error) => return io_error(error),
+            },
+            SocketKind::TlsListener(listener, config) => match listener.try_clone() {
+                Ok(copy) => SocketKind::TlsListener(copy, Arc::clone(config)),
                 Err(error) => return io_error(error),
             },
             SocketKind::Stream(stream) => match stream.try_clone() {
@@ -5616,7 +5666,14 @@ impl TlsStream {
                         "peer closed during the TLS handshake",
                     ));
                 }
-                self.conn.process_new_packets().map_err(tls_io_error)?;
+                if let Err(error) = self.conn.process_new_packets() {
+                    // rustls queues a fatal alert on protocol/verification
+                    // errors; send it before the caller closes the socket so
+                    // the peer does not wait for a Finished that will never
+                    // arrive.
+                    let _ = self.flush();
+                    return Err(tls_io_error(error));
+                }
             }
         }
         self.flush()
@@ -6639,13 +6696,29 @@ fn peer_host(state: &SocketState) -> Option<String> {
     }
 }
 
+/// Runs a rustls handshake on an already-connected stream and returns the
+/// established session. `TlsStream` drops the TCP stream on error, which
+/// signals EOF to the peer just like CPython's `SSLSocket._create` closing
+/// the socket after a failed handshake.
+fn establish_tls(
+    tcp: TcpStream,
+    connection: TlsConn,
+    timeout: Option<Duration>,
+) -> io::Result<Box<TlsStream>> {
+    let mut tls = Box::new(TlsStream {
+        conn: connection,
+        tcp,
+    });
+    parked(timeout, || tls.handshake()).map(|()| tls)
+}
+
 /// Wraps `sock` in a client TLS session, performing the handshake now.
 fn wrap_tls(context: i64, sock: i64, server_hostname: i64, server_side: bool) -> i64 {
     let Some(state) = value::as_socket(sock) else {
         return type_error("wrap_socket() argument 1 must be a socket");
     };
     let server_side = server_side || context_bool(context, "_server_side", false);
-    let (client_config, server_config, server_name) = if server_side {
+    let (client_config, mut server_config, server_name) = if server_side {
         match build_server_config(context) {
             Ok(config) => (None, Some(config), None),
             Err(err) => return err,
@@ -6692,6 +6765,14 @@ fn wrap_tls(context: i64, sock: i64, server_hostname: i64, server_side: bool) ->
         let timeout = inner.timeout;
         match std::mem::replace(&mut inner.kind, SocketKind::Busy) {
             SocketKind::Stream(stream) => (stream, timeout),
+            SocketKind::Listener(listener) if server_config.is_some() => {
+                let Some(config) = server_config.take() else {
+                    inner.kind = SocketKind::Listener(listener);
+                    return ssl_error("TLS configuration is incomplete");
+                };
+                inner.kind = SocketKind::TlsListener(listener, config);
+                return sock;
+            }
             other => {
                 inner.kind = other;
                 return ssl_error("socket is not a connected stream");
@@ -6736,29 +6817,26 @@ fn wrap_tls(context: i64, sock: i64, server_hostname: i64, server_side: bool) ->
             }
         }
     };
-    let mut tls = Box::new(TlsStream {
-        conn: connection,
-        tcp,
-    });
-    let handshake = parked(timeout, || tls.handshake());
-    match handshake {
-        Ok(()) => {
-            let mut inner = state.lock();
-            if inner.closed {
-                return descriptor_error();
-            }
-            inner.kind = SocketKind::Tls(Some(tls));
-            sock
-        }
+    let tls = match establish_tls(tcp, connection, timeout) {
+        Ok(tls) => tls,
         Err(error) => {
-            let TlsStream { tcp, .. } = *tls;
+            // CPython closes the socket when the on-connect handshake fails.
+            // Dropping the TLS stream closed the descriptor, so the peer sees
+            // EOF instead of waiting on a connection whose wrapper failed.
             let mut inner = state.lock();
-            if !inner.closed && matches!(&inner.kind, SocketKind::Busy) {
-                inner.kind = SocketKind::Stream(tcp);
+            if !inner.closed {
+                inner.kind = SocketKind::Unbound;
+                inner.closed = true;
             }
-            map_net_error(error, timeout)
+            return map_net_error(error, timeout);
         }
+    };
+    let mut inner = state.lock();
+    if inner.closed {
+        return descriptor_error();
     }
+    inner.kind = SocketKind::Tls(Some(tls));
+    sock
 }
 
 // -------------------------------------------------------------------------

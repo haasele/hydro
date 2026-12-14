@@ -407,6 +407,26 @@ pub(crate) fn inplace_binop(op: u32, a: i64, b: i64) -> i64 {
                         return result;
                     }
                 } else if !exc::pending() {
+                    // A descriptor replaced by a callable mock instance
+                    // (`MagicMock.__setattr__` installs one on the type) is
+                    // reached through the generic method-call path; only a
+                    // genuinely non-callable value keeps the TypeError.
+                    if let value::ClassEntry::Attr(item) = &entry {
+                        if value::as_instance(*item).is_some()
+                            || value::as_function(*item).is_some()
+                        {
+                            let result = crate::core::methods::call(
+                                a,
+                                name.as_ptr(),
+                                name.len(),
+                                2,
+                                [a, b].as_ptr(),
+                            );
+                            if exc::pending() || result != value::NOT_IMPLEMENTED {
+                                return result;
+                            }
+                        }
+                    }
                     let display = match &entry {
                         value::ClassEntry::Attr(entry) => value::type_name(*entry).to_string(),
                         _ => "NoneType".to_string(),
@@ -1163,22 +1183,33 @@ pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> O
         // `functools.total_ordering` installs the derived comparisons) lands in
         // the namespace overlay. CPython binds it exactly like a class-body
         // function, so operators must resolve it too.
-        value::ClassEntry::Attr(entry) if value::as_function(entry).is_some() => {
-            if !value::function_signature(entry).is_empty()
-                && value::function_full_entry(entry) != 0
-            {
+        value::ClassEntry::Attr(entry) => {
+            // A descriptor installed at run time (`unittest.mock`'s MagicProxy)
+            // binds through `__get__`; a plain function class attribute binds
+            // like a class-body method.
+            if let Some(resolved) = crate::core::methods::descriptor_get(entry, instance, class) {
                 let rest = args.get(1..).unwrap_or_default();
-                Some(crate::core::methods::call_user_method(
-                    instance,
-                    class,
-                    MethodKind::Normal,
-                    entry,
-                    name,
-                    rest,
-                    &[],
-                ))
+                return Some(builtins::call(resolved, rest.len(), rest.as_ptr()));
+            }
+            if value::as_function(entry).is_some() {
+                if !value::function_signature(entry).is_empty()
+                    && value::function_full_entry(entry) != 0
+                {
+                    let rest = args.get(1..).unwrap_or_default();
+                    Some(crate::core::methods::call_user_method(
+                        instance,
+                        class,
+                        MethodKind::Normal,
+                        entry,
+                        name,
+                        rest,
+                        &[],
+                    ))
+                } else {
+                    Some(builtins::call(entry, args.len(), args.as_ptr()))
+                }
             } else {
-                Some(builtins::call(entry, args.len(), args.as_ptr()))
+                None
             }
         }
         _ => None,
@@ -2110,7 +2141,13 @@ fn rich_method(instance: i64, name: &str) -> RichMethod {
         Some(owner) if value::is_object_class(owner) => RichMethod::Missing,
         Some(_) => match value::class_lookup(class, name) {
             Some(value::ClassEntry::Method(..)) => RichMethod::Callable,
-            Some(value::ClassEntry::Attr(entry)) if value::as_function(entry).is_some() => {
+            Some(value::ClassEntry::Attr(entry))
+                if value::as_function(entry).is_some()
+                    || value::as_descriptor(entry).is_some()
+                    || value::as_instance(entry).is_some_and(|state| {
+                        value::class_lookup(state.class, "__get__").is_some()
+                    }) =>
+            {
                 RichMethod::Callable
             }
             Some(value::ClassEntry::Attr(entry)) => RichMethod::Blocked(entry),
@@ -2717,11 +2754,14 @@ pub(crate) fn unop(op: u32, a: i64) -> i64 {
         }
         // `not` uses the full instance protocol; a pending exception is
         // reported as `None` and checked by the caller.
-        OP_NOT => match value::truthy_value(a) {
-            value::TRUE => value::FALSE,
-            value::FALSE => value::TRUE,
-            _ => value::NONE,
-        },
+        OP_NOT => {
+            let truthy = value::truthy(a);
+            if exc::pending() {
+                value::NONE
+            } else {
+                value::bool_value(!truthy)
+            }
+        }
         // `~x == -x - 1`; `as_integer` also accepts `bool`, matching Python.
         OP_INVERT => {
             if let Some(n) = value::as_bigint(a) {
