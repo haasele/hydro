@@ -1,11 +1,12 @@
 # Hydro Semantics
 
-> **Status: HS1 and HS2 implemented; HS3 is design.** HS1 delivers the mode, `hydro.toml`, the
+> **Status: HS1, HS2 and HS3 implemented.** HS1 delivers the mode, `hydro.toml`, the
 > init scaffolding API, the layer checker and the static dependency graph. HS2 adds `run` syntax,
-> the composable registry and the application entry point (see
-> [Implemented status](#implemented-status-hs1hs2)). HS3 adds the runtime graph, source maps and
-> the Tea CLI wiring. This document is the contract those slices implement; update it together
-> with the code. Nothing here changes the default Hydro/Python behaviour.
+> the composable registry and the application entry point. HS3 adds the opt-in runtime execution
+> graph, static source-map provenance, graph-linking/Mermaid tooling and the Tea contract (see
+> [Implemented status](#implemented-status-hs1hs3)). This document is the contract those slices
+> implement; update it together with the code. Nothing here changes the default Hydro/Python
+> behaviour.
 
 Hydro Semantics is an **opt-in second semantics mode**. Its purpose is to make the place of every
 piece of code predictable: where a thing is *defined* and where it is *called* are fixed by the
@@ -138,7 +139,7 @@ diagnostic they are rendered cargo-style with an exact span and an optional
 | `HYD0406` | Dependency cycle; the span points at the import that closes the reported cycle. |
 | `HYD0407` | An AOT artifact was built for a different semantics mode than the current compilation. |
 
-## Implemented status (HS1/HS2)
+## Implemented status (HS1/HS3)
 
 - `hydro_ir::SemanticsMode` has `PythonCompatible` (default) and `HydroNative`.
   `CompileOptions::semantics` carries it; the default pipeline output is
@@ -211,18 +212,86 @@ diagnostic they are rendered cargo-style with an exact span and an optional
   interpreter run the same `run` application and agree. A default-mode
   program that uses `run` as an ordinary variable is unchanged.
 
-Still open in HS3: the runtime execution graph, source maps and the Tea CLI
-flags/wiring (`tea --use-hydro-semantics`, `tea init --use-hydro-semantics`).
-Tea remains responsible for the CLI surface; the frontend API above is its
-entry point.
+### HS3: runtime graph, provenance and graph tooling
+
+- **Opt-in, compiled out.** `CompileOptions::graph` (default `false`) is the
+  single switch. When it is false no tracing statement, wrapper or runtime
+  import is generated at all, so the compiled program is exactly the HS2
+  lowering; there is no per-call branch to pay. `CompileOptions::with_graph(true)`
+  turns it on. `compile_project_with_options` forwards the flag through the
+  project entry point; `compile_project` keeps the default (off).
+- **Generated wrapper.** For every instrumented `run`, the frontend emits an
+  ordinary module-level function (and, for `run name():`, a file-scope function
+  next to its definition) that calls `_hydro_graph.enter`, delegates to the
+  resolved composable with `*args`/`**kwargs`, sets an explicit success flag and
+  calls `_hydro_graph.exit` in a `finally` block. These are ordinary IR
+  `Call`/`Try`/`Assign` nodes: the interpreter, JIT and AOT run the same code,
+  and no IR node or ABI entry was added. The sink itself lives in
+  `hydro-runtime::modules::_hydro_graph`; codegen was not changed.
+- **Records.** The sink appends flat JSON objects, one per line, to the path
+  baked into the wrapper (`.hydro/graphs/execution.ndjson` below the project
+  root). A `start` carries `seq`, call-site `id`, `address`, `caller_file`,
+  `caller_line/col/end_line/end_col`, `callee_file`,
+  `callee_line/col/end_line/end_col` and `depth`; an `end` carries `seq`, `id`,
+  `depth`, `status` (`ok`/`failed`) and, on failure, the exception type in
+  `error`. There are no timestamps, so a single-threaded run is byte-for-byte
+  deterministic. `depth` is the number of enclosing instrumented `run` frames
+  on the current thread. A hard abort leaves the last `start` without its
+  `end`; consumers treat that as aborted. The original source is never
+  rewritten.
+- **Provenance.** `prepare_module` records every resolved `run` call in
+  `HydroModule::provenance`; a Hydro-native compile writes
+  `.hydro/graphs/provenance.json` (deterministic order) before lowering. The
+  file is flat and stable: `version`, then `calls` with `id`, `kind`
+  (`composable`/`local`), `address`, `caller_*` and `callee_*` positions
+  (1-based, exclusive end column). The `id` is shared with the runtime records.
+  `provenance::read` parses it and `provenance::annotate` renders an on-demand
+  copy with `# SOURCE: <callee file>` above each call; the file on disk is not
+  touched.
+- **Graph tooling.** `hydro_frontend::graphs` reads the NDJSON stream
+  (`read_execution`), exports the runtime call graph as Mermaid
+  (`execution_to_mermaid`, `.hydro/graphs/execution.mmd`) and links it onto the
+  static dependency graph (`LinkedGraph::build`, `write_reports`,
+  `.hydro/graphs/linked.json` + `linked.mmd`). Linked node ids are exactly the
+  project-relative file paths used by `dependencies.json`; edges aggregate the
+  observed runtime calls as `{from, to, calls}`. Ordering is sorted and
+  deterministic. The layer checker now parses Hydro-native `run` syntax (and
+  does not treat `run name():` as an ordinary `def`), so files that use `run`
+  appear in the static graph.
+- **Tea contract.** Tea owns the CLI; the frontend API is the contract:
+  - `--use-hydro-semantics` maps to
+    `CompileOptions::with_semantics(SemanticsMode::HydroNative)`.
+  - A graph flag (recommended spelling `--graph`, alias `--execution-graph`)
+    maps to `CompileOptions::with_graph(true)` on `infuse`/`steep`/`brew`/
+    `build`/`check`/`test`/`pytest`/`repl`/`run`; it is never forwarded to the
+    program.
+  - `tea init --use-hydro-semantics` calls `init_project`/`scaffold_files`.
+  - A graph command reads `.hydro/graphs/dependencies.json` (or
+    `check_project`), reads `execution.ndjson` with
+    `graphs::read_execution`, prints/renders `execution_to_mermaid`, and calls
+    `graphs::write_reports` to refresh `linked.json`/`linked.mmd`.
+  - An annotate command reads `provenance.json` with `provenance::read` and
+    prints `provenance::annotate`; it never writes the source file.
+  - The graph output path is derived from the project root at compile time; no
+    environment variable or global mode is required.
+
+Still open: nothing in the HS1–HS3 contract. Tea's CLI flags and commands remain
+Tea-side work; the frontend API above is their entry point.
 
 ## Graphs and provenance
 
-- Static dependency graph: `.hydro/graphs/dependencies.json` and `dependencies.mmd` (Mermaid).
-- Runtime execution graph (opt-in, no effect on program behaviour): `.hydro/graphs/execution.ndjson`
-  with start/end of every `run`, caller, callee, source span and failures.
-- The origin of each composable call is resolved statically through the registry and exposed via
-  source maps/generated metadata for IDE navigation; the original source file is never rewritten.
+- Static dependency graph: `.hydro/graphs/dependencies.json` and
+  `dependencies.mmd` (Mermaid), written for valid and violating projects.
+- Runtime execution graph (opt-in with `CompileOptions::graph`, compiled out
+  when disabled): `.hydro/graphs/execution.ndjson` with start/end of every
+  `run`, call-site id, caller/callee file and span, depth and failure status.
+- Runtime Mermaid: `.hydro/graphs/execution.mmd`; linked static/runtime graph:
+  `.hydro/graphs/linked.json` and `linked.mmd` (same node ids as the static
+  graph).
+- Static provenance: `.hydro/graphs/provenance.json` maps every call site to the
+  original composable definition; `provenance::annotate` renders a
+  `# SOURCE: <file>` view on demand without rewriting the source.
+- The full record, JSON and API contract is in the HS3 section above.
 
 ## Compatibility rules
 

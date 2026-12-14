@@ -15,9 +15,11 @@
 pub mod composables;
 pub mod config;
 pub mod diag;
+pub mod graphs;
 pub mod layers;
 mod lower;
 pub mod project;
+pub mod provenance;
 mod run_syntax;
 mod sema;
 pub mod session;
@@ -26,11 +28,13 @@ pub mod strict;
 pub use composables::Registry;
 pub use config::{parse_hydro_toml, ProjectConfig};
 pub use diag::Diagnostic;
+pub use graphs::{execution_to_mermaid, read_execution, ExecutionEvent, LinkedEdge, LinkedGraph};
 use hydro_ir::SemanticsMode;
 pub use layers::{
     check_project, CheckedProject, DependencyGraph, GraphEdge, GraphNode, Role, ROOTS,
 };
 pub use project::{init_project, scaffold_files, ScaffoldFile};
+pub use provenance::{annotate, ProvenanceCall};
 pub use session::{
     is_incomplete, SessionCompiler, SessionEntry, SessionFragment, SessionImport, SessionOptions,
 };
@@ -84,7 +88,7 @@ pub fn check_source_with_options(
 ) -> Result<Program, Vec<Diagnostic>> {
     let mode = mode_pragma(source).unwrap_or(options.types);
     if options.semantics.is_hydro() {
-        return check_source_hydro(source, filename, mode);
+        return check_source_hydro(source, filename, mode, options.graph);
     }
     let mut strict_diagnostics = strict::analyze(source, filename, mode);
     let result = check_source(source, filename);
@@ -109,6 +113,7 @@ fn check_source_hydro(
     source: &str,
     filename: &str,
     mode: TypeMode,
+    graph: bool,
 ) -> Result<Program, Vec<Diagnostic>> {
     let mut diagnostics = strict::analyze_hydro(source, filename, mode);
     let path = Path::new(filename);
@@ -124,13 +129,14 @@ fn check_source_hydro(
         .unwrap_or_else(|| PathBuf::from("."));
     let registry = Registry::discover(&root);
     let (mut module, templates, syntax) = run_syntax::parse_hydro_module(source, filename)?;
-    let info = composables::prepare_module(
+    let info = composables::prepare_module_with_graph(
         &mut module,
         source,
         filename,
         &syntax,
         &registry,
         mode,
+        graph,
         false,
         &mut diagnostics,
     );
@@ -214,6 +220,7 @@ pub fn check_file_with_options(
         let hydro = HydroCompile {
             registry: composables::Registry::discover(&project_root),
             types: mode,
+            graph: options.graph,
         };
         check_file_uncached_with_root(path, Some(&project_root), Some(hydro))
     } else {
@@ -254,6 +261,17 @@ pub fn check_file_resolved(path: &Path) -> Result<Program, Vec<Diagnostic>> {
 /// This is the frontend half of `tea build`/`tea brew`; it deliberately owns no
 /// CLI or packaging logic.
 pub fn compile_project(root: &Path) -> Result<Program, Vec<Diagnostic>> {
+    compile_project_with_options(root, &CompileOptions::default())
+}
+
+/// Like [`compile_project`], with caller options such as the opt-in runtime
+/// execution graph. Project configuration still wins for `semantics` and
+/// `types`; the graph flag has no project-file spelling and is only set through
+/// this parameter (Tea maps `--graph`/`--execution-graph` onto it).
+pub fn compile_project_with_options(
+    root: &Path,
+    options: &CompileOptions,
+) -> Result<Program, Vec<Diagnostic>> {
     let config_path = root.join(config::CONFIG_FILE);
     if !config_path.is_file() {
         return Err(vec![Diagnostic::new(
@@ -283,12 +301,12 @@ pub fn compile_project(root: &Path) -> Result<Program, Vec<Diagnostic>> {
         .clone()
         .or_else(|| discovered.config.entry.clone())
         .unwrap_or_else(|| "executors.main".to_string());
-    let mut options = CompileOptions::default();
+    let mut compile_options = options.clone();
     if let Some(semantics) = discovered.config.semantics {
-        options.semantics = semantics;
+        compile_options.semantics = semantics;
     }
     if let Some(types) = discovered.config.types {
-        options.types = types;
+        compile_options.types = types;
     }
 
     let relative = entry.replace('.', "/");
@@ -308,7 +326,7 @@ pub fn compile_project(root: &Path) -> Result<Program, Vec<Diagnostic>> {
             "set `[app] entry` to an existing module such as `executors.main`",
         )]);
     };
-    check_file_with_options(path, &options)
+    check_file_with_options(path, &compile_options)
 }
 
 /// Finds the project root for an explicit `--use-hydro-semantics` compile that
@@ -442,6 +460,8 @@ fn check_file_uncached(path: &Path) -> Result<Program, Vec<Diagnostic>> {
 struct HydroCompile {
     registry: composables::Registry,
     types: TypeMode,
+    /// Opt-in runtime execution graph (HS3).
+    graph: bool,
 }
 
 /// Parsed, `run`-prepared module plus its template side table.
@@ -522,6 +542,19 @@ fn check_file_uncached_with_root(
     let run_local = check_run_local_imports(&loader.units, &loader.by_name);
     if !run_local.is_empty() {
         return Err(run_local);
+    }
+
+    // Static provenance is a product of a Hydro-native compile, exactly like
+    // the dependency graph: resolve every `run` origin through the registry
+    // and publish `.hydro/graphs/provenance.json`. The original sources stay
+    // untouched; the annotated view is rendered on demand.
+    if let Some(hydro) = &loader.hydro {
+        let calls: Vec<crate::provenance::ProvenanceCall> = loader
+            .units
+            .iter()
+            .flat_map(|unit| unit.provenance.iter().cloned())
+            .collect();
+        let _ = crate::provenance::write(hydro.registry.root(), &calls);
     }
 
     lower_modules(&loader.units, &loader.namespaces, compat_runtime_errors())
@@ -933,6 +966,8 @@ pub(crate) struct LoadedModule {
     /// Start offsets of those definitions, so a repeated name is a legal
     /// redefinition rather than a static-linkage collision.
     run_def_offsets: HashSet<usize>,
+    /// Statically resolved provenance of every `run` call in this unit (HS3).
+    provenance: Vec<crate::provenance::ProvenanceCall>,
 }
 
 /// One module's import scan: linked dependencies, failure state and the
@@ -1076,13 +1111,14 @@ impl ModuleLoader {
         };
         let (mut module, templates, syntax) = run_syntax::parse_hydro_module(source, filename)?;
         let mut diagnostics = Vec::new();
-        let info = composables::prepare_module(
+        let info = composables::prepare_module_with_graph(
             &mut module,
             source,
             filename,
             &syntax,
             &hydro.registry,
             hydro.types,
+            hydro.graph,
             composables::is_composable_path(hydro.registry.root(), display),
             &mut diagnostics,
         );
@@ -1170,6 +1206,7 @@ impl ModuleLoader {
             run_calls: hydro.run_calls,
             run_def_names: hydro.run_def_names,
             run_def_offsets: hydro.run_def_offsets,
+            provenance: hydro.provenance,
         });
         // The key is not registered in `loaded`: a session deliberately
         // compiles every fragment as a new unit, even when it reuses a
@@ -1277,6 +1314,7 @@ impl ModuleLoader {
             run_calls: hydro.run_calls,
             run_def_names: hydro.run_def_names,
             run_def_offsets: hydro.run_def_offsets,
+            provenance: hydro.provenance,
         });
         self.loaded.insert(key, index);
         self.by_name.insert(name, index);
@@ -10696,6 +10734,7 @@ def __getattr__(name):
         CompileOptions {
             types: TypeMode::None,
             semantics: SemanticsMode::HydroNative,
+            graph: false,
         }
     }
 
@@ -10703,6 +10742,7 @@ def __getattr__(name):
         CompileOptions {
             types: TypeMode::None,
             semantics: SemanticsMode::PythonCompatible,
+            graph: false,
         }
     }
 

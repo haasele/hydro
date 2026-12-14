@@ -17,9 +17,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use rustpython_parser::ast::{self, Ranged, Visitor};
-use rustpython_parser::text_size::TextRange;
+use rustpython_parser::text_size::{TextRange, TextSize};
 
 use crate::diag::Diagnostic;
+use crate::provenance::{self, ProvenanceCall};
 use crate::run_syntax::RunSyntax;
 use crate::strict::TypeMode;
 
@@ -60,6 +61,14 @@ pub struct Composable {
     pub function: String,
     pub signature: Signature,
     pub file: PathBuf,
+    /// 1-based definition line.
+    pub line: u32,
+    /// 1-based definition column.
+    pub col: u32,
+    /// Exclusive end line of the definition.
+    pub end_line: u32,
+    /// Exclusive end column on `end_line`.
+    pub end_col: u32,
     /// Defined under `composables/decorators/`; usable as `@decorators.x`.
     pub decorator: bool,
 }
@@ -157,12 +166,19 @@ impl Registry {
                 continue;
             }
             let signature = read_signature(&function, &source);
+            let (line, col) = crate::diag::line_col(&source, usize::from(function.range.start()));
+            let (end_line, end_col) =
+                crate::diag::line_col(&source, usize::from(function.range.end()));
             let entry = Composable {
                 address: String::new(),
                 module: module.clone(),
                 function: name.clone(),
                 signature,
                 file: path.to_path_buf(),
+                line,
+                col,
+                end_line,
+                end_col,
                 decorator,
             };
             self.insert(format!("{base}.{name}"), entry.clone());
@@ -346,16 +362,21 @@ fn annotation_text(annotation: &ast::Expr, source: &str) -> String {
 /// Per-module result of the `run` preparation pass.
 #[derive(Clone, Debug, Default)]
 pub struct HydroModule {
-    /// Byte offset of a run expression -> generated import alias.
+    /// Byte offset of a run expression -> generated import alias (or graph
+    /// wrapper name when runtime graphing is enabled).
     pub run_calls: HashMap<usize, String>,
     /// Names declared by `run name():`, in source order.
     pub run_def_names: Vec<String>,
     /// Start offsets of the rewritten `run name():` definitions.
     pub run_def_offsets: HashSet<usize>,
+    /// Statically resolved provenance of every `run` call in this module.
+    pub provenance: Vec<ProvenanceCall>,
 }
 
-/// Resolves `run`, decorators and composable imports for one parsed module and
-/// injects the ordinary imports that make the calls statically linkable.
+/// [`prepare_module_with_graph`] with the runtime execution graph disabled.
+///
+/// Kept as the HS2-compatible entry point: ordinary callers get exactly the
+/// previous lowering and no tracing code.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_module(
     module: &mut ast::ModModule,
@@ -367,8 +388,56 @@ pub fn prepare_module(
     is_composable_file: bool,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> HydroModule {
+    prepare_module_with_graph(
+        module,
+        source,
+        filename,
+        syntax,
+        registry,
+        types,
+        false,
+        is_composable_file,
+        diagnostics,
+    )
+}
+
+/// Resolves `run`, decorators and composable imports for one parsed module and
+/// injects the ordinary imports that make the calls statically linkable.
+///
+/// `graph` enables the opt-in runtime execution graph. When it is false (the
+/// default), no tracing code is generated at all: the compiled program is the
+/// same ordinary `run` lowering HS2 produced, so the disabled path is compiled
+/// out rather than paying a branch per call.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_module_with_graph(
+    module: &mut ast::ModModule,
+    source: &str,
+    filename: &str,
+    syntax: &RunSyntax,
+    registry: &Registry,
+    types: TypeMode,
+    graph: bool,
+    is_composable_file: bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> HydroModule {
     let mut info = HydroModule::default();
-    inject_run_calls(&mut module.body, syntax, &mut info);
+    let mut aliases = AliasGenerator::default();
+    let (enter_alias, exit_alias) = if graph {
+        (aliases.next("graph_enter"), aliases.next("graph_exit"))
+    } else {
+        (String::new(), String::new())
+    };
+    let mut graph_context = GraphContext {
+        enabled: graph,
+        source,
+        filename: relative_display(registry.root(), Path::new(filename)),
+        root: registry.root().to_path_buf(),
+        enter_alias: enter_alias.clone(),
+        exit_alias: exit_alias.clone(),
+        counter: 0,
+        used: false,
+    };
+    inject_run_calls(&mut module.body, syntax, &mut info, &mut graph_context);
     let (module_name, package) =
         module_identity(registry.root(), Path::new(filename), is_composable_file);
     check_composable_imports(
@@ -384,8 +453,8 @@ pub fn prepare_module(
     for statement in &module.body {
         collector.visit_stmt(statement.clone());
     }
-    let mut aliases = AliasGenerator::default();
     let mut imports: Vec<ast::Stmt> = Vec::new();
+    let mut injected: Vec<ast::Stmt> = Vec::new();
     for (start, value) in collector.run_exprs {
         let Some(call) = run_call(&value) else {
             diagnostics.push(
@@ -415,7 +484,33 @@ pub fn prepare_module(
             Ok(composable) => {
                 validate_call(composable, call, source, filename, types, diagnostics);
                 let alias = aliases.next("run");
-                info.run_calls.insert(start, alias.clone());
+                let site = graph_context.site(
+                    &address,
+                    span,
+                    &composable.file,
+                    composable.line,
+                    composable.col,
+                    composable.end_line,
+                    composable.end_col,
+                );
+                info.provenance
+                    .push(site.provenance("composable", &address));
+                if graph {
+                    let wrapper = graph_context.wrapper_name();
+                    injected.push(graph_wrapper_with(
+                        span,
+                        &wrapper,
+                        &alias,
+                        &enter_alias,
+                        &exit_alias,
+                        &site,
+                        &address,
+                        &graph_context.output_path(),
+                    ));
+                    info.run_calls.insert(start, wrapper);
+                } else {
+                    info.run_calls.insert(start, alias.clone());
+                }
                 imports.push(alias_import(composable, &alias, span));
             }
             Err(error) => diagnostics.push(resolve_error(source, filename, span, &address, error)),
@@ -431,6 +526,10 @@ pub fn prepare_module(
         &mut imports,
         diagnostics,
     );
+    if graph_context.used {
+        imports.push(native_import("_hydro_graph", "enter", &enter_alias));
+        imports.push(native_import("_hydro_graph", "exit", &exit_alias));
+    }
     // The injected imports must be bound before the first decorator or run
     // call executes. Their spans stay at the original source position, so this
     // reorder never affects diagnostics; the insertion point keeps the module
@@ -438,6 +537,7 @@ pub fn prepare_module(
     let index = import_insert_index(&module.body);
     let tail = module.body.split_off(index);
     module.body.extend(imports);
+    module.body.extend(injected);
     module.body.extend(tail);
     info
 }
@@ -541,22 +641,356 @@ fn alias_import(composable: &Composable, alias: &str, span: TextRange) -> ast::S
     })
 }
 
+fn native_import(module: &str, function: &str, alias: &str) -> ast::Stmt {
+    ast::Stmt::ImportFrom(ast::StmtImportFrom {
+        range: TextRange::default(),
+        module: Some(ast::Identifier::new(module.to_string())),
+        names: vec![ast::Alias {
+            range: TextRange::default(),
+            name: ast::Identifier::new(function.to_string()),
+            asname: Some(ast::Identifier::new(alias.to_string())),
+        }],
+        level: None,
+    })
+}
+
+/// Project-relative display path with `/` separators when `path` is below
+/// `root`; otherwise the original path string.
+fn relative_display(root: &Path, path: &Path) -> String {
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    match path.strip_prefix(&root) {
+        Ok(relative) => relative
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/"),
+        Err(_) => path.to_string_lossy().into_owned(),
+    }
+}
+
+/// One instrumented `run` call site. The same data feeds the generated
+/// wrapper, `provenance.json` and the runtime NDJSON record.
+#[derive(Clone, Debug)]
+struct GraphSite {
+    id: String,
+    caller_file: String,
+    caller_line: u32,
+    caller_col: u32,
+    caller_end_line: u32,
+    caller_end_col: u32,
+    callee_file: String,
+    callee_line: u32,
+    callee_col: u32,
+    callee_end_line: u32,
+    callee_end_col: u32,
+}
+
+impl GraphSite {
+    fn provenance(&self, kind: &str, address: &str) -> ProvenanceCall {
+        ProvenanceCall {
+            id: self.id.clone(),
+            kind: kind.to_string(),
+            address: address.to_string(),
+            caller_file: self.caller_file.clone(),
+            caller_line: self.caller_line,
+            caller_col: self.caller_col,
+            caller_end_line: self.caller_end_line,
+            caller_end_col: self.caller_end_col,
+            callee_file: self.callee_file.clone(),
+            callee_line: self.callee_line,
+            callee_col: self.callee_col,
+            callee_end_line: self.callee_end_line,
+            callee_end_col: self.callee_end_col,
+        }
+    }
+}
+
+struct GraphContext<'a> {
+    enabled: bool,
+    source: &'a str,
+    filename: String,
+    root: PathBuf,
+    enter_alias: String,
+    exit_alias: String,
+    counter: u32,
+    used: bool,
+}
+
+impl GraphContext<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn site(
+        &mut self,
+        address: &str,
+        caller: TextRange,
+        callee_file: &Path,
+        callee_line: u32,
+        callee_col: u32,
+        callee_end_line: u32,
+        callee_end_col: u32,
+    ) -> GraphSite {
+        let (line, col) = crate::diag::line_col(self.source, usize::from(caller.start()));
+        let (end_line, end_col) = crate::diag::line_col(self.source, usize::from(caller.end()));
+        GraphSite {
+            id: provenance::call_id(&self.filename, line, col, address),
+            caller_file: self.filename.clone(),
+            caller_line: line,
+            caller_col: col,
+            caller_end_line: end_line,
+            caller_end_col: end_col.max(col + 1),
+            callee_file: relative_display(&self.root, callee_file),
+            callee_line,
+            callee_col,
+            callee_end_line,
+            callee_end_col,
+        }
+    }
+
+    /// A `run name():` site: the caller and callee are the same file-local
+    /// definition.
+    fn local_site(&mut self, name: &str, range: TextRange) -> GraphSite {
+        let (line, col) = crate::diag::line_col(self.source, usize::from(range.start()));
+        let (end_line, end_col) = crate::diag::line_col(self.source, usize::from(range.end()));
+        GraphSite {
+            id: provenance::call_id(&self.filename, line, col, name),
+            caller_file: self.filename.clone(),
+            caller_line: line,
+            caller_col: col,
+            caller_end_line: end_line,
+            caller_end_col: end_col.max(col + 1),
+            callee_file: self.filename.clone(),
+            callee_line: line,
+            callee_col: col,
+            callee_end_line: end_line,
+            callee_end_col: end_col.max(col + 1),
+        }
+    }
+
+    fn wrapper_name(&mut self) -> String {
+        self.used = true;
+        let name = format!("__hydro_graph_run_{}", self.counter);
+        self.counter += 1;
+        name
+    }
+
+    /// A unique range for a generated wrapper definition.
+    ///
+    /// The lowerer keys top-level definition bodies by range start, so a local
+    /// wrapper must not share the wrapped `run name():` definition's offset.
+    /// Internal wrappers never render user diagnostics; any out-of-source
+    /// offset is clamped by the position helpers.
+    fn synthetic_range(&self, index: u32) -> TextRange {
+        TextRange::empty(TextSize::from(u32::MAX.saturating_sub(index + 1)))
+    }
+
+    fn output_path(&self) -> String {
+        self.root
+            .join(".hydro")
+            .join("graphs")
+            .join("execution.ndjson")
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// A generated wrapper:
+///
+/// ```python
+/// def __hydro_graph_run_0(*args, **kwargs):
+///     __hydro_graph_enter_0("<output>", "<id>", "<address>", "<caller>", ...)
+///     try:
+///         return <target>(*args, **kwargs)
+///     finally:
+///         __hydro_graph_exit_0("<output>", "<id>")
+/// ```
+///
+/// It is ordinary Hydro/Python code: the interpreter, JIT and AOT execute the
+/// same IR. `finally` always runs on a normal return and on an exception, so
+/// the sink sees an `end` event with `status: failed` during unwinding.
+fn name_expr(name: &str, range: TextRange) -> ast::Expr {
+    ast::Expr::Name(ast::ExprName {
+        range,
+        id: ast::Identifier::new(name.to_string()),
+        ctx: ast::ExprContext::Load,
+    })
+}
+
+fn str_expr(value: &str, range: TextRange) -> ast::Expr {
+    ast::Expr::Constant(ast::ExprConstant {
+        range,
+        value: ast::Constant::Str(value.to_string()),
+        kind: None,
+    })
+}
+
+fn int_expr(value: u32, range: TextRange) -> ast::Expr {
+    ast::Expr::Constant(ast::ExprConstant {
+        range,
+        value: ast::Constant::Int(ast::bigint::BigInt::from(value)),
+        kind: None,
+    })
+}
+
+fn bool_expr(value: bool, range: TextRange) -> ast::Expr {
+    ast::Expr::Constant(ast::ExprConstant {
+        range,
+        value: ast::Constant::Bool(value),
+        kind: None,
+    })
+}
+
+fn assign(name: &str, value: ast::Expr, range: TextRange) -> ast::Stmt {
+    ast::Stmt::Assign(ast::StmtAssign {
+        range,
+        targets: vec![ast::Expr::Name(ast::ExprName {
+            range,
+            id: ast::Identifier::new(name.to_string()),
+            ctx: ast::ExprContext::Store,
+        })],
+        value: Box::new(value),
+        type_comment: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn graph_wrapper_with(
+    range: TextRange,
+    wrapper: &str,
+    target: &str,
+    enter_alias: &str,
+    exit_alias: &str,
+    site: &GraphSite,
+    address: &str,
+    output: &str,
+) -> ast::Stmt {
+    let enter = ast::Expr::Call(ast::ExprCall {
+        range,
+        func: Box::new(name_expr(enter_alias, range)),
+        args: vec![
+            str_expr(output, range),
+            str_expr(&site.id, range),
+            str_expr(address, range),
+            str_expr(&site.caller_file, range),
+            int_expr(site.caller_line, range),
+            int_expr(site.caller_col, range),
+            int_expr(site.caller_end_line, range),
+            int_expr(site.caller_end_col, range),
+            str_expr(&site.callee_file, range),
+            int_expr(site.callee_line, range),
+            int_expr(site.callee_col, range),
+            int_expr(site.callee_end_line, range),
+            int_expr(site.callee_end_col, range),
+        ],
+        keywords: Vec::new(),
+    });
+    let exit = ast::Expr::Call(ast::ExprCall {
+        range,
+        func: Box::new(name_expr(exit_alias, range)),
+        args: vec![
+            str_expr(output, range),
+            str_expr(&site.id, range),
+            name_expr("__hydro_graph_ok", range),
+        ],
+        keywords: Vec::new(),
+    });
+    let before = ast::Stmt::Expr(ast::StmtExpr {
+        range,
+        value: Box::new(enter),
+    });
+    let target_call = ast::Expr::Call(ast::ExprCall {
+        range,
+        func: Box::new(name_expr(target, range)),
+        args: vec![ast::Expr::Starred(ast::ExprStarred {
+            range,
+            value: Box::new(name_expr("args", range)),
+            ctx: ast::ExprContext::Load,
+        })],
+        keywords: vec![ast::Keyword {
+            range,
+            arg: None,
+            value: name_expr("kwargs", range),
+        }],
+    });
+    let try_body = ast::Stmt::Try(ast::StmtTry {
+        range,
+        body: vec![
+            assign("__hydro_graph_ok", bool_expr(false, range), range),
+            assign("__hydro_graph_result", target_call, range),
+            assign("__hydro_graph_ok", bool_expr(true, range), range),
+            ast::Stmt::Return(ast::StmtReturn {
+                range,
+                value: Some(Box::new(name_expr("__hydro_graph_result", range))),
+            }),
+        ],
+        handlers: Vec::new(),
+        orelse: Vec::new(),
+        finalbody: vec![ast::Stmt::Expr(ast::StmtExpr {
+            range,
+            value: Box::new(exit),
+        })],
+    });
+    let vararg = ast::Arg {
+        range,
+        arg: ast::Identifier::new("args".to_string()),
+        annotation: None,
+        type_comment: None,
+    };
+    let kwarg = ast::Arg {
+        range,
+        arg: ast::Identifier::new("kwargs".to_string()),
+        annotation: None,
+        type_comment: None,
+    };
+    ast::Stmt::FunctionDef(ast::StmtFunctionDef {
+        range,
+        name: ast::Identifier::new(wrapper.to_string()),
+        args: Box::new(ast::Arguments {
+            range: range.into(),
+            posonlyargs: Vec::new(),
+            args: Vec::new(),
+            vararg: Some(Box::new(vararg)),
+            kwonlyargs: Vec::new(),
+            kwarg: Some(Box::new(kwarg)),
+        }),
+        body: vec![before, try_body],
+        decorator_list: Vec::new(),
+        returns: None,
+        type_comment: None,
+        type_params: Vec::new(),
+    })
+}
+
 #[derive(Default)]
 struct AliasGenerator {
     run: u32,
     decorator: u32,
+    graph_enter: u32,
+    graph_exit: u32,
 }
 
 impl AliasGenerator {
     fn next(&mut self, kind: &str) -> String {
-        if kind == "run" {
-            let alias = format!("__hydro_run_{}", self.run);
-            self.run += 1;
-            alias
-        } else {
-            let alias = format!("__hydro_decorator_{}", self.decorator);
-            self.decorator += 1;
-            alias
+        match kind {
+            "run" => {
+                let alias = format!("__hydro_run_{}", self.run);
+                self.run += 1;
+                alias
+            }
+            "graph_enter" => {
+                let alias = format!("__hydro_graph_enter_{}", self.graph_enter);
+                self.graph_enter += 1;
+                alias
+            }
+            "graph_exit" => {
+                let alias = format!("__hydro_graph_exit_{}", self.graph_exit);
+                self.graph_exit += 1;
+                alias
+            }
+            _ => {
+                let alias = format!("__hydro_decorator_{}", self.decorator);
+                self.decorator += 1;
+                alias
+            }
         }
     }
 }
@@ -766,7 +1200,12 @@ fn simple_annotation(annotation: &str) -> Option<&'static str> {
     }
 }
 
-fn inject_run_calls(stmts: &mut Vec<ast::Stmt>, syntax: &RunSyntax, info: &mut HydroModule) {
+fn inject_run_calls(
+    stmts: &mut Vec<ast::Stmt>,
+    syntax: &RunSyntax,
+    info: &mut HydroModule,
+    graph: &mut GraphContext<'_>,
+) {
     let mut index = 0;
     while index < stmts.len() {
         let start = usize::from(stmts[index].range().start());
@@ -776,63 +1215,95 @@ fn inject_run_calls(stmts: &mut Vec<ast::Stmt>, syntax: &RunSyntax, info: &mut H
             }
             _ => None,
         };
-        recurse_bodies(&mut stmts[index], syntax, info);
+        recurse_bodies(&mut stmts[index], syntax, info, graph);
         if let Some((name, range)) = function {
             info.run_def_names.push(name.clone());
             info.run_def_offsets.insert(start);
-            let call = call_stmt(&name, range);
-            stmts.insert(index + 1, call);
-            index += 1;
+            let site = graph.local_site(&name, range);
+            info.provenance.push(site.provenance("local", &name));
+            if graph.enabled {
+                let site_index = graph.counter;
+                let wrapper = graph.wrapper_name();
+                let definition = graph_wrapper_with(
+                    graph.synthetic_range(site_index),
+                    &wrapper,
+                    &name,
+                    &graph.enter_alias.clone(),
+                    &graph.exit_alias.clone(),
+                    &site,
+                    &name,
+                    &graph.output_path(),
+                );
+                let call = call_stmt(&wrapper, range);
+                stmts.insert(index + 1, definition);
+                stmts.insert(index + 2, call);
+                index += 2;
+            } else {
+                let call = call_stmt(&name, range);
+                stmts.insert(index + 1, call);
+                index += 1;
+            }
         }
         index += 1;
     }
 }
 
-fn recurse_bodies(stmt: &mut ast::Stmt, syntax: &RunSyntax, info: &mut HydroModule) {
+fn recurse_bodies(
+    stmt: &mut ast::Stmt,
+    syntax: &RunSyntax,
+    info: &mut HydroModule,
+    graph: &mut GraphContext<'_>,
+) {
     match stmt {
-        ast::Stmt::FunctionDef(function) => inject_run_calls(&mut function.body, syntax, info),
-        ast::Stmt::AsyncFunctionDef(function) => inject_run_calls(&mut function.body, syntax, info),
-        ast::Stmt::ClassDef(class) => inject_run_calls(&mut class.body, syntax, info),
+        ast::Stmt::FunctionDef(function) => {
+            inject_run_calls(&mut function.body, syntax, info, graph)
+        }
+        ast::Stmt::AsyncFunctionDef(function) => {
+            inject_run_calls(&mut function.body, syntax, info, graph)
+        }
+        ast::Stmt::ClassDef(class) => inject_run_calls(&mut class.body, syntax, info, graph),
         ast::Stmt::If(statement) => {
-            inject_run_calls(&mut statement.body, syntax, info);
-            inject_run_calls(&mut statement.orelse, syntax, info);
+            inject_run_calls(&mut statement.body, syntax, info, graph);
+            inject_run_calls(&mut statement.orelse, syntax, info, graph);
         }
         ast::Stmt::For(statement) => {
-            inject_run_calls(&mut statement.body, syntax, info);
-            inject_run_calls(&mut statement.orelse, syntax, info);
+            inject_run_calls(&mut statement.body, syntax, info, graph);
+            inject_run_calls(&mut statement.orelse, syntax, info, graph);
         }
         ast::Stmt::AsyncFor(statement) => {
-            inject_run_calls(&mut statement.body, syntax, info);
-            inject_run_calls(&mut statement.orelse, syntax, info);
+            inject_run_calls(&mut statement.body, syntax, info, graph);
+            inject_run_calls(&mut statement.orelse, syntax, info, graph);
         }
         ast::Stmt::While(statement) => {
-            inject_run_calls(&mut statement.body, syntax, info);
-            inject_run_calls(&mut statement.orelse, syntax, info);
+            inject_run_calls(&mut statement.body, syntax, info, graph);
+            inject_run_calls(&mut statement.orelse, syntax, info, graph);
         }
-        ast::Stmt::With(statement) => inject_run_calls(&mut statement.body, syntax, info),
-        ast::Stmt::AsyncWith(statement) => inject_run_calls(&mut statement.body, syntax, info),
+        ast::Stmt::With(statement) => inject_run_calls(&mut statement.body, syntax, info, graph),
+        ast::Stmt::AsyncWith(statement) => {
+            inject_run_calls(&mut statement.body, syntax, info, graph)
+        }
         ast::Stmt::Match(statement) => {
             for case in &mut statement.cases {
-                inject_run_calls(&mut case.body, syntax, info);
+                inject_run_calls(&mut case.body, syntax, info, graph);
             }
         }
         ast::Stmt::Try(statement) => {
-            inject_run_calls(&mut statement.body, syntax, info);
+            inject_run_calls(&mut statement.body, syntax, info, graph);
             for handler in &mut statement.handlers {
                 let ast::ExceptHandler::ExceptHandler(handler) = handler;
-                inject_run_calls(&mut handler.body, syntax, info);
+                inject_run_calls(&mut handler.body, syntax, info, graph);
             }
-            inject_run_calls(&mut statement.orelse, syntax, info);
-            inject_run_calls(&mut statement.finalbody, syntax, info);
+            inject_run_calls(&mut statement.orelse, syntax, info, graph);
+            inject_run_calls(&mut statement.finalbody, syntax, info, graph);
         }
         ast::Stmt::TryStar(statement) => {
-            inject_run_calls(&mut statement.body, syntax, info);
+            inject_run_calls(&mut statement.body, syntax, info, graph);
             for handler in &mut statement.handlers {
                 let ast::ExceptHandler::ExceptHandler(handler) = handler;
-                inject_run_calls(&mut handler.body, syntax, info);
+                inject_run_calls(&mut handler.body, syntax, info, graph);
             }
-            inject_run_calls(&mut statement.orelse, syntax, info);
-            inject_run_calls(&mut statement.finalbody, syntax, info);
+            inject_run_calls(&mut statement.orelse, syntax, info, graph);
+            inject_run_calls(&mut statement.finalbody, syntax, info, graph);
         }
         _ => {}
     }
