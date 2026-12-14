@@ -11,7 +11,11 @@ use super::super::prelude::*;
 pub(crate) static SSL_FUNCTIONS: [FunctionSpec; 11] = [
         kw_dynamic("SSLContext", 0, 1, Type::Any, &[]),
         kw_dynamic("create_default_context", 0, 4, Type::Any, &[]),
-        f("_ssl_context_wrap_socket", 2, 4, Type::Any),
+        // The method form also accepts CPython's handshake keywords
+        // (`do_handshake_on_connect`, `suppress_ragged_eofs`, `session`),
+        // which the runtime binds and then ignores because `wrap_socket`
+        // completes the handshake itself.
+        f("_ssl_context_wrap_socket", 2, 8, Type::Any),
         f("_ssl_context_load_verify_locations", 1, 4, Type::Any),
         f("_ssl_context_load_cert_chain", 2, 4, Type::Any),
         f("_ssl_context_set_ciphers", 2, 2, Type::Any),

@@ -4095,8 +4095,18 @@ pub(crate) fn call_kw(
             return map_many_strict(arguments[0], &arguments[1..], strict);
         }
         // `print(*args, sep=..., end=..., file=..., flush=...)` is one of the
-        // builtins with runtime keyword parameters.
-        if matches!(&func.body, FunctionBody::Builtin(Builtin::Print)) {
+        // builtins with runtime keyword parameters. The name may arrive as the
+        // canonical builtin value or as the `builtins.print` module wrapper
+        // (a name lookup inside `exec`/doctest namespaces does the latter).
+        if matches!(&func.body, FunctionBody::Builtin(Builtin::Print))
+            || matches!(
+                &func.body,
+                FunctionBody::Native {
+                    module: "builtins",
+                    name: "print",
+                }
+            )
+        {
             let mut keywords: Vec<(String, i64)> = Vec::with_capacity(kwargc);
             if kwargc > 0 {
                 if kw_argv.is_null() {

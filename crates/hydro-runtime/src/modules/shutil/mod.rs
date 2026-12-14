@@ -81,16 +81,32 @@ fn optional_path(
 ) -> Result<Option<String>, i64> {
     match args.get(index).copied() {
         None | Some(NONE) => Ok(None),
-        Some(arg) => match value::as_path_like(arg) {
-            Some(text) => Ok(Some(text.to_string())),
-            None => Err(exc::raise_with_message(
+        Some(arg) => {
+            if let Some(text) = value::as_path_like(arg) {
+                return Ok(Some(text.to_string()));
+            }
+            // A path-like *instance* (an `importlib.resources` Traversable,
+            // a custom `os.PathLike`) resolves through `__fspath__`, exactly
+            // like CPython's `os.fspath` operand conversion.
+            if let Some(instance) = value::as_instance(arg) {
+                if crate::modules::os::class_has_fspath(instance.class) {
+                    let resolved = crate::modules::helpers::paths::os_fspath(arg);
+                    if exc::pending() {
+                        return Err(NONE);
+                    }
+                    if let Some(text) = value::as_str(resolved) {
+                        return Ok(Some(text.to_string()));
+                    }
+                }
+            }
+            Err(exc::raise_with_message(
                 TYPE_ERROR,
                 &format!(
                     "{function}() argument '{name}' must be str or pathlib.Path, not {}",
                     value::type_name(arg)
                 ),
-            )),
-        },
+            ))
+        }
     }
 }
 

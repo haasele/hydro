@@ -103,6 +103,13 @@ fn traversable_class() -> i64 {
             native(TRAVERSABLE_JOINPATH, usize::MAX),
             MethodKind::Normal,
         ),
+        // `Traversable.__truediv__` is `joinpath(child)` (importlib.resources.abc),
+        // used as `resources.files(pkg) / "data.txt"`.
+        (
+            "__truediv__".to_string(),
+            native(TRAVERSABLE_JOINPATH, 2),
+            MethodKind::Normal,
+        ),
         (
             "read_text".to_string(),
             native(TRAVERSABLE_READ_TEXT, 3),
@@ -442,10 +449,10 @@ pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) 
 }
 
 fn traversable_enter(args: &[i64]) -> i64 {
-    match path_of(args[0]) {
-        Ok(path) => value::str_alloc(path.to_string_lossy().into_owned()),
-        Err(raised) => raised,
-    }
+    // `as_file`/`path` yield the Traversable itself (CPython yields a
+    // `pathlib.Path` here); it is path-like through `__fspath__` and keeps
+    // the `name`/`read_*` surface callers use.
+    args[0]
 }
 
 fn traversable_init(args: &[i64]) -> i64 {
