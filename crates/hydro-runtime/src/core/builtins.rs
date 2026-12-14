@@ -16066,6 +16066,26 @@ mod tests {
         );
     }
 
+    /// Writing a lone surrogate through `print` must fail like CPython's
+    /// strict UTF-8 `sys.stdout` instead of exposing the runtime's internal
+    /// surrogate mirror as a private-use code point. This is the end-to-end
+    /// shape of `examples/builtins.py`, where `except ValueError` catches the
+    /// `UnicodeEncodeError` and prints its message.
+    #[test]
+    fn print_of_a_lone_surrogate_raises_unicode_encode_error() {
+        exc::init();
+        let surrogate = builtin_call(Builtin::Chr, &[int(0xD800)]);
+        assert!(!exc::pending(), "chr accepts a lone surrogate");
+        assert_eq!(builtin_call(Builtin::Print, &[surrogate]), NONE);
+        assert_eq!(exc::pending_tag(), crate::exc::UNICODE_ENCODE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "'utf-8' codec can't encode character '\\ud800' in position 0: \
+             surrogates not allowed"
+        );
+        exc::clear();
+    }
+
     #[test]
     fn ord_and_chr_round_trip() {
         exc::init();
