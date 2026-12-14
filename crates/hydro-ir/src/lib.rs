@@ -25,6 +25,7 @@
 pub mod compat;
 mod ir;
 mod model;
+pub mod semantics;
 pub mod stdlib;
 
 #[cfg(test)]
@@ -39,3 +40,4 @@ pub use crate::ir::{
 pub use crate::model::{
     BinOp, BoolOp, Builtin, Callee, Const, ExcKind, FunctionId, LocalId, Type, UnOp,
 };
+pub use crate::semantics::SemanticsMode;

@@ -12,13 +12,22 @@
 //! on top of the same parser, lowerer and type checker, preserving modules,
 //! import bindings and session globals between fragments.
 
+pub mod config;
 pub mod diag;
+pub mod layers;
 mod lower;
+pub mod project;
 mod sema;
 pub mod session;
 pub mod strict;
 
+pub use config::{parse_hydro_toml, ProjectConfig};
 pub use diag::Diagnostic;
+use hydro_ir::SemanticsMode;
+pub use layers::{
+    check_project, CheckedProject, DependencyGraph, GraphEdge, GraphNode, Role, ROOTS,
+};
+pub use project::{init_project, scaffold_files, ScaffoldFile};
 pub use session::{
     is_incomplete, SessionCompiler, SessionEntry, SessionFragment, SessionImport, SessionOptions,
 };
@@ -99,22 +108,65 @@ pub fn check_file_with_options(
 ) -> Result<Program, Vec<Diagnostic>> {
     let display = path.to_string_lossy().into_owned();
     let entry = fs::read_to_string(path).unwrap_or_default();
-    let mode = mode_pragma(&entry).unwrap_or(options.types);
-    let mut strict_diagnostics = strict::analyze(&entry, &display, mode);
-    let result = check_file(path);
+    let discovered = config::discover(path)?;
+    let semantics = if options.semantics.is_hydro() {
+        SemanticsMode::HydroNative
+    } else {
+        discovered
+            .as_ref()
+            .and_then(|found| found.config.semantics)
+            .unwrap_or_default()
+    };
+    let project_root = discovered
+        .as_ref()
+        .map(|found| found.root.clone())
+        .or_else(|| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut diagnostics = Vec::new();
+    if semantics.is_hydro() {
+        let checked = layers::check_project(&project_root);
+        // The graph is part of the result, including when it contains the
+        // violating edges. A write failure is not a source error.
+        let _ = checked.graph.write(&project_root);
+        diagnostics.extend(checked.diagnostics);
+    }
+    let mode = mode_pragma(&entry)
+        .or_else(|| discovered.as_ref().and_then(|found| found.config.types))
+        .unwrap_or(options.types);
+    diagnostics.extend(strict::analyze(&entry, &display, mode));
+    let result = if semantics.is_hydro() {
+        // Hydro projects import `composables`/`models` from the project root,
+        // not only from the entry file's directory.
+        check_file_uncached_with_root(path, Some(&project_root))
+    } else {
+        check_file(path)
+    };
     match result {
-        Ok(program) if strict_diagnostics.is_empty() => Ok(program),
+        Ok(program) if diagnostics.is_empty() => Ok(program),
         Ok(_) => {
-            strict_diagnostics.sort_by_key(|a| (a.line, a.col));
-            Err(strict_diagnostics)
+            diagnostics.sort_by_key(|a| (a.file.clone(), a.line, a.col));
+            diagnostics.dedup();
+            Err(diagnostics)
         }
-        Err(mut diagnostics) => {
-            strict_diagnostics.append(&mut diagnostics);
-            strict_diagnostics.sort_by_key(|a| (a.line, a.col));
-            strict_diagnostics.dedup();
-            Err(strict_diagnostics)
+        Err(mut errors) => {
+            diagnostics.append(&mut errors);
+            diagnostics.sort_by_key(|a| (a.file.clone(), a.line, a.col));
+            diagnostics.dedup();
+            Err(diagnostics)
         }
     }
+}
+
+/// Compiles `path` with the `hydro.toml` half of the semantics contract.
+///
+/// This is the Tea-side entry point for a command that does not pass
+/// `--use-hydro-semantics`: the nearest `hydro.toml` activates Hydro semantics
+/// only when it contains `semantics = "hydro"`. Pass a [`CompileOptions`] with
+/// [`SemanticsMode::HydroNative`] to `check_file_with_options` for the explicit
+/// flag path.
+pub fn check_file_resolved(path: &Path) -> Result<Program, Vec<Diagnostic>> {
+    let options = config::options_for_path(path)?;
+    check_file_with_options(path, &options)
 }
 
 /// Whether the entry-unit compile-time checks are enabled for a project
@@ -226,14 +278,32 @@ pub fn check_file(path: &Path) -> Result<Program, Vec<Diagnostic>> {
 }
 
 fn check_file_uncached(path: &Path) -> Result<Program, Vec<Diagnostic>> {
+    check_file_uncached_with_root(path, None)
+}
+
+/// Like [`check_file_uncached`], with an optional project root added to the
+/// module search path.
+///
+/// Hydro-native projects pass the directory containing `hydro.toml`, so
+/// `from composables.greeting import greeting` (and `models`/`connectors`) is
+/// importable from `executors/`. The default mode passes `None` and keeps the
+/// historical entry-directory search exactly.
+fn check_file_uncached_with_root(
+    path: &Path,
+    module_root: Option<&Path>,
+) -> Result<Program, Vec<Diagnostic>> {
     let mut loader = ModuleLoader::default();
     let display = path.to_path_buf();
     let key = fs::canonicalize(path).unwrap_or_else(|_| display.clone());
-    let root = display
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
+    let root = module_root
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            display
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| Path::new(".").to_path_buf());
     let entry = loader.load_file(
         key,
         display,
@@ -6037,6 +6107,9 @@ mod tests {
 
         fn write(&self, name: &str, source: &str) -> PathBuf {
             let path = self.path.join(name);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create source directory");
+            }
             fs::write(&path, source).expect("write source");
             path
         }
@@ -10327,6 +10400,205 @@ def __getattr__(name):
             initializer_names(&program).contains(&"pkg.helper.<module>"),
             "a class-body import must link its module: {:?}",
             initializer_names(&program)
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Hydro semantics: mode plumbing and layer checks
+    // ------------------------------------------------------------------
+
+    fn hydro_options() -> CompileOptions {
+        CompileOptions {
+            types: TypeMode::None,
+            semantics: SemanticsMode::HydroNative,
+        }
+    }
+
+    fn python_options() -> CompileOptions {
+        CompileOptions {
+            types: TypeMode::None,
+            semantics: SemanticsMode::PythonCompatible,
+        }
+    }
+
+    #[test]
+    fn python_compatible_mode_keeps_the_default_pipeline_output() {
+        let dir = TestDir::new("semantics-default-output");
+        dir.write("helper.py", "def value() -> int:\n    return 1\n");
+        let main = dir.write(
+            "main.py",
+            "from helper import value\n\ndef read() -> int:\n    return value()\n\nprint(read())\n",
+        );
+        let default = program(&main);
+        let explicit =
+            check_file_with_options(&main, &python_options()).expect("python-compatible compile");
+        assert_eq!(
+            format!("{default:?}"),
+            format!("{explicit:?}"),
+            "the default pipeline must not change"
+        );
+    }
+
+    #[test]
+    fn composables_and_def_in_executors_compile_without_the_option() {
+        let dir = TestDir::new("semantics-disabled");
+        dir.write(
+            "composables/greeting.py",
+            "def greeting() -> str:\n    return 'hi'\n",
+        );
+        let main = dir.write(
+            "executors/main.py",
+            "def main() -> int:\n    return 1\n\nprint(main())\n",
+        );
+        let program = program(&main);
+        assert!(!program.functions.is_empty());
+        let options = check_file_with_options(&main, &python_options()).expect("unchanged");
+        assert_eq!(
+            format!("{program:?}"),
+            format!("{options:?}"),
+            "a composables/ directory and a def in executors/ are ordinary Python"
+        );
+    }
+
+    #[test]
+    fn hydro_mode_accepts_the_layout_and_activates_through_hydro_toml() {
+        let dir = TestDir::new("semantics-activated");
+        dir.write(
+            "hydro.toml",
+            "[project]\nname = \"demo\"\nsemantics = \"hydro\"\n",
+        );
+        dir.write(
+            "composables/greeting.py",
+            "def greeting(name: str) -> str:\n    return 'Hi ' + name\n",
+        );
+        let main = dir.write(
+            "executors/main.py",
+            "from composables.greeting import greeting\n\nprint(greeting('Hydro'))\n",
+        );
+        // `check_file_resolved` reads hydro.toml; the explicit options entry
+        // point is exercised below. Neither calls `check_file` (default mode).
+        let options = hydro_options();
+        let _ = check_file_with_options(&main, &options).expect("hydro mode accepts the layout");
+        let _ = check_file_resolved(&main);
+        assert!(dir.path.join(".hydro/graphs/dependencies.json").is_file());
+    }
+
+    #[test]
+    fn hydro_mode_reports_def_placement_and_still_writes_the_graph() {
+        let dir = TestDir::new("semantics-placement");
+        dir.write(
+            "hydro.toml",
+            "[project]\nname = \"demo\"\nsemantics = \"hydro\"\n",
+        );
+        let main = dir.write("executors/main.py", "print('hi')\n");
+        for role in ["connectors", "api"] {
+            dir.write(
+                &format!("{role}/bad.py"),
+                "def helper() -> int:\n    return 1\n",
+            );
+        }
+        let diagnostics =
+            check_file_with_options(&main, &hydro_options()).expect_err("def outside composables");
+        let placement: Vec<&Diagnostic> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == layers::layer_codes::PLACEMENT)
+            .collect();
+        assert_eq!(placement.len(), 2, "{diagnostics:?}");
+        assert!(
+            dir.path.join(".hydro/graphs/dependencies.json").is_file(),
+            "the graph is produced for violations too"
+        );
+    }
+
+    #[test]
+    fn hydro_mode_reports_layer_violations_and_cycles() {
+        let dir = TestDir::new("semantics-layers");
+        dir.write(
+            "hydro.toml",
+            "[project]\nname = \"demo\"\nsemantics = \"hydro\"\n",
+        );
+        let main = dir.write("main.py", "print('hi')\n");
+        dir.write(
+            "composables/a.py",
+            "from executors import main\n\ndef a() -> int:\n    return 1\n",
+        );
+        dir.write(
+            "executors/main.py",
+            "from composables.a import a\n\nprint(a())\n",
+        );
+        let diagnostics =
+            check_file_with_options(&main, &hydro_options()).expect_err("layer violation");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == layers::layer_codes::LAYER
+                    && diagnostic.message.contains("composables")
+                    && diagnostic.message.contains("executors")),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == layers::layer_codes::CYCLE),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.line > 0
+                    && diagnostic.file.contains("composables/a.py")),
+            "a cycle keeps file:line: {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn hydro_toml_key_activates_the_checker_without_the_flag() {
+        let dir = TestDir::new("semantics-toml-activation");
+        dir.write(
+            "hydro.toml",
+            "[project]\nname = \"demo\"\nsemantics = \"hydro\"\n",
+        );
+        let main = dir.write("main.py", "print('hi')\n");
+        dir.write("connectors/bad.py", "def helper() -> int:\n    return 1\n");
+        let options = CompileOptions {
+            types: TypeMode::None,
+            ..CompileOptions::default()
+        };
+        let diagnostics = check_file_with_options(&main, &options)
+            .expect_err("hydro.toml activates the layer checker");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == layers::layer_codes::PLACEMENT),
+            "{diagnostics:?}"
+        );
+        let diagnostics =
+            check_file_resolved(&main).expect_err("check_file_resolved reads hydro.toml");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == layers::layer_codes::PLACEMENT),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn hydro_toml_without_the_key_does_not_activate_the_mode() {
+        let dir = TestDir::new("semantics-not-activated");
+        dir.write("hydro.toml", "[project]\nname = \"demo\"\n");
+        dir.write(
+            "composables/greeting.py",
+            "def greeting() -> str:\n    return 'hi'\n",
+        );
+        let main = dir.write(
+            "executors/main.py",
+            "def main() -> int:\n    return 1\n\nprint(main())\n",
+        );
+        check_file_with_options(&main, &python_options()).expect("no activation");
+        let discovered = config::discover(&main).expect("discover").expect("config");
+        assert_eq!(
+            discovered.config.semantics, None,
+            "the file alone activates nothing"
         );
     }
 }

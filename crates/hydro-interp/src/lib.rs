@@ -56,7 +56,7 @@ mod tests;
 
 use std::sync::Arc;
 
-use hydro_ir::{FunctionId, Program};
+use hydro_ir::{FunctionId, Program, SemanticsMode};
 use hydro_runtime::abi;
 use hydro_runtime::host as runtime_host;
 
@@ -68,6 +68,16 @@ pub use session::FragmentOutcome;
 ///
 /// A plain [`Interp::run`]/[`Interp::call`] passes `None`: nothing is flushed
 /// and no expression is echoed.
+/// Per-interpreter options.
+///
+/// The semantics mode is carried for symmetry with the frontend and codegen
+/// option structs; the tree-walk interpreter executes the same typed IR in
+/// both modes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InterpOptions {
+    pub semantics: SemanticsMode,
+}
+
 pub(crate) struct FragmentMeta<'a> {
     /// Source-level module bindings flushed into the module global table when
     /// the fragment's module body exits, whether it completed or raised.
@@ -88,15 +98,23 @@ pub struct Interp {
     /// currently running with echo enabled. Reset before every other
     /// top-level statement, so only a trailing expression yields a value.
     last_value: Option<i64>,
+    /// Semantics mode this session was created with.
+    pub semantics: SemanticsMode,
 }
 
 impl Interp {
     pub fn new(module: impl Into<String>) -> Interp {
+        Interp::with_options(module, InterpOptions::default())
+    }
+
+    /// Creates a session with explicit options.
+    pub fn with_options(module: impl Into<String>, options: InterpOptions) -> Interp {
         Interp {
             programs: Vec::new(),
             module: module.into(),
             frames: Vec::new(),
             last_value: None,
+            semantics: options.semantics,
         }
     }
 

@@ -70,8 +70,16 @@ actionable hint exists.
 | `HYD0201` | Unknown method or attribute |
 | `HYD0202` | Indexing, slicing or subscript assignment |
 | `HYD0301` | Annotation or declaration validation |
+| `HYD0401` | `hydro.toml` parsing/unknown key/value, or a refused project `init` |
+| `HYD0402` | Hydro semantics: `def`/`class` in the wrong project directory |
+| `HYD0403` | Hydro semantics: invalid or ambiguous composable address |
+| `HYD0404` | Hydro semantics: model kind mismatch or duplicate model address |
+| `HYD0405` | Hydro semantics: dependency direction violation |
+| `HYD0406` | Hydro semantics: dependency cycle |
+| `HYD0407` | Hydro semantics: AOT artifact built for a different mode |
 
-Codes are stable: tests and tooling may match them.
+Codes are stable: tests and tooling may match them. The `HYD04xx` block is
+documented in [`HYDRO_SEMANTICS.md`](HYDRO_SEMANTICS.md#diagnostics-hyd04xx).
 
 ## JSON schema
 

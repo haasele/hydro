@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use hydro_ir::Program;
+use hydro_ir::{Program, SemanticsMode};
 
 mod backend;
 mod lower;
@@ -81,7 +81,111 @@ pub fn compile_object_with_options(
     program: &Program,
     options: &CodegenOptions,
 ) -> Result<Vec<u8>, CodegenError> {
-    backend::aot::compile(program, options)
+    compile_object_with_semantics(program, options, SemanticsMode::PythonCompatible)
+}
+
+/// Compile the program to a relocatable native object file for one semantics
+/// mode.
+///
+/// The mode does not change generated code (the frontend has already applied
+/// the project checks), but a Hydro-native object carries a `.hydro.aot`
+/// metadata section so a stale artifact built for the other mode can be
+/// rejected instead of silently reused.
+pub fn compile_object_with_semantics(
+    program: &Program,
+    options: &CodegenOptions,
+    semantics: SemanticsMode,
+) -> Result<Vec<u8>, CodegenError> {
+    backend::aot::compile(program, options, semantics)
+}
+
+/// Build a stable cache key for an AOT compilation.
+///
+/// The key covers the typed program, the codegen options and the semantics
+/// mode. Tea (or any cache owner) folds this into its local cache key, so a
+/// Python-compatible and a Hydro-native build of the same source never collide.
+pub fn aot_cache_key(
+    program: &Program,
+    options: &CodegenOptions,
+    semantics: SemanticsMode,
+) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    b"hydro-aot-cache-v1".hash(&mut hasher);
+    format!("{program:?}").hash(&mut hasher);
+    options.collect_profile.hash(&mut hasher);
+    let mut hot: Vec<(&String, &u64)> = options.hot_functions.iter().collect();
+    hot.sort();
+    for (name, count) in hot {
+        name.hash(&mut hasher);
+        count.hash(&mut hasher);
+    }
+    semantics.name().hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// Marker that prefixes the `.hydro.aot` metadata payload.
+pub const AOT_METADATA_MAGIC: &[u8] = b"HYDRO-AOT-METADATA-v1\0";
+
+/// Stable diagnostic code for an AOT semantics mismatch.
+pub const AOT_SEMANTICS_CODE: &str = "HYD0407";
+
+/// Encodes the mode marker embedded in a Hydro-native AOT object.
+pub fn aot_metadata(semantics: SemanticsMode) -> Vec<u8> {
+    let mut bytes = AOT_METADATA_MAGIC.to_vec();
+    bytes.extend_from_slice(semantics.name().as_bytes());
+    bytes.push(0);
+    bytes
+}
+
+/// Reads the semantics mode from an AOT object produced by this crate.
+///
+/// `None` means the object predates the marker, which is the default
+/// (Python-compatible) mode.
+pub fn aot_artifact_semantics(object: &[u8]) -> Option<SemanticsMode> {
+    let start = object
+        .windows(AOT_METADATA_MAGIC.len())
+        .position(|window| window == AOT_METADATA_MAGIC)?
+        + AOT_METADATA_MAGIC.len();
+    let rest = &object[start..];
+    let end = rest
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(rest.len());
+    std::str::from_utf8(&rest[..end])
+        .ok()
+        .and_then(SemanticsMode::parse)
+}
+
+/// Rejects an AOT artifact built for a different semantics mode.
+pub fn check_aot_semantics(
+    object: &[u8],
+    requested: SemanticsMode,
+) -> Result<SemanticsMode, CodegenError> {
+    let stored = aot_artifact_semantics(object).unwrap_or(SemanticsMode::PythonCompatible);
+    if stored != requested {
+        return Err(CodegenError::new(format!(
+            "{AOT_SEMANTICS_CODE}: AOT artifact was built with semantics `{}` but the current compilation requested `{}`; rebuild the artifact",
+            stored.name(),
+            requested.name()
+        )));
+    }
+    Ok(stored)
+}
+
+/// Compile and execute with an explicit semantics mode.
+///
+/// The mode is already applied by the frontend; the JIT itself is mode
+/// agnostic. This entry point exists so the toolchain can pass one options
+/// value through check, JIT and AOT without losing the mode.
+pub fn run_jit_with_semantics(
+    program: &Program,
+    options: &CodegenOptions,
+    _semantics: SemanticsMode,
+) -> Result<i32, CodegenError> {
+    run_jit_with_options(program, options)
 }
 
 #[cfg(test)]
@@ -213,6 +317,62 @@ mod tests {
         )
         .expect("cold-first object");
         assert_ne!(a, b, "different hotness must change emitted body order");
+    }
+
+    #[test]
+    fn semantics_mode_changes_the_aot_cache_key() {
+        let program = sample_program();
+        let options = CodegenOptions::default();
+        let python = aot_cache_key(&program, &options, SemanticsMode::PythonCompatible);
+        let hydro = aot_cache_key(&program, &options, SemanticsMode::HydroNative);
+        assert_ne!(python, hydro);
+        assert_eq!(
+            python,
+            aot_cache_key(&program, &options, SemanticsMode::PythonCompatible),
+            "the key must be deterministic"
+        );
+    }
+
+    #[test]
+    fn hydro_native_objects_carry_and_enforce_the_mode() {
+        let program = sample_program();
+        let options = CodegenOptions::default();
+        let python = compile_object_with_options(&program, &options).expect("python object");
+        let hydro = compile_object_with_semantics(&program, &options, SemanticsMode::HydroNative)
+            .expect("hydro object");
+        assert_eq!(aot_artifact_semantics(&python), None);
+        assert_eq!(
+            aot_artifact_semantics(&hydro),
+            Some(SemanticsMode::HydroNative)
+        );
+        assert_ne!(python, hydro);
+        assert_eq!(
+            check_aot_semantics(&python, SemanticsMode::PythonCompatible).expect("python artifact"),
+            SemanticsMode::PythonCompatible
+        );
+        assert_eq!(
+            check_aot_semantics(&hydro, SemanticsMode::HydroNative).expect("hydro artifact"),
+            SemanticsMode::HydroNative
+        );
+        let error = check_aot_semantics(&python, SemanticsMode::HydroNative)
+            .expect_err("python artifact in hydro mode");
+        assert!(error.message.contains(AOT_SEMANTICS_CODE), "{error}");
+        let error = check_aot_semantics(&hydro, SemanticsMode::PythonCompatible)
+            .expect_err("hydro artifact in python mode");
+        assert!(error.message.contains(AOT_SEMANTICS_CODE), "{error}");
+    }
+
+    #[test]
+    fn default_object_bytes_are_unchanged_by_the_mode_api() {
+        let program = sample_program();
+        let default = compile_object(&program).expect("default object");
+        let explicit = compile_object_with_semantics(
+            &program,
+            &CodegenOptions::default(),
+            SemanticsMode::PythonCompatible,
+        )
+        .expect("explicit python object");
+        assert_eq!(default, explicit);
     }
 
     #[test]
