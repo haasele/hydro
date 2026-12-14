@@ -117,7 +117,7 @@ compute-bound comparison.
 
 - Linux, primarily x86_64 (aarch64 paths exist but are not
   CI-verified); macOS/Windows are not yet supported.
-- Rust **1.85+** (edition 2021).
+- Rust **1.99+** (stable; the C-API shim defines C-variadic functions, stabilized in 1.99). Older toolchains fail with `C-variadic functions are unstable`: run `rustup update stable`.
 - A C compiler (`cc`): the runtime build script compiles the C-variadic
   `PyArg_ParseTuple` bridge; Tea also uses `cc` to link AOT binaries.
 - System libraries with development files (zlib, bzip2, xz, zstd, expat, sqlite3, gdbm, OpenSSL
