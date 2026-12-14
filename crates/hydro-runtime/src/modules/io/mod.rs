@@ -21,6 +21,242 @@ mod specs;
 /// translation is not implemented: `newline` is accepted and ignored for text
 /// mode, as are `errors`. Binary mode rejects `encoding`, `newline` and
 /// `errors` with `ValueError`, like CPython.
+/// Cached `io.BufferedRWPair` class.
+///
+/// The pair is a plain instance holding a reader and a writer and forwarding
+/// the stream protocol to the matching side. CPython's `BufferedRWPair` is a
+/// `BufferedIOBase` whose reads come from `reader` and writes go to `writer`;
+/// it is never seekable and cannot be detached.
+fn buffered_rw_pair_class() -> i64 {
+    const KEY: &str = "io.BufferedRWPair.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let classes = [
+        ("__init__", 3),
+        ("read", usize::MAX),
+        ("read1", usize::MAX),
+        ("readline", usize::MAX),
+        ("readlines", usize::MAX),
+        ("readinto", 2),
+        ("readinto1", 2),
+        ("peek", usize::MAX),
+        ("write", 2),
+        ("flush", 1),
+        ("close", 1),
+        ("detach", 1),
+        ("readable", 1),
+        ("writable", 1),
+        ("seekable", 1),
+        ("isatty", 1),
+        ("closed", 1),
+        ("__enter__", 1),
+        ("__exit__", 4),
+    ];
+    let names: [&'static str; 19] = [
+        "BufferedRWPair.__init__",
+        "BufferedRWPair.read",
+        "BufferedRWPair.read1",
+        "BufferedRWPair.readline",
+        "BufferedRWPair.readlines",
+        "BufferedRWPair.readinto",
+        "BufferedRWPair.readinto1",
+        "BufferedRWPair.peek",
+        "BufferedRWPair.write",
+        "BufferedRWPair.flush",
+        "BufferedRWPair.close",
+        "BufferedRWPair.detach",
+        "BufferedRWPair.readable",
+        "BufferedRWPair.writable",
+        "BufferedRWPair.seekable",
+        "BufferedRWPair.isatty",
+        "BufferedRWPair.closed",
+        "BufferedRWPair.__enter__",
+        "BufferedRWPair.__exit__",
+    ];
+    let methods: Vec<(String, i64, hydro_ir::MethodKind)> = classes
+        .iter()
+        .zip(names)
+        .map(|((method, arity), full)| {
+            let kind = if *method == "closed" {
+                hydro_ir::MethodKind::Property
+            } else {
+                hydro_ir::MethodKind::Normal
+            };
+            (
+                method.to_string(),
+                value::native_function_new("io", full, *arity),
+                kind,
+            )
+        })
+        .collect();
+    let values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
+    let roots = heap::root_values(&values);
+    let class = value::class_new_full(
+        "BufferedRWPair".to_string(),
+        io_base_class("BufferedIOBase"),
+        methods,
+        vec![(
+            "__module__".to_string(),
+            value::str_alloc("io".to_string()),
+        )],
+    );
+    let class_roots = heap::root_values(&[class]);
+    globals::registry_set(KEY, class);
+    heap::release_roots(class_roots);
+    heap::release_roots(roots);
+    class
+}
+
+/// Calls a method on one side of a `BufferedRWPair`.
+fn pair_delegate(target: i64, method: &str, args: &[i64]) -> i64 {
+    crate::core::methods::call(
+        target,
+        method.as_ptr(),
+        method.len(),
+        args.len(),
+        args.as_ptr(),
+    )
+}
+
+fn pair_member(pair: i64, name: &str) -> Option<i64> {
+    value::instance_attr(pair, name).filter(|member| *member != NONE)
+}
+
+/// `io.BufferedRWPair(reader, writer)`.
+fn buffered_rw_pair_new(args: &[i64]) -> i64 {
+    if args.len() != 2 {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "BufferedRWPair() takes exactly two arguments ({} given)",
+                args.len()
+            ),
+        );
+    }
+    let (reader, writer) = (args[0], args[1]);
+    let reader_ok = pair_delegate(reader, "readable", &[]);
+    if exc::pending() {
+        return NONE;
+    }
+    if !value::truthy(reader_ok) {
+        return exc::raise_with_message(OS_ERROR, "BufferedRWPair reader is not readable");
+    }
+    let writer_ok = pair_delegate(writer, "writable", &[]);
+    if exc::pending() {
+        return NONE;
+    }
+    if !value::truthy(writer_ok) {
+        return exc::raise_with_message(OS_ERROR, "BufferedRWPair writer is not writeable");
+    }
+    let instance = value::instance_new(buffered_rw_pair_class());
+    let roots = heap::root_values(&[instance, reader, writer]);
+    value::instance_setattr(instance, "_reader".to_string(), reader);
+    value::instance_setattr(instance, "_writer".to_string(), writer);
+    value::instance_setattr(instance, "_closed".to_string(), value::FALSE);
+    heap::release_roots(roots);
+    instance
+}
+
+/// `BufferedRWPair` methods.
+fn buffered_rw_pair_method(method: &str, args: &[i64]) -> i64 {
+    let Some(&pair) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "BufferedRWPair method missing self");
+    };
+    let rest = args.get(1..).unwrap_or_default();
+    if method == "__init__" {
+        let Some(reader) = rest.first().copied() else {
+            return exc::raise_with_message(TYPE_ERROR, "BufferedRWPair.__init__() missing reader");
+        };
+        let Some(writer) = rest.get(1).copied() else {
+            return exc::raise_with_message(TYPE_ERROR, "BufferedRWPair.__init__() missing writer");
+        };
+        let roots = heap::root_values(&[pair, reader, writer]);
+        value::instance_setattr(pair, "_reader".to_string(), reader);
+        value::instance_setattr(pair, "_writer".to_string(), writer);
+        value::instance_setattr(pair, "_closed".to_string(), value::FALSE);
+        heap::release_roots(roots);
+        return NONE;
+    }
+    if method == "closed" {
+        return value::instance_attr(pair, "_closed").unwrap_or(value::FALSE);
+    }
+    if method == "__enter__" {
+        return pair;
+    }
+    if method == "__exit__" {
+        return buffered_rw_pair_method("close", &[pair]);
+    }
+    if value::truthy(value::instance_attr(pair, "_closed").unwrap_or(value::FALSE)) {
+        return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file");
+    }
+    if method == "readable" {
+        return value::TRUE;
+    }
+    if method == "writable" {
+        return value::TRUE;
+    }
+    if method == "seekable" {
+        return value::FALSE;
+    }
+    if method == "detach" {
+        // CPython raises `io.UnsupportedOperation`.
+        let class = io_unsupported_operation_class();
+        let message = value::str_alloc("BufferedRWPair cannot be detached".to_string());
+        let roots = heap::root_values(&[message]);
+        let instance = crate::builtins::call(class, 1, &message as *const i64);
+        heap::release_roots(roots);
+        return exc::raise_value(instance);
+    }
+    let Some(reader) = pair_member(pair, "_reader") else {
+        return exc::raise_with_message(VALUE_ERROR, "uninitialized BufferedRWPair");
+    };
+    let Some(writer) = pair_member(pair, "_writer") else {
+        return exc::raise_with_message(VALUE_ERROR, "uninitialized BufferedRWPair");
+    };
+    match method {
+        "read" | "read1" | "readline" | "readlines" | "readinto" | "readinto1" | "peek"
+        | "isatty" => pair_delegate(reader, method, rest),
+        "write" => pair_delegate(writer, "write", rest),
+        "flush" => pair_delegate(writer, "flush", rest),
+        "close" => {
+            let reader_error = {
+                let result = pair_delegate(reader, "close", &[]);
+                if exc::pending() {
+                    Some(exc::take_pending_value())
+                } else {
+                    let _ = result;
+                    None
+                }
+            };
+            let writer_error = {
+                let result = pair_delegate(writer, "close", &[]);
+                if exc::pending() {
+                    Some(exc::take_pending_value())
+                } else {
+                    let _ = result;
+                    None
+                }
+            };
+            // CPython marks the pair closed once the reader side closed, even
+            // when that close raised; a failing writer leaves it open.
+            let closed = reader_error.is_some() || writer_error.is_none();
+            value::instance_setattr(pair, "_closed".to_string(), value::bool_value(closed));
+            match reader_error.or(writer_error) {
+                Some(error) => {
+                    exc::restore_pending_value(error);
+                    NONE
+                }
+                None => NONE,
+            }
+        }
+        _ => exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("unknown BufferedRWPair method '{method}'"),
+        ),
+    }
+}
+
 /// `io.UnsupportedOperation`: an `OSError`/`ValueError` subclass used by the
 /// `_pyio` file objects.
 fn io_unsupported_operation_class() -> i64 {
@@ -50,6 +286,9 @@ fn io_call(function: &str, args: &[i64]) -> i64 {
     if let Some(method) = function.strip_prefix("IncrementalNewlineDecoder.") {
         return incremental_newline_decoder_method(method, args);
     }
+    if let Some(method) = function.strip_prefix("BufferedRWPair.") {
+        return buffered_rw_pair_method(method, args);
+    }
     if let Some(method) = function.strip_prefix("IOBase.") {
         return io_base_method(method, args);
     }
@@ -59,6 +298,7 @@ fn io_call(function: &str, args: &[i64]) -> i64 {
         "BytesIO" => bytes_io_new(args),
         "TextIOWrapper" => text_io_wrapper_new(args),
         "IncrementalNewlineDecoder" => incremental_newline_decoder_new(args),
+        "BufferedRWPair" => buffered_rw_pair_new(args),
         "FileIO" => file_io_new(args),
         "BufferedReader" => buffered_reader_new(args),
         "BufferedWriter" => buffered_writer_new(args),
@@ -132,6 +372,8 @@ pub(crate) fn io_instantiate(
         )
     } else if class == incremental_newline_decoder_class() {
         ("IncrementalNewlineDecoder", &["decoder", "translate", "errors"])
+    } else if class == buffered_rw_pair_class() {
+        ("BufferedRWPair", &["reader", "writer"])
     } else {
         return None;
     };
@@ -173,6 +415,7 @@ fn io_all_list() -> i64 {
         "BufferedWriter",
         "BufferedReader",
         "BufferedRandom",
+        "BufferedRWPair",
         "FileIO",
         "IncrementalNewlineDecoder",
         "IOBase",
@@ -3792,6 +4035,7 @@ fn io_getattr(module: &str, name: &str) -> Option<i64> {
             "BytesIO" => return Some(bytes_io_class()),
             "TextIOWrapper" => return Some(text_io_wrapper_class()),
             "IncrementalNewlineDecoder" => return Some(incremental_newline_decoder_class()),
+            "BufferedRWPair" => return Some(buffered_rw_pair_class()),
             "FileIO" => return Some(io_file_class(value::FileClass::FileIO)),
             "BufferedReader" => return Some(io_file_class(value::FileClass::BufferedReader)),
             "BufferedWriter" => return Some(io_file_class(value::FileClass::BufferedWriter)),
@@ -3816,6 +4060,9 @@ fn io_constant(module: &str, name: &str) -> Option<i64> {
         "SEEK_SET" => return Some(encode_int(0)),
         "SEEK_CUR" => return Some(encode_int(1)),
         "SEEK_END" => return Some(encode_int(2)),
+        // `io.BlockingIOError is BlockingIOError` in CPython; the builtin
+        // exception class is the one non-blocking streams raise.
+        "BlockingIOError" => return Some(exc::exception_class(exc::BLOCKING_IO_ERROR)),
         _ => {}
     }
     if module != "io" {
@@ -3824,6 +4071,7 @@ fn io_constant(module: &str, name: &str) -> Option<i64> {
     match name {
         "DEFAULT_BUFFER_SIZE" => Some(encode_int(8192)),
         "UnsupportedOperation" => Some(io_unsupported_operation_class()),
+        "BufferedRWPair" => Some(buffered_rw_pair_class()),
         "__all__" => Some(io_all_list()),
         _ => None,
     }

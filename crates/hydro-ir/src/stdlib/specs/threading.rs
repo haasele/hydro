@@ -153,5 +153,10 @@ pub static THREADING: ModuleSpec = ModuleSpec {
         c("_dangling", Type::List),
         // `threading.TIMEOUT_MAX`: the largest accepted blocking timeout.
         c("TIMEOUT_MAX", Type::Float),
+        // `threading._PyRLock`/`._CRLock`: the pure-Python and C reentrant
+        // lock classes. Hydro implements one native reentrant lock; both
+        // names expose it so `test_threading` can exercise the lock protocol.
+        c("_PyRLock", Type::Any),
+        c("_CRLock", Type::Any),
     ],
 };

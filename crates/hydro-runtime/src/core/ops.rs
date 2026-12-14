@@ -55,6 +55,12 @@ fn overflow() -> i64 {
     exc::raise_with_message(OVERFLOW_ERROR, "integer overflow")
 }
 
+/// `MemoryError`: a repeat whose product is representable but cannot be
+/// allocated (CPython reports `MemoryError` for a failed allocation).
+fn memory_error() -> i64 {
+    exc::raise_with_message(crate::exc::MEMORY_ERROR, "")
+}
+
 /// Python `is`: tagged identity, except that two opaque extension handles use
 /// the identity of the underlying extension pointer.
 ///
@@ -423,6 +429,23 @@ pub(crate) fn inplace_binop(op: u32, a: i64, b: i64) -> i64 {
         }
         return a;
     }
+    // `bytearray += bytes` and `bytearray *= n` mutate the receiver in place.
+    if value::as_bytearray(a).is_some() {
+        let method: &[u8] = match op {
+            OP_ADD => b"__iadd__",
+            OP_MUL => b"__imul__",
+            _ => b"",
+        };
+        if !method.is_empty() {
+            let args = [b];
+            let result =
+                crate::core::methods::call(a, method.as_ptr(), method.len(), 1, args.as_ptr());
+            if exc::pending() {
+                return result;
+            }
+            return a;
+        }
+    }
     // `@=` falls back to the binary protocol (`__matmul__`/`__rmatmul__`),
     // not a second `__imatmul__` attempt.
     let fallback = if op == OP_MATMUL_INPLACE {
@@ -485,9 +508,25 @@ pub(crate) fn binop(op: u32, a: i64, b: i64) -> i64 {
         // before any allocation can move or mutate it.
         if let Some(template) = value::as_bytes(a) {
             let template = template.to_vec();
-            return match crate::format::bytes_percent_format(&template, b) {
-                Ok(bytes) => value::bytes_new(bytes),
-                Err(error) => exc::raise_with_message(error.tag, &error.message),
+            let before = value::as_bytearray(a).map(|_| template.clone());
+            let result = match crate::format::bytes_percent_format(&template, b) {
+                Ok(bytes) => bytes,
+                Err(error) => return exc::raise_with_message(error.tag, &error.message),
+            };
+            if let Some(before) = before {
+                if value::as_bytearray(a).is_some_and(|now| now != &before) {
+                    return exc::raise_with_message(
+                        exc::BUFFER_ERROR,
+                        "bytearray changed size during iteration",
+                    );
+                }
+            }
+            // `bytearray % args` formats through the same code but keeps the
+            // mutable result type, like CPython.
+            return if value::as_bytearray(a).is_some() {
+                value::bytearray_new(result)
+            } else {
+                value::bytes_new(result)
             };
         }
     }
@@ -818,27 +857,62 @@ fn contains(left: i64, right: i64, negate: bool) -> i64 {
         // Byte-wise substring search is equivalent to scalar-value search for
         // valid UTF-8 (a match always starts on a character boundary).
         s.contains(needle)
-    } else if let Some(haystack) = value::as_bytes(right) {
-        if let Some(needle) = value::as_bytes(left) {
-            if needle.is_empty() {
-                true
-            } else {
-                haystack
-                    .windows(needle.len())
-                    .any(|window| window == needle)
+    } else if value::as_bytes(right).is_some() {
+        // Copy before resolving the left operand: a `__buffer__`/`__index__`
+        // implementation may mutate the receiver, and a held borrow would be
+        // stale (and CPython raises `BufferError`).
+        let haystack = value::as_bytes(right).unwrap_or_default().to_vec();
+        let before = value::as_bytearray(right).map(|_| haystack.clone());
+        // `int in bytes` tests one byte value; a bytes-like left operand
+        // tests a subsequence. Both accept the buffer protocol. An
+        // out-of-range integer (including an arbitrary-precision one) is a
+        // `ValueError`, not a conversion overflow.
+        let found = if value::as_bigint(left).is_some() {
+            return exc::raise_with_message(exc::VALUE_ERROR, "byte must be in range(0, 256)");
+        } else if let Some(index) = container::index_or_none(left) {
+            if exc::pending() {
+                return value::NONE;
             }
-        } else if let Some(byte) = value::as_integer(left) {
-            // `int in bytes` tests for a single byte value.
-            (0..=255).contains(&byte) && haystack.contains(&(byte as u8))
+            if !(0..=255).contains(&index) {
+                return exc::raise_with_message(exc::VALUE_ERROR, "byte must be in range(0, 256)");
+            }
+            haystack.contains(&(index as u8))
+        } else if exc::pending() {
+            return value::NONE;
         } else {
-            return exc::raise_with_message(
-                TYPE_ERROR,
-                &format!(
-                    "a bytes-like object is required, not '{}'",
-                    value::type_name(left)
-                ),
-            );
+            match crate::core::methods::bytes_like_bytes(left) {
+                Ok(Some(needle)) => {
+                    if needle.is_empty() {
+                        true
+                    } else {
+                        haystack
+                            .windows(needle.len())
+                            .any(|window| window == needle.as_slice())
+                    }
+                }
+                Ok(None) => {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!(
+                            "a bytes-like object is required, not '{}'",
+                            value::type_name(left)
+                        ),
+                    );
+                }
+                Err(error) => return error,
+            }
+        };
+        // A `__buffer__` implementation may have resized the receiver while
+        // the search operand was being converted.
+        if let Some(before) = before {
+            if value::as_bytearray(right).is_some_and(|now| now != &before) {
+                return exc::raise_with_message(
+                    exc::BUFFER_ERROR,
+                    "bytearray changed size during iteration",
+                );
+            }
         }
+        found
     } else if let Some(view) = value::as_memoryview(right) {
         if view.released {
             return exc::raise_with_message(exc::VALUE_ERROR, value::MEMORYVIEW_RELEASED);
@@ -1334,11 +1408,19 @@ fn mul(a: i64, b: i64) -> i64 {
     if let (Some(n), Some(bytes)) = (repeat_count(a), value::as_bytearray(b)) {
         return repeat_bytearray(bytes, n);
     }
-    // `bytes * int` / `int * bytes`.
+    // `bytes * int` / `int * bytes`. An exact bytes object is returned
+    // unchanged for `* 1` (CPython preserves identity), while subclasses and
+    // other counts produce a fresh object.
     if let (Some(bytes), Some(n)) = (value::as_bytes(a), repeat_count(b)) {
+        if n == 1 && value::as_bytearray(a).is_none() && value::instance_class_value(a).is_none() {
+            return a;
+        }
         return repeat_bytes(bytes, n);
     }
     if let (Some(n), Some(bytes)) = (repeat_count(a), value::as_bytes(b)) {
+        if n == 1 && value::as_bytearray(b).is_none() && value::instance_class_value(b).is_none() {
+            return b;
+        }
         return repeat_bytes(bytes, n);
     }
     // `list * int` / `int * list`.
@@ -1395,7 +1477,12 @@ fn repeat_str(s: &str, n: i64) -> i64 {
     let count = n as usize;
     match s.len().checked_mul(count) {
         Some(total) if total <= isize::MAX as usize => {
-            let mut out = String::with_capacity(total);
+            let mut out = String::new();
+            // `String::with_capacity` aborts on an unfulfillable request;
+            // CPython reports `MemoryError` instead.
+            if out.try_reserve_exact(total).is_err() {
+                return memory_error();
+            }
             for _ in 0..count {
                 out.push_str(s);
             }
@@ -1412,7 +1499,10 @@ fn repeat_bytes(bytes: &[u8], n: i64) -> i64 {
     let count = n as usize;
     match bytes.len().checked_mul(count) {
         Some(total) if total <= isize::MAX as usize => {
-            let mut out = Vec::with_capacity(total);
+            let mut out = Vec::new();
+            if out.try_reserve_exact(total).is_err() {
+                return memory_error();
+            }
             for _ in 0..count {
                 out.extend_from_slice(bytes);
             }
@@ -1430,7 +1520,10 @@ fn repeat_bytearray(bytes: &[u8], n: i64) -> i64 {
     let count = n as usize;
     match bytes.len().checked_mul(count) {
         Some(total) if total <= isize::MAX as usize => {
-            let mut out = Vec::with_capacity(total);
+            let mut out = Vec::new();
+            if out.try_reserve_exact(total).is_err() {
+                return memory_error();
+            }
             for _ in 0..count {
                 out.extend_from_slice(bytes);
             }
@@ -1447,7 +1540,10 @@ fn repeat_list(items: &[i64], n: i64) -> i64 {
     let count = n as usize;
     match items.len().checked_mul(count) {
         Some(total) if total <= isize::MAX as usize / std::mem::size_of::<i64>() => {
-            let mut out = Vec::with_capacity(total);
+            let mut out = Vec::new();
+            if out.try_reserve_exact(total).is_err() {
+                return memory_error();
+            }
             for _ in 0..count {
                 out.extend_from_slice(items);
             }
@@ -1464,7 +1560,10 @@ fn repeat_tuple(items: &[i64], n: i64) -> i64 {
     let count = n as usize;
     match items.len().checked_mul(count) {
         Some(total) if total <= isize::MAX as usize / std::mem::size_of::<i64>() => {
-            let mut out = Vec::with_capacity(total);
+            let mut out = Vec::new();
+            if out.try_reserve_exact(total).is_err() {
+                return memory_error();
+            }
             for _ in 0..count {
                 out.extend_from_slice(items);
             }

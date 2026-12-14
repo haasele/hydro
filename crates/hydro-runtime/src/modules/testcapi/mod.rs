@@ -21,6 +21,45 @@
 //!   single interpreter; faking success would make memory-error and
 //!   subinterpreter tests run against behaviour that does not exist.
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
+
+/// Function values whose vectorcall entry a test replaced with a stub that
+/// returns the string `"overridden"` (`_testcapi.function_setvectorcall`).
+///
+/// Hydro has no C-level `vectorcallfunc` slot, so the override is recorded in
+/// this side table and consulted by the call dispatcher. The counter keeps the
+/// ordinary call path down to one relaxed load.
+static VECTORCALL_OVERRIDES: LazyLock<Mutex<HashSet<i64>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+static VECTORCALL_OVERRIDE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Marks `function` as vectorcall-overridden.
+pub(crate) fn set_vectorcall_override(function: i64) {
+    let mut overrides = match VECTORCALL_OVERRIDES.lock() {
+        Ok(overrides) => overrides,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if overrides.insert(function) {
+        VECTORCALL_OVERRIDE_COUNT.store(overrides.len(), Ordering::Release);
+    }
+}
+
+/// Returns `"overridden"` when the callable's vectorcall entry was replaced.
+pub(crate) fn vectorcall_override_result(function: i64) -> Option<i64> {
+    if VECTORCALL_OVERRIDE_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let overrides = match VECTORCALL_OVERRIDES.lock() {
+        Ok(overrides) => overrides,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    overrides
+        .contains(&function)
+        .then(|| value::str_alloc("overridden".to_string()))
+}
+
 use std::os::raw::{
     c_int, c_long, c_longlong, c_short, c_uchar, c_uint, c_ulong, c_ulonglong, c_ushort,
 };
@@ -126,6 +165,71 @@ fn pyobject_vectorcall(args: &[i64]) -> i64 {
     result
 }
 
+/// `_testcapi.pyvectorcall_call(func, argstuple, kwargs=None)`:
+/// `PyVectorcall_Call`, i.e. an ordinary call with positional and keyword
+/// arguments.
+fn pyvectorcall_call(args: &[i64]) -> i64 {
+    let Some(&callable) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "pyvectorcall_call() missing callable");
+    };
+    let Some(positionals) = args.get(1).copied() else {
+        return exc::raise_with_message(TYPE_ERROR, "pyvectorcall_call() missing args");
+    };
+    let Some(items) = value::as_tuple(positionals) else {
+        return exc::raise_with_message(TYPE_ERROR, "args must be a tuple");
+    };
+    let items = items.to_vec();
+    let mut roots: Vec<i64> = Vec::with_capacity(items.len() + 3);
+    roots.push(callable);
+    roots.extend_from_slice(&items);
+    match args.get(2).copied() {
+        None | Some(NONE) => {
+            let roots = crate::heap::root_values(&roots);
+            let result = crate::builtins::call(callable, items.len(), items.as_ptr());
+            crate::heap::release_roots(roots);
+            result
+        }
+        Some(keywords) => {
+            let Some(pairs) = value::as_dict(keywords) else {
+                return exc::raise_with_message(TYPE_ERROR, "kwargs must be a dict");
+            };
+            let mut words: Vec<i64> = Vec::with_capacity(pairs.len() * 2);
+            for (key, item) in pairs {
+                let Some(name) = value::as_str(*key) else {
+                    return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
+                };
+                words.push(value::str_alloc(name.to_string()));
+                words.push(*item);
+                roots.push(*key);
+                roots.push(*item);
+            }
+            let roots = crate::heap::root_values(&roots);
+            let result = crate::builtins::call_kw(
+                callable,
+                items.len(),
+                items.as_ptr(),
+                words.len() / 2,
+                words.as_ptr(),
+            );
+            crate::heap::release_roots(roots);
+            result
+        }
+    }
+}
+
+/// `_testcapi.function_setvectorcall(func)`: installs the test stub that
+/// returns `"overridden"` for every call.
+fn function_setvectorcall(args: &[i64]) -> i64 {
+    let Some(&function) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "function_setvectorcall() missing func");
+    };
+    if value::as_function(function).is_none() {
+        return exc::raise_with_message(TYPE_ERROR, "'func' must be a function");
+    }
+    set_vectorcall_override(function);
+    NONE
+}
+
 /// Dispatches a native `_testcapi` function.
 fn testcapi_call(function: &str, args: &[i64]) -> i64 {
     match function {
@@ -133,6 +237,8 @@ fn testcapi_call(function: &str, args: &[i64]) -> i64 {
         "awaitType.__init__" => await_type_init(args),
         "awaitType.__await__" => await_type_await(args),
         "pyobject_vectorcall" => pyobject_vectorcall(args),
+        "pyvectorcall_call" => pyvectorcall_call(args),
+        "function_setvectorcall" => function_setvectorcall(args),
         "remove_mem_hooks" => NONE,
         "set_nomemory" => exc::raise_with_message(
             NOT_IMPLEMENTED_ERROR,

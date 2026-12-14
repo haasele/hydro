@@ -73,6 +73,42 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         native_member("window.deleteln", 1, usize::MAX),
     ),
     (
+        "window.cursyncup",
+        native_member("window.cursyncup", 1, usize::MAX),
+    ),
+    (
+        "window.getbkgd",
+        native_member("window.getbkgd", 1, usize::MAX),
+    ),
+    (
+        "window.idcok",
+        native_member("window.idcok", 1, usize::MAX),
+    ),
+    (
+        "window.redrawln",
+        native_member("window.redrawln", 1, usize::MAX),
+    ),
+    (
+        "window.untouchwin",
+        native_member("window.untouchwin", 1, usize::MAX),
+    ),
+    (
+        "window.echochar",
+        native_member("window.echochar", 1, usize::MAX),
+    ),
+    (
+        "window.setscrreg",
+        native_member("window.setscrreg", 1, usize::MAX),
+    ),
+    (
+        "window.subpad",
+        native_member("window.subpad", 1, usize::MAX),
+    ),
+    (
+        "window.touchline",
+        native_member("window.touchline", 1, usize::MAX),
+    ),
+    (
         "window.derwin",
         native_member("window.derwin", 1, usize::MAX),
     ),
@@ -171,6 +207,14 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
     (
         "window.move",
         native_member("window.move", 1, usize::MAX),
+    ),
+    (
+        "window.is_linetouched",
+        native_member("window.is_linetouched", 1, usize::MAX),
+    ),
+    (
+        "window.mvderwin",
+        native_member("window.mvderwin", 1, usize::MAX),
     ),
     (
         "window.mvwin",

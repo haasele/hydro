@@ -5,7 +5,7 @@
 use std::io::Write as _;
 
 use hydro_ir::{stdlib, BinOp, Builtin, MethodKind, ParamKind, UnOp};
-use num_bigint::BigInt;
+use num_bigint::{BigInt, Sign};
 
 use super::compile_runtime;
 use crate::container;
@@ -196,6 +196,18 @@ pub(crate) fn print_with_keywords(
 
 /// `str(v)` as a fresh string object.
 pub(crate) fn to_str(v: i64) -> i64 {
+    // A class renders through its metaclass's overridden `__repr__`
+    // (`type(cls).__str__` falls back to `repr(cls)` in CPython), so
+    // `str(EnumClass)` is `<enum 'Name'>`.
+    let already_pending = exc::pending();
+    if value::as_class(v).is_some() {
+        if let Some(rendered) = methods::metaclass_class_repr(v) {
+            if !already_pending && exc::pending() {
+                return NONE;
+            }
+            return class_repr_string(rendered);
+        }
+    }
     // A pending exception may already be set when its own value is being
     // rendered (tracebacks, tests); only a failure introduced by rendering
     // this value suppresses the result.
@@ -205,6 +217,20 @@ pub(crate) fn to_str(v: i64) -> i64 {
         return NONE;
     }
     value::str_alloc(rendered)
+}
+
+/// Checks that a metaclass `__repr__` returned a string, like CPython.
+fn class_repr_string(rendered: i64) -> i64 {
+    match value::as_str(rendered) {
+        Some(text) => value::str_alloc(text.to_string()),
+        None => exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "__repr__ returned non-string (type {})",
+                value::type_name_of(rendered)
+            ),
+        ),
+    }
 }
 
 /// `str(bytes_like, encoding[, errors])`: decodes through `_codecs.decode`.
@@ -270,6 +296,14 @@ fn str_decode(args: &[i64]) -> i64 {
 /// `repr(v)` as a fresh string object.
 pub(crate) fn to_repr(v: i64) -> i64 {
     let already_pending = exc::pending();
+    if value::as_class(v).is_some() {
+        if let Some(rendered) = methods::metaclass_class_repr(v) {
+            if !already_pending && exc::pending() {
+                return NONE;
+            }
+            return class_repr_string(rendered);
+        }
+    }
     let rendered = value::repr(v);
     if !already_pending && exc::pending() {
         return NONE;
@@ -1364,13 +1398,19 @@ pub(crate) fn bytes_build(argc: usize, argv: *const i64) -> i64 {
         crate::heap::release_roots(roots);
         return result;
     }
-    if let Some(bytes) = value::as_bytes(args[0]) {
-        return value::bytes_from_slice(bytes);
-    }
-    // CPython's `PyObject_Bytes` consults `__bytes__` before the integer,
-    // sequence and iterable constructor forms (`h11.ReceiveBuffer` exposes its
-    // buffered data this way).
-    if let Some(result) = ops::instance_method_call(args[0], "__bytes__", &[args[0]]) {
+    // CPython's `PyObject_Bytes` consults `__bytes__` before the buffer,
+    // integer, sequence and iterable constructor forms (`h11.ReceiveBuffer`
+    // exposes its buffered data this way). A subclass that overrides
+    // `__bytes__` must win over its inherited buffer, and an attribute that
+    // exists but is `None` must fail instead of falling through.
+    let getter = methods::getattr(args[0], b"__bytes__".as_ptr(), "__bytes__".len());
+    if exc::pending() {
+        if exc::pending_tag() != i64::from(exc::ATTRIBUTE_ERROR) {
+            return getter;
+        }
+        exc::clear();
+    } else {
+        let result = call(getter, 0, std::ptr::null());
         if exc::pending() {
             return result;
         }
@@ -1378,6 +1418,12 @@ pub(crate) fn bytes_build(argc: usize, argv: *const i64) -> i64 {
             return exc::raise_with_message(TYPE_ERROR, "__bytes__ returned non-bytes");
         }
         return result;
+    }
+    if let Some(buffer) = crate::modules::array_mod::buffer_snapshot(args[0]) {
+        return value::bytes_new(buffer);
+    }
+    if let Some(bytes) = value::as_bytes(args[0]) {
+        return value::bytes_from_slice(bytes);
     }
     // `bytes(memoryview)` copies the visible bytes (contiguous by
     // construction in this runtime).
@@ -1392,11 +1438,13 @@ pub(crate) fn bytes_build(argc: usize, argv: *const i64) -> i64 {
     if let Some(path) = value::as_path(args[0]) {
         return value::bytes_new(path.path().as_bytes().to_vec());
     }
-    if let Some(count) = value::as_integer(args[0]) {
+    // The integer form goes through `__index__` (so an object with both
+    // `__bytes__` and `__index__` uses the former, as above).
+    if let Some(count) = crate::core::container::index_or_none(args[0]) {
         if count < 0 {
             return exc::raise_with_message(VALUE_ERROR, "negative count");
         }
-        let count = count as usize;
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
         if count > MAX_BYTES_ALLOC {
             return exc::raise_with_message(
                 VALUE_ERROR,
@@ -1405,15 +1453,67 @@ pub(crate) fn bytes_build(argc: usize, argv: *const i64) -> i64 {
         }
         return value::bytes_new(vec![0; count]);
     }
+    if exc::pending() {
+        return NONE;
+    }
+    if let Some(big) = value::as_bigint(args[0]) {
+        return if big.sign() == Sign::Minus {
+            exc::raise_with_message(VALUE_ERROR, "negative count")
+        } else {
+            exc::raise_with_message(
+                exc::OVERFLOW_ERROR,
+                "cannot fit 'int' into an index-sized integer",
+            )
+        };
+    }
     // `bytes(range(...))` is the common iterable form; materialise it
     // directly so the builtin never depends on the generic iterator for this
     // shape (and so huge ranges are rejected before any allocation).
     if let Some(bounds) = value::range_bounds(args[0]) {
         return bytes_from_range(&bounds);
     }
-    let sequence = value::as_list(args[0])
-        .or_else(|| value::as_tuple(args[0]))
-        .or_else(|| value::as_set(args[0]));
+    // A list is walked with a live length check: an element `__index__` may
+    // shrink or grow the list while the constructor is running, and CPython's
+    // fast path observes those changes.
+    if value::as_list(args[0]).is_some() {
+        let mut out = Vec::new();
+        let mut index = 0usize;
+        loop {
+            let (length, item) = match value::as_list(args[0]) {
+                Some(items) if index < items.len() => (items.len(), items[index]),
+                _ => break,
+            };
+            let _ = length;
+            if value::as_bigint(item).is_some() {
+                return exc::raise_with_message(VALUE_ERROR, "bytes must be in range(0, 256)");
+            }
+            let Some(byte) = crate::core::container::index_or_none(item) else {
+                if exc::pending() {
+                    return NONE;
+                }
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "'{}' object cannot be interpreted as an integer",
+                        value::type_name_of(item)
+                    ),
+                );
+            };
+            if !(0..=255).contains(&byte) {
+                return exc::raise_with_message(VALUE_ERROR, "bytes must be in range(0, 256)");
+            }
+            if out.len() >= MAX_BYTES_ALLOC {
+                return exc::raise_with_message(
+                    VALUE_ERROR,
+                    "bytes length exceeds the runtime allocation limit",
+                );
+            }
+            out.push(byte as u8);
+            index += 1;
+        }
+        return value::bytes_new(out);
+    }
+    let sequence = value::as_tuple(args[0]).or_else(|| value::as_set(args[0]));
     if let Some(items) = sequence {
         if items.len() > MAX_BYTES_ALLOC {
             return exc::raise_with_message(
@@ -1424,7 +1524,13 @@ pub(crate) fn bytes_build(argc: usize, argv: *const i64) -> i64 {
         let items = items.to_vec();
         let mut out = Vec::with_capacity(items.len());
         for item in items {
-            let Some(byte) = value::as_integer(item) else {
+            if value::as_bigint(item).is_some() {
+                return exc::raise_with_message(VALUE_ERROR, "bytes must be in range(0, 256)");
+            }
+            let Some(byte) = crate::core::container::index_or_none(item) else {
+                if exc::pending() {
+                    return NONE;
+                }
                 return exc::raise_with_message(
                     TYPE_ERROR,
                     &format!(
@@ -1486,7 +1592,12 @@ fn bytes_from_iterable(iterable: i64) -> i64 {
     let iterator = iter::iter_new(iterable);
     if exc::pending() {
         // Not iterable: replace `'X' object is not iterable` with the
-        // constructor's message.
+        // constructor's message. Any exception raised inside `__iter__`
+        // propagates unchanged.
+        let message = value::to_string(exc::pending_value());
+        if !message.contains("is not iterable") {
+            return NONE;
+        }
         exc::clear();
         return exc::raise_with_message(
             TYPE_ERROR,
@@ -1506,7 +1617,13 @@ fn bytes_from_iterable(iterable: i64) -> i64 {
         if status == 0 {
             break;
         }
-        let Some(byte) = value::as_integer(item) else {
+        if value::as_bigint(item).is_some() {
+            return exc::raise_with_message(VALUE_ERROR, "bytes must be in range(0, 256)");
+        }
+        let Some(byte) = crate::core::container::index_or_none(item) else {
+            if exc::pending() {
+                return NONE;
+            }
             return exc::raise_with_message(
                 TYPE_ERROR,
                 &format!(
@@ -2546,6 +2663,9 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
     }
     // Python bodies expose their effective `__qualname__` to nested
     // `def`/`class` statements created while they run.
+    if let Some(result) = crate::modules::testcapi::vectorcall_override_result(function) {
+        return result;
+    }
     let _call_scope = value::enter_call_scope(function);
     match &func.body {
         FunctionBody::Wrapper { entry, captures } => {
@@ -3493,6 +3613,9 @@ pub(crate) fn call_kw(
             "keyword arguments were passed without an argument buffer",
         );
     }
+    if let Some(result) = crate::modules::testcapi::vectorcall_override_result(function) {
+        return result;
+    }
     if value::as_ext_object(function).is_some() {
         return modules::extension::ext_object_call_kw(function, argc, argv, kwargc, kw_argv);
     }
@@ -3887,7 +4010,15 @@ pub(crate) fn call_kw(
         ) {
             return sorted_keywords(argc, argv, kwargc, kw_argv);
         }
-        if matches!(&func.body, FunctionBody::Builtin(Builtin::Zip)) {
+        if matches!(&func.body, FunctionBody::Builtin(Builtin::Zip))
+            || matches!(
+                &func.body,
+                FunctionBody::Native {
+                    module: "builtins",
+                    name: "zip",
+                }
+            )
+        {
             let mut strict = false;
             let mut seen = false;
             if kwargc > 0 {
@@ -4617,6 +4748,73 @@ pub(crate) fn call_kw(
             let bound: Vec<i64> = slots.into_iter().flatten().collect();
             let roots = crate::heap::root_values(&bound);
             let result = call_builtin_traced(Builtin::Str, function, bound.len(), bound.as_ptr());
+            crate::heap::release_roots(roots);
+            return result;
+        }
+        // `bytes(source=b'', encoding=..., errors=...)` and the bytearray
+        // spelling accept all three parameters by name. The slot vector keeps
+        // `source` first, so the positional constructor validates an omitted
+        // source exactly like the direct call (`bytes(encoding='utf-8')`
+        // reports "encoding without a string argument").
+        if matches!(builtin, Builtin::Bytes | Builtin::ByteArray) {
+            const PARAMS: [&str; 3] = ["source", "encoding", "errors"];
+            if argc > PARAMS.len() {
+                return builtin_arity_error(builtin.name(), "at most 3", argc);
+            }
+            let mut slots: [Option<i64>; 3] = [None; 3];
+            if argc > 0 {
+                // SAFETY: a NULL buffer with argc > 0 was rejected at entry.
+                let positional = unsafe { std::slice::from_raw_parts(argv, argc) };
+                for (index, argument) in positional.iter().enumerate() {
+                    slots[index] = Some(*argument);
+                }
+            }
+            if kwargc > 0 {
+                if kw_argv.is_null() {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        "keyword arguments were passed without an argument buffer",
+                    );
+                }
+                // SAFETY: `kw_argv` holds `2 * kwargc` readable values.
+                let pairs = unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) };
+                for pair in pairs.as_chunks::<2>().0 {
+                    let Some(keyword) = value::as_str(pair[0]) else {
+                        return exc::raise_with_message(TYPE_ERROR, "keyword name must be str");
+                    };
+                    let Some(index) = PARAMS.iter().position(|param| *param == keyword) else {
+                        return exc::raise_with_message(
+                            TYPE_ERROR,
+                            &format!(
+                                "{}() got an unexpected keyword argument '{keyword}'",
+                                builtin.name()
+                            ),
+                        );
+                    };
+                    if slots[index].is_some() {
+                        return exc::raise_with_message(
+                            TYPE_ERROR,
+                            &format!(
+                                "{}() got multiple values for argument '{keyword}'",
+                                builtin.name()
+                            ),
+                        );
+                    }
+                    slots[index] = Some(pair[1]);
+                }
+            }
+            let mut bound: Vec<i64> = Vec::new();
+            if slots.iter().any(Option::is_some) {
+                bound.push(slots[0].unwrap_or(NONE));
+                if slots[1].is_some() || slots[2].is_some() {
+                    bound.push(slots[1].unwrap_or(NONE));
+                    if let Some(errors) = slots[2] {
+                        bound.push(errors);
+                    }
+                }
+            }
+            let roots = crate::heap::root_values(&bound);
+            let result = call_builtin_traced(*builtin, function, bound.len(), bound.as_ptr());
             crate::heap::release_roots(roots);
             return result;
         }
@@ -5480,6 +5678,7 @@ enum ContainerNew {
     List,
     Set,
     Frozenset,
+    ByteArray,
 }
 
 impl ContainerNew {
@@ -5489,6 +5688,7 @@ impl ContainerNew {
             ContainerNew::List => "list",
             ContainerNew::Set => "set",
             ContainerNew::Frozenset => "frozenset",
+            ContainerNew::ByteArray => "bytearray",
         }
     }
 
@@ -5498,6 +5698,7 @@ impl ContainerNew {
             ContainerNew::List => Builtin::List,
             ContainerNew::Set => Builtin::Set,
             ContainerNew::Frozenset => Builtin::Frozenset,
+            ContainerNew::ByteArray => Builtin::ByteArray,
         }
     }
 
@@ -5508,6 +5709,7 @@ impl ContainerNew {
             ContainerNew::List => list_new_entry as *const () as usize,
             ContainerNew::Set => set_new_entry as *const () as usize,
             ContainerNew::Frozenset => frozenset_new_entry as *const () as usize,
+            ContainerNew::ByteArray => bytearray_new_entry as *const () as usize,
         }
     }
 }
@@ -5635,6 +5837,29 @@ extern "C" fn frozenset_new_entry(argv: *const i64) -> i64 {
     // SAFETY: see `tuple_new_entry`.
     let args = unsafe { std::slice::from_raw_parts(argv, 2) };
     container_new_value(ContainerNew::Frozenset, args[0], args[1])
+}
+
+extern "C" fn bytearray_new_entry(argv: *const i64) -> i64 {
+    // SAFETY: see `tuple_new_entry`.
+    let args = unsafe { std::slice::from_raw_parts(argv, 2) };
+    container_new_value(ContainerNew::ByteArray, args[0], args[1])
+}
+
+/// `bytearray.__new__(cls, source=b'')` reached through the unbound slot.
+pub(crate) fn bytearray_new_from_args(argc: usize, argv: *const i64) -> i64 {
+    if argc == 0 || argv.is_null() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "bytearray.__new__() missing the class argument",
+        );
+    }
+    // SAFETY: argc > 0 and the caller guarantees a readable buffer.
+    let args = unsafe { std::slice::from_raw_parts(argv, argc) };
+    let source = args
+        .get(1)
+        .copied()
+        .unwrap_or_else(|| value::bytes_new(Vec::new()));
+    container_new_value(ContainerNew::ByteArray, args[0], source)
 }
 
 /// `dict.__new__(cls, *args, **kwargs)`: the plain mapping, or a native `dict`
@@ -6037,6 +6262,7 @@ pub(crate) fn container_instance_new(class: i64, argc: usize, argv: *const i64) 
             "list" => Some(ContainerNew::List),
             "set" => Some(ContainerNew::Set),
             "frozenset" => Some(ContainerNew::Frozenset),
+            "bytearray" => Some(ContainerNew::ByteArray),
             _ => None,
         }
     })?;
@@ -6081,6 +6307,29 @@ pub(crate) fn container_instance_new(class: i64, argc: usize, argv: *const i64) 
             } else {
                 // SAFETY: argc == 1 and the buffer was checked above.
                 unsafe { *argv }
+            }
+        }
+        ContainerNew::ByteArray => {
+            // A subclass with its own `__init__` allocates empty storage and
+            // lets that initializer seed it; an inherited initializer consumes
+            // the operands here.
+            let custom_init = value::class_lookup_owner(class, "__init__")
+                .is_some_and(|owner| !value::is_cached_type_class(owner));
+            if custom_init {
+                value::tuple_new(Vec::new())
+            } else {
+                if argc > 1 {
+                    return Some(exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("bytearray expected at most 1 argument, got {argc}"),
+                    ));
+                }
+                if argc == 0 {
+                    value::tuple_new(Vec::new())
+                } else {
+                    // SAFETY: argc == 1 and the buffer was checked above.
+                    unsafe { *argv }
+                }
             }
         }
         ContainerNew::List | ContainerNew::Set => value::tuple_new(Vec::new()),

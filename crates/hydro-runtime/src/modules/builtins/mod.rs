@@ -1414,6 +1414,14 @@ fn constant_hook(name: &str) -> Option<i64> {
 /// construction path. `object` and the runtime-only `eval`/`exec` function
 /// values are also served here.
 fn attribute(name: &str) -> Option<i64> {
+    // The compiler's canonical builtin-function singletons: `pickle` resolves
+    // `iter` by identity (`builtins.iter`), and CPython's builtins are
+    // singletons. Type spellings keep their dedicated values below.
+    if let Some(builtin) = Builtin::from_name(name) {
+        if name != "object" && !value::is_builtin_type(&builtin) {
+            return Some(value::builtin_function_new(builtin));
+        }
+    }
     match name {
         "object" => Some(value::object_class()),
         "complex" => Some(core_builtins::complex_class()),

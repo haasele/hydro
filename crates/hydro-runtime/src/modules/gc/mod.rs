@@ -40,7 +40,12 @@
 
 use super::ModuleDef;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
+
+/// `gc.enable()`/`gc.disable()` state. Automatic collection is part of the
+/// collector's configuration; `isenabled()` reports the last setting.
+static GC_ENABLED: AtomicBool = AtomicBool::new(true);
 
 use crate::core::globals;
 use crate::exc::{self, ATTRIBUTE_ERROR, TYPE_ERROR, VALUE_ERROR};
@@ -485,12 +490,17 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     match function {
         "collect" => collect(args),
         "is_tracked" => is_tracked(args.first().copied().unwrap_or(NONE)),
-        // The collector's enable switch is part of its configuration; automatic
-        // collection is never suppressed because there is no switch to turn
-        // off, so `isenabled` is always true and `enable` is idempotent.
-        "isenabled" => value::TRUE,
-        "enable" => NONE,
-        "disable" => NONE,
+        // `gc.enable()`/`gc.disable()` record the automatic-collection switch;
+        // `isenabled()` reports it, exactly like CPython's `gcstate->enabled`.
+        "isenabled" => value::bool_value(GC_ENABLED.load(Ordering::Acquire)),
+        "enable" => {
+            GC_ENABLED.store(true, Ordering::Release);
+            NONE
+        }
+        "disable" => {
+            GC_ENABLED.store(false, Ordering::Release);
+            NONE
+        }
         "get_count" => {
             let pending = {
                 let state = collector_state();

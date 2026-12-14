@@ -781,7 +781,7 @@ pub(crate) static CONTEXTVARS_FUNCTIONS: [FunctionSpec; 22] = [
 pub(crate) static CONTEXTVARS_CONSTANTS: [ConstantSpec; 2] =
     [c("Context", Type::Any), c("Token", Type::Any)];
 
-pub(crate) static CTYPES_FUNCTIONS: [FunctionSpec; 52] = [
+pub(crate) static CTYPES_FUNCTIONS: [FunctionSpec; 54] = [
     f("sizeof", 1, 1, Type::Int),
     f("alignment", 1, 1, Type::Int),
     f("offsetof", 2, 2, Type::Int),
@@ -836,9 +836,14 @@ pub(crate) static CTYPES_FUNCTIONS: [FunctionSpec; 52] = [
     f("_com_error_hresult", 1, 1, Type::Any),
     f("_com_error_text", 1, 1, Type::Any),
     f("_com_error_details", 1, 1, Type::Any),
+    // Windows COM helpers that `ctypes/__init__.py` imports under
+    // `os.name == "nt"`. They exist but report the platform restriction when
+    // called on POSIX.
+    f("CopyComPointer", 2, 2, Type::Int),
+    f("FormatError", 0, 1, Type::Str),
 ];
 
-pub(crate) static CTYPES_CONSTANTS: [ConstantSpec; 57] = [
+pub(crate) static CTYPES_CONSTANTS: [ConstantSpec; 59] = [
     c("_CData", Type::Any),
     c("_SimpleCData", Type::Any),
     c("_Pointer", Type::Any),
@@ -887,7 +892,9 @@ pub(crate) static CTYPES_CONSTANTS: [ConstantSpec; 57] = [
     c("c_void_p", Type::Any),
     c("c_char_p", Type::Any),
     c("c_wchar_p", Type::Any),
+    c("py_object", Type::Any),
     c("cdll", Type::Any),
+    c("pythonapi", Type::Any),
     c("RTLD_LOCAL", Type::Int),
     c("RTLD_GLOBAL", Type::Int),
     c("DEFAULT_MODE", Type::Int),

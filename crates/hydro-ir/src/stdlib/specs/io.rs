@@ -12,6 +12,12 @@ pub static IO: ModuleSpec = ModuleSpec {
         c("TextIOBase", Type::Any),
         c("BufferedIOBase", Type::Any),
         c("UnsupportedOperation", Type::Any),
+        // `io.BufferedRWPair(reader, writer)`: a read/write pair over two raw
+        // streams.
+        c("BufferedRWPair", Type::Any),
+        // `io.BlockingIOError` is the builtin `BlockingIOError` class; CPython
+        // re-exports it from `_io` because non-blocking streams raise it.
+        c("BlockingIOError", Type::Any),
         // `io.Reader`/`io.Writer` are the ABCs from `Lib/io.py`;
         // `typing_extensions` uses them as its generic I/O protocols.
         c("Reader", Type::Any),

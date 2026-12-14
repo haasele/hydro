@@ -66,7 +66,8 @@ fn threading_call(function: &str, args: &[i64]) -> i64 {
         "_timer_cancel" => timer_cancel(args),
         "Lock" => value::lock_new(),
         "RLock" => value::lock_new_reentrant(),
-        "Event" | "Condition" => value::event_new(),
+        "Event" => value::event_new(),
+        "Condition" => value::condition_new(),
         // `Semaphore`/`BoundedSemaphore` are class values (see
         // `semaphore_class`), so a module call constructs through the class
         // and runs the native `__init__`.
@@ -1946,6 +1947,12 @@ fn threading_constant(name: &str) -> Option<i64> {
         "_dangling" => Some(threading_dangling()),
         // `threading.TIMEOUT_MAX`, matching CPython's `PY_TIMEOUT_MAX` seconds.
         "TIMEOUT_MAX" => Some(value::float_new(9_223_372_036.854_775)),
+        // `threading._PyRLock` is the pure-Python reentrant lock class; Hydro
+        // has one native reentrant lock, exposed under that name so the
+        // official lock-protocol tests run. `_CRLock` is `None`: there is no
+        // separate C lock type to subclass.
+        "_PyRLock" => Some(value::native_function_new("threading", "RLock", 0)),
+        "_CRLock" => Some(NONE),
         _ => None,
     }
 }

@@ -1109,6 +1109,23 @@ fn empty_signature() -> i64 {
     new_signature(parameters, empty_class())
 }
 
+/// A permissive `(*args, **kwargs)` signature for callables whose parameter
+/// metadata is not available (host wrappers and slot wrappers).
+///
+/// CPython reports such functions as `(*args, **kwargs)` rather than failing,
+/// which keeps `inspect.signature` usable on e.g. `object.__init__`.
+fn variadic_signature() -> i64 {
+    let parameters = value::dict_new(Vec::new());
+    let mut guard = Roots::new();
+    guard.keep(&[parameters]);
+    let varargs = make_parameter("args", VAR_POSITIONAL, empty_class(), empty_class());
+    let kwargs = make_parameter("kwargs", VAR_KEYWORD, empty_class(), empty_class());
+    guard.keep(&[varargs, kwargs]);
+    dict_insert_name(parameters, "args", varargs);
+    dict_insert_name(parameters, "kwargs", kwargs);
+    new_signature(parameters, empty_class())
+}
+
 fn signature_init_impl(args: &[i64]) -> i64 {
     let signature = args[0];
     let parameters = args.get(1).copied().unwrap_or(NONE);
@@ -2701,12 +2718,9 @@ fn signature_of_function(function: i64, skip_first: bool) -> Option<i64> {
             signature_of_function(target, kind != MethodKind::Staticmethod)
         }
         Some(FunctionBody::Wrapper { .. } | FunctionBody::Host { .. }) => {
-            let name = function_name(function).unwrap_or_else(|| "<function>".to_string());
-            type_error(&format!(
-                "no signature found for function {name:?}: the runtime carries no \
-                 parameter metadata for this callable"
-            ));
-            None
+            // Host and slot wrappers carry no Python-level parameter metadata;
+            // CPython exposes these as `(*args, **kwargs)`.
+            Some(variadic_signature())
         }
         _ => {
             let name = function_name(function).unwrap_or_else(|| "<callable>".to_string());

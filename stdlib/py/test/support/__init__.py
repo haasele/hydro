@@ -171,6 +171,16 @@ def load_package_tests(pkg_dir, loader, standard_tests, pattern):
     if pattern is None:
         pattern = "test*"
     top_dir = STDLIB_DIR
+    # Hydro: the official harness resolves `test.test_<x>` package tests from
+    # a temporary helper root while `test.support` itself stays in the vendored
+    # tree, so `pkg_dir` need not live under `STDLIB_DIR`. Discovery names
+    # modules relative to `top_level_dir`; when the package sits elsewhere,
+    # derive the import root from the package's own path instead of producing
+    # an empty suite.
+    package_dir = os.path.abspath(pkg_dir)
+    stdlib_dir = os.path.abspath(top_dir)
+    if package_dir != stdlib_dir and not package_dir.startswith(stdlib_dir + os.sep):
+        top_dir = os.path.dirname(os.path.dirname(package_dir))
     package_tests = loader.discover(start_dir=pkg_dir,
                                     top_level_dir=top_dir,
                                     pattern=pattern)

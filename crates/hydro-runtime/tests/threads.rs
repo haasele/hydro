@@ -299,8 +299,13 @@ fn lock_semantics() {
     let lock = new_lock();
     assert_eq!(hydro_exc_pending(), 0);
     assert_eq!(hydro_bool(lock), hydro_true());
+    // CPython 3.14 renders `<unlocked _thread.lock object at 0x...>`.
     assert_eq!(
-        hydro_binop(7, hydro_to_str(lock), text("<lock object>")), // 7 = eq
+        hydro_binop(
+            13,
+            text("unlocked _thread.lock object at 0x"),
+            hydro_to_str(lock)
+        ), // 13 = in
         hydro_true()
     );
 

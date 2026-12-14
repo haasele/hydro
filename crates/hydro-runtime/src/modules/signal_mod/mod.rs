@@ -67,8 +67,6 @@ const ITIMER_PROF: i32 = 2;
 /// The kernel numbers whose initial dispositions CPython overrides.
 const SIGINT_NUMBER: usize = 2;
 const SIGPIPE_NUMBER: usize = 13;
-const SIGKILL_NUMBER: i32 = 9;
-const SIGSTOP_NUMBER: i32 = 19;
 
 /// Signals 1...=32 live in the low pending word, 33...=64 in the high one.
 const PENDING_SPLIT: i32 = 32;
@@ -586,8 +584,11 @@ fn strsignal_call(args: &[i64]) -> i64 {
     value::str_alloc(text.to_string_lossy().into_owned())
 }
 
-/// `_signal.valid_signals()`: every number in `1..NSIG` except `SIGKILL` and
-/// `SIGSTOP`, which cannot be caught.
+/// `_signal.valid_signals()`: every signal reported by `sigfillset(3)`.
+///
+/// CPython builds the set from a filled `sigset_t` and adds every member in
+/// `1..NSIG`, so signals that cannot be caught (such as `SIGKILL`/`SIGSTOP`)
+/// are included while the C library's reserved numbers are not.
 fn valid_signals_call(args: &[i64]) -> i64 {
     if !args.is_empty() {
         return type_error(&format!(
@@ -595,9 +596,15 @@ fn valid_signals_call(args: &[i64]) -> i64 {
             args.len()
         ));
     }
+    let mut mask: libc::sigset_t = unsafe { mem::zeroed() };
+    // SAFETY: `mask` is a zeroed set owned by this frame.
+    if unsafe { libc::sigfillset(&mut mask) } != 0 {
+        return os_errno_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+    }
     let mut signals = Vec::new();
     for signal in 1..nsig() {
-        if signal != SIGKILL_NUMBER && signal != SIGSTOP_NUMBER {
+        // SAFETY: `mask` was initialized by `sigfillset` above.
+        if unsafe { libc::sigismember(&mask, signal) } == 1 {
             signals.push(encode_int(i64::from(signal)));
         }
     }

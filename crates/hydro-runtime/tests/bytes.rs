@@ -367,8 +367,11 @@ fn membership_checks() {
         hydro_true()
     );
     assert_eq!(hydro_binop(OP_IN, int(108), haystack), hydro_true());
-    assert_eq!(hydro_binop(OP_IN, int(256), haystack), hydro_false());
-    assert_eq!(hydro_binop(OP_IN, int(-1), haystack), hydro_false());
+    // CPython 3.14 rejects an out-of-range integer with `ValueError`.
+    hydro_binop(OP_IN, int(256), haystack);
+    expect_error(VALUE_ERROR);
+    hydro_binop(OP_IN, int(-1), haystack);
+    expect_error(VALUE_ERROR);
 
     hydro_binop(OP_IN, text("ell"), haystack);
     expect_error(TYPE_ERROR);
