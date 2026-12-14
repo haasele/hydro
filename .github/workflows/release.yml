@@ -139,13 +139,13 @@ jobs:
             target
           key: ${{ runner.os }}-hydro-release-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Tests
-        if: steps.version.outputs.publish == 'true'
-        run: cargo test --workspace --locked
-
       - name: Build runtime
         if: steps.version.outputs.publish == 'true'
         run: cargo build --release --locked -p hydro-runtime
+
+      - name: Tests
+        if: steps.version.outputs.publish == 'true'
+        run: cargo test --workspace --locked
 
       - name: Package
         if: steps.version.outputs.publish == 'true'
