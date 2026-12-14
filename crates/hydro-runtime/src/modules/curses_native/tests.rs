@@ -90,7 +90,7 @@ fn constants_match_ncurses() {
     assert_eq!(number(constant("COLS")), 80);
     assert_eq!(number(constant("COLORS")), 256);
     assert_eq!(number(constant("COLOR_PAIRS")), 256);
-    assert!(value::as_str(constant("ACS_HLINE")).is_some());
+    assert_eq!(number(constant("ACS_HLINE")), i64::from(b'q'));
     constant("not_a_constant");
     assert_eq!(exc::pending_tag(), ATTRIBUTE_ERROR as i64);
     exc::clear();

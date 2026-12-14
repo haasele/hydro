@@ -95,7 +95,7 @@ impl Interp {
                 let rhs = self.eval(value)?;
                 self.scratch_push(rhs);
                 let lhs = self.local(*target);
-                let result = abi::hydro_binop(op.code(), lhs, rhs);
+                let result = abi::hydro_inplace_binop(op.code(), lhs, rhs);
                 self.check(result)?;
                 self.set_local(*target, result);
                 self.scratch_release(mark);

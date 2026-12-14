@@ -20,6 +20,7 @@
 //! [`FormatError`] carrying the exception tag (`ValueError` for invalid
 //! specs, `TypeError` for wrong operand types).
 
+use crate::exc;
 use crate::value;
 
 /// A formatting failure with the exception tag the caller must raise.
@@ -825,7 +826,7 @@ pub(crate) fn percent_format(template: &str, rhs: i64) -> Result<String, FormatE
         };
 
         let piece = percent_piece(arg, ty, precision, type_index, &flags)?;
-        out.push_str(&percent_pad(&piece, width, &flags));
+        out.push_str(&percent_pad(&piece, width, &flags)?);
     }
 
     // A mapping operand answers `%(key)` on demand and is never "converted";
@@ -880,6 +881,67 @@ fn percent_lookup_value(mapping: i64, key_value: i64) -> Result<i64, FormatError
         return Err(error);
     }
     Ok(item)
+}
+
+/// Python's name for a value's type in a formatting error.
+///
+/// User instances report their class `__qualname__` (CPython's messages use
+/// the dotted local-class spelling), builtins their type name.
+fn operand_type_name(arg: i64) -> String {
+    value::instance_class_value(arg)
+        .and_then(value::class_qualname)
+        .map(str::to_string)
+        .unwrap_or_else(|| value::type_name_of(arg))
+}
+
+/// The plain class name CPython's numeric conversions use.
+fn operand_class_name(arg: i64) -> String {
+    value::instance_class_name(arg)
+        .map(str::to_string)
+        .unwrap_or_else(|| value::type_name_of(arg))
+}
+
+/// Resolves the operand of `%b`/`%s` in a bytes format.
+///
+/// CPython calls `__bytes__` first (a property lookup that raises propagates),
+/// then falls back to the buffer protocol.
+fn percent_bytes_operand(arg: i64) -> Result<Vec<u8>, FormatError> {
+    if value::as_instance(arg).is_some() || value::as_class(arg).is_some() {
+        let getter = crate::core::methods::getattr(arg, b"__bytes__".as_ptr(), "__bytes__".len());
+        if exc::pending() {
+            if exc::pending_tag() == i64::from(exc::ATTRIBUTE_ERROR) {
+                exc::clear();
+            } else {
+                return Err(pending_format_error());
+            }
+        } else {
+            let result = crate::core::builtins::call(getter, 0, std::ptr::null());
+            if exc::pending() {
+                return Err(pending_format_error());
+            }
+            return match value::as_bytes(result) {
+                Some(bytes) if value::as_bytearray(result).is_none() => Ok(bytes.to_vec()),
+                _ => Err(FormatError::type_error("__bytes__ returned non-bytes")),
+            };
+        }
+    }
+    match crate::core::methods::bytes_like_bytes(arg) {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => Err(FormatError::type_error(format!(
+            "%b requires a bytes-like object, or an object that implements \
+             __bytes__, not '{}'",
+            operand_type_name(arg)
+        ))),
+        Err(_) => Err(pending_format_error()),
+    }
+}
+
+/// Captures the currently pending Python exception as a [`FormatError`].
+fn pending_format_error() -> FormatError {
+    let tag = u32::try_from(exc::pending_tag()).unwrap_or(exc::TYPE_ERROR);
+    let message = value::to_string(exc::pending_value());
+    exc::clear();
+    FormatError { tag, message }
 }
 
 /// `b"template" % rhs`: CPython's printf-style formatting over bytes.
@@ -1045,44 +1107,44 @@ pub(crate) fn bytes_percent_format(template: &[u8], rhs: i64) -> Result<Vec<u8>,
 
         match ty {
             's' | 'b' => {
-                let body = value::as_bytes(arg).ok_or_else(|| {
-                    FormatError::type_error(format!(
-                        "%b requires a bytes-like object, or an object that implements \
-                         __bytes__, not '{}'",
-                        value::type_name(arg)
-                    ))
-                })?;
+                let body = percent_bytes_operand(arg)?;
                 let body = match precision {
                     Some(precision) => &body[..body.len().min(precision)],
-                    None => body,
+                    None => body.as_slice(),
                 };
-                out.extend_from_slice(&percent_pad_bytes(body, width, &flags));
+                out.extend_from_slice(&percent_pad_bytes(body, width, &flags)?);
             }
             'a' => {
                 let mut body = ascii_repr(&value::repr(arg)).into_bytes();
                 if let Some(precision) = precision {
                     body.truncate(body.len().min(precision));
                 }
-                out.extend_from_slice(&percent_pad_bytes(&body, width, &flags));
+                out.extend_from_slice(&percent_pad_bytes(&body, width, &flags)?);
             }
             'c' => {
                 let body: Vec<u8> = if let Some(number) = value::as_integer(arg) {
-                    u8::try_from(number)
-                        .map(|byte| vec![byte])
-                        .map_err(|_| FormatError::value_error("%c arg not in range(256)"))?
-                } else if let Some(bytes) = value::as_bytes(arg) {
-                    if bytes.len() != 1 {
-                        return Err(FormatError::type_error("%c requires int or char"));
-                    }
-                    bytes.to_vec()
+                    let byte = u8::try_from(number).map_err(|_| {
+                        FormatError::value_error(
+                            "%c requires an integer in range(256) or a single byte",
+                        )
+                    })?;
+                    vec![byte]
                 } else {
-                    return Err(FormatError::type_error("%c requires int or char"));
+                    match crate::core::methods::bytes_like_bytes(arg) {
+                        Ok(Some(bytes)) if bytes.len() == 1 => bytes,
+                        _ => {
+                            return Err(FormatError::type_error(format!(
+                                "%c requires an integer in range(256) or a single byte, not {}",
+                                operand_type_name(arg)
+                            )))
+                        }
+                    }
                 };
-                out.extend_from_slice(&percent_pad_bytes(&body, width, &flags));
+                out.extend_from_slice(&percent_pad_bytes(&body, width, &flags)?);
             }
             'd' | 'i' | 'u' | 'o' | 'x' | 'X' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' => {
                 let piece = percent_piece(arg, ty, precision, type_index, &flags)?;
-                out.extend_from_slice(percent_pad(&piece, width, &flags).as_bytes());
+                out.extend_from_slice(percent_pad(&piece, width, &flags)?.as_bytes());
             }
             other => {
                 return Err(FormatError::value_error(format!(
@@ -1134,14 +1196,26 @@ fn percent_star_argument(
     value::as_integer(arg).ok_or_else(|| FormatError::type_error("* wants int"))
 }
 
+/// `MemoryError` for a width that cannot be allocated, like CPython's failed
+/// padding allocation (`b'%*b' % (sys.maxsize, b'x')`).
+fn padding_memory_error() -> FormatError {
+    FormatError {
+        tag: crate::exc::MEMORY_ERROR,
+        message: String::new(),
+    }
+}
+
 /// Applies width and the `-` flag to raw bytes; the `0` flag does not pad
 /// strings, matching CPython.
-fn percent_pad_bytes(body: &[u8], width: usize, flags: &str) -> Vec<u8> {
+fn percent_pad_bytes(body: &[u8], width: usize, flags: &str) -> Result<Vec<u8>, FormatError> {
     if width <= body.len() {
-        return body.to_vec();
+        return Ok(body.to_vec());
     }
     let padding = width - body.len();
-    let mut out = Vec::with_capacity(width);
+    let mut out = Vec::new();
+    if out.try_reserve_exact(width).is_err() {
+        return Err(padding_memory_error());
+    }
     if flags.contains('-') {
         out.extend_from_slice(body);
         out.resize(width, b' ');
@@ -1149,7 +1223,7 @@ fn percent_pad_bytes(body: &[u8], width: usize, flags: &str) -> Vec<u8> {
         out.resize(padding, b' ');
         out.extend_from_slice(body);
     }
-    out
+    Ok(out)
 }
 
 // Native value formatting
@@ -1925,7 +1999,7 @@ fn percent_integer(arg: i64, ty: char) -> Result<i64, FormatError> {
     }
     Err(FormatError::type_error(format!(
         "%{ty} format: a real number is required, not {}",
-        value::type_name(arg)
+        operand_class_name(arg)
     )))
 }
 
@@ -1933,7 +2007,7 @@ fn percent_index(arg: i64, ty: char) -> Result<i64, FormatError> {
     value::as_integer(arg).ok_or_else(|| {
         FormatError::type_error(format!(
             "%{ty} format: an integer is required, not {}",
-            value::type_name(arg)
+            operand_class_name(arg)
         ))
     })
 }
@@ -1950,43 +2024,36 @@ fn percent_float(arg: i64, ty: char) -> Result<f64, FormatError> {
     let _ = ty;
     Err(FormatError::type_error(format!(
         "must be real number, not {}",
-        value::type_name(arg)
+        operand_class_name(arg)
     )))
 }
 
-fn percent_pad(piece: &Piece, width: usize, flags: &str) -> String {
+fn percent_pad(piece: &Piece, width: usize, flags: &str) -> Result<String, FormatError> {
     let length =
         piece.prefix.chars().count() + piece.body.chars().count() + piece.suffix.chars().count();
     if width <= length {
-        return format!("{}{}{}", piece.prefix, piece.body, piece.suffix);
+        return Ok(format!("{}{}{}", piece.prefix, piece.body, piece.suffix));
     }
     let padding = width - length;
-    if piece.numeric && flags.contains('0') && !flags.contains('-') {
-        return format!(
-            "{}{}{}{}",
-            piece.prefix,
-            "0".repeat(padding),
-            piece.body,
-            piece.suffix
-        );
-    }
-    if flags.contains('-') {
-        format!(
-            "{}{}{}{}",
-            piece.prefix,
-            piece.body,
-            piece.suffix,
-            " ".repeat(padding)
-        )
+    let fill = if piece.numeric && flags.contains('0') && !flags.contains('-') {
+        '0'
     } else {
-        format!(
-            "{}{}{}{}",
-            " ".repeat(padding),
-            piece.prefix,
-            piece.body,
-            piece.suffix
-        )
+        ' '
+    };
+    let mut pad = String::new();
+    if pad.try_reserve_exact(padding).is_err() {
+        return Err(padding_memory_error());
     }
+    pad.extend(std::iter::repeat_n(fill, padding));
+    Ok(
+        if piece.numeric && flags.contains('0') && !flags.contains('-') {
+            format!("{}{}{}{}", piece.prefix, pad, piece.body, piece.suffix)
+        } else if flags.contains('-') {
+            format!("{}{}{}{}", piece.prefix, piece.body, piece.suffix, pad)
+        } else {
+            format!("{}{}{}{}", pad, piece.prefix, piece.body, piece.suffix)
+        },
+    )
 }
 
 #[cfg(test)]

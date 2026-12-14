@@ -623,13 +623,31 @@ fn generic_codec_spec(function: &str) -> Option<&'static hydro_ir::stdlib::Funct
         }
     };
     let name: &'static str = Box::leak(function.to_string().into_boxed_str());
+    let params: &'static [&'static str] = match function.rsplit_once('.').map(|(_, method)| method) {
+        // The incremental base classes take `errors` by keyword
+        // (`codecs.IncrementalDecoder.__init__(self, errors=...)`, which
+        // `_pyio.IncrementalNewlineDecoder` uses).
+        Some("__init__")
+            if function.starts_with("Incremental")
+                || function.starts_with("BufferedIncremental") =>
+        {
+            &["self", "errors"]
+        }
+        Some("encode") | Some("decode")
+            if function.starts_with("Incremental")
+                || function.starts_with("BufferedIncremental") =>
+        {
+            &["self", "input", "final"]
+        }
+        _ => &[],
+    };
     let spec: &'static hydro_ir::stdlib::FunctionSpec =
         Box::leak(Box::new(hydro_ir::stdlib::FunctionSpec {
             name,
             min_args,
             max_args,
             ret: hydro_ir::Type::Any,
-            params: &[],
+            params,
             dynamic_keywords: false,
         }));
     specs.insert(function.to_string(), spec);
@@ -3801,8 +3819,18 @@ fn incremental_base_method(method: &str, args: &[i64], encoder: bool) -> i64 {
             codec_store(instance, "errors", errors);
             NONE
         }
-        "reset" | "setstate" => NONE,
-        "getstate" => ops::int_result(0),
+        "reset" => NONE,
+        // CPython's `(buffered_input, additional_state_info)` contract: the
+        // base decoder buffers nothing and has no extra state; an incremental
+        // encoder's `getstate` is the plain integer `0`.
+        "getstate" => {
+            if encoder {
+                ops::int_result(0)
+            } else {
+                value::tuple_new(vec![value::bytes_new(Vec::new()), ops::int_result(0)])
+            }
+        }
+        "setstate" => NONE,
         "encode" | "decode" => exc::raise_with_message(
             exc::NOT_IMPLEMENTED_ERROR,
             if encoder {
@@ -3921,10 +3949,34 @@ fn buffered_incremental_method(method: &str, args: &[i64], encoder: bool) -> i64
             codec_store(instance, "buffer", empty);
             NONE
         }
-        "getstate" => value::instance_attr(instance, "buffer").unwrap_or(NONE),
+        // `(buffer, 0)` for a decoder (`BufferedIncrementalDecoder`); an
+        // encoder reports its non-empty buffer or `0`.
+        "getstate" => {
+            let buffer = value::instance_attr(instance, "buffer").unwrap_or(NONE);
+            if encoder {
+                if value::truthy(buffer) {
+                    buffer
+                } else {
+                    ops::int_result(0)
+                }
+            } else {
+                value::tuple_new(vec![buffer, ops::int_result(0)])
+            }
+        }
         "setstate" => {
             let state = args.get(1).copied().unwrap_or(NONE);
-            codec_store(instance, "buffer", state);
+            let buffer = if encoder {
+                if value::truthy(state) {
+                    state
+                } else {
+                    value::str_alloc(String::new())
+                }
+            } else {
+                value::as_tuple(state)
+                    .and_then(|items| items.first().copied())
+                    .unwrap_or(state)
+            };
+            codec_store(instance, "buffer", buffer);
             NONE
         }
         _ => type_error(&format!("unknown buffered codec method '{method}'")),

@@ -148,12 +148,25 @@ fn unsigned_result(n: u64) -> i64 {
 
 /// Reads a Python integer argument.
 fn int_arg(v: i64, what: &str) -> Result<i64, i64> {
-    value::as_integer(v).ok_or_else(|| {
-        raise(
-            TYPE_ERROR,
-            &format!("{what} must be an integer, not {}", value::type_name(v)),
-        )
-    })
+    if let Some(n) = value::as_integer(v) {
+        return Ok(n);
+    }
+    // A ctypes scalar conversion wraps an arbitrary-precision integer modulo
+    // the target width (`c_size_t(-1)` is `SIZE_MAX`), so take the low 64 bits
+    // of a heap `BigInt` instead of rejecting it.
+    if let Some(n) = value::as_bigint(v) {
+        let (sign, digits) = n.to_u64_digits();
+        let magnitude = digits.first().copied().unwrap_or(0);
+        let word = match sign {
+            num_bigint::Sign::Minus => magnitude.wrapping_neg(),
+            _ => magnitude,
+        };
+        return Ok(word as i64);
+    }
+    Err(raise(
+        TYPE_ERROR,
+        &format!("{what} must be an integer, not {}", value::type_name(v)),
+    ))
 }
 
 /// Reads a Python string argument.
@@ -196,11 +209,18 @@ enum Simple {
     VoidP,
     CharP,
     WCharP,
+    /// `ctypes.py_object`: a borrowed reference to a Python object.
+    ///
+    /// Hydro has no `PyObject *`, so the value is a pointer-sized word that
+    /// the native `pythonapi` functions exchange with the runtime. The class
+    /// is exposed because the CPython test suite uses it as the `restype` of
+    /// `ctypes.pythonapi` calls.
+    PyObject,
 }
 
 impl Simple {
     /// Every scalar the module exposes, in type-id allocation order.
-    const ALL: [Simple; 17] = [
+    const ALL: [Simple; 18] = [
         Simple::Bool,
         Simple::I8,
         Simple::U8,
@@ -218,6 +238,7 @@ impl Simple {
         Simple::VoidP,
         Simple::CharP,
         Simple::WCharP,
+        Simple::PyObject,
     ];
 
     fn name(self) -> &'static str {
@@ -239,6 +260,7 @@ impl Simple {
             Simple::VoidP => "c_void_p",
             Simple::CharP => "c_char_p",
             Simple::WCharP => "c_wchar_p",
+            Simple::PyObject => "py_object",
         }
     }
 
@@ -250,7 +272,7 @@ impl Simple {
             Simple::I64 | Simple::U64 | Simple::F64 => 8,
             // x86_64 SysV: 80-bit extended stored in 16 bytes.
             Simple::LongDouble => 16,
-            Simple::VoidP | Simple::CharP | Simple::WCharP => 8,
+            Simple::VoidP | Simple::CharP | Simple::WCharP | Simple::PyObject => 8,
         }
     }
 
@@ -285,7 +307,10 @@ impl Simple {
     }
 
     fn is_pointer(self) -> bool {
-        matches!(self, Simple::VoidP | Simple::CharP | Simple::WCharP)
+        matches!(
+            self,
+            Simple::VoidP | Simple::CharP | Simple::WCharP | Simple::PyObject
+        )
     }
 
     fn is_float(self) -> bool {
@@ -300,6 +325,7 @@ impl Simple {
             Simple::F32 | Simple::F64 | Simple::LongDouble => {
                 value::type_class(value::float_new(0.0))
             }
+            Simple::PyObject => value::object_class(),
             Simple::Bool => value::type_class(value::TRUE),
             _ => value::type_class(value::encode_int(0).unwrap_or(NONE)),
         }
@@ -1239,7 +1265,9 @@ fn encode_scalar(simple: Simple, raw: i64) -> Result<Vec<u8>, i64> {
             };
             Ok((n as u64 & mask).to_le_bytes()[..size].to_vec())
         }
-        Simple::VoidP | Simple::CharP | Simple::WCharP => encode_pointer_word(simple, raw),
+        Simple::VoidP | Simple::CharP | Simple::WCharP | Simple::PyObject => {
+            encode_pointer_word(simple, raw)
+        }
     }
 }
 
@@ -1260,6 +1288,15 @@ fn float_arg(v: i64, what: &str) -> Result<f64, i64> {
 fn encode_pointer_word(simple: Simple, raw: i64) -> Result<Vec<u8>, i64> {
     if raw == NONE {
         return Ok(vec![0u8; 8]);
+    }
+    if let Some(n) = value::as_bigint(raw) {
+        let (sign, digits) = n.to_u64_digits();
+        let magnitude = digits.first().copied().unwrap_or(0);
+        let word = match sign {
+            num_bigint::Sign::Minus => magnitude.wrapping_neg(),
+            _ => magnitude,
+        };
+        return Ok((word as usize).to_le_bytes().to_vec());
     }
     let addr = match simple {
         Simple::CharP => {
@@ -1419,11 +1456,15 @@ fn decode_scalar(simple: Simple, raw: &[u8]) -> Result<i64, i64> {
             let value = u64::from_le_bytes(bytes);
             Ok(unsigned_result(value))
         }
-        Simple::VoidP => {
+        Simple::VoidP | Simple::PyObject => {
             let mut bytes = [0u8; 8];
             bytes.copy_from_slice(&raw[..8]);
-            let addr = u64::from_le_bytes(bytes) as usize;
-            Ok(if addr == 0 { NONE } else { encode(addr as i64) })
+            let word = u64::from_le_bytes(bytes);
+            Ok(if word == 0 {
+                NONE
+            } else {
+                unsigned_result(word)
+            })
         }
         Simple::CharP => {
             let addr = u64::from_le_bytes(raw[..8].try_into().unwrap_or([0; 8])) as usize;
@@ -3009,6 +3050,12 @@ fn instance_use_errno(instance: i64) -> bool {
 }
 
 fn invoke_pointer(instance: i64, restype: TypeId, argtypes: &[TypeId], args: &[i64]) -> i64 {
+    if let Some(name) = value::instance_attr(instance, PYTHONAPI)
+        .and_then(value::as_str)
+        .map(str::to_string)
+    {
+        return call_pythonapi(&name, args);
+    }
     let callback = attr_int(instance, "_hydro_callback").filter(|slot| *slot >= 0);
     if let Some(slot) = callback {
         return call_callback_from_python(slot as usize, restype, argtypes, args);
@@ -3117,6 +3164,14 @@ fn arg_word(arg: i64, want: Option<TypeId>) -> Result<u64, i64> {
     if let Some(n) = value::as_integer(arg) {
         return Ok(n as u64);
     }
+    if let Some(n) = value::as_bigint(arg) {
+        let (sign, digits) = n.to_u64_digits();
+        let magnitude = digits.first().copied().unwrap_or(0);
+        return Ok(match sign {
+            num_bigint::Sign::Minus => magnitude.wrapping_neg(),
+            _ => magnitude,
+        });
+    }
     if let Some(bytes) = value::as_bytes(arg) {
         let mut data = bytes.to_vec();
         data.push(0);
@@ -3180,7 +3235,7 @@ fn simple_arg_word(simple: Simple, arg: i64) -> Result<u64, i64> {
                 pointer_arg_word(arg)
             }
         },
-        Simple::VoidP => match arg {
+        Simple::VoidP | Simple::PyObject => match arg {
             NONE => Ok(0),
             _ => pointer_arg_word(arg),
         },
@@ -3221,6 +3276,14 @@ fn pointer_arg_word(arg: i64) -> Result<u64, i64> {
     if let Some(n) = value::as_integer(arg) {
         return Ok(n as u64);
     }
+    if let Some(n) = value::as_bigint(arg) {
+        let (sign, digits) = n.to_u64_digits();
+        let magnitude = digits.first().copied().unwrap_or(0);
+        return Ok(match sign {
+            num_bigint::Sign::Minus => magnitude.wrapping_neg(),
+            _ => magnitude,
+        });
+    }
     if let Some(bytes) = value::as_bytes(arg) {
         let mut data = bytes.to_vec();
         data.push(0);
@@ -3249,6 +3312,9 @@ fn restype_word(tid: TypeId, raw: u64) -> Result<i64, i64> {
         Some(CType::Simple(Simple::VoidP)) | Some(CType::Pointer(_)) => {
             Ok(if raw == 0 { NONE } else { unsigned_result(raw) })
         }
+        // Native `pythonapi` functions exchange already-tagged Python values
+        // rather than CPython `PyObject *` pointers.
+        Some(CType::Simple(Simple::PyObject)) => Ok(raw as i64),
         Some(CType::Simple(Simple::CharP)) => {
             if raw == 0 {
                 return Ok(NONE);
@@ -3543,6 +3609,299 @@ fn cdll_instance() -> i64 {
     set_attr(instance, "_loader_class", cdll_class());
     globals::registry_set("ctypes.cdll", instance);
     instance
+}
+
+/// Marks a `ctypes` function object as a native `pythonapi` entry point.
+const PYTHONAPI: &str = "_hydro_pythonapi";
+
+/// `ctypes.pythonapi`: the CPython C API surface as function objects.
+///
+/// Hydro runs without `libpython`, so the library cannot be `dlopen`ed. The
+/// handful of C API functions the standard library needs are instead answered
+/// by the runtime; everything else stays absent, exactly like a symbol that a
+/// real `PyDLL(None)` cannot resolve.
+fn pythonapi() -> i64 {
+    if let Some(instance) = cached("ctypes.pythonapi") {
+        return instance;
+    }
+    let instance = value::instance_new(cdll_class());
+    set_attr(instance, "_handle", encode(0));
+    set_attr(instance, "_name", value::str_alloc("pythonapi".to_string()));
+    set_attr(instance, "use_errno", value::bool_value(false));
+    let function = pythonapi_function("PyBytes_FromFormat");
+    value::instance_setattr(instance, "PyBytes_FromFormat".to_string(), function);
+    globals::registry_set("ctypes.pythonapi", instance);
+    instance
+}
+
+fn pythonapi_function(name: &str) -> i64 {
+    let instance = value::instance_new(cfunc_class());
+    set_attr(instance, PYTHONAPI, value::str_alloc(name.to_string()));
+    set_attr(instance, "_hydro_target_addr", encode(0));
+    set_attr(instance, "_hydro_callback", encode(-1));
+    instance
+}
+
+/// Dispatches one native `pythonapi` call. Arguments arrive as Python values,
+/// not machine words, so the implementation reads the ctypes objects' storage
+/// directly.
+fn call_pythonapi(name: &str, args: &[i64]) -> i64 {
+    match name {
+        "PyBytes_FromFormat" => py_bytes_from_format(args),
+        _ => raise(
+            NOT_IMPLEMENTED_ERROR,
+            &format!("ctypes.pythonapi.{name} is not available in Hydro"),
+        ),
+    }
+}
+
+/// The raw machine word a ctypes argument would pass to C.
+fn format_arg_word(arg: i64) -> Result<u64, i64> {
+    if arg == NONE {
+        return Ok(0);
+    }
+    if let Some(n) = value::as_integer(arg) {
+        return Ok(n as u64);
+    }
+    if let Some(n) = value::as_bigint(arg) {
+        let (sign, digits) = n.to_u64_digits();
+        let magnitude = digits.first().copied().unwrap_or(0);
+        return Ok(match sign {
+            num_bigint::Sign::Minus => magnitude.wrapping_neg(),
+            _ => magnitude,
+        });
+    }
+    if let Some(bytes) = value::as_bytes(arg) {
+        let mut data = bytes.to_vec();
+        data.push(0);
+        return Ok(allocate_bytes(&data) as u64);
+    }
+    if let Some(text) = value::as_str(arg) {
+        return Ok(allocate_wide(text) as u64);
+    }
+    if value::as_instance(arg).is_none() {
+        return Err(type_error(&format!(
+            "cannot convert {} to a C argument",
+            value::type_name(arg)
+        )));
+    }
+    let tid = type_id_of(arg)?;
+    let info = {
+        let state = state();
+        state.type_of(tid)
+    };
+    match info {
+        Some(CType::Simple(simple)) if simple.is_pointer() => Ok(stored_pointer_word(arg).unwrap_or(0)),
+        Some(CType::Pointer(_)) | Some(CType::Func { .. }) => {
+            Ok(stored_pointer_word(arg).unwrap_or(0))
+        }
+        Some(CType::Simple(simple)) => {
+            let (slot, offset) = instance_slot(arg)
+                .ok_or_else(|| type_error("ctypes object has no storage"))?;
+            let bytes = {
+                let state = state();
+                state
+                    .read_bytes(slot, offset, simple.size().min(8))
+                    .map(<[u8]>::to_vec)
+            };
+            match bytes {
+                Some(bytes) => {
+                    let mut word = 0u64;
+                    for (index, byte) in bytes.iter().enumerate() {
+                        word |= u64::from(*byte) << (index * 8);
+                    }
+                    Ok(word)
+                }
+                None => Err(type_error("ctypes storage is too small")),
+            }
+        }
+        Some(_) => instance_address(arg).map(|addr| addr as u64),
+        None => Err(type_error("unknown ctypes argument type")),
+    }
+}
+
+fn next_format_arg(args: &[i64], index: &mut usize) -> Result<u64, i64> {
+    let Some(&arg) = args.get(*index) else {
+        return Err(type_error("PyBytes_FromFormat requires another argument"));
+    };
+    *index += 1;
+    format_arg_word(arg)
+}
+
+/// `PyBytes_FromFormat(format, ...)`: the CPython byte formatter.
+///
+/// Supports the conversions the test-suite uses: `%s`, `%c`, `%d`/`%i`,
+/// `%u`, `%x`, `%p`, `%%`, with the `h`/`l`/`ll`/`z`/`j`/`t` length modifiers.
+/// Width is ignored (as in CPython) and precision truncates `%s`.
+fn py_bytes_from_format(args: &[i64]) -> i64 {
+    let Some(&raw_format) = args.first() else {
+        return type_error("PyBytes_FromFormat requires a format string");
+    };
+    let format_addr = match format_arg_word(raw_format) {
+        Ok(word) => word as usize,
+        Err(error) => return error,
+    };
+    if format_addr == 0 {
+        return raise(VALUE_ERROR, "PyBytes_FromFormat: format is NULL");
+    }
+    let format = match read_c_string(format_addr) {
+        Ok(bytes) => bytes,
+        Err(error) => return error,
+    };
+    let mut output = Vec::with_capacity(format.len());
+    let mut index = 1;
+    let mut position = 0;
+    while position < format.len() {
+        let byte = format[position];
+        position += 1;
+        if byte != b'%' {
+            output.push(byte);
+            continue;
+        }
+        if position >= format.len() {
+            output.push(b'%');
+            break;
+        }
+        while position < format.len()
+            && matches!(format[position], b'-' | b'+' | b' ' | b'#' | b'0')
+        {
+            position += 1;
+        }
+        while position < format.len() && format[position].is_ascii_digit() {
+            position += 1;
+        }
+        let mut precision: Option<usize> = None;
+        if position < format.len() && format[position] == b'.' {
+            position += 1;
+            let mut value = 0usize;
+            while position < format.len() && format[position].is_ascii_digit() {
+                value = value
+                    .saturating_mul(10)
+                    .saturating_add(usize::from(format[position] - b'0'));
+                position += 1;
+            }
+            precision = Some(value);
+        }
+        let mut width = 0usize;
+        if position < format.len() {
+            match format[position] {
+                b'h' => {
+                    position += 1;
+                    width = 2;
+                    if position < format.len() && format[position] == b'h' {
+                        position += 1;
+                    }
+                }
+                b'l' => {
+                    position += 1;
+                    width = 8;
+                    if position < format.len() && format[position] == b'l' {
+                        position += 1;
+                    }
+                }
+                b'z' | b'j' | b't' | b'q' => {
+                    position += 1;
+                    width = 8;
+                }
+                b'L' => {
+                    position += 1;
+                    width = 8;
+                }
+                _ => {}
+            }
+        }
+        if position >= format.len() {
+            output.push(b'%');
+            break;
+        }
+        let conversion = format[position];
+        position += 1;
+        match conversion {
+            b'%' => output.push(b'%'),
+            b's' => {
+                let word = match next_format_arg(args, &mut index) {
+                    Ok(word) => word,
+                    Err(error) => return error,
+                };
+                if word == 0 {
+                    output.extend_from_slice(b"(null)");
+                    continue;
+                }
+                let mut bytes = match read_c_string(word as usize) {
+                    Ok(bytes) => bytes,
+                    Err(error) => return error,
+                };
+                if let Some(limit) = precision {
+                    bytes.truncate(limit);
+                }
+                output.extend_from_slice(&bytes);
+            }
+            b'c' => {
+                let word = match next_format_arg(args, &mut index) {
+                    Ok(word) => word,
+                    Err(error) => return error,
+                };
+                let width = if width == 0 { 4 } else { width.min(8) };
+                let shift = 64 - width * 8;
+                let signed = ((word << shift) as i64) >> shift;
+                if !(0..=255).contains(&signed) {
+                    return raise(OVERFLOW_ERROR, "%c arg not in range(0x100)");
+                }
+                output.push(signed as u8);
+            }
+            b'd' | b'i' => {
+                let word = match next_format_arg(args, &mut index) {
+                    Ok(word) => word,
+                    Err(error) => return error,
+                };
+                let width = if width == 0 { 4 } else { width.min(8) };
+                let shift = 64 - width * 8;
+                let signed = ((word << shift) as i64) >> shift;
+                output.extend_from_slice(signed.to_string().as_bytes());
+            }
+            b'u' | b'x' | b'X' => {
+                let word = match next_format_arg(args, &mut index) {
+                    Ok(word) => word,
+                    Err(error) => return error,
+                };
+                let width = if width == 0 { 4 } else { width.min(8) };
+                let mask = if width == 8 {
+                    u64::MAX
+                } else {
+                    (1u64 << (width * 8)) - 1
+                };
+                let value = word & mask;
+                let text = match conversion {
+                    b'u' => value.to_string(),
+                    b'x' => format!("{value:x}"),
+                    _ => format!("{value:X}"),
+                };
+                output.extend_from_slice(text.as_bytes());
+            }
+            b'p' => {
+                let word = match next_format_arg(args, &mut index) {
+                    Ok(word) => word,
+                    Err(error) => return error,
+                };
+                let text = if word == 0 {
+                    "(nil)".to_string()
+                } else {
+                    format!("0x{word:x}")
+                };
+                output.extend_from_slice(text.as_bytes());
+            }
+            other => {
+                return raise(
+                    VALUE_ERROR,
+                    &format!(
+                        "PyBytes_FromFormat: unsupported format character '{}'",
+                        char::from(other)
+                    ),
+                )
+            }
+        }
+    }
+    value::bytes_new(output)
 }
 
 fn loader_init(args: &[i64]) -> i64 {
@@ -3916,6 +4275,12 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         COM_ERROR_HRESULT => com_error_attr(args, 0),
         COM_ERROR_TEXT => com_error_attr(args, 1),
         COM_ERROR_DETAILS => com_error_attr(args, 2),
+        // Windows COM helpers; the POSIX runtime cannot format Win32 errors
+        // or copy COM interface pointers.
+        "CopyComPointer" | "FormatError" => raise(
+            NOT_IMPLEMENTED_ERROR,
+            "COM interop is only available on Windows",
+        ),
         INIT => cdata_init(args),
         GET_VALUE => cdata_get_value(args),
         SET_VALUE => cdata_set_value(args),
@@ -3981,8 +4346,10 @@ pub(crate) fn constant(name: &str) -> i64 {
         "c_voidp" => simple_class(Simple::VoidP),
         "c_char_p" => simple_class(Simple::CharP),
         "c_wchar_p" => simple_class(Simple::WCharP),
+        "py_object" => simple_class(Simple::PyObject),
 
         "cdll" => cdll_instance(),
+        "pythonapi" => pythonapi(),
         "RTLD_LOCAL" => encode(RTLD_LOCAL),
         "RTLD_GLOBAL" => encode(RTLD_GLOBAL),
         "DEFAULT_MODE" => encode(DEFAULT_MODE),

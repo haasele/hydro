@@ -723,6 +723,15 @@ pub(crate) fn function_set_class_qualname(function: i64, qualname: String) {
     let Some(func) = as_function(function) else {
         return;
     };
+    // Only a Python-defined body gets a class-qualified name. A class body
+    // may also store a builtin/native callable (`type2test = bytes`), and
+    // rewriting that singleton's `__qualname__` would corrupt it globally.
+    if !matches!(
+        func.body,
+        FunctionBody::Wrapper { .. } | FunctionBody::Host { .. } | FunctionBody::Exec { .. }
+    ) {
+        return;
+    }
     let mut state = func.metadata.lock();
     if state.qualname.is_none() {
         state.qualname = Some(qualname);
@@ -941,6 +950,12 @@ impl LockState {
 
     pub(crate) fn locked(&self) -> bool {
         self.inner().held
+    }
+
+    /// `(locked, owner, depth)` snapshot for `repr()`.
+    pub(crate) fn repr_state(&self) -> (bool, i64, usize) {
+        let inner = self.inner();
+        (inner.held, inner.owner, inner.depth)
     }
 
     /// `lock._at_fork_reinit()`: CPython's post-fork reset. Replaces the
@@ -1259,6 +1274,9 @@ impl ThreadState {
 pub(crate) struct EventState {
     flag: Mutex<bool>,
     changed: Condvar,
+    /// Set when `threading.Condition` (rather than `threading.Event`) created
+    /// this value: its lock-ownership checks and `notify` semantics differ.
+    condition: AtomicBool,
 }
 
 impl EventState {
@@ -1266,7 +1284,19 @@ impl EventState {
         EventState {
             flag: Mutex::new(false),
             changed: Condvar::new(),
+            condition: AtomicBool::new(false),
         }
+    }
+
+    /// Marks this event as the backing state of a `threading.Condition`.
+    pub(crate) fn mark_condition(&self) {
+        self.condition
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the value was created as a `threading.Condition`.
+    pub(crate) fn is_condition(&self) -> bool {
+        self.condition.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn flag(&self) -> std::sync::MutexGuard<'_, bool> {
@@ -2496,6 +2526,36 @@ pub(crate) struct FileState {
     /// `io.FileIO` constructor. Buffered wrappers create a separate view with
     /// their own class rather than rewriting this one.
     class: AtomicU8,
+    /// Universal-newline kinds seen in the decoded text (bit `1` LF, bit `2`
+    /// CR, bit `4` CRLF), reported by the `newlines` attribute.
+    newline_mask: AtomicU8,
+}
+
+/// Universal-newline translation (`newline=None`) plus the kinds seen.
+///
+/// `1` records `\n`, `2` records `\r`, `4` records `\r\n`; the `newlines`
+/// attribute reports the subset in CPython's order.
+fn translate_universal_newlines(text: &str) -> (String, u8) {
+    let mut out = String::with_capacity(text.len());
+    let mut mask = 0u8;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+                mask |= 4;
+            } else {
+                mask |= 2;
+            }
+            out.push('\n');
+        } else {
+            if ch == '\n' {
+                mask |= 1;
+            }
+            out.push(ch);
+        }
+    }
+    (out, mask)
 }
 
 impl FileState {
@@ -2504,6 +2564,10 @@ impl FileState {
     }
 
     fn new_read_with_encoding(path: String, content: String, encoding: FileEncoding) -> FileState {
+        // Text streams translate universal newlines while decoding; doing it
+        // when the content is materialised keeps `read`, `readline`, `seek`
+        // and `tell` consistent and lets `newlines` report every kind seen.
+        let (content, newline_mask) = translate_universal_newlines(&content);
         FileState {
             inner: Arc::new(Mutex::new(FileInner {
                 body: Some(FileBody::Read(content.chars().collect())),
@@ -2517,6 +2581,7 @@ impl FileState {
             binary: false,
             encoding,
             class: AtomicU8::new(FileClass::TextIOWrapper.tag()),
+            newline_mask: AtomicU8::new(newline_mask),
         }
     }
 
@@ -2534,6 +2599,7 @@ impl FileState {
             binary: true,
             encoding: FileEncoding::Utf8,
             class: AtomicU8::new(FileClass::BufferedReader.tag()),
+            newline_mask: AtomicU8::new(0),
         }
     }
 
@@ -2557,6 +2623,7 @@ impl FileState {
             } else {
                 FileClass::TextIOWrapper.tag()
             }),
+            newline_mask: AtomicU8::new(0),
         }
     }
 
@@ -2608,6 +2675,7 @@ impl FileState {
             binary,
             encoding,
             class: AtomicU8::new(class.tag()),
+            newline_mask: AtomicU8::new(0),
         }
     }
 
@@ -2636,6 +2704,7 @@ impl FileState {
             binary,
             encoding,
             class: AtomicU8::new(class.tag()),
+            newline_mask: AtomicU8::new(0),
         }
     }
 
@@ -2709,6 +2778,7 @@ impl FileState {
             binary,
             encoding,
             class: AtomicU8::new(class.tag()),
+            newline_mask: AtomicU8::new(0),
         }
     }
 
@@ -2728,6 +2798,37 @@ impl FileState {
 
     pub(crate) fn binary(&self) -> bool {
         self.binary
+    }
+
+    /// `fp.newlines`: `None` until a newline has been read, then the newline
+    /// kind(s) encountered, in CPython's `\r`, `\n`, `\r\n` order.
+    pub(crate) fn newlines_report(&self) -> i64 {
+        let cursor = self.lock().cursor;
+        if cursor == 0 {
+            return NONE;
+        }
+        let mask = self.newline_mask.load(std::sync::atomic::Ordering::Acquire);
+        if mask == 0 {
+            return NONE;
+        }
+        let mut kinds = Vec::new();
+        if mask & 2 != 0 {
+            kinds.push(str_from_bytes(b"\r"));
+        }
+        if mask & 1 != 0 {
+            kinds.push(str_from_bytes(b"\n"));
+        }
+        if mask & 4 != 0 {
+            kinds.push(str_from_bytes(b"\r\n"));
+        }
+        let roots = crate::heap::root_values(&kinds);
+        let result = if kinds.len() == 1 {
+            kinds[0]
+        } else {
+            tuple_new(kinds)
+        };
+        crate::heap::release_roots(roots);
+        result
     }
 
     /// Whether the stream body supports both reading and writing.
@@ -4284,9 +4385,62 @@ pub(crate) struct MemoryViewState {
     /// `cast(..., shape)` view can still be rejected by single-byte buffer
     /// consumers and report its dimensionality.
     pub(crate) ndim: usize,
+    /// Exporter key registered in `BUFFER_EXPORTS`, or `0` for a view over
+    /// immutable storage. A live bytearray export forbids resizing.
+    pub(crate) export_key: i64,
+}
+
+thread_local! {
+    /// Live writable buffer exports keyed by exporter object.
+    static BUFFER_EXPORTS: std::cell::RefCell<HashMap<i64, usize>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Object identity that owns a bytearray's storage (the instance itself or
+/// the container payload of a subclass).
+fn bytearray_storage_key(v: i64) -> i64 {
+    container_payload_of(v, KIND_BYTEARRAY).unwrap_or(v)
+}
+
+/// Whether any live writable `memoryview` exports `v`'s buffer.
+pub(crate) fn buffer_has_exports(v: i64) -> bool {
+    let key = bytearray_storage_key(v);
+    BUFFER_EXPORTS.with(|exports| exports.borrow().get(&key).copied().unwrap_or(0) > 0)
+}
+
+fn register_buffer_export(exporter: i64) -> i64 {
+    if as_bytearray(exporter).is_none() {
+        return 0;
+    }
+    let key = bytearray_storage_key(exporter);
+    BUFFER_EXPORTS.with(|exports| *exports.borrow_mut().entry(key).or_insert(0) += 1);
+    key
+}
+
+fn unregister_buffer_export(key: i64) {
+    if key == 0 {
+        return;
+    }
+    BUFFER_EXPORTS.with(|exports| {
+        let mut exports = exports.borrow_mut();
+        if let Some(count) = exports.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                exports.remove(&key);
+            }
+        }
+    });
 }
 
 impl MemoryViewState {
+    /// Releases this view's buffer export, if it registered one.
+    pub(crate) fn release_export(&mut self) {
+        if self.export_key != 0 {
+            unregister_buffer_export(self.export_key);
+            self.export_key = 0;
+        }
+    }
+
     /// Number of visible elements.
     ///
     /// A whole-exporter view reports the exporter's current length, so a
@@ -6153,7 +6307,10 @@ pub(crate) fn as_bytes(v: i64) -> Option<&'static [u8]> {
             ObjDataRef::ByteArray(bytes) => Some(bytes.as_slice()),
             _ => None,
         },
-        _ => None,
+        _ => {
+            // A `bytearray` subclass instance owns a real bytearray payload.
+            container_payload_of(v, KIND_BYTEARRAY).and_then(as_bytes)
+        }
     }
 }
 
@@ -6166,7 +6323,9 @@ pub(crate) fn as_bytearray(v: i64) -> Option<&'static Vec<u8>> {
     // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
     if obj.kind != KIND_BYTEARRAY {
-        return None;
+        // A `bytearray` subclass instance owns a real bytearray as its
+        // container payload.
+        return container_payload_of(v, KIND_BYTEARRAY).and_then(as_bytearray);
     }
     match obj.data_ref() {
         ObjDataRef::ByteArray(bytes) => Some(bytes),
@@ -6187,7 +6346,8 @@ pub(crate) fn bytearray_bytes_mut(v: i64) -> Option<&'static mut Vec<u8>> {
     // the executing program, so the collector keeps the cell alive.
     let obj = unsafe { &mut *((v & !TAG_MASK) as *mut HydroObj) };
     if obj.kind != KIND_BYTEARRAY {
-        return None;
+        let payload = container_payload_of(v, KIND_BYTEARRAY)?;
+        return bytearray_bytes_mut(payload);
     }
     match obj.data_mut() {
         ObjDataMut::ByteArray(bytes) => Some(bytes),
@@ -7488,6 +7648,38 @@ fn descriptor_target(item: i64) -> i64 {
 /// so a base class's `__new__` counts, and every native allocator that is *not*
 /// `object.__new__` (`dict.__new__`, `int.__new__`, ...) counts as custom. The
 /// answer decides whether `object.__init__` tolerates extra arguments.
+/// Whether a user class derives from a native builtin type.
+///
+/// CPython's builtin types provide real `tp_new`/`tp_init` slots, so a user
+/// subclass inherits a non-`object` allocator and initializer.
+pub(crate) fn class_has_native_base(class: i64) -> bool {
+    if is_cached_type_class(class) {
+        return false;
+    }
+    let Some(state) = as_class(class) else {
+        return false;
+    };
+    state.mro.iter().any(|&ancestor| {
+        matches!(
+            class_display_name(ancestor),
+            Some(
+                "list"
+                    | "tuple"
+                    | "set"
+                    | "frozenset"
+                    | "dict"
+                    | "bytearray"
+                    | "bytes"
+                    | "str"
+                    | "int"
+                    | "float"
+                    | "complex"
+                    | "bool"
+            )
+        )
+    })
+}
+
 pub(crate) fn class_has_custom_new(class: i64) -> bool {
     let Some(entry) = class_lookup(class, "__new__") else {
         // No `__new__` anywhere in the MRO: a bare class body still allocates
@@ -8780,6 +8972,11 @@ pub(crate) fn memoryview_abi(buffer: i64) -> i64 {
         );
     };
     let len = memoryview_exporter_len(buffer).unwrap_or(0);
+    let export_key = if writable {
+        register_buffer_export(buffer)
+    } else {
+        0
+    };
     alloc(
         KIND_MEMORYVIEW,
         ObjData::MemoryView(MemoryViewState {
@@ -8793,6 +8990,7 @@ pub(crate) fn memoryview_abi(buffer: i64) -> i64 {
             released: false,
             whole: true,
             ndim: 1,
+            export_key,
         }),
     )
 }
@@ -8807,6 +9005,11 @@ pub(crate) fn memoryview_with_window(
     ndim: usize,
 ) -> i64 {
     let readonly = !memoryview_exporter(buffer).unwrap_or(false);
+    let export_key = if readonly {
+        0
+    } else {
+        register_buffer_export(buffer)
+    };
     alloc(
         KIND_MEMORYVIEW,
         ObjData::MemoryView(MemoryViewState {
@@ -8820,8 +9023,15 @@ pub(crate) fn memoryview_with_window(
             released: false,
             whole: false,
             ndim,
+            export_key,
         }),
     )
+}
+
+impl Drop for MemoryViewState {
+    fn drop(&mut self) {
+        self.release_export();
+    }
 }
 
 /// Error text for an operation on a released view.
@@ -13422,6 +13632,16 @@ pub(crate) fn event_new() -> i64 {
     alloc(KIND_EVENT, ObjData::Event(EventState::new()))
 }
 
+/// Allocates a `threading.Condition` backing value (an event with the
+/// condition-lock ownership protocol enabled).
+pub(crate) fn condition_new() -> i64 {
+    let value = event_new();
+    if let Some(event) = as_event(value) {
+        event.mark_condition();
+    }
+    value
+}
+
 /// Allocates a `queue.Queue` object. `maxsize <= 0` means unbounded.
 ///
 /// The tagged value is installed on the queue state right after the
@@ -13642,6 +13862,7 @@ pub(crate) fn file_wrap(source: i64, class: FileClass) -> Option<i64> {
         binary: file.binary,
         encoding: file.encoding,
         class: AtomicU8::new(class.tag()),
+        newline_mask: AtomicU8::new(file.newline_mask.load(std::sync::atomic::Ordering::Acquire)),
     };
     Some(alloc(KIND_FILE, ObjData::File(wrapped)))
 }
@@ -16065,8 +16286,16 @@ fn frozenset_repr(value: i64, items: &[i64]) -> String {
 }
 
 /// `repr(bytearray)`: the bytes literal wrapped in `bytearray(...)`.
+///
+/// CPython's bytearray repr escapes `'` even when it selects `"` as the
+/// delimiter, unlike a plain bytes literal.
 pub(crate) fn bytearray_repr(bytes: &[u8]) -> String {
-    format!("bytearray({})", quote_bytes(bytes))
+    format!("bytearray({})", quote_bytearray_bytes(bytes))
+}
+
+/// `repr(bytearray subclass)`: CPython names the actual class.
+fn bytearray_subclass_repr(bytes: &[u8], name: &str) -> String {
+    format!("{name}({})", quote_bytearray_bytes(bytes))
 }
 
 /// `repr(code)`: CPython prints the file path and first line; Hydro omits the
@@ -16306,7 +16535,18 @@ pub(crate) fn to_string(v: i64) -> String {
                 | ObjDataRef::Set(_) => repr_depth(v),
                 ObjDataRef::Range { .. } => repr_depth(v),
                 ObjDataRef::Function(function) => function_value_text(function),
-                ObjDataRef::Lock(_) => "<lock object>".to_string(),
+                ObjDataRef::Lock(lock) => {
+                    let (held, owner, depth) = lock.repr_state();
+                    let state = if held { "locked" } else { "unlocked" };
+                    if lock.is_reentrant() {
+                        format!(
+                            "<{state} _thread.RLock object owner={owner} count={depth} at 0x{:x}>",
+                            v as usize
+                        )
+                    } else {
+                        format!("<{state} _thread.lock object at 0x{:x}>", v as usize)
+                    }
+                }
                 ObjDataRef::Iter(_) => "<iterator>".to_string(),
                 ObjDataRef::Thread(thread) => {
                     let state = if thread.started.load(std::sync::atomic::Ordering::Acquire) {
@@ -16624,6 +16864,11 @@ fn repr_depth(v: i64) -> String {
     // Checked before `as_bytes`, which also accepts a `bytearray` for the
     // read-only protocols: its repr keeps the `bytearray(...)` wrapper.
     if let Some(bytes) = as_bytearray(v) {
+        if let Some(name) = instance_class_name(v) {
+            if name != "bytearray" {
+                return bytearray_subclass_repr(bytes, name);
+            }
+        }
         return bytearray_repr(bytes);
     }
     if let Some(bytes) = as_bytes(v) {
@@ -17009,6 +17254,16 @@ pub(crate) fn quote_str(s: &str) -> String {
 /// the active quote, `\n`, `\r`, `\t` use short escapes; every byte outside
 /// printable ASCII is rendered as `\xNN`.
 fn quote_bytes(bytes: &[u8]) -> String {
+    quote_bytes_delimited(bytes, false)
+}
+
+/// Bytearray repr: the single quote is always escaped, even under a `"`
+/// delimiter, matching CPython's `bytearray_repr`.
+fn quote_bytearray_bytes(bytes: &[u8]) -> String {
+    quote_bytes_delimited(bytes, true)
+}
+
+fn quote_bytes_delimited(bytes: &[u8], escape_single_always: bool) -> String {
     let quote = if bytes.contains(&b'\'') && !bytes.contains(&b'"') {
         b'"'
     } else {
@@ -17020,6 +17275,7 @@ fn quote_bytes(bytes: &[u8]) -> String {
     for &byte in bytes {
         match byte {
             b'\\' => out.push_str("\\\\"),
+            b'\'' if escape_single_always => out.push_str("\\'"),
             c if c == quote => {
                 out.push('\\');
                 out.push(c as char);

@@ -33,10 +33,12 @@ fn constant_table_matches_linux() {
     let signals = call("valid_signals", &[]);
     assert!(!exc::pending());
     let items = value::as_set(signals).expect("set result");
-    assert_eq!(items.len() as i64, max - 2);
-    assert!(!items.contains(&int(9)));
-    assert!(!items.contains(&int(19)));
+    // CPython builds the set from `sigfillset(3)`: `SIGKILL` and `SIGSTOP`
+    // are valid signals and are included.
+    assert!(items.contains(&int(9)));
+    assert!(items.contains(&int(19)));
     assert!(items.contains(&int(1)));
+    assert_eq!(items.len() as i64, max - 2);
 }
 
 #[test]

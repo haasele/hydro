@@ -1630,6 +1630,9 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
     }
     // Checked before `as_bytes`, which also accepts a `bytearray`.
     if let Some(bytes) = value::as_bytearray(obj) {
+        if value::as_bigint(index).is_some() {
+            return exc::raise_with_message(INDEX_ERROR, "bytearray index out of range");
+        }
         let Some(raw) = index_or_none(index) else {
             if exc::pending() {
                 return NONE;
@@ -1664,6 +1667,9 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
         };
     }
     if let Some(items) = value::as_list(obj) {
+        if value::as_bigint(index).is_some() {
+            return exc::raise_with_message(INDEX_ERROR, "list index out of range");
+        }
         let Some(raw) = index_or_none(index) else {
             if exc::pending() {
                 return NONE;
@@ -1682,6 +1688,9 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
         return crate::modules::collections::getitem(obj, index);
     }
     if let Some(len) = value::str_len(obj) {
+        if value::as_bigint(index).is_some() {
+            return exc::raise_with_message(INDEX_ERROR, "string index out of range");
+        }
         let Some(raw) = index_or_none(index) else {
             if exc::pending() {
                 return NONE;
@@ -1700,6 +1709,9 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
         };
     }
     if let Some(bytes) = value::as_bytes(obj) {
+        if value::as_bigint(index).is_some() {
+            return exc::raise_with_message(INDEX_ERROR, "index out of range");
+        }
         let Some(raw) = index_or_none(index) else {
             if exc::pending() {
                 return NONE;
@@ -1916,7 +1928,16 @@ pub(crate) fn subscript_set(obj: i64, index: i64, new_value: i64) -> i64 {
         }
     }
     // Checked before `as_bytes`, which also accepts a `bytearray`.
-    if let Some(bytes) = value::as_bytearray(obj) {
+    if value::as_bytearray(obj).is_some() {
+        if crate::builtins::slice_bounds(index).is_some() && value::buffer_has_exports(obj) {
+            return exc::raise_with_message(
+                exc::BUFFER_ERROR,
+                "Existing exports of data: object cannot be re-sized",
+            );
+        }
+        // Resolve the index first, then the value: an `__index__` on either
+        // side may clear or resize the receiver, and the bounds check must use
+        // the length after that user code ran.
         let Some(raw) = index_or_none(index) else {
             if exc::pending() {
                 return NONE;
@@ -1926,21 +1947,29 @@ pub(crate) fn subscript_set(obj: i64, index: i64, new_value: i64) -> i64 {
                 value::type_name(index)
             ));
         };
-        let Some(byte) = byte_value(new_value) else {
-            return if value::as_integer(new_value).is_some() {
-                exc::raise_with_message(VALUE_ERROR, "byte must be in range(0, 256)")
-            } else {
-                type_error(format!(
-                    "'{}' object cannot be interpreted as an integer",
-                    value::type_name(new_value)
-                ))
-            };
+        if value::as_bigint(new_value).is_some() {
+            return exc::raise_with_message(VALUE_ERROR, "byte must be in range(0, 256)");
+        }
+        let Some(value_index) = index_or_none(new_value) else {
+            if exc::pending() {
+                return NONE;
+            }
+            return type_error(format!(
+                "'{}' object cannot be interpreted as an integer",
+                value::type_name(new_value)
+            ));
         };
-        let position = match normalize_index(raw, bytes.len()) {
+        let Some(byte) = u8::try_from(value_index).ok() else {
+            return exc::raise_with_message(VALUE_ERROR, "byte must be in range(0, 256)");
+        };
+        let Some(length) = value::as_bytearray(obj).map(Vec::len) else {
+            return type_error("bytearray assignment on a non-bytearray".to_string());
+        };
+        let position = match normalize_index(raw, length) {
             Some(position) => position,
             None => return exc::raise_with_message(INDEX_ERROR, "bytearray index out of range"),
         };
-        // Re-borrow after the allocation-free validation above.
+        // Re-borrow after the user code above.
         return match value::bytearray_bytes_mut(obj) {
             Some(bytes) => {
                 bytes[position] = byte;
@@ -2035,9 +2064,18 @@ pub(crate) fn subscript_set(obj: i64, index: i64, new_value: i64) -> i64 {
 /// A list index out of range raises `IndexError`, a missing dict key
 /// `KeyError` (with the key's `repr`) and every other receiver `TypeError`.
 pub(crate) fn delete_subscript(obj: i64, index: i64) -> i64 {
+    if let Some((start, stop, step)) = crate::builtins::slice_bounds(index) {
+        return delete_slice(obj, start, stop, step);
+    }
     // Deleting a bytearray element shrinks the sequence; memoryview elements
     // are fixed-size slots, so deletion is rejected like Python does.
-    if let Some(bytes) = value::as_bytearray(obj) {
+    if value::as_bytearray(obj).is_some() {
+        if value::buffer_has_exports(obj) {
+            return exc::raise_with_message(
+                exc::BUFFER_ERROR,
+                "Existing exports of data: object cannot be re-sized",
+            );
+        }
         let Some(raw) = index_or_none(index) else {
             if exc::pending() {
                 return NONE;
@@ -2047,7 +2085,8 @@ pub(crate) fn delete_subscript(obj: i64, index: i64) -> i64 {
                 value::type_name(index)
             ));
         };
-        let Some(position) = normalize_index(raw, bytes.len()) else {
+        let Some(position) = normalize_index(raw, value::as_bytearray(obj).map_or(0, Vec::len))
+        else {
             return exc::raise_with_message(INDEX_ERROR, "bytearray index out of range");
         };
         return match value::bytearray_bytes_mut(obj) {
@@ -2746,6 +2785,12 @@ fn item_type_name(v: i64) -> &'static str {
 /// pending exception.
 pub(crate) fn slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i64) -> i64 {
     if value::as_bytearray(obj).is_some() || value::as_memoryview(obj).is_some() {
+        if value::buffer_has_exports(obj) {
+            return exc::raise_with_message(
+                exc::BUFFER_ERROR,
+                "Existing exports of data: object cannot be re-sized",
+            );
+        }
         if let Some(view) = value::as_memoryview(obj) {
             if view.released {
                 let _ = exc::raise_with_message(VALUE_ERROR, value::MEMORYVIEW_RELEASED);
@@ -2926,6 +2971,12 @@ pub(crate) fn slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i
 pub(crate) fn delete_slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
     // Deleting a bytearray slice shrinks the sequence; a view has fixed slots.
     if value::as_bytearray(obj).is_some() {
+        if value::buffer_has_exports(obj) {
+            return exc::raise_with_message(
+                exc::BUFFER_ERROR,
+                "Existing exports of data: object cannot be re-sized",
+            );
+        }
         if let Err(err) = validate_slice_args(start, stop, step) {
             let _ = slice_error(err);
             return NONE;

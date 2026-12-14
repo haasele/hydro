@@ -5928,8 +5928,13 @@ fn common_prefix(items: &[String]) -> String {
 /// without duplicates.
 fn test_method_names(class: i64) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let mut current = class;
-    while let Some(state) = value::as_class(current) {
+    // Walk the complete MRO: `class C(Mixin, TestCase)` inherits its
+    // `test_*` methods through a base that is not first, and CPython's
+    // loader collects the same names through `dir(C)`.
+    for current in value::class_mro(class) {
+        let Some(state) = value::as_class(current) else {
+            continue;
+        };
         for (name, _, _) in &state.methods {
             if name.starts_with("test") && !names.iter().any(|existing| existing == name) {
                 names.push(name.clone());
@@ -5945,7 +5950,6 @@ fn test_method_names(class: i64) -> Vec<String> {
                 names.push(name.clone());
             }
         }
-        current = state.base;
     }
     names
 }

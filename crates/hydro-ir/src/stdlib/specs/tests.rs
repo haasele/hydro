@@ -2384,7 +2384,7 @@ use crate::Type;
         let newwin = function("_curses", "newwin").expect("_curses.newwin");
         assert_eq!(
             (newwin.min_args, newwin.max_args, newwin.ret),
-            (4, 4, Type::Any)
+            (2, 4, Type::Any)
         );
         let setupterm = function("_curses", "setupterm").expect("_curses.setupterm");
         assert_eq!((setupterm.min_args, setupterm.max_args), (0, 2));

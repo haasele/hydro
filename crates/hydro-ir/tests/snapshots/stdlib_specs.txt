@@ -704,6 +704,8 @@ module sys
   const version_info ty=Tuple
   const _git ty=Tuple
   const hexversion ty=Int
+  const _stdlib_dir ty=Any
+  const api_version ty=Int
   const implementation ty=Any
   const hydro_version ty=Str
   const hydro_version_info ty=Tuple
@@ -1764,6 +1766,8 @@ module threading
   const BrokenBarrierError ty=Any
   const _dangling ty=List
   const TIMEOUT_MAX ty=Float
+  const _PyRLock ty=Any
+  const _CRLock ty=Any
 module queue
   fn Queue min=0 max=1 ret=Any params=["maxsize"] dynamic_keywords=false
   fn SimpleQueue min=0 max=0 ret=Any params=[] dynamic_keywords=false
@@ -4283,6 +4287,8 @@ module ctypes
   fn _com_error_hresult min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _com_error_text min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _com_error_details min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn CopyComPointer min=2 max=2 ret=Int params=[] dynamic_keywords=false
+  fn FormatError min=0 max=1 ret=Str params=[] dynamic_keywords=false
   const _CData ty=Any
   const _SimpleCData ty=Any
   const _Pointer ty=Any
@@ -4330,7 +4336,9 @@ module ctypes
   const c_voidp ty=Any
   const c_char_p ty=Any
   const c_wchar_p ty=Any
+  const py_object ty=Any
   const cdll ty=Any
+  const pythonapi ty=Any
   const RTLD_LOCAL ty=Int
   const RTLD_GLOBAL ty=Int
   const DEFAULT_MODE ty=Int
@@ -4394,6 +4402,8 @@ module _ctypes
   fn _com_error_hresult min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _com_error_text min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn _com_error_details min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn CopyComPointer min=2 max=2 ret=Int params=[] dynamic_keywords=false
+  fn FormatError min=0 max=1 ret=Str params=[] dynamic_keywords=false
   const _CData ty=Any
   const _SimpleCData ty=Any
   const _Pointer ty=Any
@@ -4441,7 +4451,9 @@ module _ctypes
   const c_voidp ty=Any
   const c_char_p ty=Any
   const c_wchar_p ty=Any
+  const py_object ty=Any
   const cdll ty=Any
+  const pythonapi ty=Any
   const RTLD_LOCAL ty=Int
   const RTLD_GLOBAL ty=Int
   const DEFAULT_MODE ty=Int
@@ -6818,7 +6830,7 @@ module _curses
   fn initscr min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn endwin min=0 max=0 ret=None params=[] dynamic_keywords=false
   fn isendwin min=0 max=0 ret=Bool params=[] dynamic_keywords=false
-  fn newwin min=4 max=4 ret=Any params=[] dynamic_keywords=false
+  fn newwin min=2 max=4 ret=Any params=[] dynamic_keywords=false
   fn cbreak min=0 max=1 ret=None params=[] dynamic_keywords=false
   fn nocbreak min=0 max=1 ret=None params=[] dynamic_keywords=false
   fn echo min=0 max=1 ret=None params=[] dynamic_keywords=false
@@ -6870,6 +6882,22 @@ module _curses
   fn filter min=0 max=0 ret=None params=[] dynamic_keywords=false
   fn get_escdelay min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn set_escdelay min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn color_pair min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn pair_number min=1 max=1 ret=Int params=[] dynamic_keywords=false
+  fn baudrate min=0 max=0 ret=Int params=[] dynamic_keywords=false
+  fn has_ic min=0 max=0 ret=Bool params=[] dynamic_keywords=false
+  fn has_il min=0 max=0 ret=Bool params=[] dynamic_keywords=false
+  fn termattrs min=0 max=0 ret=Int params=[] dynamic_keywords=false
+  fn killchar min=0 max=0 ret=Bytes params=[] dynamic_keywords=false
+  fn erasechar min=0 max=0 ret=Bytes params=[] dynamic_keywords=false
+  fn halfdelay min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn napms min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn newpad min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn tparm min=1 max=18446744073709551615 ret=Bytes params=[] dynamic_keywords=false
+  fn meta min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn noqiflush min=0 max=0 ret=None params=[] dynamic_keywords=false
+  fn qiflush min=0 max=1 ret=None params=[] dynamic_keywords=false
+  fn has_extended_color_support min=0 max=0 ret=Bool params=[] dynamic_keywords=false
   const KEY_CODE_YES ty=Int
   const KEY_MIN ty=Int
   const KEY_BREAK ty=Int
@@ -7083,6 +7111,14 @@ module _curses
   const COLS ty=Int
   const COLORS ty=Int
   const COLOR_PAIRS ty=Int
+  const COLOR_BLACK ty=Int
+  const COLOR_RED ty=Int
+  const COLOR_GREEN ty=Int
+  const COLOR_YELLOW ty=Int
+  const COLOR_BLUE ty=Int
+  const COLOR_MAGENTA ty=Int
+  const COLOR_CYAN ty=Int
+  const COLOR_WHITE ty=Int
   const error ty=Any
   const window ty=Any
 module _codecs_cn
@@ -7179,6 +7215,8 @@ module _testcapi
   fn config_get min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn err_formatunraisable min=2 max=12 ret=None params=[] dynamic_keywords=false
   fn pyobject_vectorcall min=3 max=3 ret=Any params=[] dynamic_keywords=false
+  fn pyvectorcall_call min=2 max=3 ret=Any params=[] dynamic_keywords=false
+  fn function_setvectorcall min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn remove_mem_hooks min=0 max=0 ret=None params=[] dynamic_keywords=false
   fn set_nomemory min=1 max=2 ret=None params=[] dynamic_keywords=false
   fn run_in_subinterp min=1 max=1 ret=Any params=[] dynamic_keywords=false
@@ -7202,6 +7240,11 @@ module _testcapi
   const PY_SSIZE_T_MIN ty=Int
   const PY_SSIZE_T_MAX ty=Int
   const awaitType ty=Any
+module _testlimitedcapi
+  fn sequence_getitem min=2 max=2 ret=Any params=[] dynamic_keywords=false
+  fn sequence_setitem min=3 max=3 ret=None params=[] dynamic_keywords=false
+  fn sequence_delitem min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn _py_getbuiltwithassert min=0 max=0 ret=Int params=[] dynamic_keywords=false
 module _interpqueues
   fn create min=2 max=3 ret=Int params=[] dynamic_keywords=true
   fn destroy min=1 max=2 ret=None params=[] dynamic_keywords=true

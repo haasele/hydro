@@ -13,6 +13,11 @@ pub static _TESTCAPI: ModuleSpec = ModuleSpec {
         f("config_get", 1, 1, Type::Any),
         f("err_formatunraisable", 2, 12, Type::None),
         f("pyobject_vectorcall", 3, 3, Type::Any),
+        // `pyvectorcall_call(func, args, kwargs)` is an ordinary call;
+        // `function_setvectorcall(func)` installs the `"overridden"` stub the
+        // vectorcall tests expect.
+        f("pyvectorcall_call", 2, 3, Type::Any),
+        f("function_setvectorcall", 1, 1, Type::None),
         f("remove_mem_hooks", 0, 0, Type::None),
         f("set_nomemory", 1, 2, Type::None),
         f("run_in_subinterp", 1, 1, Type::Any),

@@ -335,6 +335,15 @@ fn constant(name: &str) -> Option<i64> {
             ],
         )),
         "hexversion" => Some(crate::modules::encode_int(python_hexversion())),
+        // CPython 3.14's `PYTHON_API_VERSION`.
+        "api_version" => Some(crate::modules::encode_int(1013)),
+        // The directory that holds the standard library Hydro resolves; the
+        // development checkout and an installed tree both report their
+        // `stdlib/py` root so tooling can locate `os.py`/`json/`.
+        "_stdlib_dir" => Some(match crate::modules::bundled_stdlib_root() {
+            Some(root) => value::str_alloc(root.to_string_lossy().into_owned()),
+            None => NONE,
+        }),
         "implementation" => Some(crate::modules::sys_implementation()),
         "hydro_version" => Some(value::str_from_bytes(env!("CARGO_PKG_VERSION").as_bytes())),
         "hydro_version_info" => Some(structseq_new(
@@ -1043,8 +1052,11 @@ fn sys_call(function: &str, args: &[i64]) -> i64 {
         // the GIL is always present.
         "_is_gil_enabled" => TRUE,
         "unraisablehook" => sys_unraisablehook(args),
-        // `sys._jit.is_enabled()`: the bytecode JIT is never running here.
-        "_jit.is_enabled" => FALSE,
+        // `sys._jit.is_enabled()`/`.is_available()`/`.is_active()`: this build
+        // has no runtime bytecode JIT to toggle, so every probe reports
+        // `False` (the Cranelift backend compiles the whole program ahead of
+        // time and cannot be switched at run time).
+        "_jit.is_enabled" | "_jit.is_available" | "_jit.is_active" => FALSE,
         // `sys._clear_internal_caches()`: CPython clears its lookup caches.
         // Hydro keeps no such per-interpreter caches, so the call is a
         // documented no-op.
@@ -1747,8 +1759,14 @@ fn sys_jit() -> i64 {
         return cached;
     }
     let is_enabled = value::native_function_new("sys", "_jit.is_enabled", 0);
-    let roots = crate::heap::root_values(&[is_enabled]);
-    let jit = value::namespace_new(vec![("is_enabled".to_string(), is_enabled)]);
+    let is_available = value::native_function_new("sys", "_jit.is_available", 0);
+    let is_active = value::native_function_new("sys", "_jit.is_active", 0);
+    let roots = crate::heap::root_values(&[is_enabled, is_available, is_active]);
+    let jit = value::namespace_new(vec![
+        ("is_enabled".to_string(), is_enabled),
+        ("is_available".to_string(), is_available),
+        ("is_active".to_string(), is_active),
+    ]);
     globals::registry_set(KEY, jit);
     crate::heap::release_roots(roots);
     jit

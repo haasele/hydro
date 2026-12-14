@@ -241,11 +241,68 @@ pub(crate) fn call(
             argc
         ));
     };
+    // Unbound protocol slots of a builtin type spelling (`int.__str__(value)`,
+    // `str.__format__(value, spec)`). They forward the explicit receiver to
+    // the value's own protocol dispatcher below; this runs before the
+    // type-specific class dispatchers, which do not implement the object
+    // protocol.
+    if matches!(method.as_str(), "__str__" | "__format__")
+        && value::builtin_type_class(obj).is_some()
+    {
+        let Some((&receiver, rest)) = args.split_first() else {
+            return type_error(format!("descriptor '{method}' needs an argument"));
+        };
+        return call(
+            receiver,
+            method.as_ptr(),
+            method.len(),
+            rest.len(),
+            rest.as_ptr(),
+        );
+    }
     // Universal object protocol slots. Instances and classes were dispatched
     // above, so their own overrides keep precedence; every other receiver kind
     // answers `object.__dir__` and, for `None`, NoneType's rich comparison
     // slots (types whose own dispatchers implement rich comparison never
     // reach here with those names).
+    // `__str__`, `__repr__` and `__format__`: the protocol slots every value
+    // type exposes. A builtin type spelling reaches the unbound-method branch
+    // far below instead (it forwards the explicit receiver recursively).
+    if matches!(method.as_str(), "__str__" | "__repr__" | "__format__")
+        && value::builtin_type_class(obj).is_none()
+        && value::as_super(obj).is_none()
+    {
+        match method.as_str() {
+            "__str__" | "__repr__" => {
+                if !args.is_empty() {
+                    return type_error(format!("expected 0 arguments, got {}", args.len()));
+                }
+                return value::str_alloc(if method == "__str__" {
+                    value::to_string(obj)
+                } else {
+                    value::repr(obj)
+                });
+            }
+            _ => {
+                if args.len() != 1 {
+                    return type_error(format!(
+                        "__format__() takes exactly one argument ({} given)",
+                        args.len()
+                    ));
+                }
+                let Some(spec) = value::as_str(args[0]) else {
+                    return type_error(format!(
+                        "__format__() argument must be str, not {}",
+                        value::type_name(args[0])
+                    ));
+                };
+                return match crate::core::format::format_value(obj, spec, 0) {
+                    Ok(text) => value::str_alloc(text),
+                    Err(error) => exc::raise_with_message(error.tag, &error.message),
+                };
+            }
+        }
+    }
     // A `super` proxy resolves `__dir__` through the next class in the MRO
     // (`super().__dir__()` runs `object.__dir__` with the original receiver),
     // so it keeps its dedicated dispatcher below.
@@ -316,6 +373,9 @@ pub(crate) fn call(
     }
     // Checked before `as_bytes`, which also accepts a `bytearray`.
     if value::as_bytearray(obj).is_some() {
+        if method == "fromhex" {
+            return bytes_fromhex_on_instance(obj, &args);
+        }
         return bytearray_method(obj, &method, &args);
     }
     if value::as_memoryview(obj).is_some() {
@@ -332,6 +392,9 @@ pub(crate) fn call(
     }
     if let Some(bytes) = value::as_bytes(obj) {
         // Same rule as for strings: copy the payload out first.
+        if method == "fromhex" {
+            return bytes_fromhex_on_instance(obj, &args);
+        }
         return bytes_method(obj, bytes.to_vec(), &method, &args);
     }
     if value::range_bounds(obj).is_some() {
@@ -463,6 +526,12 @@ pub(crate) fn call(
                 crate::heap::release_roots(roots);
                 return result;
             }
+            if name == "bytearray" {
+                let roots = crate::heap::root_values(&args);
+                let result = builtins::bytearray_new_from_args(args.len(), args.as_ptr());
+                crate::heap::release_roots(roots);
+                return result;
+            }
         }
     }
     // `super.__init__(proxy, cls, obj)`: CPython allows re-initializing an
@@ -485,6 +554,36 @@ pub(crate) fn call(
     }
     if is_builtin_float_type(obj) {
         return float_class_method(obj, &method, &args, &[]);
+    }
+    // A subclass of a native builtin reached through its class object
+    // (`ByteArraySubclass.fromhex(...)`) dispatches the native descriptor with
+    // the subclass as the class operand.
+    if let Some(_class) = value::as_class(obj) {
+        if let Some(base) = native_class_base_name(obj) {
+            if builtin_type_method_names(base).is_some_and(|names| names.contains(&method.as_str()))
+            {
+                return match base {
+                    "bytes" => bytes_class_method(obj, &method, &args, &[]),
+                    "bytearray" => {
+                        if method == "fromhex" {
+                            let result = bytes_class_method(obj, &method, &args, &[]);
+                            if exc::pending() {
+                                return result;
+                            }
+                            return match value::as_bytes(result) {
+                                Some(bytes) => {
+                                    let bytes = value::bytes_new(bytes.to_vec());
+                                    crate::builtins::call(obj, 1, &bytes as *const i64)
+                                }
+                                None => result,
+                            };
+                        }
+                        attribute_error(obj, &method)
+                    }
+                    _ => attribute_error(obj, &method),
+                };
+            }
+        }
     }
     // `type` is the metaclass builtin: metaclasses and typing stubs reach
     // `type.__new__`/`type.__subclasscheck__` through the same value.
@@ -513,11 +612,35 @@ pub(crate) fn call(
                 crate::heap::release_roots(roots);
                 return result;
             }
+            // `bytearray.fromhex(...)` is a classmethod on the mutable type;
+            // its result stays a bytearray.
+            if type_name == "bytearray" && method == "fromhex" {
+                let result = bytes_class_method(obj, &method, &args, &[]);
+                if exc::pending() {
+                    return result;
+                }
+                return match value::as_bytes(result) {
+                    Some(bytes) => value::bytearray_new(bytes.to_vec()),
+                    None => result,
+                };
+            }
             let Some((&receiver, rest)) = args.split_first() else {
                 return type_error(format!(
                     "unbound method {type_name}.{method}() needs an argument"
                 ));
             };
+            // The universal protocol slots are implemented once on the
+            // receiver; unbound spelling (`str.__str__(value)`,
+            // `int.__format__(value, spec)`) forwards to the same dispatcher.
+            if matches!(method.as_str(), "__str__" | "__repr__" | "__format__") {
+                return call(
+                    receiver,
+                    method.as_ptr(),
+                    method.len(),
+                    rest.len(),
+                    rest.as_ptr(),
+                );
+            }
             let roots = crate::heap::root_values(&args);
             // CPython's unbound slot is the native descriptor: `list.append`
             // always runs list's implementation, even when the receiver is a
@@ -533,12 +656,26 @@ pub(crate) fn call(
                     str_method(receiver, text, &method, rest)
                 }
                 "bytes" => {
+                    if value::as_bytes(receiver).is_none() {
+                        return type_error(format!(
+                            "descriptor '{method}' for 'bytes' objects doesn't apply to a '{}' object",
+                            value::type_name_of(receiver)
+                        ));
+                    }
                     let bytes = value::as_bytes(receiver)
                         .map(|bytes| bytes.to_vec())
                         .unwrap_or_default();
                     bytes_method(receiver, bytes, &method, rest)
                 }
-                "bytearray" => bytearray_method(receiver, &method, rest),
+                "bytearray" => {
+                    if value::as_bytearray(receiver).is_none() {
+                        return type_error(format!(
+                            "descriptor '{method}' for 'bytearray' objects doesn't apply to a '{}' object",
+                            value::type_name_of(receiver)
+                        ));
+                    }
+                    bytearray_method(receiver, &method, rest)
+                }
                 "range" => range_method(receiver, &method, rest),
                 "memoryview" => memoryview_method(receiver, &method, rest),
                 _ => call(
@@ -2352,7 +2489,50 @@ fn class_member_method(class: i64, method: &str, argc: usize, argv: *const i64) 
             let metaclass = lookup_metaclass(class);
             match value::class_lookup(metaclass, method) {
                 Some(entry) => (entry, true),
-                None => return attribute_error(class, method),
+                None => {
+                    // A class deriving from a native container inherits the
+                    // container's class-level descriptors even though they are
+                    // not entries in its own namespace (`BytesSubclass.fromhex`,
+                    // `ByteArraySubclass.fromhex`).
+                    if let Some(base) = native_class_base_name(class) {
+                        if builtin_type_method_names(base)
+                            .is_some_and(|names| names.contains(&method))
+                        {
+                            let args = if argc == 0 {
+                                Vec::new()
+                            } else {
+                                // SAFETY: argument buffer validated above.
+                                unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
+                            };
+                            let roots = crate::heap::root_values(&args);
+                            let result = match base {
+                                "bytes" => bytes_class_method(class, method, &args, &[]),
+                                "bytearray" if method == "fromhex" => {
+                                    let result = bytes_class_method(class, method, &args, &[]);
+                                    if exc::pending() {
+                                        result
+                                    } else {
+                                        match value::as_bytes(result) {
+                                            Some(bytes) => {
+                                                let bytes = value::bytes_new(bytes.to_vec());
+                                                crate::builtins::call(
+                                                    class,
+                                                    1,
+                                                    &bytes as *const i64,
+                                                )
+                                            }
+                                            None => result,
+                                        }
+                                    }
+                                }
+                                _ => attribute_error(class, method),
+                            };
+                            crate::heap::release_roots(roots);
+                            return result;
+                        }
+                    }
+                    return attribute_error(class, method);
+                }
             }
         }
     };
@@ -3142,6 +3322,20 @@ pub(crate) fn call_kw(
             _ => return keywords.reject("lock", &method),
         }
     }
+    // `Event.wait(timeout=None)` (and the same protocol on `Condition`, which
+    // shares the native event value). Every other event method takes no
+    // arguments.
+    if value::as_event(obj).is_some() {
+        match method.as_str() {
+            "wait" => {
+                if let Err(err) = keywords.bind("Event", &method, &["timeout"], 0, &mut args) {
+                    return err;
+                }
+                return event_method(obj, &method, args.as_slice());
+            }
+            _ => return keywords.reject("Event", &method),
+        }
+    }
     if let Some(s) = value::as_str(obj) {
         if !user_class_overrides(obj, &method) {
             return str_method_kw(obj, s.to_string(), &method, &mut args, &keywords);
@@ -3507,6 +3701,12 @@ pub(crate) fn call_kw(
     }
     if is_builtin_bytes_type(obj) {
         return bytes_class_method(obj, &method, &args, &keywords.items);
+    }
+    if is_builtin_bytearray_type(obj) {
+        if method == "__init__" {
+            return bytearray_init_keywords(&args, &keywords.items);
+        }
+        return keywords.reject("bytearray", &method);
     }
     if is_builtin_float_type(obj) {
         return float_class_method(obj, &method, &args, &keywords.items);
@@ -4017,6 +4217,8 @@ fn builtin_type_namespace_of(obj: i64) -> Option<i64> {
 pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static str]> {
     /// `bool` inherits `int`'s method surface.
     const INT_METHODS: &[&str] = &[
+        "__format__",
+        "__str__",
         "__index__",
         "__round__",
         "__lt__",
@@ -4062,6 +4264,8 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
         "to_bytes",
     ];
     const FLOAT_METHODS: &[&str] = &[
+        "__format__",
+        "__str__",
         "__abs__",
         "__add__",
         "__ceil__",
@@ -4101,6 +4305,8 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
         "int" | "bool" => INT_METHODS,
         "float" => FLOAT_METHODS,
         "str" => &[
+            "__format__",
+            "__str__",
             "capitalize",
             "casefold",
             "center",
@@ -4157,6 +4363,10 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
             "__hash__",
         ],
         "bytes" => &[
+            "__bytes__",
+            "__format__",
+            "__rmod__",
+            "__str__",
             "capitalize",
             "center",
             "count",
@@ -4164,6 +4374,7 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
             "endswith",
             "expandtabs",
             "find",
+            "fromhex",
             "hex",
             "index",
             "isalnum",
@@ -4206,6 +4417,13 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
             "__rmul__",
         ],
         "bytearray" => &[
+            "__alloc__",
+            "__format__",
+            "__init__",
+            "__mod__",
+            "__new__",
+            "__rmod__",
+            "__str__",
             "append",
             "capitalize",
             "center",
@@ -4240,6 +4458,7 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
             "removeprefix",
             "removesuffix",
             "replace",
+            "resize",
             "reverse",
             "rfind",
             "rindex",
@@ -4268,6 +4487,8 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
             "__setitem__",
         ],
         "list" => &[
+            "__format__",
+            "__str__",
             "append",
             "clear",
             "copy",
@@ -4293,6 +4514,8 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
             "__setitem__",
         ],
         "tuple" => &[
+            "__format__",
+            "__str__",
             "count",
             "index",
             "__add__",
@@ -4304,6 +4527,8 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
             "__rmul__",
         ],
         "set" => &[
+            "__format__",
+            "__str__",
             "add",
             "clear",
             "copy",
@@ -4325,6 +4550,8 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
             "__init__",
         ],
         "frozenset" => &[
+            "__format__",
+            "__str__",
             "copy",
             "difference",
             "intersection",
@@ -4337,6 +4564,8 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
             "__len__",
         ],
         "dict" => &[
+            "__format__",
+            "__str__",
             "clear",
             "copy",
             "get",
@@ -4376,6 +4605,26 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
 
 /// The native builtin type a Python subclass instance inherits its method
 /// surface from (`list` for `class L(list)`, `str` for `class S(str): …`).
+/// Native builtin type a *class* derives from (`class B(bytes)` -> `bytes`).
+fn native_class_base_name(class: i64) -> Option<&'static str> {
+    for &ancestor in value::class_mro(class).iter() {
+        // The class statement may record the builtin function spelling
+        // (`bytearray`) rather than the cached class object.
+        let native =
+            value::is_cached_type_class(ancestor) || value::builtin_type_class(ancestor).is_some();
+        if !native {
+            continue;
+        }
+        let Some(name) = value::class_display_name(ancestor) else {
+            continue;
+        };
+        if builtin_type_method_names(name).is_some() {
+            return Some(name);
+        }
+    }
+    None
+}
+
 fn native_builtin_base_name(obj: i64) -> Option<&'static str> {
     let class = value::instance_class_value(obj)?;
     for &ancestor in value::class_mro(class).iter() {
@@ -4433,6 +4682,29 @@ fn builtin_type_method(obj: i64, type_name: &str, method: &str) -> i64 {
         );
     });
     unbound
+}
+
+/// The class's metaclass `__repr__`, when the metaclass overrides the default
+/// native `type.__repr__`.
+///
+/// CPython renders a class through `type(cls).__repr__(cls)`, so a metaclass
+/// such as `enum.EnumType` changes `repr(Color)`/`str(Color)`. Returns `None`
+/// for the default `type.__repr__` (the ordinary `<class '...'>` rendering).
+pub(crate) fn metaclass_class_repr(class: i64) -> Option<i64> {
+    let metaclass = lookup_metaclass(class);
+    let owner = value::class_lookup_owner(metaclass, "__repr__")?;
+    if value::is_type_class(owner) {
+        return None;
+    }
+    let entry = value::class_lookup(metaclass, "__repr__")?;
+    Some(call_bound_entry(
+        class,
+        metaclass,
+        entry,
+        "__repr__",
+        &[],
+        &[],
+    ))
 }
 
 /// Dispatches `obj.<name>` for data attributes of native objects, class
@@ -4667,12 +4939,18 @@ fn reduce_newobj(self_value: i64, class: i64) -> i64 {
     if exc::pending() {
         return NONE;
     }
-    let newobj = value::function_new_with_flags(
-        object_newobj_entry as *const () as usize,
-        1,
-        "__newobj__".to_string(),
-        value::FUNCTION_FLAG_VARARGS,
-    );
+    let newobj = crate::modules::module_get_by_name("copyreg", "__newobj__");
+    let newobj = if exc::pending() {
+        exc::clear();
+        value::function_new_with_flags(
+            object_newobj_entry as *const () as usize,
+            1,
+            "__newobj__".to_string(),
+            value::FUNCTION_FLAG_VARARGS,
+        )
+    } else {
+        newobj
+    };
     let mut call_args = vec![class];
     if let Some(hook) = optional_attribute(self_value, "__getnewargs__") {
         let args = call_reduction_hook(hook);
@@ -4726,12 +5004,37 @@ fn default_reduce(obj: i64, protocol: i64) -> i64 {
     if exc::pending() {
         return NONE;
     }
+    // A bytes/bytearray subclass carries its payload outside the instance
+    // dictionary, so the constructor pair must include that payload. Both
+    // classes accept the buffer as their single source argument, which
+    // `copy`/`pickle` then apply before the state dictionary.
+    if let Some(base @ ("bytes" | "bytearray")) = native_builtin_base_name(obj) {
+        let payload = if base == "bytearray" {
+            value::as_bytearray(obj).cloned().unwrap_or_default()
+        } else {
+            value::as_bytes(obj).map(<[u8]>::to_vec).unwrap_or_default()
+        };
+        let payload = value::bytes_new(payload);
+        let roots = crate::heap::root_values(&[class, payload, state]);
+        let args = value::tuple_new(vec![payload]);
+        let result = value::tuple_new(vec![class, args, state]);
+        crate::heap::release_roots(roots);
+        return result;
+    }
     if protocol < 2 {
-        let reconstructor = value::function_new(
-            object_reconstructor_entry as *const () as usize,
-            3,
-            "__reconstructor__".to_string(),
-        );
+        // Use `copyreg._reconstructor` when available so pickle can save it as
+        // a module global; the runtime entry point is only the fallback.
+        let reconstructor = crate::modules::module_get_by_name("copyreg", "_reconstructor");
+        let reconstructor = if exc::pending() {
+            exc::clear();
+            value::function_new(
+                object_reconstructor_entry as *const () as usize,
+                3,
+                "__reconstructor__".to_string(),
+            )
+        } else {
+            reconstructor
+        };
         let roots = crate::heap::root_values(&[reconstructor, class, state]);
         let args = value::tuple_new(vec![class, value::object_class(), NONE]);
         let result = value::tuple_new(vec![reconstructor, args, state]);
@@ -5730,6 +6033,16 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     // A plain class instance never matches a builtin type spelling, so skip the
     // `type_name_of` allocation for it and fall through to the instance branch.
     if value::as_instance(obj).is_none() {
+        // The `object` protocol slots every value type exposes. Builtin type
+        // spellings (`str`, `int`, ...) are function values in this runtime but
+        // real type objects in Python, so they take the type-surface path
+        // below instead of receiving these bound to the type value.
+        if matches!(attr, "__format__" | "__str__" | "__repr__")
+            && value::as_class(obj).is_none()
+            && value::builtin_type_class(obj).is_none()
+        {
+            return value::bound_method_new(obj, attr.to_string());
+        }
         let receiver_type = value::type_name_of(obj);
         if builtin_type_method_names(&receiver_type).is_some_and(|methods| methods.contains(&attr))
         {
@@ -6783,6 +7096,13 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             let register = value::native_function_new("abc", "ABCMeta.register", 2);
             return value::partial_new(register, vec![obj]);
         }
+        // A subclass of a native builtin inherits its method descriptors:
+        // `ByteArraySubclass.fromhex`, `BytesSubclass.join`, ...
+        if let Some(base) = native_class_base_name(obj) {
+            if builtin_type_method_names(base).is_some_and(|names| names.contains(&attr)) {
+                return value::bound_method_new(obj, attr.to_string());
+            }
+        }
         // A name missing from the class namespace falls back to the
         // metaclass, as in CPython: this is how `ABCMeta.register`,
         // `__instancecheck__`, `__subclasscheck__` and `__abstractmethods__`
@@ -6933,6 +7253,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 | "hex"
                 | "count"
                 | "find"
+                | "fromhex"
                 | "maketrans"
                 | "replace"
                 | "split"
@@ -8175,6 +8496,10 @@ fn std_stream_attr(obj: i64, attr: &str) -> i64 {
         }
         "encoding" => value::str_alloc("utf-8".to_string()),
         "errors" => value::str_alloc(stream.errors()),
+        // Universal-newline kind flags. The standard streams have not read
+        // anything yet, so the value is `None` exactly like a fresh
+        // `TextIOWrapper`; its presence is what `test_univnewlines` probes.
+        "newlines" => NONE,
         "line_buffering" => value::bool_value(false),
         "buffer" => std_stream_buffer(stream.fd()),
         _ => attribute_error(obj, attr),
@@ -8268,11 +8593,14 @@ fn file_attr(obj: i64, attr: &str) -> i64 {
             | "isatty"
             | "__enter__"
             | "__exit__"
-    ) || (attr == "readall" && binary)
+    ) || (matches!(attr, "readall" | "readinto") && binary)
     {
         return value::bound_method_new(obj, attr.to_string());
     }
     match attr {
+        // Universal-newline kinds seen by a text stream (`None` before the
+        // first read), the value `test_univnewlines` checks.
+        "newlines" if !binary => file.newlines_report(),
         // `io.FileIO._blksize`: the preferred block size of the underlying
         // file, falling back to `io.DEFAULT_BUFFER_SIZE` for streams without
         // a real descriptor. It is read-only (the file attribute path has no
@@ -8635,6 +8963,32 @@ fn slice_bound(arg: i64, length: usize, default: usize) -> Result<usize, i64> {
     Ok(index.clamp(0, limit) as usize)
 }
 
+/// Like [`slice_bound`] for a search method's `start`: negative values count
+/// from the end, but a start past the end is preserved (CPython returns "no
+/// match" instead of clamping it to the final position).
+fn search_start(arg: i64, length: usize) -> Result<i64, i64> {
+    if arg == NONE {
+        return Ok(0);
+    }
+    let Some(index) = value::as_integer(arg) else {
+        if let Some(big) = value::as_bigint(arg) {
+            return Ok(if big.sign() == Sign::Minus {
+                0
+            } else {
+                length as i64 + 1
+            });
+        }
+        return Err(type_error(
+            "slice indices must be integers or None or have an __index__ method".to_string(),
+        ));
+    };
+    let mut index = index;
+    if index < 0 {
+        index = index.saturating_add(length as i64);
+    }
+    Ok(index.max(0))
+}
+
 /// Result of `str.find`/`rfind`/`index`/`rindex`: a 1-based-style position or
 /// `-1` for the search methods, `ValueError` for the raising ones.
 fn str_search_result(method: &str, position: i64) -> i64 {
@@ -8710,6 +9064,17 @@ fn is_builtin_bytes_type(obj: i64) -> bool {
     matches!(
         &function.body,
         value::FunctionBody::Builtin(hydro_ir::Builtin::Bytes)
+    )
+}
+
+/// Whether `obj` is the `bytearray` builtin *type* value.
+fn is_builtin_bytearray_type(obj: i64) -> bool {
+    let Some(function) = value::as_function(obj) else {
+        return false;
+    };
+    matches!(
+        &function.body,
+        value::FunctionBody::Builtin(hydro_ir::Builtin::ByteArray)
     )
 }
 
@@ -11382,16 +11747,160 @@ fn str_list(parts: Vec<String>) -> i64 {
 
 // bytes
 
-/// Copies a `bytes` argument, reporting a `TypeError` naming the 1-based
+/// Copies a bytes-like argument, reporting a `TypeError` naming the 1-based
 /// argument position otherwise.
 fn bytes_arg(method: &str, position: usize, v: i64) -> Result<Vec<u8>, i64> {
-    match value::as_bytes(v) {
-        Some(bytes) => Ok(bytes.to_vec()),
-        None => Err(type_error(format!(
+    match bytes_like_bytes(v) {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => Err(type_error(format!(
             "{method}() argument {position} must be bytes, not {}",
             value::type_name(v)
         ))),
+        Err(error) => Err(error),
     }
+}
+
+/// Resolves a bytes-like operand through the buffer protocol.
+///
+/// `Ok(None)` means the value does not provide a buffer; `Err` carries a
+/// pending exception raised by a `__buffer__` implementation or a released
+/// memoryview.
+pub(crate) fn bytes_like_bytes(v: i64) -> Result<Option<Vec<u8>>, i64> {
+    bytes_like_bytes_for(v, None)
+}
+
+/// Like [`bytes_like_bytes`], additionally rejecting a buffer whose exporter is
+/// `receiver` itself. CPython raises `BufferError` when a search/split operand
+/// exports the receiver's own mutable buffer.
+fn bytes_like_bytes_for(v: i64, receiver: Option<i64>) -> Result<Option<Vec<u8>>, i64> {
+    if let Some(bytes) = value::as_bytes(v) {
+        return Ok(Some(bytes.to_vec()));
+    }
+    if let Some(view) = value::as_memoryview(v) {
+        return match value::memoryview_bytes(view) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(message) => Err(crate::core::container::memoryview_error(message)),
+        };
+    }
+    // Native buffer exporters that are not `bytes`/`bytearray`/`memoryview`
+    // (the packed payload of an `array.array`).
+    if let Some(bytes) = crate::modules::array_mod::buffer_snapshot(v) {
+        return Ok(Some(bytes));
+    }
+    // A Python class can expose the PEP 688 buffer protocol with
+    // `__buffer__(flags)`, which returns a `memoryview`.
+    if value::as_instance(v).is_some() || value::as_class(v).is_some() {
+        let getter = getattr_named(v, "__buffer__");
+        if exc::pending() {
+            if exc::pending_tag() == i64::from(exc::ATTRIBUTE_ERROR) {
+                exc::clear();
+                return Ok(None);
+            }
+            return Err(NONE);
+        }
+        let flags = ops::int_result(0);
+        let roots = crate::heap::root_values(&[v, getter, flags]);
+        let result = crate::builtins::call(getter, 1, &flags as *const i64);
+        crate::heap::release_roots(roots);
+        if exc::pending() {
+            return Err(NONE);
+        }
+        if let Some(view) = value::as_memoryview(result) {
+            if receiver.is_some_and(|receiver| view.buffer == receiver) {
+                return Err(exc::raise_with_message(
+                    exc::BUFFER_ERROR,
+                    "bytearray changed size during iteration",
+                ));
+            }
+            return match value::memoryview_bytes(view) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(message) => Err(crate::core::container::memoryview_error(message)),
+            };
+        }
+        if let Some(bytes) = value::as_bytes(result) {
+            return Ok(Some(bytes.to_vec()));
+        }
+    }
+    Ok(None)
+}
+
+/// Resolves a bytes-like operand or an integer in `0..=255`, as CPython's
+/// search methods (`find`, `count`, `index`, ...) accept for `bytes`.
+fn bytes_arg_receiver(
+    method: &str,
+    position: usize,
+    v: i64,
+    receiver: i64,
+) -> Result<Vec<u8>, i64> {
+    match bytes_like_bytes_for(v, Some(receiver)) {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => Err(type_error(format!(
+            "{method}() argument {position} must be bytes, not {}",
+            value::type_name(v)
+        ))),
+        Err(error) => Err(error),
+    }
+}
+
+fn bytes_needle_receiver(
+    method: &str,
+    position: usize,
+    v: i64,
+    receiver: i64,
+) -> Result<Vec<u8>, i64> {
+    if let Some(bytes) = bytes_like_bytes_for(v, Some(receiver))? {
+        return Ok(bytes);
+    }
+    if value::as_bigint(v).is_some() {
+        return Err(exc::raise_with_message(
+            VALUE_ERROR,
+            "byte must be in range(0, 256)",
+        ));
+    }
+    if let Some(index) = crate::core::container::index_or_none(v) {
+        return match u8::try_from(index) {
+            Ok(byte) => Ok(vec![byte]),
+            Err(_) => Err(exc::raise_with_message(
+                VALUE_ERROR,
+                "byte must be in range(0, 256)",
+            )),
+        };
+    }
+    if exc::pending() {
+        return Err(NONE);
+    }
+    Err(type_error(format!(
+        "{method}() argument {position} must be bytes, not {}",
+        value::type_name(v)
+    )))
+}
+
+fn bytes_needle(method: &str, position: usize, v: i64) -> Result<Vec<u8>, i64> {
+    if let Some(bytes) = bytes_like_bytes(v)? {
+        return Ok(bytes);
+    }
+    if value::as_bigint(v).is_some() {
+        return Err(exc::raise_with_message(
+            VALUE_ERROR,
+            "byte must be in range(0, 256)",
+        ));
+    }
+    if let Some(index) = crate::core::container::index_or_none(v) {
+        return match u8::try_from(index) {
+            Ok(byte) => Ok(vec![byte]),
+            Err(_) => Err(exc::raise_with_message(
+                VALUE_ERROR,
+                "byte must be in range(0, 256)",
+            )),
+        };
+    }
+    if exc::pending() {
+        return Err(NONE);
+    }
+    Err(type_error(format!(
+        "{method}() argument {position} must be bytes, not {}",
+        value::type_name(v)
+    )))
 }
 
 /// Resolves a `bytes.startswith`/`bytes.endswith` prefix argument: a
@@ -11428,6 +11937,47 @@ fn bytes_prefixes(method: &str, v: i64) -> Result<Vec<Vec<u8>>, i64> {
     )))
 }
 
+/// `bytes.center`/`ljust`/`rjust`: pads with `fill` to `width` bytes.
+fn xjust_bytes(data: &[u8], width: usize, fill: u8, method: &str) -> Vec<u8> {
+    if data.len() >= width {
+        return data.to_vec();
+    }
+    let margin = width - data.len();
+    let (left, right) = match method {
+        "ljust" => (0, margin),
+        "rjust" => (margin, 0),
+        _ => {
+            // CPython's `STRINGLIB_CENTER`: the extra odd byte alternates
+            // sides with the target width.
+            let left = margin / 2 + (margin & width & 1);
+            (left, margin - left)
+        }
+    };
+    let mut out = Vec::with_capacity(width);
+    out.extend(std::iter::repeat_n(fill, left));
+    out.extend_from_slice(data);
+    out.extend(std::iter::repeat_n(fill, right));
+    out
+}
+
+/// `bytes.zfill`: zero-pad after an optional sign.
+fn zfill_bytes(data: &[u8], width: usize) -> Vec<u8> {
+    if data.len() >= width {
+        return data.to_vec();
+    }
+    let padding = width - data.len();
+    let mut out = Vec::with_capacity(width);
+    if let [sign @ (b'+' | b'-'), rest @ ..] = data {
+        out.push(*sign);
+        out.extend(std::iter::repeat_n(b'0', padding));
+        out.extend_from_slice(rest);
+    } else {
+        out.extend(std::iter::repeat_n(b'0', padding));
+        out.extend_from_slice(data);
+    }
+    out
+}
+
 /// Builds a list of freshly allocated bytes objects, incrementally so the
 /// conservative collector traces every element already appended.
 fn bytes_list(parts: Vec<Vec<u8>>) -> i64 {
@@ -11442,6 +11992,29 @@ fn bytes_list(parts: Vec<Vec<u8>>) -> i64 {
     result
 }
 
+/// Prefix function of the Knuth-Morris-Pratt matcher.
+fn prefix_table(needle: &[u8]) -> Vec<usize> {
+    let mut table = vec![0usize; needle.len()];
+    let mut length = 0usize;
+    let mut index = 1usize;
+    while index < needle.len() {
+        if needle[index] == needle[length] {
+            length += 1;
+            table[index] = length;
+            index += 1;
+        } else if length > 0 {
+            length = table[length - 1];
+        } else {
+            table[index] = 0;
+            index += 1;
+        }
+    }
+    table
+}
+
+// `find`/`count` are used on megabyte strings by the official adaptive-search
+// tests; a naive window scan is quadratic on long periodic needles, so both use
+// the linear KMP matcher.
 fn find_sub(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
@@ -11449,7 +12022,20 @@ fn find_sub(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() > haystack.len() {
         return None;
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    let table = prefix_table(needle);
+    let mut matched = 0usize;
+    for (index, &byte) in haystack.iter().enumerate() {
+        while matched > 0 && byte != needle[matched] {
+            matched = table[matched - 1];
+        }
+        if byte == needle[matched] {
+            matched += 1;
+            if matched == needle.len() {
+                return Some(index + 1 - needle.len());
+            }
+        }
+    }
+    None
 }
 
 /// Finds the last occurrence of `needle` in `haystack`.
@@ -11460,7 +12046,24 @@ fn rfind_sub(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() > haystack.len() {
         return None;
     }
-    haystack.windows(needle.len()).rposition(|w| w == needle)
+    let table = prefix_table(needle);
+    let mut matched = 0usize;
+    let mut found = None;
+    for (index, &byte) in haystack.iter().enumerate() {
+        while matched > 0 && byte != needle[matched] {
+            matched = table[matched - 1];
+        }
+        if byte == needle[matched] {
+            matched += 1;
+            if matched == needle.len() {
+                found = Some(index + 1 - needle.len());
+                // Overlapping occurrences count for `rfind`; continue from the
+                // longest proper border instead of restarting.
+                matched = table[matched - 1];
+            }
+        }
+    }
+    found
 }
 
 /// Whether `byte` is one of the ASCII whitespace bytes `bytes.split` uses.
@@ -11570,14 +12173,23 @@ fn count_sub(haystack: &[u8], needle: &[u8]) -> usize {
     if needle.is_empty() {
         return haystack.len() + 1;
     }
+    if needle.len() > haystack.len() {
+        return 0;
+    }
+    let table = prefix_table(needle);
     let mut count = 0;
-    let mut pos = 0;
-    while pos + needle.len() <= haystack.len() {
-        if &haystack[pos..pos + needle.len()] == needle {
-            count += 1;
-            pos += needle.len();
-        } else {
-            pos += 1;
+    let mut matched = 0usize;
+    for &byte in haystack {
+        while matched > 0 && byte != needle[matched] {
+            matched = table[matched - 1];
+        }
+        if byte == needle[matched] {
+            matched += 1;
+            if matched == needle.len() {
+                // Python counts non-overlapping occurrences.
+                count += 1;
+                matched = 0;
+            }
         }
     }
     count
@@ -11944,7 +12556,28 @@ fn bytes_class_method(obj: i64, method: &str, args: &[i64], keywords: &[(String,
             if let Some(err) = check_arity("bytes", method, args.len(), 1, 1) {
                 return err;
             }
-            builtins::bytes_fromhex(args[0])
+            // `str` spelling is handled by `bytes_fromhex`; any other
+            // buffer-protocol exporter is snapshotted to bytes first.
+            let argument = if value::as_str(args[0]).is_some() {
+                args[0]
+            } else {
+                match bytes_like_bytes(args[0]) {
+                    Ok(Some(bytes)) => value::bytes_new(bytes),
+                    Ok(None) => args[0],
+                    Err(error) => return error,
+                }
+            };
+            let result = builtins::bytes_fromhex(argument);
+            if exc::pending() {
+                return result;
+            }
+            if value::as_class(obj).is_some()
+                && !value::is_cached_type_class(obj)
+                && matches!(native_class_base_name(obj), Some("bytes" | "bytearray"))
+            {
+                return crate::builtins::call(obj, 1, &result as *const i64);
+            }
+            result
         }
         "maketrans" => {
             if !keywords.is_empty() {
@@ -11952,7 +12585,32 @@ fn bytes_class_method(obj: i64, method: &str, args: &[i64], keywords: &[(String,
             }
             bytes_maketrans(args)
         }
-        _ => attribute_error(obj, method),
+        // Every other slot is the unbound descriptor: `bytes.hex(b'')`,
+        // `bytes.center(b'', 5)`. The first positional argument is the
+        // receiver, and an empty call reports the descriptor error.
+        _ => {
+            if builtin_type_method_names("bytes").is_some_and(|methods| methods.contains(&method)) {
+                let Some((&receiver, rest)) = args.split_first() else {
+                    return type_error(format!(
+                        "descriptor '{method}' of 'bytes' object needs an argument"
+                    ));
+                };
+                if value::as_bytes(receiver).is_none() {
+                    return type_error(format!(
+                        "descriptor '{method}' for 'bytes' objects doesn't apply to a '{}' object",
+                        value::type_name_of(receiver)
+                    ));
+                }
+                return call(
+                    receiver,
+                    method.as_ptr(),
+                    method.len(),
+                    rest.len(),
+                    rest.as_ptr(),
+                );
+            }
+            attribute_error(obj, method)
+        }
     }
 }
 
@@ -12051,6 +12709,8 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             };
             ops::binop(op, obj, args[0])
         }
+        "__bytes__" => value::bytes_from_slice(&data),
+        "__rmod__" => value::NOT_IMPLEMENTED,
         // `bytes.maketrans` is a static method, so instances reach it too;
         // the receiver is ignored.
         "maketrans" => bytes_maketrans(args),
@@ -12119,7 +12779,30 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("bytes", method, args.len(), 0, 2) {
                 return err;
             }
-            hex_method(&data, args.first().copied(), args.get(1).copied())
+            // CPython asks the separator for its length; a subclass override
+            // may mutate the receiver, which must then report `BufferError`.
+            if let Some(separator) = args.first().copied() {
+                if value::as_instance(separator).is_some() {
+                    let length = crate::core::methods::call(
+                        separator,
+                        b"__len__".as_ptr(),
+                        7,
+                        0,
+                        std::ptr::null(),
+                    );
+                    if exc::pending() {
+                        return length;
+                    }
+                }
+            }
+            let result = hex_method(&data, args.first().copied(), args.get(1).copied());
+            if result != NONE && value::as_bytearray(obj).is_some_and(|now| now != &data) {
+                return exc::raise_with_message(
+                    exc::BUFFER_ERROR,
+                    "bytearray changed size during iteration",
+                );
+            }
+            result
         }
         "expandtabs" => {
             if let Some(err) = check_arity("bytes", method, args.len(), 0, 1) {
@@ -12230,11 +12913,17 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                 }
             }
             let delete = match args.get(1).copied() {
-                Some(arg) if arg != NONE => match bytes_arg(method, 2, arg) {
-                    Ok(bytes) => Some(bytes),
-                    Err(err) => return err,
+                Some(arg) => match bytes_like_bytes(arg) {
+                    Ok(Some(bytes)) => Some(bytes),
+                    Ok(None) => {
+                        return type_error(format!(
+                            "translate() argument 2 must be bytes, not {}",
+                            value::type_name(arg)
+                        ))
+                    }
+                    Err(error) => return error,
                 },
-                _ => None,
+                None => None,
             };
             let mut out = Vec::with_capacity(data.len());
             for byte in &data {
@@ -12251,17 +12940,66 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             }
             value::bytes_new(out)
         }
+        "center" | "ljust" | "rjust" | "zfill" => {
+            let max = if method == "zfill" { 1 } else { 2 };
+            if let Some(err) = check_arity("bytes", method, args.len(), 1, max) {
+                return err;
+            }
+            let Ok(raw_width) = int_arg(args[0]) else {
+                return NONE;
+            };
+            let width = usize::try_from(raw_width.max(0)).unwrap_or(usize::MAX);
+            let out = if method == "zfill" {
+                zfill_bytes(&data, width)
+            } else {
+                let fill = if args.len() == 2 {
+                    match bytes_like_bytes(args[1]) {
+                        Ok(Some(bytes)) if bytes.len() == 1 => bytes[0],
+                        Ok(Some(bytes)) => {
+                            return type_error(format!(
+                                "{method}(): argument 2 must be a byte string of length 1, \
+                                 not a bytes object of length {}",
+                                bytes.len()
+                            ))
+                        }
+                        Ok(None) | Err(_) => {
+                            if exc::pending() {
+                                return NONE;
+                            }
+                            return type_error(format!(
+                                "{method}() argument 2 must be a byte string of length 1, \
+                                 not {}",
+                                value::type_name(args[1])
+                            ));
+                        }
+                    }
+                } else {
+                    b' '
+                };
+                xjust_bytes(&data, width, fill, method)
+            };
+            value::bytes_new(out)
+        }
         "count" => {
             if let Some(err) = check_arity("bytes", method, args.len(), 1, 3) {
                 return err;
             }
-            let needle = match bytes_arg(method, 1, args[0]) {
+            let before = value::as_bytearray(obj).map(|_| data.clone());
+            let needle = match bytes_needle_receiver(method, 1, args[0], obj) {
                 Ok(bytes) => bytes,
                 Err(err) => return err,
             };
+            if let Some(before) = before {
+                if value::as_bytearray(obj).is_some_and(|now| now != &before) {
+                    return exc::raise_with_message(
+                        exc::BUFFER_ERROR,
+                        "bytearray changed size during iteration",
+                    );
+                }
+            }
             // `bytes` bounds are plain byte offsets and clamp like slices.
             let start = match args.get(1) {
-                Some(arg) => match slice_bound(*arg, data.len(), 0) {
+                Some(arg) => match search_start(*arg, data.len()) {
                     Ok(index) => index,
                     Err(err) => return err,
                 },
@@ -12274,10 +13012,10 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                 },
                 None => data.len(),
             };
-            let n = if start > end {
+            let n = if start > end as i64 || start > data.len() as i64 {
                 0
             } else {
-                count_sub(&data[start..end], &needle)
+                count_sub(&data[start as usize..end], &needle)
             };
             ops::int_result(n as i64)
         }
@@ -12285,13 +13023,22 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("bytes", method, args.len(), 1, 3) {
                 return err;
             }
-            let needle = match bytes_arg(method, 1, args[0]) {
+            let before = value::as_bytearray(obj).map(|_| data.clone());
+            let needle = match bytes_needle_receiver(method, 1, args[0], obj) {
                 Ok(bytes) => bytes,
                 Err(err) => return err,
             };
+            if let Some(before) = before {
+                if value::as_bytearray(obj).is_some_and(|now| now != &before) {
+                    return exc::raise_with_message(
+                        exc::BUFFER_ERROR,
+                        "bytearray changed size during iteration",
+                    );
+                }
+            }
             let length = data.len();
             let start = match args.get(1) {
-                Some(arg) => match slice_bound(*arg, length, 0) {
+                Some(arg) => match search_start(*arg, length) {
                     Ok(index) => index,
                     Err(err) => return err,
                 },
@@ -12305,12 +13052,12 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                 None => length,
             };
             let from_right = matches!(method, "rfind" | "rindex");
-            let position = if start > end {
+            let position = if start > end as i64 || start > length as i64 {
                 None
             } else if from_right {
-                rfind_sub(&data[start..end], &needle).map(|index| start + index)
+                rfind_sub(&data[start as usize..end], &needle).map(|index| start as usize + index)
             } else {
-                find_sub(&data[start..end], &needle).map(|index| start + index)
+                find_sub(&data[start as usize..end], &needle).map(|index| start as usize + index)
             };
             match position {
                 Some(index) => ops::int_result(index as i64),
@@ -12396,15 +13143,24 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                         None => -1,
                     };
                     let from_right = method == "rsplit";
+                    let before = value::as_bytearray(obj).map(|_| data.clone());
                     let parts = if args.is_empty() || args[0] == NONE {
                         // Whitespace split drops empty fields; a negative
                         // maxsplit means "no limit".
                         split_bytes_whitespace(&data, maxsplit, from_right)
                     } else {
-                        let separator = match bytes_arg(method, 1, args[0]) {
+                        let separator = match bytes_arg_receiver(method, 1, args[0], obj) {
                             Ok(bytes) => bytes,
                             Err(err) => return err,
                         };
+                        if let Some(before) = before {
+                            if value::as_bytearray(obj).is_some_and(|now| now != &before) {
+                                return exc::raise_with_message(
+                                    exc::BUFFER_ERROR,
+                                    "bytearray changed size during iteration",
+                                );
+                            }
+                        }
                         if separator.is_empty() {
                             return exc::raise_with_message(VALUE_ERROR, "empty separator");
                         }
@@ -12437,7 +13193,9 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("bytes", method, args.len(), 1, 1) {
                 return err;
             }
-            let items = match crate::core::builtins::star_sequence(args[0]) {
+            let sequence = args[0];
+            let original_len = value::as_list(sequence).map(|items| items.len());
+            let items = match crate::core::builtins::star_sequence(sequence) {
                 Ok(items) => items,
                 Err(_) => {
                     if exc::pending() {
@@ -12446,15 +13204,31 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                     return type_error("can only join an iterable".to_string());
                 }
             };
-            let mut total = 0usize;
+            let mut parts: Vec<Vec<u8>> = Vec::with_capacity(items.len());
             for (index, item) in items.iter().enumerate() {
-                let Some(part) = value::as_bytes(*item) else {
-                    return type_error(format!(
-                        "sequence item {}: expected a bytes-like object, {} found",
-                        index,
-                        value::type_name(*item)
-                    ));
+                let part = match bytes_like_bytes(*item) {
+                    Ok(Some(part)) => part,
+                    Ok(None) => {
+                        return type_error(format!(
+                            "sequence item {}: expected a bytes-like object, {} found",
+                            index,
+                            value::type_name(*item)
+                        ))
+                    }
+                    Err(error) => return error,
                 };
+                if let Some(expected) = original_len {
+                    if value::as_list(sequence).map(|items| items.len()) != Some(expected) {
+                        return exc::raise_with_message(
+                            RUNTIME_ERROR,
+                            "list changed size during iteration",
+                        );
+                    }
+                }
+                parts.push(part);
+            }
+            let mut total = 0usize;
+            for (index, part) in parts.iter().enumerate() {
                 if index > 0 {
                     total = match total.checked_add(data.len()) {
                         Some(n) => n,
@@ -12467,13 +13241,11 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                 };
             }
             let mut out = Vec::with_capacity(total);
-            for (index, item) in items.iter().enumerate() {
+            for (index, part) in parts.iter().enumerate() {
                 if index > 0 {
                     out.extend_from_slice(&data);
                 }
-                if let Some(part) = value::as_bytes(*item) {
-                    out.extend_from_slice(part);
-                }
+                out.extend_from_slice(part);
             }
             value::bytes_new(out)
         }
@@ -12621,6 +13393,111 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
 /// [`bytes_method`] and wrap a bytes result back into a `bytearray`, matching
 /// CPython (`bytearray.replace` returns a `bytearray`, `split` a list of
 /// them).
+/// CPython refuses a size change while a writable buffer export is live.
+fn bytearray_resize_forbidden(obj: i64) -> Option<i64> {
+    value::buffer_has_exports(obj).then(|| {
+        exc::raise_with_message(
+            exc::BUFFER_ERROR,
+            "Existing exports of data: object cannot be re-sized",
+        )
+    })
+}
+
+/// `bytes.fromhex`/`bytearray.fromhex` reached through an instance.
+///
+/// The `fromhex` slot is a classmethod in CPython, so an instance call still
+/// builds the receiver's type. The plain byte types keep their native result;
+/// a subclass is rebuilt through the class so the payload and type survive.
+fn bytes_fromhex_on_instance(obj: i64, args: &[i64]) -> i64 {
+    let class = value::type_class(obj);
+    let result = bytes_class_method(class, "fromhex", args, &[]);
+    if exc::pending() {
+        return result;
+    }
+    let Some(bytes) = value::as_bytes(result) else {
+        return result;
+    };
+    let bytes = value::bytes_new(bytes.to_vec());
+    if value::is_cached_type_class(class) {
+        if native_class_base_name(class) == Some("bytearray") {
+            value::bytearray_new(match value::as_bytes(bytes) {
+                Some(data) => data.to_vec(),
+                None => Vec::new(),
+            })
+        } else {
+            bytes
+        }
+    } else {
+        crate::builtins::call(class, 1, &bytes as *const i64)
+    }
+}
+
+/// `bytearray.__init__(receiver, source=..., encoding=..., errors=...)`.
+///
+/// The unbound initializer reaches [`call_kw`] with the receiver in the first
+/// positional slot. Reuse the constructor so string sources honour their
+/// encoding and every other source keeps the documented conversion rules.
+fn bytearray_init_keywords(args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    const PARAMS: [&str; 3] = ["source", "encoding", "errors"];
+    let Some((&receiver, rest)) = args.split_first() else {
+        return type_error(
+            "descriptor '__init__' of 'bytearray' object needs an argument".to_string(),
+        );
+    };
+    if rest.len() > PARAMS.len() {
+        return type_error(format!(
+            "bytearray() takes at most 3 arguments ({} given)",
+            rest.len()
+        ));
+    }
+    let mut slots: [Option<i64>; 3] = [None; 3];
+    for (index, argument) in rest.iter().enumerate() {
+        slots[index] = Some(*argument);
+    }
+    for (keyword, item) in keywords {
+        let Some(index) = PARAMS.iter().position(|param| *param == keyword) else {
+            return type_error(format!(
+                "bytearray() got an unexpected keyword argument '{keyword}'"
+            ));
+        };
+        if slots[index].is_some() {
+            return type_error(format!(
+                "bytearray() got multiple values for argument '{keyword}'"
+            ));
+        }
+        slots[index] = Some(*item);
+    }
+    let mut bound: Vec<i64> = Vec::new();
+    if slots.iter().any(Option::is_some) {
+        bound.push(slots[0].unwrap_or(NONE));
+        if slots[1].is_some() || slots[2].is_some() {
+            bound.push(slots[1].unwrap_or(NONE));
+            if let Some(errors) = slots[2] {
+                bound.push(errors);
+            }
+        }
+    }
+    let roots = crate::heap::root_values(&bound);
+    let built = crate::core::builtins::bytearray_build(bound.len(), bound.as_ptr());
+    crate::heap::release_roots(roots);
+    if exc::pending() {
+        return built;
+    }
+    let data = value::as_bytearray(built).cloned().unwrap_or_default();
+    if let Some(buffer) = value::bytearray_bytes_mut(receiver) {
+        buffer.clear();
+        buffer.extend_from_slice(&data);
+    } else {
+        // A subclass allocated without the inherited bytearray payload still
+        // gains it here; CPython's `bytearray.__init__` owns the contents.
+        let payload = value::bytearray_new(data);
+        let roots = crate::heap::root_values(std::slice::from_ref(&payload));
+        value::instance_set_container_payload(receiver, payload);
+        crate::heap::release_roots(roots);
+    }
+    NONE
+}
+
 fn bytearray_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     match method {
         "__add__" | "__mul__" | "__rmul__" => {
@@ -12707,6 +13584,9 @@ fn bytearray_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 return err;
             }
             let Some(byte) = byte_item(args[0]) else {
+                if exc::pending() {
+                    return NONE;
+                }
                 return bytearray_item_error(args[0]);
             };
             match value::bytearray_bytes_mut(obj) {
@@ -12735,6 +13615,14 @@ fn bytearray_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 );
             }
             let size = usize::try_from(size).unwrap_or(usize::MAX);
+            if value::as_bytearray(obj).map_or(0, Vec::len) != size
+                && value::buffer_has_exports(obj)
+            {
+                return exc::raise_with_message(
+                    exc::BUFFER_ERROR,
+                    "Existing exports of data: object cannot be re-sized",
+                );
+            }
             match value::bytearray_bytes_mut(obj) {
                 Some(bytes) => {
                     if size > bytes.len() && bytes.try_reserve(size - bytes.len()).is_err() {
@@ -12753,18 +13641,60 @@ fn bytearray_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("bytearray", method, args.len(), 1, 1) {
                 return err;
             }
+            // A buffer-protocol operand is consumed as bytes; a `__buffer__`
+            // implementation may resize the receiver while it runs, and
+            // CPython then appends the data at the receiver's original end.
+            let original_len = value::as_bytearray(obj).map(Vec::len).unwrap_or(0);
+            match bytes_like_bytes(args[0]) {
+                Ok(Some(bytes)) => {
+                    let current_len = value::as_bytearray(obj).map(Vec::len).unwrap_or(0);
+                    return match value::bytearray_bytes_mut(obj) {
+                        Some(target) => {
+                            if current_len > original_len {
+                                let at = original_len.min(target.len());
+                                target.splice(at..at, bytes);
+                            } else {
+                                target.extend_from_slice(&bytes);
+                            }
+                            NONE
+                        }
+                        None => attribute_error(obj, method),
+                    };
+                }
+                Ok(None) => {}
+                Err(error) => return error,
+            }
             // A raising `__len__`/`__length_hint__` wins over the iteration
             // error, exactly as for `list.extend`.
             if let Err(error) = crate::builtins::length_hint_probe(args[0]) {
                 return error;
             }
+            if value::as_str(args[0]).is_some() {
+                return type_error("expected iterable of integers; got: 'str'".to_string());
+            }
             let items = match builtins::star_sequence(args[0]) {
                 Ok(items) => items,
-                Err(err) => return err,
+                Err(err) => {
+                    if exc::pending() {
+                        let message = value::to_string(exc::pending_value());
+                        if message.contains("is not iterable") {
+                            exc::clear();
+                        } else {
+                            return err;
+                        }
+                    }
+                    return type_error(format!(
+                        "can't extend bytearray with {}",
+                        value::type_name(args[0])
+                    ));
+                }
             };
             let mut appended = Vec::with_capacity(items.len());
             for item in items {
                 let Some(byte) = byte_item(item) else {
+                    if exc::pending() {
+                        return NONE;
+                    }
                     return bytearray_item_error(item);
                 };
                 appended.push(byte);
@@ -12788,6 +13718,9 @@ fn bytearray_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 ));
             };
             let Some(byte) = byte_item(args[1]) else {
+                if exc::pending() {
+                    return NONE;
+                }
                 return bytearray_item_error(args[1]);
             };
             match value::bytearray_bytes_mut(obj) {
@@ -12802,6 +13735,9 @@ fn bytearray_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             }
         }
         "pop" => {
+            if let Some(error) = bytearray_resize_forbidden(obj) {
+                return error;
+            }
             if let Some(err) = check_arity("bytearray", method, args.len(), 0, 1) {
                 return err;
             }
@@ -12833,10 +13769,16 @@ fn bytearray_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             }
         }
         "remove" => {
+            if let Some(error) = bytearray_resize_forbidden(obj) {
+                return error;
+            }
             if let Some(err) = check_arity("bytearray", method, args.len(), 1, 1) {
                 return err;
             }
             let Some(byte) = byte_item(args[0]) else {
+                if exc::pending() {
+                    return NONE;
+                }
                 return bytearray_item_error(args[0]);
             };
             match value::bytearray_bytes_mut(obj) {
@@ -12875,13 +13817,81 @@ fn bytearray_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             let copy = value::as_bytearray(obj).cloned().unwrap_or_default();
             value::bytearray_new(copy)
         }
-        // Read-only byte-string methods; transformations return a bytearray.
-        "decode" | "hex" | "count" | "find" | "startswith" | "endswith" | "maketrans" => {
+        // `bytearray.__alloc__`: CPython's allocated capacity (including the
+        // trailing NUL). Hydro's payload is a `Vec`, whose capacity is the
+        // closest equivalent; tests only require it to exceed the length.
+        "__alloc__" => {
+            if let Some(err) = check_arity("bytearray", method, args.len(), 0, 0) {
+                return err;
+            }
+            let alloc =
+                value::as_bytearray(obj).map_or(0, |bytes| bytes.capacity().max(bytes.len() + 1));
+            ops::int_result(alloc as i64)
+        }
+        // `bytearray.__init__` mutates the receiver in place. The buffer is
+        // grown incrementally so a source that reads the receiver observes the
+        // same prefix Python does while it yields.
+        "__init__" => {
+            if args.len() > 3 {
+                return type_error(format!(
+                    "bytearray() takes at most 3 arguments ({} given)",
+                    args.len()
+                ));
+            }
+            if let Some(bytes) = value::bytearray_bytes_mut(obj) {
+                bytes.clear();
+                bytes.shrink_to_fit();
+            }
+            if args.is_empty() || args[0] == NONE {
+                return NONE;
+            }
+            let source = args[0];
+            let items = match crate::core::builtins::star_sequence(source) {
+                Ok(items) => items,
+                Err(_) => {
+                    if exc::pending() {
+                        return NONE;
+                    }
+                    return type_error("cannot convert object to bytearray".to_string());
+                }
+            };
+            for item in items {
+                let Some(byte) = byte_item(item) else {
+                    if exc::pending() {
+                        return NONE;
+                    }
+                    return bytearray_item_error(item);
+                };
+                if let Some(bytes) = value::bytearray_bytes_mut(obj) {
+                    bytes.push(byte);
+                }
+            }
+            NONE
+        }
+        "__bytes__" => {
+            // Bytearray has no `__bytes__` in CPython; `bytes(ba)` uses the
+            // buffer protocol instead.
+            attribute_error(obj, method)
+        }
+        "__mod__" => {
+            if let Some(err) = check_arity("bytearray", method, args.len(), 1, 1) {
+                return err;
+            }
+            ops::binop(ops::OP_MOD, obj, args[0])
+        }
+        "__rmod__" => value::NOT_IMPLEMENTED,
+        // Read-only byte-string methods whose result is not a bytearray.
+        "decode" | "hex" | "count" | "find" | "index" | "rfind" | "rindex" | "startswith"
+        | "endswith" | "isalnum" | "isalpha" | "isascii" | "isdigit" | "islower" | "isspace"
+        | "istitle" | "isupper" | "maketrans" => {
             let data = value::as_bytearray(obj).cloned().unwrap_or_default();
             bytes_method(obj, data, method, args)
         }
-        "replace" | "split" | "strip" | "lstrip" | "rstrip" | "join" | "upper" | "lower"
-        | "capitalize" | "swapcase" | "title" | "removeprefix" | "removesuffix" => {
+        // Transformations return a new bytearray, matching CPython.
+        "replace" | "split" | "rsplit" | "splitlines" | "strip" | "lstrip" | "rstrip" | "join"
+        | "upper" | "lower" | "capitalize" | "swapcase" | "title" | "removeprefix"
+        | "removesuffix" | "center" | "ljust" | "rjust" | "zfill" | "expandtabs" | "partition"
+        | "rpartition" | "translate" => {
             let data = value::as_bytearray(obj).cloned().unwrap_or_default();
             let result = bytes_method(obj, data, method, args);
             if exc::pending() {
@@ -12898,13 +13908,8 @@ fn bytearray_method(obj: i64, method: &str, args: &[i64]) -> i64 {
 /// An integer must be in `0..=255`; a length-1 bytes-like value is accepted
 /// like CPython's buffer-protocol path.
 fn byte_item(v: i64) -> Option<u8> {
-    if let Some(byte) = container::byte_value(v) {
-        return Some(byte);
-    }
-    match value::as_bytes(v) {
-        Some([single]) => Some(*single),
-        _ => None,
-    }
+    let index = container::index_or_none(v)?;
+    u8::try_from(index).ok()
 }
 
 /// Reports the CPython error for an invalid `bytearray` item.
@@ -12925,6 +13930,9 @@ fn bytearray_item_error(v: i64) -> i64 {
 /// of bytearrays).
 fn bytes_result_as_bytearray(result: i64) -> i64 {
     if let Some(bytes) = value::as_bytes(result) {
+        if value::as_bytearray(result).is_some() {
+            return result;
+        }
         return value::bytearray_new(bytes.to_vec());
     }
     if let Some(items) = value::as_list(result) {
@@ -12934,9 +13942,23 @@ fn bytes_result_as_bytearray(result: i64) -> i64 {
             if let Some(bytes) = value::as_bytes(item) {
                 let converted = value::bytearray_new(bytes.to_vec());
                 container::list_append(output, converted);
+            } else {
+                container::list_append(output, item);
             }
         }
         return output;
+    }
+    if let Some(items) = value::as_tuple(result) {
+        let source: Vec<i64> = items.to_vec();
+        let mut output = Vec::with_capacity(source.len());
+        for item in source {
+            if let Some(bytes) = value::as_bytes(item) {
+                output.push(value::bytearray_new(bytes.to_vec()));
+            } else {
+                output.push(item);
+            }
+        }
+        return value::tuple_new(output);
     }
     result
 }
@@ -12947,19 +13969,38 @@ fn bytearray_contains(obj: i64, needle: i64) -> i64 {
     let Some(bytes) = value::as_bytearray(obj) else {
         return attribute_error(obj, "__contains__");
     };
-    if let Some(single) = container::byte_value(needle) {
-        return value::bool_value(bytes.contains(&single));
+    if value::as_bigint(needle).is_some() {
+        return exc::raise_with_message(VALUE_ERROR, "byte must be in range(0, 256)");
     }
-    if let Some(pattern) = value::as_bytes(needle) {
-        if pattern.is_empty() {
-            return value::TRUE;
+    if let Some(index) = container::index_or_none(needle) {
+        if exc::pending() {
+            return NONE;
         }
-        return value::bool_value(bytes.windows(pattern.len()).any(|window| window == pattern));
+        return match u8::try_from(index) {
+            Ok(byte) => value::bool_value(bytes.contains(&byte)),
+            Err(_) => exc::raise_with_message(VALUE_ERROR, "byte must be in range(0, 256)"),
+        };
     }
-    type_error(format!(
-        "a bytes-like object is required, not '{}'",
-        value::type_name(needle)
-    ))
+    if exc::pending() {
+        return NONE;
+    }
+    match bytes_like_bytes(needle) {
+        Ok(Some(pattern)) => {
+            if pattern.is_empty() {
+                return value::TRUE;
+            }
+            value::bool_value(
+                bytes
+                    .windows(pattern.len())
+                    .any(|window| window == pattern.as_slice()),
+            )
+        }
+        Ok(None) => type_error(format!(
+            "a bytes-like object is required, not '{}'",
+            value::type_name(needle)
+        )),
+        Err(error) => error,
+    }
 }
 
 // memoryview
@@ -13255,6 +14296,7 @@ fn memoryview_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 return err;
             }
             if let Some(state) = value::memoryview_mut(obj) {
+                state.release_export();
                 state.released = true;
                 state.buffer = NONE;
                 state.length = 0;
@@ -13276,6 +14318,7 @@ fn memoryview_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 return err;
             }
             if let Some(state) = value::memoryview_mut(obj) {
+                state.release_export();
                 state.released = true;
                 state.buffer = NONE;
                 state.length = 0;
@@ -15304,6 +16347,9 @@ fn event_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             value::bool_value(owned)
         }
         "notify" | "notify_all" => {
+            if event.is_condition() && !OWNED_EVENTS.with(|owned| owned.borrow().contains(&obj)) {
+                return exc::raise_with_message(RUNTIME_ERROR, "cannot notify on un-acquired lock");
+            }
             event.set();
             NONE
         }
@@ -15326,6 +16372,11 @@ fn event_method(obj: i64, method: &str, args: &[i64]) -> i64 {
         "wait" => {
             if let Some(err) = check_arity("Event", method, args.len(), 0, 1) {
                 return err;
+            }
+            // CPython's `Condition.wait` requires the associated lock to be
+            // held by the calling thread; `Event.wait` has no such rule.
+            if event.is_condition() && !OWNED_EVENTS.with(|owned| owned.borrow().contains(&obj)) {
+                return exc::raise_with_message(RUNTIME_ERROR, "cannot wait on un-acquired lock");
             }
             let timeout = match args.first().copied() {
                 Some(arg) => match timeout_argument(method, arg) {
@@ -15941,6 +16992,31 @@ fn file_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                     Err(error) => value::raise_file_error(error),
                 }
             }
+        }
+        "readinto" => {
+            if let Some(err) = check_arity("file", method, args.len(), 1, 1) {
+                return err;
+            }
+            if !file.binary() {
+                return type_error(
+                    "readinto() argument must be read-write bytes-like object".to_string(),
+                );
+            }
+            let Some(capacity) = value::as_bytearray(args[0]).map(|bytes| bytes.len()) else {
+                return type_error(format!(
+                    "readinto() argument must be read-write bytes-like object, not {}",
+                    value::type_name(args[0])
+                ));
+            };
+            let data = match file.read_bytes(Some(capacity as i64)) {
+                Ok(data) => data,
+                Err(error) => return value::raise_file_error(error),
+            };
+            let count = data.len().min(capacity);
+            if let Some(target) = value::bytearray_bytes_mut(args[0]) {
+                target[..count].copy_from_slice(&data[..count]);
+            }
+            ops::int_result(count as i64)
         }
         "readline" => {
             if let Some(err) = check_arity("file", method, args.len(), 0, 1) {

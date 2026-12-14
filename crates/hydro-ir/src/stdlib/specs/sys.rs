@@ -138,6 +138,12 @@ pub static SYS: ModuleSpec = ModuleSpec {
         c("_git", Type::Tuple),
         // `sys.hexversion`: the packed `0xMMmmppF0` version number.
         c("hexversion", Type::Int),
+        // `sys._stdlib_dir`: the directory holding the standard library, read
+        // by `test_sys` and by tooling that locates `os.py`.
+        c("_stdlib_dir", Type::Any),
+        // `sys.api_version`: the C API version the interpreter is compatible
+        // with (CPython 3.14's `PYTHON_API_VERSION` is 1013).
+        c("api_version", Type::Int),
         // `sys.implementation`: a namespace with `name`, `cache_tag`,
         // `version` and `hexversion`; wheel discovery reads `cache_tag`.
         c("implementation", Type::Any),

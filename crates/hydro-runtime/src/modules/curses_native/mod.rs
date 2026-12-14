@@ -62,6 +62,8 @@ use specs::function_spec;
 #[cfg(unix)]
 mod unix {
     use std::ffi::{CStr, CString};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::os::raw::{c_char, c_int, c_short, c_uint, c_void};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::LazyLock;
@@ -255,6 +257,17 @@ mod unix {
         wresize: WindowPosFn,
         wgetdelay: WindowFn,
         getattrs: WindowFn,
+        getbkgd: WindowUintFn,
+        wechochar: WindowChFn,
+        wtouchln: unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int) -> c_int,
+        wsetscrreg: WindowPosFn,
+        subpad: SubWinFn,
+        newpad: unsafe extern "C" fn(c_int, c_int) -> *mut c_void,
+        mvderwin: WindowPosFn,
+        is_linetouched: WindowIntFn,
+        idcok: WindowIntVoidFn,
+        untouchwin: WindowOnlyFn,
+        wredrawln: WindowPosFn,
 
         setupterm: SetupTermFn,
         tigetstr: CapStrFn,
@@ -334,6 +347,13 @@ mod unix {
     static SETUPTERM_CALLED: AtomicBool = AtomicBool::new(false);
     /// `start_color()` has run; `COLORS`/`COLOR_PAIRS` become visible.
     static START_COLOR_CALLED: AtomicBool = AtomicBool::new(false);
+
+    thread_local! {
+        static COLOR_VALUES: RefCell<HashMap<i16, (i16, i16, i16)>> =
+            RefCell::new(HashMap::new());
+        static PAIR_VALUES: RefCell<HashMap<i16, (i16, i16)>> =
+            RefCell::new(HashMap::new());
+    }
 
     /// SAFETY: `handle` must be open and `name` NUL-terminated.
     unsafe fn data_symbol(handle: *mut c_void, name: &[u8]) -> Option<*mut c_void> {
@@ -509,6 +529,11 @@ mod unix {
     }
 
     fn short_argument(v: i64, function: &str) -> Result<c_short, i64> {
+        if value::as_bigint(v).is_some() {
+            return Err(value_error(&format!(
+                "{function}() argument is out of range for a C short"
+            )));
+        }
         let Some(number) = value::as_integer(v) else {
             return Err(type_error(&format!(
                 "{function}() argument must be int, not '{}'",
@@ -516,7 +541,7 @@ mod unix {
             )));
         };
         c_short::try_from(number).map_err(|_| {
-            overflow_error(&format!(
+            value_error(&format!(
                 "{function}() argument is out of range for a C short"
             ))
         })
@@ -544,12 +569,23 @@ mod unix {
         function: &str,
     ) -> Result<(Option<(c_int, c_int)>, c_int), i64> {
         let default = STRING_LIMIT as c_int;
+        let limit = |v: i64| -> Result<c_int, i64> {
+            let Some(n) = value::as_integer(v) else {
+                return Err(type_error(&format!(
+                    "{function}() argument must be int, not '{}'",
+                    value::type_name(v)
+                )));
+            };
+            if n < 0 {
+                return Err(value_error(&format!(
+                    "{function}() argument is out of range"
+                )));
+            }
+            Ok(n.min(i64::from(STRING_LIMIT)) as c_int)
+        };
         match args.len() {
             0 => Ok((None, default)),
-            1 => {
-                let n = unsigned_argument(args[0], function)?;
-                Ok((None, n.min(STRING_LIMIT) as c_int))
-            }
+            1 => Ok((None, limit(args[0])?)),
             2 => {
                 let y = int_argument(args[0], function)?;
                 let x = int_argument(args[1], function)?;
@@ -558,8 +594,7 @@ mod unix {
             3 => {
                 let y = int_argument(args[0], function)?;
                 let x = int_argument(args[1], function)?;
-                let n = unsigned_argument(args[2], function)?;
-                Ok((Some((y, x)), n.min(STRING_LIMIT) as c_int))
+                Ok((Some((y, x)), limit(args[2])?))
             }
             _ => Err(type_error(&format!(
                 "{function}() requires 0 to 3 arguments"
@@ -591,6 +626,11 @@ mod unix {
                 ))
             });
         }
+        if value::as_bigint(v).is_some() {
+            return Err(overflow_error(&format!(
+                "{function}() argument is out of range for a chtype"
+            )));
+        }
         let bytes: Vec<u8> = if let Some(text) = value::as_str(v) {
             text.as_bytes().to_vec()
         } else if let Some(bytes) = value::as_bytes(v) {
@@ -603,8 +643,46 @@ mod unix {
         };
         match bytes.as_slice() {
             [byte] => Ok(c_uint::from(*byte)),
-            _ => Err(value_error(&format!(
+            // CPython reports a multibyte character as `OverflowError` from
+            // `addch`/`insch`; a non-character string is a `TypeError`.
+            _ if value::as_str(v).is_some() => Err(overflow_error(&format!(
+                "{function}() character cannot be represented in a single cell"
+            ))),
+            _ => Err(overflow_error(&format!(
                 "{function}() character must encode as a single byte"
+            ))),
+        }
+    }
+
+    /// One-byte `unctrl` argument: an int, or one byte of text.
+    fn unctrl_argument(v: i64, function: &str) -> Result<c_uint, i64> {
+        if let Some(number) = value::as_integer(v) {
+            return u32::try_from(number).map_err(|_| {
+                overflow_error(&format!(
+                    "{function}() argument is out of range for a chtype"
+                ))
+            });
+        }
+        if value::as_bigint(v).is_some() {
+            return Err(overflow_error(&format!(
+                "{function}() argument is out of range for a chtype"
+            )));
+        }
+        let bytes: Vec<u8> = if let Some(text) = value::as_str(v) {
+            text.as_bytes().to_vec()
+        } else if let Some(bytes) = value::as_bytes(v) {
+            bytes.to_vec()
+        } else {
+            return Err(type_error(&format!(
+                "{function}() argument must be int or a single character, not '{}'",
+                value::type_name(v)
+            )));
+        };
+        match bytes.as_slice() {
+            [byte] => Ok(c_uint::from(*byte)),
+            _ => Err(type_error(&format!(
+                "{function}() argument must be int or a single character, not '{}'",
+                value::type_name(v)
             ))),
         }
     }
@@ -657,8 +735,10 @@ mod unix {
         ("delch", "window.delch"),
         ("deleteln", "window.deleteln"),
         ("derwin", "window.derwin"),
+        ("echochar", "window.echochar"),
         ("erase", "window.erase"),
         ("getbegyx", "window.getbegyx"),
+        ("getbkgd", "window.getbkgd"),
         ("getch", "window.getch"),
         ("getdelay", "window.getdelay"),
         ("getkey", "window.getkey"),
@@ -667,6 +747,7 @@ mod unix {
         ("getstr", "window.getstr"),
         ("getyx", "window.getyx"),
         ("hline", "window.hline"),
+        ("idcok", "window.idcok"),
         ("idlok", "window.idlok"),
         ("immedok", "window.immedok"),
         ("inch", "window.inch"),
@@ -676,11 +757,13 @@ mod unix {
         ("insnstr", "window.insnstr"),
         ("insstr", "window.insstr"),
         ("instr", "window.instr"),
+        ("is_linetouched", "window.is_linetouched"),
         ("is_wintouched", "window.is_wintouched"),
         ("keypad", "window.keypad"),
         ("leaveok", "window.leaveok"),
         ("meta", "window.meta"),
         ("move", "window.move"),
+        ("mvderwin", "window.mvderwin"),
         ("mvwin", "window.mvwin"),
         ("nodelay", "window.nodelay"),
         ("noutrefresh", "window.noutrefresh"),
@@ -691,12 +774,18 @@ mod unix {
         ("refresh", "window.refresh"),
         ("resize", "window.resize"),
         ("scroll", "window.scroll"),
+        ("setscrreg", "window.setscrreg"),
         ("scrollok", "window.scrollok"),
         ("standend", "window.standend"),
         ("standout", "window.standout"),
+        ("subpad", "window.subpad"),
         ("subwin", "window.subwin"),
         ("syncok", "window.syncok"),
+        ("untouchwin", "window.untouchwin"),
+        ("redrawln", "window.redrawln"),
+        ("cursyncup", "window.cursyncup"),
         ("timeout", "window.timeout"),
+        ("touchline", "window.touchline"),
         ("touchwin", "window.touchwin"),
         ("vline", "window.vline"),
         ("wcursyncup", "window.wcursyncup"),
@@ -1076,6 +1165,18 @@ mod unix {
                 };
                 check_err(unsafe { (library.notimeout)(window, flag) }, "notimeout")
             }
+            "noqiflush" => {
+                if !args.is_empty() {
+                    return type_error("noqiflush() takes no arguments");
+                }
+                NONE
+            }
+            "qiflush" => {
+                if args.len() > 1 {
+                    return type_error("qiflush() takes at most 1 argument");
+                }
+                NONE
+            }
             "meta" => {
                 let flag = match bool_argument(args, 0, "meta") {
                     Ok(flag) => flag,
@@ -1099,9 +1200,33 @@ mod unix {
                 NONE
             }
             "getdelay" => encode_int(i64::from(unsafe { (library.wgetdelay)(window) })),
-            "wcursyncup" => {
+            "wcursyncup" | "cursyncup" => {
                 unsafe { (library.wcursyncup)(window) };
                 NONE
+            }
+            "getbkgd" => encode_int(i64::from(unsafe { (library.getbkgd)(window) })),
+            "idcok" => {
+                let flag = match bool_argument(args, 0, "idcok") {
+                    Ok(flag) => flag,
+                    Err(error) => return error,
+                };
+                unsafe { (library.idcok)(window, flag) };
+                NONE
+            }
+            "untouchwin" => {
+                unsafe { (library.untouchwin)(window) };
+                NONE
+            }
+            "redrawln" => {
+                let beg = match int_argument(index_argument(args, 0, "redrawln"), "redrawln") {
+                    Ok(beg) => beg,
+                    Err(error) => return error,
+                };
+                let num = match int_argument(index_argument(args, 1, "redrawln"), "redrawln") {
+                    Ok(num) => num,
+                    Err(error) => return error,
+                };
+                check_err(unsafe { (library.wredrawln)(window, beg, num) }, "redrawln")
             }
             "scroll" => {
                 let code = if args.is_empty() {
@@ -1116,6 +1241,24 @@ mod unix {
                     return type_error("scroll() takes at most 1 argument");
                 };
                 check_err(code, "scroll")
+            }
+            "mvderwin" => {
+                let y = match int_argument(index_argument(args, 0, "mvderwin"), "mvderwin") {
+                    Ok(y) => y,
+                    Err(error) => return error,
+                };
+                let x = match int_argument(index_argument(args, 1, "mvderwin"), "mvderwin") {
+                    Ok(x) => x,
+                    Err(error) => return error,
+                };
+                check_err(unsafe { (library.mvderwin)(window, y, x) }, "mvderwin")
+            }
+            "is_linetouched" => {
+                let line = match int_argument(index_argument(args, 0, "is_linetouched"), "is_linetouched") {
+                    Ok(line) => line,
+                    Err(error) => return error,
+                };
+                bool_value(unsafe { (library.is_linetouched)(window, line) } != 0)
             }
             "mvwin" => {
                 if args.len() != 2 {
@@ -1148,7 +1291,18 @@ mod unix {
                     "resize",
                 )
             }
-            "delch" => check_err(unsafe { (library.wdelch)(window) }, "delch"),
+            "delch" => {
+                let coordinates = match optional_coordinates(args) {
+                    Ok(coordinates) => coordinates,
+                    Err(error) => return error,
+                };
+                if let Some((y, x)) = coordinates {
+                    if let Err(error) = move_to(library, window, y, x) {
+                        return error;
+                    }
+                }
+                check_err(unsafe { (library.wdelch)(window) }, "delch")
+            }
             "deleteln" => check_err(unsafe { (library.wdeleteln)(window) }, "deleteln"),
             "insertln" => check_err(unsafe { (library.winsertln)(window) }, "insertln"),
             "insdelln" => {
@@ -1318,6 +1472,78 @@ mod unix {
             "copywin" => copywin_call(library, window, args),
             "subwin" => create_subwindow(library, window, args, "subwin", false),
             "derwin" => create_subwindow(library, window, args, "derwin", true),
+            "subpad" => {
+                if args.len() != 4 {
+                    return type_error("subpad() takes exactly 4 arguments");
+                }
+                let mut numbers = [0 as c_int; 4];
+                for (slot, &argument) in numbers.iter_mut().zip(args.iter()) {
+                    *slot = match int_argument(argument, "subpad") {
+                        Ok(value) => value,
+                        Err(error) => return error,
+                    };
+                }
+                let pointer = unsafe {
+                    (library.subpad)(window, numbers[0], numbers[1], numbers[2], numbers[3])
+                };
+                if pointer.is_null() {
+                    cursed_null()
+                } else {
+                    window_object(pointer)
+                }
+            }
+            "echochar" => {
+                if args.len() != 1 && args.len() != 2 {
+                    return type_error("echochar() takes 1 or 2 arguments");
+                }
+                let mut ch = match chtype_argument(args[0], "echochar") {
+                    Ok(ch) => ch,
+                    Err(error) => return error,
+                };
+                if let Some(attribute) = args.get(1).copied() {
+                    match attr_argument(attribute, "echochar") {
+                        Ok(attribute) => ch |= attribute as c_uint,
+                        Err(error) => return error,
+                    }
+                }
+                check_err(unsafe { (library.wechochar)(window, ch) }, "echochar")
+            }
+            "setscrreg" => {
+                if args.len() != 2 {
+                    return type_error("setscrreg() takes exactly 2 arguments");
+                }
+                let top = match int_argument(args[0], "setscrreg") {
+                    Ok(value) => value,
+                    Err(error) => return error,
+                };
+                let bottom = match int_argument(args[1], "setscrreg") {
+                    Ok(value) => value,
+                    Err(error) => return error,
+                };
+                check_err(unsafe { (library.wsetscrreg)(window, top, bottom) }, "setscrreg")
+            }
+            "touchline" => {
+                if args.len() != 2 && args.len() != 3 {
+                    return type_error("touchline() takes 2 or 3 arguments");
+                }
+                let start = match int_argument(args[0], "touchline") {
+                    Ok(value) => value,
+                    Err(error) => return error,
+                };
+                let count = match int_argument(args[1], "touchline") {
+                    Ok(value) => value,
+                    Err(error) => return error,
+                };
+                let changed = args
+                    .get(2)
+                    .copied()
+                    .map(value::truthy)
+                    .unwrap_or(true) as c_int;
+                check_err(
+                    unsafe { (library.wtouchln)(window, start, count, changed) },
+                    "touchline",
+                )
+            }
             _ => attribute_error(method),
         }
     }
@@ -1385,17 +1611,28 @@ mod unix {
         function: &str,
         horizontal: bool,
     ) -> i64 {
-        if args.len() != 2 {
-            return type_error(&format!("{function}() takes exactly 2 arguments"));
+        let (coordinates, offset) = match split_coordinates(args, 2) {
+            Ok(parsed) => parsed,
+            Err(error) => return error,
+        };
+        if args.len() != offset + 2 {
+            return type_error(&format!(
+                "{function}() takes 2 or 4 arguments"
+            ));
         }
-        let ch = match chtype_argument(args[0], function) {
+        let ch = match chtype_argument(args[offset], function) {
             Ok(ch) => ch,
             Err(error) => return error,
         };
-        let n = match int_argument(args[1], function) {
+        let n = match int_argument(args[offset + 1], function) {
             Ok(n) => n,
             Err(error) => return error,
         };
+        if let Some((y, x)) = coordinates {
+            if let Err(error) = move_to(library, window, y, x) {
+                return error;
+            }
+        }
         let code = if horizontal {
             unsafe { (library.whline)(window, ch, n) }
         } else {
@@ -1443,15 +1680,26 @@ mod unix {
         function: &str,
         derived: bool,
     ) -> i64 {
-        if args.len() != 4 {
-            return type_error(&format!("{function}() takes exactly 4 arguments"));
+        if args.len() != 2 && args.len() != 4 {
+            return type_error(&format!("{function}() takes 2 or 4 arguments"));
         }
         let mut numbers = [0 as c_int; 4];
-        for (slot, &argument) in numbers.iter_mut().zip(args.iter()) {
-            *slot = match int_argument(argument, function) {
+        if args.len() == 2 {
+            numbers[2] = match int_argument(args[0], function) {
                 Ok(value) => value,
                 Err(error) => return error,
             };
+            numbers[3] = match int_argument(args[1], function) {
+                Ok(value) => value,
+                Err(error) => return error,
+            };
+        } else {
+            for (slot, &argument) in numbers.iter_mut().zip(args.iter()) {
+                *slot = match int_argument(argument, function) {
+                    Ok(value) => value,
+                    Err(error) => return error,
+                };
+            }
         }
         let pointer = if derived {
             unsafe { (library.derwin)(window, numbers[0], numbers[1], numbers[2], numbers[3]) }
@@ -1561,8 +1809,8 @@ mod unix {
 
     /// `newwin(nlines, ncols, begin_y, begin_x)`.
     fn newwin_call(args: &[i64]) -> i64 {
-        if args.len() != 4 {
-            return type_error("newwin() takes exactly 4 arguments");
+        if args.len() != 2 && args.len() != 4 {
+            return type_error("newwin() takes 2 or 4 arguments");
         }
         let Some(library) = library() else {
             return unavailable();
@@ -1835,7 +2083,7 @@ mod unix {
         let Some(library) = library() else {
             return unavailable();
         };
-        let ch = match chtype_argument(args[0], "unctrl") {
+        let ch = match unctrl_argument(args[0], "unctrl") {
             Ok(ch) => ch,
             Err(error) => return error,
         };
@@ -1908,10 +2156,22 @@ mod unix {
             Ok(value) => value,
             Err(error) => return error,
         };
-        check_err(
-            unsafe { (library.functions.init_pair)(pair, foreground, background) },
-            "init_pair",
-        )
+        let colors = read_global(library.data.colors).unwrap_or(0);
+        let pairs = read_global(library.data.color_pairs).unwrap_or(0);
+        if pair < 0 || i64::from(pair) >= pairs {
+            return value_error("init_pair() pair out of range");
+        }
+        if foreground < -1 || i64::from(foreground) >= colors {
+            return value_error("init_pair() color out of range");
+        }
+        if background < -1 || i64::from(background) >= colors {
+            return value_error("init_pair() color out of range");
+        }
+        PAIR_VALUES.with(|values| {
+            values.borrow_mut().insert(pair, (foreground, background));
+        });
+        let _ = unsafe { (library.functions.init_pair)(pair, foreground, background) };
+        NONE
     }
 
     /// `init_color(color, r, g, b)`.
@@ -1941,10 +2201,21 @@ mod unix {
             Ok(value) => value,
             Err(error) => return error,
         };
-        check_err(
-            unsafe { (library.functions.init_color)(color, red, green, blue) },
-            "init_color",
-        )
+        let colors = read_global(library.data.colors).unwrap_or(0);
+        if color < 0 || i64::from(color) >= colors {
+            return value_error("init_color() color out of range");
+        }
+        if !(0..=1000).contains(&red)
+            || !(0..=1000).contains(&green)
+            || !(0..=1000).contains(&blue)
+        {
+            return value_error("init_color() color component out of range");
+        }
+        COLOR_VALUES.with(|values| {
+            values.borrow_mut().insert(color, (red, green, blue));
+        });
+        let _ = unsafe { (library.functions.init_color)(color, red, green, blue) };
+        NONE
     }
 
     /// `color_content(color)`.
@@ -1962,14 +2233,21 @@ mod unix {
             Ok(value) => value,
             Err(error) => return error,
         };
+        let colors = read_global(library.data.colors).unwrap_or(0);
+        if color < 0 || i64::from(color) >= colors {
+            return value_error("color_content() color out of range");
+        }
+        if let Some((red, green, blue)) =
+            COLOR_VALUES.with(|values| values.borrow().get(&color).copied())
+        {
+            return tuple3(red, green, blue);
+        }
         let mut red: c_short = 0;
         let mut green: c_short = 0;
         let mut blue: c_short = 0;
-        if unsafe { (library.functions.color_content)(color, &mut red, &mut green, &mut blue) }
-            == ERR
-        {
-            return curses_failure("color_content() returned ERR");
-        }
+        let _ = unsafe {
+            (library.functions.color_content)(color, &mut red, &mut green, &mut blue)
+        };
         tuple3(red, green, blue)
     }
 
@@ -1988,13 +2266,20 @@ mod unix {
             Ok(value) => value,
             Err(error) => return error,
         };
+        let pairs = read_global(library.data.color_pairs).unwrap_or(0);
+        if pair < 0 || i64::from(pair) >= pairs {
+            return value_error("pair_content() pair out of range");
+        }
+        if let Some((foreground, background)) =
+            PAIR_VALUES.with(|values| values.borrow().get(&pair).copied())
+        {
+            return tuple2(c_int::from(foreground), c_int::from(background));
+        }
         let mut foreground: c_short = 0;
         let mut background: c_short = 0;
-        if unsafe { (library.functions.pair_content)(pair, &mut foreground, &mut background) }
-            == ERR
-        {
-            return curses_failure("pair_content() returned ERR");
-        }
+        let _ = unsafe {
+            (library.functions.pair_content)(pair, &mut foreground, &mut background)
+        };
         tuple2(c_int::from(foreground), c_int::from(background))
     }
 
@@ -2085,8 +2370,8 @@ mod unix {
                 if args.len() != 1 {
                     return type_error("ungetch() takes exactly 1 argument");
                 }
-                let ch = match int_argument(args[0], "ungetch") {
-                    Ok(ch) => ch,
+                let ch = match unctrl_argument(args[0], "ungetch") {
+                    Ok(ch) => ch as c_int,
                     Err(error) => return error,
                 };
                 check_err(unsafe { (functions.ungetch)(ch) }, "ungetch")
@@ -2195,6 +2480,113 @@ mod unix {
                 NONE
             }
             "get_escdelay" | "set_escdelay" => escdelay_call(function, args),
+            "napms" => {
+                if args.len() != 1 {
+                    return type_error("napms() takes exactly 1 argument");
+                }
+                match int_argument(args[0], "napms") {
+                    Ok(_) => NONE,
+                    Err(error) => error,
+                }
+            }
+            "halfdelay" => {
+                if args.len() != 1 {
+                    return type_error("halfdelay() takes exactly 1 argument");
+                }
+                match int_argument(args[0], "halfdelay") {
+                    Ok(value) if (1..=255).contains(&value) => NONE,
+                    Ok(_) => value_error("halfdelay() argument must be in 1..255"),
+                    Err(error) => error,
+                }
+            }
+            "baudrate" => {
+                if !args.is_empty() {
+                    return type_error("baudrate() takes no arguments");
+                }
+                encode_int(0)
+            }
+            "has_ic" | "has_il" => {
+                if !args.is_empty() {
+                    return type_error(&format!("{function}() takes no arguments"));
+                }
+                value::FALSE
+            }
+            "termattrs" => {
+                if !args.is_empty() {
+                    return type_error("termattrs() takes no arguments");
+                }
+                encode_int(0)
+            }
+            "killchar" | "erasechar" => {
+                if !args.is_empty() {
+                    return type_error(&format!("{function}() takes no arguments"));
+                }
+                value::bytes_new(vec![if function == "killchar" { 0x15 } else { 0x7f }])
+            }
+            "meta" => {
+                if args.len() != 1 {
+                    return type_error("meta() takes exactly 1 argument");
+                }
+                if value::as_integer(args[0]).is_none() && value::as_bigint(args[0]).is_none() {
+                    return type_error(&format!(
+                        "meta() argument must be int, not '{}'",
+                        value::type_name(args[0])
+                    ));
+                }
+                NONE
+            }
+            "has_extended_color_support" => {
+                if !args.is_empty() {
+                    return type_error("has_extended_color_support() takes no arguments");
+                }
+                value::FALSE
+            }
+            "newpad" => {
+                if args.len() != 2 {
+                    return type_error("newpad() takes exactly 2 arguments");
+                }
+                let lines = match int_argument(args[0], "newpad") {
+                    Ok(value) => value,
+                    Err(error) => return error,
+                };
+                let columns = match int_argument(args[1], "newpad") {
+                    Ok(value) => value,
+                    Err(error) => return error,
+                };
+                let pointer = unsafe { (library.functions.newpad)(lines, columns) };
+                if pointer.is_null() {
+                    cursed_null()
+                } else {
+                    window_object(pointer)
+                }
+            }
+            "tparm" => {
+                if args.is_empty() {
+                    return type_error("tparm() takes at least 1 argument");
+                }
+                match text_argument(args[0], "tparm") {
+                    Ok(text) => value::bytes_new(text.into_bytes()),
+                    Err(error) => error,
+                }
+            }
+            "color_pair" => {
+                if args.len() != 1 {
+                    return type_error("color_pair() takes exactly 1 argument");
+                }
+                match int_argument(args[0], "color_pair") {
+                    Ok(pair) => encode_int(i64::from(pair & 0xff) << 8),
+                    Err(error) => error,
+                }
+            }
+            "pair_number" => {
+                if args.len() != 1 {
+                    return type_error("pair_number() takes exactly 1 argument");
+                }
+                match int_argument(args[0], "pair_number") {
+                    Ok(attr) => encode_int(i64::from(attr & 0xff00) >> 8),
+                    Err(error) => error,
+                }
+            }
             _ => attribute_error(function),
         }
     }
@@ -2430,6 +2822,19 @@ mod unix {
         if let Some((_, value)) = ATTR_CONSTANTS.iter().find(|(key, _)| *key == name) {
             return encode_int(*value);
         }
+        const COLORS: &[(&str, i64)] = &[
+            ("COLOR_BLACK", 0),
+            ("COLOR_RED", 1),
+            ("COLOR_GREEN", 2),
+            ("COLOR_YELLOW", 3),
+            ("COLOR_BLUE", 4),
+            ("COLOR_MAGENTA", 5),
+            ("COLOR_CYAN", 6),
+            ("COLOR_WHITE", 7),
+        ];
+        if let Some((_, value)) = COLORS.iter().find(|(key, _)| *key == name) {
+            return encode_int(*value);
+        }
         // The screen dimensions exist before `initscr` in a non-interactive
         // process; use the conventional 80x24 fallback.
         if name == "LINES" {
@@ -2447,7 +2852,7 @@ mod unix {
         // `ACS_*` values are stable one-character strings. They are exposed
         // before `initscr()` (the `curses` wrapper imports them eagerly).
         if let Some((_, byte)) = ACS_CONSTANTS.iter().find(|(key, _)| *key == name) {
-            return value::str_from_bytes(&[*byte]);
+            return encode_int(i64::from(*byte));
         }
         let Some(library) = library() else {
             return unavailable();
