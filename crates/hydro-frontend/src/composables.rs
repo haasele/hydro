@@ -257,6 +257,13 @@ impl Registry {
         self.entries.len()
     }
 
+    /// Iterates every addressable entry. A function with a shorthand address is
+    /// yielded once per address; callers that need definitions deduplicate by
+    /// file/line.
+    pub fn all(&self) -> impl Iterator<Item = &Composable> {
+        self.entries.values()
+    }
+
     /// Whether the registry is empty.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()

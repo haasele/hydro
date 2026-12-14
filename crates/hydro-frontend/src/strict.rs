@@ -11,9 +11,10 @@
 //! * [`suggest_annotations`] infers the annotation a missing binding should
 //!   carry and reports it as a machine-applicable [`Suggestion`]; the toolchain
 //!   (`tea lint`) renders those in cargo style.
-//! * [`apply_suggestions`] rewrites the source with only the annotation text
+//! * [`apply_suggestions`] rewrites the source with only the suggested text
 //!   inserted or replaced, preserving comments, formatting, CRLF line endings
-//!   and UTF-8 exactly.
+//!   and UTF-8 exactly. Annotation suggestions use the `: <type>` form;
+//!   convention suggestions carry a verbatim replacement.
 //! * [`analyze`] produces the `HYD03xx` diagnostics (missing annotation, wrong
 //!   argument type, return mismatch, wrong element type, ...).
 //!
@@ -419,6 +420,15 @@ pub struct Suggestion {
     pub end: usize,
     /// Annotation text to insert/replace, e.g. `"list[int]"`.
     pub text: String,
+    /// Full source replacement for `[start, end)`. When set, it is used
+    /// verbatim instead of the annotation-only `: <text>` form. Convention
+    /// suggestions use this to rename a symbol; annotation suggestions leave it
+    /// `None`.
+    pub replacement: Option<String>,
+    /// File the suggestion applies to, for suggestions computed over a whole
+    /// project (project-relative path). Annotation suggestions leave it `None`
+    /// because they belong to the source they were computed from.
+    pub file: Option<String>,
     /// 0.0 (no idea) .. 1.0 (all call sites agree).
     pub confidence: f32,
     /// Whether `apply_suggestions` may apply this automatically.
@@ -434,6 +444,8 @@ pub enum SuggestionKind {
     Return,
     Variable,
     Field,
+    /// A project-convention rewrite such as a symbol rename.
+    Convention,
 }
 
 /// Infer the types of missing annotations in `source`.
@@ -457,7 +469,10 @@ pub fn suggest_annotations(source: &str, filename: &str) -> Vec<Suggestion> {
 pub fn apply_suggestions(source: &str, suggestions: &[Suggestion]) -> String {
     let mut edits: Vec<&Suggestion> = suggestions
         .iter()
-        .filter(|suggestion| suggestion.applicable && !suggestion.text.is_empty())
+        .filter(|suggestion| {
+            suggestion.applicable
+                && (!suggestion.text.is_empty() || suggestion.replacement.is_some())
+        })
         .collect();
     // Apply from the end so earlier offsets stay valid.
     edits.sort_by_key(|suggestion| std::cmp::Reverse(suggestion.start));
@@ -466,7 +481,10 @@ pub fn apply_suggestions(source: &str, suggestions: &[Suggestion]) -> String {
         if suggestion.start > out.len() || suggestion.end > out.len() {
             continue;
         }
-        let replacement = format!(": {}", suggestion.text);
+        let replacement = match &suggestion.replacement {
+            Some(replacement) => replacement.clone(),
+            None => format!(": {}", suggestion.text),
+        };
         out.replace_range(suggestion.start..suggestion.end, &replacement);
     }
     out
@@ -1077,6 +1095,8 @@ impl<'a> Analysis<'a> {
                     start: param.name_end,
                     end: param.name_end,
                     text,
+                    replacement: None,
+                    file: None,
                     confidence,
                     applicable,
                     reason,
@@ -1113,6 +1133,8 @@ impl<'a> Analysis<'a> {
                     start: sig.args_end,
                     end: sig.args_end,
                     text,
+                    replacement: None,
+                    file: None,
                     confidence,
                     applicable,
                     reason,
@@ -1173,6 +1195,8 @@ impl<'a> Analysis<'a> {
                         start: end,
                         end,
                         text: ty.render(),
+                        replacement: None,
+                        file: None,
                         confidence: 0.6,
                         applicable: true,
                         reason,

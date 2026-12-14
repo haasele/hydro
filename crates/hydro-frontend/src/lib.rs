@@ -14,6 +14,7 @@
 
 pub mod composables;
 pub mod config;
+pub mod conventions;
 pub mod diag;
 pub mod graphs;
 pub mod layers;
@@ -27,6 +28,11 @@ pub mod strict;
 
 pub use composables::Registry;
 pub use config::{parse_hydro_toml, ProjectConfig};
+pub use conventions::{
+    apply_convention_suggestions, check_conventions, check_conventions_with_config,
+    suggest_conventions, write_conventions, CategoryProfile, ConventionConfig, ConventionRule,
+    ConventionsReport, Finding, KindProfile, NamingStyle, Outlier, Proposal, Severity, StyleCount,
+};
 pub use diag::Diagnostic;
 pub use graphs::{execution_to_mermaid, read_execution, ExecutionEvent, LinkedEdge, LinkedGraph};
 use hydro_ir::SemanticsMode;
