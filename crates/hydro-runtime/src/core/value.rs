@@ -234,9 +234,34 @@ pub(crate) struct HydroObj {
     pub(crate) marked: AtomicU8,
     /// Payload size class selected at allocation (`0` = large fallback).
     pub(crate) class: u8,
+    /// Fast-view flags: bit 0 is set for an ASCII `str` (see the cached
+    /// fields below). Kept beside `class` in the header's existing padding so
+    /// the field offsets stay stable for codegen.
+    pub(crate) fast_flags: u8,
+    pub(crate) _pad: u8,
     /// Payload block; the concrete type is determined by `kind`.
     pub(crate) data: *mut u8,
+    /// Codegen fast-view cache: for `KIND_LIST`, the element buffer pointer
+    /// (`Vec::as_ptr`); for `KIND_STR`, the UTF-8 byte pointer. Codegen loads
+    /// these fields directly with guarded fast paths; the runtime refreshes
+    /// them whenever a list's vector can move (all mutations go through
+    /// [`list_items_mut`]), and strings are immutable after allocation.
+    pub(crate) fast_ptr: *mut u8,
+    /// For `KIND_LIST`, the element count; for `KIND_STR`, the UTF-8 byte
+    /// length. Kept in sync with the payload by the same rules as `fast_ptr`.
+    pub(crate) fast_len: usize,
+    /// For `KIND_STR`, the Unicode code-point count; for `KIND_LIST`, the
+    /// vector capacity (diagnostic only for codegen).
+    pub(crate) fast_aux: usize,
 }
+
+const _: () = assert!(std::mem::size_of::<HydroObj>() == 40);
+const _: () = assert!(std::mem::offset_of!(HydroObj, data) == 8);
+const _: () = assert!(std::mem::offset_of!(HydroObj, fast_ptr) == 16);
+const _: () = assert!(std::mem::offset_of!(HydroObj, fast_len) == 24);
+const _: () = assert!(std::mem::offset_of!(HydroObj, fast_aux) == 32);
+const _: () = assert!(std::mem::offset_of!(HydroObj, kind) == 0);
+const _: () = assert!(std::mem::offset_of!(HydroObj, fast_flags) == 6);
 
 /// Mutable state of a runtime iterator.
 ///
@@ -5385,6 +5410,37 @@ pub(crate) enum ObjDataMut<'a> {
 }
 
 impl HydroObj {
+    /// Refreshes the codegen fast-view fields for a freshly allocated payload.
+    ///
+    /// Only lists and plain strings advertise a fast view; every other kind
+    /// leaves the fields zeroed so generated guards fall back to the runtime.
+    pub(crate) fn refresh_fast_fields(&mut self) {
+        match self.kind {
+            KIND_STR => {
+                // SAFETY: the allocator wrote a `StrData` payload for this kind.
+                let text = unsafe { &*(self.data as *const StrData) };
+                self.fast_ptr = text.text.as_ptr() as *mut u8;
+                self.fast_len = text.text.len();
+                self.fast_aux = text.char_len;
+                self.fast_flags = u8::from(text.ascii);
+            }
+            KIND_LIST => {
+                // SAFETY: the allocator wrote a `Vec<i64>` payload for this kind.
+                let items = unsafe { &*(self.data as *const Vec<i64>) };
+                self.fast_ptr = items.as_ptr() as *mut u8;
+                self.fast_len = items.len();
+                self.fast_aux = items.capacity();
+                self.fast_flags = 0;
+            }
+            _ => {
+                self.fast_ptr = ptr::null_mut();
+                self.fast_len = 0;
+                self.fast_aux = 0;
+                self.fast_flags = 0;
+            }
+        }
+    }
+
     /// Borrows the payload as its concrete type.
     ///
     /// # Panics
@@ -6124,13 +6180,18 @@ static CHAR_CACHE_GENERATION: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Shared one-character strings for `U+0000..=U+00FF`, mirroring CPython's
 /// cached latin-1 singletons. A heap pointer is never `0`, so `0` marks an
 /// uninitialised slot.
-static CHAR_CACHE: [AtomicI64; 256] = [const { AtomicI64::new(0) }; 256];
+///
+/// Exported so generated code can inline the Latin-1 character lookup: it
+/// loads the slot directly and falls back to `hydro_str_index` when the slot
+/// is still zero (first use of that character).
+#[no_mangle]
+pub static HYDRO_CHAR_CACHE: [AtomicI64; 256] = [const { AtomicI64::new(0) }; 256];
 
 /// Invalidates the one-character cache after the heap's process-wide roots are
 /// dropped. Called by the runtime reset after `heap::clear_global_roots`, so a
 /// slot from the previous program run is never reused against the freed heap.
 pub(crate) fn clear_char_cache() {
-    for slot in CHAR_CACHE.iter() {
+    for slot in HYDRO_CHAR_CACHE.iter() {
         slot.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     CHAR_CACHE_GENERATION.store(u64::MAX, std::sync::atomic::Ordering::Release);
@@ -6141,7 +6202,7 @@ pub(crate) fn clear_char_cache() {
 fn char_cache_refresh_generation() {
     let generation = crate::heap::generation();
     if CHAR_CACHE_GENERATION.load(std::sync::atomic::Ordering::Acquire) != generation {
-        for slot in CHAR_CACHE.iter() {
+        for slot in HYDRO_CHAR_CACHE.iter() {
             slot.store(0, std::sync::atomic::Ordering::Relaxed);
         }
         CHAR_CACHE_GENERATION.store(generation, std::sync::atomic::Ordering::Release);
@@ -6155,11 +6216,11 @@ fn char_cache_refresh_generation() {
 /// of allocating a fresh `str` per access (CPython's latin-1 singletons).
 pub(crate) fn str_char_value(ch: char) -> i64 {
     let code = ch as u32;
-    if code >= CHAR_CACHE.len() as u32 {
+    if code >= HYDRO_CHAR_CACHE.len() as u32 {
         return str_alloc(ch.to_string());
     }
     char_cache_refresh_generation();
-    let slot = &CHAR_CACHE[code as usize];
+    let slot = &HYDRO_CHAR_CACHE[code as usize];
     let cached = slot.load(std::sync::atomic::Ordering::Acquire);
     if cached != 0 {
         return cached;
@@ -8530,12 +8591,18 @@ pub(crate) fn fiber_raw(v: i64) -> Option<*mut crate::fiber::FiberState> {
 /// while the guard is alive. A collection started by this thread would
 /// otherwise wait for a graph lock this thread still holds.
 pub(crate) struct ContainerGuard<T: 'static> {
-    data: &'static mut T,
+    /// Raw pointer to the payload. Stored untagged so the guard can also
+    /// retain the owning header for the list-fast-view refresh in `Drop`
+    /// without holding two aliasing `&mut` references to the same object.
+    data: *mut T,
     /// Insertion barriers are published by the mutation site while this guard
     /// is alive. Once the shared heap can be marked concurrently the graph
     /// lock serialises the payload; in local (single-threaded) mode it is
     /// skipped because the only collector runs on this same thread.
     _graph: GraphGuard,
+    /// Header whose cached list fast-view must be refreshed when this guard
+    /// releases a `Vec<i64>` payload. Null for every other payload kind.
+    list_owner: *mut HydroObj,
 }
 
 /// Graph-lock variant held by a container guard.
@@ -8552,8 +8619,39 @@ pub(crate) enum GraphGuard {
 impl<T> ContainerGuard<T> {
     fn new(data: &'static mut T, graph: GraphGuard) -> ContainerGuard<T> {
         ContainerGuard {
+            data: data as *mut T,
+            _graph: graph,
+            list_owner: ptr::null_mut(),
+        }
+    }
+
+    fn new_list(data: *mut T, graph: GraphGuard, owner: *mut HydroObj) -> ContainerGuard<T> {
+        ContainerGuard {
             data,
             _graph: graph,
+            list_owner: owner,
+        }
+    }
+}
+
+impl<T: 'static> Drop for ContainerGuard<T> {
+    fn drop(&mut self) {
+        if !self.list_owner.is_null() {
+            // SAFETY: only `list_items_mut` sets `list_owner`, and it always
+            // creates `ContainerGuard<Vec<i64>>`.
+            if unsafe { (*self.list_owner).kind } != KIND_LIST {
+                return;
+            }
+            let items = self.data as *const Vec<i64>;
+            let (data_ptr, len, capacity) =
+                unsafe { ((*items).as_ptr(), (*items).len(), (*items).capacity()) };
+            // SAFETY: the owner header belongs to the live list object whose
+            // payload this guard borrowed while it was alive.
+            unsafe {
+                (*self.list_owner).fast_ptr = data_ptr as *mut u8;
+                (*self.list_owner).fast_len = len;
+                (*self.list_owner).fast_aux = capacity;
+            }
         }
     }
 }
@@ -8562,13 +8660,17 @@ impl<T> Deref for ContainerGuard<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        &*self.data
+        // SAFETY: the guard owns exclusive access to the live payload for its
+        // lifetime; the raw pointer stays valid while `_graph` is held.
+        unsafe { &*self.data }
     }
 }
 
 impl<T> DerefMut for ContainerGuard<T> {
     fn deref_mut(&mut self) -> &mut T {
-        &mut *self.data
+        // SAFETY: as in `deref`; `&mut self` guarantees unique access to the
+        // guard's payload pointer.
+        unsafe { &mut *self.data }
     }
 }
 
@@ -8611,11 +8713,13 @@ pub(crate) fn list_items_mut(v: i64) -> Option<ContainerGuard<Vec<i64>>> {
     let v = container_payload_of(v, KIND_LIST).unwrap_or(v);
     let graph = lock_container(v, KIND_LIST)?;
     // SAFETY: heap tag/kind checked; value owned by the executing program (see contract).
-    let obj: &'static mut HydroObj = unsafe { &mut *((v & !TAG_MASK) as *mut HydroObj) };
-    match obj.data_mut() {
-        ObjDataMut::List(items) => Some(ContainerGuard::new(items, graph)),
-        _ => None,
-    }
+    let owner = (v & !TAG_MASK) as *mut HydroObj;
+    // SAFETY: `lock_container` verified the heap tag and `KIND_LIST`; the
+    // allocator installed a `Vec<i64>` payload. The guard exposes it
+    // exclusively while alive and refreshes the header's fast-view fields in
+    // `Drop`.
+    let items = unsafe { (*owner).data as *mut Vec<i64> };
+    Some(ContainerGuard::new_list(items, graph, owner))
 }
 
 /// Returns exclusive access to a dict's payload. See [`list_items_mut`].

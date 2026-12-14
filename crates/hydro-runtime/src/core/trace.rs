@@ -63,7 +63,14 @@ const NO_ROOT: usize = usize::MAX;
 pub(crate) fn reset() {
     // The heap is about to be freed, so the slots (and the objects they pin)
     // are gone with it; there is nothing to release here.
-    TRACE.with(|slot| slot.set(NONE));
+    let had_trace = TRACE.with(|slot| {
+        let previous = slot.get();
+        slot.set(NONE);
+        previous != NONE
+    });
+    if had_trace {
+        crate::abi::adjust_trace_line_active(-1);
+    }
     TRACE_ROOT.with(|slot| slot.set(NO_ROOT));
     PROFILE.with(|slot| slot.set(NONE));
     PROFILE_ROOT.with(|slot| slot.set(NO_ROOT));
@@ -178,7 +185,16 @@ fn install(slot: Slot, callback: i64) -> i64 {
         }
     }
     match slot {
-        Slot::Trace => TRACE.with(|cell| cell.set(callback)),
+        Slot::Trace => {
+            TRACE.with(|cell| cell.set(callback));
+            crate::abi::adjust_trace_line_active(if previous == NONE && callback != NONE {
+                1
+            } else if previous != NONE && callback == NONE {
+                -1
+            } else {
+                0
+            });
+        }
         Slot::Profile => PROFILE.with(|cell| cell.set(callback)),
     }
     if callback != NONE {

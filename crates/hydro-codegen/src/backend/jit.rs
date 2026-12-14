@@ -176,6 +176,16 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
         hydro_profile_hit,
         hydro_profile_dump,
     );
+
+    // Data symbols read directly by generated fast paths.
+    builder.symbol(
+        "HYDRO_CHAR_CACHE",
+        hydro_runtime::abi::HYDRO_CHAR_CACHE.as_ptr() as *const u8,
+    );
+    builder.symbol(
+        "HYDRO_TRACE_LINE_ACTIVE",
+        std::ptr::addr_of!(hydro_runtime::abi::HYDRO_TRACE_LINE_ACTIVE) as *const u8,
+    );
 }
 
 pub(crate) fn run(program: &Program, options: &CodegenOptions) -> Result<i32, CodegenError> {

@@ -8,6 +8,50 @@ initial state of the first runnable core.
 
 ## [Unreleased]
 
+### Performance — P12 tight loops and parallel Levenshtein
+
+- Added guarded codegen fast paths for exact `list[int]` get/set, ASCII
+  `str[int]` (using the exported Latin-1 character cache), single-character
+  string equality, 2–3 candidate integer `min`/`max`, `len`, tagged-int
+  arithmetic/comparisons, bool truth tests, and lazy line tracking via the
+  `HYDRO_TRACE_LINE_ACTIVE` data symbol. Every fast path falls back to the
+  unchanged runtime for negative/out-of-range indexes, bool/BigInt values,
+  non-ASCII text, mixed/keyed `min`/`max`, and list/str subclasses with
+  overridden item methods.
+- Extended the `HydroObj` header with a codegen fast-view cache (offset-asserted)
+  refreshed on list mutation; strings are immutable after allocation.
+- Added loop-invariant fast views, deferred precise-shadow-frame root updates,
+  and a fused positive-step range kernel whose guard failures bail out to a
+  generic tail loop before side effects; 64-iteration safepoint boundaries spill
+  untagged loop state to an explicit stack slot so hot iterations stay in
+  registers and avoid per-backedge runtime calls. Literal tuple swaps
+  (`a, b = b, a`) now bind directly without an intermediate tuple allocation.
+- Fixed native container subclass dispatch: overridden `__getitem__`/
+  `__setitem__` on `list`/`str` subclasses take precedence over inherited
+  payload fast paths, and assigning through a BigInt list index raises
+  `IndexError` like CPython.
+- Rooted temporarily bound call arguments across the runtime keyword/varargs
+  binder, full-argument trampoline calls and list-guard fast-view refresh. A
+  varargs tuple built before kwargs/default binding could previously be
+  reclaimed while only Rust vectors referenced it; with the fast paths and a
+  low GC threshold this surfaced as a corrupted `*args` tuple. Values now stay
+  scoped-rooted until the callee copies them into its precise frame.
+- `levenshtein` 3000×3000 AOT improved from 0.62 s measured baseline (69 ns/cell;
+  task baseline 1.14 s / 127 ns) to **0.0422 s** (4.7 ns/cell), 14.7× faster;
+  25000×25000 AOT runs in **2.336 s**. Generated-function Callgrind instructions
+  dropped from 468 to 90 per cell (full profile and breakdown in
+  `docs/PERFORMANCE.md`).
+- Added `benchmarks/hydro/levenshtein.py`, `levenshtein_large.py`,
+  `levenshtein_parallel.py` (independent pairs and tiled anti-diagonal wavefront
+  with threads or multiprocessing), and `compare_levenshtein.py`; added the
+  sequential case to `thresholds.json` and the `run_micro.py` workload list.
+  Hydro AOT parallel runs used >3–4 cores and the wavefront reached 30× CPython
+  sequential speedup on this host.
+- Added differential/integration coverage in `tests/modules/fast_paths.py`,
+  `tests/modules/levenshtein_parallel.py`, and updated `docs/STRICT_TYPING.md`
+  with what written `str`/`list[...]`/`int` annotations unlock while retaining
+  runtime guards for CPython semantics.
+
 ### Hydro Semantics — HS1 (opt-in project mode)
 
 - Added `SemanticsMode` (`PythonCompatible` default, `HydroNative`) and

@@ -5072,99 +5072,121 @@ pub(crate) fn call_kw(
         return exc::raise_with_message(TYPE_ERROR, &message);
     }
 
-    if let Some(index) = signature
-        .iter()
-        .position(|param| param.kind == ParamKind::VarArg)
-    {
-        // Python's `*args` is a tuple. Native full-entry methods with a
-        // `(self, *args, **kwargs)` signature historically read the slot as a
-        // list, so keep that representation for `FunctionBody::Native`; it
-        // never escapes to Python code as `args`.
-        let native = value::as_function(function)
-            .is_some_and(|func| matches!(&func.body, FunctionBody::Native { .. }));
-        slots[index] = Some(if native {
-            value::list_new(vararg_items)
-        } else {
-            value::tuple_new(vararg_items)
-        });
-    }
-    if let Some(index) = signature
-        .iter()
-        .position(|param| param.kind == ParamKind::KwArg)
-    {
-        let pairs = extra_keywords
+    // Every value bound into `slots` (and the native keyword keyword/value
+    // vectors above) lives only in Rust memory while the varargs tuple, the
+    // kwargs dict and any defaults allocate. Root them until the callee has
+    // copied its arguments into its own precise frame.
+    let bind_mark = crate::heap::root_values(&[]);
+    let mut input_roots: Vec<i64> = slots.iter().flatten().copied().collect();
+    input_roots.extend_from_slice(&vararg_items);
+    input_roots.extend(extra_keywords.iter().map(|(_, item)| *item));
+    crate::heap::root_values(&input_roots);
+    let bound = (|| -> i64 {
+        if let Some(index) = signature
             .iter()
-            .map(|(keyword, value)| (value::str_alloc(keyword.clone()), *value))
-            .collect();
-        slots[index] = Some(value::dict_new(pairs));
-    }
-    for (index, param) in signature.iter().enumerate() {
-        if slots[index].is_some() {
-            continue;
+            .position(|param| param.kind == ParamKind::VarArg)
+        {
+            // Python's `*args` is a tuple. Native full-entry methods with a
+            // `(self, *args, **kwargs)` signature historically read the slot as a
+            // list, so keep that representation for `FunctionBody::Native`; it
+            // never escapes to Python code as `args`.
+            let native = value::as_function(function)
+                .is_some_and(|func| matches!(&func.body, FunctionBody::Native { .. }));
+            let vararg_value = if native {
+                value::list_new(vararg_items)
+            } else {
+                value::tuple_new(vararg_items)
+            };
+            crate::heap::push_scoped_root(vararg_value);
+            slots[index] = Some(vararg_value);
         }
-        match value::default_for_param(assigned_kwdefaults, param) {
-            Some(default) => slots[index] = Some(default),
-            None => {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    &format!("{display}() missing required argument '{}'", param.name),
-                );
+        if let Some(index) = signature
+            .iter()
+            .position(|param| param.kind == ParamKind::KwArg)
+        {
+            let mut pairs = Vec::with_capacity(extra_keywords.len());
+            for (keyword, item) in &extra_keywords {
+                let name_value = value::str_alloc(keyword.clone());
+                crate::heap::push_scoped_root(name_value);
+                pairs.push((name_value, *item));
+            }
+            let kwargs_value = value::dict_new(pairs);
+            crate::heap::push_scoped_root(kwargs_value);
+            slots[index] = Some(kwargs_value);
+        }
+        for (index, param) in signature.iter().enumerate() {
+            if slots[index].is_some() {
+                continue;
+            }
+            match value::default_for_param(assigned_kwdefaults, param) {
+                Some(default) => {
+                    crate::heap::push_scoped_root(default);
+                    slots[index] = Some(default);
+                }
+                None => {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("{display}() missing required argument '{}'", param.name),
+                    );
+                }
             }
         }
-    }
-    let full: Vec<i64> = slots.into_iter().map(|slot| slot.unwrap_or(NONE)).collect();
-    if let FunctionBody::Host { token, captures } = &func.body {
-        // The shared binder produced one value per user-visible parameter;
-        // the interpreter copies captures and these slots into its frame.
-        return crate::host::call_slots(*token, captures, &full, func.flags, &name);
-    }
-    if func.flags & (value::FUNCTION_FLAG_ASYNC | value::FUNCTION_FLAG_GENERATOR) != 0 {
-        // Generator/coroutine calls must create a suspended fiber instead of
-        // running the concrete entry. A plain positional signature goes
-        // through the regular wrapper with the fully bound slot vector; a
-        // keyword-bearing signature cannot, because the generated prologue
-        // re-binds user positional arguments and rejects the keyword slots
-        // (`function takes at most N positional arguments`). Such calls resume
-        // through the uniform full-entry trampoline with the complete vector.
-        if !signature.iter().all(|param| param.kind.is_positional()) && entry != 0 {
-            let roots = crate::heap::root_values(&full);
-            let created = if func.flags & value::FUNCTION_FLAG_ASYNC != 0 {
-                if func.flags & value::FUNCTION_FLAG_GENERATOR != 0 {
-                    value::fiber_async_generator_new(entry, name.clone(), full)
-                } else {
-                    value::fiber_coroutine_new(entry, name.clone(), full)
-                }
-            } else {
-                value::fiber_generator_new(entry, name.clone(), full)
-            };
-            crate::heap::release_roots(roots);
-            return match created {
-                Some(fiber) => {
-                    if func.flags & value::FUNCTION_FLAG_GENERATOR != 0
-                        && func.flags & value::FUNCTION_FLAG_ASYNC == 0
-                        && crate::fiber::function_is_coroutine_marked(function)
-                    {
-                        // Copy `@types.coroutine`'s marker onto the fiber:
-                        // `await` accepts only generator-based coroutines.
-                        crate::fiber::mark_iterable_coroutine(fiber);
-                    }
-                    attach_generator_code(function, fiber);
-                    fiber
-                }
-                None => exc::raise_with_message(
-                    RUNTIME_ERROR,
-                    "cannot allocate a generator/coroutine stack",
-                ),
-            };
+        let full: Vec<i64> = slots.into_iter().map(|slot| slot.unwrap_or(NONE)).collect();
+        if let FunctionBody::Host { token, captures } = &func.body {
+            // The shared binder produced one value per user-visible parameter;
+            // the interpreter copies captures and these slots into its frame.
+            return crate::host::call_slots(*token, captures, &full, func.flags, &name);
         }
-        return call(function, full.len(), full.as_ptr());
-    }
-    if entry == 0 {
-        // A registry-reconstructed function has no full-argv trampoline; the
-        // bound positional vector goes through its regular wrapper.
-        return call(function, full.len(), full.as_ptr());
-    }
-    call_full_entry(entry, &full)
+        if func.flags & (value::FUNCTION_FLAG_ASYNC | value::FUNCTION_FLAG_GENERATOR) != 0 {
+            // Generator/coroutine calls must create a suspended fiber instead of
+            // running the concrete entry. A plain positional signature goes
+            // through the regular wrapper with the fully bound slot vector; a
+            // keyword-bearing signature cannot, because the generated prologue
+            // re-binds user positional arguments and rejects the keyword slots
+            // (`function takes at most N positional arguments`). Such calls resume
+            // through the uniform full-entry trampoline with the complete vector.
+            if !signature.iter().all(|param| param.kind.is_positional()) && entry != 0 {
+                let roots = crate::heap::root_values(&full);
+                let created = if func.flags & value::FUNCTION_FLAG_ASYNC != 0 {
+                    if func.flags & value::FUNCTION_FLAG_GENERATOR != 0 {
+                        value::fiber_async_generator_new(entry, name.clone(), full)
+                    } else {
+                        value::fiber_coroutine_new(entry, name.clone(), full)
+                    }
+                } else {
+                    value::fiber_generator_new(entry, name.clone(), full)
+                };
+                crate::heap::release_roots(roots);
+                return match created {
+                    Some(fiber) => {
+                        if func.flags & value::FUNCTION_FLAG_GENERATOR != 0
+                            && func.flags & value::FUNCTION_FLAG_ASYNC == 0
+                            && crate::fiber::function_is_coroutine_marked(function)
+                        {
+                            // Copy `@types.coroutine`'s marker onto the fiber:
+                            // `await` accepts only generator-based coroutines.
+                            crate::fiber::mark_iterable_coroutine(fiber);
+                        }
+                        attach_generator_code(function, fiber);
+                        fiber
+                    }
+                    None => exc::raise_with_message(
+                        RUNTIME_ERROR,
+                        "cannot allocate a generator/coroutine stack",
+                    ),
+                };
+            }
+            return call(function, full.len(), full.as_ptr());
+        }
+        if entry == 0 {
+            // A registry-reconstructed function has no full-argv trampoline; the
+            // bound positional vector goes through its regular wrapper.
+            return call(function, full.len(), full.as_ptr());
+        }
+        call_full_entry(entry, &full)
+    })();
+    crate::heap::release_roots(bind_mark);
+    bound
 }
 
 /// Calls a generated full-argv trampoline while keeping every argument value
@@ -5181,12 +5203,9 @@ pub(crate) fn call_full_entry(entry: usize, args: &[i64]) -> i64 {
     // SAFETY: `entry` is the generated trampoline for this exact argument count.
     let trampoline: extern "C" fn(*const i64) -> i64 =
         unsafe { std::mem::transmute::<usize, extern "C" fn(*const i64) -> i64>(entry) };
-    const STACK_ARGS: usize = 32;
-    if args.len() <= STACK_ARGS {
-        let mut buffer = [NONE; STACK_ARGS];
-        buffer[..args.len()].copy_from_slice(args);
-        return trampoline(buffer.as_ptr());
-    }
+    // Root the argument slice for the whole call, including small signatures:
+    // the trampoline allocates while binding and strict precise mode does not
+    // scan the native stack.
     let roots = crate::heap::root_values(args);
     let result = trampoline(args.as_ptr());
     crate::heap::release_roots(roots);
