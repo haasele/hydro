@@ -75,6 +75,10 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         "array.__init__",
         native_member_ret("array.__init__", 1, 3, hydro_ir::Type::None),
     ),
+    (
+        "array.clear",
+        native_member_ret("array.clear", 1, 1, hydro_ir::Type::None),
+    ),
     ("array.__getitem__", native_member("array.__getitem__", 2, 2)),
     (
         "array.__setitem__",

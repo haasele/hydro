@@ -871,6 +871,13 @@ pub(crate) fn key_hash(v: i64) -> u64 {
     if let Some(bytes) = value::as_bytes(v) {
         return py_hash_bytes(bytes) as u64;
     }
+    if let Some(view) = value::as_memoryview(v) {
+        if view.readonly && !view.released {
+            if let Ok(bytes) = value::memoryview_bytes(view) {
+                return py_hash_bytes(&bytes) as u64;
+            }
+        }
+    }
     // Paths hash by their stored text, the same rule as `equals`.
     if let Some(path) = value::as_path(v) {
         return fnv_bytes(HASH_PATH, path.path().as_bytes());
@@ -1231,8 +1238,12 @@ pub(crate) fn unhashable_name(v: i64) -> Option<&'static str> {
         Some("iterator")
     } else if value::as_bytearray(v).is_some() {
         Some("bytearray")
-    } else if value::as_memoryview(v).is_some() {
-        Some("memoryview")
+    } else if let Some(view) = value::as_memoryview(v) {
+        if view.readonly && !view.released {
+            None
+        } else {
+            Some("memoryview")
+        }
     } else if let Some(view) = value::as_dict_view(v) {
         Some(view.kind.type_name())
     } else if let Some(items) = value::as_tuple(v) {
@@ -1687,12 +1698,27 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
         if view.released {
             return exc::raise_with_message(VALUE_ERROR, value::MEMORYVIEW_RELEASED);
         }
+        if let Some(items) = value::as_tuple(index) {
+            if items.len() > 1
+                && items
+                    .iter()
+                    .all(|item| crate::builtins::slice_bounds(*item).is_some())
+            {
+                return exc::raise_with_message(
+                    crate::exc::NOT_IMPLEMENTED_ERROR,
+                    "memoryview: multidimensional slicing is not implemented",
+                );
+            }
+        }
         let Some(raw) = index_or_none(index) else {
             if exc::pending() {
                 return NONE;
             }
             return type_error("memoryview: invalid indices for memoryview".to_string());
         };
+        if value::as_memoryview(obj).is_some_and(|view| view.released) {
+            return exc::raise_with_message(VALUE_ERROR, value::MEMORYVIEW_RELEASED);
+        }
         let Some(pos) = normalize_index(raw, view.len()) else {
             return exc::raise_with_message(INDEX_ERROR, value::MEMORYVIEW_OUT_OF_RANGE);
         };
@@ -2043,12 +2069,27 @@ pub(crate) fn subscript_set(obj: i64, index: i64, new_value: i64) -> i64 {
         if view.released {
             return exc::raise_with_message(VALUE_ERROR, value::MEMORYVIEW_RELEASED);
         }
+        if let Some(items) = value::as_tuple(index) {
+            if items.len() > 1
+                && items
+                    .iter()
+                    .all(|item| crate::builtins::slice_bounds(*item).is_some())
+            {
+                return exc::raise_with_message(
+                    crate::exc::NOT_IMPLEMENTED_ERROR,
+                    "memoryview: multidimensional slicing is not implemented",
+                );
+            }
+        }
         let Some(raw) = index_or_none(index) else {
             if exc::pending() {
                 return NONE;
             }
             return type_error("memoryview: invalid indices for memoryview".to_string());
         };
+        if value::as_memoryview(obj).is_some_and(|view| view.released) {
+            return exc::raise_with_message(VALUE_ERROR, value::MEMORYVIEW_RELEASED);
+        }
         let Some(position) = normalize_index(raw, view.len()) else {
             return exc::raise_with_message(INDEX_ERROR, value::MEMORYVIEW_OUT_OF_RANGE);
         };
@@ -2648,13 +2689,14 @@ pub(crate) fn slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
         if positions.is_empty() {
             // No visible element, so the exact origin is unobservable; keep a
             // valid window instead of a negative offset.
-            return value::memoryview_with_window(
+            return value::memoryview_view(
                 view.buffer,
                 view.offset.min(as_bytes_len(view.buffer)),
                 0,
-                1,
+                view.stride,
                 view.format,
-                view.ndim,
+                Vec::new(),
+                Some(view.readonly),
             );
         }
         let first = positions[0] as i128;
@@ -2666,13 +2708,14 @@ pub(crate) fn slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
         let Ok(stride) = isize::try_from(stride) else {
             return exc::raise_with_message(INDEX_ERROR, value::MEMORYVIEW_OUT_OF_RANGE);
         };
-        return value::memoryview_with_window(
+        return value::memoryview_view(
             view.buffer,
             offset,
             positions.len(),
             stride,
             view.format,
-            view.ndim,
+            Vec::new(),
+            Some(view.readonly),
         );
     }
     if let Some(bytes) = value::as_bytes(obj) {
@@ -2836,18 +2879,15 @@ fn item_type_name(v: i64) -> &'static str {
 /// while the list is locked. Returns `None`; errors are reported through the
 /// pending exception.
 pub(crate) fn slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i64) -> i64 {
+    if let Some(view) = value::as_memoryview(obj) {
+        return memoryview_slice_set(view, start, stop, step, new_value);
+    }
     if value::as_bytearray(obj).is_some() || value::as_memoryview(obj).is_some() {
         if value::buffer_has_exports(obj) {
             return exc::raise_with_message(
                 exc::BUFFER_ERROR,
                 "Existing exports of data: object cannot be re-sized",
             );
-        }
-        if let Some(view) = value::as_memoryview(obj) {
-            if view.released {
-                let _ = exc::raise_with_message(VALUE_ERROR, value::MEMORYVIEW_RELEASED);
-                return NONE;
-            }
         }
         if let Err(err) = validate_slice_args(start, stop, step) {
             let _ = slice_error(err);
@@ -2870,32 +2910,6 @@ pub(crate) fn slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i
                 return NONE;
             };
             bytes.push(byte);
-        }
-        if let Some(view) = value::as_memoryview(obj) {
-            let len = view.len();
-            let Ok((start, stop, step)) = slice_indices(start, stop, step, len) else {
-                return NONE;
-            };
-            let positions: Vec<usize> = if step == 1 {
-                let stop = stop.max(start);
-                (start as usize..(stop as usize).min(len)).collect()
-            } else {
-                slice_positions(start, stop, step)
-            };
-            if positions.len() != bytes.len() {
-                let _ = exc::raise_with_message(
-                    VALUE_ERROR,
-                    "memoryview assignment: lvalue and rvalue have different structures",
-                );
-                return NONE;
-            }
-            for (&position, &byte) in positions.iter().zip(bytes.iter()) {
-                if let Err(message) = value::memoryview_set_byte(view, position, byte) {
-                    let _ = memoryview_error(message);
-                    return NONE;
-                }
-            }
-            return NONE;
         }
         let Some(len) = value::as_bytearray(obj).map(|bytes| bytes.len()) else {
             return NONE;
@@ -3180,6 +3194,71 @@ fn slice_assignment_values(new_value: i64) -> Option<Vec<i64>> {
             .map(|items| items.to_vec())
             .unwrap_or_default(),
     )
+}
+
+/// `memoryview[start:stop:step] = value`.
+fn memoryview_slice_set(
+    view: &value::MemoryViewState,
+    start: i64,
+    stop: i64,
+    step: i64,
+    new_value: i64,
+) -> i64 {
+    if view.released {
+        let _ = exc::raise_with_message(VALUE_ERROR, value::MEMORYVIEW_RELEASED);
+        return NONE;
+    }
+    if let Err(err) = validate_slice_args(start, stop, step) {
+        let _ = slice_error(err);
+        return NONE;
+    }
+    let len = view.len();
+    let Ok((start, stop, step)) = slice_indices(start, stop, step, len) else {
+        return NONE;
+    };
+    let positions: Vec<usize> = if step == 1 {
+        let stop = stop.max(start);
+        (start as usize..(stop as usize).min(len)).collect()
+    } else {
+        slice_positions(start, stop, step)
+    };
+    let Some(values) = slice_assignment_values(new_value) else {
+        return NONE;
+    };
+    if positions.len() != values.len() {
+        let _ = exc::raise_with_message(
+            VALUE_ERROR,
+            "memoryview assignment: lvalue and rvalue have different structures",
+        );
+        return NONE;
+    }
+    for (&position, &item) in positions.iter().zip(values.iter()) {
+        let result = if view.itemsize == 1 {
+            let Some(byte) = byte_value(item) else {
+                let _ = if value::as_integer(item).is_some() {
+                    exc::raise_with_message(VALUE_ERROR, "byte must be in range(0, 256)")
+                } else {
+                    type_error(format!(
+                        "'{}' object cannot be interpreted as an integer",
+                        value::type_name(item)
+                    ))
+                };
+                return NONE;
+            };
+            value::memoryview_set_byte(view, position, byte)
+        } else {
+            value::memoryview_set(view, position, item)
+        };
+        if let Err(message) = result {
+            let _ = if message == "memoryview: value out of range" {
+                exc::raise_with_message(VALUE_ERROR, message)
+            } else {
+                memoryview_error(message)
+            };
+            return NONE;
+        }
+    }
+    NONE
 }
 
 fn slice_error(err: SliceError) -> i64 {
@@ -3582,7 +3661,13 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
             return false;
         }
         return match (value::memoryview_bytes(x), value::memoryview_bytes(y)) {
-            (Ok(xs), Ok(ys)) => xs == ys,
+            (Ok(xs), Ok(ys)) => {
+                if x.format == '?' {
+                    xs.iter().map(|&b| b != 0).eq(ys.iter().map(|&b| b != 0))
+                } else {
+                    xs == ys
+                }
+            }
             _ => false,
         };
     }
@@ -3595,6 +3680,44 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
         return value::memoryview_bytes(view)
             .map(|seen| seen == bytes)
             .unwrap_or(false);
+    }
+    if let (Some(view), Some((format, itemsize)), Some(snapshot)) = (
+        value::as_memoryview(a),
+        if crate::modules::array_mod::is_array(b) {
+            crate::modules::array_mod::buffer_format(b)
+        } else {
+            None
+        },
+        crate::modules::array_mod::buffer_snapshot(b),
+    ) {
+        if view.format == format
+            && view.itemsize == itemsize
+            && view.len() == snapshot.len() / itemsize.max(1)
+        {
+            return value::memoryview_bytes(view)
+                .map(|seen| seen == snapshot)
+                .unwrap_or(false);
+        }
+        return false;
+    }
+    if let (Some(view), Some((format, itemsize)), Some(snapshot)) = (
+        value::as_memoryview(b),
+        if crate::modules::array_mod::is_array(a) {
+            crate::modules::array_mod::buffer_format(a)
+        } else {
+            None
+        },
+        crate::modules::array_mod::buffer_snapshot(a),
+    ) {
+        if view.format == format
+            && view.itemsize == itemsize
+            && view.len() == snapshot.len() / itemsize.max(1)
+        {
+            return value::memoryview_bytes(view)
+                .map(|seen| seen == snapshot)
+                .unwrap_or(false);
+        }
+        return false;
     }
     // `dict_keys`/`dict_items` compare as sets, including against each other
     // when their elements agree; `dict_values` has no content equality (only
@@ -3640,6 +3763,14 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
         return left == right;
     }
     if value::as_list(a).is_some() && value::as_list(b).is_some() {
+        // CPython checks unequal lengths up front for `==`/`!=`, so two
+        // recursive lists with different sizes compare unequal without
+        // descending into their cycles (`test_richcmp.test_recursion`).
+        let left_len = value::as_list(a).map_or(0, <[i64]>::len);
+        let right_len = value::as_list(b).map_or(0, <[i64]>::len);
+        if left_len != right_len {
+            return false;
+        }
         // CPython's `list_richcompare` re-reads both live sizes each step; an
         // element `__eq__` may clear either operand, and the comparison then
         // succeeds if the loop ran past both (now shorter) lists

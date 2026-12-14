@@ -368,6 +368,7 @@ fn class_method_native_names_resolve_to_their_specs() {
     // (qualified native name, min args, max args), all including `self`.
     let expected: &[(&str, usize, usize)] = &[
         ("array.__init__", 1, 3),
+        ("array.clear", 1, 1),
         ("array.append", 2, 2),
         ("array.extend", 2, 2),
         ("array.insert", 3, 3),

@@ -1028,8 +1028,8 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
 /// keyword names (`addCleanup`, `subTest`, `assertRaises(..., **kwargs)`).
 pub(crate) fn call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>) -> i64 {
     match function {
-        "TestCase.addCleanup"
-        | "TestCase.subTest"
+        "TestCase.addCleanup" => add_cleanup_with_keywords(args, &keywords),
+        "TestCase.subTest"
         | "TestCase.assertRaises"
         | "TestCase.assertRaisesRegex" => {
             if function == "TestCase.assertRaises" || function == "TestCase.assertRaisesRegex" {
@@ -1070,12 +1070,7 @@ pub(crate) fn call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>
         // `addClassCleanup(function, /, *args, **kwargs)` keeps the trailing
         // keyword dict as the cleanup's own `**kwargs`, exactly like
         // `addCleanup`.
-        "TestCase.addClassCleanup" => {
-            let dictionary = keywords_dict(&keywords);
-            let mut call_args = args.to_vec();
-            call_args.push(dictionary);
-            dispatch(function, &call_args)
-        }
+        "TestCase.addClassCleanup" => add_class_cleanup(args, &keywords),
         // `TestLoader.loadTestsFromModule(module, *, pattern=None)`.
         "TestLoader.loadTestsFromModule" => {
             let mut call_args = args.to_vec();
@@ -1701,19 +1696,7 @@ fn test_case_method(method: &str, args: &[i64]) -> i64 {
             let instance = args.first().copied().unwrap_or(NONE);
             value::bool_value(do_cleanups(instance))
         }
-        "addClassCleanup" => {
-            let mut call_args = args.to_vec();
-            let dictionary = match call_args.last().copied() {
-                Some(dict) if value::as_dict(dict).is_some() => call_args.pop().unwrap_or(NONE),
-                _ => value::dict_new(Vec::new()),
-            };
-            let keywords = if value::as_dict(dictionary).is_some() {
-                keywords_from_dict(dictionary)
-            } else {
-                Vec::new()
-            };
-            add_class_cleanup(&call_args, &keywords)
-        }
+        "addClassCleanup" => add_class_cleanup(args, &[]),
         "doClassCleanups" => do_class_cleanups(args),
         "enterClassContext" => enter_class_context(args),
         "enterContext" => enter_context(args),
@@ -2170,18 +2153,17 @@ fn test_case_debug(args: &[i64]) -> i64 {
 }
 
 fn add_cleanup(args: &[i64]) -> i64 {
+    add_cleanup_with_keywords(args, &[])
+}
+
+fn add_cleanup_with_keywords(args: &[i64], keywords: &[(String, i64)]) -> i64 {
     let (Some(&instance), Some(&function)) = (args.first(), args.get(1)) else {
         return missing_arguments("TestCase.addCleanup");
     };
-    let rest = &args[2..];
-    // The keyword dispatcher appends a dict of **kwargs as the final argument.
-    let (call_args, kwargs) = match rest.last() {
-        Some(&dictionary) if value::as_dict(dictionary).is_some() => {
-            (&rest[..rest.len() - 1], dictionary)
-        }
-        _ => (rest, value::dict_new(Vec::new())),
-    };
-    let entry = value::tuple_new(vec![function, value::tuple_new(call_args.to_vec()), kwargs]);
+    let call_args = &args[2..];
+    let arguments = value::tuple_new(call_args.to_vec());
+    let kwargs = keywords_dict(keywords);
+    let entry = value::tuple_new(vec![function, arguments, kwargs]);
     let cleanups = value::instance_attr(instance, "_cleanups")
         .filter(|list| value::as_list(*list).is_some())
         .unwrap_or_else(|| {
@@ -5194,7 +5176,21 @@ fn loader_method(method: &str, args: &[i64]) -> i64 {
 
 fn sorted_test_method_names(class: i64) -> Vec<String> {
     let mut names = test_method_names(class);
-    names.retain(|name| name.starts_with("test"));
+    names.retain(|name| {
+        if !name.starts_with("test") {
+            return false;
+        }
+        // CPython's loader only includes callable attributes: a subclass may
+        // disable an inherited test method by assigning `None` in its body.
+        let attribute = methods::getattr(class, name.as_ptr(), name.len());
+        if exc::pending() {
+            if exc::pending_tag() == i64::from(exc::ATTRIBUTE_ERROR) {
+                exc::clear();
+            }
+            return false;
+        }
+        is_callable(attribute)
+    });
     names.sort();
     names
 }

@@ -1981,7 +1981,15 @@ unsafe fn push_white_children(addr: usize, addresses: &AddressSet, out: &mut Vec
             }
         }
         ObjDataRef::DictView(state) => push(state.dict),
-        ObjDataRef::MemoryView(state) => push(state.buffer),
+        ObjDataRef::MemoryView(state) => {
+            push(state.buffer);
+            if state.owner != crate::value::NONE {
+                push(state.owner);
+            }
+            if state.owned_view != crate::value::NONE {
+                push(state.owned_view);
+            }
+        }
         ObjDataRef::Super(state) => {
             push(state.class);
             push(state.object);
@@ -3172,6 +3180,11 @@ fn shared() -> bool {
     SHARED.load(Ordering::Acquire)
 }
 
+/// Whether the process-wide shared heap is active (after the first `_thread`).
+pub(crate) fn is_shared() -> bool {
+    shared()
+}
+
 /// Whether the process-wide heap (and therefore concurrent marking) is
 /// active. Container mutations can skip the graph lock entirely before the
 /// first thread is spawned: the local collector only runs on the same thread,
@@ -3565,6 +3578,10 @@ pub(crate) fn enable_shared() {
     // The weak table moves with the objects it describes. Take the weak lock
     // only after releasing the heap lock (documented order: `WEAK` first).
     drop(global_heap);
+    // Native class objects are process-wide Python types once threads share
+    // the heap; publish the main thread's cached classes so every worker sees
+    // the same `type(x)` identity instead of building private duplicates.
+    crate::value::on_heap_shared();
     weakrefs_enable_shared();
     // Finalizer records follow their cells into the process-wide registry:
     // the shared sweep forgets them and any thread may run their methods.
@@ -5081,7 +5098,15 @@ unsafe fn trace(addr: usize) {
                 }
                 // A view observes its exporter live, so the exporter is a
                 // stable edge: `release()` only drops it.
-                ObjDataRef::MemoryView(state) => mark_value(state.buffer),
+                ObjDataRef::MemoryView(state) => {
+                    mark_value(state.buffer);
+                    if state.owner != crate::value::NONE {
+                        mark_value(state.owner);
+                    }
+                    if state.owned_view != crate::value::NONE {
+                        mark_value(state.owned_view);
+                    }
+                }
                 // A dict view is live over its dict.
                 ObjDataRef::DictView(state) => mark_value(state.dict),
                 ObjDataRef::Super(state) => {

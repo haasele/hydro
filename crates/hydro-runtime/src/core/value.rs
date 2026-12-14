@@ -4747,6 +4747,16 @@ pub(crate) struct MemoryViewState {
     /// `cast(..., shape)` view can still be rejected by single-byte buffer
     /// consumers and report its dimensionality.
     pub(crate) ndim: usize,
+    /// Explicit multi-dimensional shape from `cast(format, shape)`. Empty for
+    /// ordinary one-dimensional views, whose shape is `(len,)`.
+    pub(crate) shape: Vec<usize>,
+    /// Cached hash for a read-only view (`weakref`-like: releasing keeps it).
+    pub(crate) cached_hash: Option<i64>,
+    /// Python object whose `__buffer__` produced this view, if any.
+    pub(crate) owner: i64,
+    /// The `memoryview` returned by the owner's `__buffer__`, passed back to
+    /// `__release_buffer__`.
+    pub(crate) owned_view: i64,
     /// Exporter key registered in `BUFFER_EXPORTS`, or `0` for a view over
     /// immutable storage. A live bytearray export forbids resizing.
     pub(crate) export_key: i64,
@@ -4756,6 +4766,11 @@ thread_local! {
     /// Live writable buffer exports keyed by exporter object.
     static BUFFER_EXPORTS: std::cell::RefCell<HashMap<i64, usize>> =
         std::cell::RefCell::new(HashMap::new());
+    /// Native operations (`hash`/`hex`) currently pinning the exporter while
+    /// they read user code; `memoryview.release` rejects releasing a view
+    /// whose exporter is pinned by an in-flight native operation.
+    static BUFFER_PINS: std::cell::RefCell<HashMap<i64, usize>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
 /// Object identity that owns a bytearray's storage (the instance itself or
@@ -4764,19 +4779,55 @@ fn bytearray_storage_key(v: i64) -> i64 {
     container_payload_of(v, KIND_BYTEARRAY).unwrap_or(v)
 }
 
-/// Whether any live writable `memoryview` exports `v`'s buffer.
+/// Whether a native operation currently pins `v`'s buffer.
+pub(crate) fn buffer_has_pin(v: i64) -> bool {
+    let key = bytearray_storage_key(v);
+    BUFFER_PINS.with(|pins| pins.borrow().get(&key).copied().unwrap_or(0) > 0)
+}
+
+/// Whether any live writable `memoryview` (or native pin) exports `v`'s buffer.
 pub(crate) fn buffer_has_exports(v: i64) -> bool {
     let key = bytearray_storage_key(v);
-    BUFFER_EXPORTS.with(|exports| exports.borrow().get(&key).copied().unwrap_or(0) > 0)
+    if BUFFER_EXPORTS.with(|exports| exports.borrow().get(&key).copied().unwrap_or(0) > 0) {
+        return true;
+    }
+    BUFFER_PINS.with(|pins| pins.borrow().get(&key).copied().unwrap_or(0) > 0)
 }
 
 fn register_buffer_export(exporter: i64) -> i64 {
-    if as_bytearray(exporter).is_none() {
+    if as_bytearray(exporter).is_none() && !crate::modules::array_mod::is_array(exporter) {
         return 0;
     }
     let key = bytearray_storage_key(exporter);
     BUFFER_EXPORTS.with(|exports| *exports.borrow_mut().entry(key).or_insert(0) += 1);
     key
+}
+
+/// Temporarily pins a writable buffer against resizing while a native view
+/// operation reads user code (re-entrant `__len__`/`__hash__` hooks).
+pub(crate) fn hold_buffer_export(exporter: i64) -> i64 {
+    if as_bytearray(exporter).is_none() && !crate::modules::array_mod::is_array(exporter) {
+        return 0;
+    }
+    let key = bytearray_storage_key(exporter);
+    BUFFER_PINS.with(|pins| *pins.borrow_mut().entry(key).or_insert(0) += 1);
+    key
+}
+
+/// Releases a pin acquired with [`hold_buffer_export`].
+pub(crate) fn release_buffer_export(key: i64) {
+    if key == 0 {
+        return;
+    }
+    BUFFER_PINS.with(|pins| {
+        let mut pins = pins.borrow_mut();
+        if let Some(count) = pins.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pins.remove(&key);
+            }
+        }
+    });
 }
 
 fn unregister_buffer_export(key: i64) {
@@ -4813,9 +4864,18 @@ impl MemoryViewState {
             return 0;
         }
         if self.whole {
-            return memoryview_exporter_len(self.buffer).unwrap_or(0);
+            return memoryview_exporter_len(self.buffer).unwrap_or(0) / self.itemsize.max(1);
         }
         self.length
+    }
+
+    /// Python-visible shape tuple dimensions.
+    pub(crate) fn shape_dims(&self) -> Vec<usize> {
+        if self.shape.is_empty() {
+            vec![self.len()]
+        } else {
+            self.shape.clone()
+        }
     }
 
     /// Whether the view has no visible elements.
@@ -9371,6 +9431,20 @@ pub(crate) fn bytearray_from_bytes(ptr: *const u8, len: usize) -> i64 {
     bytearray_new(bytes.to_vec())
 }
 
+/// Native struct format item size for `memoryview` formats.
+pub(crate) fn memoryview_format_itemsize(code: char) -> Option<usize> {
+    Some(match code {
+        'b' | 'B' | 'c' | '?' => 1,
+        'h' | 'H' | 'e' => 2,
+        'i' | 'I' | 'f' => 4,
+        'l' | 'L' => std::mem::size_of::<std::os::raw::c_long>(),
+        'q' | 'Q' | 'd' => 8,
+        'n' | 'N' => std::mem::size_of::<usize>(),
+        'P' => std::mem::size_of::<*const u8>(),
+        _ => return None,
+    })
+}
+
 /// Exporter kind of a `memoryview` buffer (`true` when writable).
 ///
 /// `bytes` is read-only, `bytearray` and `array.array` are writable. The array
@@ -9388,6 +9462,15 @@ fn memoryview_exporter(buffer: i64) -> Option<bool> {
     }
 }
 
+/// Format and item size an exporter uses for `memoryview(exporter)`.
+fn memoryview_exporter_format(buffer: i64) -> (char, usize) {
+    if crate::modules::array_mod::is_array(buffer) {
+        crate::modules::array_mod::buffer_format(buffer).unwrap_or(('B', 1))
+    } else {
+        ('B', 1)
+    }
+}
+
 /// Byte length of a `memoryview` exporter, if `buffer` exports a buffer.
 fn memoryview_exporter_len(buffer: i64) -> Option<usize> {
     if let Some(bytes) = as_bytes(buffer) {
@@ -9397,22 +9480,49 @@ fn memoryview_exporter_len(buffer: i64) -> Option<usize> {
     }
 }
 
-/// Creates a `memoryview` over `buffer`, which must be `bytes`, `bytearray` or
-/// `array.array`.
+/// Creates a `memoryview` over `buffer`, which may be `bytes`, `bytearray`,
+/// `array.array`, another `memoryview`, or a Python object implementing
+/// `__buffer__`.
 ///
 /// Any other value raises `TypeError` and returns `NONE`, matching CPython's
 /// "memoryview: a bytes-like object is required" contract.
 pub(crate) fn memoryview_abi(buffer: i64) -> i64 {
-    let Some(writable) = memoryview_exporter(buffer) else {
-        return crate::exc::raise_with_message(
-            crate::exc::TYPE_ERROR,
-            &format!(
-                "memoryview: a bytes-like object is required, not '{}'",
-                type_name(buffer)
-            ),
+    if let Some(other) = as_memoryview(buffer) {
+        if other.released {
+            return crate::exc::raise_with_message(crate::exc::VALUE_ERROR, MEMORYVIEW_RELEASED);
+        }
+        let export_key =
+            if other.buffer != NONE && memoryview_exporter(other.buffer).unwrap_or(false) {
+                register_buffer_export(other.buffer)
+            } else {
+                0
+            };
+        return alloc(
+            KIND_MEMORYVIEW,
+            ObjData::MemoryView(MemoryViewState {
+                buffer: other.buffer,
+                offset: other.offset,
+                length: other.length,
+                stride: other.stride,
+                format: other.format,
+                itemsize: other.itemsize,
+                readonly: other.readonly,
+                released: false,
+                whole: other.whole,
+                ndim: other.ndim,
+                shape: other.shape.clone(),
+                cached_hash: None,
+                owner: NONE,
+                owned_view: NONE,
+                export_key,
+            }),
         );
+    }
+    let Some(writable) = memoryview_exporter(buffer) else {
+        return memoryview_from_python_buffer(buffer);
     };
-    let len = memoryview_exporter_len(buffer).unwrap_or(0);
+    let (format, itemsize) = memoryview_exporter_format(buffer);
+    let byte_len = memoryview_exporter_len(buffer).unwrap_or(0);
     let export_key = if writable {
         register_buffer_export(buffer)
     } else {
@@ -9423,33 +9533,119 @@ pub(crate) fn memoryview_abi(buffer: i64) -> i64 {
         ObjData::MemoryView(MemoryViewState {
             buffer,
             offset: 0,
-            length: len,
-            stride: 1,
-            format: 'B',
-            itemsize: 1,
+            length: byte_len / itemsize.max(1),
+            stride: itemsize as isize,
+            format,
+            itemsize,
             readonly: !writable,
             released: false,
             whole: true,
             ndim: 1,
+            shape: Vec::new(),
+            cached_hash: None,
+            owner: NONE,
+            owned_view: NONE,
             export_key,
         }),
     )
 }
 
-/// Allocates a view over `buffer` with an explicit window.
+/// Builds a `memoryview` for a Python object exposing PEP 688 `__buffer__`.
+fn memoryview_from_python_buffer(buffer: i64) -> i64 {
+    if as_instance(buffer).is_none() && as_class(buffer).is_none() {
+        return crate::exc::raise_with_message(
+            crate::exc::TYPE_ERROR,
+            &format!(
+                "memoryview: a bytes-like object is required, not '{}'",
+                type_name(buffer)
+            ),
+        );
+    }
+    let getter = crate::core::methods::getattr(buffer, b"__buffer__".as_ptr(), 10);
+    if crate::exc::pending() {
+        if crate::exc::pending_tag() == i64::from(crate::exc::ATTRIBUTE_ERROR) {
+            crate::exc::clear();
+            return crate::exc::raise_with_message(
+                crate::exc::TYPE_ERROR,
+                &format!(
+                    "memoryview: a bytes-like object is required, not '{}'",
+                    type_name(buffer)
+                ),
+            );
+        }
+        return NONE;
+    }
+    let flags = crate::ops::int_result(284); // PyBUF_FULL_RO
+    let roots = crate::heap::root_values(&[buffer, getter, flags]);
+    let result = crate::core::builtins::call(getter, 1, &flags as *const i64);
+    crate::heap::release_roots(roots);
+    if crate::exc::pending() {
+        return NONE;
+    }
+    let Some(other) = as_memoryview(result) else {
+        return crate::exc::raise_with_message(
+            crate::exc::TYPE_ERROR,
+            &format!(
+                "memoryview: __buffer__ returned non-memoryview object (type {})",
+                type_name(result)
+            ),
+        );
+    };
+    if other.released {
+        return crate::exc::raise_with_message(crate::exc::VALUE_ERROR, MEMORYVIEW_RELEASED);
+    }
+    alloc(
+        KIND_MEMORYVIEW,
+        ObjData::MemoryView(MemoryViewState {
+            buffer: other.buffer,
+            offset: other.offset,
+            length: other.length,
+            stride: other.stride,
+            format: other.format,
+            itemsize: other.itemsize,
+            readonly: other.readonly,
+            released: false,
+            whole: other.whole,
+            ndim: other.ndim,
+            shape: other.shape.clone(),
+            cached_hash: None,
+            owner: buffer,
+            owned_view: result,
+            export_key: 0,
+        }),
+    )
+}
+
+/// Allocates a view with an explicit window and element format.
 pub(crate) fn memoryview_with_window(
     buffer: i64,
     offset: usize,
     length: usize,
     stride: isize,
     format: char,
-    ndim: usize,
+    _ndim: usize,
 ) -> i64 {
-    let readonly = !memoryview_exporter(buffer).unwrap_or(false);
-    let export_key = if readonly {
-        0
-    } else {
+    memoryview_view(buffer, offset, length, stride, format, Vec::new(), None)
+}
+
+/// Allocates a view with explicit shape and optional readonly override.
+pub(crate) fn memoryview_view(
+    buffer: i64,
+    offset: usize,
+    length: usize,
+    stride: isize,
+    format: char,
+    shape: Vec<usize>,
+    readonly_override: Option<bool>,
+) -> i64 {
+    let itemsize = memoryview_format_itemsize(format).unwrap_or(1);
+    let ndim = if shape.is_empty() { 1 } else { shape.len() };
+    let exporter_writable = memoryview_exporter(buffer).unwrap_or(false);
+    let readonly = readonly_override.unwrap_or(!exporter_writable);
+    let export_key = if exporter_writable {
         register_buffer_export(buffer)
+    } else {
+        0
     };
     alloc(
         KIND_MEMORYVIEW,
@@ -9459,14 +9655,226 @@ pub(crate) fn memoryview_with_window(
             length,
             stride,
             format,
-            itemsize: 1,
+            itemsize,
             readonly,
             released: false,
             whole: false,
             ndim,
+            shape,
+            cached_hash: None,
+            owner: NONE,
+            owned_view: NONE,
             export_key,
         }),
     )
+}
+
+/// Copies `view` as a read-only view over the same buffer window.
+pub(crate) fn memoryview_readonly_copy(view: &MemoryViewState) -> i64 {
+    memoryview_view(
+        view.buffer,
+        view.offset,
+        view.len(),
+        view.stride,
+        view.format,
+        view.shape.clone(),
+        Some(true),
+    )
+}
+
+/// Element decode/encode helpers shared by `re`, `tolist` and item access.
+pub(crate) fn memoryview_decode_element(code: char, bytes: &[u8]) -> Option<i64> {
+    fn unsigned(n: u64) -> i64 {
+        match i64::try_from(n) {
+            Ok(n) => crate::ops::int_result(n),
+            Err(_) => bigint_new(BigInt::from(n)),
+        }
+    }
+    Some(match code {
+        'B' => crate::ops::int_result(*bytes.first()? as i64),
+        'b' => crate::ops::int_result(*bytes.first()? as i8 as i64),
+        'c' => bytes_new(vec![*bytes.first()?]),
+        '?' => bool_value(bytes.first().is_some_and(|byte| *byte != 0)),
+        'h' => crate::ops::int_result(i16::from_ne_bytes(bytes.try_into().ok()?) as i64),
+        'H' => crate::ops::int_result(u16::from_ne_bytes(bytes.try_into().ok()?) as i64),
+        'i' => crate::ops::int_result(i32::from_ne_bytes(bytes.try_into().ok()?) as i64),
+        'I' => crate::ops::int_result(u32::from_ne_bytes(bytes.try_into().ok()?) as i64),
+        'l' => {
+            let value =
+                i128::from(std::os::raw::c_long::from_ne_bytes(bytes.try_into().ok()?)) as i64;
+            crate::ops::int_result(value)
+        }
+        'L' => {
+            let value =
+                u128::from(std::os::raw::c_ulong::from_ne_bytes(bytes.try_into().ok()?)) as u64;
+            unsigned(value)
+        }
+        'q' => crate::ops::int_result(i64::from_ne_bytes(bytes.try_into().ok()?)),
+        'Q' => unsigned(u64::from_ne_bytes(bytes.try_into().ok()?)),
+        'n' => crate::ops::int_result(isize::from_ne_bytes(bytes.try_into().ok()?) as i64),
+        'N' => unsigned(usize::from_ne_bytes(bytes.try_into().ok()?) as u64),
+        'P' => unsigned(usize::from_ne_bytes(bytes.try_into().ok()?) as u64),
+        'e' => float_new(memoryview_half_to_f64(u16::from_ne_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        'f' => float_new(f32::from_ne_bytes(bytes.try_into().ok()?) as f64),
+        'd' => float_new(f64::from_ne_bytes(bytes.try_into().ok()?)),
+        _ => return None,
+    })
+}
+
+/// IEEE-754 binary16 to `f64` for the `'e'` memoryview format.
+fn memoryview_half_to_f64(bits: u16) -> f64 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = ((bits >> 10) & 0x1f) as i32;
+    let mantissa = (bits & 0x03ff) as f64;
+    let magnitude = if exponent == 0 {
+        mantissa * 2f64.powi(-24)
+    } else if exponent == 0x1f {
+        if mantissa == 0.0 {
+            f64::INFINITY
+        } else {
+            f64::NAN
+        }
+    } else {
+        (1.0 + mantissa / 1024.0) * 2f64.powi(exponent - 15)
+    };
+    sign * magnitude
+}
+
+/// Encodes one Python value for a native format into its raw bytes.
+pub(crate) fn memoryview_encode_element(code: char, value: i64) -> Result<Vec<u8>, &'static str> {
+    let integer = || -> Option<i128> {
+        if let Some(n) = as_integer(value) {
+            return Some(n as i128);
+        }
+        as_bigint(value).and_then(|n| i128::try_from(n).ok())
+    };
+    let float = || -> Option<f64> {
+        if let Some(f) = as_float(value) {
+            Some(f)
+        } else {
+            as_integer(value).map(|n| n as f64)
+        }
+    };
+    let bad = "memoryview: invalid value for format";
+    match code {
+        'B' => {
+            let v = integer().ok_or(bad)?;
+            u8::try_from(v)
+                .map(|n| vec![n])
+                .map_err(|_| "memoryview: value out of range")
+        }
+        'b' => {
+            let v = integer().ok_or(bad)?;
+            i8::try_from(v)
+                .map(|n| n.to_ne_bytes().to_vec())
+                .map_err(|_| "memoryview: value out of range")
+        }
+        'c' => {
+            let Some(bytes) = as_bytes(value) else {
+                return Err("memoryview: invalid type for format 'c'");
+            };
+            match bytes {
+                [single] => Ok(vec![*single]),
+                _ => Err("memoryview: invalid value for format 'c'"),
+            }
+        }
+        '?' => Ok(vec![u8::from(truthy(value))]),
+        'h' => {
+            let v = integer().ok_or(bad)?;
+            i16::try_from(v)
+                .map(|n| n.to_ne_bytes().to_vec())
+                .map_err(|_| "memoryview: value out of range")
+        }
+        'H' => {
+            let v = integer().ok_or(bad)?;
+            u16::try_from(v)
+                .map(|n| n.to_ne_bytes().to_vec())
+                .map_err(|_| "memoryview: value out of range")
+        }
+        'i' => {
+            let v = integer().ok_or(bad)?;
+            i32::try_from(v)
+                .map(|n| n.to_ne_bytes().to_vec())
+                .map_err(|_| "memoryview: value out of range")
+        }
+        'I' => {
+            let v = integer().ok_or(bad)?;
+            u32::try_from(v)
+                .map(|n| n.to_ne_bytes().to_vec())
+                .map_err(|_| "memoryview: value out of range")
+        }
+        'l' => {
+            let v = integer().ok_or(bad)?;
+            std::os::raw::c_long::try_from(v)
+                .map(|n| n.to_ne_bytes().to_vec())
+                .map_err(|_| "memoryview: value out of range")
+        }
+        'L' => {
+            let v = integer().ok_or(bad)?;
+            std::os::raw::c_ulong::try_from(v)
+                .map(|n| n.to_ne_bytes().to_vec())
+                .map_err(|_| "memoryview: value out of range")
+        }
+        'q' => {
+            let v = integer().ok_or(bad)?;
+            i64::try_from(v)
+                .map(|n| n.to_ne_bytes().to_vec())
+                .map_err(|_| "memoryview: value out of range")
+        }
+        'Q' => {
+            let v = integer().ok_or(bad)?;
+            u64::try_from(v)
+                .map(|n| n.to_ne_bytes().to_vec())
+                .map_err(|_| "memoryview: value out of range")
+        }
+        'n' => {
+            let v = integer().ok_or(bad)?;
+            isize::try_from(v)
+                .map(|n| n.to_ne_bytes().to_vec())
+                .map_err(|_| "memoryview: value out of range")
+        }
+        'N' | 'P' => {
+            let v = integer().ok_or(bad)?;
+            usize::try_from(v)
+                .map(|n| n.to_ne_bytes().to_vec())
+                .map_err(|_| "memoryview: value out of range")
+        }
+        'e' => {
+            let f = float().ok_or(bad)?;
+            Ok(half_float_to_bits(f).to_ne_bytes().to_vec())
+        }
+        'f' => {
+            let f = float().ok_or(bad)?;
+            Ok((f as f32).to_ne_bytes().to_vec())
+        }
+        'd' => {
+            let f = float().ok_or(bad)?;
+            Ok(f.to_ne_bytes().to_vec())
+        }
+        _ => Err(bad),
+    }
+}
+
+/// Rounds an `f64` to IEEE-754 binary16 bits.
+fn half_float_to_bits(value: f64) -> u16 {
+    let f = value as f32;
+    let bits = f.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mantissa = bits & 0x7fffff;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let shifted = (mantissa | 0x800000) >> (14 - exp);
+        return sign | ((shifted + 1) >> 1) as u16;
+    }
+    if exp >= 0x1f {
+        return sign | 0x7c00 | if mantissa != 0 { 0x200 } else { 0 };
+    }
+    sign | ((exp as u16) << 10) | ((mantissa + 0x1000) >> 13) as u16
 }
 
 impl Drop for MemoryViewState {
@@ -9496,21 +9904,24 @@ pub(crate) fn memoryview_bytes(state: &MemoryViewState) -> Result<Vec<u8>, &'sta
     } else {
         return Err(MEMORYVIEW_RELEASED);
     };
-    let mut out = Vec::with_capacity(state.len());
+    let itemsize = state.itemsize.max(1);
+    let mut out = Vec::with_capacity(state.len() * itemsize);
     for index in 0..state.len() {
         let Some(offset) = state.element_offset(index) else {
             return Err(MEMORYVIEW_OUT_OF_RANGE);
         };
-        let Some(&byte) = source.get(offset) else {
+        let Some(end) = offset.checked_add(itemsize) else {
             return Err(MEMORYVIEW_OUT_OF_RANGE);
         };
-        out.push(byte);
+        let Some(chunk) = source.get(offset..end) else {
+            return Err(MEMORYVIEW_OUT_OF_RANGE);
+        };
+        out.extend_from_slice(chunk);
     }
     Ok(out)
 }
 
-/// Reads one element as a Python value (`int` for `'B'`/`'b'`, one-byte
-/// `bytes` for `'c'`).
+/// Reads one element as a Python value for the view's format.
 pub(crate) fn memoryview_get(state: &MemoryViewState, index: usize) -> Result<i64, &'static str> {
     if state.released {
         return Err(MEMORYVIEW_RELEASED);
@@ -9527,14 +9938,14 @@ pub(crate) fn memoryview_get(state: &MemoryViewState, index: usize) -> Result<i6
     let Some(offset) = state.element_offset(index) else {
         return Err(MEMORYVIEW_OUT_OF_RANGE);
     };
-    match source.get(offset) {
-        Some(&byte) => Ok(match state.format {
-            'c' => bytes_new(vec![byte]),
-            'b' => crate::ops::int_result(byte as i8 as i64),
-            _ => crate::ops::int_result(byte as i64),
-        }),
-        None => Err(MEMORYVIEW_OUT_OF_RANGE),
-    }
+    let itemsize = state.itemsize.max(1);
+    let Some(end) = offset.checked_add(itemsize) else {
+        return Err(MEMORYVIEW_OUT_OF_RANGE);
+    };
+    let Some(chunk) = source.get(offset..end) else {
+        return Err(MEMORYVIEW_OUT_OF_RANGE);
+    };
+    memoryview_decode_element(state.format, chunk).ok_or("memoryview: format is not supported")
 }
 
 /// Writes one raw byte into a view (used by slice assignment and the
@@ -9543,6 +9954,15 @@ pub(crate) fn memoryview_set_byte(
     state: &MemoryViewState,
     index: usize,
     byte: u8,
+) -> Result<(), &'static str> {
+    memoryview_write_bytes(state, index, &[byte])
+}
+
+/// Writes raw element bytes into a view.
+pub(crate) fn memoryview_write_bytes(
+    state: &MemoryViewState,
+    index: usize,
+    bytes: &[u8],
 ) -> Result<(), &'static str> {
     if state.released {
         return Err(MEMORYVIEW_RELEASED);
@@ -9554,18 +9974,17 @@ pub(crate) fn memoryview_set_byte(
         return Err(MEMORYVIEW_OUT_OF_RANGE);
     };
     if let Some(target) = bytearray_bytes_mut(state.buffer) {
-        return match target.get_mut(offset) {
-            Some(slot) => {
-                *slot = byte;
-                Ok(())
-            }
-            None => Err(MEMORYVIEW_OUT_OF_RANGE),
+        let Some(end) = offset.checked_add(bytes.len()) else {
+            return Err(MEMORYVIEW_OUT_OF_RANGE);
         };
+        let Some(slice) = target.get_mut(offset..end) else {
+            return Err(MEMORYVIEW_OUT_OF_RANGE);
+        };
+        slice.copy_from_slice(bytes);
+        return Ok(());
     }
     if crate::modules::array_mod::is_array(state.buffer) {
-        // The array's packed payload is a `bytearray`; the buffer helper
-        // bounds-checks the offset against the array's current length.
-        return if crate::modules::array_mod::buffer_write(state.buffer, offset, &[byte]) {
+        return if crate::modules::array_mod::buffer_write(state.buffer, offset, bytes) {
             Ok(())
         } else {
             Err(MEMORYVIEW_OUT_OF_RANGE)
@@ -9586,26 +10005,30 @@ pub(crate) fn memoryview_set(
     if state.readonly {
         return Err(MEMORYVIEW_READONLY);
     }
-    let byte = match state.format {
-        'c' => {
-            let Some(bytes) = as_bytes(value) else {
-                return Err("memoryview: invalid type for format 'c'");
-            };
-            match bytes {
-                [single] => *single,
-                _ => return Err("memoryview: invalid value for format 'c'"),
-            }
-        }
-        'b' => match as_integer(value).and_then(|n| i8::try_from(n).ok()) {
-            Some(n) => n as u8,
-            None => return Err("memoryview: invalid value for format 'b'"),
-        },
-        _ => match as_integer(value).and_then(|n| u8::try_from(n).ok()) {
-            Some(n) => n,
-            None => return Err("memoryview: invalid value for format 'B'"),
-        },
+    let bytes = memoryview_encode_element(state.format, value)?;
+    memoryview_write_bytes(state, index, &bytes)
+}
+
+/// Hash a memoryview, caching the value for released read-only views.
+pub(crate) fn memoryview_hash(v: i64) -> Result<i64, &'static str> {
+    let Some(view) = as_memoryview(v) else {
+        return Err("not a memoryview");
     };
-    memoryview_set_byte(state, index, byte)
+    if let Some(hash) = view.cached_hash {
+        return Ok(hash);
+    }
+    if !view.readonly {
+        return Err("cannot hash writable memoryview object");
+    }
+    if view.released {
+        return Err("cannot hash released memoryview object");
+    }
+    let bytes = memoryview_bytes(view)?;
+    let hash = crate::container::py_hash_bytes(&bytes);
+    if let Some(state) = memoryview_mut(v) {
+        state.cached_hash = Some(hash);
+    }
+    Ok(hash)
 }
 
 /// Allocates a live `dict` view over `dict`.
@@ -9902,12 +10325,8 @@ fn c3_merge(sequences: &[Vec<i64>]) -> Option<Vec<i64>> {
 /// cache has no live entry yet (bootstrap), callers simply omit it.
 fn cached_object_class() -> Option<i64> {
     let generation = crate::heap::generation();
-    TYPE_CLASS_CACHE.with(|cache| {
-        cache
-            .borrow()
-            .get("object")
-            .and_then(|cached| (cached.generation == generation).then_some(cached.class))
-    })
+    cached_type_class_entry("object")
+        .and_then(|cached| (cached.generation == generation).then_some(cached.class))
 }
 
 /// Computes the ancestor linearization of a class with `bases`.
@@ -14620,7 +15039,7 @@ pub(crate) fn type_name(v: i64) -> &'static str {
     "object"
 }
 
-/// One entry of the per-thread native-class cache.
+/// One entry of the native-class cache.
 ///
 /// `generation` is the heap generation the class belongs to. A reset bumps the
 /// generation before freeing the heap, so a stale entry is rejected instead of
@@ -14632,16 +15051,98 @@ struct CachedClass {
 }
 
 thread_local! {
-    /// Cached native classes returned by `type()` for primitive values. The
-    /// classes are heap objects and are registered as *permanent* thread roots
-    /// (`heap::add_thread_root`); the cache is cleared by the runtime reset
-    /// before the heap is freed.
+    /// Cached native classes returned by `type()` for primitive values while
+    /// the heap is still thread-local. The classes are heap objects and are
+    /// registered as *permanent* thread roots (`heap::add_thread_root`); the
+    /// cache is cleared by the runtime reset before the heap is freed.
     static TYPE_CLASS_CACHE: RefCell<HashMap<String, CachedClass>> = RefCell::new(HashMap::new());
     /// Cached `type` metadata built on first use: the `__dict__` mapping, the
     /// `__annotations__` descriptor it holds and the `type.__annotations__`
     /// mapping. Registered as GC roots and cleared with the class cache, so a
     /// reset never leaves a dangling entry behind.
     static TYPE_METADATA: RefCell<[Option<i64>; 3]> = const { RefCell::new([None; 3]) };
+}
+
+/// Process-wide native class cache used after the heap becomes shared.
+///
+/// CPython's type objects are unique: `type(x) is int` and class lookup by
+/// slot owner must agree in every thread. Building a fresh native class per
+/// thread breaks identity across worker threads (for example comparing an
+/// `int` against an `IntEnum` member created on the main thread).
+static SHARED_TYPE_CLASS_CACHE: LazyLock<Mutex<HashMap<String, CachedClass>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Process-wide `type` metadata matching [`SHARED_TYPE_CLASS_CACHE`].
+static SHARED_TYPE_METADATA: LazyLock<Mutex<[Option<i64>; 3]>> =
+    LazyLock::new(|| Mutex::new([None; 3]));
+
+fn lock_shared_type_classes() -> MutexGuard<'static, HashMap<String, CachedClass>> {
+    SHARED_TYPE_CLASS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_shared_type_metadata() -> MutexGuard<'static, [Option<i64>; 3]> {
+    SHARED_TYPE_METADATA
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Reads one cached native-class entry from the active heap's cache.
+fn cached_type_class_entry(name: &str) -> Option<CachedClass> {
+    if crate::heap::is_shared() {
+        lock_shared_type_classes().get(name).copied()
+    } else {
+        TYPE_CLASS_CACHE.with(|cache| cache.borrow().get(name).copied())
+    }
+}
+
+/// Removes one cached native-class entry from the active heap's cache.
+fn remove_type_class_entry(name: &str) {
+    if crate::heap::is_shared() {
+        lock_shared_type_classes().remove(name);
+    } else {
+        TYPE_CLASS_CACHE.with(|cache| cache.borrow_mut().remove(name));
+    }
+}
+
+/// Publishes the main thread's cached classes into the process-wide cache when
+/// the heap switches to shared mode.
+pub(crate) fn on_heap_shared() {
+    let generation = crate::heap::generation();
+    let entries: Vec<(String, CachedClass)> =
+        TYPE_CLASS_CACHE.with(|cache| cache.borrow_mut().drain().collect());
+    if !entries.is_empty() {
+        let valid: Vec<(String, CachedClass)> = entries
+            .into_iter()
+            .filter(|(name, cached)| {
+                cached.generation == generation
+                    && crate::heap::is_registered_class_named(cached.class, name)
+            })
+            .collect();
+        let mut shared = lock_shared_type_classes();
+        for (name, cached) in valid {
+            shared.entry(name).or_insert_with(|| {
+                crate::heap::add_global_root(cached.class);
+                cached
+            });
+        }
+    }
+    let slots = TYPE_METADATA.with(|metadata| {
+        let mut metadata = metadata.borrow_mut();
+        let slots = *metadata;
+        *metadata = [None; 3];
+        slots
+    });
+    let mut shared_metadata = lock_shared_type_metadata();
+    for (slot, value) in slots.into_iter().enumerate() {
+        if let Some(value) = value {
+            if shared_metadata[slot].is_none() {
+                crate::heap::add_global_root(value);
+                shared_metadata[slot] = Some(value);
+            }
+        }
+    }
 }
 
 /// Cache slot of `type.__dict__`.
@@ -14653,22 +15154,33 @@ const TYPE_ANNOTATIONS_SLOT: usize = 2;
 
 /// Reads one [`TYPE_METADATA`] slot.
 fn type_metadata(slot: usize) -> Option<i64> {
-    TYPE_METADATA.with(|cache| cache.borrow()[slot])
+    if crate::heap::is_shared() {
+        lock_shared_type_metadata()[slot]
+    } else {
+        TYPE_METADATA.with(|cache| cache.borrow()[slot])
+    }
 }
 
 /// Publishes one [`TYPE_METADATA`] slot and keeps the value alive for as long
 /// as the cache entry exists.
 fn set_type_metadata(slot: usize, value: i64) {
-    crate::heap::add_thread_root(value);
-    TYPE_METADATA.with(|cache| cache.borrow_mut()[slot] = Some(value));
+    if crate::heap::is_shared() {
+        crate::heap::add_global_root(value);
+        lock_shared_type_metadata()[slot] = Some(value);
+    } else {
+        crate::heap::add_thread_root(value);
+        TYPE_METADATA.with(|cache| cache.borrow_mut()[slot] = Some(value));
+    }
 }
 
-/// Drops the per-thread `type` caches: the native classes `type()` hands out
-/// and the `type.__dict__`/`type.__annotations__` metadata built on demand.
-/// Called before the heap is freed, so no cached value outlives its objects.
+/// Drops the `type` caches: the native classes `type()` hands out and the
+/// `type.__dict__`/`type.__annotations__` metadata built on demand. Called
+/// before the heap is freed, so no cached value outlives its objects.
 pub(crate) fn clear_type_class_cache() {
     TYPE_CLASS_CACHE.with(|cache| cache.borrow_mut().clear());
     TYPE_METADATA.with(|cache| *cache.borrow_mut() = [None; 3]);
+    lock_shared_type_classes().clear();
+    *lock_shared_type_metadata() = [None; 3];
 }
 
 /// Cached native class named `name`, created (and registered as a permanent
@@ -14681,17 +15193,19 @@ pub(crate) fn clear_type_class_cache() {
 /// has already removed.
 pub(crate) fn native_class(name: &str) -> i64 {
     let generation = crate::heap::generation();
-    let cached = TYPE_CLASS_CACHE.with(|cache| cache.borrow().get(name).copied());
+    let cached = cached_type_class_entry(name);
     if let Some(CachedClass {
         generation: cached_generation,
         class,
     }) = cached
     {
         if cached_generation == generation && crate::heap::is_registered_class_named(class, name) {
-            crate::heap::add_thread_root(class);
+            if !crate::heap::is_shared() {
+                crate::heap::add_thread_root(class);
+            }
             return class;
         }
-        TYPE_CLASS_CACHE.with(|cache| cache.borrow_mut().remove(name));
+        remove_type_class_entry(name);
     }
     let class = if name == "type" {
         // `type` is a real class in CPython, and its C-level operations are
@@ -14777,12 +15291,27 @@ pub(crate) fn native_class(name: &str) -> i64 {
     } else {
         class_new(name.to_string(), NONE, Vec::new())
     };
-    crate::heap::add_thread_root(class);
-    TYPE_CLASS_CACHE.with(|cache| {
-        cache
-            .borrow_mut()
-            .insert(name.to_string(), CachedClass { generation, class })
-    });
+    if crate::heap::is_shared() {
+        crate::heap::add_global_root(class);
+        let mut cache = lock_shared_type_classes();
+        if let Some(CachedClass {
+            generation: existing_generation,
+            class: existing,
+        }) = cache.get(name).copied()
+        {
+            if existing_generation == generation {
+                return existing;
+            }
+        }
+        cache.insert(name.to_string(), CachedClass { generation, class });
+    } else {
+        crate::heap::add_thread_root(class);
+        TYPE_CLASS_CACHE.with(|cache| {
+            cache
+                .borrow_mut()
+                .insert(name.to_string(), CachedClass { generation, class })
+        });
+    }
     class
 }
 
@@ -16215,7 +16744,13 @@ pub(crate) fn is_type_class(v: i64) -> bool {
 /// Whether `class` is one of the cached native classes created by `type()` for
 /// primitives (or the cached `object`/`type` classes).
 pub(crate) fn is_cached_type_class(class: i64) -> bool {
-    TYPE_CLASS_CACHE.with(|cache| cache.borrow().values().any(|cached| cached.class == class))
+    if crate::heap::is_shared() {
+        lock_shared_type_classes()
+            .values()
+            .any(|cached| cached.class == class)
+    } else {
+        TYPE_CLASS_CACHE.with(|cache| cache.borrow().values().any(|cached| cached.class == class))
+    }
 }
 
 /// Whether `v` is the cached `functools.partial` class, i.e. what `type()`
@@ -16231,12 +16766,7 @@ pub(crate) fn frozenset_class() -> i64 {
 
 /// Whether the cache entry for `name` is `value`.
 fn cached_class_name_is(name: &str, value: i64) -> bool {
-    TYPE_CLASS_CACHE.with(|cache| {
-        cache
-            .borrow()
-            .get(name)
-            .is_some_and(|cached| cached.class == value)
-    })
+    cached_type_class_entry(name).is_some_and(|cached| cached.class == value)
 }
 
 /// The cached `functools.partial` class.
@@ -16739,6 +17269,20 @@ fn call_instance_dunder(instance: i64, function: i64) -> i64 {
 fn instance_default_repr(state: &InstanceState) -> String {
     let name = class_display_name(state.class).unwrap_or("instance");
     format!("<{name} object>")
+}
+
+/// Native base-type repr for a builtin-container subclass, bypassing a
+/// subclass's own `__repr__` override (`list.__repr__(subclass_instance)`).
+pub(crate) fn base_container_repr(v: i64) -> Option<String> {
+    for kind in [KIND_LIST, KIND_TUPLE, KIND_DICT, KIND_SET, KIND_BYTEARRAY] {
+        if let Some(payload) = container_payload_of(v, kind) {
+            return Some(repr_depth(payload));
+        }
+    }
+    if let Some(storage) = native_dict_data(v, false) {
+        return Some(repr_depth(storage));
+    }
+    None
 }
 
 /// `object.__repr__(v)`: the universal default rendering.
@@ -18848,15 +19392,25 @@ mod tests {
         assert!(crate::heap::is_registered_class_value(class));
         let impostor = str_alloc("recycled".to_string());
         let impostor_root = crate::heap::root_values(&[impostor]);
-        TYPE_CLASS_CACHE.with(|cache| {
-            cache.borrow_mut().insert(
+        if crate::heap::is_shared() {
+            lock_shared_type_classes().insert(
                 "int".to_string(),
                 CachedClass {
                     generation: crate::heap::generation(),
                     class: impostor,
                 },
-            )
-        });
+            );
+        } else {
+            TYPE_CLASS_CACHE.with(|cache| {
+                cache.borrow_mut().insert(
+                    "int".to_string(),
+                    CachedClass {
+                        generation: crate::heap::generation(),
+                        class: impostor,
+                    },
+                )
+            });
+        }
         let rebuilt = native_class("int");
         assert_ne!(rebuilt, impostor);
         assert!(crate::heap::is_registered_class_value(rebuilt));
@@ -18880,11 +19434,8 @@ mod tests {
         crate::heap::reset();
         let fresh = native_class("int");
         assert!(crate::heap::is_registered_class_value(fresh));
-        TYPE_CLASS_CACHE.with(|cache| {
-            let cache = cache.borrow();
-            let entry = cache.get("int").expect("rebuilt entry");
-            assert_eq!(entry.generation, crate::heap::generation());
-        });
+        let entry = cached_type_class_entry("int").expect("rebuilt entry");
+        assert_eq!(entry.generation, crate::heap::generation());
         assert_eq!(
             as_class(fresh).map(|state| state.name.as_str()),
             Some("int")
