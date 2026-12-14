@@ -4,13 +4,14 @@
 //! Runtime symbols are resolved from `hydro_runtime::abi` for the JIT and by the
 //! linker for AOT. The exact ABI is documented in `docs/ARCHITECTURE.md` §3.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use hydro_ir::{Program, SemanticsMode};
 
 mod backend;
 mod lower;
+pub mod size_report;
 
 /// Options controlling code generation.
 ///
@@ -42,6 +43,11 @@ pub struct AotOptions {
     /// drop unreferenced code with `-Wl,--gc-sections` (alongside `strip`).
     /// Defaults to `false`; the JIT ignores section placement.
     pub function_sections: bool,
+    /// Names of functions the runtime graph says are cold (never executed or
+    /// reachable only through error paths). Their bodies are compiled with
+    /// Cranelift's size-oriented `speed_and_size` optimization instead of the
+    /// normal `speed` tier. Empty by default (identical output to HS5).
+    pub cold_functions: BTreeSet<String>,
 }
 
 impl AotOptions {
@@ -50,12 +56,24 @@ impl AotOptions {
         AotOptions {
             codegen,
             function_sections: false,
+            cold_functions: BTreeSet::new(),
         }
     }
 
     /// Enables or disables per-function section placement.
     pub fn function_sections(mut self, enabled: bool) -> AotOptions {
         self.function_sections = enabled;
+        self
+    }
+
+    /// Marks function names as cold so their bodies use the size-oriented
+    /// Cranelift optimization tier.
+    pub fn cold_functions<I, S>(mut self, names: I) -> AotOptions
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.cold_functions = names.into_iter().map(Into::into).collect();
         self
     }
 }
@@ -142,11 +160,12 @@ pub fn compile_object_with_aot_options(
     options: &AotOptions,
     semantics: SemanticsMode,
 ) -> Result<Vec<u8>, CodegenError> {
-    backend::aot::compile(
+    backend::aot::compile_with_cold(
         program,
         &options.codegen,
         semantics,
         options.function_sections,
+        &options.cold_functions,
     )
 }
 
@@ -173,11 +192,12 @@ pub fn aot_cache_key_with_aot_options(
     options: &AotOptions,
     semantics: SemanticsMode,
 ) -> String {
-    aot_cache_key_parts(
+    aot_cache_key_parts_with_cold(
         program,
         &options.codegen,
         semantics,
         options.function_sections,
+        &options.cold_functions,
     )
 }
 
@@ -186,6 +206,17 @@ fn aot_cache_key_parts(
     options: &CodegenOptions,
     semantics: SemanticsMode,
     function_sections: bool,
+) -> String {
+    let cold = BTreeSet::new();
+    aot_cache_key_parts_with_cold(program, options, semantics, function_sections, &cold)
+}
+
+fn aot_cache_key_parts_with_cold(
+    program: &Program,
+    options: &CodegenOptions,
+    semantics: SemanticsMode,
+    function_sections: bool,
+    cold_functions: &BTreeSet<String>,
 ) -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -198,6 +229,12 @@ fn aot_cache_key_parts(
     // changes the emitted object layout and therefore the key.
     if function_sections {
         function_sections.hash(&mut hasher);
+    }
+    if !cold_functions.is_empty() {
+        b"cold".hash(&mut hasher);
+        for name in cold_functions {
+            name.hash(&mut hasher);
+        }
     }
     let mut hot: Vec<(&String, &u64)> = options.hot_functions.iter().collect();
     hot.sort();
@@ -426,6 +463,7 @@ mod tests {
                 &AotOptions {
                     codegen: options.clone(),
                     function_sections: sections,
+                    cold_functions: BTreeSet::new(),
                 },
                 SemanticsMode::HydroNative,
             )
@@ -435,6 +473,27 @@ mod tests {
             key(false),
             aot_cache_key(&program, &options, SemanticsMode::HydroNative),
             "the default AOT key stays compatible"
+        );
+
+        let cold = compile_object_with_aot_options(
+            &program,
+            &AotOptions::default()
+                .function_sections(true)
+                .cold_functions(["cold"]),
+            SemanticsMode::HydroNative,
+        )
+        .expect("cold object");
+        assert!(!cold.is_empty());
+        assert_ne!(sections, cold, "cold size tier must change the object");
+        let cold_key = aot_cache_key_with_aot_options(
+            &program,
+            &AotOptions::default().cold_functions(["cold"]),
+            SemanticsMode::HydroNative,
+        );
+        assert_ne!(
+            cold_key,
+            key(false),
+            "cold functions belong in the cache key"
         );
     }
 

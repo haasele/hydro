@@ -274,6 +274,17 @@ fn pruned_aot_is_smaller_with_identical_output() {
         SemanticsMode::HydroNative,
     )
     .expect("pruned object");
+    let size_report =
+        fs::read_to_string(root.join(".hydro/graphs/size.json")).expect("size report");
+    assert!(
+        size_report.contains("\"kind\": \"elf-symbols\""),
+        "{size_report}"
+    );
+    assert!(size_report.contains("\"measured\": true"), "{size_report}");
+    assert!(
+        size_report.contains(&format!("\"object_bytes\": {}", pruned_object.len())),
+        "{size_report}"
+    );
     let full_object = compile_object_with_semantics(
         &full_program,
         &CodegenOptions::default(),
@@ -317,5 +328,52 @@ fn pruned_aot_is_smaller_with_identical_output() {
         pruned_output.stdout, full_output.stdout,
         "program output differs"
     );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn stdlib_heavy_fixture_shrinks_relative_to_unpruned() {
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/prune_stdlib_project");
+    let root = temp_dir("stdlib-size");
+    copy_tree(&fixture, &root);
+    let checked = check_project(&root);
+    assert!(
+        checked.diagnostics.is_empty(),
+        "stdlib fixture must pass the layer checker: {:?}",
+        checked.diagnostics
+    );
+    let pruned_program =
+        compile_project_with_options(&root, &CompileOptions::default()).expect("pruned compile");
+    let full_program = compile_project_with_options(&root, &CompileOptions::default().prune(false))
+        .expect("full compile");
+    assert!(pruned_program.functions.len() < full_program.functions.len());
+    let pruned_object = compile_object_with_semantics(
+        &pruned_program,
+        &CodegenOptions::default(),
+        SemanticsMode::HydroNative,
+    )
+    .expect("pruned object");
+    let full_object = compile_object_with_semantics(
+        &full_program,
+        &CodegenOptions::default(),
+        SemanticsMode::HydroNative,
+    )
+    .expect("full object");
+    assert!(
+        pruned_object.len() * 100 < full_object.len() * 95,
+        "expected at least 5% object reduction: pruned {} vs full {}",
+        pruned_object.len(),
+        full_object.len()
+    );
+    println!(
+        "stdlib prune fixture: pruned object {} bytes, full object {} bytes ({} vs {} functions)",
+        pruned_object.len(),
+        full_object.len(),
+        pruned_program.functions.len(),
+        full_program.functions.len()
+    );
+    let (pruned_output, _) = link_and_run(&pruned_object, &root, "stdlib_pruned");
+    assert_eq!(pruned_output.status.code(), Some(0));
     let _ = fs::remove_dir_all(root);
 }

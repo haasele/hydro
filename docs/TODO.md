@@ -117,7 +117,7 @@ exceptions and native output. No full Python compatibility yet.
       user input.
 - [x] P1-12 Reject unsupported constructs cleanly (no silent miscompile).
 
-### Hydro Semantics (HS1/HS2/HS3/HS4/HS5 done)
+### Hydro Semantics (HS1/HS2/HS3/HS4/HS5/HS5b done)
 - [x] HS1-01 `SemanticsMode` (`PythonCompatible` default, `HydroNative`),
       `CompileOptions::semantics`, and default-pipeline equality coverage.
 - [x] HS1-02 Strict `hydro.toml` loader with project-root discovery, tests and
@@ -156,6 +156,21 @@ exceptions and native output. No full Python compatibility yet.
       `AotOptions::function_sections` option; runtime-graph soundness oracle and
       multi-layer stdlib fixture size/output test (pruned object 347848 vs
       430520 bytes, 26 vs 41 functions). Docs: `docs/HYDRO_SEMANTICS.md` HS5.
+- [x] HS5b: precise pruning and size reduction (Hydro-native only).
+      Delivered: per-function scoped dynamic access (literal `getattr`/
+      `__import__`/`globals()[name]` resolve statically, computed module-alias
+      namespaces keep only that namespace, project-only bounded fallback);
+      stdlib/module reachability with initializers kept only for reachable
+      imports/nested importers, `__all__` only for star-import consumers,
+      class-reachable dunders and precise decorated-method roots; deterministic
+      `.hydro/graphs/size.json` (per module/reason code bytes, IR estimate then
+      ELF symbol measurement); `AotOptions::cold_functions` using Cranelift
+      `speed_and_size` via a separate ISA; function-section/gc-sections/strip
+      link contract; committed stdlib-heavy fixture `tests/prune_stdlib_project/`.
+      Real measurements: `preflight_hs` 48,595,248 -> 37,303,976 bytes raw
+      (-23.2 %) and 34,174,040 bytes with `-Wl,--gc-sections -s` (-29.7 % vs
+      current unpruned, -30.8 % vs the 49,357,072 B HS5 baseline). Docs:
+      `docs/HYDRO_SEMANTICS.md` HS5/HS5b.
 - [x] HS3: runtime execution graph, source maps, graph tooling and Tea contract.
       Delivered: opt-in `CompileOptions::graph` (compiled out when disabled),
       `.hydro/graphs/execution.ndjson` start/end records with caller/callee
