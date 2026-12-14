@@ -2668,9 +2668,21 @@ fn native_instance_params(obj: i64, method: &str) -> Option<(&'static [&'static 
         return crate::modules::timeit::method_keyword_params(name).map(|params| (params, 0));
     }
     match (*module, *name) {
-        ("ssl", "_ssl_context_wrap_socket") => {
-            Some((&["sock", "server_hostname", "server_side"], 1))
-        }
+        // `SSLContext.wrap_socket` takes the CPython keyword names. The
+        // handshake flags are accepted (Hydro performs the handshake inside
+        // `wrap_socket`, so they describe behaviour that is already done);
+        // rejecting them would break `test.support.asyncore`'s TLS helpers.
+        ("ssl", "_ssl_context_wrap_socket") => Some((
+            &[
+                "sock",
+                "server_hostname",
+                "server_side",
+                "do_handshake_on_connect",
+                "suppress_ragged_eofs",
+                "session",
+            ],
+            1,
+        )),
         ("ssl", "_ssl_context_load_verify_locations") => Some((&["cafile", "capath", "cadata"], 0)),
         ("ssl", "_ssl_context_load_cert_chain") => Some((&["certfile", "keyfile", "password"], 1)),
         ("selectors", "_selector_register") => Some((&["fileobj", "events", "data"], 2)),
@@ -3483,6 +3495,26 @@ pub(crate) fn call_kw(
     // instances), so their keyword calls are bound by the module dispatcher.
     if value::as_random(obj).is_some() {
         return crate::modules::random_method_kw(obj, &method, &args, &keywords.items);
+    }
+    // `socket.makefile(mode="r", buffering=None, *, encoding=None,
+    // errors=None, newline=None)`: the only socket method whose parameters
+    // CPython exposes by name (ftplib and http.client pass `encoding=`).
+    if value::as_socket(obj).is_some() {
+        match method.as_str() {
+            "makefile" => {
+                if let Err(err) = keywords.bind(
+                    "socket",
+                    &method,
+                    &["mode", "buffering", "encoding", "errors", "newline"],
+                    0,
+                    &mut args,
+                ) {
+                    return err;
+                }
+                return crate::modules::socket::method(obj, &method, &args);
+            }
+            _ => return keywords.reject("socket", &method),
+        }
     }
     if value::as_instance(obj).is_some() {
         // Generated user methods carry full parameter metadata and a uniform
@@ -4787,12 +4819,10 @@ pub(crate) extern "C" fn object_getattribute_entry(argv: *const i64) -> i64 {
             value::type_name(args[1])
         ));
     };
-    if value::instance_class_value(args[0]).is_none() {
-        return type_error(format!(
-            "descriptor '__getattribute__' for 'object' objects doesn't apply to a '{}' object",
-            value::type_name(args[0])
-        ));
-    }
+    // CPython's `object.__getattribute__` is the default slot for *every*
+    // object, not only class instances: `object.__getattribute__(f, '__doc__')`
+    // must work for functions, native values and classes too (pydoc relies on
+    // it). The lookup itself reports the usual `AttributeError`.
     let attr = attr.to_string();
     getattr_named(args[0], &attr)
 }
@@ -22576,10 +22606,8 @@ mod tests {
         assert_eq!(message(), "can't apply this __delattr__ to type object");
         crate::exc::clear();
         invoke(object, "__getattribute__", &[int(1), string("x")]);
-        assert_eq!(
-            message(),
-            "descriptor '__getattribute__' for 'object' objects doesn't apply to a 'int' object"
-        );
+        assert_eq!(error_tag(), crate::exc::ATTRIBUTE_ERROR as i64);
+        assert_eq!(message(), "'int' object has no attribute 'x'");
         crate::exc::clear();
         invoke(object, "__setattr__", &[instance, int(3), int(2)]);
         assert_eq!(message(), "attribute name must be string, not 'int'");

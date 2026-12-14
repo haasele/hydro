@@ -183,13 +183,41 @@ fn parse_spec(text: &str) -> Result<Spec, FormatError> {
         while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
             i += 1;
         }
-        let digits: String = chars[precision_start..i].iter().collect();
-        let precision: usize = digits.parse().unwrap_or(usize::MAX);
-        if precision > i32::MAX as usize {
-            // CPython validates the format-spec precision as a C int.
-            return Err(FormatError::value_error("precision too big"));
+        if i == precision_start {
+            // `._f` means "default precision" with the grouping option; a
+            // precision dot not followed by digits or a grouping option is
+            // CPython's "Format specifier missing precision".
+            if !matches!(chars.get(i), Some(',' | '_')) {
+                return Err(FormatError::value_error(
+                    "Format specifier missing precision",
+                ));
+            }
+        } else {
+            let digits: String = chars[precision_start..i].iter().collect();
+            let precision: usize = digits.parse().unwrap_or(usize::MAX);
+            if precision > i32::MAX as usize {
+                // CPython validates the format-spec precision as a C int.
+                return Err(FormatError::value_error("precision too big"));
+            }
+            spec.precision = Some(precision);
         }
-        spec.precision = Some(precision);
+    }
+
+    // The grouping option may appear before or after the precision (CPython
+    // accepts `_.2f` and `.2_f`). Repeating the *same* option is allowed;
+    // mixing `,` and `_` is an error.
+    while let Some(&grouping) = chars.get(i) {
+        let choice = match grouping {
+            ',' => Grouping::Comma,
+            '_' => Grouping::Underscore,
+            _ => break,
+        };
+        if spec.grouping == Grouping::None {
+            spec.grouping = choice;
+        } else if spec.grouping != choice {
+            return Err(FormatError::value_error("Cannot specify both ',' and '_'."));
+        }
+        i += 1;
     }
 
     if i < chars.len() {
@@ -1552,13 +1580,13 @@ fn format_float_value(number: f64, spec: &Spec) -> Result<String, FormatError> {
     // Rust's `f64` formatter panics ("Formatting argument out of range") for
     // precisions above `u16::MAX`. CPython can render them, but no Python code
     // may make Hydro abort: report the overflow the `%` protocol expects.
+    let ty = spec.ty.unwrap_or('\0');
     if spec
         .precision
-        .is_some_and(|precision| precision > u16::MAX as usize)
+        .is_some_and(|precision| precision > u16::MAX as usize && !matches!(ty, 'f' | 'F' | '%'))
     {
         return Err(FormatError::overflow_error("precision too big"));
     }
-    let ty = spec.ty.unwrap_or('\0');
     validate_grouping(spec, ty)?;
     if !matches!(ty, '\0' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%') {
         return Err(unknown_code(ty, "float"));
@@ -1589,11 +1617,8 @@ fn format_float_value(number: f64, spec: &Spec) -> Result<String, FormatError> {
         )
     } else {
         match ty {
-            'f' | 'F' => (format!("{:.*}", precision, magnitude), String::new()),
-            '%' => (
-                format!("{:.*}", precision, magnitude * 100.0),
-                "%".to_string(),
-            ),
+            'f' | 'F' => (fixed_decimal(magnitude, precision), String::new()),
+            '%' => (fixed_decimal(magnitude * 100.0, precision), "%".to_string()),
             'e' | 'E' => (scientific(magnitude, precision, upper), String::new()),
             'g' | 'G' => (
                 general(magnitude, precision, upper, spec.alternate),
@@ -1626,8 +1651,27 @@ fn format_float_value(number: f64, spec: &Spec) -> Result<String, FormatError> {
     pad(&prefix, &body, &suffix, spec, '>', true)
 }
 
+/// Renders `magnitude` in fixed notation with exactly `precision` fractional
+/// digits.
+///
+/// Rust's formatter aborts for precisions above `u16::MAX`, but CPython can
+/// render arbitrary precision (the official `test_format` suite asks for
+/// 123456). A binary `f64` has a finite exact decimal expansion of at most
+/// 1074 fractional digits, so formatting to that many places and appending
+/// zeros yields the same digits while keeping the Rust precision bounded.
+fn fixed_decimal(magnitude: f64, precision: usize) -> String {
+    const EXACT_FRACTION_DIGITS: usize = 1100;
+    if precision <= EXACT_FRACTION_DIGITS {
+        return format!("{:.*}", precision, magnitude);
+    }
+    let mut out = format!("{:.*}", EXACT_FRACTION_DIGITS, magnitude);
+    out.extend(std::iter::repeat_n('0', precision - EXACT_FRACTION_DIGITS));
+    out
+}
+
 /// Scientific notation with CPython's exponent spelling (`e+05`).
 fn scientific(magnitude: f64, precision: usize, upper: bool) -> String {
+    let precision = precision.min(1100);
     let raw = format!("{:.*e}", precision, magnitude);
     let (mantissa, exponent) = raw.split_once('e').unwrap_or((raw.as_str(), "0"));
     let exponent: i32 = exponent.parse().unwrap_or(0);
@@ -1638,7 +1682,7 @@ fn scientific(magnitude: f64, precision: usize, upper: bool) -> String {
 
 /// Python's `g` presentation: significant digits with optional exponent.
 fn general(magnitude: f64, precision: usize, upper: bool, alternate: bool) -> String {
-    let precision = precision.max(1);
+    let precision = precision.clamp(1, 1100);
     let raw = format!("{:.*e}", precision - 1, magnitude);
     let (mantissa, exponent) = raw.split_once('e').unwrap_or((raw.as_str(), "0"));
     let exponent: i32 = exponent.parse().unwrap_or(0);
@@ -1934,9 +1978,9 @@ fn percent_piece(
                 }
             } else {
                 match ty {
-                    'f' | 'F' => format!("{:.*}", precision, magnitude),
+                    'f' | 'F' => fixed_decimal(magnitude, precision),
                     'e' | 'E' => scientific(magnitude, precision, upper),
-                    _ => general(magnitude, precision, upper, false),
+                    _ => general(magnitude, precision, upper, flags.contains('#')),
                 }
             };
             Ok(Piece {

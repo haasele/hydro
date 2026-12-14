@@ -191,6 +191,48 @@ pub(crate) enum SocketKind {
     Busy,
 }
 
+/// Owned descriptor of a socket that has not been bound/connected yet.
+///
+/// CPython opens the kernel descriptor in `socket.socket()`, so `fileno()` is
+/// usable before `bind`/`connect` (the `select`-based helpers in
+/// `test.support.asyncore` cache it in their socket map). Hydro keeps the
+/// eagerly opened descriptor here and adopts it when the object transitions
+/// to a listener, stream or datagram socket.
+#[cfg(unix)]
+type RawSocket = Option<std::os::fd::OwnedFd>;
+#[cfg(not(unix))]
+type RawSocket = ();
+
+#[cfg(unix)]
+fn no_raw_socket() -> RawSocket {
+    None
+}
+#[cfg(not(unix))]
+fn no_raw_socket() -> RawSocket {}
+
+/// Opens the kernel socket for a freshly constructed `socket` object.
+#[cfg(unix)]
+fn open_raw_socket(family: i64, sock_type: i64) -> io::Result<RawSocket> {
+    use std::os::fd::FromRawFd;
+    let domain = if family == AF_INET6 {
+        libc::AF_INET6
+    } else {
+        libc::AF_INET
+    };
+    let kind = if sock_type == SOCK_DGRAM {
+        libc::SOCK_DGRAM
+    } else {
+        libc::SOCK_STREAM
+    };
+    // SAFETY: `socket` returns an owned descriptor or -1; on success the
+    // descriptor is adopted by `OwnedFd`, which closes it on drop.
+    let fd = unsafe { libc::socket(domain, kind | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
+}
+
 /// Mutex-protected payload of a `socket` object.
 pub(crate) struct SocketInner {
     kind: SocketKind,
@@ -200,6 +242,8 @@ pub(crate) struct SocketInner {
     closed: bool,
     /// Values recorded by `setsockopt`, returned by `getsockopt`.
     options: Vec<((i32, i32), i64)>,
+    /// Descriptor opened at construction, before `bind`/`connect` adopts it.
+    raw: RawSocket,
 }
 
 /// Heap payload of a `socket` object.
@@ -329,6 +373,7 @@ impl SocketState {
                 timeout,
                 closed: false,
                 options: Vec::new(),
+                raw: no_raw_socket(),
             }),
         }
     }
@@ -343,6 +388,7 @@ impl SocketState {
                 timeout,
                 closed: false,
                 options: Vec::new(),
+                raw: no_raw_socket(),
             }),
         }
     }
@@ -357,6 +403,7 @@ impl SocketState {
                 timeout,
                 closed: false,
                 options: Vec::new(),
+                raw: no_raw_socket(),
             }),
         }
     }
@@ -411,11 +458,31 @@ impl SocketInner {
             }
             SocketKind::Datagram(Some(udp)) => Some(raw_fd_udp(udp)),
             SocketKind::Tls(Some(tls)) => Some(raw_fd_stream(&tls.tcp)),
-            SocketKind::Unbound
-            | SocketKind::Datagram(None)
-            | SocketKind::Tls(None)
-            | SocketKind::Busy => None,
+            SocketKind::Unbound | SocketKind::Datagram(None) => self.raw_fd(),
+            SocketKind::Tls(None) | SocketKind::Busy => None,
         }
+    }
+
+    /// Descriptor of the eagerly opened, not-yet-bound socket.
+    #[cfg(unix)]
+    fn raw_fd(&self) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        self.raw.as_ref().map(|fd| fd.as_raw_fd())
+    }
+
+    #[cfg(not(unix))]
+    fn raw_fd(&self) -> Option<i32> {
+        // The non-Unix build has no descriptor to expose; referencing the
+        // field keeps it part of the payload layout.
+        let _ = &self.raw;
+        None
+    }
+
+    /// Moves the eagerly opened descriptor out for `bind`/`connect`.
+    #[cfg(unix)]
+    fn take_raw_fd(&mut self) -> Option<i32> {
+        use std::os::fd::IntoRawFd;
+        self.raw.take().map(|fd| fd.into_raw_fd())
     }
 
     fn nonblocking(&self) -> bool {
@@ -1115,6 +1182,70 @@ fn connect_stream(
     }
 }
 
+/// Connects the descriptor opened by `socket.socket()` to `addr`.
+///
+/// Adopting the existing descriptor keeps `fileno()` stable across `connect`
+/// (CPython never replaces the socket's descriptor) and preserves the timeout
+/// semantics of [`connect_stream`].
+#[cfg(unix)]
+fn connect_with_descriptor(
+    raw: i32,
+    addr: SocketAddr,
+    timeout: Option<Duration>,
+) -> io::Result<NonblockingConnect> {
+    use std::os::unix::io::FromRawFd;
+    // SAFETY: `raw` is an owned stream descriptor transferred by the caller.
+    let stream = unsafe { TcpStream::from_raw_fd(raw) };
+    let (storage, length) = raw_sockaddr(addr);
+    // SAFETY: `storage` holds an initialized sockaddr of `length` bytes.
+    let connect = || unsafe {
+        libc::connect(
+            raw,
+            &storage as *const _ as *const libc::sockaddr,
+            length,
+        )
+    };
+    match timeout {
+        None => {
+            heap::blocking_enter();
+            let result = connect();
+            heap::blocking_leave();
+            if result == 0 {
+                Ok(NonblockingConnect::Connected(stream))
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+        Some(limit) if limit.is_zero() => {
+            stream.set_nonblocking(true)?;
+            if connect() == 0 {
+                Ok(NonblockingConnect::Connected(stream))
+            } else {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EINPROGRESS) {
+                    Ok(NonblockingConnect::Pending(stream))
+                } else {
+                    Err(error)
+                }
+            }
+        }
+        Some(limit) => {
+            stream.set_nonblocking(true)?;
+            if connect() != 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINPROGRESS) {
+                    return Err(error);
+                }
+                wait_connected(raw, limit)?;
+            }
+            // Match `TcpStream::connect_timeout` (the fallback path), which
+            // leaves the stream blocking after the poll completes.
+            stream.set_nonblocking(false)?;
+            Ok(NonblockingConnect::Connected(stream))
+        }
+    }
+}
+
 /// Creates a socket, binds it to `source`, then connects to `addr`, preserving
 /// the timeout semantics of [`connect_stream`] (`None` blocks, zero parks the
 /// connection in the returned [`NonblockingConnect::Pending`], a finite limit
@@ -1353,11 +1484,23 @@ fn construct_kind(family: i64, sock_type: i64, proto: i64, timeout: Option<Durat
     if proto != 0 && proto != expected {
         return os_error("[Errno 93] Protocol not supported");
     }
-    if base_type == SOCK_DGRAM {
-        allocate_socket(SocketState::datagram(None, family, timeout))
+    let state = if base_type == SOCK_DGRAM {
+        SocketState::datagram(None, family, timeout)
     } else {
-        allocate_socket(SocketState::unbound(family, SOCK_STREAM, timeout))
+        SocketState::unbound(family, SOCK_STREAM, timeout)
+    };
+    // CPython opens the descriptor in `socket.socket()`. Doing the same keeps
+    // `fileno()`/`select()` valid before `bind`/`connect`; the object adopts
+    // this descriptor when it transitions below.
+    #[cfg(unix)]
+    {
+        let raw = match open_raw_socket(family, base_type) {
+            Ok(raw) => raw,
+            Err(error) => return io_error(error),
+        };
+        state.lock().raw = raw;
     }
+    allocate_socket(state)
 }
 
 fn construct(args: &[i64]) -> i64 {
@@ -1754,6 +1897,7 @@ fn create_listener(addr: SocketAddr, options: ServerOptions, backlog: libc::c_in
         timeout: None,
         closed: false,
         options: stored,
+        raw: no_raw_socket(),
     }))
 }
 
@@ -1780,6 +1924,7 @@ fn create_listener(addr: SocketAddr, options: ServerOptions, backlog: libc::c_in
         timeout: None,
         closed: false,
         options: stored,
+        raw: no_raw_socket(),
     }))
 }
 
@@ -2855,6 +3000,7 @@ pub(crate) fn method_name(name: &str) -> bool {
             | "detach"
             | "makefile"
             | "dup"
+            | "do_handshake"
             | "unwrap"
             | "getpeercert"
             | "version"
@@ -2962,6 +3108,9 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
             let mut inner = state.lock();
             inner.closed = true;
             inner.kind = SocketKind::Unbound;
+            // Close the eagerly opened descriptor immediately instead of
+            // leaving it for the object's Drop.
+            inner.raw = no_raw_socket();
             NONE
         }
         "shutdown" => {
@@ -3128,6 +3277,37 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
             }
             duplicate(state)
         }
+        // Drives a deferred handshake (`wrap_socket(...,
+        // do_handshake_on_connect=False)`). The asyncore TLS helper calls it
+        // from its non-blocking readiness loop until rustls stops handshaking.
+        "do_handshake" => {
+            if let Some(err) = arity(name, args, 0, 0) {
+                return err;
+            }
+            let (mut tls, timeout) = {
+                let mut inner = state.lock();
+                if inner.closed {
+                    return descriptor_error();
+                }
+                let timeout = inner.timeout;
+                match std::mem::replace(&mut inner.kind, SocketKind::Busy) {
+                    SocketKind::Tls(Some(tls)) => (tls, timeout),
+                    other => {
+                        inner.kind = other;
+                        return ssl_error("do_handshake() requires a TLS socket");
+                    }
+                }
+            };
+            let result = parked(timeout, || tls.handshake());
+            let mut inner = state.lock();
+            if !inner.closed {
+                inner.kind = SocketKind::Tls(Some(tls));
+            }
+            match result {
+                Ok(()) => NONE,
+                Err(error) => map_net_error(error, timeout),
+            }
+        }
         "unwrap" => {
             if let Some(err) = arity(name, args, 0, 0) {
                 return err;
@@ -3175,6 +3355,7 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
             let mut inner = state.lock();
             inner.closed = true;
             inner.kind = SocketKind::Unbound;
+            inner.raw = no_raw_socket();
             NONE
         }
         _ => exc::raise_with_message(
@@ -3218,6 +3399,7 @@ pub(crate) fn attribute(obj: i64, name: &str) -> Option<i64> {
         "detach",
         "makefile",
         "dup",
+        "do_handshake",
         "unwrap",
         "getpeercert",
         "version",
@@ -4369,38 +4551,107 @@ fn bind(state: &SocketState, address: i64) -> i64 {
         return invalid_argument_error();
     }
     match sock_type {
-        SOCK_STREAM => match TcpListener::bind(addr) {
-            Ok(listener) => {
-                let rebuild = {
-                    let fd = raw_fd_listener(&listener);
-                    apply_stored_options(fd, &options).err()
+        SOCK_STREAM => {
+            // Adopt the descriptor opened by `socket.socket()` so the fd seen
+            // by `fileno()` before `bind()` stays the one used by the
+            // listener (CPython never changes it under the caller).
+            #[cfg(unix)]
+            if let Some(fd) = inner.raw_fd() {
+                use std::os::unix::io::{FromRawFd, IntoRawFd};
+                let (storage, length) = raw_sockaddr(addr);
+                // SAFETY: `storage` holds an initialized sockaddr of `length`
+                // bytes and `fd` is the live descriptor owned by `inner`.
+                let bound = unsafe {
+                    libc::bind(fd, &storage as *const _ as *const libc::sockaddr, length)
                 };
-                if let Some(error) = rebuild {
+                if bound != 0 {
+                    drop(inner);
+                    return io_error(io::Error::last_os_error());
+                }
+                // `TcpListener::bind` used to listen implicitly; keep that
+                // observable behaviour for callers that accept immediately.
+                // SAFETY: `fd` is a live stream descriptor.
+                if unsafe { libc::listen(fd, 128) } != 0 {
+                    drop(inner);
+                    return io_error(io::Error::last_os_error());
+                }
+                if let Some(raw) = inner.raw.take() {
+                    // Ownership moves from `raw` into `TcpListener` below.
+                    let _ = raw.into_raw_fd();
+                }
+                // SAFETY: `fd` is an owned stream descriptor bound and
+                // listening; ownership is transferred here.
+                let listener = unsafe { TcpListener::from_raw_fd(fd) };
+                if let Err(error) = apply_stored_options(fd, &options) {
+                    drop(listener);
                     drop(inner);
                     return io_error(error);
                 }
                 inner.kind = SocketKind::Listener(listener);
-                NONE
+                return NONE;
             }
-            Err(error) => {
-                drop(inner);
-                io_error(error)
+            match TcpListener::bind(addr) {
+                Ok(listener) => {
+                    let rebuild = {
+                        let fd = raw_fd_listener(&listener);
+                        apply_stored_options(fd, &options).err()
+                    };
+                    if let Some(error) = rebuild {
+                        drop(inner);
+                        return io_error(error);
+                    }
+                    inner.kind = SocketKind::Listener(listener);
+                    NONE
+                }
+                Err(error) => {
+                    drop(inner);
+                    io_error(error)
+                }
             }
-        },
-        _ => match UdpSocket::bind(addr) {
-            Ok(udp) => {
-                if let Err(error) = apply_stored_options(raw_fd_udp(&udp), &options) {
+        }
+        _ => {
+            #[cfg(unix)]
+            if let Some(fd) = inner.raw_fd() {
+                use std::os::unix::io::{FromRawFd, IntoRawFd};
+                let (storage, length) = raw_sockaddr(addr);
+                // SAFETY: `storage` holds an initialized sockaddr of `length`
+                // bytes and `fd` is the live descriptor owned by `inner`.
+                let bound = unsafe {
+                    libc::bind(fd, &storage as *const _ as *const libc::sockaddr, length)
+                };
+                if bound != 0 {
+                    drop(inner);
+                    return io_error(io::Error::last_os_error());
+                }
+                if let Some(raw) = inner.raw.take() {
+                    let _ = raw.into_raw_fd();
+                }
+                // SAFETY: `fd` is an owned datagram descriptor bound above;
+                // ownership is transferred here.
+                let udp = unsafe { UdpSocket::from_raw_fd(fd) };
+                if let Err(error) = apply_stored_options(fd, &options) {
+                    drop(udp);
                     drop(inner);
                     return io_error(error);
                 }
                 inner.kind = SocketKind::Datagram(Some(udp));
-                NONE
+                return NONE;
             }
-            Err(error) => {
-                drop(inner);
-                io_error(error)
+            match UdpSocket::bind(addr) {
+                Ok(udp) => {
+                    if let Err(error) = apply_stored_options(raw_fd_udp(&udp), &options) {
+                        drop(inner);
+                        return io_error(error);
+                    }
+                    inner.kind = SocketKind::Datagram(Some(udp));
+                    NONE
+                }
+                Err(error) => {
+                    drop(inner);
+                    io_error(error)
+                }
             }
-        },
+        }
     }
 }
 
@@ -4413,6 +4664,25 @@ fn ensure_datagram_bound(inner: &mut SocketInner) -> io::Result<()> {
         } else {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         };
+        #[cfg(unix)]
+        if let Some(fd) = inner.raw_fd() {
+            use std::os::unix::io::{FromRawFd, IntoRawFd};
+            let (storage, length) = raw_sockaddr(addr);
+            // SAFETY: `storage` is an initialized wildcard sockaddr and `fd`
+            // is the live descriptor owned by `inner`.
+            if unsafe { libc::bind(fd, &storage as *const _ as *const libc::sockaddr, length) }
+                != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(raw) = inner.raw.take() {
+                let _ = raw.into_raw_fd();
+            }
+            // SAFETY: `fd` is an owned datagram descriptor bound above.
+            let udp = unsafe { UdpSocket::from_raw_fd(fd) };
+            inner.kind = SocketKind::Datagram(Some(udp));
+            return Ok(());
+        }
         let udp = UdpSocket::bind(addr)?;
         inner.kind = SocketKind::Datagram(Some(udp));
     }
@@ -4571,10 +4841,22 @@ fn connect(state: &SocketState, address: Address) -> i64 {
     // `getaddrinfo` failure) rather than the plain `OSError` a failed
     // `connect(2)` would produce. A literal address resolves without a lookup,
     // so the common case only repeats a cheap parse.
-    if let Err(error) = resolve(&address.host, address.port, family) {
-        return resolver_error(error);
-    }
-    match connect_stream(&address.host, address.port, family, timeout) {
+    let addrs = match resolve(&address.host, address.port, family) {
+        Ok(addrs) => addrs,
+        Err(error) => return resolver_error(error),
+    };
+    let addr = scope_address(addrs[0], address.scope_id);
+    #[cfg(unix)]
+    let outcome = match state.lock().take_raw_fd() {
+        Some(fd) => connect_with_descriptor(fd, addr, timeout),
+        None => connect_stream(&address.host, address.port, family, timeout),
+    };
+    #[cfg(not(unix))]
+    let outcome = {
+        let _ = addr;
+        connect_stream(&address.host, address.port, family, timeout)
+    };
+    match outcome {
         Ok(NonblockingConnect::Connected(stream)) => {
             let mut inner = state.lock();
             if inner.closed {
@@ -4681,7 +4963,21 @@ fn connect_ex(state: &SocketState, address: Address) -> i64 {
         }
         _ => {}
     }
-    match connect_stream(&address.host, address.port, family, timeout) {
+    #[cfg(unix)]
+    let outcome = match state.lock().take_raw_fd() {
+        Some(fd) => {
+            let addrs = match resolve(&address.host, address.port, family) {
+                Ok(addrs) => addrs,
+                Err(error) => return encode_int(errno_of(&error)),
+            };
+            let addr = scope_address(addrs[0], address.scope_id);
+            connect_with_descriptor(fd, addr, timeout)
+        }
+        None => connect_stream(&address.host, address.port, family, timeout),
+    };
+    #[cfg(not(unix))]
+    let outcome = connect_stream(&address.host, address.port, family, timeout);
+    match outcome {
         Ok(NonblockingConnect::Connected(stream)) => {
             let mut inner = state.lock();
             if inner.closed {
@@ -5299,6 +5595,11 @@ fn recv_from(state: &SocketState, args: &[i64]) -> i64 {
 }
 
 fn shutdown(state: &SocketState, how: i64) -> i64 {
+    // `how` is a tagged Python integer, not a raw immediate; decode it before
+    // matching the SHUT_* constants.
+    let Some(how) = value::as_integer(how) else {
+        return type_error("how must be an integer");
+    };
     let mode = match how {
         SHUT_RD => std::net::Shutdown::Read,
         SHUT_WR => std::net::Shutdown::Write,
@@ -5437,7 +5738,17 @@ fn detach(state: &SocketState) -> i64 {
         }
         #[cfg(not(unix))]
         SocketKind::Datagram(Some(_)) => -1,
-        SocketKind::Datagram(None) => -1,
+        // An unbound socket detaches the descriptor opened at construction.
+        SocketKind::Datagram(None) | SocketKind::Unbound => {
+            #[cfg(unix)]
+            {
+                inner.take_raw_fd().unwrap_or(-1)
+            }
+            #[cfg(not(unix))]
+            {
+                -1
+            }
+        }
         SocketKind::Tls(Some(tls)) => {
             #[cfg(unix)]
             {
@@ -5455,7 +5766,6 @@ fn detach(state: &SocketState) -> i64 {
             inner.kind = other;
             return blocking_error();
         }
-        SocketKind::Unbound => -1,
     };
     inner.closed = true;
     if fd < 0 {
@@ -5465,7 +5775,7 @@ fn detach(state: &SocketState) -> i64 {
 }
 
 fn duplicate(state: &SocketState) -> i64 {
-    let (kind, family, sock_type, timeout, options) = {
+    let snapshot = {
         let inner = state.lock();
         if inner.closed {
             return descriptor_error();
@@ -5494,14 +5804,32 @@ fn duplicate(state: &SocketState) -> i64 {
             }
             SocketKind::Busy => return blocking_error(),
         };
+        // An unbound socket duplicates its eagerly opened descriptor; the
+        // bound/connected kinds already cloned their own descriptor above.
+        #[cfg(unix)]
+        let raw = if matches!(&inner.kind, SocketKind::Unbound | SocketKind::Datagram(None)) {
+            match &inner.raw {
+                Some(fd) => match fd.try_clone() {
+                    Ok(copy) => Some(copy),
+                    Err(error) => return io_error(error),
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let raw = ();
         (
             kind,
             inner.family,
             inner.sock_type,
             inner.timeout,
             inner.options.clone(),
+            raw,
         )
     };
+    let (kind, family, sock_type, timeout, options, raw) = snapshot;
     let copy = SocketInner {
         kind,
         family,
@@ -5509,6 +5837,7 @@ fn duplicate(state: &SocketState) -> i64 {
         timeout,
         closed: false,
         options,
+        raw,
     };
     allocate_socket(SocketState::from_inner(copy))
 }
@@ -6640,7 +6969,13 @@ fn peer_host(state: &SocketState) -> Option<String> {
 }
 
 /// Wraps `sock` in a client TLS session, performing the handshake now.
-fn wrap_tls(context: i64, sock: i64, server_hostname: i64, server_side: bool) -> i64 {
+fn wrap_tls(
+    context: i64,
+    sock: i64,
+    server_hostname: i64,
+    server_side: bool,
+    do_handshake: bool,
+) -> i64 {
     let Some(state) = value::as_socket(sock) else {
         return type_error("wrap_socket() argument 1 must be a socket");
     };
@@ -6740,6 +7075,17 @@ fn wrap_tls(context: i64, sock: i64, server_hostname: i64, server_side: bool) ->
         conn: connection,
         tcp,
     });
+    if !do_handshake {
+        // `do_handshake_on_connect=False`: keep the rustls session in its
+        // handshaking state and let the caller drive `do_handshake()` (the
+        // asyncore TLS helper does this from its non-blocking readiness loop).
+        let mut inner = state.lock();
+        if inner.closed {
+            return descriptor_error();
+        }
+        inner.kind = SocketKind::Tls(Some(tls));
+        return sock;
+    }
     let handshake = parked(timeout, || tls.handshake());
     match handshake {
         Ok(()) => {
@@ -7394,7 +7740,8 @@ pub(crate) fn ssl_call(function: &str, args: &[i64]) -> i64 {
         "_ssl_context_wrap_socket" => {
             let hostname = args.get(2).copied().unwrap_or(NONE);
             let server_side = args.get(3).copied().map(value::truthy).unwrap_or(false);
-            wrap_tls(args[0], args[1], hostname, server_side)
+            let do_handshake = args.get(4).copied().map(value::truthy).unwrap_or(true);
+            wrap_tls(args[0], args[1], hostname, server_side, do_handshake)
         }
         "_ssl_context_load_verify_locations" => context_load_verify_locations(args),
         "_ssl_context_load_cert_chain" => context_load_cert_chain(args),

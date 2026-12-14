@@ -1909,6 +1909,12 @@ fn metaclass_subscript(class: i64, index: i64) -> Option<i64> {
 /// `object[index] = value` for lists, dicts, bytearrays and writable views.
 /// Always returns `None`; errors are reported through the pending exception.
 pub(crate) fn subscript_set(obj: i64, index: i64, new_value: i64) -> i64 {
+    // A real `slice` object on a builtin mutable sequence is a slice
+    // assignment (`xs[i:j] = values`); user classes receive the slice object
+    // through their own `__setitem__` (handled inside [`slice_set`]).
+    if let Some((start, stop, step)) = crate::builtins::slice_bounds(index) {
+        return slice_set(obj, start, stop, step, new_value);
+    }
     // Fast path for the hot `list[int] = value` shape: an immediate integer
     // index needs no `__index__` resolution, so it can go straight to the list
     // store without the bytearray/view/dict chain below.

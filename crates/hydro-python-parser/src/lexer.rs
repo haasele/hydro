@@ -1533,6 +1533,15 @@ where
                     Some('\n' | '\r') => {
                         self.next_char();
                     }
+                    // A backslash at the very end of the input is an
+                    // incomplete line continuation, which CPython reports as
+                    // an unexpected EOF rather than a stray character.
+                    None => {
+                        return Err(LexicalError {
+                            error: LexicalErrorType::Eof,
+                            location: self.get_pos(),
+                        });
+                    }
                     _ => {
                         return Err(LexicalError {
                             error: LexicalErrorType::LineContinuationError,
