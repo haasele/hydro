@@ -2651,7 +2651,13 @@ static GC_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 struct ScopedRoots {
     active: bool,
     roots: Vec<i64>,
+    /// Ring of the most recently created native objects ([`note_recent`]).
+    recent: [i64; RECENT_ROOTS],
+    recent_next: usize,
 }
+
+/// Size of the per-thread ring of recently created native objects.
+const RECENT_ROOTS: usize = 128;
 
 thread_local! {
     /// Registration of the calling thread; `None` outside the runtime (and in
@@ -2666,6 +2672,8 @@ thread_local! {
         RefCell::new(ScopedRoots {
             active: false,
             roots: Vec::new(),
+            recent: [1; RECENT_ROOTS],
+            recent_next: 0,
         })
     };
     /// Additional root ranges of the outermost fiber resume on this thread:
@@ -2759,6 +2767,7 @@ fn publish_scoped_roots(gc: &ThreadGc) {
         published.clear();
         if state.active {
             published.extend_from_slice(&state.roots);
+            published.extend_from_slice(&state.recent);
         }
     });
 }
@@ -2976,6 +2985,25 @@ pub(crate) fn root_values(values: &[i64]) -> usize {
         state.roots.extend_from_slice(values);
         start
     })
+}
+
+/// Remembers `value` as one of the calling thread's most recently created
+/// native objects.
+///
+/// Native class builders create dozens of functions in a loop and collect them
+/// into a Rust `Vec` (invisible to the conservative scan) before the class
+/// exists; a collection between two allocations would free the earlier ones.
+/// The last [`RECENT_ROOTS`] objects stay rooted, which covers every such
+/// builder without a marker per site. A no-op outside the runtime.
+pub(crate) fn note_recent(value: i64) {
+    SCOPED_ROOTS.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.active {
+            let slot = state.recent_next;
+            state.recent[slot] = value;
+            state.recent_next = (slot + 1) % RECENT_ROOTS;
+        }
+    });
 }
 
 /// Pushes a single `value` onto the calling thread's scoped out-of-stack
@@ -3712,6 +3740,8 @@ pub(crate) fn reset() {
         let mut state = state.borrow_mut();
         state.active = false;
         state.roots.clear();
+        state.recent = [1; RECENT_ROOTS];
+        state.recent_next = 0;
     });
     // The previous run's shadow frames and their publication are stale: the
     // slots they describe may already be gone from this thread's stack.
@@ -3835,7 +3865,9 @@ fn snapshot_roots(registry: &HashMap<i64, Arc<ThreadGc>>) -> Option<Vec<RootSnap
             SCOPED_ROOTS.with(|state| {
                 let state = state.borrow();
                 if state.active {
-                    state.roots.clone()
+                    let mut roots = state.roots.clone();
+                    roots.extend_from_slice(&state.recent);
+                    roots
                 } else {
                     Vec::new()
                 }
@@ -4508,6 +4540,8 @@ fn register_current_thread(id: i64, roots: Vec<i64>) {
         let mut state = state.borrow_mut();
         state.active = true;
         state.roots.clear();
+        state.recent = [1; RECENT_ROOTS];
+        state.recent_next = 0;
     });
     let mut registry = lock_thread_registry();
     registry.insert(id, gc);
@@ -4566,6 +4600,8 @@ pub(crate) fn leave_thread() {
         let mut state = state.borrow_mut();
         state.active = false;
         state.roots.clear();
+        state.recent = [1; RECENT_ROOTS];
+        state.recent_next = 0;
     });
     // The private heap dies with the thread: its queued finalizers can never
     // run now, and their records must not block finalization of a future
@@ -4613,6 +4649,8 @@ pub(crate) fn after_fork_child() {
         let mut state = state.borrow_mut();
         state.active = false;
         state.roots.clear();
+        state.recent = [1; RECENT_ROOTS];
+        state.recent_next = 0;
     });
     {
         let mut registry = lock_thread_registry();
@@ -4754,7 +4792,7 @@ fn collect_state(heap: &mut HeapState, extra_root: Option<i64>) -> usize {
             SCOPED_ROOTS.with(|state| {
                 let state = state.borrow();
                 if state.active {
-                    for &root in state.roots.iter() {
+                    for &root in state.roots.iter().chain(state.recent.iter()) {
                         mark_word(root as usize, addresses);
                     }
                 }
@@ -5539,7 +5577,17 @@ fn scan_fiber_root_ranges(
         // dropped. The world is stopped, so the state flags cannot change;
         // local mode is single-threaded.
         let live = unsafe { crate::fiber::range_is_live(fiber, range.kind) };
-        if !live || range.high <= range.low {
+        // A fiber that resumed another fiber from a native frame (`tuple(gen)`
+        // inside a coroutine) stays `running`, but its stack is not the one the
+        // collector runs on: the iterator and the partial result held by that
+        // native frame live there, and only this scan can see them. The
+        // saved stack pointer of a running fiber is stale, so the whole range
+        // is scanned (a superset of the live part).
+        let chain_member = !live
+            && range.kind == crate::fiber::FiberRootKind::Stack
+            && unsafe { crate::fiber::FiberState::is_running(fiber) }
+            && !(range.low < sp && sp < range.high);
+        if (!live && !chain_member) || range.high <= range.low {
             continue;
         }
         if let Some(owner) = only_owner {
@@ -5555,7 +5603,11 @@ fn scan_fiber_root_ranges(
             // must not retain objects (and scanning them would dominate every
             // collection that has many suspended generators).
             // SAFETY: as above.
-            let live_low = unsafe { crate::fiber::FiberState::live_stack_pointer(fiber) };
+            let live_low = if chain_member {
+                0
+            } else {
+                unsafe { crate::fiber::FiberState::live_stack_pointer(fiber) }
+            };
             if live_low > low && live_low < range.high {
                 low = live_low;
             }

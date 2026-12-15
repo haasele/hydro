@@ -749,6 +749,18 @@ impl FiberState {
         unsafe { (*fiber).drive_token.load(Ordering::Relaxed) }
     }
 
+    /// Whether the fiber is on the resume chain right now: it executes, or it
+    /// resumed another fiber from one of its native frames.
+    ///
+    /// # Safety
+    ///
+    /// `fiber` must point at a live fiber whose owning thread is parked (or at
+    /// a fiber owned by the calling thread).
+    pub(crate) unsafe fn is_running(fiber: *const FiberState) -> bool {
+        // SAFETY: caller contract.
+        unsafe { (*fiber).running }
+    }
+
     /// Bottom of the live stack of a suspended fiber (0 before the first
     /// yield).
     ///

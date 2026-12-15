@@ -4376,13 +4376,13 @@ impl std::hash::Hasher for NameHasher {
     fn write(&mut self, bytes: &[u8]) {
         const K: u64 = 0x517c_c1b7_2722_0a95;
         let mut hash = self.0;
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            let word = u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]));
-            hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
+        let mut rest = bytes;
+        while let Some((head, remainder)) = rest.split_first_chunk::<8>() {
+            hash = (hash.rotate_left(5) ^ u64::from_le_bytes(*head)).wrapping_mul(K);
+            rest = remainder;
         }
         let mut tail = 0u64;
-        for (shift, &byte) in chunks.remainder().iter().enumerate() {
+        for (shift, &byte) in rest.iter().enumerate() {
             tail |= u64::from(byte) << (shift * 8);
         }
         self.0 = (hash.rotate_left(5) ^ tail).wrapping_mul(K);
@@ -12205,7 +12205,7 @@ fn allocate_class(
     for (position, (name, _)) in attrs.iter().enumerate() {
         attr_positions.entry(name.clone()).or_insert(position);
     }
-    alloc(
+    let class = alloc(
         KIND_CLASS,
         ObjData::Class(ClassState {
             name,
@@ -12224,7 +12224,11 @@ fn allocate_class(
             slots,
             has_dict,
         }),
-    )
+    );
+    // Native class builders keep the fresh class in Rust locals while they
+    // allocate its members; see `heap::note_recent`.
+    crate::heap::note_recent(class);
+    class
 }
 
 /// ABI body of `hydro_class_new_multi`.
@@ -12938,6 +12942,12 @@ pub(crate) fn closure_new_with_flags(
 /// attribute resolution uses [`native_function_cached`] instead so repeated
 /// reads observe CPython's singleton module functions.
 pub(crate) fn native_function_new(module: &'static str, name: &'static str, arity: usize) -> i64 {
+    let function = native_function_alloc(module, name, arity);
+    crate::heap::note_recent(function);
+    function
+}
+
+fn native_function_alloc(module: &'static str, name: &'static str, arity: usize) -> i64 {
     alloc(
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {

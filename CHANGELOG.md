@@ -48,6 +48,23 @@ worst offenders were 10–1000× slower.
   longer wipe their 1 MiB stack (fiber stacks are anonymous mappings, which
   start zeroed); the local-heap sweep keeps allocation headroom.
 
+### Fixed — heap corruption under asyncio (found by pybench)
+
+- A fiber that resumed another fiber from a native frame (`tuple(genexpr)`
+  inside a coroutine, `gather(*genexpr)`) stayed `running`, so the collector
+  skipped its stack; the iterator and partial result held by that native frame
+  were freed and reused (`double free or corruption`, `'str' object is not an
+  iterator`, `descriptor 'append' ... doesn't apply to a 'str' object`). Such
+  chain members are now scanned conservatively.
+- Native class builders (`random.SystemRandom`/`Random` proxy, `Counter`, ...)
+  collected freshly created functions in a Rust `Vec` before the class existed;
+  a collection in that window freed them (`import secrets` failed under
+  `HYDRO_GC_STRESS=1`). The last 128 native functions/classes created on a
+  thread now stay rooted; the random proxy roots each function as it is built.
+- pybench async group now runs to completion (gather 10k, Lock, Timer,
+  `sleep(0)`, Queue, Event, async generator, `run_in_executor`); the process
+  pool tests still stop at `SemLock() takes no arguments`.
+
 ### Official tests — round 16 (C34/C34b)
 
 - Runtime and stdlib compatibility fixes: lazy keyword-accepting `enumerate`

@@ -1982,6 +1982,10 @@ const RANDOM_METHODS: &[&str] = &[
 ];
 
 fn random_proxy(class_name: &str, key: &str) -> i64 {
+    // Each native function is rooted the moment it exists: the `Vec` below
+    // lives in Rust heap memory the conservative scan cannot see, so a
+    // collection between two allocations would free the earlier ones.
+    let method_roots = heap::root_values(&[]);
     let methods: Vec<(String, i64)> = RANDOM_METHODS
         .iter()
         .map(|&name| {
@@ -2043,14 +2047,11 @@ fn random_proxy(class_name: &str, key: &str) -> i64 {
                 ("SystemRandom", "_randbelow") => "SystemRandom._randbelow",
                 _ => "random.unknown",
             };
-            (
-                name.to_string(),
-                value::native_function_new("random", qualified, usize::MAX),
-            )
+            let function = value::native_function_new("random", qualified, usize::MAX);
+            heap::push_scoped_root(function);
+            (name.to_string(), function)
         })
         .collect();
-    let method_values: Vec<i64> = methods.iter().map(|(_, function)| *function).collect();
-    let method_roots = heap::root_values(&method_values);
     let class = value::class_new(class_name.to_string(), NONE, methods);
     let class_roots = heap::root_values(std::slice::from_ref(&class));
     let proxy = value::instance_new(class);
