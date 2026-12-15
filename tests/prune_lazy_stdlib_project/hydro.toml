@@ -1,0 +1,9 @@
+[project]
+name = "prune_lazy_stdlib_project"
+semantics = "hydro"
+
+[types]
+mode = "none"
+
+[app]
+entry = "executors.main"

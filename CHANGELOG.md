@@ -8,6 +8,37 @@ initial state of the first runnable core.
 
 ## [Unreleased]
 
+### Hydro Semantics — HS5c (import-preserving pruning)
+
+- Fixed HS5b pruning dropping definitions that `from <module> import <name>`
+  bindings in another reachable or lazily source-loaded module still need.
+  Root cause: reachability walked only compiled-IR uses, so imports that emit
+  no IR edge (module-level static imports, optional `try`/`except ImportError`
+  imports, unused or function-local imports, and imports in lazily loaded
+  stdlib modules such as `email._policybase`) never referenced their target
+  definition. The pruning pass now scans every loaded unit's AST plus the
+  lazily source-importable module closure (nested/deferred project and stdlib
+  imports) for all import forms — aliases, relative imports, imports inside
+  functions/classes/`try`, and star imports with `__all__` — marks the target
+  module's initializer needed, and roots the imported functions/classes (plus
+  `__all__` star definitions).
+- Added fixtures `tests/prune_import_project/` (a second project module
+  imports a private helper through an aliased `try`/`except ImportError`
+  binding the entry never calls directly) and
+  `tests/prune_lazy_stdlib_project/` (lazy `email.policy` import keeps
+  `email.utils._has_surrogates`); AOT pruned/unpruned parity tests verify
+  identical output and that unrelated definitions still prune.
+- Added `scripts/prune_safety_net.py`: builds `tests/prune_project/` and
+  `tests/prune_stdlib_project/` with `tea build` in scratch copies, injects a
+  failing `urllib.request.urlopen` error path, runs both pruned and
+  `prune = false` binaries with network access blocked via dead proxies, and
+  checks identical stdout/exit code and a smaller pruned binary.
+- Re-measured `preflight_hs` with `tea build --no-cache` on this host:
+  unpruned **54,057,248 B** vs pruned **41,913,600 B** (**-22.5 %**, 12,143,648
+  B saved; 687 functions kept, 726 removed; `size.json` object 17,201,696 B,
+  code bytes 12,845,177). The gain stays above 20 % while retaining
+  `email.utils._has_surrogates`; `prune = false` output is unchanged.
+
 ### Interactive terminal reads — `getpass` on a PTY
 
 - Fixed `io.FileIO`, `io.BufferedReader` and `io.TextIOWrapper` reads over

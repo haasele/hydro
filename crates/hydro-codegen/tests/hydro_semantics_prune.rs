@@ -377,3 +377,116 @@ fn stdlib_heavy_fixture_shrinks_relative_to_unpruned() {
     assert_eq!(pruned_output.status.code(), Some(0));
     let _ = fs::remove_dir_all(root);
 }
+
+fn assert_fixture_pruned_and_unpruned(
+    fixture_name: &str,
+    expected_stdout: &str,
+    predicate: impl FnOnce(&PrunedReport),
+) {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests")
+        .join(fixture_name);
+    let root = temp_dir(fixture_name);
+    copy_tree(&fixture, &root);
+    let checked = check_project(&root);
+    assert!(
+        checked.diagnostics.is_empty(),
+        "{fixture_name} must pass the layer checker: {:?}",
+        checked.diagnostics
+    );
+    let pruned_program =
+        compile_project_with_options(&root, &CompileOptions::default()).expect("pruned compile");
+    let report = PrunedReport::read(&root.join(".hydro/graphs/pruned.json")).expect("report");
+    predicate(&report);
+    let full_program = compile_project_with_options(&root, &CompileOptions::default().prune(false))
+        .expect("full compile");
+    assert!(
+        pruned_program.functions.len() < full_program.functions.len(),
+        "{fixture_name}: pruning must still remove unreachable functions"
+    );
+    let pruned_object = compile_object_with_semantics(
+        &pruned_program,
+        &CodegenOptions::default(),
+        SemanticsMode::HydroNative,
+    )
+    .expect("pruned object");
+    let full_object = compile_object_with_semantics(
+        &full_program,
+        &CodegenOptions::default(),
+        SemanticsMode::HydroNative,
+    )
+    .expect("full object");
+    assert!(
+        pruned_object.len() < full_object.len(),
+        "{fixture_name}: pruned object {} is not smaller than full {}",
+        pruned_object.len(),
+        full_object.len()
+    );
+    let (pruned_output, _) = link_and_run(&pruned_object, &root, "pruned");
+    let (full_output, _) = link_and_run(&full_object, &root, "full");
+    assert_eq!(
+        pruned_output.status.code(),
+        full_output.status.code(),
+        "{fixture_name}: exit codes differ"
+    );
+    assert_eq!(
+        pruned_output.status.code(),
+        Some(0),
+        "{fixture_name}: pruned binary failed: {}",
+        String::from_utf8_lossy(&pruned_output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&pruned_output.stdout),
+        expected_stdout,
+        "{fixture_name}: unexpected pruned output"
+    );
+    assert_eq!(
+        pruned_output.stdout, full_output.stdout,
+        "{fixture_name}: program output differs"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn imported_private_helper_fixture_runs_identically_pruned_and_unpruned() {
+    assert_fixture_pruned_and_unpruned("prune_import_project", "42\n", |report| {
+        assert!(
+            report
+                .kept
+                .iter()
+                .any(|entry| entry.name == "helper._private_helper"),
+            "private helper imported by worker.py must be kept: {:?}",
+            report.kept
+        );
+        assert!(
+            report
+                .removed
+                .iter()
+                .any(|entry| entry.name == "helper.unused_helper"),
+            "unused helper must be pruned: {:?}",
+            report.removed
+        );
+    });
+}
+
+#[test]
+fn lazy_stdlib_import_fixture_runs_identically_pruned_and_unpruned() {
+    assert_fixture_pruned_and_unpruned("prune_lazy_stdlib_project", "ok:78\n", |report| {
+        assert!(
+            report
+                .kept
+                .iter()
+                .any(|entry| entry.name == "email.utils._has_surrogates"),
+            "lazy email._policybase import must keep email.utils._has_surrogates: {:?}",
+            report.kept
+        );
+        assert!(
+            report
+                .removed
+                .iter()
+                .any(|entry| entry.name == "composables.email_probe.unused_probe"),
+            "unused project probe must be pruned: {:?}",
+            report.removed
+        );
+    });
+}
