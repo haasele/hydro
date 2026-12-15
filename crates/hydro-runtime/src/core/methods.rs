@@ -13820,7 +13820,7 @@ fn bytes_method(obj: i64, data: &[u8], method: &str, args: &[i64]) -> i64 {
                         "rstrip" => (false, true),
                         _ => (true, true),
                     };
-                    let stripped = strip_bytes(&data, chars.as_deref(), left, right);
+                    let stripped = strip_bytes(data, chars.as_deref(), left, right);
                     if stripped == data
                         && value::as_instance(obj).is_none()
                         && value::as_bytearray(obj).is_none()
