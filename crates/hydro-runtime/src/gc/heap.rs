@@ -2643,10 +2643,28 @@ static PARKED: AtomicUsize = AtomicUsize::new(0);
 /// Serialises collectors; taken with `try_lock` so a second collector skips.
 static GC_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
+/// Thread-local fast-path scoped roots, enabled once the thread registers with
+/// the collector (see [`register_current_thread`]).
+struct ScopedRoots {
+    active: bool,
+    roots: Vec<i64>,
+}
+
 thread_local! {
     /// Registration of the calling thread; `None` outside the runtime (and in
     /// local-heap mode before `hydro_runtime_init` registered the main thread).
     static GC_SELF: RefCell<Option<Arc<ThreadGc>>> = const { RefCell::new(None) };
+    /// Scoped out-of-stack roots (`root_values`/`push_scoped_root`). They live
+    /// in a thread-local vector on the mutator fast path (no `Arc` clone, no
+    /// mutex); [`publish_scoped_roots`] mirrors them into the thread's
+    /// registration before the thread parks, where the stop-the-world
+    /// collector reads them.
+    static SCOPED_ROOTS: RefCell<ScopedRoots> = const {
+        RefCell::new(ScopedRoots {
+            active: false,
+            roots: Vec::new(),
+        })
+    };
     /// Additional root ranges of the outermost fiber resume on this thread:
     /// the live native caller frames and the resumed fiber's `caller_ctx`. A
     /// `(0, 0)` entry is unused.
@@ -2726,6 +2744,22 @@ fn current_gc() -> Option<Arc<ThreadGc>> {
     GC_SELF.with(|cell| cell.borrow().clone())
 }
 
+/// Mirrors the calling thread's fast-path scoped roots into its registration
+/// so a collector on another thread sees them while this thread is parked.
+fn publish_scoped_roots(gc: &ThreadGc) {
+    SCOPED_ROOTS.with(|state| {
+        let state = state.borrow();
+        let mut published = gc
+            .roots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        published.clear();
+        if state.active {
+            published.extend_from_slice(&state.roots);
+        }
+    });
+}
+
 /// Captures all registers the collector needs for the calling thread.
 fn capture_registers() -> [usize; REG_WORDS] {
     let dumped = spill_registers();
@@ -2803,6 +2837,7 @@ pub(crate) fn safepoint() {
     // Publish the exact roots of this stopped context before parking; the
     // collector dereferences them only while the thread stays parked.
     roots::publish_current();
+    publish_scoped_roots(&gc);
     if !gc.parked.swap(true, Ordering::SeqCst) {
         PARKED.fetch_add(1, Ordering::SeqCst);
     }
@@ -2844,6 +2879,7 @@ pub(crate) fn blocking_enter() {
     // Publish the exact roots of the context that is about to block: it may
     // stay parked for a long time and a collection must see its frames.
     roots::publish_current();
+    publish_scoped_roots(&gc);
     let _registry = lock_thread_registry();
     // If a collection started between the safepoint and here, the collector
     // either already sees this thread parked (below) or is still waiting for
@@ -2928,17 +2964,15 @@ pub(crate) fn add_thread_root(value: i64) {
 /// The marker indexes the scoped vector only: it can never release a permanent
 /// root added with [`add_thread_root`], nor a persistent root.
 pub(crate) fn root_values(values: &[i64]) -> usize {
-    if let Some(gc) = current_gc() {
-        let mut roots = gc
-            .roots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let start = roots.len();
-        roots.extend_from_slice(values);
+    SCOPED_ROOTS.with(|state| {
+        let mut state = state.borrow_mut();
+        if !state.active {
+            return 0;
+        }
+        let start = state.roots.len();
+        state.roots.extend_from_slice(values);
         start
-    } else {
-        0
-    }
+    })
 }
 
 /// Pushes a single `value` onto the calling thread's scoped out-of-stack
@@ -2949,12 +2983,12 @@ pub(crate) fn root_values(values: &[i64]) -> usize {
 /// native helper). The permanent vector is never touched, so nested cache
 /// roots are safe. A no-op outside the runtime.
 pub(crate) fn push_scoped_root(value: i64) {
-    if let Some(gc) = current_gc() {
-        gc.roots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(value);
-    }
+    SCOPED_ROOTS.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.active {
+            state.roots.push(value);
+        }
+    });
 }
 
 /// Drops the scoped roots added since `start`.
@@ -2962,26 +2996,25 @@ pub(crate) fn push_scoped_root(value: i64) {
 /// Only the scoped vector is touched: permanent roots (and persistent slots)
 /// live elsewhere and cannot be truncated by a marker, however old.
 pub(crate) fn release_roots(start: usize) {
-    if let Some(gc) = current_gc() {
-        let mut roots = gc
-            .roots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if start <= roots.len() {
-            roots.truncate(start);
+    SCOPED_ROOTS.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.active && start <= state.roots.len() {
+            state.roots.truncate(start);
         }
-    }
+    });
 }
 
 /// Test-only: number of scoped roots (`root_values`) held by the calling
 /// thread's registration.
 #[cfg(test)]
 pub(crate) fn scoped_root_count() -> usize {
-    current_gc().map_or(0, |gc| {
-        gc.roots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len()
+    SCOPED_ROOTS.with(|state| {
+        let state = state.borrow();
+        if state.active {
+            state.roots.len()
+        } else {
+            0
+        }
     })
 }
 
@@ -3000,11 +3033,9 @@ pub(crate) fn permanent_root_count() -> usize {
 /// Test-only: whether `value` is a scoped root of the calling thread.
 #[cfg(test)]
 pub(crate) fn scoped_root_contains(value: i64) -> bool {
-    current_gc().is_some_and(|gc| {
-        gc.roots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(&value)
+    SCOPED_ROOTS.with(|state| {
+        let state = state.borrow();
+        state.active && state.roots.contains(&value)
     })
 }
 
@@ -3674,6 +3705,11 @@ pub(crate) fn reset() {
     GC_REQUESTED.store(false, Ordering::SeqCst);
     PARKED.store(0, Ordering::SeqCst);
     GC_SELF.with(|cell| cell.borrow_mut().take());
+    SCOPED_ROOTS.with(|state| {
+        let mut state = state.borrow_mut();
+        state.active = false;
+        state.roots.clear();
+    });
     // The previous run's shadow frames and their publication are stale: the
     // slots they describe may already be gone from this thread's stack.
     roots::clear_current();
@@ -3792,11 +3828,21 @@ fn snapshot_roots(registry: &HashMap<i64, Arc<ThreadGc>>) -> Option<Vec<RootSnap
         // Roots are installed before the thread is inserted into the registry
         // and only cleared after it marked itself exited, so copying them
         // under the registry lock is safe.
-        let roots = gc
-            .roots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let roots = if id == self_id {
+            SCOPED_ROOTS.with(|state| {
+                let state = state.borrow();
+                if state.active {
+                    state.roots.clone()
+                } else {
+                    Vec::new()
+                }
+            })
+        } else {
+            gc.roots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        };
         let permanent_roots = gc
             .permanent_roots
             .lock()
@@ -4455,6 +4501,11 @@ fn register_current_thread(id: i64, roots: Vec<i64>) {
         persistent: Mutex::new(Vec::new()),
     });
     GC_SELF.with(|cell| *cell.borrow_mut() = Some(gc.clone()));
+    SCOPED_ROOTS.with(|state| {
+        let mut state = state.borrow_mut();
+        state.active = true;
+        state.roots.clear();
+    });
     let mut registry = lock_thread_registry();
     registry.insert(id, gc);
     GC_CONDVAR.notify_all();
@@ -4508,6 +4559,11 @@ pub(crate) fn leave_thread() {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
     }
+    SCOPED_ROOTS.with(|state| {
+        let mut state = state.borrow_mut();
+        state.active = false;
+        state.roots.clear();
+    });
     // The private heap dies with the thread: its queued finalizers can never
     // run now, and their records must not block finalization of a future
     // object that reuses the address.
@@ -4550,6 +4606,11 @@ pub(crate) fn thread_ids() -> Vec<i64> {
 pub(crate) fn after_fork_child() {
     THREAD_ID.with(|id| id.set(1));
     GC_SELF.with(|cell| cell.borrow_mut().take());
+    SCOPED_ROOTS.with(|state| {
+        let mut state = state.borrow_mut();
+        state.active = false;
+        state.roots.clear();
+    });
     {
         let mut registry = lock_thread_registry();
         // Every other registration belonged to a thread that does not exist
@@ -4687,13 +4748,14 @@ fn collect_state(heap: &mut HeapState, extra_root: Option<i64>) -> usize {
         // separate vector so a stale `release_roots` marker cannot reach the
         // permanent ones.
         if let Some(gc) = current_gc() {
-            let roots = gc
-                .roots
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for &root in roots.iter() {
-                mark_word(root as usize, addresses);
-            }
+            SCOPED_ROOTS.with(|state| {
+                let state = state.borrow();
+                if state.active {
+                    for &root in state.roots.iter() {
+                        mark_word(root as usize, addresses);
+                    }
+                }
+            });
             let permanent = gc
                 .permanent_roots
                 .lock()
@@ -5622,6 +5684,7 @@ pub(crate) fn aux_stack() -> [(usize, usize); 2] {
 
 /// Cached native stack bounds of this thread, independent of an active fiber
 /// override.
+#[inline]
 pub(crate) fn native_stack_bounds_cached() -> Option<(usize, usize)> {
     native_stack_bounds()
 }
@@ -5691,21 +5754,29 @@ pub(crate) fn stack_bounds() -> Option<(usize, usize)> {
 
 /// The OS thread's native stack bounds, ignoring any fiber override.
 #[cfg(unix)]
+#[inline]
 fn native_stack_bounds() -> Option<(usize, usize)> {
-    // `resume_raw` asks for the caller stack high bound on every generator
-    // resume. `pthread_getattr_np` is a syscall-like query and dominated the
-    // yield path; the native stack of a thread never moves, so cache it.
     thread_local! {
         static NATIVE_BOUNDS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
-        static NATIVE_BOUNDS_READY: Cell<bool> = const { Cell::new(false) };
     }
-    if NATIVE_BOUNDS_READY.with(Cell::get) {
-        return NATIVE_BOUNDS.with(Cell::get);
+    // `resume_raw` asks for the caller stack high bound on every generator
+    // resume. The fast path is one TLS read; the slow path queries
+    // `pthread_getattr_np` once because a thread's native stack never moves.
+    if let Some(bounds) = NATIVE_BOUNDS.with(Cell::get) {
+        return Some(bounds);
     }
+    let bounds = native_stack_bounds_slow();
+    NATIVE_BOUNDS.with(|cell| cell.set(bounds));
+    bounds
+}
+
+#[cfg(unix)]
+#[cold]
+fn native_stack_bounds_slow() -> Option<(usize, usize)> {
     // SAFETY: `attr` is initialized by `pthread_getattr_np`, queried with a
     // valid stackt pointer pair and destroyed exactly once. Failures are
     // reported as `None`; no pointers escape.
-    let bounds = unsafe {
+    unsafe {
         let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
         if libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) != 0 {
             return None;
@@ -5721,10 +5792,7 @@ fn native_stack_bounds() -> Option<(usize, usize)> {
         }
         let low = addr as usize;
         Some((low, low.saturating_add(size)))
-    };
-    NATIVE_BOUNDS.with(|cell| cell.set(bounds));
-    NATIVE_BOUNDS_READY.with(|cell| cell.set(true));
-    bounds
+    }
 }
 
 #[cfg(not(unix))]

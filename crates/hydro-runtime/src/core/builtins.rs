@@ -2353,6 +2353,21 @@ pub(crate) fn sum(iterable: i64, start: i64) -> i64 {
             "sum() can't sum bytearray [use b''.join(seq) instead]",
         );
     }
+    // A range with `i64` bounds is the hottest `sum` input (`sum(range(n))`):
+    // walk its members directly, avoiding the generic iterator dispatch and
+    // its per-step mutation/type checks.
+    if let Some((range_start, range_stop, range_step)) = value::as_range(iterable) {
+        let mut accumulator = start;
+        let mut index = 0usize;
+        while let Some(raw) = value::range_item(range_start, range_stop, range_step, index) {
+            accumulator = ops::add(accumulator, ops::int_result(raw));
+            if exc::pending() {
+                return NONE;
+            }
+            index += 1;
+        }
+        return accumulator;
+    }
     // A generator fiber is driven directly; wrapping it in an iterator object
     // would re-check the fiber kind and output pointer on every yield.
     if value::as_fiber(iterable)
@@ -2680,6 +2695,10 @@ pub(crate) fn attach_generator_code(function: i64, fiber: i64) {
 /// dispatched by [`call_builtin`], native module functions by
 /// [`crate::modules`] with the same arity and argument-buffer checks.
 pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
+    if let Some(func) = value::as_function(function) {
+        return call_function_value(function, func, argc, argv);
+    }
+
     // Opaque extension values are extension callables (types construct through
     // their own `tp_new`, instances through `__call__`).
     if value::as_ext_object(function).is_some() {
@@ -2787,20 +2806,21 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
     if let Some(result) = crate::modules::argparse::call_file_type_marker(function, argc, argv) {
         return result;
     }
-    // `staticmethod` objects are callable since Python 3.10 and forward the
-    // call to the wrapped function unchanged. `classmethod` and `property`
-    // objects are not callable and keep the TypeError below.
-    if let Some(state) = value::as_descriptor(function) {
-        if state.kind == value::DescriptorKind::Staticmethod {
-            return call(state.target, argc, argv);
-        }
-    }
-    let Some(func) = value::as_function(function) else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!("'{}' object is not callable", value::type_name_of(function)),
-        );
-    };
+    exc::raise_with_message(
+        TYPE_ERROR,
+        &format!("'{}' object is not callable", value::type_name_of(function)),
+    )
+}
+
+/// Dispatches a call on a function value (wrapper, native, builtin, bound
+/// method, ...). Split out so the common function case skips the class /
+/// extension / instance / descriptor receiver probes.
+fn call_function_value(
+    function: i64,
+    func: &'static value::FunctionObj,
+    argc: usize,
+    argv: *const i64,
+) -> i64 {
     if argc > 0 && argv.is_null() {
         return exc::raise_with_message(
             TYPE_ERROR,
@@ -2812,9 +2832,9 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
     if let Some(result) = crate::modules::testcapi::vectorcall_override_result(function) {
         return result;
     }
-    let _call_scope = value::enter_call_scope(function);
     match &func.body {
         FunctionBody::Wrapper { entry, captures } => {
+            let _call_scope = value::enter_call_scope(function);
             // Every Python-body invocation charges the recursion budget. The
             // JIT method-call helper has its own guard, but plain calls
             // (`hydro_call`, descriptor getters, `builtins::call` from native
@@ -2834,14 +2854,20 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
             // positional call. Bind through the signature so the call raises
             // CPython's precise "missing N required keyword-only argument(s)"
             // instead of reaching the wrapper with a `None` slot.
-            let has_required_kwonly = func.full_entry != 0 && !func.signature.is_empty() && {
-                let assigned = value::function_kwdefaults_slot(function);
-                func.signature.iter().any(|param| {
-                    param.kind == ParamKind::KwOnly
-                        && !param.name.starts_with('\0')
-                        && value::default_for_param(assigned, param).is_none()
-                })
-            };
+            let has_required_kwonly = func.full_entry != 0
+                && !func.signature.is_empty()
+                && func
+                    .signature
+                    .iter()
+                    .any(|param| param.kind == ParamKind::KwOnly && !param.name.starts_with('\0'))
+                && {
+                    let assigned = value::function_kwdefaults_slot(function);
+                    func.signature.iter().any(|param| {
+                        param.kind == ParamKind::KwOnly
+                            && !param.name.starts_with('\0')
+                            && value::default_for_param(assigned, param).is_none()
+                    })
+                };
             if has_required_kwonly {
                 return call_kw(function, argc, argv, 0, std::ptr::null());
             }
@@ -2988,12 +3014,19 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
                 unsafe { std::mem::transmute(*entry) };
             // SAFETY: the generated wrapper is called in-process with its emitted
             // calling convention; the copied buffer is rooted while the callee may allocate.
-            let roots = crate::heap::root_values(&buffer);
+            let roots = if buffer.is_empty() {
+                None
+            } else {
+                Some(crate::heap::root_values(&buffer))
+            };
             let result = unsafe { entry(argv) };
-            crate::heap::release_roots(roots);
+            if let Some(roots) = roots {
+                crate::heap::release_roots(roots);
+            }
             result
         }
         FunctionBody::Host { token, captures } => {
+            let _call_scope = value::enter_call_scope(function);
             // Interpreter functions run on the caller's native stack too, so
             // they charge the same recursion budget as generated wrappers.
             let Some(_recursion) = crate::fiber::enter_python_call() else {
@@ -3065,6 +3098,39 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
                             return value::str_alloc(value::object_default_repr(receiver))
                         }
                         _ => {}
+                    }
+                }
+            }
+            // Hot binary operators from the `operator` module (`reduce(add,
+            // ...)`) are plain `ops::binop` calls. Resolve them directly from
+            // the static native name instead of paying the module-spec cache
+            // and registry hash on every callback; profiling hooks keep the
+            // full dispatch path so their `c_*` events still fire.
+            if *module == "operator" && argc == 2 && !argv.is_null() {
+                let op = match *name {
+                    "add" | "concat" => Some(crate::ops::OP_ADD),
+                    "sub" => Some(crate::ops::OP_SUB),
+                    "mul" => Some(crate::ops::OP_MUL),
+                    "truediv" => Some(crate::ops::OP_DIV),
+                    "floordiv" => Some(crate::ops::OP_FLOOR_DIV),
+                    "mod" => Some(crate::ops::OP_MOD),
+                    "pow" => Some(crate::ops::OP_POW),
+                    "eq" => Some(crate::ops::OP_EQ),
+                    "ne" => Some(crate::ops::OP_NE),
+                    "lt" => Some(crate::ops::OP_LT),
+                    "le" => Some(crate::ops::OP_LE),
+                    "gt" => Some(crate::ops::OP_GT),
+                    "ge" => Some(crate::ops::OP_GE),
+                    "lshift" => Some(crate::ops::OP_SHL),
+                    "rshift" => Some(crate::ops::OP_SHR),
+                    "matmul" => Some(crate::ops::OP_MATMUL),
+                    _ => None,
+                };
+                if let Some(op) = op {
+                    if !crate::core::trace::hooks_active() {
+                        // SAFETY: argc == 2 and a non-NULL caller buffer.
+                        let args = unsafe { std::slice::from_raw_parts(argv, 2) };
+                        return crate::ops::binop(op, args[0], args[1]);
                     }
                 }
             }
@@ -3163,7 +3229,10 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
             globals,
             locals,
             ..
-        } => exec_check_call(&func.name, check, *globals, *locals, argc, argv),
+        } => {
+            let _call_scope = value::enter_call_scope(function);
+            exec_check_call(&func.name, check, *globals, *locals, argc, argv)
+        }
     }
 }
 

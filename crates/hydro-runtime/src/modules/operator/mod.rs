@@ -623,6 +623,39 @@ fn operator_constant(name: &str) -> Option<i64> {
     }
 }
 
+/// The direct numeric/comparison operator implemented by a native
+/// `operator` function value, when one of the side-effect-free binary
+/// spellings. Used by hot callers such as `functools.reduce` to avoid the
+/// generic module dispatcher when no hooks observe the call.
+pub(crate) fn function_binary_op(function: i64) -> Option<u32> {
+    let func = value::as_function(function)?;
+    let value::FunctionBody::Native { module, name } = &func.body else {
+        return None;
+    };
+    if *module != "operator" {
+        return None;
+    }
+    Some(match *name {
+        "add" | "concat" => ops::OP_ADD,
+        "sub" => ops::OP_SUB,
+        "mul" => ops::OP_MUL,
+        "truediv" => ops::OP_DIV,
+        "floordiv" => ops::OP_FLOOR_DIV,
+        "mod" => ops::OP_MOD,
+        "pow" => ops::OP_POW,
+        "eq" => ops::OP_EQ,
+        "ne" => ops::OP_NE,
+        "lt" => ops::OP_LT,
+        "le" => ops::OP_LE,
+        "gt" => ops::OP_GT,
+        "ge" => ops::OP_GE,
+        "lshift" => ops::OP_SHL,
+        "rshift" => ops::OP_SHR,
+        "matmul" => ops::OP_MATMUL,
+        _ => return None,
+    })
+}
+
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(operator_call),
     call_kw: Some(operator_call_kw),

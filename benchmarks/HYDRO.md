@@ -131,10 +131,14 @@ Limitations:
 ## Regression thresholds (P5-01c)
 
 `benchmarks/hydro/thresholds.json` records the JIT/AOT
-baseline medians and the permitted upper bound (`max_ms`) for the core workloads.
-`scripts/check_benchmarks.py` reads `benchmarks/hydro/results/latest.json`,
-compares only workloads that appear in both files, and exits with
-exit code 1 when a limit is exceeded:
+baseline medians and the permitted upper bound (`max_ms`) for the core workloads,
+plus `max_cpython_ratio` (Hydro median divided by the CPython median recorded in
+the same results run) so relative regressions fail even when host load shifts
+both engines. `scripts/check_benchmarks.py` reads
+`benchmarks/hydro/results/latest.json`, compares only workloads that appear in
+both files (and requires a successful `cpython` row for relative-bound
+workloads), and exits with exit code 1 when an absolute or relative limit is
+exceeded:
 
 ```bash
 python3 benchmarks/hydro/run_micro.py

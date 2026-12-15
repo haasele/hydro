@@ -117,6 +117,7 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
         hydro_extension_call,
         hydro_extension_get,
         hydro_getattr,
+        hydro_plain_method_receiver,
         hydro_hasattr,
         hydro_setattr,
         hydro_class_new,

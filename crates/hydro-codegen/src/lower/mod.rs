@@ -303,6 +303,7 @@ struct Runtime {
     extension_call: FuncId,
     extension_get: FuncId,
     getattr: FuncId,
+    plain_method_receiver: FuncId,
     hasattr: FuncId,
     setattr: FuncId,
     delete_attr: FuncId,
@@ -766,6 +767,12 @@ impl Runtime {
             )?,
             // `name_len` is a `size_t` in the ABI: pointer-width.
             getattr: declare_runtime(module, "hydro_getattr", &[i64t, ptr, ptr], Some(i64t))?,
+            plain_method_receiver: declare_runtime(
+                module,
+                "hydro_plain_method_receiver",
+                &[i64t, ptr, ptr],
+                Some(i32t),
+            )?,
             hasattr: declare_runtime(module, "hydro_hasattr", &[i64t, ptr, ptr], Some(i64t))?,
             // `name_len` is a `size_t` in the ABI: pointer-width.
             setattr: declare_runtime(module, "hydro_setattr", &[i64t, ptr, ptr, i64t], Some(i64t))?,
@@ -1516,16 +1523,30 @@ fn define_wrapper<M: Module>(
         let epilogue = builder.create_block();
         let ret_var = Variable::from_u32(function.params.len() as u32);
         builder.declare_var(ret_var, types::I64);
-        let roots = wrapper_frame(
-            module,
-            &mut builder,
-            runtime,
-            ptr_ty,
-            function.params.len() + 1,
-        )?;
+        // A fixed-signature ordinary wrapper only loads arguments and forwards
+        // them to the target, which registers its own precise frame before any
+        // safepoint or allocation. It does not need a second GC frame of its
+        // own; dynamic binders (defaults/`*args`/`**kwargs`) and fiber entry
+        // wrappers still materialise values here and keep the frame.
+        let needs_roots =
+            function.has_dynamic_signature() || function.is_generator || function.is_async;
+        let roots = if needs_roots {
+            Some(wrapper_frame(
+                module,
+                &mut builder,
+                runtime,
+                ptr_ty,
+                function.params.len() + 1,
+            )?)
+        } else {
+            None
+        };
 
         let mut args = Vec::with_capacity(function.params.len());
         if function.has_dynamic_signature() {
+            let roots = roots
+                .as_ref()
+                .ok_or_else(|| CodegenError::new("wrapper missing GC root frame"))?;
             bind_dynamic_arguments(
                 module,
                 &mut builder,
@@ -1534,7 +1555,7 @@ fn define_wrapper<M: Module>(
                 runtime,
                 index,
                 argv,
-                &roots,
+                roots,
                 epilogue,
                 ret_var,
                 &mut args,
@@ -1545,7 +1566,9 @@ fn define_wrapper<M: Module>(
                 let value = builder
                     .ins()
                     .load(types::I64, MemFlags::new(), argv, offset);
-                wrapper_root(&mut builder, &roots, position, value)?;
+                if let Some(roots) = &roots {
+                    wrapper_root(&mut builder, roots, position, value)?;
+                }
                 args.push(value);
             }
         }
@@ -1554,7 +1577,10 @@ fn define_wrapper<M: Module>(
         // rebinds a parameter must not be kept alive by the wrapper's copies.
         // The creation buffer is released by the target prologue.
         if function.is_generator || function.is_async {
-            wrapper_clear_args(&mut builder, &roots, args.len())?;
+            let roots = roots
+                .as_ref()
+                .ok_or_else(|| CodegenError::new("fiber wrapper missing GC root frame"))?;
+            wrapper_clear_args(&mut builder, roots, args.len())?;
         }
 
         let reference = declare_ref(module, &mut builder, target);
@@ -1565,10 +1591,14 @@ fn define_wrapper<M: Module>(
             ))
         })?;
         builder.def_var(ret_var, result);
-        wrapper_root(&mut builder, &roots, function.params.len(), result)?;
+        if let Some(roots) = &roots {
+            wrapper_root(&mut builder, roots, function.params.len(), result)?;
+        }
         builder.ins().jump(epilogue, &[]);
         builder.switch_to_block(epilogue);
-        wrapper_frame_pop(module, &mut builder, runtime, &roots);
+        if let Some(roots) = &roots {
+            wrapper_frame_pop(module, &mut builder, runtime, roots);
+        }
         let result = builder.use_var(ret_var);
         builder.ins().return_(&[result]);
 
@@ -10545,6 +10575,20 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         args: &'a [Expr],
         star: Option<&'a Expr>,
     ) -> Result<Value, CodegenError> {
+        // A dynamic method call (`obj.name(args...)`) arrives as a constant
+        // attribute read followed by an indirect call so the attribute lookup
+        // happens before the arguments (matching CPython for `__getattr__` and
+        // property receivers). A plain native builtin receiver has a pure
+        // method lookup with no user code, so when the name is one of its
+        // methods the bound-method allocation can be skipped and the call goes
+        // straight to `hydro_method` after the arguments are evaluated. The
+        // runtime guard falls back to the full ordered lookup for every other
+        // receiver or missing attribute.
+        if star.is_none() {
+            if let ExprKind::GetAttr { object, name } = &callee.kind {
+                return self.lower_plain_method_call(object, name, args);
+            }
+        }
         let mark = self.scratch_mark();
         let callee = self.lower_expr(callee)?;
         self.scratch_push(callee)?;
@@ -10603,6 +10647,106 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let result = result?;
         self.emit_exc_check()?;
         Ok(result)
+    }
+
+    /// Lower `obj.name(args...)` with the bounded fast path for plain native
+    /// builtin receivers. The slow branch keeps CPython's attribute-read
+    /// before argument evaluation for user objects, classes, modules and
+    /// extension values.
+    fn lower_plain_method_call(
+        &mut self,
+        object: &'a Expr,
+        name: &str,
+        args: &'a [Expr],
+    ) -> Result<Value, CodegenError> {
+        let mark = self.scratch_mark();
+        let receiver = self.lower_expr(object)?;
+        self.scratch_push(receiver)?;
+        let (name_slot, name_len) = make_bytes_slot(&mut self.builder, name.as_bytes())?;
+        let name_ptr = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
+        let name_len_value = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
+
+        let id = self.runtime.plain_method_receiver;
+        let plain = self.call_rt(id, &[receiver, name_ptr, name_len_value])?;
+        let fast_block = self.builder.create_block();
+        let slow_block = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+        let is_plain = self.builder.ins().icmp_imm(IntCC::NotEqual, plain, 0);
+        self.builder
+            .ins()
+            .brif(is_plain, fast_block, &[], slow_block, &[]);
+
+        // Fast: evaluate the arguments with the receiver rooted, then call the
+        // method directly without materialising a bound-method object.
+        self.switch_to(fast_block);
+        let mut arg_values = Vec::with_capacity(args.len());
+        for arg in args {
+            let value = self.lower_expr(arg)?;
+            self.scratch_push(value)?;
+            arg_values.push(value);
+        }
+        let argv_slot = self.stack_array_slot(args.len(), "call arguments")?;
+        for (position, value) in arg_values.iter().enumerate() {
+            self.builder
+                .ins()
+                .stack_store(*value, argv_slot, (position * 8) as i32);
+        }
+        let argv = self.builder.ins().stack_addr(self.ptr_ty, argv_slot, 0);
+        let argc = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
+        let argv_scope = self.open_scope(argv, args.len())?;
+        let id = self.runtime.method;
+        let result: Result<Value, CodegenError> =
+            self.call_rt(id, &[receiver, name_ptr, name_len_value, argc, argv]);
+        self.close_scope(argv_scope);
+        self.clear_stack_array(argv_slot, args.len())?;
+        self.scratch_release(mark)?;
+        let result = result?;
+        self.emit_exc_check()?;
+        self.builder.ins().jump(join, &[ir::BlockArg::from(result)]);
+        self.terminated = true;
+
+        // Slow: read the attribute first (the receiver is still rooted in its
+        // scratch slot), then evaluate the arguments and call the bound method.
+        self.switch_to(slow_block);
+        let getattr_id = self.runtime.getattr;
+        let callee = self.call_rt(getattr_id, &[receiver, name_ptr, name_len_value])?;
+        self.scratch_release(mark)?;
+        self.emit_exc_check()?;
+        self.scratch_push(callee)?;
+        let mut arg_values = Vec::with_capacity(args.len());
+        for arg in args {
+            let value = self.lower_expr(arg)?;
+            self.scratch_push(value)?;
+            arg_values.push(value);
+        }
+        let argv_slot = self.stack_array_slot(args.len(), "call arguments")?;
+        for (position, value) in arg_values.iter().enumerate() {
+            self.builder
+                .ins()
+                .stack_store(*value, argv_slot, (position * 8) as i32);
+        }
+        let argv = self.builder.ins().stack_addr(self.ptr_ty, argv_slot, 0);
+        let argc = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
+        let argv_scope = self.open_scope(argv, args.len())?;
+        let id = self.runtime.call;
+        let result: Result<Value, CodegenError> = self.call_rt(id, &[callee, argc, argv]);
+        self.close_scope(argv_scope);
+        self.clear_stack_array(argv_slot, args.len())?;
+        self.scratch_release(mark)?;
+        let result = result?;
+        self.emit_exc_check()?;
+        self.builder.ins().jump(join, &[ir::BlockArg::from(result)]);
+        self.terminated = true;
+
+        self.switch_to(join);
+        self.builder
+            .block_params(join)
+            .first()
+            .copied()
+            .ok_or_else(|| {
+                CodegenError::new("internal error: plain method call join has no parameter")
+            })
     }
 
     /// Lower a call the frontend could not bind statically.
@@ -15932,6 +16076,35 @@ assert read_len() == 5
             .expect("frontend must accept the program");
         let code = crate::run_jit(&program).expect("jit");
         assert_eq!(code, 0, "the program raised: {source}");
+    }
+
+    #[test]
+    fn dynamic_getattr_reads_attribute_before_arguments() {
+        // CPython evaluates `obj.missing(arg())` as
+        // `getattr(obj, "missing")(arg())`: the attribute lookup (including a
+        // class `__getattr__` fallback) runs before the argument expression.
+        run_source(
+            "\
+events = []
+
+class Receiver:
+    def __getattr__(self, name):
+        events.append('attr:' + name)
+        def method(value):
+            events.append('call:' + str(value))
+            return value
+        return method
+
+def argument():
+    events.append('arg')
+    return 7
+
+obj = Receiver()
+seen = obj.missing(argument())
+assert seen == 7, seen
+assert events == ['attr:missing', 'arg', 'call:7'], events
+",
+        );
     }
 
     #[test]

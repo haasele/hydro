@@ -61,6 +61,58 @@ initial state of the first runnable core.
 - Added pty/pipe integration tests with hard timeouts for `getpass`,
   `FileIO.readline`, `TextIOWrapper.readline`, short raw reads and
   `BufferedReader.read1`.
+### Performance — P13 micro-benchmark regressions
+
+- Fixed the `bfaee34` method-call regression: the frontend now always emits
+  `HExprKind::MethodCall` and `sema::emit` chooses the direct static
+  `ExprKind::MethodCall` node after inference proves a concrete receiver
+  (`list`, `str`, ...) instead of lowering it as `GetAttr` + indirect call.
+  Simple annotated assignments (`out: list[int] = []`) keep their concrete
+  annotation type until a conflicting store widens it. `out.append(...)` is
+  again a direct `hydro_list_append` call without bound-method allocation.
+- Removed per-call trace/profile frame materialization when no hook is
+  installed (`trace::hooks_active` gates `call_event`/fiber resume), moved
+  scoped GC roots from the mutex-protected thread record to thread-local
+  storage published at safepoints, and cached native stack bounds.
+- Removed the per-resume activation-vector splice: fibers keep their own
+  frame vectors and expose the unified CPython-style frame chain lazily
+  through `frame_owner`, so `f_back`/`sys._getframe`/tracebacks still cross
+  fiber boundaries without copying activation records on every yield.
+- Cut per-call runtime overhead: handler stacks and pending exceptions have
+  thread-local fast mirrors (`handlers_state_empty`, `pending`), the resume
+  aux-stack restore clears directly instead of saving four words, activation
+  source files use a non-atomic refcount on the thread-owned frame chain,
+  frame leaves skip hook dispatch when inactive and pop in place, and
+  `iter_next` performs one iterator lookup with a direct `step ±1` range
+  fast path. `sum` walks `range` directly, `operator`/`reduce` use native
+  binary dispatch, lazy `map`/`filter` avoid per-step list allocations, and
+  `sum(genexp)` over a literal-step `range` lowers its first clause to the
+  iterative `ForRange` kernel while preserving eager outer-`range`
+  construction/validation and falling back for dynamic/shadowed cases.
+- Added regression coverage: frontend emission tests for `out=[]; out.append(1)`
+  and annotated `out: list[int] = []` (`empty_list_append_keeps_the_static_method_call_node`),
+  a JIT execution test proving class `__getattr__` runs before argument
+  evaluation in `dynamic_getattr_reads_attribute_before_arguments`, and a
+  runtime allocation-counter test (`native_list_append_does_not_register_objects_per_call`)
+  asserting 100000 native appends register O(1) heap objects.
+- Extended the dynamic method-call lowering with a runtime plain-builtin
+  receiver guard (`hydro_plain_method_receiver`): when `obj.name(args...)`
+  targets a plain native builtin and `name` is one of its methods, the call
+  skips bound-method allocation and goes straight to `hydro_method`; user
+  objects, classes, modules and missing attributes keep CPython's
+  attribute-read-before-arguments order. Added borrowed read-only `str`/`bytes`
+  search/prefix fast paths, borrowed plain-bytes containment, short-needle
+  scan fast paths and zero-copy bytes arguments to avoid per-call copies in
+  `str`/`bytes` loops, which keeps the official `test_bytes.py` run well inside
+  the triage timeout. The existing `__getattr__` evaluation-order regression
+  test continues to cover the slow attribute-read branch.
+- Extended `benchmarks/hydro/thresholds.json` and
+  `scripts/check_benchmarks.py` with optional `max_cpython_ratio` gates
+  (Hydro median divided by the same-run CPython median); regenerated
+  thresholds carry the relative bound for every workload and the script
+  self-tests cover pass/fail/update/missing-CPython behaviour. Full profile
+  and before/after numbers are in `docs/PERFORMANCE.md`.
+
 ### Performance — P12 tight loops and parallel Levenshtein
 
 - Added guarded codegen fast paths for exact `list[int]` get/set, ASCII

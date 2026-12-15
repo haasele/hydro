@@ -329,3 +329,27 @@ fn bounded_rss_across_repeated_allocate_and_collect_loops() {
     );
     assert_eq!(hydro_exc_pending(), 0);
 }
+
+#[test]
+fn native_list_append_does_not_register_objects_per_call() {
+    let _guard = guard();
+    hydro_runtime_init();
+
+    let list = hydro_list_new(0, std::ptr::null());
+    let before = hydro_gc_objects();
+    for index in 0..100_000i64 {
+        let item = index << 3;
+        let result = hydro_method(list, b"append".as_ptr(), 6, 1, &item as *const i64);
+        if result != hydro_none() {
+            panic!("append returned a non-None value at {index}");
+        }
+    }
+    let after = hydro_gc_objects();
+    assert_eq!(hydro_exc_pending(), 0, "append raised");
+    assert_eq!(hydro_len(list) >> 3, 100_000);
+    assert!(
+        after - before <= 4,
+        "100000 native appends registered {} heap objects (expected O(1))",
+        after - before
+    );
+}

@@ -12,6 +12,7 @@
 //! call paths pay one hash lookup only after the spec has already resolved.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::LazyLock;
 
 use hydro_ir::stdlib;
@@ -106,9 +107,41 @@ impl ModuleDef {
 // The generated file declares the module trees and `ENTRIES`.
 include!(concat!(env!("OUT_DIR"), "/module_registry.rs"));
 
+/// Small non-cryptographic hasher for the fixed module-name table. Native
+/// calls perform this lookup per invocation; the keys come from the runtime's
+/// own module spellings, not attacker-controlled bytes, so SipHash's cost buys
+/// nothing here.
+#[derive(Default)]
+struct RegistryHasher(u64);
+
+impl Hasher for RegistryHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = hash;
+    }
+}
+
+type RegistryMap = HashMap<&'static str, &'static ModuleDef, BuildHasherDefault<RegistryHasher>>;
+
 /// Module name to definition index, built once on first use.
-static INDEX: LazyLock<HashMap<&'static str, &'static ModuleDef>> = LazyLock::new(|| {
-    let mut index = HashMap::with_capacity(ENTRIES.len());
+static INDEX: LazyLock<RegistryMap> = LazyLock::new(|| {
+    let mut index = HashMap::with_capacity_and_hasher(
+        ENTRIES.len(),
+        BuildHasherDefault::<RegistryHasher>::default(),
+    );
     for &(name, definition) in ENTRIES {
         index.insert(name, definition);
     }

@@ -998,15 +998,19 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
         exc::raise_with_message(TYPE_ERROR, "iteration output pointer is NULL");
         return 0;
     }
-    if value::as_fiber(iter)
-        .map(|fiber| fiber.kind == crate::fiber::FiberKind::Generator)
-        .unwrap_or(false)
-    {
-        return generator_next(iter, out);
-    }
-    // `iter()` returns a self-iterating user object unchanged, so the native
-    // ABI can receive a plain instance whose class defines `__next__`.
-    if value::as_iter(iter).is_none() {
+    // One object-header lookup covers both the fast field reads and the
+    // hot-path updates below. The slow branches copy what they need before
+    // calling user code and return immediately, so no borrow spans a switch.
+    let Some(state) = value::iter_state_mut(iter) else {
+        if value::as_fiber(iter)
+            .map(|fiber| fiber.kind == crate::fiber::FiberKind::Generator)
+            .unwrap_or(false)
+        {
+            return generator_next(iter, out);
+        }
+        // `iter()` returns a self-iterating user object unchanged, so the
+        // native ABI can receive a plain instance whose class defines
+        // `__next__`.
         if let Some(step) = instance_next(iter) {
             return match step {
                 InstanceStep::Item(item) => {
@@ -1023,52 +1027,82 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
                 InstanceStep::Failed => 0,
             };
         }
-    }
-    let (target, from_callable, from_filter, exhausted, mutation_kind) = match value::as_iter(iter)
-    {
-        Some(state) => (
-            state.target,
-            state.from_callable,
-            state.from_filter,
-            state.exhausted,
-            state.mutation_kind,
-        ),
-        None => {
-            exc::raise_with_message(
-                TYPE_ERROR,
-                &format!("'{}' object is not an iterator", value::type_name(iter)),
-            );
-            return 0;
-        }
-    };
-    if from_callable {
-        return callable_next(iter, target, exhausted, out);
-    }
-    if from_filter {
-        return filter_next(iter, target, out);
-    }
-    // Legacy sequence iterators and the lazy combinators share one stepping
-    // entry point; both own their state and run user code, so no iterator
-    // borrow is held across the step.
-    if mutation_kind >= TRACK_SEQUENCE {
-        return native_next(iter, mutation_kind, target, exhausted, out);
-    }
-    // A generator target runs user code on resume, so no iterator borrow is
-    // held across the switch.
-    if value::as_fiber(target).is_some() {
-        return generator_next(target, out);
-    }
-    let Some(state) = value::iter_state_mut(iter) else {
         exc::raise_with_message(
             TYPE_ERROR,
             &format!("'{}' object is not an iterator", value::type_name(iter)),
         );
         return 0;
     };
-
     let target = state.target;
+    if state.from_callable {
+        return callable_next(iter, target, state.exhausted, out);
+    }
+    if state.from_filter {
+        return filter_next(iter, target, out);
+    }
+    // Legacy sequence iterators and the lazy combinators share one stepping
+    // entry point; both own their state and run user code, so no iterator
+    // borrow is held across the step.
+    let mutation_kind = state.mutation_kind;
+    if mutation_kind >= TRACK_SEQUENCE {
+        return native_next(iter, mutation_kind, target, state.exhausted, out);
+    }
+    // A generator target runs user code on resume, so no iterator borrow is
+    // held across the switch.
+    if value::as_fiber(target).is_some() {
+        return generator_next(target, out);
+    }
     if state.exhausted {
         return 0;
+    }
+    // Fast paths for ordinary (untracked) list/range/tuple iterators: every
+    // step of a comprehension or `map`/`filter` source lands here, so avoid
+    // the mutation checks and long target-kind cascade.
+    if state.mutation_kind == 0 && state.dict_len == usize::MAX {
+        let index = state.index;
+        let position = usize::try_from(index).unwrap_or(usize::MAX);
+        if let Some((start, stop, step)) = value::as_range(target) {
+            return match value::range_item(start, stop, step, position) {
+                Some(raw) => {
+                    state.index += 1;
+                    // SAFETY: `out` is non-null (checked above).
+                    unsafe { *out = crate::ops::int_result(raw) };
+                    1
+                }
+                None => {
+                    state.exhausted = true;
+                    0
+                }
+            };
+        }
+        if let Some(items) = value::as_list(target) {
+            return match items.get(position).copied() {
+                Some(item) => {
+                    state.index += 1;
+                    // SAFETY: `out` is non-null (checked above).
+                    unsafe { *out = item };
+                    1
+                }
+                None => {
+                    state.exhausted = true;
+                    0
+                }
+            };
+        }
+        if let Some(items) = value::as_tuple(target) {
+            return match items.get(position).copied() {
+                Some(item) => {
+                    state.index += 1;
+                    // SAFETY: `out` is non-null (checked above).
+                    unsafe { *out = item };
+                    1
+                }
+                None => {
+                    state.exhausted = true;
+                    0
+                }
+            };
+        }
     }
     // A temporarily-immutable container (dict, set, deque) reports a
     // mutation as `RuntimeError` instead of yielding from a shifted
@@ -1136,6 +1170,10 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
             .copied()
     } else if let Some(items) = value::as_list(target) {
         items.get(index).copied()
+    } else if let Some((start, stop, step)) = value::as_range(target) {
+        // A member may lie outside the tagged-integer range (`i64` bounds are
+        // stored exactly), so promote it instead of ending the iteration.
+        value::range_item(start, stop, step, index).map(crate::ops::int_result)
     } else if let Some(s) = value::as_str_data(target) {
         s.char_at(index).map(value::str_char_value)
     } else if let Some(view) = value::as_memoryview(target) {
@@ -1184,10 +1222,6 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
         items.get(index).copied()
     } else if let Some(items) = value::as_set(target) {
         items.get(index).copied()
-    } else if let Some((start, stop, step)) = value::as_range(target) {
-        // A member may lie outside the tagged-integer range (`i64` bounds are
-        // stored exactly), so promote it instead of ending the iteration.
-        value::range_item(start, stop, step, index).map(crate::ops::int_result)
     } else if let Some(bounds) = value::range_bounds(target) {
         // Arbitrary-precision bounds: the position may exceed `usize`, so the
         // member is evaluated exactly (a big range can also be very long).
@@ -1905,9 +1939,15 @@ fn reversed_sequence_step(iter: i64, state: i64) -> Step {
 
 /// Shared body of the lazy combinators' state slots.
 fn filter_step(state: i64) -> Step {
-    let predicate = state_slot(state, 0);
-    let invert = state_slot(state, 1) == value::TRUE;
-    let iterator = state_slot(state, 2);
+    let Some(items) = value::as_list(state) else {
+        return Step::Failed;
+    };
+    if items.len() < 3 {
+        return Step::Failed;
+    }
+    let predicate = items[0];
+    let invert = items[1] == value::TRUE;
+    let iterator = items[2];
     loop {
         let mut item = value::NONE;
         if iter_next(iterator, &mut item) == 0 {
@@ -1941,12 +1981,45 @@ fn filter_step(state: i64) -> Step {
 }
 
 fn map_step(state: i64) -> Step {
-    let function = state_slot(state, 0);
-    let iterators = state_slot(state, 1);
-    let strict = state_slot(state, 2) == value::TRUE;
-    let sources = state_items(iterators);
-    let arguments = value::list_new(Vec::new());
-    let roots = crate::heap::root_values(&[arguments, iterators]);
+    let Some(slots) = value::as_list(state) else {
+        return Step::Failed;
+    };
+    if slots.len() < 3 {
+        return Step::Failed;
+    }
+    let function = slots[0];
+    let iterators = slots[1];
+    let strict = slots[2] == value::TRUE;
+    let Some(sources) = value::as_list(iterators) else {
+        return Step::Failed;
+    };
+    // The overwhelming common case is a single source: build no per-step
+    // argument container at all and pass the mapped item straight to the
+    // call. The caller roots the map iterator (keeping the state list, the
+    // callback and the source iterator alive); only the fresh item needs a
+    // scoped root across the callback call.
+    if sources.len() == 1 {
+        let iterator = sources[0];
+        let mut item = value::NONE;
+        if iter_next(iterator, &mut item) == 0 {
+            return if exc::pending() {
+                Step::Failed
+            } else {
+                Step::Exhausted
+            };
+        }
+        let roots = crate::heap::root_values(std::slice::from_ref(&item));
+        let result = crate::core::builtins::call(function, 1, &item as *const i64);
+        crate::heap::release_roots(roots);
+        return if exc::pending() {
+            Step::Failed
+        } else {
+            Step::Item(result)
+        };
+    }
+    let sources = sources.to_vec();
+    let mut values = Vec::with_capacity(sources.len());
+    let roots = crate::heap::root_values(&[]);
     for (position, &iterator) in sources.iter().enumerate() {
         let mut item = value::NONE;
         if iter_next(iterator, &mut item) == 0 {
@@ -1969,9 +2042,11 @@ fn map_step(state: i64) -> Step {
             crate::heap::release_roots(roots);
             return Step::Exhausted;
         }
-        push_state_item(arguments, item);
+        // Keep each produced item reachable while the remaining sources step
+        // and may allocate or collect; `values` itself is a Rust vector.
+        crate::heap::push_scoped_root(item);
+        values.push(item);
     }
-    let values = state_items(arguments);
     let result = crate::core::builtins::call(function, values.len(), values.as_ptr());
     crate::heap::release_roots(roots);
     if exc::pending() {

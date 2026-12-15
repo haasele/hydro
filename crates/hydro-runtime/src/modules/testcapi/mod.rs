@@ -51,8 +51,16 @@ pub(crate) fn set_vectorcall_override(function: i64) {
 }
 
 /// Returns `"overridden"` when the callable's vectorcall entry was replaced.
+/// Whether any vectorcall override is installed (lets hot call paths skip the
+/// registry probe while preserving the test hook when active).
+#[inline]
+pub(crate) fn vectorcall_overrides_active() -> bool {
+    VECTORCALL_OVERRIDE_COUNT.load(Ordering::Acquire) != 0
+}
+
+#[inline]
 pub(crate) fn vectorcall_override_result(function: i64) -> Option<i64> {
-    if VECTORCALL_OVERRIDE_COUNT.load(Ordering::Acquire) == 0 {
+    if !vectorcall_overrides_active() {
         return None;
     }
     let overrides = match VECTORCALL_OVERRIDES.lock() {

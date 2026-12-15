@@ -6513,22 +6513,21 @@ pub(crate) fn as_str(v: i64) -> Option<&'static str> {
 /// Borrows the whole string payload, including its cached length/`ASCII`
 /// metadata. This is the accessor used by constant-time indexing, slicing and
 /// iteration; [`as_str`] remains the plain-text view.
+#[inline]
 pub(crate) fn as_str_data(v: i64) -> Option<&'static StrData> {
     if !is_heap(v) {
         return None;
     }
+    // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
+    let obj = unsafe { as_obj(v) }?;
+    if obj.kind == KIND_STR {
+        // SAFETY: the allocator installed a `StrData` payload for this kind.
+        return Some(unsafe { &*(obj.data as *const StrData) });
+    }
     if let Some(payload) = scalar_payload(v) {
         return as_str_data(payload);
     }
-    // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
-    let obj = unsafe { as_obj(v) }?;
-    if obj.kind != KIND_STR {
-        return None;
-    }
-    match obj.data_ref() {
-        ObjDataRef::Str(s) => Some(s),
-        _ => None,
-    }
+    None
 }
 
 /// Borrows the payload of a *plain* `str` (kind [`KIND_STR`]), excluding
@@ -8367,30 +8366,34 @@ pub(crate) fn instance_replace(instance: i64, changes: Vec<(String, i64)>) -> Op
 /// Guarded kind checks: `None` for every non-heap value and for heap objects
 /// of a different kind, so a malformed or mistyped value is never
 /// dereferenced as a container.
+#[inline]
 pub(crate) fn as_list(v: i64) -> Option<&'static [i64]> {
     if !is_heap(v) {
         return None;
     }
     // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
-    if obj.kind != KIND_LIST {
-        // A builtin-container subclass instance (`class L(list)`) owns a real
-        // list as its payload; its contents are that list's.
-        return container_payload_of(v, KIND_LIST).and_then(as_list);
+    if obj.kind == KIND_LIST {
+        // SAFETY: the allocator installed a `Vec<i64>` payload for this kind.
+        return Some(unsafe { (*(obj.data as *const Vec<i64>)).as_slice() });
     }
-    match obj.data_ref() {
-        ObjDataRef::List(items) => Some(items.as_slice()),
-        _ => None,
-    }
+    // A builtin-container subclass instance (`class L(list)`) owns a real
+    // list as its payload; its contents are that list's.
+    container_payload_of(v, KIND_LIST).and_then(as_list)
 }
 
 /// Borrows a dict's payload (entries plus key index).
+#[inline]
 pub(crate) fn as_dict_data(v: i64) -> Option<&'static DictData> {
     if !is_heap(v) {
         return None;
     }
     // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
+    if obj.kind == KIND_DICT {
+        // SAFETY: the allocator installed a `DictData` payload for this kind.
+        return Some(unsafe { &*(obj.data as *const crate::core::container::DictData) });
+    }
     if obj.kind == KIND_INSTANCE {
         // A mapping instance such as `os.environ` (`os._Environ`) carries its
         // backing dict as a hidden attribute; the mapping protocol and the
@@ -8398,13 +8401,7 @@ pub(crate) fn as_dict_data(v: i64) -> Option<&'static DictData> {
         let storage = instance_attr(v, MAPPING_STORAGE_ATTR)?;
         return as_dict_data(storage);
     }
-    if obj.kind != KIND_DICT {
-        return None;
-    }
-    match obj.data_ref() {
-        ObjDataRef::Dict(dict) => Some(dict),
-        _ => None,
-    }
+    None
 }
 
 /// Hidden instance attribute that stores a mapping instance's backing dict.
@@ -8414,21 +8411,20 @@ pub(crate) fn as_dict(v: i64) -> Option<&'static [(i64, i64)]> {
     as_dict_data(v).map(|dict| dict.entries())
 }
 
+#[inline]
 pub(crate) fn as_tuple(v: i64) -> Option<&'static [i64]> {
     if !is_heap(v) {
         return None;
     }
     // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
-    if obj.kind != KIND_TUPLE {
-        // `class T(tuple)` (unittest.mock's `_Call`): the instance behaves as
-        // the tuple it carries, exactly like CPython's `tuple` subtype.
-        return container_payload_of(v, KIND_TUPLE).and_then(as_tuple);
+    if obj.kind == KIND_TUPLE {
+        // SAFETY: the allocator installed a `Vec<i64>` payload for this kind.
+        return Some(unsafe { (*(obj.data as *const Vec<i64>)).as_slice() });
     }
-    match obj.data_ref() {
-        ObjDataRef::Tuple(items) => Some(items.as_slice()),
-        _ => None,
-    }
+    // `class T(tuple)` (unittest.mock's `_Call`): the instance behaves as
+    // the tuple it carries, exactly like CPython's `tuple` subtype.
+    container_payload_of(v, KIND_TUPLE).and_then(as_tuple)
 }
 
 pub(crate) fn as_set(v: i64) -> Option<&'static [i64]> {
@@ -8515,6 +8511,7 @@ pub(crate) fn as_frozenset(v: i64) -> Option<&'static [i64]> {
 ///
 /// This is the allocation-free fast path. A big range returns `None`; use
 /// [`range_bounds`] for the exact view of every range.
+#[inline]
 pub(crate) fn as_range(v: i64) -> Option<(i64, i64, i64)> {
     if !is_heap(v) {
         return None;
@@ -8524,12 +8521,11 @@ pub(crate) fn as_range(v: i64) -> Option<(i64, i64, i64)> {
     if obj.kind != KIND_RANGE {
         return None;
     }
-    match obj.data_ref() {
-        ObjDataRef::Range { data } => match &data.exact {
-            None => Some((data.start, data.stop, data.step)),
-            Some(_) => None,
-        },
-        _ => None,
+    // SAFETY: the allocator installed a `RangeData` payload for this kind.
+    let data = unsafe { &*(obj.data as *const RangeData) };
+    match &data.exact {
+        None => Some((data.start, data.stop, data.step)),
+        Some(_) => None,
     }
 }
 
@@ -14894,7 +14890,21 @@ pub(crate) fn is_exact_integer(v: i64) -> bool {
 /// The `index`-th value of `range(start, stop, step)`, or `None` when the
 /// index is past the end. Arithmetic is done in `i128`; out-of-range
 /// intermediates are reported as the end of the range.
+#[inline]
 pub(crate) fn range_item(start: i64, stop: i64, step: i64, index: usize) -> Option<i64> {
+    // The overwhelmingly common `range(n)` / `range(a, b)` step walks by one:
+    // keep it in tagged-integer arithmetic without the 128-bit multiply.
+    if step == 1 {
+        // `index` can exceed `i64::MAX` for a range whose length approaches
+        // `usize::MAX` (`range(i64::MIN, i64::MAX)`); evaluate in `i128` so
+        // the in-range check still lands on an exact `i64`.
+        let value = i128::from(start) + index as i128;
+        return (value < i128::from(stop)).then_some(value as i64);
+    }
+    if step == -1 {
+        let value = i128::from(start) - index as i128;
+        return (value > i128::from(stop)).then_some(value as i64);
+    }
     if step == 0 {
         return None;
     }
@@ -14948,6 +14958,57 @@ pub(crate) fn range_repr(start: i64, stop: i64, step: i64) -> String {
     } else {
         format!("range({start}, {stop}, {step})")
     }
+}
+
+/// Whether `v` is an immediate scalar or a plain native builtin object (not
+/// a user instance, subclass wrapper, module, class, extension object, ...).
+///
+/// Such a receiver's attribute lookup is a pure builtin table lookup with no
+/// `__getattr__`/property/descriptor user code, so a dynamic method call may
+/// skip materialising a bound method when the lookup succeeds.
+#[inline]
+pub(crate) fn is_plain_builtin(v: i64) -> bool {
+    if is_int(v) || is_special(v) {
+        return matches!(v, NONE | FALSE | TRUE);
+    }
+    if !is_heap(v) {
+        return false;
+    }
+    // SAFETY: heap tag checked; object rooted for the call (the caller keeps
+    // the receiver alive across the lookup).
+    let Some(obj) = (unsafe { as_obj(v) }) else {
+        return false;
+    };
+    matches!(
+        obj.kind,
+        KIND_STR
+            | KIND_FLOAT
+            | KIND_LIST
+            | KIND_DICT
+            | KIND_TUPLE
+            | KIND_SET
+            | KIND_RANGE
+            | KIND_BYTES
+            | KIND_BYTEARRAY
+            | KIND_BIGINT
+            | KIND_MEMORYVIEW
+    )
+}
+
+/// Borrows a plain immutable `bytes` payload, excluding `bytearray` and
+/// user subclass instances (which may run user code or be mutated).
+#[inline]
+pub(crate) fn plain_bytes(v: i64) -> Option<&'static [u8]> {
+    if !is_heap(v) {
+        return None;
+    }
+    // SAFETY: heap tag checked; object rooted for the call.
+    let obj = unsafe { as_obj(v) }?;
+    if obj.kind != KIND_BYTES {
+        return None;
+    }
+    // SAFETY: the allocator installed a bytes payload for this kind.
+    Some(unsafe { (*(obj.data as *const Vec<u8>)).as_slice() })
 }
 
 /// Python type name, used in error messages.
