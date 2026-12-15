@@ -1883,7 +1883,7 @@ fn threading_local_class() -> i64 {
                 hydro_ir::MethodKind::Normal,
             ),
         ],
-        Vec::new(),
+        vec![("__hydro_threading_local__".to_string(), value::TRUE)],
     );
     let class_roots = heap::root_values(std::slice::from_ref(&class));
     globals::registry_set(KEY, class);
@@ -1925,6 +1925,24 @@ fn local_thread_dict(storage: i64) -> i64 {
     heap::release_roots(dict_roots);
     heap::release_roots(roots);
     dict
+}
+
+/// The calling thread's binding for `name` on a `threading.local` subclass,
+/// if this thread stored one. A local's per-thread attributes precede class
+/// attributes on lookup (CPython's `_thread._local` implements
+/// `__getattribute__`, not only `__getattr__`).
+pub(crate) fn local_thread_attribute(instance: i64, name: &str) -> Option<i64> {
+    let storage = local_storage(instance, false);
+    if storage == NONE {
+        return None;
+    }
+    let dict = local_thread_dict(storage);
+    value::as_dict(dict).and_then(|entries| {
+        entries
+            .iter()
+            .find(|(key, _)| value::as_str(*key) == Some(name))
+            .map(|(_, item)| *item)
+    })
 }
 
 /// `threading.local.__getattr__`: reads the calling thread's binding, raising

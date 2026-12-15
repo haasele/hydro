@@ -7,8 +7,11 @@ use super::asyncio::ASYNCIO;
 /// and the event-loop/task bookkeeping helpers, which the `asyncio` package
 /// imports from it (`futures.py`, `tasks.py`, `events.py`). The runtime
 /// resolves each of them through the alias to the pure-Python implementation,
-/// so the package keeps using the objects it already defined.
-pub(crate) static _ASYNCIO_CONSTANTS: [ConstantSpec; 22] = [
+/// so the package keeps using the objects it already defined. Every name is
+/// a constant so a `from _asyncio import name` binds a runtime module read
+/// (which resolves to the pure-Python object) instead of a fixed native
+/// function with the accelerator's narrower signature.
+pub(crate) static _ASYNCIO_CONSTANTS: [ConstantSpec; 23] = [
     // The package's own constants, mirrored so `_asyncio` keeps them.
     c("CancelledError", Type::Any),
     c("coroutines", Type::Any),
@@ -22,6 +25,7 @@ pub(crate) static _ASYNCIO_CONSTANTS: [ConstantSpec; 22] = [
     // `tasks.py`: `Task = _CTask = _asyncio.Task` and the task registry hooks.
     c("Task", Type::Any),
     c("all_tasks", Type::Any),
+    c("current_task", Type::Any),
     c("_register_task", Type::Any),
     c("_register_eager_task", Type::Any),
     c("_unregister_task", Type::Any),

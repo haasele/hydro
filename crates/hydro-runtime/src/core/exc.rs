@@ -1921,7 +1921,7 @@ pub(crate) fn frame_leave() {
     // a retained frame (still referenced by a traceback) leaves the strong
     // count above one and keeps its locals snapshot.
     data.live.store(false, Ordering::Relaxed);
-    let had_object = {
+    {
         let mut slot = data
             .object_root
             .lock()
@@ -1938,8 +1938,7 @@ pub(crate) fn frame_leave() {
             }
         }
         *cache = (0, NONE);
-        index.is_some()
-    };
+    }
     let base = data.locals.base.swap(0, Ordering::Relaxed);
     let slots = data.locals.slots.swap(0, Ordering::Relaxed);
     if base == 0 || slots == 0 {
@@ -1952,13 +1951,10 @@ pub(crate) fn frame_leave() {
     if Arc::strong_count(&data) > 1 {
         let dict = build_locals_dict(&data.locals.names, base as *mut i64, slots);
         // A materialised frame object exposes the snapshot to the collector
-        // (`ObjDataRef::Frame`), so a retained traceback keeps it alive without
-        // a process-wide root. A record kept alive only by a child's `parent`
-        // link has no frame object to trace it, so that rarer case still needs
-        // the global root until `f_back` materialises one.
-        if !had_object {
-            crate::heap::add_global_root(dict);
-        }
+        // (`ObjDataRef::Frame`), which also walks the `parent` chain, so a
+        // retained traceback or child record keeps this snapshot alive without
+        // a process-wide root. Rooting every snapshot here would leak one
+        // permanent root per exception whose stack was materialised.
         *data
             .locals
             .snapshot
@@ -2391,15 +2387,15 @@ pub(crate) fn frame_clear(frame: i64) -> Option<i64> {
         };
         return Some(raise_with_message(RUNTIME_ERROR, message));
     }
-    // The empty dict is rooted for the same reason `frame_leave` roots its
-    // snapshot: the record lives outside the collector's graph.
-    let locals = value::dict_new(Vec::new());
-    crate::heap::add_global_root(locals);
+    // Drop the locals snapshot without allocating a fresh rooted dict per
+    // call: `traceback.clear_frames` clears the same frame once per caught
+    // exception, so a new process-wide root here would grow without bound.
+    // `frame_locals` reports an empty dict for a record without a snapshot.
     *data
         .locals
         .snapshot
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(locals);
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     data.locals.slots.store(0, Ordering::Relaxed);
     *data
         .trace

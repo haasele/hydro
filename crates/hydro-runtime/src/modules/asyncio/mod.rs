@@ -2046,7 +2046,7 @@ fn accelerator_member(name: &str) -> Option<(&'static str, &str)> {
         "Future" | "future_add_to_awaited_by" | "future_discard_from_awaited_by" => {
             ("asyncio.futures", name)
         }
-        "Task" | "all_tasks" => ("asyncio.tasks", name),
+        "Task" | "all_tasks" | "current_task" => ("asyncio.tasks", name),
         "_register_task" | "_register_eager_task" | "_unregister_task"
         | "_unregister_eager_task" | "_enter_task" | "_leave_task" | "_swap_current_task" => {
             ("asyncio.tasks", name)

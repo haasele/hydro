@@ -62,7 +62,7 @@ pub(crate) static TYPES_FUNCTIONS: [FunctionSpec; 9] = [
         f("MappingProxyType", 1, 1, Type::Any),
 ];
 
-pub(crate) static TYPES_CONSTANTS: [ConstantSpec; 24] = [
+pub(crate) static TYPES_CONSTANTS: [ConstantSpec; 25] = [
         c("CodeType", Type::Any),
         // CPython removed `ClassType` in 3 but the `six` compatibility layer
         // still references it in a version-guarded branch; keep the alias so
@@ -76,6 +76,9 @@ pub(crate) static TYPES_CONSTANTS: [ConstantSpec; 24] = [
         c("MethodType", Type::Any),
         c("GeneratorType", Type::Any),
         c("CoroutineType", Type::Any),
+        // The adaptor `types.coroutine` returns around a generator-like
+        // call result (`test_asyncio/test_pep492` inspects it).
+        c("_GeneratorWrapper", Type::Any),
         c("AsyncGeneratorType", Type::Any),
         c("EllipsisType", Type::Any),
         c("NotImplementedType", Type::Any),

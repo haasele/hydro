@@ -327,7 +327,7 @@ pub(crate) static IO_FUNCTIONS: [FunctionSpec; 19] = [
     f("open_code", 1, 1, Type::Any),
 ];
 
-pub(crate) static SOCKET_FUNCTIONS: [FunctionSpec; 27] = [
+pub(crate) static SOCKET_FUNCTIONS: [FunctionSpec; 28] = [
     // The runtime binds these keyword names itself, so the spec keeps the
     // parameter list empty (the frontend still validates the arity).
     kw_dynamic("socket", 0, 3, Type::Any, &[]),
@@ -369,6 +369,7 @@ pub(crate) static SOCKET_FUNCTIONS: [FunctionSpec; 27] = [
     f("sethostname", 1, 1, Type::None),
     f("socketpair", 0, 3, Type::Any),
     f("getaddrinfo", 2, 6, Type::List),
+    kw("getnameinfo", 1, 2, Type::Tuple, &["sockaddr", "flags"]),
     f("gethostbyname", 1, 1, Type::Str),
     // `getfqdn([name])`: the fully qualified domain name; the optional name
     // binds by keyword in CPython's Python-level wrapper.

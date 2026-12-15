@@ -138,6 +138,79 @@ Verification is provided by the gate tests in
   chain contains `.hydro/`, `lib-dynload`, `/usr/lib/python`, or
   `site-packages`.
 
+## asyncio coverage (2026-12-14)
+
+CPython 3.14.9's `asyncio` public surface is **95 names** in
+`asyncio.__all__`, spread across the package and its submodules. The original
+native `asyncio` spec exposed only 15 functions and 4 constants:
+
+| Area | CPython names | Before | Current provider |
+| --- | ---: | --- | --- |
+| `asyncio` top level | 95 | 15 functions + 4 constants | vendored `stdlib/py/asyncio/__init__.py` |
+| `asyncio.locks` | 6 (`Lock`, `Event`, `Condition`, `Semaphore`, `BoundedSemaphore`, `Barrier`) | missing | vendored pure Python |
+| `asyncio.queues` | 6 (`Queue`, `PriorityQueue`, `LifoQueue`, `QueueFull`, `QueueEmpty`, `QueueShutDown`) | missing | vendored pure Python |
+| `asyncio.streams` | 7 (`StreamReader`, `StreamWriter`, `StreamReaderProtocol`, `open_connection`, `start_server`, `open_unix_connection`, `start_unix_server`) | missing | vendored pure Python |
+| `asyncio.exceptions` | 7 (`BrokenBarrierError`, `CancelledError`, `InvalidStateError`, `TimeoutError`, `IncompleteReadError`, `LimitOverrunError`, `SendfileNotAvailableError`) | missing | vendored pure Python |
+| `asyncio.events` | 12 (`AbstractEventLoop`, `AbstractServer`, `Handle`, `TimerHandle`, policy/loop selectors) | partial native spec | vendored pure Python |
+| `asyncio.futures` | 5 (`Future`, `wrap_future`, `isfuture`, awaited-by helpers) | missing | vendored pure Python |
+| `asyncio.tasks` | 21 (`Task`, `create_task`, `wait`, `wait_for`, `as_completed`, `gather`, `shield`, `ensure_future`, `run_coroutine_threadsafe`, `current_task`, `all_tasks`, `create_eager_task_factory`, `eager_task_factory`, registry hooks) | partial native spec | vendored pure Python |
+| `asyncio.timeouts` | 3 (`Timeout`, `timeout`, `timeout_at`) | partial native spec | vendored pure Python |
+| `asyncio.taskgroups` | 1 (`TaskGroup`) | partial native spec | vendored pure Python |
+| `asyncio.runners` | 2 (`Runner`, `run`) | partial native spec | vendored pure Python |
+| `asyncio.subprocess` | 2 (`create_subprocess_exec`, `create_subprocess_shell`) | missing | vendored pure Python |
+| `asyncio.protocols` | 5 | missing | vendored pure Python |
+| `asyncio.transports` | 6 | missing | vendored pure Python |
+| `asyncio.threads` | 1 (`to_thread`) | missing | vendored pure Python |
+| `asyncio.staggered` | 1 (`staggered_race`) | partial native spec | vendored pure Python |
+| `asyncio.graph` | 5 (call-graph helpers) | missing | vendored pure Python |
+| `asyncio.coroutines` | 2 (`iscoroutinefunction`, `iscoroutine`) | partial native spec | vendored pure Python |
+| `asyncio.base_events` | 2 (`BaseEventLoop`, `Server`) | missing | vendored pure Python |
+| `asyncio.selector_events` | 1 (`BaseSelectorEventLoop`) | missing | vendored pure Python |
+| `asyncio.unix_events` | 2 (`SelectorEventLoop`, `EventLoop`) | missing | vendored pure Python |
+
+The **79 top-level names missing from the original native spec** were:
+`ALL_COMPLETED`, `AbstractEventLoop`, `AbstractServer`, `Barrier`,
+`BaseEventLoop`, `BaseProtocol`, `BaseTransport`, `BoundedSemaphore`,
+`BrokenBarrierError`, `BufferedProtocol`, `Condition`, `DatagramProtocol`,
+`DatagramTransport`, `Event`, `EventLoop`, `FIRST_COMPLETED`,
+`FIRST_EXCEPTION`, `FrameCallGraphEntry`, `Future`, `FutureCallGraph`,
+`Handle`, `IncompleteReadError`, `InvalidStateError`, `LifoQueue`,
+`LimitOverrunError`, `Lock`, `PriorityQueue`, `Protocol`, `Queue`,
+`QueueEmpty`, `QueueFull`, `QueueShutDown`, `ReadTransport`,
+`SelectorEventLoop`, `Semaphore`, `SendfileNotAvailableError`, `Server`,
+`StreamReader`, `StreamReaderProtocol`, `StreamWriter`, `SubprocessProtocol`,
+`SubprocessTransport`, `Task`, `Timeout`, `TimeoutError`, `TimerHandle`,
+`Transport`, `WriteTransport`, `_enter_task`, `_get_running_loop`,
+`_leave_task`, `_register_task`, `_set_running_loop`, `_unregister_task`,
+`all_tasks`, `as_completed`, `capture_call_graph`,
+`create_eager_task_factory`, `create_subprocess_exec`,
+`create_subprocess_shell`, `eager_task_factory`, `ensure_future`,
+`format_call_graph`, `future_add_to_awaited_by`,
+`future_discard_from_awaited_by`, `get_event_loop_policy`, `isfuture`,
+`open_connection`, `open_unix_connection`, `print_call_graph`,
+`run_coroutine_threadsafe`, `set_event_loop_policy`, `shield`, `start_server`,
+`start_unix_server`, `timeout_at`, `to_thread`, `wait`, `wrap_future`.
+In addition the native value for `get_event_loop`/`set_event_loop`/policies,
+future/task classes, streams, subprocesses and exception classes was either
+absent or replaced by placeholders.
+
+Implementation: `asyncio` and the two native shadowed support modules
+`selectors` and `unittest` are served from the vendored CPython 3.14.9 pure
+sources (`stdlib/py/asyncio`, `selectors.py`, `unittest/`), with `_asyncio`
+forwarding accelerator names to the pure classes once they exist. The runtime
+provides the required low-level compatibility: coroutine `send`/`throw`/`close`
+and `await`-yield propagation so pure `Task.__step` can drive Hydro coroutines,
+the native non-blocking socket/select operations, `sys.get_asyncgen_hooks`/
+`set_asyncgen_hooks`, real `threading.local` subclass attribute precedence,
+`sys._getframe` / frame `clear()`, and callback/thread-safe loop primitives.
+`asyncio`'s thread-safety (`call_soon_threadsafe`, `run_coroutine_threadsafe`,
+`to_thread`) uses the self-pipe selector loop over Hydro's native threads with
+no GIL.
+
+Known remaining limits (kept in sync with `docs/FULL_COMPAT.md`): see the
+`asyncio` section there for the official `Lib/test/test_asyncio` result and
+first failures.
+
 ## Patch policy
 
 `stdlib/py/` is preferred byte-identical to upstream. Any deviation must be:

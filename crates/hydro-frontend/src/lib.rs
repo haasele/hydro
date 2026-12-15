@@ -2898,11 +2898,14 @@ impl ModuleLoader {
                         // linked, but the ordering pass may place it after
                         // the importer.
                         if deferred {
-                            let target = if source_backed_native_submodule(&module_name) {
-                                vec![module_name.clone()]
+                            let mut target = if source_backed_native_submodule(&module_name) {
+                                let mut target = vec![module_name.clone()];
+                                target.extend(vendored_native_member(&module_name, &s.names));
+                                target
                             } else {
                                 vendored_native_member(&module_name, &s.names)
                             };
+                            target.dedup();
                             for full in target {
                                 let deps_before = scan.deps.len();
                                 self.resolve_import(
@@ -2936,18 +2939,23 @@ impl ModuleLoader {
                         if source_backed_native_submodule(&module_name) {
                             // The spec is only interface metadata; the
                             // implementation is the vendored source, so link
-                            // the module itself and its body runs.
-                            self.resolve_import(
-                                source,
-                                display,
-                                package,
-                                importer_dir,
-                                root,
-                                &module_name,
-                                s.range,
-                                scan,
-                                conditional,
-                            );
+                            // the module itself and any vendored child
+                            // submodule named by this import.
+                            let mut fulls = vec![module_name.clone()];
+                            fulls.extend(vendored_native_member(&module_name, &s.names));
+                            for full in fulls {
+                                self.resolve_import(
+                                    source,
+                                    display,
+                                    package,
+                                    importer_dir,
+                                    root,
+                                    &full,
+                                    s.range,
+                                    scan,
+                                    conditional,
+                                );
+                            }
                         } else {
                             for full in vendored_native_member(&module_name, &s.names) {
                                 self.resolve_import(
@@ -4146,7 +4154,20 @@ fn vendored_native_submodule(name: &str) -> Option<(&'static str, &'static str)>
 /// spec as a native stub would leave the imported module empty, so the loader
 /// has to serve these from their source instead of short-circuiting.
 pub(crate) fn source_backed_native_submodule(name: &str) -> bool {
-    vendored_native_submodule(name).is_some() || vendored_native_source(name).is_some()
+    vendored_native_submodule(name).is_some()
+        || vendored_native_source(name).is_some()
+        // The asyncio package's submodules are vendored CPython source even
+        // though their central specs exist; the package itself is mapped in
+        // `vendored_native_source_file`, so the normal package-chain resolver
+        // loads the parent first and gives each child its `asyncio` package.
+        || matches!(
+            name,
+            "asyncio.coroutines"
+                | "asyncio.events"
+                | "asyncio.staggered"
+                | "unittest.result"
+                | "unittest.util"
+        )
 }
 
 /// Whether `name` is served by a native spec with no vendored source
@@ -4263,6 +4284,16 @@ fn vendored_native_source_file(name: &str) -> Option<(&'static str, &'static str
         // The native `gzip` module only covers the decompression helpers;
         // `GzipFile` and the text/iterator surface are the vendored source.
         "gzip" => Some(("gzip.py", "")),
+        // `asyncio` is CPython's complete pure-Python package over the
+        // coroutine fiber protocol; the native spec only provides the
+        // low-level hooks and is shadowed by the vendored package.
+        "asyncio" => Some(("asyncio/__init__.py", "asyncio")),
+        // `selectors` and `unittest` are complete pure-Python packages whose
+        // full CPython surfaces (BaseSelector/SelectorKey, the
+        // IsolatedAsyncioTestCase async runner and friends) need the vendored
+        // source rather than the partial native spec.
+        "selectors" => Some(("selectors.py", "")),
+        "unittest" => Some(("unittest/__init__.py", "unittest")),
         _ => None,
     }
 }

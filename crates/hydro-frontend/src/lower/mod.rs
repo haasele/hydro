@@ -2470,29 +2470,51 @@ pub(crate) fn module_all_names(stmts: &[ast::Stmt]) -> Option<Vec<String>> {
         Some(names)
     }
 
-    let mut all = None;
-    for stmt in stmts {
-        match stmt {
-            ast::Stmt::Assign(assign) => {
-                if assign
-                    .targets
-                    .iter()
-                    .any(|target| matches!(target, ast::Expr::Name(name) if name.id.as_str() == "__all__"))
-                {
-                    all = literal(&assign.value);
+    fn collect(stmts: &[ast::Stmt], all: &mut Option<Vec<String>>) {
+        for stmt in stmts {
+            match stmt {
+                ast::Stmt::Assign(assign) => {
+                    if assign
+                        .targets
+                        .iter()
+                        .any(|target| matches!(target, ast::Expr::Name(name) if name.id.as_str() == "__all__"))
+                    {
+                        *all = literal(&assign.value);
+                    }
                 }
+                ast::Stmt::AnnAssign(assign) if matches!(&*assign.target, ast::Expr::Name(name) if name.id.as_str() == "__all__") =>
+                {
+                    *all = assign.value.as_deref().and_then(literal);
+                }
+                ast::Stmt::AugAssign(assign) if matches!(&*assign.target, ast::Expr::Name(name) if name.id.as_str() == "__all__") =>
+                {
+                    let extra = literal(&assign.value);
+                    match (all.as_mut(), extra) {
+                        (Some(names), Some(extra)) => {
+                            for name in extra {
+                                if !names.contains(&name) {
+                                    names.push(name);
+                                }
+                            }
+                        }
+                        _ => *all = None,
+                    }
+                }
+                // A platform/feature guard whose truth is statically known
+                // (`if hasattr(socket, 'AF_UNIX'): __all__ += (...)`) contributes
+                // its names on hosts where the branch runs.
+                ast::Stmt::If(branch) => match static_if_branch(&branch.test, "") {
+                    Some(true) => collect(&branch.body, all),
+                    Some(false) => collect(&branch.orelse, all),
+                    None => {}
+                },
+                _ => {}
             }
-            ast::Stmt::AnnAssign(assign) if matches!(&*assign.target, ast::Expr::Name(name) if name.id.as_str() == "__all__") =>
-            {
-                all = assign.value.as_deref().and_then(literal);
-            }
-            ast::Stmt::AugAssign(assign) if matches!(&*assign.target, ast::Expr::Name(name) if name.id.as_str() == "__all__") =>
-            {
-                all = None;
-            }
-            _ => {}
         }
     }
+
+    let mut all = None;
+    collect(stmts, &mut all);
     all
 }
 
@@ -7173,7 +7195,18 @@ impl<'a> Lowerer<'a> {
     /// CPython source, so an import of the module must bind the compiled unit
     /// instead of the native table.
     fn prefer_source_module(&self, name: &str) -> bool {
-        self.user_modules.contains_key(name) && crate::source_backed_native_submodule(name)
+        // A source-backed module that is part of this program is served by its
+        // vendored source instead of the native spec. This also covers a
+        // package's own `__init__.py` (`from . import sub` sees the package
+        // itself) and a submodule whose ancestor package is still initializing
+        // (`asyncio/events.py` importing `asyncio` before the package unit is
+        // linked). An isolated check with no linked module keeps the native
+        // spec so static checks still resolve the module's declared surface.
+        crate::source_backed_native_submodule(name)
+            && (self.user_modules.contains_key(name)
+                || self.late_modules.contains(name)
+                || self.is_initializing_ancestor(name)
+                || name == self.dunder_name)
     }
 
     fn collect_import(
@@ -7416,6 +7449,33 @@ impl<'a> Lowerer<'a> {
             && self.collect_optional_import_from(s, imported, statement)
         {
             return;
+        }
+
+        // Importing a submodule sets it as an attribute of the parent
+        // package. In a package `__init__.py` the package and module
+        // namespaces are the same object, so `from .sub import *` (or
+        // `from .sub import name`) also binds `sub` in the package globals
+        // (`asyncio.__all__` reads `base_events.__all__` after the star
+        // imports).
+        if !nested && scope == ImportScope::Module && self.package == self.dunder_name {
+            let prefix = format!("{}.", self.dunder_name);
+            if let Some(child) = imported.strip_prefix(&prefix) {
+                if !child.is_empty()
+                    && !child.contains('.')
+                    && self.user_modules.contains_key(imported)
+                    && self.claim_import_binding(child, false)
+                {
+                    self.user_module_aliases
+                        .insert(child.to_string(), imported.to_string());
+                    self.star_bindings
+                        .entry(statement)
+                        .or_default()
+                        .push(StarBinding::Module {
+                            name: child.to_string(),
+                            module: imported.to_string(),
+                        });
+                }
+            }
         }
 
         if let Some(module) =
@@ -8722,6 +8782,20 @@ impl<'a> Lowerer<'a> {
         col: u32,
     ) -> Option<HStmt> {
         let mut stores = Vec::new();
+        // A package `from .sub import name` also publishes the child module
+        // itself as a package attribute; star imports emit their recorded
+        // bindings in the wildcard branch below.
+        if !s.names.iter().any(|alias| alias.name.as_str() == "*") {
+            let statement = u32::from(s.range.start()) as usize;
+            if let Some(bindings) = self.star_bindings.get(&statement).cloned() {
+                for binding in &bindings {
+                    if let StarBinding::Module { name, module } = binding {
+                        let value = self.module_ref_expr(module, line, col);
+                        stores.push(self.session_global_store(name, value, line, col));
+                    }
+                }
+            }
+        }
         for alias in &s.names {
             if alias.name.as_str() == "*" {
                 // A star import binds real module attributes: an imported

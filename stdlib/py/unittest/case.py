@@ -808,6 +808,39 @@ class TestCase(object):
                the_exception = cm.exception
                self.assertEqual(the_exception.error_code, 3)
         """
+        # Fast path for the common callable form with a single exception
+        # class: the context object, protocol methods and traceback clearing
+        # are unnecessary when the callable raises the expected exception,
+        # because the short-lived context is discarded immediately. Failure
+        # paths still build the context so messages and tracebacks match.
+        if (args and isinstance(expected_exception, type)
+                and issubclass(expected_exception, BaseException)):
+            callable_obj = args[0]
+            rest = args[1:]
+            try:
+                if kwargs:
+                    callable_obj(*rest, **kwargs)
+                elif len(rest) == 1:
+                    callable_obj(rest[0])
+                elif not rest:
+                    callable_obj()
+                elif len(rest) == 2:
+                    callable_obj(rest[0], rest[1])
+                else:
+                    callable_obj(*rest)
+            except expected_exception:
+                return None
+            except BaseException as exc:
+                context = _AssertRaisesContext(expected_exception, self)
+                context.__exit__(type(exc), exc, exc.__traceback__)
+                raise
+            context = _AssertRaisesContext(expected_exception, self)
+            try:
+                context.obj_name = callable_obj.__name__
+            except AttributeError:
+                context.obj_name = str(callable_obj)
+            context.__exit__(None, None, None)
+            return None
         context = _AssertRaisesContext(expected_exception, self)
         try:
             return context.handle('assertRaises', args, kwargs)
@@ -921,6 +954,12 @@ class TestCase(object):
         """Fail if the two objects are unequal as determined by the '=='
            operator.
         """
+        first_type = type(first)
+        if first_type is type(second) and first_type not in self._type_equality_funcs:
+            if first == second:
+                return
+            self._baseAssertEqual(first, second, msg=msg)
+            return
         assertion_func = self._getAssertEqualityFunc(first, second)
         assertion_func(first, second, msg=msg)
 

@@ -445,10 +445,99 @@ fn getattr(name: &str) -> Option<i64> {
     }
 }
 
+/// `sys.get_asyncgen_hooks()`: the installed async-generator lifecycle hooks.
+fn sys_get_asyncgen_hooks() -> i64 {
+    let firstiter = globals::registry_get("sys.asyncgen_hooks.firstiter").unwrap_or(NONE);
+    let finalizer = globals::registry_get("sys.asyncgen_hooks.finalizer").unwrap_or(NONE);
+    structseq_new(&ASYNCGEN_HOOKS_LAYOUT, vec![firstiter, finalizer])
+}
+
+/// `sys.set_asyncgen_hooks(firstiter=None, finalizer=None)`: installs the
+/// async-generator lifecycle hooks. Omitted hooks keep their prior value;
+/// an explicit `None` clears a hook. Both arguments are validated before
+/// either hook changes, matching CPython's all-or-nothing update.
+fn sys_set_asyncgen_hooks(args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    let mut firstiter: Option<i64> = args.first().copied();
+    let mut finalizer: Option<i64> = args.get(1).copied();
+    for (name, item) in keywords {
+        match name.as_str() {
+            "firstiter" => {
+                if firstiter.is_some() {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        "set_asyncgen_hooks() got multiple values for argument 'firstiter'",
+                    );
+                }
+                firstiter = Some(*item);
+            }
+            "finalizer" => {
+                if finalizer.is_some() {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        "set_asyncgen_hooks() got multiple values for argument 'finalizer'",
+                    );
+                }
+                finalizer = Some(*item);
+            }
+            other => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "set_asyncgen_hooks() got an unexpected keyword argument '{other}'"
+                    ),
+                );
+            }
+        }
+    }
+    for (name, item) in [("firstiter", firstiter), ("finalizer", finalizer)] {
+        if let Some(item) = item {
+            if item != NONE && crate::builtins::callable(item) != TRUE {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "{name} must be callable or None, not '{}'",
+                        value::type_name(item)
+                    ),
+                );
+            }
+        }
+    }
+    if let Some(item) = firstiter {
+        globals::registry_set("sys.asyncgen_hooks.firstiter", item);
+    }
+    if let Some(item) = finalizer {
+        globals::registry_set("sys.asyncgen_hooks.finalizer", item);
+    }
+    NONE
+}
+
+/// Keyword-aware `sys` dispatch; only `set_asyncgen_hooks` currently carries
+/// dynamic keyword arguments.
+fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    match function {
+        "set_asyncgen_hooks" => sys_set_asyncgen_hooks(args, keywords),
+        _ => exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("sys.{function}() does not accept keyword arguments"),
+        ),
+    }
+}
+
+/// Struct-sequence layout for `sys.get_asyncgen_hooks()`.
+static ASYNCGEN_HOOKS_LAYOUT: StructSeqLayout = StructSeqLayout {
+    name: "sys.asyncgen_hooks",
+    module: "sys",
+    type_name: "asyncgen_hooks",
+    sequence: &["firstiter", "finalizer"],
+    unnamed: 0,
+    extras: &[],
+};
+
 /// Entry points consumed by the shared dispatchers through the generated
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call_module: Some(call_module),
+    call_kw: Some(call_kw),
     constant: Some(constant),
     getattr: Some(getattr),
     function_spec: Some(function_spec),
@@ -1029,6 +1118,8 @@ fn sys_call(function: &str, args: &[i64]) -> i64 {
         "set_coroutine_origin_tracking_depth" => {
             crate::core::trace::set_coroutine_origin_depth(args.first().copied().unwrap_or(NONE))
         }
+        "get_asyncgen_hooks" => sys_get_asyncgen_hooks(),
+        "set_asyncgen_hooks" => sys_set_asyncgen_hooks(args, &[]),
         "is_finalizing" => encode_int(0),
         "getrecursionlimit" => sys_getrecursionlimit(),
         "getsizeof" => sys_getsizeof(args),

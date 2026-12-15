@@ -682,6 +682,8 @@ module sys
   fn getprofile min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn get_coroutine_origin_tracking_depth min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn set_coroutine_origin_tracking_depth min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn get_asyncgen_hooks min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn set_asyncgen_hooks min=0 max=2 ret=None params=[] dynamic_keywords=true
   fn displayhook min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn call_tracing min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn remote_exec min=2 max=2 ret=None params=[] dynamic_keywords=false
@@ -1701,6 +1703,7 @@ module _thread
   fn get_ident min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn allocate_lock min=0 max=0 ret=Any params=[] dynamic_keywords=false
   fn RLock min=0 max=0 ret=Any params=[] dynamic_keywords=false
+  fn interrupt_main min=0 max=1 ret=None params=[] dynamic_keywords=false
   fn _count min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn stack_size min=0 max=1 ret=Int params=[] dynamic_keywords=false
   const _local ty=Any
@@ -2134,6 +2137,7 @@ module socket
   fn sethostname min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn socketpair min=0 max=3 ret=Any params=[] dynamic_keywords=false
   fn getaddrinfo min=2 max=6 ret=List params=[] dynamic_keywords=false
+  fn getnameinfo min=1 max=2 ret=Tuple params=["sockaddr", "flags"] dynamic_keywords=false
   fn gethostbyname min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn getfqdn min=0 max=1 ret=Str params=["name"] dynamic_keywords=false
   fn inet_pton min=2 max=2 ret=Bytes params=[] dynamic_keywords=false
@@ -2265,6 +2269,7 @@ module _socket
   fn sethostname min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn socketpair min=0 max=3 ret=Any params=[] dynamic_keywords=false
   fn getaddrinfo min=2 max=6 ret=List params=[] dynamic_keywords=false
+  fn getnameinfo min=1 max=2 ret=Tuple params=["sockaddr", "flags"] dynamic_keywords=false
   fn gethostbyname min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn getfqdn min=0 max=1 ret=Str params=["name"] dynamic_keywords=false
   fn inet_pton min=2 max=2 ret=Bytes params=[] dynamic_keywords=false
@@ -3395,6 +3400,7 @@ module types
   const MethodType ty=Any
   const GeneratorType ty=Any
   const CoroutineType ty=Any
+  const _GeneratorWrapper ty=Any
   const AsyncGeneratorType ty=Any
   const EllipsisType ty=Any
   const NotImplementedType ty=Any
@@ -5238,6 +5244,7 @@ module _types
   const MethodType ty=Any
   const GeneratorType ty=Any
   const CoroutineType ty=Any
+  const _GeneratorWrapper ty=Any
   const AsyncGeneratorType ty=Any
   const EllipsisType ty=Any
   const NotImplementedType ty=Any
@@ -6191,6 +6198,7 @@ module _asyncio
   const future_discard_from_awaited_by ty=Any
   const Task ty=Any
   const all_tasks ty=Any
+  const current_task ty=Any
   const _register_task ty=Any
   const _register_eager_task ty=Any
   const _unregister_task ty=Any

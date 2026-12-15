@@ -766,6 +766,13 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
     if let Some(target) = alias_target(module) {
         return module_get_named(target, name);
     }
+    // A source-backed compiled module may define PEP 562 `__getattr__`
+    // (`unittest`'s lazy `IsolatedAsyncioTestCase`, `asyncio`'s deprecated
+    // policy aliases). Module metadata and dunders were handled above; the
+    // hook is the module's own fallback before the native spec table.
+    if let Some(value) = call_module_getattr(module, name) {
+        return value;
+    }
     // Directory-owned modules may materialise attributes the central spec
     // cannot express (bisect's alias-identical function values). The lookup
     // follows the alias delegation above, so a spelling such as `_bisect`
@@ -853,9 +860,6 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
 /// raised `AttributeError`) is returned unchanged. Returns `None` when the
 /// module defines no hook.
 fn call_module_getattr(module: &str, name: &str) -> Option<i64> {
-    if stdlib::module(module).is_some() {
-        return None;
-    }
     let hook = globals::lookup(module, "__getattr__")?;
     let argument = value::str_alloc(name.to_string());
     let roots = crate::heap::root_values(&[argument]);

@@ -52,6 +52,61 @@ use hydro_ir::{MethodKind, ParamKind};
 use num_bigint::{BigInt, Sign};
 
 /// Dispatches `obj.<name>(args...)`.
+/// Hot keyword-free dispatch for read-only `bytes`/`bytearray` search and
+/// prefix methods. These run inside tight pure-Python loops; avoiding the
+/// method-name allocation, argument-vector copy and long receiver-kind
+/// cascade makes them substantially cheaper.
+fn fast_bytes_method(
+    obj: i64,
+    name: *const u8,
+    name_len: usize,
+    argc: usize,
+    argv: *const i64,
+) -> Option<i64> {
+    if value::as_instance(obj).is_some() || name.is_null() {
+        return None;
+    }
+    value::as_bytes(obj)?;
+    // SAFETY: the ABI guarantees `name..name+name_len` is readable.
+    let raw = unsafe { std::slice::from_raw_parts(name, name_len) };
+    let method = match raw {
+        b"startswith" => "startswith",
+        b"endswith" => "endswith",
+        b"find" => "find",
+        b"index" => "index",
+        b"rfind" => "rfind",
+        b"rindex" => "rindex",
+        b"count" => "count",
+        _ => return None,
+    };
+    let args: &[i64] = if argc == 0 {
+        &[]
+    } else {
+        if argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>() {
+            return None;
+        }
+        // SAFETY: checked above; caller contract.
+        unsafe { std::slice::from_raw_parts(argv, argc) }
+    };
+    if value::as_bytearray(obj).is_some() {
+        let needs_snapshot = args.iter().any(|arg| value::as_instance(*arg).is_some());
+        let snapshot =
+            needs_snapshot.then(|| value::as_bytearray(obj).cloned().unwrap_or_default());
+        let data = match &snapshot {
+            Some(bytes) => bytes.as_slice(),
+            None => value::as_bytearray(obj).map(Vec::as_slice).unwrap_or(&[]),
+        };
+        Some(bytes_method(obj, data, method, args))
+    } else {
+        Some(bytes_method(
+            obj,
+            value::as_bytes(obj).unwrap_or(&[]),
+            method,
+            args,
+        ))
+    }
+}
+
 pub(crate) fn call(
     obj: i64,
     name: *const u8,
@@ -62,6 +117,9 @@ pub(crate) fn call(
     let Some(_recursion) = crate::fiber::enter_python_call() else {
         return crate::fiber::recursion_error();
     };
+    if let Some(result) = fast_bytes_method(obj, name, name_len, argc, argv) {
+        return result;
+    }
     let Some(method) = decode_name(name, name_len) else {
         return attribute_error(obj, "");
     };
@@ -391,11 +449,13 @@ pub(crate) fn call(
         return descriptor_value_method(obj, &method, &args);
     }
     if let Some(bytes) = value::as_bytes(obj) {
-        // Same rule as for strings: copy the payload out first.
+        // Same rule as for strings: mutable bytearrays use a private copy,
+        // while immutable bytes are processed in place.
         if method == "fromhex" {
             return bytes_fromhex_on_instance(obj, &args);
         }
-        return bytes_method(obj, bytes.to_vec(), &method, &args);
+        let snapshot = value::as_bytearray(obj).map(|_| bytes.to_vec());
+        return bytes_method(obj, snapshot.as_deref().unwrap_or(bytes), &method, &args);
     }
     if value::range_bounds(obj).is_some() {
         return range_method(obj, &method, &args);
@@ -656,16 +716,19 @@ pub(crate) fn call(
                     str_method(receiver, text, &method, rest)
                 }
                 "bytes" => {
-                    if value::as_bytes(receiver).is_none() {
+                    let Some(bytes) = value::as_bytes(receiver) else {
                         return type_error(format!(
                             "descriptor '{method}' for 'bytes' objects doesn't apply to a '{}' object",
                             value::type_name_of(receiver)
                         ));
-                    }
-                    let bytes = value::as_bytes(receiver)
-                        .map(|bytes| bytes.to_vec())
-                        .unwrap_or_default();
-                    bytes_method(receiver, bytes, &method, rest)
+                    };
+                    let snapshot = value::as_bytearray(receiver).map(|_| bytes.to_vec());
+                    bytes_method(
+                        receiver,
+                        snapshot.as_deref().unwrap_or(bytes),
+                        &method,
+                        rest,
+                    )
                 }
                 "bytearray" => {
                     if value::as_bytearray(receiver).is_none() {
@@ -1157,6 +1220,79 @@ fn super_bound_value(kind: MethodKind, function: i64, receiver: i64, owner: i64)
     }
 }
 
+/// Invokes a generated Python method wrapper with positional arguments already
+/// bound to `[receiver?] + args`. The small stack buffer is registered as a
+/// precise root range for the duration of the call.
+fn call_bound_generated(function: i64, bound: Option<i64>, args: &[i64]) -> i64 {
+    const STACK_ARGS: usize = 32;
+    let signature = value::function_signature(function);
+    let plain_positional = !signature.is_empty()
+        && value::as_function(function).is_some_and(|func| {
+            matches!(&func.body, value::FunctionBody::Wrapper { captures, .. } if captures.is_empty())
+        })
+        && signature
+            .iter()
+            .all(|param| param.kind.is_positional() && !param.name.starts_with('\0'));
+    let prefix = usize::from(bound.is_some());
+    let supplied = prefix + args.len();
+    if plain_positional && supplied <= signature.len() && signature.len() <= STACK_ARGS {
+        let mut buffer = [value::NONE; STACK_ARGS];
+        if let Some(receiver) = bound {
+            buffer[0] = receiver;
+        }
+        buffer[prefix..supplied].copy_from_slice(args);
+        let mut complete = true;
+        for position in supplied..signature.len() {
+            match signature[position].default {
+                Some(default) => buffer[position] = default,
+                None => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        if complete {
+            let total = signature.len();
+            let scope = crate::gc::roots::scope_push(buffer.as_ptr(), total);
+            let result = builtins::call(function, total, buffer.as_ptr());
+            crate::gc::roots::scope_pop(scope);
+            return result;
+        }
+    }
+    let total = supplied;
+    if total <= STACK_ARGS {
+        let mut buffer = [value::NONE; STACK_ARGS];
+        if let Some(receiver) = bound {
+            buffer[0] = receiver;
+        }
+        buffer[prefix..total].copy_from_slice(args);
+        let scope = crate::gc::roots::scope_push(buffer.as_ptr(), total);
+        let result = builtins::call(function, total, buffer.as_ptr());
+        crate::gc::roots::scope_pop(scope);
+        return result;
+    }
+    let mut call_args = Vec::with_capacity(total);
+    call_args.extend(bound);
+    call_args.extend_from_slice(args);
+    let roots = crate::heap::root_values(&call_args);
+    let result = builtins::call(function, call_args.len(), call_args.as_ptr());
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// Whether a generated wrapper can take a keyword-free positional call
+/// directly through its generated binder (no dynamic positional defaults and
+/// no keyword-only parameters).
+fn generated_wrapper_positional(function: i64) -> bool {
+    value::as_function(function).is_some_and(|func| {
+        matches!(&func.body, value::FunctionBody::Wrapper { .. })
+            && func
+                .signature
+                .iter()
+                .all(|param| param.kind != ParamKind::KwOnly)
+    })
+}
+
 /// Calls one class-namespace entry with Python's receiver binding.
 fn call_bound_entry(
     receiver: i64,
@@ -1207,6 +1343,13 @@ fn call_bound_entry(
         let defining = value::class_lookup_owner(owner, method)
             .filter(|&candidate| value::class_own_function(candidate, method) == Some(function));
         let _defining_guard = defining.map(DefiningClassGuard::enter);
+        // A generated Python method called without keywords can go straight
+        // through its wrapper, which already binds positional arguments,
+        // defaults, `*args` and an empty `**kwargs` dict. This is the hot path
+        // for method-heavy pure-Python code (unittest assertions, protocols).
+        if keywords.is_empty() && generated_wrapper_positional(function) {
+            return call_bound_generated(function, bound, args);
+        }
         return call_user_method_kw(
             bound.unwrap_or(receiver),
             owner,
@@ -1270,14 +1413,18 @@ fn call_bound_entry(
     let mut call_args = Vec::with_capacity(args.len() + 1);
     call_args.extend(bound);
     call_args.extend_from_slice(args);
-    if keywords.is_empty() {
+    let call_args_roots = crate::heap::root_values(&call_args);
+    let result = if keywords.is_empty() {
         builtins::call(function, call_args.len(), call_args.as_ptr())
     } else {
         let roots_source: Vec<i64> = keywords.iter().map(|(_, item)| *item).collect();
         let roots = crate::heap::root_values(&roots_source);
+        let pairs_roots = crate::heap::root_values(&[]);
         let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
         for (name, item) in keywords {
-            pairs.push(value::str_alloc(name.clone()));
+            let name_value = value::str_alloc(name.clone());
+            crate::heap::root_values(std::slice::from_ref(&name_value));
+            pairs.push(name_value);
             pairs.push(*item);
         }
         let result = builtins::call_kw(
@@ -1287,9 +1434,12 @@ fn call_bound_entry(
             keywords.len(),
             pairs.as_ptr(),
         );
+        crate::heap::release_roots(pairs_roots);
         crate::heap::release_roots(roots);
         result
-    }
+    };
+    crate::heap::release_roots(call_args_roots);
+    result
 }
 
 /// Whether the class overrides `object.__new__` (CPython's
@@ -1452,8 +1602,9 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
                         str_method(obj, text, method, &args)
                     }
                     "bytes" => {
-                        let bytes = value::as_bytes(obj).map(|b| b.to_vec()).unwrap_or_default();
-                        bytes_method(obj, bytes, method, &args)
+                        let bytes = value::as_bytes(obj).unwrap_or_default();
+                        let snapshot = value::as_bytearray(obj).map(|_| bytes.to_vec());
+                        bytes_method(obj, snapshot.as_deref().unwrap_or(bytes), method, &args)
                     }
                     "bytearray" => bytearray_method(obj, method, &args),
                     "range" => range_method(obj, method, &args),
@@ -1478,7 +1629,7 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
             return bytearray_method(obj, method, &args);
         }
         if let Some(bytes) = value::as_bytes(obj) {
-            return bytes_method(obj, bytes.to_vec(), method, &args);
+            return bytes_method(obj, bytes, method, &args);
         }
         if value::as_memoryview(obj).is_some() {
             return memoryview_method(obj, method, &args);
@@ -1497,6 +1648,31 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
         }
         return attribute_error(obj, method);
     };
+    // Generated Python methods take a fast keyword-free positional path that
+    // avoids copying the arguments and re-resolving the bound entry.
+    if let value::ClassEntry::Method(kind, function) = entry {
+        if !value::function_signature(function).is_empty()
+            && value::function_full_entry(function) != 0
+            && generated_wrapper_positional(function)
+        {
+            let defining = value::class_lookup_owner(class, method).filter(|&candidate| {
+                value::class_own_function(candidate, method) == Some(function)
+            });
+            let _defining_guard = defining.map(DefiningClassGuard::enter);
+            let bound = match kind {
+                hydro_ir::MethodKind::Normal | hydro_ir::MethodKind::Property => Some(obj),
+                hydro_ir::MethodKind::Classmethod => Some(class),
+                hydro_ir::MethodKind::Staticmethod => None,
+            };
+            let args = if argc == 0 {
+                &[][..]
+            } else {
+                // SAFETY: checked above; caller contract.
+                unsafe { std::slice::from_raw_parts(argv, argc) }
+            };
+            return call_bound_generated(function, bound, args);
+        }
+    }
     let args = if argc == 0 {
         Vec::new()
     } else {
@@ -2709,6 +2885,26 @@ fn native_instance_params(obj: i64, method: &str) -> Option<(&'static [&'static 
     }
 }
 
+/// Scoped GC roots for runtime-owned `Vec` argument values that the collector
+/// cannot scan. Dropping the guard releases every value kept through it.
+struct ScopedRootsGuard(usize);
+
+impl ScopedRootsGuard {
+    fn new(initial: &[i64]) -> Self {
+        Self(crate::heap::root_values(initial))
+    }
+
+    fn keep(&self, values: &[i64]) {
+        crate::heap::root_values(values);
+    }
+}
+
+impl Drop for ScopedRootsGuard {
+    fn drop(&mut self) {
+        crate::heap::release_roots(self.0);
+    }
+}
+
 /// Runtime keyword binding for a generated user method, also used by class
 /// instantiation to bind constructor arguments through the same path.
 ///
@@ -2745,9 +2941,7 @@ fn call_user_method_kw(
     let signature = value::function_signature(function);
     let assigned_kwdefaults = value::function_kwdefaults_slot(function);
     let entry = value::function_full_entry(function);
-    let receiver_name = value::class_display_name(class)
-        .unwrap_or("object")
-        .to_string();
+    let receiver_name = value::class_display_name(class).unwrap_or("object");
     // A signature starts with its hidden prefix followed by the explicit
     // parameters: a generated closure stores its captured values there, and a
     // runtime-compiled function stores its tagged body id, globals and
@@ -2947,6 +3141,16 @@ fn call_user_method_kw(
         ));
     }
 
+    // The bound slots and the freshly created varargs/kwargs values live in
+    // Rust `Vec`s the collector cannot scan. Keep every value reachable while
+    // later binding steps (the `*args` tuple, `**kwargs` dict and defaults)
+    // allocate and may trigger a collection.
+    let mut initial_roots = vec![function, instance, class];
+    initial_roots.extend(slots.iter().flatten().copied());
+    initial_roots.extend(vararg_items.iter().copied());
+    initial_roots.extend(extra_keywords.iter().map(|(_, item)| *item));
+    let roots = ScopedRootsGuard::new(&initial_roots);
+
     let vararg_index = signature
         .iter()
         .position(|param| param.kind == ParamKind::VarArg);
@@ -2956,29 +3160,27 @@ fn call_user_method_kw(
         // representation their C-style entries read.
         let native = value::as_function(function)
             .is_some_and(|func| matches!(&func.body, value::FunctionBody::Native { .. }));
-        slots[index] = Some(if native {
+        let varargs = if native {
             value::list_new(vararg_items)
         } else {
             value::tuple_new(vararg_items)
-        });
+        };
+        roots.keep(&[varargs]);
+        slots[index] = Some(varargs);
     }
     let kwargs_index = signature
         .iter()
         .position(|param| param.kind == ParamKind::KwArg);
     if let Some(index) = kwargs_index {
-        // The keyword names are freshly allocated, and `extra_keywords` is
-        // native memory the collector cannot scan: root each name (and its
-        // value) before the next allocation, then release the whole batch.
-        let mark = crate::heap::root_values(&[]);
         let mut pairs: Vec<(i64, i64)> = Vec::with_capacity(extra_keywords.len());
         for (name, item) in &extra_keywords {
             let name_value = value::str_alloc(name.clone());
-            crate::heap::root_values(std::slice::from_ref(&name_value));
-            crate::heap::root_values(std::slice::from_ref(item));
+            roots.keep(&[name_value, *item]);
             pairs.push((name_value, *item));
         }
-        slots[index] = Some(value::dict_new(pairs));
-        crate::heap::release_roots(mark);
+        let kwargs = value::dict_new(pairs);
+        roots.keep(&[kwargs]);
+        slots[index] = Some(kwargs);
     }
 
     // Fill every unbound slot from its default. This includes the hidden
@@ -2991,7 +3193,10 @@ fn call_user_method_kw(
             continue;
         }
         match value::default_for_param(assigned_kwdefaults, param) {
-            Some(default) => slots[index] = Some(default),
+            Some(default) => {
+                roots.keep(&[default]);
+                slots[index] = Some(default);
+            }
             None => {
                 return type_error(format!(
                     "{receiver_name}.{method}() missing required argument '{}'",
@@ -3372,14 +3577,13 @@ pub(crate) fn call_kw(
             if method == "hex" {
                 return hex_keyword_call("bytearray", &data, &args, &keywords.items);
             }
-            return bytes_method_kw(obj, data, "bytearray", &method, &mut args, &keywords);
+            return bytes_method_kw(obj, &data, "bytearray", &method, &mut args, &keywords);
         }
         if let Some(bytes) = value::as_bytes(obj) {
-            let data = bytes.to_vec();
             if method == "hex" {
-                return hex_keyword_call("bytes", &data, &args, &keywords.items);
+                return hex_keyword_call("bytes", bytes, &args, &keywords.items);
             }
-            return bytes_method_kw(obj, data, "bytes", &method, &mut args, &keywords);
+            return bytes_method_kw(obj, bytes, "bytes", &method, &mut args, &keywords);
         }
     }
     if let Some(view) = value::as_memoryview(obj) {
@@ -4026,7 +4230,7 @@ fn str_method_kw(
 /// already understands.
 fn bytes_method_kw(
     obj: i64,
-    data: Vec<u8>,
+    data: &[u8],
     kind: &str,
     method: &str,
     args: &mut Vec<i64>,
@@ -4832,6 +5036,17 @@ pub(crate) fn getattr(obj: i64, name: *const u8, name_len: usize) -> i64 {
                 call_bound_entry(obj, class, entry, "__getattribute__", &[name_value], &[]);
             crate::heap::release_roots(roots);
             return result;
+        }
+    }
+    // A `threading.local` (and its subclasses) resolves the calling thread's
+    // stored bindings before class attributes, matching `_thread._local`'s
+    // `__getattribute__`. Other classes put class attributes ahead of the
+    // `__getattr__` fallback below.
+    if let Some(class) = value::instance_class_value(obj) {
+        if value::class_lookup(class, "__hydro_threading_local__").is_some() {
+            if let Some(item) = crate::modules::threading::local_thread_attribute(obj, &attr) {
+                return item;
+            }
         }
     }
     let result = getattr_named(obj, &attr);
@@ -6162,6 +6377,11 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         if let Some(attribute) = exc::frame_attr(obj, attr) {
             return attribute;
         }
+        // `frame.clear()` is the one frame method (CPython's `PyFrame_Clear`);
+        // `traceback.clear_frames` and `unittest` call it as a bound method.
+        if attr == "clear" {
+            return value::bound_method_new(obj, attr.to_string());
+        }
         return attribute_error(obj, attr);
     }
     if value::as_code(obj).is_some() {
@@ -6958,6 +7178,21 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                     return result;
                 }
                 return item;
+            }
+            // A class-body `@property def __class__` (`unittest.mock.Mock`
+            // exposes its spec class this way) is stored as a Property method
+            // rather than a descriptor value; run its getter with `self`.
+            if let Some((owner, entry)) =
+                value::class_lookup_owner(class, "__class__").and_then(|owner| {
+                    value::class_lookup(class, "__class__").map(|entry| (owner, entry))
+                })
+            {
+                if !value::is_object_class(owner) {
+                    if let value::ClassEntry::Method(MethodKind::Property, function) = entry {
+                        let args = [obj];
+                        return builtins::call(function, 1, args.as_ptr());
+                    }
+                }
             }
             return class;
         }
@@ -12953,7 +13188,7 @@ fn float_class_method(obj: i64, method: &str, args: &[i64], keywords: &[(String,
     }
 }
 
-fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
+fn bytes_method(obj: i64, data: &[u8], method: &str, args: &[i64]) -> i64 {
     match method {
         "__len__" => {
             if let Some(err) = check_arity("bytes", method, args.len(), 0, 0) {
@@ -12984,7 +13219,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             };
             ops::binop(op, obj, args[0])
         }
-        "__bytes__" => value::bytes_from_slice(&data),
+        "__bytes__" => value::bytes_from_slice(data),
         "__rmod__" => value::NOT_IMPLEMENTED,
         // `bytes.maketrans` is a static method, so instances reach it too;
         // the receiver is ignored.
@@ -13032,7 +13267,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             }
             // Decode a private copy: a registered error handler can resize or
             // mutate the original bytearray while this call is in progress.
-            let source = value::bytes_new(data);
+            let source = value::bytes_from_slice(data);
             let mut call_args = Vec::with_capacity(1 + args.len());
             call_args.push(source);
             for (position, argument) in args.iter().enumerate() {
@@ -13070,8 +13305,9 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                     }
                 }
             }
-            let result = hex_method(&data, args.first().copied(), args.get(1).copied());
-            if result != NONE && value::as_bytearray(obj).is_some_and(|now| now != &data) {
+            let result = hex_method(data, args.first().copied(), args.get(1).copied());
+            if result != NONE && value::as_bytearray(obj).is_some_and(|now| now.as_slice() != data)
+            {
                 return exc::raise_with_message(
                     exc::BUFFER_ERROR,
                     "bytearray changed size during iteration",
@@ -13094,7 +13330,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             // resets the column on every LF or CR byte.
             let mut out = Vec::with_capacity(data.len());
             let mut column = 0usize;
-            for byte in data {
+            for &byte in data {
                 match byte {
                     b'\t' => {
                         let padding = if tabsize == 0 {
@@ -13130,7 +13366,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             } else {
                 data.strip_suffix(affix.as_slice())
             };
-            value::bytes_new(stripped.unwrap_or(&data).to_vec())
+            value::bytes_new(stripped.unwrap_or(data).to_vec())
         }
         "partition" | "rpartition" => {
             if let Some(err) = check_arity("bytes", method, args.len(), 1, 1) {
@@ -13144,9 +13380,9 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                 return exc::raise_with_message(VALUE_ERROR, "empty separator");
             }
             let position = if method == "partition" {
-                find_sub(&data, &separator)
+                find_sub(data, &separator)
             } else {
-                rfind_sub(&data, &separator)
+                rfind_sub(data, &separator)
             };
             match position {
                 Some(index) => value::tuple_new(vec![
@@ -13155,14 +13391,14 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                     value::bytes_new(data[index + separator.len()..].to_vec()),
                 ]),
                 None if method == "partition" => value::tuple_new(vec![
-                    value::bytes_new(data),
+                    value::bytes_new(data.to_vec()),
                     value::bytes_new(Vec::new()),
                     value::bytes_new(Vec::new()),
                 ]),
                 None => value::tuple_new(vec![
                     value::bytes_new(Vec::new()),
                     value::bytes_new(Vec::new()),
-                    value::bytes_new(data),
+                    value::bytes_new(data.to_vec()),
                 ]),
             }
         }
@@ -13201,7 +13437,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                 None => None,
             };
             let mut out = Vec::with_capacity(data.len());
-            for byte in &data {
+            for byte in data {
                 if delete
                     .as_ref()
                     .is_some_and(|removed| removed.contains(byte))
@@ -13225,7 +13461,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             };
             let width = usize::try_from(raw_width.max(0)).unwrap_or(usize::MAX);
             let out = if method == "zfill" {
-                zfill_bytes(&data, width)
+                zfill_bytes(data, width)
             } else {
                 let fill = if args.len() == 2 {
                     match bytes_like_bytes(args[1]) {
@@ -13251,7 +13487,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                 } else {
                     b' '
                 };
-                xjust_bytes(&data, width, fill, method)
+                xjust_bytes(data, width, fill, method)
             };
             value::bytes_new(out)
         }
@@ -13259,7 +13495,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("bytes", method, args.len(), 1, 3) {
                 return err;
             }
-            let before = value::as_bytearray(obj).map(|_| data.clone());
+            let before = value::as_bytearray(obj).map(|_| data.to_vec());
             let needle = match bytes_needle_receiver(method, 1, args[0], obj) {
                 Ok(bytes) => bytes,
                 Err(err) => return err,
@@ -13298,7 +13534,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("bytes", method, args.len(), 1, 3) {
                 return err;
             }
-            let before = value::as_bytearray(obj).map(|_| data.clone());
+            let before = value::as_bytearray(obj).map(|_| data.to_vec());
             let needle = match bytes_needle_receiver(method, 1, args[0], obj) {
                 Ok(bytes) => bytes,
                 Err(err) => return err,
@@ -13401,7 +13637,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                     } else {
                         -1
                     };
-                    match replace_bytes(&data, &old, &new, count) {
+                    match replace_bytes(data, &old, &new, count) {
                         Some(out) => value::bytes_new(out),
                         None => exc::raise_with_message(OVERFLOW_ERROR, "integer overflow"),
                     }
@@ -13418,11 +13654,11 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                         None => -1,
                     };
                     let from_right = method == "rsplit";
-                    let before = value::as_bytearray(obj).map(|_| data.clone());
+                    let before = value::as_bytearray(obj).map(|_| data.to_vec());
                     let parts = if args.is_empty() || args[0] == NONE {
                         // Whitespace split drops empty fields; a negative
                         // maxsplit means "no limit".
-                        split_bytes_whitespace(&data, maxsplit, from_right)
+                        split_bytes_whitespace(data, maxsplit, from_right)
                     } else {
                         let separator = match bytes_arg_receiver(method, 1, args[0], obj) {
                             Ok(bytes) => bytes,
@@ -13439,7 +13675,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                         if separator.is_empty() {
                             return exc::raise_with_message(VALUE_ERROR, "empty separator");
                         }
-                        split_bytes_separator(&data, &separator, maxsplit, from_right)
+                        split_bytes_separator(data, &separator, maxsplit, from_right)
                     };
                     bytes_list(parts)
                 }
@@ -13460,7 +13696,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                         "rstrip" => (false, true),
                         _ => (true, true),
                     };
-                    value::bytes_new(strip_bytes(&data, chars.as_deref(), left, right))
+                    value::bytes_new(strip_bytes(data, chars.as_deref(), left, right))
                 }
             }
         }
@@ -13518,7 +13754,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             let mut out = Vec::with_capacity(total);
             for (index, part) in parts.iter().enumerate() {
                 if index > 0 {
-                    out.extend_from_slice(&data);
+                    out.extend_from_slice(data);
                 }
                 out.extend_from_slice(part);
             }
@@ -13556,7 +13792,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                 "islower" => {
                     let mut cased = false;
                     let mut ok = true;
-                    for byte in &data {
+                    for byte in data {
                         if byte.is_ascii_lowercase() {
                             cased = true;
                         } else if byte.is_ascii_uppercase() {
@@ -13569,7 +13805,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                 "isupper" => {
                     let mut cased = false;
                     let mut ok = true;
-                    for byte in &data {
+                    for byte in data {
                         if byte.is_ascii_uppercase() {
                             cased = true;
                         } else if byte.is_ascii_lowercase() {
@@ -13583,7 +13819,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
                     let mut cased = false;
                     let mut ok = true;
                     let mut previous_cased = false;
-                    for byte in &data {
+                    for byte in data {
                         if byte.is_ascii_uppercase() {
                             if previous_cased {
                                 ok = false;
@@ -13610,7 +13846,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("bytes", method, args.len(), 0, 0) {
                 return err;
             }
-            let mut out = data;
+            let mut out = data.to_vec();
             if let Some(first) = out.first_mut() {
                 *first = first.to_ascii_uppercase();
             }
@@ -13623,7 +13859,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("bytes", method, args.len(), 0, 0) {
                 return err;
             }
-            let mut out = data;
+            let mut out = data.to_vec();
             for byte in &mut out {
                 if byte.is_ascii_uppercase() {
                     *byte = byte.to_ascii_lowercase();
@@ -13639,7 +13875,7 @@ fn bytes_method(obj: i64, data: Vec<u8>, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("bytes", method, args.len(), 0, 0) {
                 return err;
             }
-            let mut out = data;
+            let mut out = data.to_vec();
             let mut previous_is_cased = false;
             for byte in &mut out {
                 if byte.is_ascii_alphabetic() {
@@ -14159,7 +14395,16 @@ fn bytearray_method(obj: i64, method: &str, args: &[i64]) -> i64 {
         "decode" | "hex" | "count" | "find" | "index" | "rfind" | "rindex" | "startswith"
         | "endswith" | "isalnum" | "isalpha" | "isascii" | "isdigit" | "islower" | "isspace"
         | "istitle" | "isupper" | "maketrans" => {
-            let data = value::as_bytearray(obj).cloned().unwrap_or_default();
+            // Arguments that can run user code (`__index__`, buffer objects)
+            // see a private snapshot; ordinary bytes/int operands borrow the
+            // receiver directly and avoid copying its payload per call.
+            let needs_snapshot = args.iter().any(|arg| value::as_instance(*arg).is_some());
+            let snapshot =
+                needs_snapshot.then(|| value::as_bytearray(obj).cloned().unwrap_or_default());
+            let data = match &snapshot {
+                Some(bytes) => bytes.as_slice(),
+                None => value::as_bytearray(obj).map(Vec::as_slice).unwrap_or(&[]),
+            };
             bytes_method(obj, data, method, args)
         }
         // Transformations return a new bytearray, matching CPython.
@@ -14168,7 +14413,7 @@ fn bytearray_method(obj: i64, method: &str, args: &[i64]) -> i64 {
         | "removesuffix" | "center" | "ljust" | "rjust" | "zfill" | "expandtabs" | "partition"
         | "rpartition" | "translate" => {
             let data = value::as_bytearray(obj).cloned().unwrap_or_default();
-            let result = bytes_method(obj, data, method, args);
+            let result = bytes_method(obj, &data, method, args);
             if exc::pending() {
                 return result;
             }

@@ -125,6 +125,13 @@ fn generic_alias_subclass() -> i64 {
     class
 }
 
+/// Whether `class` is the public `types.GenericAlias` subclass. Every
+/// parameterized alias is built as the `_GenericAlias` base, so `isinstance`
+/// also treats those instances as `types.GenericAlias` values.
+pub(crate) fn is_public_generic_alias(class: i64) -> bool {
+    class == generic_alias_subclass()
+}
+
 /// Materialises the module constant `name`.
 pub(crate) fn constant(name: &str) -> i64 {
     match name {

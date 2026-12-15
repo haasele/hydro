@@ -5305,24 +5305,30 @@ unsafe fn trace(addr: usize) {
                 // exposes them. A throwaway traceback therefore no longer
                 // pins the snapshot with a process-wide global root.
                 ObjDataRef::Frame(state) => {
-                    let snapshot = *state
-                        .data
-                        .locals
-                        .snapshot
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if let Some(snapshot) = snapshot {
-                        if snapshot != crate::value::NONE {
-                            mark_value(snapshot);
+                    // A retained frame keeps its whole `f_back` chain alive
+                    // through the `parent` links, including the ended callers'
+                    // locals snapshots (whose values are Rust-side and only
+                    // traced here) and trace callbacks.
+                    let mut current = Some(state.data.as_ref());
+                    while let Some(data) = current {
+                        let snapshot = *data
+                            .locals
+                            .snapshot
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(snapshot) = snapshot {
+                            if snapshot != crate::value::NONE {
+                                mark_value(snapshot);
+                            }
                         }
-                    }
-                    let trace = *state
-                        .data
-                        .trace
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if trace != crate::value::NONE {
-                        mark_value(trace);
+                        let trace = *data
+                            .trace
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if trace != crate::value::NONE {
+                            mark_value(trace);
+                        }
+                        current = data.parent.as_deref();
                     }
                 }
                 // Scalars, ranges, locks, events, cross-process
