@@ -21,7 +21,8 @@ repository root.
 │   ├── fuzz-smoke.sh          bounded libFuzzer/stable fuzz smoke
 │   ├── fuzz-parallel.sh       multi-core stable fuzz soak (independent seeds)
 │   ├── stdlib_compat.py       stdlib import matrix (pinned CPython 3.14.9)
-│   └── cpython_compat.py      official Lib/test differential gate
+│   ├── cpython_compat.py      official Lib/test differential gate
+│   └── prune_safety_net.py    tea-build pruning fixture safety net (HS5c)
 ├── benchmarks/
 │   ├── HYD.md                 readiness matrix of the external harnesses
 │   ├── bench_hydro.py           CPython/JIT/AOT comparison, 11 workloads
@@ -38,7 +39,9 @@ repository root.
 │   ├── orch/                  official-suite triage results and gate baselines (see its README)
 │   ├── triage/                test_liveness.py (triage runner liveness test)
 │   ├── prune_project/         Hydro Semantics pruning fixture (HS5)
-│   └── prune_stdlib_project/  stdlib-heavy pruning fixture (HS5b)
+│   ├── prune_stdlib_project/  stdlib-heavy pruning fixture (HS5b)
+│   ├── prune_import_project/  cross-module import pruning fixture (HS5c)
+│   └── prune_lazy_stdlib_project/  lazy stdlib import pruning fixture (HS5c)
 ├── tools/orch/                orchestrator: dispatcher (orch.py, orchlib/), cargo build-slot shim and
 │                              remote release builds, monitor/ (web UI on :8765), specs/tests
 ├── examples/                  JIT/AOT examples + expected/*.txt

@@ -536,6 +536,64 @@ fn stdlib_functions_are_reachable_not_module_wide() {
 }
 
 #[test]
+fn imported_names_are_roots_for_all_import_forms() {
+    let root = temp_project(
+        "import-forms",
+        &[
+            ("hydro.toml", &hydro_toml("")),
+            (
+                "helpers.py",
+                "__all__ = [\"star_exported\"]\n\ndef alias_target():\n    return 1\n\ndef local_target():\n    return 2\n\ndef try_target():\n    return 3\n\ndef star_exported():\n    return 4\n\ndef star_unlisted():\n    return 5\n\ndef unused():\n    return 6\n",
+            ),
+            (
+                "pkg/__init__.py",
+                "",
+            ),
+            (
+                "pkg/helper.py",
+                "__all__ = [\"relative_target\"]\n\ndef relative_target():\n    return 7\n\ndef relative_unlisted():\n    return 8\n",
+            ),
+            (
+                "pkg/worker.py",
+                "from .helper import relative_target as rel\nfrom helpers import alias_target as alias\n\ndef never_called():\n    from helpers import local_target\n    try:\n        from helpers import try_target\n    except ImportError:\n        try_target = None\n    return alias() + local_target() + try_target() + rel()\n\ntry:\n    from helpers import *\nexcept ImportError:\n    pass\n",
+            ),
+            ("executors/main.py", "import pkg.worker\n\nprint(\"ok\")\n"),
+        ],
+    );
+    let program = compile_project(&root).expect("compile");
+    let names = function_names(&program);
+    for kept in [
+        "helpers.alias_target",
+        "helpers.local_target",
+        "helpers.try_target",
+        "helpers.star_exported",
+        "pkg.helper.relative_target",
+    ] {
+        assert!(
+            names.contains(kept),
+            "missing imported target {kept}: {names:?}"
+        );
+    }
+    for removed in [
+        "helpers.star_unlisted",
+        "helpers.unused",
+        "pkg.helper.relative_unlisted",
+        "pkg.worker.never_called",
+    ] {
+        assert!(
+            !names.contains(removed),
+            "unexpectedly kept {removed}: {names:?}"
+        );
+    }
+    let report = report(&root);
+    assert!(report
+        .kept
+        .iter()
+        .any(|entry| entry.name == "helpers.star_exported" && entry.reason == "__all__"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn size_report_is_written_and_deterministic() {
     let root = temp_project(
         "size-report",

@@ -593,11 +593,18 @@ its pipeline output is byte-for-byte unchanged.
   `pruned.json`: 555 functions kept, 858 removed. The numbers differ from the table above because
   this host links a newer runtime archive; the relative gain is the same order. Linker
   `--gc-sections` is not set by Tea yet, so the -31 % figure above is not reproduced here.
-- **Known issue (HS5c).** In that build the pruned binary failed on an error path the unpruned one
-  handles: `ImportError: cannot import name '_has_surrogates' from 'email.utils'`. The reachability
-  pass treated the private helper as unreachable although the lazily loaded `email._policybase`
-  imports it by name. Fix queued as HS5c (`from module import name` references of every loaded
-  module must keep the definition); until then `prune = false` is the safe setting.
+- **HS5c fix (import-preserving pruning).** The pruned binary now keeps
+  definitions that `from <module> import <name>` bindings in every loaded or
+  lazily source-loaded module still reference: the pass scans all loaded unit
+  ASTs plus the lazily source-importable project/stdlib closure for aliases,
+  relative imports, nested/`try` imports and star imports with `__all__`, keeps
+  the referenced definitions and marks the target module initializer needed.
+  The `email._policybase` -> `email.utils._has_surrogates` case is covered by
+  `tests/prune_lazy_stdlib_project/`; re-measured `preflight_hs` on the current
+  host is 54,057,248 B unpruned -> 41,913,600 B pruned (-22.5 %, 687 kept / 726
+  removed functions). `scripts/prune_safety_net.py` runs the existing
+  pruning fixtures under `tea build` with a blocked network and an induced
+  `urllib.request.urlopen` error path.
 
 Still open: Tea's CLI wiring/linker flags and passing cold function sets from
 the runtime graph (Tea side); the bounded runtime-dispatch-table link limit.

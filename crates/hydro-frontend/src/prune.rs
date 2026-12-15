@@ -199,6 +199,11 @@ pub(crate) fn prune_program(
         .enumerate()
         .map(|(index, unit)| (unit.name.as_str(), index))
         .collect();
+    // Imports in every loaded module and in lazily importable source modules
+    // (nested/deferred stdlib imports that the runtime loads from source) are
+    // roots/edges of the reachability graph, even when the importing code has
+    // no IR reference to the bound name.
+    let scanned_imports = scan_import_references(units, request.root, &loaded_by_name);
     for composable in request.registry.all() {
         let key = ComposableKey {
             module: composable.module.clone(),
@@ -224,10 +229,11 @@ pub(crate) fn prune_program(
     }
 
     // Per-unit address references and structural roots.
-    let star_consumed: HashSet<String> = units
+    let mut star_consumed: HashSet<String> = units
         .iter()
         .flat_map(|unit| unit.star_imports.iter().cloned())
         .collect();
+    star_consumed.extend(scanned_imports.star_modules.iter().cloned());
     let is_project_unit: Vec<bool> = units
         .iter()
         .map(|unit| {
@@ -485,6 +491,36 @@ pub(crate) fn prune_program(
         }
     }
 
+    // Map every `from <module> import <name>` reference from a loaded or
+    // lazily importable module onto the compiled definition it names. The
+    // target module body stays too, so its runtime global table publishes the
+    // definition for source-loaded importers.
+    let mut imported_unit_indices: HashSet<usize> = HashSet::new();
+    let mut imported_function_targets: BTreeSet<FunctionId> = BTreeSet::new();
+    let mut imported_class_keys: HashSet<(String, String)> = HashSet::new();
+    for module in &star_consumed {
+        if let Some(&index) = loaded_by_name.get(module.as_str()) {
+            imported_unit_indices.insert(index);
+        }
+    }
+    for (module, member) in &scanned_imports.from_members {
+        if let Some(&index) = loaded_by_name.get(module.as_str()) {
+            imported_unit_indices.insert(index);
+            let module_key = &unit_module_keys[index];
+            if let Some(ids) = global_targets.get(&(module_key.clone(), member.clone())) {
+                imported_function_targets.extend(ids.iter().copied());
+            }
+            let class_key = (module_key.clone(), member.clone());
+            if class_methods.contains_key(&class_key) {
+                imported_class_keys.insert(class_key);
+            }
+        }
+        let submodule = format!("{module}.{member}");
+        if let Some(&index) = loaded_by_name.get(submodule.as_str()) {
+            imported_unit_indices.insert(index);
+        }
+    }
+
     // Seed roots and run a fixed-point reachability walk over the typed IR.
     let mut kept: Vec<bool> = vec![false; function_count];
     let mut reasons: Vec<Option<String>> = vec![None; function_count];
@@ -497,6 +533,31 @@ pub(crate) fn prune_program(
         }
     }
     let mut reachable_classes: HashSet<(String, String)> = HashSet::new();
+    for &unit_index in &imported_unit_indices {
+        mark_unit_needed(
+            unit_index,
+            &hard_deps,
+            &unit_names,
+            &unit_initializers,
+            &unit_extra_roots,
+            &mut unit_needed,
+            &mut kept,
+            &mut reasons,
+            &mut queue,
+        );
+    }
+    for &id in &imported_function_targets {
+        enqueue(id, "reachable", &mut kept, &mut reasons, &mut queue);
+    }
+    for class_key in &imported_class_keys {
+        if reachable_classes.insert(class_key.clone()) {
+            if let Some(methods) = class_methods.get(class_key) {
+                for &method in methods {
+                    enqueue(method, "reachable", &mut kept, &mut reasons, &mut queue);
+                }
+            }
+        }
+    }
 
     let mut cursor = 0usize;
     while cursor < queue.len() {
@@ -1375,18 +1436,21 @@ fn collect_string_names(expr: &ast::Expr, names: &mut HashSet<String>) {
 }
 
 fn resolve_import_module(unit: &LoadedModule, module: &str, level: usize) -> String {
+    resolve_import_module_parts(&unit.name, &unit.package, module, level)
+}
+
+fn resolve_import_module_parts(name: &str, package: &str, module: &str, level: usize) -> String {
     if level == 0 {
         return module.to_string();
     }
-    let base_package = if unit.name == "__main__" {
-        unit.package.clone()
-    } else if unit.name == unit.package {
-        unit.name.clone()
+    let base_package = if name == "__main__" {
+        package.to_string()
+    } else if name == package {
+        name.to_string()
     } else {
-        unit.name
-            .rsplit_once('.')
+        name.rsplit_once('.')
             .map(|(package, _)| package.to_string())
-            .unwrap_or_else(|| unit.package.clone())
+            .unwrap_or_else(|| package.to_string())
     };
     let mut parts: Vec<&str> = base_package
         .split('.')
@@ -1403,6 +1467,243 @@ fn resolve_import_module(unit: &LoadedModule, module: &str, level: usize) -> Str
         full.push_str(module);
     }
     full
+}
+
+#[derive(Debug)]
+enum RawImport {
+    Module(String),
+    From { module: String, member: String },
+    Star(String),
+}
+
+fn collect_all_imports(
+    body: &[ast::Stmt],
+    module_name: &str,
+    package: &str,
+    out: &mut Vec<RawImport>,
+) {
+    for statement in body {
+        match statement {
+            ast::Stmt::Import(import) => {
+                for alias in &import.names {
+                    out.push(RawImport::Module(alias.name.to_string()));
+                }
+            }
+            ast::Stmt::ImportFrom(import) => {
+                let level = import.level.map(|level| level.to_u32()).unwrap_or(0) as usize;
+                let module = resolve_import_module_parts(
+                    module_name,
+                    package,
+                    import
+                        .module
+                        .as_ref()
+                        .map(|module| module.as_str())
+                        .unwrap_or(""),
+                    level,
+                );
+                if module.is_empty() || module == "__future__" {
+                    continue;
+                }
+                for alias in &import.names {
+                    let member = alias.name.to_string();
+                    if member == "*" {
+                        out.push(RawImport::Star(module.clone()));
+                    } else {
+                        out.push(RawImport::From {
+                            module: module.clone(),
+                            member,
+                        });
+                    }
+                }
+            }
+            ast::Stmt::FunctionDef(function) => {
+                collect_all_imports(&function.body, module_name, package, out);
+            }
+            ast::Stmt::AsyncFunctionDef(function) => {
+                collect_all_imports(&function.body, module_name, package, out);
+            }
+            ast::Stmt::ClassDef(class) => {
+                collect_all_imports(&class.body, module_name, package, out);
+            }
+            ast::Stmt::If(statement) => {
+                collect_all_imports(&statement.body, module_name, package, out);
+                collect_all_imports(&statement.orelse, module_name, package, out);
+            }
+            ast::Stmt::For(statement) => {
+                collect_all_imports(&statement.body, module_name, package, out);
+                collect_all_imports(&statement.orelse, module_name, package, out);
+            }
+            ast::Stmt::AsyncFor(statement) => {
+                collect_all_imports(&statement.body, module_name, package, out);
+                collect_all_imports(&statement.orelse, module_name, package, out);
+            }
+            ast::Stmt::While(statement) => {
+                collect_all_imports(&statement.body, module_name, package, out);
+                collect_all_imports(&statement.orelse, module_name, package, out);
+            }
+            ast::Stmt::With(statement) => {
+                collect_all_imports(&statement.body, module_name, package, out);
+            }
+            ast::Stmt::AsyncWith(statement) => {
+                collect_all_imports(&statement.body, module_name, package, out);
+            }
+            ast::Stmt::Match(statement) => {
+                for case in &statement.cases {
+                    collect_all_imports(&case.body, module_name, package, out);
+                }
+            }
+            ast::Stmt::Try(statement) => {
+                collect_all_imports(&statement.body, module_name, package, out);
+                for handler in &statement.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    collect_all_imports(&handler.body, module_name, package, out);
+                }
+                collect_all_imports(&statement.orelse, module_name, package, out);
+                collect_all_imports(&statement.finalbody, module_name, package, out);
+            }
+            ast::Stmt::TryStar(statement) => {
+                collect_all_imports(&statement.body, module_name, package, out);
+                for handler in &statement.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    collect_all_imports(&handler.body, module_name, package, out);
+                }
+                collect_all_imports(&statement.orelse, module_name, package, out);
+                collect_all_imports(&statement.finalbody, module_name, package, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct ImportReferences {
+    from_members: BTreeSet<(String, String)>,
+    star_modules: BTreeSet<String>,
+}
+
+fn enqueue_lazy_candidate(
+    name: &str,
+    loaded_by_name: &HashMap<&str, usize>,
+    seen: &mut HashSet<String>,
+    pending: &mut Vec<String>,
+) {
+    if name.is_empty() || seen.contains(name) || loaded_by_name.contains_key(name) {
+        return;
+    }
+    // Native-only modules are served by the runtime table; there is no
+    // vendored source body to scan.
+    if hydro_ir::stdlib::module(name).is_some() && !crate::source_backed_native_submodule(name) {
+        return;
+    }
+    seen.insert(name.to_string());
+    pending.push(name.to_string());
+}
+
+fn absorb_raw_imports(
+    raw: &[RawImport],
+    refs: &mut ImportReferences,
+    loaded_by_name: &HashMap<&str, usize>,
+    seen: &mut HashSet<String>,
+    pending: &mut Vec<String>,
+) {
+    for import in raw {
+        match import {
+            RawImport::Module(module) => {
+                enqueue_lazy_candidate(module, loaded_by_name, seen, pending);
+            }
+            RawImport::Star(module) => {
+                refs.star_modules.insert(module.clone());
+                enqueue_lazy_candidate(module, loaded_by_name, seen, pending);
+            }
+            RawImport::From { module, member } => {
+                refs.from_members.insert((module.clone(), member.clone()));
+                enqueue_lazy_candidate(module, loaded_by_name, seen, pending);
+                enqueue_lazy_candidate(
+                    &format!("{module}.{member}"),
+                    loaded_by_name,
+                    seen,
+                    pending,
+                );
+            }
+        }
+    }
+}
+
+fn scan_import_references(
+    units: &[LoadedModule],
+    root: &Path,
+    loaded_by_name: &HashMap<&str, usize>,
+) -> ImportReferences {
+    let mut refs = ImportReferences::default();
+    let search_roots = crate::module_search_roots(root, root);
+    let stdlib_root =
+        crate::bundled_stdlib_root().map(|path| fs::canonicalize(&path).unwrap_or(path));
+    let project_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut pending: Vec<String> = Vec::new();
+    let mut seen_paths: HashSet<std::path::PathBuf> = HashSet::new();
+
+    for unit in units {
+        let mut raw = Vec::new();
+        collect_all_imports(&unit.module.body, &unit.name, &unit.package, &mut raw);
+        absorb_raw_imports(
+            &raw,
+            &mut refs,
+            loaded_by_name,
+            &mut seen_names,
+            &mut pending,
+        );
+    }
+
+    let mut cursor = 0usize;
+    while cursor < pending.len() {
+        let name = pending[cursor].clone();
+        cursor += 1;
+        let Some(chain) = crate::resolve_module(&search_roots, &name) else {
+            continue;
+        };
+        for resolved in chain {
+            if resolved.namespace || loaded_by_name.contains_key(resolved.name.as_str()) {
+                continue;
+            }
+            let path = fs::canonicalize(&resolved.path).unwrap_or_else(|_| resolved.path.clone());
+            let allowed = path.starts_with(&project_root)
+                || stdlib_root
+                    .as_ref()
+                    .is_some_and(|stdlib| path.starts_with(stdlib));
+            if !allowed || !seen_paths.insert(path.clone()) {
+                continue;
+            }
+            let Ok(source) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let display = path.to_string_lossy().into_owned();
+            let parsed = rustpython_parser::parse_module_with_templates(&source, &display)
+                .ok()
+                .and_then(|parsed| match parsed.module {
+                    ast::Mod::Module(module) => Some(module),
+                    _ => None,
+                })
+                .or_else(|| {
+                    crate::run_syntax::parse_hydro_module(&source, &display)
+                        .ok()
+                        .map(|(module, _, _)| module)
+                });
+            let Some(module) = parsed else {
+                continue;
+            };
+            let mut raw = Vec::new();
+            collect_all_imports(&module.body, &resolved.name, &resolved.package, &mut raw);
+            absorb_raw_imports(
+                &raw,
+                &mut refs,
+                loaded_by_name,
+                &mut seen_names,
+                &mut pending,
+            );
+        }
+    }
+    refs
 }
 
 fn record_import_target(name: &str, loaded_by_name: &HashMap<&str, usize>, out: &mut Vec<usize>) {
