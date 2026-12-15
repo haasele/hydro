@@ -2289,11 +2289,24 @@ fn module_level_conditional_star_imports_are_legal() {
     let source = "try:\n    from math import *\nexcept ImportError:\n    pass\n\nx = sqrt(9)\n";
     let (hir, _, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
-    assert!(matches!(
-        &assigned(&hir, "x").kind,
-        HExprKind::ModuleCall { module, function, .. }
-            if module == "math" && function == "sqrt"
-    ));
+    // The ImportError-guarded wildcard import runs at runtime (a native module
+    // can be blocked in `sys.modules`), so `sqrt` is not statically bound: the
+    // call resolves the name from the module globals at runtime.
+    let HExprKind::IndirectCall { callee, .. } = &assigned(&hir, "x").kind else {
+        panic!(
+            "expected a runtime call, got {:?}",
+            assigned(&hir, "x").kind
+        );
+    };
+    assert!(
+        matches!(
+            &callee.kind,
+            HExprKind::GlobalGet { module, name }
+                if module == "__main__" && name == "sqrt"
+        ),
+        "expected a runtime global lookup for sqrt, got {:?}",
+        callee.kind
+    );
 }
 
 #[test]

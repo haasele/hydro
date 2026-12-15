@@ -4864,8 +4864,12 @@ mod tests {
     #[test]
     fn cells_compare_by_contents_with_empty_first() {
         exc::init();
+        // An empty cell is distinct from a cell whose contents happen to be
+        // `None`; `cell_clear` marks it empty (`del cell.cell_contents`).
         let empty = value::cell_new(NONE);
+        value::cell_clear(empty);
         let another_empty = value::cell_new(NONE);
+        value::cell_clear(another_empty);
         let two = value::cell_new(int(2));
         let three = value::cell_new(int(3));
         let text = value::cell_new(value::str_from_bytes(b"saturday"));

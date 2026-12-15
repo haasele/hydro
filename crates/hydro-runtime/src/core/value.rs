@@ -2622,6 +2622,14 @@ struct FileInner {
     descriptor: Option<std::fs::File>,
 }
 
+/// How `file.name` should present a file's origin: bytes paths stay bytes,
+/// descriptor-opened files report their integer fd.
+#[derive(Clone)]
+pub(crate) enum PathDisplay {
+    Bytes(Vec<u8>),
+    Fd(i32),
+}
+
 /// Shared state of a file object.
 ///
 /// `binary` selects the read/write representation: binary files return and
@@ -2632,6 +2640,8 @@ struct FileInner {
 pub(crate) struct FileState {
     inner: Arc<Mutex<FileInner>>,
     path: String,
+    path_display: Mutex<Option<PathDisplay>>,
+    writable: bool,
     /// One of `r`, `w`, `a`, `x`; used by `repr`.
     mode: char,
     binary: bool,
@@ -2699,6 +2709,8 @@ impl FileState {
             encoding,
             class: AtomicU8::new(FileClass::TextIOWrapper.tag()),
             newline_mask: AtomicU8::new(newline_mask),
+            path_display: Mutex::new(None),
+            writable: false,
         }
     }
 
@@ -2717,6 +2729,8 @@ impl FileState {
             encoding: FileEncoding::Utf8,
             class: AtomicU8::new(FileClass::BufferedReader.tag()),
             newline_mask: AtomicU8::new(0),
+            path_display: Mutex::new(None),
+            writable: false,
         }
     }
 
@@ -2741,6 +2755,8 @@ impl FileState {
                 FileClass::TextIOWrapper.tag()
             }),
             newline_mask: AtomicU8::new(0),
+            path_display: Mutex::new(None),
+            writable: false,
         }
     }
 
@@ -2765,6 +2781,49 @@ impl FileState {
     ) -> FileState {
         use std::os::fd::{FromRawFd as _, OwnedFd};
         // SAFETY: the caller transfers ownership of a valid open descriptor.
+        if buffered && binary {
+            use std::os::fd::{FromRawFd as _, IntoRawFd as _};
+            let probe = unsafe { std::fs::File::from_raw_fd(fd) };
+            if probe.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                return FileState {
+                    inner: Arc::new(Mutex::new(FileInner {
+                        body: Some(FileBody::ReadWrite(probe)),
+                        cursor: 0,
+                        resolved: encoding.native(),
+                        bom: 0,
+                        descriptor: None,
+                    })),
+                    path,
+                    path_display: Mutex::new(None),
+                    writable: false,
+                    mode,
+                    binary,
+                    encoding,
+                    class: AtomicU8::new(FileClass::BufferedReader.tag()),
+                    newline_mask: AtomicU8::new(0),
+                };
+            }
+            let fd = probe.into_raw_fd();
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            let reader = InterruptibleReader(std::process::ChildStdout::from(owned));
+            return FileState {
+                inner: Arc::new(Mutex::new(FileInner {
+                    body: Some(FileBody::Pipe(std::io::BufReader::new(reader))),
+                    cursor: 0,
+                    resolved: encoding.native(),
+                    bom: 0,
+                    descriptor: None,
+                })),
+                path,
+                path_display: Mutex::new(None),
+                writable: false,
+                mode,
+                binary,
+                encoding,
+                class: AtomicU8::new(FileClass::BufferedReader.tag()),
+                newline_mask: AtomicU8::new(0),
+            };
+        }
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         let reader = InterruptibleReader(std::process::ChildStdout::from(owned));
         let body = if buffered {
@@ -2793,6 +2852,8 @@ impl FileState {
             encoding,
             class: AtomicU8::new(class.tag()),
             newline_mask: AtomicU8::new(0),
+            path_display: Mutex::new(None),
+            writable: false,
         }
     }
 
@@ -2822,6 +2883,8 @@ impl FileState {
             encoding,
             class: AtomicU8::new(class.tag()),
             newline_mask: AtomicU8::new(0),
+            path_display: Mutex::new(None),
+            writable: true,
         }
     }
 
@@ -2902,6 +2965,8 @@ impl FileState {
             encoding,
             class: AtomicU8::new(class.tag()),
             newline_mask: AtomicU8::new(0),
+            path_display: Mutex::new(None),
+            writable: true,
         }
     }
 
@@ -2913,6 +2978,20 @@ impl FileState {
 
     pub(crate) fn path(&self) -> &str {
         &self.path
+    }
+
+    pub(crate) fn path_display_value(&self) -> Option<PathDisplay> {
+        self.path_display
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_path_display(&self, display: PathDisplay) {
+        *self
+            .path_display
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(display);
     }
 
     pub(crate) fn mode(&self) -> char {
@@ -3023,6 +3102,9 @@ impl FileState {
 
     /// Whether this stream's mode permits writing.
     pub(crate) fn is_writable(&self) -> bool {
+        if !self.writable {
+            return false;
+        }
         let inner = self.lock();
         matches!(
             inner.body.as_ref(),
@@ -3676,6 +3758,9 @@ impl FileState {
     /// Writes `text`; returns the number of characters written. Text files
     /// only: writing a `str` into a binary file raises `ValueError`.
     pub(crate) fn write(&self, text: &str) -> Result<usize, FileError> {
+        if !self.writable {
+            return Err(FileError::Os("file not open for writing".to_string()));
+        }
         let binary = self.binary;
         let append = self.mode == 'a';
         let encoding = self.encoding;
@@ -3778,6 +3863,9 @@ impl FileState {
     /// Writes raw bytes; returns the number of bytes written. Binary files
     /// only: writing bytes into a text file raises `ValueError`.
     pub(crate) fn write_bytes(&self, data: &[u8]) -> Result<usize, FileError> {
+        if !self.writable {
+            return Err(FileError::Os("file not open for writing".to_string()));
+        }
         let binary = self.binary;
         let mut inner = self.lock();
         let FileInner { body, cursor, .. } = &mut *inner;
@@ -14704,6 +14792,8 @@ pub(crate) fn file_new_read_binary_live(path: String, file: std::fs::File) -> i6
         encoding: FileEncoding::Utf8,
         class: AtomicU8::new(FileClass::BufferedReader.tag()),
         newline_mask: AtomicU8::new(0),
+        path_display: Mutex::new(None),
+        writable: false,
     };
     alloc(KIND_FILE, ObjData::File(state))
 }
@@ -14831,6 +14921,12 @@ pub(crate) fn file_new_read_write_encoded(
 /// Allocates a second view of `source` that reports `class` but shares the
 /// same cursor and body. The buffered constructors use this so the raw stream
 /// keeps its own class identity while both objects observe one stream.
+pub(crate) fn file_set_path_display(file: i64, display: PathDisplay) {
+    if let Some(state) = as_file(file) {
+        state.set_path_display(display);
+    }
+}
+
 /// Binary view of a text file, as `TextIOWrapper.buffer` exposes.
 ///
 /// The view shares the file body (and therefore the OS position) but reads
@@ -14851,6 +14947,8 @@ pub(crate) fn file_binary_view(source: i64) -> Option<i64> {
         encoding: file.encoding,
         class: AtomicU8::new(class.tag()),
         newline_mask: AtomicU8::new(file.newline_mask.load(std::sync::atomic::Ordering::Acquire)),
+        path_display: Mutex::new(file.path_display_value()),
+        writable: file.writable,
     };
     Some(alloc(KIND_FILE, ObjData::File(wrapped)))
 }
@@ -14865,6 +14963,8 @@ pub(crate) fn file_wrap(source: i64, class: FileClass) -> Option<i64> {
         encoding: file.encoding,
         class: AtomicU8::new(class.tag()),
         newline_mask: AtomicU8::new(file.newline_mask.load(std::sync::atomic::Ordering::Acquire)),
+        path_display: Mutex::new(file.path_display_value()),
+        writable: file.writable,
     };
     Some(alloc(KIND_FILE, ObjData::File(wrapped)))
 }

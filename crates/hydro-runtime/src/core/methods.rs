@@ -3637,6 +3637,33 @@ pub(crate) fn call_kw(
         }
     }
     if let Some(view) = value::as_memoryview(obj) {
+        // `cast(format, shape=...)` accepts its parameters by keyword too.
+        if method == "cast" {
+            let mut cast_args = args.clone();
+            for (name, item) in &keywords.items {
+                let slot = match name.as_str() {
+                    "format" => 0,
+                    "shape" => 1,
+                    other => {
+                        return exc::raise_with_message(
+                            TYPE_ERROR,
+                            &format!("cast() got an unexpected keyword argument '{other}'"),
+                        )
+                    }
+                };
+                if cast_args.len() > slot {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!("cast() got multiple values for argument '{name}'"),
+                    );
+                }
+                while cast_args.len() < slot {
+                    cast_args.push(NONE);
+                }
+                cast_args.push(*item);
+            }
+            return memoryview_cast(view, &cast_args);
+        }
         // Only `hex` takes keyword arguments on a memoryview (`sep` and
         // `bytes_per_sep`); everything else rejects them like CPython.
         if method == "hex" {
@@ -9132,8 +9159,7 @@ fn std_stream_attr(obj: i64, attr: &str) -> i64 {
         return attribute_error(obj, attr);
     };
     match attr {
-        "write" | "flush" | "isatty" | "fileno" | "readline" | "read" | "reconfigure"
-        | "close" => {
+        "write" | "flush" | "isatty" | "fileno" | "readline" | "read" | "reconfigure" | "close" => {
             value::bound_method_new(obj, attr.to_string())
         }
         "encoding" => value::str_alloc("utf-8".to_string()),
@@ -9263,7 +9289,11 @@ fn file_attr(obj: i64, attr: &str) -> i64 {
                 .unwrap_or(8192);
             ops::int_result(size)
         }
-        "name" => value::str_alloc(path),
+        "name" => match file.path_display_value() {
+            Some(value::PathDisplay::Bytes(bytes)) => value::bytes_new(bytes),
+            Some(value::PathDisplay::Fd(fd)) => ops::int_result(fd as i64),
+            None => value::str_alloc(path),
+        },
         // `TextIOWrapper.buffer`: the binary stream underneath a text file.
         // Binary streams have no `.buffer` of their own.
         "buffer" if !binary => value::file_binary_view(obj).unwrap_or(NONE),
@@ -18142,6 +18172,9 @@ fn file_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("file", method, args.len(), 1, 1) {
                 return err;
             }
+            if file.closed() {
+                return value::raise_file_error(value::FileError::Closed);
+            }
             if file.binary() {
                 let lines = match file_byte_lines(args[0]) {
                     Ok(lines) => lines,
@@ -25101,7 +25134,7 @@ mod tests {
         reset();
         let stdout = value::std_stream_new(1);
         assert_eq!(invoke(stdout, "close", &[]), NONE);
-        assert_eq!(error_tag(), crate::exc::ATTRIBUTE_ERROR as i64);
+        assert!(!crate::exc::pending());
     }
 
     #[test]

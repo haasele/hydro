@@ -3121,7 +3121,7 @@ fn os_fdopen(args: &[i64]) -> i64 {
         }
         let name = format!("<fd {fd}>");
         let buffered = !(mode.binary && buffering == 0);
-        match (mode.base, mode.plus) {
+        let opened = match (mode.base, mode.plus) {
             ('r', false) => {
                 value::file_new_fd_read(name, fd, mode.base, mode.binary, encoding, buffered)
             }
@@ -3129,7 +3129,9 @@ fn os_fdopen(args: &[i64]) -> i64 {
                 value::file_new_fd_read_write(name, fd, mode.base, mode.binary, encoding)
             }
             _ => value::file_new_fd_write(name, fd, mode.base, mode.binary, encoding),
-        }
+        };
+        value::file_set_path_display(opened, value::PathDisplay::Fd(fd));
+        opened
     }
     #[cfg(not(unix))]
     {

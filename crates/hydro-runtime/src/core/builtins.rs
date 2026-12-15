@@ -18515,6 +18515,8 @@ mod tests {
             &[instance, float_class]
         )));
 
+        // CPython rejects `class Bool(bool)`: `type 'bool' is not an
+        // acceptable base type`.
         let bool_class = value::native_class("bool");
         let bclass = value::class_new_multi(
             "Bool".to_string(),
@@ -18523,20 +18525,14 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        let arg = [int(0)];
-        let instance = call(bclass, 1, arg.as_ptr());
-        assert!(!exc::pending(), "{}", pending_message());
-        assert_eq!(value::as_integer(instance), Some(0));
-        assert_eq!(value::repr(instance), "False");
-        assert!(!value::truthy(instance));
-        assert!(value::truthy(builtin_call(
-            Builtin::Isinstance,
-            &[instance, bool_class]
-        )));
-        assert!(value::truthy(builtin_call(
-            Builtin::Isinstance,
-            &[instance, value::builtin_function_new(Builtin::Bool)]
-        )));
+        assert_eq!(bclass, NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert!(
+            pending_message().contains("type 'bool' is not an acceptable base type"),
+            "{}",
+            pending_message()
+        );
+        exc::clear();
     }
 
     /// `int.__new__(cls, value)` (the path `enum.py` uses to build IntEnum

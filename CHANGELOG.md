@@ -8,6 +8,31 @@ initial state of the first runnable core.
 
 ## [Unreleased]
 
+### Official tests — round 16 (C34/C34b)
+
+- Runtime and stdlib compatibility fixes: lazy keyword-accepting `enumerate`
+  iterator, runtime `from <module> import *` for `ImportError`-guarded
+  optional imports, `defaultdict` `|`/`|=`/`__reduce_ex__`, correctly rounded
+  BigInt true division, `bool` subclass rejection, scalar/bytes classmethod
+  keyword binding on subclasses, closure-cell empty sentinel and
+  `UnboundLocalError`/cell comparison semantics, `range` and container
+  `__reduce__`, `Process.exitcode` as a property, standard-stream `close()`,
+  `ast.get_docstring`/bytes source decoding, `threading._shutdown`,
+  `math.ldexp` subnormal rounding, `locale` alias and
+  blocked-`_locale` fallback, `time` local-timezone offsets, `datetime`
+  local `fromtimestamp`/`astimezone`, `socket` empty-host handling, cached
+  `sys.argv`, warning `stacklevel`, and `contextlib` synthetic traceback
+  frames.
+- Frontend/codegen fixes: class-method `co_firstlineno` markers, script
+  `__main__.__spec__ == None`, dynamic-`bool` truth tests, try/except line
+  tracking, optional wildcard-import runtime lowering, and test-support source
+  path discovery for official `Tools/` and `test/translationdata/` helpers.
+- Repaired the C34 unit-test regressions against CPython 3.14.9 semantics
+  (class-method marker, optional star-import lowering, local-time
+  `fromtimestamp`, non-subclassable `bool`, empty-cell construction,
+  `Process.exitcode` property, standard-stream `close()`) and refreshed the
+  stdlib spec snapshot.
+
 ### Complete `asyncio` over the vendored CPython 3.14.9 package
 
 - `asyncio` now resolves to the complete vendored CPython 3.14.9 pure-Python

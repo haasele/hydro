@@ -1023,7 +1023,7 @@ fn intern_returns_one_object_per_text() {
             crate::methods::call(stdout, b"close".as_ptr(), 5, 0, std::ptr::null()),
             NONE
         );
-        assert_eq!(exc::pending_tag(), ATTRIBUTE_ERROR as i64);
+        assert!(!exc::pending());
     }
 
     #[test]
