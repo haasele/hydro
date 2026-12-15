@@ -123,6 +123,9 @@ pub(crate) fn call(
     let Some(method) = decode_name(name, name_len) else {
         return attribute_error(obj, "");
     };
+    if let Some(result) = fast_str_method(obj, &method, argc, argv) {
+        return result;
+    }
     // Fast path for zero-argument `str` predicates. `str` is final, so the
     // generic dispatch below can only reach `str_method`, which copies the
     // receiver into an owned `String` before doing any allocation. The
@@ -5068,6 +5071,17 @@ pub(crate) fn metaclass_class_repr(class: i64) -> Option<i64> {
 /// `__getattribute__` runs first, and an attribute the default lookup cannot
 /// find falls back to a class-defined `__getattr__`. `object`'s own slots are
 /// the default implementations, so they never re-enter the hooks.
+/// Whether `obj.<name>` resolves to a method of a plain native builtin value
+/// (so the lookup cannot run user code and evaluating arguments after it is
+/// observably identical to evaluating them before the method call).
+pub(crate) fn plain_method_receiver(obj: i64, name: &str) -> bool {
+    if !value::is_plain_builtin(obj) {
+        return false;
+    }
+    let receiver_type = value::type_name(obj);
+    builtin_type_method_names(receiver_type).is_some_and(|methods| methods.contains(&name))
+}
+
 pub(crate) fn getattr(obj: i64, name: *const u8, name_len: usize) -> i64 {
     let Some(attr) = decode_name(name, name_len) else {
         return attribute_error(obj, "");
@@ -11470,6 +11484,134 @@ fn str_zero_arg_predicate(s: &str, method: &str) -> Option<i64> {
     Some(value::bool_value(result))
 }
 
+/// Slice-bound parsing without raising, so the borrowed `str` fast path can
+/// decline and let the full dispatcher produce its exact diagnostic.
+fn fast_slice_bound(arg: i64, length: usize) -> Option<usize> {
+    if let Some(index) = value::as_integer(arg) {
+        let limit = i64::try_from(length).unwrap_or(i64::MAX);
+        let index = if index < 0 {
+            index.saturating_add(limit)
+        } else {
+            index
+        };
+        return Some(index.clamp(0, limit) as usize);
+    }
+    value::as_bigint(arg).map(|big| if big.sign() == Sign::Minus { 0 } else { length })
+}
+
+fn fast_slice_bound_default(arg: Option<&i64>, length: usize, default: usize) -> Option<usize> {
+    match arg {
+        None => Some(default),
+        Some(&arg) if arg == NONE => Some(default),
+        Some(&arg) => fast_slice_bound(arg, length),
+    }
+}
+
+/// Borrowed-argument fast paths for the read-only `str` searches and prefix
+/// tests. The generic `str_method` copies the receiver into an owned `String`
+/// and materialises `Vec<char>` windows on every call; these methods run on
+/// the borrowed `StrData` and avoid per-call copies for the overwhelmingly
+/// common ASCII/plain-string case. Anything unusual (str subclasses, tuple
+/// prefixes, invalid bounds) returns `None` so the full dispatcher keeps
+/// exact CPython diagnostics.
+fn fast_str_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> Option<i64> {
+    if !matches!(
+        method,
+        "startswith" | "endswith" | "find" | "index" | "rfind" | "rindex" | "count"
+    ) || value::as_instance(obj).is_some()
+    {
+        return None;
+    }
+    let text_data = value::as_str_data(obj)?;
+    if argc == 0 || argc > 3 {
+        return None;
+    }
+    if argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>() {
+        return None;
+    }
+    // SAFETY: the ABI guarantees `argv..argv+argc` is readable for positional
+    // calls; the bounds above mirror the generic wrapper's validation.
+    let args = unsafe { std::slice::from_raw_parts(argv, argc) };
+    let text = text_data.as_str();
+    let ascii = text_data.is_ascii();
+    let length = text_data.char_len();
+    let char_to_byte = |index: usize| -> usize {
+        if ascii {
+            index.min(text.len())
+        } else {
+            char_offset(text, index)
+        }
+    };
+    match method {
+        "startswith" | "endswith" => {
+            let prefix_data = value::as_str_data(args[0])?;
+            let start = fast_slice_bound_default(args.get(1), length, 0)?;
+            let end = fast_slice_bound_default(args.get(2), length, length)?;
+            if start > end {
+                return Some(value::FALSE);
+            }
+            let window = &text[char_to_byte(start)..char_to_byte(end)];
+            let matched = if method == "startswith" {
+                window.starts_with(prefix_data.as_str())
+            } else {
+                window.ends_with(prefix_data.as_str())
+            };
+            Some(value::bool_value(matched))
+        }
+        "find" | "index" | "rfind" | "rindex" | "count" => {
+            let pattern_data = value::as_str_data(args[0])?;
+            let pattern = pattern_data.as_str();
+            let from_right = matches!(method, "rfind" | "rindex");
+            let limit = i64::try_from(length).unwrap_or(i64::MAX);
+            let parse_bound = |value: i64| -> Option<i64> {
+                let index = value::as_integer(value)?;
+                let adjusted = if index < 0 {
+                    index.saturating_add(limit)
+                } else {
+                    index
+                };
+                Some(adjusted.clamp(0, limit))
+            };
+            let start = match args.get(1) {
+                Some(&arg) => parse_bound(arg)?,
+                None => 0,
+            };
+            let end = match args.get(2) {
+                Some(&arg) => parse_bound(arg)?,
+                None => limit,
+            };
+            let (start, end) = (start as usize, end as usize);
+            if start > end {
+                return Some(if method == "count" {
+                    ops::int_result(0)
+                } else {
+                    str_search_result(method, -1)
+                });
+            }
+            let window = &text[char_to_byte(start)..char_to_byte(end)];
+            if method == "count" {
+                let total = window.matches(pattern).count();
+                return Some(ops::int_result(total as i64));
+            }
+            let found = if from_right {
+                window.rfind(pattern)
+            } else {
+                window.find(pattern)
+            };
+            let position = found.map_or(-1, |byte| {
+                (start
+                    + if ascii {
+                        byte
+                    } else {
+                        window[..byte].chars().count()
+                    }) as i64
+            });
+            Some(str_search_result(method, position))
+        }
+        _ => None,
+    }
+}
+
 fn str_method(obj: i64, s: String, method: &str, args: &[i64]) -> i64 {
     match method {
         "__len__" => {
@@ -12389,6 +12531,16 @@ fn str_list(parts: Vec<String>) -> i64 {
 
 /// Copies a bytes-like argument, reporting a `TypeError` naming the 1-based
 /// argument position otherwise.
+/// Borrowed bytes payload of a plain immutable `bytes` argument. Bytearrays,
+/// bytes subclasses and buffer exporters return `None` so the caller keeps
+/// its copy/snapshot path (user `__buffer__` code can mutate them).
+fn plain_bytes_arg(v: i64) -> Option<&'static [u8]> {
+    if value::as_instance(v).is_some() || value::as_bytearray(v).is_some() {
+        return None;
+    }
+    value::as_bytes(v)
+}
+
 fn bytes_arg(method: &str, position: usize, v: i64) -> Result<Vec<u8>, i64> {
     match bytes_like_bytes(v) {
         Ok(Some(bytes)) => Ok(bytes),
@@ -12662,6 +12814,13 @@ fn find_sub(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() > haystack.len() {
         return None;
     }
+    // Short needles dominate ordinary search loops; a direct window scan
+    // avoids allocating the KMP table on every call.
+    if needle.len() <= 16 {
+        return haystack
+            .windows(needle.len())
+            .position(|window| window == needle);
+    }
     let table = prefix_table(needle);
     let mut matched = 0usize;
     for (index, &byte) in haystack.iter().enumerate() {
@@ -12685,6 +12844,11 @@ fn rfind_sub(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     }
     if needle.len() > haystack.len() {
         return None;
+    }
+    if needle.len() <= 16 {
+        return haystack
+            .windows(needle.len())
+            .rposition(|window| window == needle);
     }
     let table = prefix_table(needle);
     let mut matched = 0usize;
@@ -12815,6 +12979,19 @@ fn count_sub(haystack: &[u8], needle: &[u8]) -> usize {
     }
     if needle.len() > haystack.len() {
         return 0;
+    }
+    if needle.len() <= 16 {
+        let mut count = 0usize;
+        let mut position = 0usize;
+        while position + needle.len() <= haystack.len() {
+            if &haystack[position..position + needle.len()] == needle {
+                count += 1;
+                position += needle.len();
+            } else {
+                position += 1;
+            }
+        }
+        return count;
     }
     let table = prefix_table(needle);
     let mut count = 0;
@@ -13626,9 +13803,15 @@ fn bytes_method(obj: i64, data: &[u8], method: &str, args: &[i64]) -> i64 {
                 return err;
             }
             let before = value::as_bytearray(obj).map(|_| data.to_vec());
-            let needle = match bytes_needle_receiver(method, 1, args[0], obj) {
-                Ok(bytes) => bytes,
-                Err(err) => return err,
+            let owned;
+            let needle: &[u8] = if let Some(bytes) = plain_bytes_arg(args[0]) {
+                bytes
+            } else {
+                owned = match bytes_needle_receiver(method, 1, args[0], obj) {
+                    Ok(bytes) => bytes,
+                    Err(err) => return err,
+                };
+                &owned
             };
             if let Some(before) = before {
                 if value::as_bytearray(obj).is_some_and(|now| now != &before) {
@@ -13656,7 +13839,7 @@ fn bytes_method(obj: i64, data: &[u8], method: &str, args: &[i64]) -> i64 {
             let n = if start > end as i64 || start > data.len() as i64 {
                 0
             } else {
-                count_sub(&data[start as usize..end], &needle)
+                count_sub(&data[start as usize..end], needle)
             };
             ops::int_result(n as i64)
         }
@@ -13665,9 +13848,15 @@ fn bytes_method(obj: i64, data: &[u8], method: &str, args: &[i64]) -> i64 {
                 return err;
             }
             let before = value::as_bytearray(obj).map(|_| data.to_vec());
-            let needle = match bytes_needle_receiver(method, 1, args[0], obj) {
-                Ok(bytes) => bytes,
-                Err(err) => return err,
+            let owned;
+            let needle: &[u8] = if let Some(bytes) = plain_bytes_arg(args[0]) {
+                bytes
+            } else {
+                owned = match bytes_needle_receiver(method, 1, args[0], obj) {
+                    Ok(bytes) => bytes,
+                    Err(err) => return err,
+                };
+                &owned
             };
             if let Some(before) = before {
                 if value::as_bytearray(obj).is_some_and(|now| now != &before) {
@@ -13696,9 +13885,9 @@ fn bytes_method(obj: i64, data: &[u8], method: &str, args: &[i64]) -> i64 {
             let position = if start > end as i64 || start > length as i64 {
                 None
             } else if from_right {
-                rfind_sub(&data[start as usize..end], &needle).map(|index| start as usize + index)
+                rfind_sub(&data[start as usize..end], needle).map(|index| start as usize + index)
             } else {
-                find_sub(&data[start as usize..end], &needle).map(|index| start as usize + index)
+                find_sub(&data[start as usize..end], needle).map(|index| start as usize + index)
             };
             match position {
                 Some(index) => ops::int_result(index as i64),
@@ -13730,34 +13919,59 @@ fn bytes_method(obj: i64, data: &[u8], method: &str, args: &[i64]) -> i64 {
                         },
                         None => length,
                     };
-                    let prefixes = match bytes_prefixes(method, args[0]) {
-                        Ok(prefixes) => prefixes,
-                        Err(err) => return err,
+                    let single = plain_bytes_arg(args[0]);
+                    let prefixes = if single.is_some() {
+                        Vec::new()
+                    } else {
+                        match bytes_prefixes(method, args[0]) {
+                            Ok(prefixes) => prefixes,
+                            Err(err) => return err,
+                        }
                     };
                     if start > end {
                         return value::FALSE;
                     }
                     let window = &data[start..end];
-                    let matched = prefixes.iter().any(|prefix| {
+                    let matched = if let Some(prefix) = single {
                         if method == "startswith" {
                             window.starts_with(prefix)
                         } else {
                             window.ends_with(prefix)
                         }
-                    });
+                    } else {
+                        prefixes.iter().any(|prefix| {
+                            if method == "startswith" {
+                                window.starts_with(prefix)
+                            } else {
+                                window.ends_with(prefix)
+                            }
+                        })
+                    };
                     value::bool_value(matched)
                 }
                 "replace" => {
                     if let Some(err) = check_arity("bytes", method, args.len(), 2, 3) {
                         return err;
                     }
-                    let old = match bytes_arg(method, 1, args[0]) {
-                        Ok(bytes) => bytes,
-                        Err(err) => return err,
+                    let old_owned;
+                    let old: &[u8] = if let Some(bytes) = plain_bytes_arg(args[0]) {
+                        bytes
+                    } else {
+                        old_owned = match bytes_arg(method, 1, args[0]) {
+                            Ok(bytes) => bytes,
+                            Err(err) => return err,
+                        };
+                        &old_owned
                     };
-                    let new = match bytes_arg(method, 2, args[1]) {
-                        Ok(bytes) => bytes,
-                        Err(err) => return err,
+                    let new_owned;
+                    let new: &[u8] = if let Some(bytes) = plain_bytes_arg(args[1]) {
+                        bytes
+                    } else {
+                        new_owned = match bytes_arg(method, 2, args[1]) {
+                            Ok(bytes) => bytes,
+                            Err(err) => return err,
+                        };
+                        &new_owned
                     };
                     let count = if args.len() == 3 {
                         match int_arg(args[2]) {
@@ -13767,7 +13981,7 @@ fn bytes_method(obj: i64, data: &[u8], method: &str, args: &[i64]) -> i64 {
                     } else {
                         -1
                     };
-                    match replace_bytes(data, &old, &new, count) {
+                    match replace_bytes(data, old, new, count) {
                         Some(out) => value::bytes_new(out),
                         None => exc::raise_with_message(OVERFLOW_ERROR, "integer overflow"),
                     }

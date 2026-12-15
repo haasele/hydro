@@ -79,14 +79,24 @@ fn runtime_library() -> PathBuf {
         .parent()
         .map(Path::to_path_buf);
     while let Some(current) = directory {
-        for candidate in [
+        let mut candidates: Vec<PathBuf> = [
             current.join("libhydro_runtime.a"),
             current.join("debug").join("libhydro_runtime.a"),
             current.join("release").join("libhydro_runtime.a"),
-        ] {
-            if candidate.is_file() {
-                return candidate;
-            }
+        ]
+        .into_iter()
+        .filter(|candidate| candidate.is_file())
+        .collect();
+        // Prefer the most recently built archive so a stale debug build cannot
+        // shadow a fresh release build (or vice versa).
+        candidates.sort_by_key(|candidate| {
+            candidate
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+        });
+        if let Some(candidate) = candidates.pop() {
+            return candidate;
         }
         directory = current.parent().map(Path::to_path_buf);
     }

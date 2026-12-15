@@ -141,6 +141,97 @@ class CheckBenchmarksTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("1 passed, 0 failed, 1 skipped", proc.stdout)
 
+    def test_cpython_relative_threshold_passes(self) -> None:
+        self.write(
+            self.results_path,
+            results(
+                row("w", "cpython", 100.0),
+                row("w", "hydro-jit", 60.0),
+            ),
+        )
+        self.write(
+            self.thresholds_path,
+            {
+                "workloads": {
+                    "w": {
+                        "hydro-jit": {
+                            "baseline_ms": 70.0,
+                            "max_ms": 120.0,
+                            "max_cpython_ratio": 0.75,
+                        }
+                    }
+                }
+            },
+        )
+        proc = self.run_check()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("0.600", proc.stdout)
+        self.assertIn("0.750", proc.stdout)
+
+    def test_cpython_relative_threshold_fails(self) -> None:
+        # The absolute median is within max_ms, but relative to the CPython
+        # median measured in the same run it regressed.
+        self.write(
+            self.results_path,
+            results(
+                row("w", "cpython", 100.0),
+                row("w", "hydro-aot", 90.0),
+            ),
+        )
+        self.write(
+            self.thresholds_path,
+            {
+                "workloads": {
+                    "w": {
+                        "hydro-aot": {
+                            "baseline_ms": 70.0,
+                            "max_ms": 120.0,
+                            "max_cpython_ratio": 0.75,
+                        }
+                    }
+                }
+            },
+        )
+        proc = self.run_check()
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("FAIL", proc.stdout)
+        self.assertIn("0.900", proc.stdout)
+        self.assertIn("regression", proc.stderr)
+
+    def test_cpython_relative_threshold_requires_cpython_row(self) -> None:
+        self.write(self.results_path, results(row("w", "hydro-jit", 10.0)))
+        self.write(
+            self.thresholds_path,
+            {
+                "workloads": {
+                    "w": {
+                        "hydro-jit": {
+                            "baseline_ms": 8.0,
+                            "max_ms": 20.0,
+                            "max_cpython_ratio": 1.25,
+                        }
+                    }
+                }
+            },
+        )
+        proc = self.run_check()
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("no successful 'cpython' row", proc.stderr)
+
+    def test_update_emits_cpython_relative_threshold(self) -> None:
+        self.write(
+            self.results_path,
+            results(
+                row("w", "cpython", 100.0),
+                row("w", "hydro-jit", 60.0),
+            ),
+        )
+        proc = self.run_check("--update")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(self.thresholds_path.read_text(encoding="utf-8"))
+        entry = payload["workloads"]["w"]["hydro-jit"]
+        self.assertAlmostEqual(entry["max_cpython_ratio"], 1.25)
+
     def test_check_and_update_are_mutually_exclusive(self) -> None:
         proc = self.run_check("--check", "--update")
         self.assertEqual(proc.returncode, 2)

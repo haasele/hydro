@@ -5,6 +5,9 @@ Reads the medians written by ``benchmarks/hydro/run_micro.py`` and compares them
 against ``benchmarks/hydro/thresholds.json``. Only workloads/implementations that
 are present in *both* files are compared, so the gate keeps working when the
 harness gains or loses a workload; missing entries are reported as skipped.
+Entries may additionally carry ``max_cpython_ratio``: the Hydro median divided
+by the CPython median from the same results run must not exceed that value, so
+a machine that speeds up or slows down both engines does not shift the gate.
 
 Exit codes: 0 = within thresholds (or nothing to compare), 1 = regression or
 unusable input.
@@ -54,6 +57,10 @@ FACTORS = {
 }
 # Small medians need absolute slack on top of the relative factor.
 FLOOR_MS = 2.0
+# Relative-to-CPython gate: at least this ratio is allowed (timing noise on
+# both engines), and slower baselines get the same 25 % slack.
+CPYTHON_FACTOR = 1.25
+CPYTHON_FLOOR_RATIO = 1.25
 
 
 def die(message: str) -> NoReturn:
@@ -106,16 +113,26 @@ def threshold_for(entry: dict[str, Any]) -> float:
     return float(max_ms)
 
 
+def ratio_threshold_for(entry: dict[str, Any]) -> float | None:
+    limit = entry.get("max_cpython_ratio")
+    if limit is None:
+        return None
+    if not isinstance(limit, (int, float)) or limit <= 0:
+        die("thresholds entry with an invalid 'max_cpython_ratio'")
+    return float(limit)
+
+
 def cmd_check(results_path: Path, thresholds_path: Path, verbose: bool) -> int:
     thresholds = load_thresholds(thresholds_path)
     medians, meta = load_results(results_path)
 
-    checked: list[tuple[str, str, float, float]] = []
+    checked: list[tuple[str, str, float, float, float | None, float | None]] = []
     skipped: list[tuple[str, str]] = []
     for workload in sorted(thresholds["workloads"]):
         entries = thresholds["workloads"][workload]
         if not isinstance(entries, dict):
             die(f"{thresholds_path}: workload '{workload}' must map to an object")
+        cpython_median = medians.get((workload, "cpython"))
         for impl in GATED_IMPLS:
             entry = entries.get(impl)
             if not isinstance(entry, dict):
@@ -124,7 +141,18 @@ def cmd_check(results_path: Path, thresholds_path: Path, verbose: bool) -> int:
             if median is None:
                 skipped.append((workload, impl))
                 continue
-            checked.append((workload, impl, median, threshold_for(entry)))
+            ratio_limit = ratio_threshold_for(entry)
+            ratio: float | None = None
+            if ratio_limit is not None:
+                if cpython_median is None or cpython_median <= 0:
+                    die(
+                        f"workload '{workload}' has max_cpython_ratio but "
+                        f"{results_path} has no successful 'cpython' row"
+                    )
+                ratio = median / cpython_median
+            checked.append(
+                (workload, impl, median, threshold_for(entry), ratio, ratio_limit)
+            )
 
     if not checked:
         print(
@@ -137,17 +165,26 @@ def cmd_check(results_path: Path, thresholds_path: Path, verbose: bool) -> int:
     timestamp = meta.get("timestamp", "unknown")
     print(f"results:    {results_path} (timestamp {timestamp})")
     print()
-    print(f"{'workload':<18} {'impl':<8} {'median ms':>10} {'max ms':>9} {'headroom':>9}  status")
-    print("-" * 66)
+    print(
+        f"{'workload':<18} {'impl':<8} {'median ms':>10} {'max ms':>9} "
+        f"{'headroom':>9} {'cp ratio':>9} {'max ratio':>10}  status"
+    )
+    print("-" * 88)
 
     failures = 0
-    for workload, impl, median, limit in checked:
-        status = "ok" if median <= limit else "FAIL"
+    for workload, impl, median, limit, ratio, ratio_limit in checked:
+        absolute_ok = median <= limit
+        ratio_ok = ratio is None or (ratio_limit is not None and ratio <= ratio_limit)
+        status = "ok" if absolute_ok and ratio_ok else "FAIL"
         failures += status == "FAIL"
         headroom = (limit - median) / median * 100.0
+        ratio_text = f"{ratio:>9.3f}" if ratio is not None else f"{'-':>9}"
+        ratio_limit_text = (
+            f"{ratio_limit:>10.3f}" if ratio_limit is not None else f"{'-':>10}"
+        )
         print(
             f"{workload:<18} {impl:<8} {median:>10.3f} {limit:>9.3f} "
-            f"{headroom:>8.1f}%  {status}"
+            f"{headroom:>8.1f}% {ratio_text} {ratio_limit_text}  {status}"
         )
 
     if verbose:
@@ -190,10 +227,17 @@ def cmd_update(results_path: Path, thresholds_path: Path, default_factor: float)
             continue
         factor = FACTORS.get(workload, default_factor)
         limit = max(median * factor, median + FLOOR_MS)
-        workloads.setdefault(workload, {})[impl] = {
+        entry: dict[str, Any] = {
             "baseline_ms": round(median, 3),
             "max_ms": round(limit, 3),
         }
+        cpython_median = medians.get((workload, "cpython"))
+        if cpython_median is not None and cpython_median > 0:
+            ratio = median / cpython_median
+            entry["max_cpython_ratio"] = round(
+                max(CPYTHON_FLOOR_RATIO, ratio * CPYTHON_FACTOR), 3
+            )
+        workloads.setdefault(workload, {})[impl] = entry
 
     payload = {
         "schema": 1,
@@ -206,7 +250,8 @@ def cmd_update(results_path: Path, thresholds_path: Path, default_factor: float)
         "floor_ms": FLOOR_MS,
         "note": (
             "Generated from the Hydro micro-benchmark baseline. max_ms is the "
-            "allowed median for a failing run; regenerate with "
+            "allowed median for a failing run; max_cpython_ratio additionally "
+            "bounds median / CPython median from the same run. Regenerate with "
             "`python3 scripts/check_benchmarks.py --update`."
         ),
         "workloads": workloads,

@@ -6,6 +6,134 @@ wall-clock runs are medians unless stated otherwise. Callgrind instruction count
 are deterministic and are the primary before/after comparison; wall time moves
 with host load and Turbo frequency.
 
+## P13 — micro-benchmark regression recovery (2026-12-15)
+
+Bisecting the P13 regression identified `bfaee34` (`wip: session ended, to be
+continued`) as the first bad commit for `list_append` (AOT **33.8 ms** vs
+**10.6 ms** at its parent `de8af00` on the loaded build host). The host was
+busy throughout this session, so wall numbers are noisy; the table below uses
+deterministic Callgrind instruction counts and process CPU time
+(`ru_utime + ru_stime`, 15 samples) from the release `hydro-aot` binaries.
+
+### Root causes and fixes
+
+1. **Dynamic method dispatch for empty/unresolved lists.** Lowering decided
+   whether a receiver was native before type inference had resolved `out = []`,
+   so `out.append(x)` fell back to `GetAttr` + indirect call (binding a method
+   value and taking the generic dispatcher) instead of the direct append path.
+   The frontend now always lowers `HExprKind::MethodCall`; `sema::emit_expr`
+   chooses the static `ExprKind::MethodCall` node after inference proves a
+   concrete receiver, and dynamic receivers emit `GetAttr` followed by the call
+   with the same left-to-right evaluation order. Annotated empty assignments
+   (`out: list[int] = []`) retain the concrete annotation type until a later
+   conflicting store widens it.
+2. **Per-call frame materialization in the no-hook path.** `trace::call_event`
+   and fiber resume built `FrameData` records even with no trace/profile hook.
+   A single thread-local `HOOKS_ACTIVE` flag now gates both; the frame stack is
+   only inspected when a hook exists.
+3. **Per-yield activation splicing.** Resuming a generator moved the resumer's
+   activation prefix into the fiber vector and back on every yield (including
+   vector drops). Fibers now keep their own vectors and link through
+   `frame_owner`; `exc` traverses the chain lazily for `f_back`,
+   `sys._getframe`, tracebacks, origin capture and `frame_clear`, while hot
+   operations (`frame_enter/bind/leave`, `set_line`) touch only the current
+   context's top.
+4. **Per-call runtime overhead.**
+   - GC scoped roots moved from the mutex-protected thread record to a
+     thread-local `ScopedRoots` published at safepoints; native stack bounds
+     are cached per thread.
+   - Handler stacks and pending-exception state gained thread-local fast
+     mirrors (`handlers_state_empty`, `pending`) so ordinary generator resumes
+     and calls do not borrow `STATE`; the resume aux-stack restore clears
+     directly rather than saving four words on every resume.
+   - Activation source files use a non-atomic refcount on the thread-owned
+     frame chain; frame leaves skip hook dispatch when inactive and pop the
+     activation in place; fixed-signature non-fiber wrappers skip the wrapper
+     GC frame; `function_kwdefaults_slot` avoids the mutex unless keyword-only
+     defaults exist.
+   - `iter_next` uses one iterator-state lookup and a `step ±1` range fast
+     path; `sum(range)` walks the range directly; `operator`/`reduce` use
+     native binary dispatch; lazy `map`/`filter` avoid per-step list
+     allocations; tagged-integer arithmetic/comparisons have immediate fast
+     paths; the module registry uses a fast address hasher.
+5. **Generator expressions over `range`.** `sum(i * i for i in range(n))`
+   previously allocated a range iterator and called `hydro_iter_next` per
+   item inside the fiber. When the outer iterable lowered to the builtin
+   `range(...)` call and the step is statically a non-zero literal, the
+   synthetic generator's first clause now reads the constructed range's
+   `start`/`stop`/`step` once and uses the iterative `ForRange` kernel.
+   Outer-`range` evaluation/validation stays in the creating frame, and
+   shadowed/dynamic-range cases keep the ordinary `ForEach` path.
+
+### Measurements
+
+Callgrind instruction counts per benchmark process (100000 iterations):
+
+| Workload | Before this session's frame/iterator slices | After | Reduction |
+|---|---:|---:|---:|
+| `sum_genexp` | 121.0 M (extrapolated from 24.2 M / 20k) | **40.7 M** | 3.0× |
+| `map_lambda` | 172.5 M (34.5 M / 20k) | **143.2 M** | 1.20× |
+| `filter_lambda` | 208.7 M (41.7 M / 20k) | **132.8 M** | 1.57× |
+| `list_comp` | — | 31.6 M | — |
+| `filter_comp` | — | 34.7 M | — |
+| `reduce_add` | — | 21.6 M | — |
+| `string_concat` | — | 13.2 M | — |
+
+`sum_genexp`'s `resume_raw` self cost fell from 331 Ir per resume to
+**166 Ir per resume** after removing the splice and handler/pending fast-path
+work.
+
+CPU-time ratio, AOT / CPython 3.14.9 on the shared host (minimum / median of
+15 fresh processes, milliseconds; lower is better):
+
+| Workload | CPython min/med | Hydro AOT min/med | Ratio min/med |
+|---|---:|---:|---:|
+| `sum_genexp` | 26.01 / 30.13 | 16.02 / 22.12 | 0.62 / 0.73 |
+| `map_lambda` | 27.73 / 35.02 | 19.73 / 28.17 | 0.71 / 0.80 |
+| `filter_lambda` | 27.21 / 31.25 | 19.83 / 27.17 | 0.73 / 0.87 |
+| `lambda_call` | 29.61 / 35.40 | 17.57 / 20.54 | 0.59 / 0.58 |
+| `list_append` | 35.67 / 39.07 | 7.65 / 11.39 | 0.21 / 0.29 |
+| `list_comp` | 26.30 / 28.16 | 9.87 / 14.61 | 0.38 / 0.52 |
+| `filter_comp` | 20.71 / 24.35 | 8.98 / 11.60 | 0.43 / 0.48 |
+| `string_concat` | 22.81 / 31.93 | 7.84 / 12.71 | 0.34 / 0.40 |
+| `reduce_add` | 26.13 / 32.25 | 7.02 / 10.70 | 0.27 / 0.33 |
+| `range_sum` | 19.66 / 23.27 | 6.05 / 9.28 | 0.31 / 0.40 |
+| `json_dumps` | 34.30 / 43.09 | 8.37 / 12.29 | 0.24 / 0.29 |
+| `json_loads` | 32.59 / 38.93 | 9.05 / 13.91 | 0.28 / 0.36 |
+| `while_sum` | 43.09 / 48.67 | 6.51 / 9.40 | 0.15 / 0.19 |
+| `for_sum` | 35.60 / 50.37 | 6.77 / 11.50 | 0.19 / 0.23 |
+| `math_loop` | 25.11 / 30.19 | 4.77 / 6.53 | 0.19 / 0.22 |
+
+The medians move with machine load (the host was active during the run);
+deterministic Callgrind Ir is the primary comparison. The checked-in
+`thresholds.json` keeps the existing absolute `max_ms` bounds and adds
+`max_cpython_ratio` on every workload/implementation, validated against the
+CPython median in the same `results/latest.json` run by
+`scripts/check_benchmarks.py`.
+
+### Verification and regression tests
+
+- `crates/hydro-frontend/src/sema/tests.rs`:
+  `empty_list_append_keeps_the_static_method_call_node` compiles
+  `out = []; out.append(1)` and `out: list[int] = []; out.append(1)` and
+  asserts the emitted IR contains `ExprKind::MethodCall`.
+- `crates/hydro-codegen/src/lower/mod.rs`:
+  `dynamic_getattr_reads_attribute_before_arguments` runs a JIT program whose
+  class `__getattr__` records `"attr:missing"` before the argument expression
+  records `"arg"`, then calls the returned method.
+- `crates/hydro-runtime/tests/allocator.rs`:
+  `native_list_append_does_not_register_objects_per_call` performs 100000
+  `hydro_method(list, "append", ...)` calls and asserts the `hydro_gc_objects`
+  registration delta is O(1) (≤ 4) while the list reaches length 100000.
+- `scripts/test_check_benchmarks.py` adds pass/fail/update/missing-CPython
+  coverage for `max_cpython_ratio`; `python3 scripts/check_benchmarks.py --check`
+  passes the checked-in baseline (45 passed, 0 failed, 2 skipped).
+- Frontend library tests, targeted fiber/sys/codegen/runtime tests and the
+  benchmark self-tests pass; workspace fmt/clippy/nextest are the final gate.
+- Semantics were checked against CPython on range generator expressions with
+  side-effecting arguments, negative steps, filters, nested clauses, shadowed
+  `range` and large bounds (byte-identical AOT output).
+
 ## P12 — Levenshtein tight loop (2026-12-14)
 
 Reference programs: `benchmarks/hydro/levenshtein.py` (3000 × 3000 = 9,000,000

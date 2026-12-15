@@ -114,6 +114,7 @@ fn arithmetic_type_error(op: &str, a: i64, b: i64) -> i64 {
 
 /// Encodes a Python integer result: a tagged immediate when it fits, otherwise
 /// a heap `BigInt` (promotion instead of `OverflowError`).
+#[inline]
 pub(crate) fn int_result(n: i64) -> i64 {
     match value::encode_int(n) {
         Some(v) => v,
@@ -508,6 +509,44 @@ fn inplace_dunder_name(op: u32) -> Option<&'static str> {
 }
 
 pub(crate) fn binop(op: u32, a: i64, b: i64) -> i64 {
+    // Exact tagged-integer arithmetic and comparisons dominate tight loops.
+    // Handle them before the format/path/union/set dispatch prelude; overflow
+    // and every non-int operand fall through to the complete protocol.
+    if value::is_int(a) && value::is_int(b) {
+        let x = a >> 3;
+        let y = b >> 3;
+        match op {
+            OP_ADD => {
+                if let Some(result) = x.checked_add(y) {
+                    return int_result(result);
+                }
+            }
+            OP_SUB => {
+                if let Some(result) = x.checked_sub(y) {
+                    return int_result(result);
+                }
+            }
+            OP_MUL => {
+                if let Some(result) = x.checked_mul(y) {
+                    return int_result(result);
+                }
+            }
+            OP_MOD if y != 0 => {
+                let mut result = x % y;
+                if result != 0 && ((result < 0) != (y < 0)) {
+                    result += y;
+                }
+                return int_result(result);
+            }
+            OP_EQ => return value::bool_value(x == y),
+            OP_NE => return value::bool_value(x != y),
+            OP_LT => return value::bool_value(x < y),
+            OP_LE => return value::bool_value(x <= y),
+            OP_GT => return value::bool_value(x > y),
+            OP_GE => return value::bool_value(x >= y),
+            _ => {}
+        }
+    }
     // `str == str` / `str != str` is the hottest comparison in character-wise
     // loops. Resolving it here skips the format/path/union/set dispatch below;
     // a `str` subclass instance is not a plain string and keeps the full
@@ -849,6 +888,17 @@ fn contains(left: i64, right: i64, negate: bool) -> i64 {
                 &format!("'{}' object is not a container", value::type_name_of(right)),
             ),
         };
+    }
+    // Plain `bytes` operands are immutable and have no buffer hooks: test
+    // containment directly on the borrowed payloads instead of copying both
+    // operands on every call (the `j in i` inner loop of the string tests
+    // executes this millions of times).
+    if let (Some(haystack), Some(needle)) = (value::plain_bytes(right), value::plain_bytes(left)) {
+        let found = needle.is_empty()
+            || haystack
+                .windows(needle.len())
+                .any(|window| window == needle);
+        return value::bool_value(found != negate);
     }
     let found = if let Some(items) = value::as_list(right) {
         container::set_contains(items, left)
@@ -1252,6 +1302,13 @@ fn byte_like_payload(v: i64) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn add(a: i64, b: i64) -> i64 {
+    if value::is_int(a) && value::is_int(b) {
+        let x = a >> 3;
+        let y = b >> 3;
+        if let Some(sum) = x.checked_add(y) {
+            return int_result(sum);
+        }
+    }
     // Only heap instances can define `__add__`/`__radd__`; skip the method
     // lookup for the scalar/container fast paths entirely.
     if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
@@ -1361,6 +1418,13 @@ pub(crate) fn add(a: i64, b: i64) -> i64 {
 /// `a - b` with full Python semantics (`__sub__`/`__rsub__`, big integers,
 /// numeric promotion). Mirrors [`add`].
 pub(crate) fn sub(a: i64, b: i64) -> i64 {
+    if value::is_int(a) && value::is_int(b) {
+        let x = a >> 3;
+        let y = b >> 3;
+        if let Some(result) = x.checked_sub(y) {
+            return int_result(result);
+        }
+    }
     if let Some(result) = instance_dunder_binop(a, b, "__sub__", "__rsub__") {
         return if result == value::NOT_IMPLEMENTED && !exc::pending() {
             arithmetic_type_error("-", a, b)
@@ -1421,6 +1485,13 @@ fn repeat_count(v: i64) -> Option<i64> {
 }
 
 fn mul(a: i64, b: i64) -> i64 {
+    if value::is_int(a) && value::is_int(b) {
+        let x = a >> 3;
+        let y = b >> 3;
+        if let Some(result) = x.checked_mul(y) {
+            return int_result(result);
+        }
+    }
     // User classes (including sequence wrappers) define `__mul__`/`__rmul__`;
     // the operator protocol takes precedence over the native repeat paths.
     if value::as_instance(a).is_some() || value::as_instance(b).is_some() {

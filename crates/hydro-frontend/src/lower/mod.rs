@@ -13290,14 +13290,18 @@ impl<'a> Lowerer<'a> {
                 }
                 // `x: T` without a value is a declaration only.
                 let value = s.value.as_deref()?;
-                // An explicit annotation makes the target dynamically typed;
-                // a later assignment may use a different concrete type (e.g.
-                // `x: str | None = None` followed by a str assignment).
+                // A simple annotation may carry a concrete builtin receiver
+                // type (including parametrised `list[int]`/`dict[str, int]`
+                // forms). Keep it so later method calls can use the native
+                // dispatch fast path; sema widens the slot when a later store
+                // supplies a different runtime type. Unrecognised annotations
+                // still resolve to `Any`.
                 if let ast::Expr::Name(name) = &*s.target {
                     if let Some(local) = fs.lookup(name.id.as_str()) {
+                        let ty = self.annotation_ty(&s.annotation);
                         if let Some(function) = self.functions.get_mut(fs.fid as usize) {
                             if let Some(local_info) = function.locals.get_mut(local as usize) {
-                                local_info.ty = Ty::Concrete(Type::Any);
+                                local_info.ty = ty;
                             }
                         }
                     }
@@ -20534,7 +20538,7 @@ impl<'a> Lowerer<'a> {
 
         let element_line = element.line;
         let element_col = element.col;
-        let body = self.comp_body(
+        let mut body = self.comp_body(
             clauses,
             vec![HStmt {
                 kind: HStmtKind::Yield {
@@ -20545,6 +20549,101 @@ impl<'a> Lowerer<'a> {
             }],
             &mut gfs,
         );
+        // `(elt for x in range(...))` is overwhelmingly common and the
+        // iterative range kernel is much cheaper than allocating a range
+        // iterator and stepping it through `hydro_iter_next`. The range object
+        // was already built (with its validation and side effects) in the
+        // enclosing frame; reading its three read-only bounds once at the
+        // start of the generator body lets the first clause use `ForRange`.
+        // Only steps statically known to be non-zero literals take this path
+        // so the tagged-int fast loop and direction are available.
+        let range_loop = !first.is_async
+            && matches!(
+                &outer_iterable.kind,
+                HExprKind::Call {
+                    callee: Callee::Builtin(Builtin::Range),
+                    ..
+                }
+            )
+            && match &first.iter {
+                ast::Expr::Call(call) if call.keywords.is_empty() => match call.args.len() {
+                    1 | 2 => true,
+                    3 => match &call.args[2] {
+                        ast::Expr::Constant(constant) => match &constant.value {
+                            ast::Constant::Int(value) => {
+                                value.to_str_radix(10).parse::<i64>().is_ok_and(|n| {
+                                    n != 0 && (MIN_TAGGED_INT..=MAX_TAGGED_INT).contains(&n)
+                                })
+                            }
+                            ast::Constant::Bool(true) => true,
+                            _ => false,
+                        },
+                        _ => false,
+                    },
+                    _ => false,
+                },
+                _ => false,
+            };
+        let range_step = if range_loop {
+            match &first.iter {
+                ast::Expr::Call(call) if call.args.len() == 3 => match &call.args[2] {
+                    ast::Expr::Constant(constant) => match &constant.value {
+                        ast::Constant::Int(value) => {
+                            value.to_str_radix(10).parse::<i64>().ok().map(Some)
+                        }
+                        ast::Constant::Bool(true) => Some(Some(1)),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => Some(None),
+            }
+        } else {
+            None
+        };
+        if let Some(step_const) = range_step {
+            if body.len() == 1 && matches!(&body[0].kind, HStmtKind::ForEach { .. }) {
+                let old = std::mem::replace(&mut body[0].kind, HStmtKind::Pass);
+                if let HStmtKind::ForEach {
+                    var,
+                    body: inner,
+                    else_body,
+                    ..
+                } = old
+                {
+                    let mut range_attr = |name: &str| HExpr {
+                        kind: HExprKind::GetAttr {
+                            object: Box::new(HExpr {
+                                kind: HExprKind::Local(iter_local),
+                                ty: Ty::Concrete(Type::Any),
+                                line,
+                                col,
+                            }),
+                            name: name.to_string(),
+                        },
+                        ty: self.infer.fresh(),
+                        line,
+                        col,
+                    };
+                    let start = range_attr("start");
+                    let stop = range_attr("stop");
+                    let step = step_const.map(|value| HExpr {
+                        kind: HExprKind::Const(Const::Int(value)),
+                        ty: Ty::Concrete(Type::Int),
+                        line,
+                        col,
+                    });
+                    body[0].kind = HStmtKind::ForRange {
+                        var,
+                        start,
+                        stop,
+                        step,
+                        body: inner,
+                        else_body,
+                    };
+                }
+            }
+        }
         let body = self.prepend_frame_cell_inits(&gfs, body, line, col);
         self.functions[fid as usize].body = body;
         // A frame that awaits is an async generator even without an
@@ -26921,22 +27020,6 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Whether `object.method(...)` may keep the static method-dispatch ABI.
-    ///
-    /// CPython reads `object.method` before it evaluates the arguments. The
-    /// method ABI resolves the attribute inside the call, which reverses that
-    /// order when the receiver answers the name with `__getattr__` (or a
-    /// property getter). A receiver whose static type is a known native value
-    /// cannot hide its methods behind such a hook, so it keeps the fast
-    /// method-table dispatch; an unknown, `Any` or not-yet-inferred receiver
-    /// reads the attribute first and calls the resulting value.
-    fn keeps_static_method_dispatch(&mut self, object: &HExpr) -> bool {
-        matches!(
-            self.infer.resolve(object.ty),
-            Ty::Concrete(ty) if !matches!(ty, Type::Any | Type::Never)
-        )
-    }
-
     fn call_expr(
         &mut self,
         call: &ast::ExprCall,
@@ -27239,10 +27322,6 @@ impl<'a> Lowerer<'a> {
                         let callee = self.getattr_expr(object, attr.attr.as_str(), line, col);
                         return self.lower_dynamic_callee_call(callee, call, fs, line, col);
                     }
-                    if !self.keeps_static_method_dispatch(&object) {
-                        let callee = self.getattr_expr(object, attr.attr.as_str(), line, col);
-                        return self.lower_dynamic_callee_call(callee, call, fs, line, col);
-                    }
                     let Some((args, star, keywords, double_star)) = self.call_operands(call, fs)
                     else {
                         return self.error_expr(call.range);
@@ -27351,10 +27430,6 @@ impl<'a> Lowerer<'a> {
                         line,
                         col,
                     };
-                }
-                if !self.keeps_static_method_dispatch(&object) {
-                    let callee = self.getattr_expr(object, attr.attr.as_str(), line, col);
-                    return self.lower_dynamic_callee_call(callee, call, fs, line, col);
                 }
                 let Some((args, star, keywords, double_star)) = self.call_operands(call, fs) else {
                     return self.error_expr(call.range);

@@ -3567,6 +3567,17 @@ fn reduce(args: &[i64]) -> i64 {
     if failed() {
         return NONE;
     }
+    // A native `operator` binary function (`reduce(add, ...)`) is a pure
+    // `ops::binop` call; resolve it once instead of re-entering the module
+    // dispatcher and vectorcall checks for every element. Profiling hooks and
+    // testcapi overrides keep the full call path so their events still fire.
+    let direct_op = if crate::core::trace::hooks_active()
+        || crate::modules::testcapi::vectorcall_overrides_active()
+    {
+        None
+    } else {
+        crate::modules::operator::function_binary_op(function)
+    };
 
     let mut accumulator;
     if args.len() == 3 {
@@ -3595,8 +3606,12 @@ fn reduce(args: &[i64]) -> i64 {
         if status == 0 {
             break;
         }
-        let call_args = [accumulator, item];
-        let next = crate::builtins::call(function, 2, call_args.as_ptr());
+        let next = if let Some(op) = direct_op {
+            crate::core::ops::binop(op, accumulator, item)
+        } else {
+            let call_args = [accumulator, item];
+            crate::builtins::call(function, 2, call_args.as_ptr())
+        };
         if failed() {
             return NONE;
         }

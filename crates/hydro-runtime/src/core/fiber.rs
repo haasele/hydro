@@ -613,15 +613,12 @@ pub(crate) struct FiberState {
     /// Activation records of this fiber's own frames.
     ///
     /// Python frames are thread state, not process state; a suspended fiber's
-    /// activations must not appear on the resumer's stack. The records are
-    /// swapped exactly like [`FiberState::saved_roots`], so `f_back` chains and
-    /// `sys._getframe` depths stay within the context that is running. A
-    /// record carries the introspection data it materialised, so a retained
-    /// frame object of the suspended fiber keeps working.
-    ///
-    /// While the fiber runs, the resumer's records are spliced *below* these
-    /// (see [`FiberState::frame_base`]), so the active chain matches CPython's
-    /// single per-thread stack; they are removed again on suspension.
+    /// activations must not appear on the resumer's stack. A record carries
+    /// the introspection data it materialised, so a retained frame object of
+    /// the suspended fiber keeps working. While the fiber runs, the resumer's
+    /// frames stay in their own owner (another fiber or the thread state) and
+    /// the active chain is walked lazily below this vector via
+    /// [`FiberState::frame_owner`]; no records are copied on resume/suspend.
     pub(crate) saved_frames: Vec<exc::Activation>,
     /// Weak handles to `FrameData` records exposed through `gi_frame` while
     /// this fiber was suspended.
@@ -634,18 +631,15 @@ pub(crate) struct FiberState {
     /// instead of dangling. Weak handles keep a collected frame object from
     /// pinning the record.
     exposed_frames: Vec<std::sync::Weak<exc::FrameData>>,
-    /// Number of resumer activations spliced below this fiber's own records
-    /// for the current resume.
+    /// Fiber that resumed this one and is currently blocked beneath it
+    /// (`null` when suspended or resumed from the thread's own stack).
     ///
     /// CPython keeps one linear frame stack per thread: while a generator
     /// runs, its frame sits on top of the frame that called `next()`/
     /// `send()`/`await`, so `f_back`, `sys._getframe(depth)` and tracebacks
-    /// walk across the boundary. [`detach_caller_frames`] removes the prefix
-    /// again when the fiber suspends.
-    frame_base: usize,
-    /// Fiber whose activations were spliced below ours (`null` when the
-    /// resumer ran on the thread's own stack).
-    frame_owner: *mut FiberState,
+    /// walk across the boundary. The chain is traversed lazily through this
+    /// link instead of moving activation records between vectors.
+    pub(crate) frame_owner: *mut FiberState,
 }
 
 impl FiberState {
@@ -705,7 +699,6 @@ impl FiberState {
             caller_roots_ptr: std::ptr::null_mut(),
             saved_frames: Vec::new(),
             exposed_frames: Vec::new(),
-            frame_base: 0,
             frame_owner: std::ptr::null_mut(),
         });
         // The three ranges are registered for the object's whole lifetime; the
@@ -861,7 +854,6 @@ impl FiberState {
         // The fiber's own precise roots point at the stack that is about to
         // be wiped; drop the descriptors so no collection walks them.
         self.saved_roots.clear();
-        self.frame_base = 0;
         self.frame_owner = std::ptr::null_mut();
         // The stack and both register frames are dead: zero them so the
         // conservative roots registered for the object's lifetime cannot
@@ -951,7 +943,6 @@ impl Drop for FiberState {
         // A fiber being collected has no live frames; releasing them here
         // keeps a retained record from pinning a dead stack's metadata.
         self.saved_frames.clear();
-        self.frame_base = 0;
         self.frame_owner = std::ptr::null_mut();
         // The lifetime root ranges must be gone before the stack and the
         // contexts are freed. Entries are matched by the fiber payload, so a
@@ -1087,6 +1078,7 @@ pub(crate) fn recursion_depth() -> usize {
 /// JIT call helper (`core::methods::call`) and the interpreter's call arm are
 /// the entry points that must use it; a fiber resume uses it too, because the
 /// resumed body executes on the resumer's native stack chain.
+#[inline]
 pub(crate) fn enter_python_call() -> Option<impl Drop> {
     CallDepthGuard::enter()
 }
@@ -1095,14 +1087,32 @@ pub(crate) fn enter_python_call() -> Option<impl Drop> {
 ///
 /// The stack grows down on every supported target, so the space left in a
 /// context is `sp - low`.
-#[inline(never)]
+#[inline]
 fn stack_pointer() -> usize {
-    let marker = 0u8;
-    std::hint::black_box(&marker) as *const u8 as usize
+    #[cfg(target_arch = "x86_64")]
+    {
+        let sp: usize;
+        // SAFETY: reading the stack pointer has no memory effect and cannot
+        // trap; `preserves_flags`/`nomem`/`nostack` describe that exactly.
+        unsafe {
+            std::arch::asm!(
+                "mov {}, rsp",
+                out(reg) sp,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        sp
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let marker = 0u8;
+        std::hint::black_box(&marker) as *const u8 as usize
+    }
 }
 
 /// Bytes of native stack still available in the running context: the fiber's
 /// private stack inside a fiber, the thread's stack otherwise.
+#[inline]
 pub(crate) fn stack_headroom() -> Option<usize> {
     let sp = stack_pointer();
     let (low, high) = match current_stack_bounds() {
@@ -1119,6 +1129,7 @@ pub(crate) fn stack_headroom() -> Option<usize> {
 
 /// Whether at least `need` bytes of native stack remain in this context.
 /// Unknown bounds count as room: the depth counter still bounds the chain.
+#[inline]
 pub(crate) fn stack_has_room(need: usize) -> bool {
     stack_headroom().map(|left| left >= need).unwrap_or(true)
 }
@@ -1220,8 +1231,11 @@ extern "C" fn fiber_trampoline() {
     unsafe { finish_switch(ptr) };
 }
 
-/// Removes the resumer's activations spliced below this fiber's own records
-/// and hands them back, so a suspended fiber exposes only its own frames.
+/// Detaches the resumer link when this fiber suspends or finishes.
+///
+/// The resumer's activations stay in their own vector (or in the thread
+/// state); only the ownership link is cleared, so a suspended fiber exposes
+/// only its own frames without copying any activation record.
 ///
 /// # Safety
 ///
@@ -1229,33 +1243,6 @@ extern "C" fn fiber_trampoline() {
 unsafe fn detach_caller_frames(ptr: *mut FiberState) {
     // SAFETY: caller contract.
     unsafe {
-        let base = (*ptr).frame_base;
-        // The prefix can only shrink if a body popped more activations than it
-        // pushed; clamping keeps the switch path panic-free (a panic here
-        // would unwind across the context switch).
-        debug_assert!(base <= (*ptr).saved_frames.len(), "frame splice imbalance");
-        let base = base.min((*ptr).saved_frames.len());
-        if base == 0 {
-            (*ptr).frame_base = 0;
-            (*ptr).frame_owner = std::ptr::null_mut();
-            return;
-        }
-        // `split_off` keeps the resumer's prefix in `caller` and leaves this
-        // fiber's own activations in the fiber object.
-        let own = (*ptr).saved_frames.split_off(base);
-        let caller = std::mem::replace(&mut (*ptr).saved_frames, own);
-        let owner = (*ptr).frame_owner;
-        if !owner.is_null() {
-            // SAFETY: the resumer is blocked in `resume_raw`; it cannot have
-            // observed or modified its emptied vector meanwhile.
-            (*owner).saved_frames = caller;
-        } else {
-            // The resumer ran on the thread's own stack: hand its activations
-            // back to the thread state (the reverse of the `resume_raw`
-            // splice), so the resumer's own `f_back` chain is intact again.
-            exc::install_thread_frames(caller);
-        }
-        (*ptr).frame_base = 0;
         (*ptr).frame_owner = std::ptr::null_mut();
     }
 }
@@ -1387,9 +1374,9 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
         // A resumed generator/coroutine is a Python `call`: CPython raises a
         // trace/profile `call` event on every resume, not just the first (the
         // first is reported by the frame's own entry). The fiber's suspended
-        // activations are its own records at this point; the resumer's frames
-        // are spliced below them only afterwards.
-        if (*ptr).started {
+        // activations are its own records at this point; the resumer link is
+        // installed below only afterwards.
+        if (*ptr).started && crate::core::trace::hooks_active() {
             let data = exc::top_frame_in(&mut (*ptr).saved_frames);
             crate::core::trace::call_event_for(data);
         }
@@ -1424,57 +1411,47 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
         (*ptr).caller_roots_ptr = roots::switch_to(&mut (*ptr).saved_roots);
         // Frame records follow the same split, except that CPython exposes a
         // single frame stack per thread: while the fiber runs, the resumer's
-        // activations sit *below* the fiber's own, so `f_back`,
-        // `sys._getframe(depth)` and tracebacks cross the `next()`/`await`
-        // boundary. The prefix is removed again on suspension
-        // ([`detach_caller_frames`]). `CURRENT` still names the resumer here.
-        match CURRENT.with(Cell::get) {
-            Some(outer) if outer.ptr != ptr => {
-                let mut inherited = std::mem::take(&mut (*outer.ptr).saved_frames);
-                (*ptr).frame_base = inherited.len();
-                inherited.append(&mut (*ptr).saved_frames);
-                (*ptr).saved_frames = inherited;
-                (*ptr).frame_owner = outer.ptr;
-            }
-            _ => {
-                // Resumed from the thread's own stack: the resumer's
-                // activations move out of the thread state into this fiber for
-                // the duration of the resume, exactly like a fiber resumer's.
-                // They are handed back by [`detach_caller_frames`], so a
-                // suspended fiber never exposes frames that are not its own.
-                let mut inherited = exc::take_thread_frames();
-                (*ptr).frame_base = inherited.len();
-                inherited.append(&mut (*ptr).saved_frames);
-                (*ptr).saved_frames = inherited;
-                (*ptr).frame_owner = std::ptr::null_mut();
-            }
-        }
-        let nested = CURRENT
-            .with(Cell::get)
-            .is_some_and(|outer| outer.ptr != ptr);
+        // activations sit *below* the fiber's own. The chain is traversed
+        // lazily through `frame_owner`, so no records move on resume/suspend.
+        // `CURRENT` still names the resumer here; read it once for the owner
+        // link, the nesting flag and the context restore below.
+        let outer = CURRENT.with(Cell::get);
+        let owner = match outer {
+            Some(outer) if outer.ptr != ptr => outer.ptr,
+            _ => std::ptr::null_mut(),
+        };
+        let nested = !owner.is_null();
+        (*ptr).frame_owner = owner;
         // While a fiber runs, the resumer's native frames are live but are
         // not on the stack the collector scans (its stack pointer is on the
         // fiber stack). Publish the live part of that stack - from this
         // resume frame up - for the duration of the switch. The bytes below
         // are returned frames whose stale tagged slots must not retain
         // objects. A nested resume keeps the outermost range: its caller is
-        // another fiber whose stack is registered separately.
-        let previous_aux = crate::heap::aux_stack();
-        let live_bounds = if nested {
-            None
-        } else {
-            crate::heap::native_stack_bounds_cached()
-        };
-        if let Some((low, high)) = live_bounds {
-            let sp = stack_pointer();
-            let live_low = if sp > low && sp < high { sp } else { low };
-            crate::heap::set_aux_stack(live_low, high, 0, 0);
+        // another fiber whose stack is registered separately. Only an
+        // outermost resume installs an auxiliary range, and the thread's
+        // previous range is always empty when no fiber is active, so the
+        // restore below clears it directly instead of saving four words on
+        // every resume.
+        if !nested {
+            if let Some((low, high)) = crate::heap::native_stack_bounds_cached() {
+                let sp = stack_pointer();
+                let live_low = if sp > low && sp < high { sp } else { low };
+                crate::heap::set_aux_stack(live_low, high, 0, 0);
+            }
         }
-        let outer = CURRENT.with(|cell| cell.replace(Some(CurrentFiber { ptr, value })));
+        CURRENT.with(|cell| cell.set(Some(CurrentFiber { ptr, value })));
         // CPython swaps `tstate->exc_info` to the fiber's own exception state
         // for the duration of a resume (`gi_exc_state`/`cr_exc_state`), and
-        // parks the caller's stack behind it. Restore ours, park theirs.
-        exc::enter_fiber_handlers(std::mem::take(&mut (*ptr).handled));
+        // parks the caller's stack behind it. Restore ours, park theirs. When
+        // every handler stack (including this fiber's) is empty the swap is a
+        // no-op, which keeps the common generator resume off exception state.
+        let handlers_idle = exc::handlers_state_empty() && (*ptr).handled.is_empty();
+        let fast_handlers = if handlers_idle {
+            true
+        } else {
+            exc::enter_fiber_handlers(std::mem::take(&mut (*ptr).handled))
+        };
         // From here the body mutates `saved_roots`; the concurrent marker must
         // use the owner thread's published snapshot instead of reading it.
         (*ptr).active.store(true, Ordering::Release);
@@ -1486,21 +1463,24 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
             // Back on the resumer's stack: the normal stack scan covers it
             // again, so drop the auxiliary range before running any code that
             // could allocate (and therefore collect) here.
-            crate::heap::set_aux_stack(
-                previous_aux[0].0,
-                previous_aux[0].1,
-                previous_aux[1].0,
-                previous_aux[1].1,
-            );
+            crate::heap::set_aux_stack(0, 0, 0, 0);
         }
         CURRENT.with(|cell| cell.set(outer));
         // The fiber suspended or finished: park its handler stack again and
         // make the caller's current.
-        (*ptr).handled = exc::leave_fiber_handlers();
+        if handlers_idle {
+            if !exc::handlers_state_empty() {
+                (*ptr).handled = exc::leave_fiber_handlers(true);
+            }
+        } else {
+            (*ptr).handled = exc::leave_fiber_handlers(fast_handlers);
+        }
         if (*ptr).kind != FiberKind::Generator {
             AWAIT_DEPTH.with(|cell| cell.set(resume_depth));
         }
-        (*ptr).running = false;
+        // `suspend_switch`/`finish_switch` already cleared `running` before
+        // switching back; clearing it again here only paid another store on
+        // the per-yield path.
         // Generated entry wrappers release the creation buffer themselves
         // (via `note_creation_args`/`finish_creation_args_release`) as soon
         // as the values are copied into frame locals, so a weak reference
@@ -1741,13 +1721,14 @@ pub(crate) fn code(value: i64) -> i64 {
         .unwrap_or(NONE)
 }
 
-/// Depth from the top of `current`'s spliced activation chain of `target`'s
+/// Depth from the top of `current`'s activation chain of `target`'s
 /// outermost own activation.
 ///
-/// [`FiberState::frame_base`] records how many activations `target` inherited
-/// from its resumer when it was last entered. That index stays valid in every
-/// deeper fiber's spliced vector, so it identifies the generator frame even
-/// while the generator runs a nested call.
+/// Each fiber keeps its own activation vector; the resumer chain links them
+/// through [`FiberState::frame_owner`]. Counting the frames from `current`
+/// down to `target` gives the same depth the old spliced vector exposed, so
+/// the generator frame remains addressable even while a nested helper or
+/// fiber runs above it.
 ///
 /// # Safety
 ///
@@ -1755,18 +1736,18 @@ pub(crate) fn code(value: i64) -> i64 {
 /// `target` must be `current` or one of its resumers.
 unsafe fn running_frame_depth(current: *mut FiberState, target: *mut FiberState) -> Option<usize> {
     let mut node = current;
+    let mut frames_above = 0usize;
     loop {
         if node == target {
-            // SAFETY: caller contract; the vectors are owned by the running
-            // fiber chain and stable while it executes.
-            let length = unsafe { (*current).saved_frames.len() };
-            let start = unsafe { (*target).frame_base };
-            if start >= length {
+            // SAFETY: caller contract; the vector is owned by a live fiber.
+            let own = unsafe { (*target).saved_frames.len() };
+            if own == 0 {
                 return None;
             }
-            return Some(length - 1 - start);
+            return Some(frames_above + own - 1);
         }
         // SAFETY: as above.
+        frames_above += unsafe { (*node).saved_frames.len() };
         let owner = unsafe { (*node).frame_owner };
         if owner.is_null() {
             return None;
@@ -1788,13 +1769,13 @@ unsafe fn running_frame_depth(current: *mut FiberState, target: *mut FiberState)
 /// `ptr` must point at a live fiber that is not running.
 unsafe fn suspended_frame(ptr: *mut FiberState) -> Option<std::sync::Arc<exc::FrameData>> {
     // SAFETY: caller contract.
-    let (length, start) = unsafe { ((*ptr).saved_frames.len(), (*ptr).frame_base) };
-    if start >= length {
+    let length = unsafe { (*ptr).saved_frames.len() };
+    if length == 0 {
         return None;
     }
     let previous = CURRENT.with(Cell::get);
     CURRENT.with(|cell| cell.set(Some(CurrentFiber { ptr, value: NONE })));
-    let data = exc::frame_at(length - 1 - start);
+    let data = exc::frame_at(length - 1);
     CURRENT.with(|cell| cell.set(previous));
     data
 }
@@ -1914,10 +1895,12 @@ pub(crate) fn current_value() -> Option<i64> {
 }
 
 /// Private stack bounds of the fiber running on this thread, if any.
+#[inline]
 pub(crate) fn current_stack_bounds() -> Option<(usize, usize)> {
     current_ptr().map(|ptr| unsafe { ((*ptr).stack.low(), (*ptr).stack.high()) })
 }
 
+#[inline]
 pub(crate) fn current_ptr() -> Option<*mut FiberState> {
     CURRENT.with(Cell::get).map(|current| current.ptr)
 }
@@ -2014,10 +1997,13 @@ fn raise_detached(error: i64) -> i64 {
 fn take_suspension_raise(ptr: *mut FiberState) -> Option<i64> {
     // SAFETY: `ptr` is a live fiber.
     unsafe {
-        if let Some(injected) = (*ptr).injected.take() {
-            return Some(injected);
+        if (*ptr).injected.is_some() {
+            return (*ptr).injected.take();
         }
-        (*ptr).pending_raise.take()
+        if (*ptr).pending_raise.is_some() {
+            return (*ptr).pending_raise.take();
+        }
+        None
     }
 }
 

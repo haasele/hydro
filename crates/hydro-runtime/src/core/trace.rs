@@ -46,6 +46,9 @@ thread_local! {
     static PROFILE: Cell<i64> = const { Cell::new(NONE) };
     /// Persistent-root slot keeping [`PROFILE`] reachable, or [`NO_ROOT`].
     static PROFILE_ROOT: Cell<usize> = const { Cell::new(NO_ROOT) };
+    /// Whether either hook slot is currently installed. Kept beside the slots
+    /// so the no-hook hot path can skip event work with one TLS load.
+    static HOOKS_ACTIVE: Cell<bool> = const { Cell::new(false) };
     /// `sys.set_coroutine_origin_tracking_depth`'s per-thread depth.
     static ORIGIN_DEPTH: Cell<i64> = const { Cell::new(0) };
     /// Non-zero while a trace/profile callback runs; suppresses nested events.
@@ -74,6 +77,7 @@ pub(crate) fn reset() {
     TRACE_ROOT.with(|slot| slot.set(NO_ROOT));
     PROFILE.with(|slot| slot.set(NONE));
     PROFILE_ROOT.with(|slot| slot.set(NO_ROOT));
+    HOOKS_ACTIVE.with(|slot| slot.set(false));
     ORIGIN_DEPTH.with(|slot| slot.set(0));
     HOOK_DEPTH.with(|slot| slot.set(0));
     C_EVENT_DEPTH.with(|slot| slot.set(0));
@@ -197,6 +201,8 @@ fn install(slot: Slot, callback: i64) -> i64 {
         }
         Slot::Profile => PROFILE.with(|cell| cell.set(callback)),
     }
+    HOOKS_ACTIVE
+        .with(|slot| slot.set(TRACE.with(Cell::get) != NONE || PROFILE.with(Cell::get) != NONE));
     if callback != NONE {
         // The callback lives in Rust-side thread state the collector cannot
         // scan. A persistent slot (unlike a permanent root) can be released
@@ -398,8 +404,21 @@ pub(crate) fn call_event_for(data: Option<Arc<FrameData>>) {
     }
 }
 
+/// Whether a trace or profile hook could be interested in events on this
+/// thread right now.
+///
+/// Checking the thread-local hook slots before touching the activation chain
+/// keeps the no-hook hot path free of frame materialisation and string
+/// decoding.
+pub(crate) fn hooks_active() -> bool {
+    HOOKS_ACTIVE.with(Cell::get) && !in_hook()
+}
+
 /// Dispatches a `call` event for the innermost activation on this thread.
 pub(crate) fn call_event() {
+    if !hooks_active() {
+        return;
+    }
     let data = exc::top_frame();
     call_event_for(data);
 }
@@ -502,10 +521,7 @@ impl Drop for ForgetException<'_> {
 
 /// Dispatches a `return` half of a generator/coroutine suspension.
 pub(crate) fn suspend_event(yielded: i64) {
-    if in_hook() {
-        return;
-    }
-    if gettrace() == NONE && getprofile() == NONE {
+    if !hooks_active() {
         return;
     }
     return_event(yielded);

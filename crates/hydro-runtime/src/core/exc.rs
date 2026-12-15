@@ -6,11 +6,12 @@
 //! exceptions whose handlers are active supplies implicit `__context__`
 //! chaining, and the codegen keeps it balanced on every handler exit path.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
@@ -1507,8 +1508,10 @@ pub(crate) struct Activation {
     name: *const u8,
     name_len: usize,
     /// Source file active at entry. Shared, so capturing it is a refcount
-    /// bump rather than a string copy.
-    file: Arc<String>,
+    /// bump rather than a string copy. `Rc` keeps the bump non-atomic on the
+    /// per-call path; activations belong to one thread's frame chain / fiber
+    /// at a time (the same ownership discipline as the raw slot pointers).
+    file: Rc<String>,
     module: *const u8,
     module_len: usize,
     names: *const u8,
@@ -1649,7 +1652,7 @@ impl FrameData {
 
 #[derive(Default)]
 struct State {
-    file: Arc<String>,
+    file: Rc<String>,
     line: u32,
     /// Synthetic frame name for raises with no generated activation (the
     /// runtime-compiled interpreter). Generated code overrides it through the
@@ -1679,6 +1682,29 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
+    /// Fast mirror of "some handler stack is non-empty": the current
+    /// `State::handled` or one of the parked `saved_handled` stacks has an
+    /// entry. Ordinary generator resumes have none, so `fiber::resume_raw`
+    /// reads this single thread-local flag instead of borrowing `STATE`.
+    static HANDLERS_NONEMPTY: Cell<bool> = const { Cell::new(false) };
+    /// Fast mirror of `State::pending.is_some()`: `pending()` is polled after
+    /// almost every runtime call and by every frame return, so it must not
+    /// borrow the thread-local `STATE` when no exception is in flight.
+    static PENDING_NONEMPTY: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn update_handlers_flag(state: &State) {
+    let nonempty =
+        !state.handled.is_empty() || state.saved_handled.iter().any(|stack| !stack.is_empty());
+    HANDLERS_NONEMPTY.with(|cell| cell.set(nonempty));
+}
+
+/// Whether the running thread's active and parked handler stacks are empty.
+/// Inlined for the context-switch fast path.
+#[inline]
+pub(crate) fn handlers_state_empty() -> bool {
+    !HANDLERS_NONEMPTY.with(Cell::get)
 }
 
 /// Native class objects exposed as first-class exception values, keyed by
@@ -1709,16 +1735,61 @@ fn with_frames<R>(f: impl FnOnce(&mut Vec<Activation>) -> R) -> R {
     STATE.with(|state| f(&mut state.borrow_mut().frames))
 }
 
-/// Removes and returns the thread's frame chain (`fiber` uses this when a
-/// generator fiber suspends or resumes).
-pub(crate) fn take_thread_frames() -> Vec<Activation> {
-    STATE.with(|state| std::mem::take(&mut state.borrow_mut().frames))
-}
-
-/// Installs `frames` as the thread's frame chain (the resume side of
-/// [`take_thread_frames`]).
-pub(crate) fn install_thread_frames(frames: Vec<Activation>) {
-    STATE.with(|state| state.borrow_mut().frames = frames);
+/// Visits every activation on the current logical frame stack, bottom-first
+/// as mutable pointers.
+///
+/// Each running fiber keeps its own activation vector and links to its resumer
+/// through `frame_owner`; while a fiber runs, the thread's own activations sit
+/// at the very bottom (they were not moved out). Collecting the vectors here
+/// keeps the common top-of-stack operations allocation-free while letting the
+/// rare introspection paths (`f_back`, `sys._getframe(depth)`, tracebacks,
+/// origin capture) walk across fiber boundaries exactly like the old spliced
+/// vector did. The pointers stay valid for the duration of `f`: the closure
+/// only mutates cached `FrameData` slots, never pushes or pops activations.
+fn with_chain_ptrs<R>(f: impl FnOnce(&mut [*mut Activation]) -> R) -> R {
+    let mut ptrs: Vec<*mut Activation> = Vec::new();
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        if let Some(start) = crate::fiber::current_ptr() {
+            // SAFETY: a running/suspended fiber's vectors live in its boxed
+            // `FiberState` for the whole fiber lifetime, and only the owning
+            // thread executes its Python code.
+            unsafe {
+                let running = (*start).running;
+                let mut node = start;
+                let mut fiber_vecs: Vec<*mut Vec<Activation>> = Vec::new();
+                loop {
+                    fiber_vecs.push(&mut (*node).saved_frames as *mut Vec<Activation>);
+                    let owner = (*node).frame_owner;
+                    if owner.is_null() {
+                        break;
+                    }
+                    node = owner;
+                }
+                // A running fiber's chain continues into the resumer's
+                // activations: the parent fiber's own vector, and finally the
+                // thread state when the outermost fiber was resumed directly
+                // from the thread stack. A suspended fiber introspected in
+                // isolation exposes only its own records.
+                if running {
+                    for activation in state.frames.iter_mut() {
+                        ptrs.push(activation as *mut Activation);
+                    }
+                }
+                for vec_ptr in fiber_vecs.iter().rev() {
+                    let frames = &mut **vec_ptr;
+                    for activation in frames.iter_mut() {
+                        ptrs.push(activation as *mut Activation);
+                    }
+                }
+            }
+        } else {
+            for activation in state.frames.iter_mut() {
+                ptrs.push(activation as *mut Activation);
+            }
+        }
+        f(&mut ptrs)
+    })
 }
 
 /// Number of activations on the running frame chain: CPython's recursion depth
@@ -1730,13 +1801,32 @@ pub(crate) fn install_thread_frames(frames: Vec<Activation>) {
 /// (including statically resolved calls the depth guard never sees), so the
 /// chain is the honest measure of how many Python frames are live.
 pub(crate) fn frame_depth() -> usize {
-    with_frames(|frames| frames.len())
+    let Some(start) = crate::fiber::current_ptr() else {
+        return STATE.with(|state| state.borrow().frames.len());
+    };
+    // SAFETY: `start` names a live fiber owned by the calling thread.
+    unsafe {
+        if !(*start).running {
+            return (*start).saved_frames.len();
+        }
+        let mut total = 0usize;
+        let mut node = start;
+        loop {
+            total += (*node).saved_frames.len();
+            let owner = (*node).frame_owner;
+            if owner.is_null() {
+                break;
+            }
+            node = owner;
+        }
+        total + STATE.with(|state| state.borrow().frames.len())
+    }
 }
 
 // Source location tracking
 
 pub(crate) fn set_file_ptr(ptr: *const u8, len: usize) {
-    let file = Arc::new(decode_bytes(ptr, len));
+    let file = Rc::new(decode_bytes(ptr, len));
     STATE.with(|s| {
         let mut state = s.borrow_mut();
         state.file = file;
@@ -1756,7 +1846,7 @@ pub(crate) fn set_synthetic_location(file: &str, frame: &str, line: u32) {
     STATE.with(|s| {
         let mut state = s.borrow_mut();
         if state.file.as_str() != file {
-            state.file = Arc::new(file.to_string());
+            state.file = Rc::new(file.to_string());
         }
         if state.frame != frame {
             state.frame.clear();
@@ -1806,12 +1896,38 @@ pub(crate) fn source_line() -> u32 {
 /// when) introspection materialises it, so `f_back` still follows the real
 /// call chain. No heap allocation happens here.
 pub(crate) fn frame_enter_ptr(ptr: *const u8, len: usize) {
-    let (file, line) = STATE.with(|s| {
-        let state = s.borrow();
-        (state.file.clone(), state.line)
-    });
-    with_frames(|frames| {
-        frames.push(Activation {
+    if let Some(fiber) = crate::fiber::current_ptr() {
+        let (file, line) = STATE.with(|s| {
+            let state = s.borrow();
+            (state.file.clone(), state.line)
+        });
+        // SAFETY: `fiber` names the running fiber owned by this thread; its
+        // activation vector lives in the boxed state for the whole lifetime.
+        unsafe {
+            (*fiber).saved_frames.push(Activation {
+                name: ptr,
+                name_len: len,
+                file,
+                module: ptr::null(),
+                module_len: 0,
+                names: ptr::null(),
+                names_len: 0,
+                base: ptr::null_mut(),
+                slots: 0,
+                params: 0,
+                flags: 0,
+                line,
+                first_line: 0,
+                cached: None,
+            });
+        }
+        return;
+    }
+    STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        let file = state.file.clone();
+        let line = state.line;
+        state.frames.push(Activation {
             name: ptr,
             name_len: len,
             file,
@@ -1906,16 +2022,30 @@ pub(crate) fn frame_bind(
 /// retained child record) still references the activation.
 pub(crate) fn frame_leave() {
     // The activation is still on the chain: a return event reports this
-    // frame, including while an exception unwinds through it.
-    crate::core::trace::return_event(NONE);
+    // frame, including while an exception unwinds through it. With no trace
+    // or profile hook installed the whole event dispatch is a no-op, so skip
+    // the thread-local hook reads on this per-call path.
+    if crate::core::trace::hooks_active() {
+        crate::core::trace::return_event(NONE);
+    }
     // While an exception unwinds, this is the only point that observes each
     // intermediate frame; prepend its traceback entry before the activation is
     // popped.
     if pending() {
         record_unwinding_traceback();
     }
-    let popped = with_frames(|frames| frames.pop());
-    let Some(mut activation) = popped else {
+    // Take the cached introspection record and pop the activation in place
+    // (moving the whole record out of the vector just to drop it would copy
+    // every field on the hot return path), and read the caller's published
+    // location in the same thread-local access.
+    let popped = with_frames(|frames| {
+        let activation = frames.last_mut()?;
+        let cached = activation.cached.take();
+        let _ = frames.pop();
+        let caller = frames.last().map(|frame| (frame.file.clone(), frame.line));
+        Some((cached, caller))
+    });
+    let Some((cached, caller)) = popped else {
         return;
     };
     // Restore the caller's published location as the thread's active one.
@@ -1924,7 +2054,6 @@ pub(crate) fn frame_leave() {
     // changed by the callee (or by a runtime-compiled `exec`); leaving the
     // callee's final line/file in the global state would otherwise
     // misattribute a later raise in the caller.
-    let caller = with_frames(|frames| frames.last().map(|frame| (frame.file.clone(), frame.line)));
     STATE.with(|s| {
         let mut state = s.borrow_mut();
         state.frame.clear();
@@ -1938,7 +2067,7 @@ pub(crate) fn frame_leave() {
     });
     // The common path never materialised the record: dropping the activation
     // is all that is left, and its slots are dead with the caller's storage.
-    let Some(data) = activation.cached.take() else {
+    let Some(data) = cached else {
         return;
     };
     // This record has left the stack: release the frame-object cache slot and
@@ -2028,24 +2157,24 @@ fn build_locals_dict(names: &[String], base: *mut i64, slots: usize) -> i64 {
 /// Activation record at `depth` frames above the caller of `sys._getframe`
 /// (`depth == 0` is the innermost running Hydro activation).
 pub(crate) fn frame_at(depth: usize) -> Option<Arc<FrameData>> {
-    with_frames(|frames| {
-        let last = frames.len().checked_sub(1)?;
+    with_chain_ptrs(|ptrs| {
+        let last = ptrs.len().checked_sub(1)?;
         let index = last.checked_sub(depth)?;
         // Materialise bottom-up so every record's `parent` is the caller's
         // record: observing an inner frame caches the whole `f_back` chain.
-        for i in 0..=index {
-            if frames[i].cached.is_some() {
-                continue;
+        let mut parent: Option<Arc<FrameData>> = None;
+        for ptr in ptrs[..=index].iter_mut() {
+            // SAFETY: pointers were collected from live activation vectors
+            // that cannot reallocate during materialisation.
+            let activation = unsafe { &mut **ptr };
+            if activation.cached.is_none() {
+                let data = activation.materialize(parent.clone());
+                activation.cached = Some(Arc::new(data));
             }
-            let parent = if i == 0 {
-                None
-            } else {
-                frames[i - 1].cached.clone()
-            };
-            let data = frames[i].materialize(parent);
-            frames[i].cached = Some(Arc::new(data));
+            parent = activation.cached.clone();
         }
-        frames[index].cached.clone()
+        // SAFETY: as above; `index` was bounds-checked against the slice.
+        unsafe { (&*ptrs[index]).cached.clone() }
     })
 }
 
@@ -2056,7 +2185,23 @@ pub(crate) fn frame_at(depth: usize) -> Option<Arc<FrameData>> {
 /// A callback that needs the caller chain still gets it through
 /// `sys._getframe()`/`f_back`, which materialise the parent records on demand.
 pub(crate) fn top_frame() -> Option<Arc<FrameData>> {
-    with_frames(|frames| top_frame_in(frames))
+    with_chain_ptrs(|ptrs| {
+        let index = ptrs.len().checked_sub(1)?;
+        // SAFETY: pointers were collected from live activation vectors that
+        // cannot reallocate during materialisation.
+        let activation = unsafe { &mut *ptrs[index] };
+        if activation.cached.is_none() {
+            let parent = if index == 0 {
+                None
+            } else {
+                // SAFETY: as above.
+                unsafe { (&*ptrs[index - 1]).cached.clone() }
+            };
+            let data = activation.materialize(parent);
+            activation.cached = Some(Arc::new(data));
+        }
+        activation.cached.clone()
+    })
 }
 
 /// [`top_frame`] for an explicit activation chain (a suspended fiber's own
@@ -2082,12 +2227,13 @@ pub(crate) fn top_frame_in(frames: &mut [Activation]) -> Option<Arc<FrameData>> 
 /// name without the module prefix), so origin entries match
 /// `inspect.getframeinfo` output.
 pub(crate) fn origin_frames(limit: usize) -> Vec<(String, u32, String)> {
-    with_frames(|frames| {
-        frames
-            .iter()
+    with_chain_ptrs(|ptrs| {
+        ptrs.iter()
             .rev()
             .take(limit)
             .map(|activation| {
+                // SAFETY: pointers were collected from live activation vectors.
+                let activation = unsafe { &**activation };
                 (
                     (*activation.file).clone(),
                     activation.line,
@@ -2326,8 +2472,11 @@ pub(crate) fn frame_setattr(frame: i64, name: &str, new_value: i64) -> Option<i6
             // Keep a previously materialised activation in step: the trace
             // event for the relocated line reads this record, and `f_lineno`
             // on the frame object is the same value.
-            with_frames(|frames| {
-                for activation in frames {
+            with_chain_ptrs(|ptrs| {
+                for ptr in ptrs {
+                    // SAFETY: pointers were collected from live activation
+                    // vectors that cannot reallocate during this scan.
+                    let activation = unsafe { &mut **ptr };
                     if activation
                         .cached
                         .as_ref()
@@ -2396,8 +2545,11 @@ pub(crate) fn frame_clear(frame: i64) -> Option<i64> {
     let state = value::as_frame(frame)?;
     let data = &state.data;
     if data.locals.base.load(Ordering::Relaxed) != 0 {
-        let executing = with_frames(|frames| {
-            frames.iter().any(|activation| {
+        let executing = with_chain_ptrs(|ptrs| {
+            ptrs.iter().any(|activation| {
+                // SAFETY: pointers were collected from live activation
+                // vectors that cannot reallocate during this scan.
+                let activation = unsafe { &**activation };
                 activation
                     .cached
                     .as_ref()
@@ -3271,8 +3423,9 @@ fn decode_bytes(ptr: *const u8, len: usize) -> String {
 
 // Pending exception state
 
+#[inline]
 pub(crate) fn pending() -> bool {
-    STATE.with(|s| s.borrow().pending.is_some())
+    PENDING_NONEMPTY.with(Cell::get)
 }
 
 pub(crate) fn pending_tag() -> i64 {
@@ -3296,6 +3449,7 @@ pub(crate) fn pending_value() -> i64 {
 /// it with [`restore_pending_value`] after the hook returns.
 pub(crate) fn take_pending_value() -> i64 {
     let pending = STATE.with(|s| s.borrow_mut().pending.take().unwrap_or(NONE));
+    PENDING_NONEMPTY.with(|cell| cell.set(false));
     crate::heap::set_pending_mirror(value::NONE);
     pending
 }
@@ -3306,11 +3460,13 @@ pub(crate) fn restore_pending_value(exception: i64) {
         return;
     }
     STATE.with(|s| s.borrow_mut().pending = Some(exception));
+    PENDING_NONEMPTY.with(|cell| cell.set(true));
     crate::heap::set_pending_mirror(exception);
 }
 
 pub(crate) fn clear() -> i64 {
     STATE.with(|s| s.borrow_mut().pending = None);
+    PENDING_NONEMPTY.with(|cell| cell.set(false));
     // Keep the collector's mirror in sync: the exception object is no longer
     // a root and may be reclaimed.
     crate::heap::set_pending_mirror(value::NONE);
@@ -3337,6 +3493,8 @@ pub(crate) fn init() {
     value::clear_type_class_cache();
     crate::heap::set_pending_mirror(value::NONE);
     crate::heap::set_handled_mirror(&[]);
+    HANDLERS_NONEMPTY.with(|cell| cell.set(false));
+    PENDING_NONEMPTY.with(|cell| cell.set(false));
 }
 
 /// Pushes `value` (a tagged exception or `None`) as the active handler
@@ -3352,7 +3510,11 @@ pub(crate) fn handler_push(value: i64) -> i64 {
     if value != NONE {
         attach_handling_traceback(value);
     }
-    STATE.with(|s| s.borrow_mut().handled.push(value));
+    STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        state.handled.push(value);
+        HANDLERS_NONEMPTY.with(|cell| cell.set(true));
+    });
     refresh_handled_mirror();
     NONE
 }
@@ -3360,7 +3522,9 @@ pub(crate) fn handler_push(value: i64) -> i64 {
 /// Pops the innermost handler context (`hydro_exc_handler_pop`).
 pub(crate) fn handler_pop() -> i64 {
     STATE.with(|s| {
-        s.borrow_mut().handled.pop();
+        let mut state = s.borrow_mut();
+        state.handled.pop();
+        update_handlers_flag(&state);
     });
     refresh_handled_mirror();
     NONE
@@ -3384,6 +3548,7 @@ pub(crate) fn handler_truncate(depth: i64) -> i64 {
         if depth >= 0 {
             state.handled.truncate(depth as usize);
         }
+        update_handlers_flag(&state);
     });
     refresh_handled_mirror();
     NONE
@@ -3391,24 +3556,55 @@ pub(crate) fn handler_truncate(depth: i64) -> i64 {
 
 /// Installs `own` as the running fiber's handler stack and parks the caller's
 /// stack (`fiber::resume_raw` calls this around the context switch).
-pub(crate) fn enter_fiber_handlers(own: Vec<i64>) {
+///
+/// Returns `true` when the fast path applied: `own` is empty and every parked
+/// and active handler stack is empty, so nothing needs to move and the
+/// matching [`leave_fiber_handlers`] can simply take the fiber's new stack.
+pub(crate) fn enter_fiber_handlers(own: Vec<i64>) -> bool {
+    if own.is_empty() && handlers_state_empty() {
+        return true;
+    }
+    let changed = !own.is_empty();
     STATE.with(|s| {
         let mut state = s.borrow_mut();
         let caller = std::mem::replace(&mut state.handled, own);
         state.saved_handled.push(caller);
+        update_handlers_flag(&state);
     });
-    refresh_handled_mirror();
+    // The mirror is the concatenation of the running and parked stacks. A
+    // fiber with no handlers of its own leaves that multiset unchanged, so
+    // ordinary generator resumes do not touch the collector registration.
+    if changed {
+        refresh_handled_mirror();
+    }
+    false
 }
 
 /// Restores the caller's handler stack and returns the fiber's own stack
 /// (the resume side of [`enter_fiber_handlers`]).
-pub(crate) fn leave_fiber_handlers() -> Vec<i64> {
+pub(crate) fn leave_fiber_handlers(fast_empty: bool) -> Vec<i64> {
+    if fast_empty {
+        let own = STATE.with(|s| {
+            let mut state = s.borrow_mut();
+            let own = std::mem::take(&mut state.handled);
+            update_handlers_flag(&state);
+            own
+        });
+        if !own.is_empty() {
+            refresh_handled_mirror();
+        }
+        return own;
+    }
     let own = STATE.with(|s| {
         let mut state = s.borrow_mut();
         let caller = state.saved_handled.pop().unwrap_or_default();
-        std::mem::replace(&mut state.handled, caller)
+        let own = std::mem::replace(&mut state.handled, caller);
+        update_handlers_flag(&state);
+        own
     });
-    refresh_handled_mirror();
+    if !own.is_empty() {
+        refresh_handled_mirror();
+    }
     own
 }
 
@@ -4005,6 +4201,7 @@ fn publish(exc: i64) -> i64 {
     // raise of the same object.
     PRESERVED_RERAISE.with(|slot| *slot.borrow_mut() = None);
     STATE.with(|s| s.borrow_mut().pending = Some(exc));
+    PENDING_NONEMPTY.with(|cell| cell.set(true));
     crate::heap::set_pending_mirror(exc);
     // CPython raises the `exception` trace event at the raising instruction,
     // before the handler runs, so a `sys.settrace` callback observes an
@@ -4021,6 +4218,7 @@ fn publish(exc: i64) -> i64 {
 /// not deliver a fresh `exception` trace event.
 fn restore_pending(exc: i64) -> i64 {
     STATE.with(|s| s.borrow_mut().pending = Some(exc));
+    PENDING_NONEMPTY.with(|cell| cell.set(true));
     crate::heap::set_pending_mirror(exc);
     NONE
 }

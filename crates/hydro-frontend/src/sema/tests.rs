@@ -787,6 +787,44 @@ fn method_calls_emit_method_call_nodes() {
     assert_eq!(value.ty, Type::Str);
 }
 
+#[test]
+fn empty_list_append_keeps_the_static_method_call_node() {
+    // The empty list literal is inferred as `list` during checking even though
+    // lowering sees an unresolved inference variable; emission must still
+    // choose the direct `MethodCall` node (not GetAttr + IndirectCall) so
+    // codegen can use the append fast path.
+    for source in [
+        "out = []\nout.append(1)\n",
+        "out: list[int] = []\nout.append(1)\n",
+    ] {
+        let program = crate::check_source(source, "test.py").expect("valid program");
+        let call = program.functions[0]
+            .body
+            .iter()
+            .find_map(|stmt| match &stmt.kind {
+                hydro_ir::StmtKind::Expr(value) => Some(value),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing append expression in {source:?}"));
+        let ExprKind::MethodCall {
+            object,
+            method,
+            args,
+            ..
+        } = &call.kind
+        else {
+            panic!("expected MethodCall, got {:?}", call.kind);
+        };
+        assert_eq!(method, "append");
+        assert!(
+            matches!(object.kind, ExprKind::Local(_)),
+            "{:?}",
+            object.kind
+        );
+        assert_eq!(args.len(), 1);
+    }
+}
+
 fn assigned_type(program: &Program, index: usize) -> Type {
     let stmt = &program.functions[0].body[index];
     match &stmt.kind {
@@ -2266,8 +2304,15 @@ fn async_for_emits_await_anext_and_stop_async_iteration() {
     let hydro_ir::ExprKind::Await { value } = &value.kind else {
         panic!("expected await, got {:?}", value.kind);
     };
-    let hydro_ir::ExprKind::MethodCall { method, .. } = &value.kind else {
-        panic!("expected a method call, got {:?}", value.kind);
+    // A dynamic receiver reads the method before calling it, while a typed
+    // receiver keeps the static method node; both name `__anext__`.
+    let method = match &value.kind {
+        hydro_ir::ExprKind::MethodCall { method, .. } => method.as_str(),
+        hydro_ir::ExprKind::IndirectCall { callee, .. } => match &callee.kind {
+            hydro_ir::ExprKind::GetAttr { name, .. } => name.as_str(),
+            other => panic!("expected an attribute read, got {other:?}"),
+        },
+        other => panic!("expected a method call, got {other:?}"),
     };
     assert_eq!(method, "__anext__");
     assert_eq!(value.ty, Type::Any);
@@ -2331,8 +2376,13 @@ fn async_with_awaits_aenter_and_aexit() {
     let hydro_ir::ExprKind::Await { value } = &value.kind else {
         panic!("expected `await __aenter__()`");
     };
-    let hydro_ir::ExprKind::MethodCall { method, .. } = &value.kind else {
-        panic!("expected a method call");
+    let method = match &value.kind {
+        hydro_ir::ExprKind::MethodCall { method, .. } => method.as_str(),
+        hydro_ir::ExprKind::IndirectCall { callee, .. } => match &callee.kind {
+            hydro_ir::ExprKind::GetAttr { name, .. } => name.as_str(),
+            other => panic!("expected an attribute read, got {other:?}"),
+        },
+        other => panic!("expected a method call, got {other:?}"),
     };
     assert_eq!(method, "__aenter__");
 
@@ -2362,8 +2412,13 @@ fn async_with_awaits_aenter_and_aexit() {
     let hydro_ir::ExprKind::Await { value } = &operand.kind else {
         panic!("expected an await");
     };
-    let hydro_ir::ExprKind::MethodCall { method, args, .. } = &value.kind else {
-        panic!("expected a method call");
+    let (method, args) = match &value.kind {
+        hydro_ir::ExprKind::MethodCall { method, args, .. } => (method.as_str(), args.as_slice()),
+        hydro_ir::ExprKind::IndirectCall { callee, args, .. } => match &callee.kind {
+            hydro_ir::ExprKind::GetAttr { name, .. } => (name.as_str(), args.as_slice()),
+            other => panic!("expected an attribute read, got {other:?}"),
+        },
+        other => panic!("expected a method call, got {other:?}"),
     };
     assert_eq!(method, "__aexit__");
     assert_eq!(args.len(), 3);
@@ -2399,8 +2454,13 @@ fn async_with_awaits_aenter_and_aexit() {
     let hydro_ir::ExprKind::Await { value } = &exit.kind else {
         panic!("expected an await");
     };
-    let hydro_ir::ExprKind::MethodCall { method, args, .. } = &value.kind else {
-        panic!("expected a method call");
+    let (method, args) = match &value.kind {
+        hydro_ir::ExprKind::MethodCall { method, args, .. } => (method.as_str(), args.as_slice()),
+        hydro_ir::ExprKind::IndirectCall { callee, args, .. } => match &callee.kind {
+            hydro_ir::ExprKind::GetAttr { name, .. } => (name.as_str(), args.as_slice()),
+            other => panic!("expected an attribute read, got {other:?}"),
+        },
+        other => panic!("expected a method call, got {other:?}"),
     };
     assert_eq!(method, "__aexit__");
     assert_eq!(args.len(), 3);

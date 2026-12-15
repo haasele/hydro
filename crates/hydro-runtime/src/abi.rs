@@ -2367,6 +2367,29 @@ pub extern "C" fn hydro_root_release(token: u64) {
 
 // Typed projections used by generated HNA wrappers.
 
+/// Classifies a constant method-name lookup for the dynamic-call lowering:
+/// returns 1 when `value` is a plain native builtin and `name` is one of its
+/// methods, so the call has no observable attribute lookup to evaluate before
+/// its arguments. Any other receiver or missing name returns 0 and keeps the
+/// full attribute-read-then-call order.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI contract: caller passes a readable byte slot.
+pub extern "C" fn hydro_plain_method_receiver(
+    value: i64,
+    name: *const c_uchar,
+    name_len: usize,
+) -> i32 {
+    if name.is_null() || name_len > (1 << 20) {
+        return 0;
+    }
+    // SAFETY: the ABI contract requires `name..name+name_len` to be readable.
+    let bytes = unsafe { std::slice::from_raw_parts(name, name_len) };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return 0;
+    };
+    i32::from(methods::plain_method_receiver(value, text))
+}
+
 /// `HydroTypeTag` values (`enum HydroTypeTag` in the header).
 const HYDRO_TYPE_NONE: i32 = 0;
 const HYDRO_TYPE_BOOL: i32 = 1;

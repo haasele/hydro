@@ -6008,6 +6008,80 @@ fn emit_slice_bound(bound: &Option<Box<HExpr>>, inf: &mut Infer, line: u32) -> I
 }
 
 fn emit_expr(expr: &HExpr, inf: &mut Infer) -> IrExpr {
+    // CPython evaluates `obj.method` (including `__getattr__`/property
+    // receivers) before the call's arguments. When the receiver resolves to a
+    // native type that cannot hide its methods behind such a hook, keep the
+    // static method ABI (and its codegen fast paths); otherwise emit the
+    // attribute read followed by the general call protocol. Deciding here,
+    // after inference, keeps every local/container receiver on the fast path
+    // while preserving evaluation order for dynamic objects.
+    if let HExprKind::MethodCall {
+        object,
+        method,
+        args,
+        star,
+        keywords,
+        double_star,
+    } = &expr.kind
+    {
+        let static_dispatch = method.starts_with('$')
+            || matches!(
+                inf.resolve(object.ty),
+                Ty::Concrete(ty) if !matches!(ty, Type::Any | Type::Never)
+            );
+        if !static_dispatch {
+            let object = Box::new(emit_expr(object, inf));
+            let callee = IrExpr::new(
+                ExprKind::GetAttr {
+                    object,
+                    name: method.clone(),
+                },
+                Type::Any,
+                expr.line,
+            );
+            let args: Vec<IrExpr> = args.iter().map(|arg| emit_expr(arg, inf)).collect();
+            let star = star.as_ref().map(|value| Box::new(emit_expr(value, inf)));
+            let keywords: Vec<(String, IrExpr)> = keywords
+                .iter()
+                .map(|(name, value)| (name.clone(), emit_expr(value, inf)))
+                .collect();
+            let double_star = double_star
+                .as_ref()
+                .map(|value| Box::new(emit_expr(value, inf)));
+            let kind = if double_star.is_none() {
+                if keywords.is_empty() {
+                    ExprKind::IndirectCall {
+                        callee: Box::new(callee),
+                        args,
+                        star,
+                    }
+                } else if star.is_none() {
+                    ExprKind::CallKw {
+                        callee: Box::new(callee),
+                        args,
+                        keywords,
+                    }
+                } else {
+                    ExprKind::CallFull {
+                        callee: Box::new(callee),
+                        args,
+                        star,
+                        keywords,
+                        double_star,
+                    }
+                }
+            } else {
+                ExprKind::CallFull {
+                    callee: Box::new(callee),
+                    args,
+                    star,
+                    keywords,
+                    double_star,
+                }
+            };
+            return IrExpr::new(kind, inf.type_of(expr.ty), expr.line);
+        }
+    }
     let kind = match &expr.kind {
         HExprKind::Const(c) => ExprKind::Const(c.clone()),
         HExprKind::Local(id) => ExprKind::Local(*id),

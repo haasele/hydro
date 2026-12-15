@@ -24,6 +24,12 @@ fn lower_source(source: &str, module: &ast::ModModule) -> (LHir, Infer, Vec<Diag
 
 /// Lowers `source` with dynamic module bindings enabled, as an imported unit
 /// gets during module lowering.
+/// Type-checks and emits the IR for a lowered module.
+fn check_and_emit(hir: &LHir, infer: &mut Infer) -> hydro_ir::Program {
+    crate::sema::check(hir, infer, "test.py").expect("semantic check must succeed");
+    crate::sema::emit(hir, infer)
+}
+
 fn lower_source_dynamic(source: &str) -> (LHir, Infer, Vec<Diagnostic>) {
     let module = parse(source);
     let mut infer = Infer::new();
@@ -5438,20 +5444,19 @@ fn path_method_keywords_are_lowered() {
     let HStmtKind::Expr(call) = &hir.functions[0].body[1].kind else {
         panic!("expected the mkdir expression statement");
     };
-    // The receiver `p` has no static type, so the attribute is read before
-    // the keyword values are evaluated and the bound value is called.
-    let HExprKind::CallKw {
-        callee,
+    // The receiver `p` has no static type. Lowering keeps the method-call
+    // node with its operand groups; emission chooses the dynamic attribute
+    // read because the final receiver type is `Any`.
+    let HExprKind::MethodCall {
+        method,
         args,
         keywords,
+        ..
     } = &call.kind
     else {
-        panic!("expected a keyword call, got {:?}", call.kind);
+        panic!("expected a method call, got {:?}", call.kind);
     };
-    let HExprKind::GetAttr { name, .. } = &callee.kind else {
-        panic!("expected an attribute read, got {:?}", callee.kind);
-    };
-    assert_eq!(name, "mkdir");
+    assert_eq!(method, "mkdir");
     assert!(args.is_empty());
     assert_eq!(keywords.len(), 2);
     assert_eq!(keywords[0].0, "parents");
@@ -5460,13 +5465,36 @@ fn path_method_keywords_are_lowered() {
         &keywords[0].1.kind,
         HExprKind::Const(Const::Bool(true))
     ));
-    assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
+    let program = check_and_emit(&hir, &mut infer);
+    let hydro_ir::StmtKind::Expr(call) = &program.functions[0].body[1].kind else {
+        panic!("expected the emitted mkdir expression statement");
+    };
+    let hydro_ir::ExprKind::CallKw {
+        callee,
+        args,
+        keywords,
+    } = &call.kind
+    else {
+        panic!("expected an emitted keyword call, got {:?}", call.kind);
+    };
+    let hydro_ir::ExprKind::GetAttr { name, .. } = &callee.kind else {
+        panic!("expected an emitted attribute read, got {:?}", callee.kind);
+    };
+    assert_eq!(name, "mkdir");
+    assert!(args.is_empty());
+    assert_eq!(keywords.len(), 2);
+    assert_eq!(keywords[0].0, "parents");
+    assert_eq!(keywords[1].0, "exist_ok");
+    assert!(matches!(
+        &keywords[0].1.kind,
+        hydro_ir::ExprKind::Const(Const::Bool(true))
+    ));
 }
 
 #[test]
 fn chained_method_calls_nest() {
     let source = "print(' x '.strip().upper())\n";
-    let (hir, _, diags) = lower_source(source, &parse(source));
+    let (hir, mut infer, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
     let HStmtKind::Expr(call) = &hir.functions[0].body[0].kind else {
         panic!("expected an expression statement");
@@ -5474,18 +5502,33 @@ fn chained_method_calls_nest() {
     let HExprKind::Call { args, .. } = &call.kind else {
         panic!("expected print()");
     };
-    // The result of `strip()` has no static type, so `upper` is read from it
-    // as an attribute before the (empty) argument list is evaluated.
-    let HExprKind::IndirectCall { callee, .. } = &args[0].kind else {
-        panic!("expected an indirect call");
+    // Both calls stay method-call nodes in HIR; emission turns the outer
+    // dynamic call (whose receiver result has no static type) into an
+    // attribute read before the argument list.
+    let HExprKind::MethodCall { method, object, .. } = &args[0].kind else {
+        panic!("expected a method call, got {:?}", args[0].kind);
     };
-    let HExprKind::GetAttr { object, name } = &callee.kind else {
-        panic!("expected an attribute read");
-    };
-    assert_eq!(name, "upper");
+    assert_eq!(method, "upper");
     assert!(matches!(
         &object.kind,
         HExprKind::MethodCall { method, .. } if method == "strip"
+    ));
+    let program = check_and_emit(&hir, &mut infer);
+    let hydro_ir::StmtKind::Expr(call) = &program.functions[0].body[0].kind else {
+        panic!("expected an emitted expression statement");
+    };
+    let hydro_ir::ExprKind::Call { args, .. } = &call.kind else {
+        panic!("expected print()");
+    };
+    // `str.strip` resolves to `str`, so after inference the chained `upper`
+    // also stays on the static method path.
+    let hydro_ir::ExprKind::MethodCall { object, method, .. } = &args[0].kind else {
+        panic!("expected a method call, got {:?}", args[0].kind);
+    };
+    assert_eq!(method, "upper");
+    assert!(matches!(
+        &object.kind,
+        hydro_ir::ExprKind::MethodCall { method, .. } if method == "strip"
     ));
 }
 
@@ -7506,19 +7549,48 @@ class C:
 c = C()
 x = c.m(**{\"a\": 1})
 ";
-    let (hir, _, diags) = lower_source(source, &parse(source));
+    let (hir, mut infer, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
-    // `c` has no static type: the method is read before the `**` mapping is
-    // evaluated and the bound value is called through the general binder.
-    let HExprKind::CallFull {
-        args, double_star, ..
+    let HExprKind::MethodCall {
+        method,
+        args,
+        double_star,
+        ..
     } = &assigned(&hir, "x").kind
     else {
-        panic!(
-            "expected a general call, got {:?}",
-            assigned(&hir, "x").kind
-        );
+        panic!("expected a method call, got {:?}", assigned(&hir, "x").kind);
     };
+    assert_eq!(method, "m");
+    assert!(args.is_empty());
+    assert!(double_star.is_some());
+    // `c` has no static type: emission reads the method before evaluating the
+    // `**` mapping and calls the bound value through the general binder.
+    let program = check_and_emit(&hir, &mut infer);
+    let assign = program.functions[0]
+        .body
+        .iter()
+        .find_map(|stmt| match &stmt.kind {
+            hydro_ir::StmtKind::Assign { target, value }
+                if program.functions[0].locals[*target as usize].name == "x" =>
+            {
+                Some(value)
+            }
+            _ => None,
+        })
+        .expect("assignment to x");
+    let hydro_ir::ExprKind::CallFull {
+        callee,
+        args,
+        double_star,
+        ..
+    } = &assign.kind
+    else {
+        panic!("expected a general call, got {:?}", assign.kind);
+    };
+    assert!(matches!(
+        &callee.kind,
+        hydro_ir::ExprKind::GetAttr { name, .. } if name == "m"
+    ));
     assert!(args.is_empty());
     assert!(double_star.is_some());
 }
@@ -8256,12 +8328,33 @@ fn native_constructor_unknown_keyword_is_reported() {
 #[test]
 fn method_keywords_lower_and_are_validated_at_runtime() {
     let source = "import queue\n\nq = queue.Queue()\nq.get(timeout=1)\n";
-    let (hir, _, diags) = lower_source(source, &parse(source));
+    let (hir, mut infer, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
     let HStmtKind::Expr(call) = &hir.functions[0].body[1].kind else {
         panic!("expected the q.get() expression");
     };
-    let HExprKind::CallKw {
+    let HExprKind::MethodCall {
+        method,
+        args,
+        keywords,
+        ..
+    } = &call.kind
+    else {
+        panic!("expected a method call, got {:?}", call.kind);
+    };
+    assert_eq!(method, "get");
+    assert!(args.is_empty());
+    assert_eq!(keywords.len(), 1);
+    assert_eq!(keywords[0].0, "timeout");
+    assert!(matches!(
+        &keywords[0].1.kind,
+        HExprKind::Const(Const::Int(1))
+    ));
+    let program = check_and_emit(&hir, &mut infer);
+    let hydro_ir::StmtKind::Expr(call) = &program.functions[0].body[1].kind else {
+        panic!("expected the emitted q.get() expression");
+    };
+    let hydro_ir::ExprKind::CallKw {
         callee,
         args,
         keywords,
@@ -8269,7 +8362,7 @@ fn method_keywords_lower_and_are_validated_at_runtime() {
     else {
         panic!("expected a keyword call, got {:?}", call.kind);
     };
-    let HExprKind::GetAttr { name, .. } = &callee.kind else {
+    let hydro_ir::ExprKind::GetAttr { name, .. } = &callee.kind else {
         panic!("expected an attribute read, got {:?}", callee.kind);
     };
     assert_eq!(name, "get");
@@ -8278,7 +8371,7 @@ fn method_keywords_lower_and_are_validated_at_runtime() {
     assert_eq!(keywords[0].0, "timeout");
     assert!(matches!(
         &keywords[0].1.kind,
-        HExprKind::Const(Const::Int(1))
+        hydro_ir::ExprKind::Const(Const::Int(1))
     ));
 }
 
@@ -12125,10 +12218,38 @@ fn relative_extension_submodule_inside_try_binds_the_loader() {
     let HStmtKind::Return(Some(value)) = &body[0].kind else {
         panic!("expected a return statement");
     };
-    let HExprKind::IndirectCall { callee, args, .. } = &value.kind else {
+    let HExprKind::MethodCall {
+        object,
+        method,
+        args,
+        ..
+    } = &value.kind
+    else {
+        panic!("expected a method call, got {:?}", value.kind);
+    };
+    assert_eq!(method, "value");
+    assert!(args.is_empty(), "{args:?}");
+    assert!(
+        matches!(
+            &object.kind,
+            HExprKind::GlobalGet { module, name } if module == "pkg" && name == "ext"
+        ),
+        "expected a module global read, got {:?}",
+        object.kind
+    );
+    let program = check_and_emit(&hir, &mut infer);
+    let get = program
+        .functions
+        .iter()
+        .find(|function| function.name == "get")
+        .expect("function get");
+    let hydro_ir::StmtKind::Return(Some(value)) = &get.body[0].kind else {
+        panic!("expected an emitted return statement");
+    };
+    let hydro_ir::ExprKind::IndirectCall { callee, args, .. } = &value.kind else {
         panic!("expected an extension method call, got {:?}", value.kind);
     };
-    let HExprKind::GetAttr { object, name } = &callee.kind else {
+    let hydro_ir::ExprKind::GetAttr { object, name } = &callee.kind else {
         panic!("expected an attribute read, got {:?}", callee.kind);
     };
     assert_eq!(name, "value");
@@ -12136,7 +12257,8 @@ fn relative_extension_submodule_inside_try_binds_the_loader() {
     assert!(
         matches!(
             &object.kind,
-            HExprKind::GlobalGet { module, name } if module == "pkg" && name == "ext"
+            hydro_ir::ExprKind::GlobalGet { module, name }
+                if module == "pkg" && name == "ext"
         ),
         "expected a module global read, got {:?}",
         object.kind
@@ -12156,31 +12278,56 @@ a = ext.add(2, 3)
 def f(ext):
     return ext.add(4)
 "#;
-    let (hir, _, diags) = lower_source_in(&dir.path, source);
+    let (hir, mut infer, diags) = lower_source_in(&dir.path, source);
     assert!(diags.is_empty(), "{diags:?}");
 
-    // The shadowing binding has no static type, so the call reads the
-    // attribute first and calls the resulting value.
-    let HExprKind::IndirectCall { callee, .. } = &assigned(&hir, "a").kind else {
-        panic!(
-            "expected an indirect call, got {:?}",
-            assigned(&hir, "a").kind
-        );
+    // The shadowing binding has no static type: lowering keeps a method call
+    // and emission reads the attribute first, then calls the resulting value.
+    let HExprKind::MethodCall { method, .. } = &assigned(&hir, "a").kind else {
+        panic!("expected a method call, got {:?}", assigned(&hir, "a").kind);
     };
-    assert!(
-        matches!(&callee.kind, HExprKind::GetAttr { name, .. } if name == "add"),
-        "{:?}",
-        callee.kind
-    );
+    assert_eq!(method, "add");
     let body = function_body(&hir, "f");
     let HStmtKind::Return(Some(value)) = &body[0].kind else {
         panic!("expected a return statement");
     };
-    let HExprKind::IndirectCall { callee, .. } = &value.kind else {
+    let HExprKind::MethodCall { method, .. } = &value.kind else {
+        panic!("expected a method call, got {:?}", value.kind);
+    };
+    assert_eq!(method, "add");
+    let program = check_and_emit(&hir, &mut infer);
+    let value = program.functions[0]
+        .body
+        .iter()
+        .find_map(|stmt| match &stmt.kind {
+            hydro_ir::StmtKind::Assign { target, value }
+                if program.functions[0].locals[*target as usize].name == "a" =>
+            {
+                Some(value)
+            }
+            _ => None,
+        })
+        .expect("assignment to a");
+    // `ext = 1` gives the shadowing module local the concrete `int` type, so
+    // the call stays a method dispatch; the extension alias is not linked.
+    let hydro_ir::ExprKind::MethodCall { method, object, .. } = &value.kind else {
+        panic!("expected a method call, got {:?}", value.kind);
+    };
+    assert_eq!(method, "add");
+    assert!(matches!(&object.kind, hydro_ir::ExprKind::Local(_)));
+    let get = program
+        .functions
+        .iter()
+        .find(|function| function.name == "f")
+        .expect("function f");
+    let hydro_ir::StmtKind::Return(Some(value)) = &get.body[0].kind else {
+        panic!("expected a return statement");
+    };
+    let hydro_ir::ExprKind::IndirectCall { callee, .. } = &value.kind else {
         panic!("expected an indirect call, got {:?}", value.kind);
     };
     assert!(
-        matches!(&callee.kind, HExprKind::GetAttr { name, .. } if name == "add"),
+        matches!(&callee.kind, hydro_ir::ExprKind::GetAttr { name, .. } if name == "add"),
         "{:?}",
         callee.kind
     );
@@ -15699,7 +15846,36 @@ def f(t, cells, style):
     let HStmtKind::Return(Some(value)) = &function.body[0].kind else {
         panic!("expected a return statement");
     };
-    let HExprKind::CallFull {
+    let HExprKind::MethodCall {
+        object,
+        method,
+        args,
+        star,
+        keywords,
+        double_star: None,
+    } = &value.kind
+    else {
+        panic!("expected a method call, got {:?}", value.kind);
+    };
+    assert!(matches!(&object.kind, HExprKind::Local(_)));
+    assert_eq!(method, "add_row");
+    assert!(args.is_empty());
+    assert!(matches!(
+        star.as_deref().map(|star| &star.kind),
+        Some(HExprKind::Local(_))
+    ));
+    assert_eq!(keywords.len(), 1);
+    assert_eq!(keywords[0].0, "style");
+    let program = check_and_emit(&hir, &mut infer);
+    let f = program
+        .functions
+        .iter()
+        .find(|function| function.name == "f")
+        .expect("function f");
+    let hydro_ir::StmtKind::Return(Some(value)) = &f.body[0].kind else {
+        panic!("expected an emitted return statement");
+    };
+    let hydro_ir::ExprKind::CallFull {
         callee,
         args,
         star,
@@ -15709,19 +15885,15 @@ def f(t, cells, style):
     else {
         panic!("expected a general call");
     };
-    let HExprKind::GetAttr { object, name } = &callee.kind else {
+    let hydro_ir::ExprKind::GetAttr { object, name } = &callee.kind else {
         panic!("expected an attribute read");
     };
-    assert!(matches!(&object.kind, HExprKind::Local(_)));
+    assert!(matches!(&object.kind, hydro_ir::ExprKind::Local(_)));
     assert_eq!(name, "add_row");
     assert!(args.is_empty());
-    assert!(matches!(
-        star.as_deref().map(|star| &star.kind),
-        Some(HExprKind::Local(_))
-    ));
+    assert!(star.is_some());
     assert_eq!(keywords.len(), 1);
     assert_eq!(keywords[0].0, "style");
-    assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
 
     // A positional operand before the star and a `**mapping` are both part of
     // the extended method ABI now.
@@ -16400,17 +16572,18 @@ sys.stdout.write('x')
         &assigned(&hir, "stream").kind,
         HExprKind::ModuleAttr { module, name } if module == "sys" && name == "stderr"
     ));
-    let written = hir.functions[0].body.iter().find_map(|stmt| {
-        let HStmtKind::Expr(value) = &stmt.kind else {
+    let program = check_and_emit(&hir, &mut infer);
+    let written = program.functions[0].body.iter().find_map(|stmt| {
+        let hydro_ir::StmtKind::Expr(value) = &stmt.kind else {
             return None;
         };
-        let HExprKind::IndirectCall { callee, args, .. } = &value.kind else {
+        let hydro_ir::ExprKind::IndirectCall { callee, args, .. } = &value.kind else {
             return None;
         };
-        let HExprKind::GetAttr { object, name } = &callee.kind else {
+        let hydro_ir::ExprKind::GetAttr { object, name } = &callee.kind else {
             return None;
         };
-        let HExprKind::ModuleAttr {
+        let hydro_ir::ExprKind::ModuleAttr {
             module,
             name: attribute,
         } = &object.kind
@@ -16425,7 +16598,6 @@ sys.stdout.write('x')
         ))
     });
     assert_eq!(written, Some(("sys", "stdout", "write", 1)));
-    assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
 }
 
 #[test]
@@ -17210,7 +17382,8 @@ obj = None
 f(0, *xs, b=3, **kw)
 obj.m(0, *xs, b=3, **kw)
 ";
-    let hir = lower_ok(source);
+    let (hir, mut infer, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
     let exprs = module_exprs(&hir);
     let call = exprs
         .iter()
@@ -17235,12 +17408,12 @@ obj.m(0, *xs, b=3, **kw)
         .find(|expr| {
             matches!(
                 &expr.kind,
-                HExprKind::CallFull { callee, .. }
-                    if matches!(&callee.kind, HExprKind::GetAttr { .. })
+                HExprKind::MethodCall { method, .. } if method == "m"
             )
         })
-        .expect("method call with * and ** lowers to a general call");
-    let HExprKind::CallFull {
+        .expect("method call with * and ** lowers to a method call");
+    let HExprKind::MethodCall {
+        args,
         star,
         keywords,
         double_star,
@@ -17249,6 +17422,34 @@ obj.m(0, *xs, b=3, **kw)
     else {
         unreachable!()
     };
+    assert_eq!(args.len(), 1);
+    assert!(star.is_some());
+    assert_eq!(keywords.len(), 1);
+    assert!(double_star.is_some());
+    let program = check_and_emit(&hir, &mut infer);
+    let emitted = program.functions[0]
+        .body
+        .iter()
+        .find_map(|stmt| match &stmt.kind {
+            hydro_ir::StmtKind::Expr(value) => matches!(
+                &value.kind,
+                hydro_ir::ExprKind::MethodCall { method, .. } if method == "m"
+            )
+            .then_some(value),
+            _ => None,
+        })
+        .expect("method call with * and ** keeps the method binder");
+    let hydro_ir::ExprKind::MethodCall {
+        args,
+        star,
+        keywords,
+        double_star,
+        ..
+    } = &emitted.kind
+    else {
+        unreachable!()
+    };
+    assert_eq!(args.len(), 1);
     assert!(star.is_some());
     assert_eq!(keywords.len(), 1);
     assert!(double_star.is_some());
@@ -18900,16 +19101,142 @@ class C(A, B):
         )
     });
     assert_eq!(proxies, 2, "expected a super proxy per access: {body:#?}");
-    // `super().who()` has no static receiver type, so the attribute is read
-    // before the (empty) argument list and the bound value is called.
+    // `super().who()` keeps a method-call node in HIR; `super().tag` is a
+    // plain attribute read. Emission resolves the proxy's `Any` receiver
+    // dynamically, reading the attribute before the (empty) argument list.
     let method_calls = statements_count(
         &|kind| matches!(kind, HExprKind::MethodCall { method, .. } if method == "who"),
     );
-    assert_eq!(method_calls, 0, "{body:#?}");
+    assert_eq!(method_calls, 1, "{body:#?}");
     let getattr = statements_count(
         &|kind| matches!(kind, HExprKind::GetAttr { name, .. } if name == "who" || name == "tag"),
     );
-    assert_eq!(getattr, 2, "{body:#?}");
+    assert_eq!(getattr, 1, "{body:#?}");
+    let (checked, mut infer, check_diags) = lower_source(source, &parse(source));
+    assert!(check_diags.is_empty(), "{check_diags:?}");
+    let program = check_and_emit(&checked, &mut infer);
+    let who = program
+        .functions
+        .iter()
+        .find(|function| function.name == "C.who")
+        .expect("C.who");
+    let mut ir_getattr = 0usize;
+    fn count_ir_getattr(expr: &hydro_ir::Expr, who: &str, tag: &str, out: &mut usize) {
+        use hydro_ir::ExprKind;
+        match &expr.kind {
+            ExprKind::GetAttr { object, name } => {
+                if name == who || name == tag {
+                    *out += 1;
+                }
+                count_ir_getattr(object, who, tag, out);
+            }
+            ExprKind::Bin { lhs, rhs, .. } | ExprKind::BoolOp { lhs, rhs, .. } => {
+                count_ir_getattr(lhs, who, tag, out);
+                count_ir_getattr(rhs, who, tag, out);
+            }
+            ExprKind::List(items) | ExprKind::Tuple(items) | ExprKind::Set(items) => {
+                for item in items {
+                    count_ir_getattr(item, who, tag, out);
+                }
+            }
+            ExprKind::Dict(pairs) => {
+                for (key, value) in pairs {
+                    count_ir_getattr(key, who, tag, out);
+                    count_ir_getattr(value, who, tag, out);
+                }
+            }
+            ExprKind::Subscript { object, index } => {
+                count_ir_getattr(object, who, tag, out);
+                count_ir_getattr(index, who, tag, out);
+            }
+            ExprKind::IfExp { test, then, orelse } => {
+                count_ir_getattr(test, who, tag, out);
+                count_ir_getattr(then, who, tag, out);
+                count_ir_getattr(orelse, who, tag, out);
+            }
+            ExprKind::MethodCall {
+                object,
+                args,
+                star,
+                keywords,
+                double_star,
+                ..
+            } => {
+                count_ir_getattr(object, who, tag, out);
+                for item in args {
+                    count_ir_getattr(item, who, tag, out);
+                }
+                if let Some(star) = star {
+                    count_ir_getattr(star, who, tag, out);
+                }
+                for (_, value) in keywords {
+                    count_ir_getattr(value, who, tag, out);
+                }
+                if let Some(value) = double_star {
+                    count_ir_getattr(value, who, tag, out);
+                }
+            }
+            ExprKind::IndirectCall { callee, args, star } => {
+                count_ir_getattr(callee, who, tag, out);
+                for item in args {
+                    count_ir_getattr(item, who, tag, out);
+                }
+                if let Some(star) = star {
+                    count_ir_getattr(star, who, tag, out);
+                }
+            }
+            ExprKind::CallKw {
+                callee,
+                args,
+                keywords,
+            } => {
+                count_ir_getattr(callee, who, tag, out);
+                for item in args {
+                    count_ir_getattr(item, who, tag, out);
+                }
+                for (_, value) in keywords {
+                    count_ir_getattr(value, who, tag, out);
+                }
+            }
+            ExprKind::CallFull {
+                callee,
+                args,
+                star,
+                keywords,
+                double_star,
+            } => {
+                count_ir_getattr(callee, who, tag, out);
+                for item in args {
+                    count_ir_getattr(item, who, tag, out);
+                }
+                if let Some(star) = star {
+                    count_ir_getattr(star, who, tag, out);
+                }
+                for (_, value) in keywords {
+                    count_ir_getattr(value, who, tag, out);
+                }
+                if let Some(value) = double_star {
+                    count_ir_getattr(value, who, tag, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for stmt in &who.body {
+        match &stmt.kind {
+            hydro_ir::StmtKind::Expr(value) => {
+                count_ir_getattr(value, "who", "tag", &mut ir_getattr)
+            }
+            hydro_ir::StmtKind::Assign { value, .. } => {
+                count_ir_getattr(value, "who", "tag", &mut ir_getattr)
+            }
+            hydro_ir::StmtKind::Return(Some(value)) => {
+                count_ir_getattr(value, "who", "tag", &mut ir_getattr)
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(ir_getattr, 2, "{who:#?}");
     // `super().__init__()` keeps the keyword-capable initializer helper.
     let init = &function(&hir, "C.__init__").body;
     assert!(init.iter().any(|stmt| {
@@ -19033,13 +19360,38 @@ fn method_calls_keep_star_and_double_star_operand_groups() {
 def f(obj, xs, kw):
     return obj.m(1, *xs, **kw)
 ";
-    let (hir, _, diags) = lower_source(source, &parse(source));
+    let (hir, mut infer, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
     let f = function(&hir, "f");
     let HStmtKind::Return(Some(value)) = &f.body[0].kind else {
         panic!("expected a return, got {:?}", f.body[0].kind);
     };
-    let HExprKind::CallFull {
+    let HExprKind::MethodCall {
+        method,
+        args,
+        star,
+        keywords,
+        double_star,
+        ..
+    } = &value.kind
+    else {
+        panic!("expected a method call, got {:?}", value.kind);
+    };
+    assert_eq!(method, "m");
+    assert_eq!(args.len(), 1);
+    assert!(star.is_some());
+    assert!(keywords.is_empty());
+    assert!(double_star.is_some());
+    let program = check_and_emit(&hir, &mut infer);
+    let emitted = program
+        .functions
+        .iter()
+        .find(|function| function.name == "f")
+        .expect("function f");
+    let hydro_ir::StmtKind::Return(Some(value)) = &emitted.body[0].kind else {
+        panic!("expected a return");
+    };
+    let hydro_ir::ExprKind::CallFull {
         callee,
         args,
         star,
@@ -19052,7 +19404,7 @@ def f(obj, xs, kw):
     };
     assert!(matches!(
         &callee.kind,
-        HExprKind::GetAttr { name, .. } if name == "m"
+        hydro_ir::ExprKind::GetAttr { name, .. } if name == "m"
     ));
     assert_eq!(args.len(), 1);
     assert!(star.is_some());
@@ -22453,28 +22805,55 @@ y = c.replace(**d, deep=False)
         keywords.iter().any(|(name, _)| name == "b"),
         "x keeps the named keyword: {keywords:?}"
     );
-    let HExprKind::CallFull {
-        callee,
+    let HExprKind::MethodCall {
+        method,
         keywords,
         double_star,
         ..
     } = &assigned(&hir, "y").kind
     else {
         panic!(
-            "y must lower to a general call: {:?}",
+            "y must lower to a method call: {:?}",
             assigned(&hir, "y").kind
         );
     };
+    assert_eq!(method, "replace");
+    assert!(double_star.is_some(), "y keeps the **mapping");
+    assert!(
+        keywords.iter().any(|(name, _)| name == "deep"),
+        "y keeps the named keyword: {keywords:?}"
+    );
+    let program = check_and_emit(&hir, &mut infer);
+    let emitted = program.functions[0]
+        .body
+        .iter()
+        .find_map(|stmt| match &stmt.kind {
+            hydro_ir::StmtKind::Assign { target, value }
+                if program.functions[0].locals[*target as usize].name == "y" =>
+            {
+                Some(value)
+            }
+            _ => None,
+        })
+        .expect("assignment to y");
+    let hydro_ir::ExprKind::CallFull {
+        callee,
+        keywords,
+        double_star,
+        ..
+    } = &emitted.kind
+    else {
+        panic!("y must emit a general call: {:?}", emitted.kind);
+    };
     assert!(matches!(
         &callee.kind,
-        HExprKind::GetAttr { name, .. } if name == "replace"
+        hydro_ir::ExprKind::GetAttr { name, .. } if name == "replace"
     ));
     assert!(double_star.is_some(), "y keeps the **mapping");
     assert!(
         keywords.iter().any(|(name, _)| name == "deep"),
         "y keeps the named keyword: {keywords:?}"
     );
-    assert!(crate::sema::check(&hir, &mut infer, "test.py").is_ok());
 }
 
 #[test]
