@@ -2,3 +2,9 @@
 # outlive the gate: one such process once held 38 GB for over ten hours.
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 5 }
+
+# The lazy-import prune fixture compiles and links several debug binaries; on a
+# loaded machine (parallel lanes) it needs more than five minutes.
+[[profile.default.overrides]]
+filter = "test(lazy_stdlib_import_fixture_runs_identically_pruned_and_unpruned)"
+slow-timeout = { period = "60s", terminate-after = 15 }
