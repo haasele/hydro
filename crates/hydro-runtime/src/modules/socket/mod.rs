@@ -757,12 +757,16 @@ fn address_argument(v: i64) -> Result<Address, i64> {
     if items.len() != 2 && items.len() != 4 {
         return Err(os_error("address must be a 2-tuple (host, port)"));
     }
-    let host = value::as_str(items[0]).ok_or_else(|| {
-        type_error(&format!(
-            "host must be str, not {}",
-            value::type_name(items[0])
-        ))
-    })?;
+    let host = if items[0] == NONE {
+        ""
+    } else {
+        value::as_str(items[0]).ok_or_else(|| {
+            type_error(&format!(
+                "host must be str, not {}",
+                value::type_name(items[0])
+            ))
+        })?
+    };
     let port = int_argument(items[1], "port")?;
     let port = u16::try_from(port).map_err(|_| os_error("port must be 0-65535"))?;
     let scope_id = if items.len() == 4 {
@@ -1744,6 +1748,10 @@ fn create_connection(args: &[i64]) -> i64 {
         },
         None => None,
     };
+    let mut address = address;
+    if address.host.is_empty() {
+        address.host = "localhost".to_string();
+    }
     let source = match args.get(2).copied() {
         None | Some(NONE) => None,
         Some(value_in) => match address_argument(value_in) {

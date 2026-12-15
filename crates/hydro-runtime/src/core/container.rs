@@ -3834,11 +3834,11 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
                     .unwrap_or(false)
             });
     }
-    // A `defaultdict` compares by content like a dict, including against a
-    // plain dict.
-    let left_pairs = value::as_dict(a).or_else(|| value::as_defaultdict(a).map(|(pairs, _)| pairs));
-    let right_pairs =
-        value::as_dict(b).or_else(|| value::as_defaultdict(b).map(|(pairs, _)| pairs));
+    // A mapping-like value (`defaultdict`, an OrderedDict, a native dict
+    // subclass such as `http.cookies.Morsel`) compares by content like a dict,
+    // including against a plain dict.
+    let left_pairs = value::mapping_pairs(a);
+    let right_pairs = value::mapping_pairs(b);
     if let (Some(xs), Some(ys)) = (left_pairs, right_pairs) {
         return xs.len() == ys.len()
             && xs.iter().all(|(key, val)| {

@@ -131,8 +131,6 @@ fn float_overflow() -> i64 {
 /// (~1 MiB of magnitude). Larger results raise `OverflowError` instead of
 /// exhausting memory, mirroring CPython's `int`-size guards.
 const MAX_BIGINT_BITS: u64 = 1 << 23;
-/// Extra quotient bits kept by true division of out-of-`f64` integers.
-const DIV_SCALE: u32 = 54;
 
 /// Numeric operand of the exact-integer paths. Tagged ints, booleans and heap
 /// BigInts become `Int`; heap floats stay `Float`.
@@ -436,6 +434,10 @@ pub(crate) fn inplace_binop(op: u32, a: i64, b: i64) -> i64 {
             }
         }
     }
+    if op == OP_BIT_OR && value::as_defaultdict(a).is_some() {
+        let args = [b];
+        return crate::core::methods::call(a, b"__ior__".as_ptr(), 7, 1, args.as_ptr());
+    }
     // `list += iterable` extends the list in place and returns the same
     // object, exactly like `list.extend` (CPython's `list_inplace_concat`).
     if op == OP_ADD && value::as_list(a).is_some() {
@@ -585,6 +587,28 @@ pub(crate) fn binop(op: u32, a: i64, b: i64) -> i64 {
     // entries winning. A non-dict operand falls through to the bitwise path,
     // which reports the normal `unsupported operand type(s)` TypeError.
     if op == OP_BIT_OR && value::mapping_pairs(a).is_some() && value::mapping_pairs(b).is_some() {
+        let factory = value::as_defaultdict(a)
+            .map(|(_, factory)| factory)
+            .or_else(|| value::as_defaultdict(b).map(|(_, factory)| factory));
+        if let Some(factory) = factory {
+            let left_pairs = value::mapping_pairs(a).unwrap_or_default().to_vec();
+            let right_pairs = value::mapping_pairs(b).unwrap_or_default().to_vec();
+            let roots = crate::heap::root_values(&[factory]);
+            let mut merged = left_pairs;
+            for (key, item) in right_pairs {
+                if let Some(position) = merged
+                    .iter()
+                    .position(|(existing, _)| crate::container::equals(*existing, key))
+                {
+                    merged[position].1 = item;
+                } else {
+                    merged.push((key, item));
+                }
+            }
+            let result = value::defaultdict_new(factory, merged);
+            crate::heap::release_roots(roots);
+            return result;
+        }
         return crate::core::builtins::dict_merge(a, b);
     }
     // Set operators over sets and live `dict` views (`dict_keys`/`dict_items`).
@@ -1655,6 +1679,24 @@ fn div(a: i64, b: i64) -> i64 {
     if let Some(result) = complex_divide(a, b) {
         return result;
     }
+    // Exact integer true division: both operands are converted with CPython's
+    // correctly rounded integer-ratio algorithm (operands above 2**53 or heap
+    // BigInts cannot be rounded independently without changing the result).
+    if let (Some(x), Some(y)) = (value::as_integer(a), value::as_integer(b)) {
+        if y == 0 {
+            return zero_div("division by zero");
+        }
+        if x.unsigned_abs() <= (1u64 << 53) && y.unsigned_abs() <= (1u64 << 53) {
+            return value::float_new(x as f64 / y as f64);
+        }
+        return match bigint_ratio_to_f64(&BigInt::from(x), &BigInt::from(y)) {
+            Some(quotient) => value::float_new(quotient),
+            None => exc::raise_with_message(
+                OVERFLOW_ERROR,
+                "integer division result too large for a float",
+            ),
+        };
+    }
     if needs_bigint(a, b) {
         return big_div(a, b);
     }
@@ -1666,6 +1708,71 @@ fn div(a: i64, b: i64) -> i64 {
         return value::float_new(to_f64(x) / denom);
     }
     arithmetic_type_error("/", a, b)
+}
+
+/// Divides two exact nonzero integers and returns the correctly rounded `f64`
+/// (round-to-nearest, ties-to-even). `None` when the quotient overflows the
+/// finite `f64` range.
+fn bigint_ratio_to_f64(numerator: &BigInt, denominator: &BigInt) -> Option<f64> {
+    let negative = (numerator.sign() == Sign::Minus) ^ (denominator.sign() == Sign::Minus);
+    if numerator.sign() == Sign::NoSign {
+        return Some(if negative { -0.0 } else { 0.0 });
+    }
+    let a = BigInt::from(numerator.magnitude().clone());
+    let b = BigInt::from(denominator.magnitude().clone());
+    let bits_a = a.magnitude().bits() as i64;
+    let bits_b = b.magnitude().bits() as i64;
+    let mut exponent = bits_a - bits_b;
+    let at_least_power = if exponent >= 0 {
+        (&b << exponent as u32) <= a
+    } else {
+        (&a << (-exponent) as u32) >= b
+    };
+    if !at_least_power {
+        exponent -= 1;
+    }
+    let sign_bit = if negative { 1u64 << 63 } else { 0 };
+    let round_quotient = |q: BigInt, r: BigInt, divisor: &BigInt| -> Option<u64> {
+        let mut q = q.to_u64()?;
+        let twice = r << 1u32;
+        let cmp = twice.cmp(divisor);
+        if cmp == Ordering::Greater || (cmp == Ordering::Equal && q & 1 == 1) {
+            q = q.checked_add(1)?;
+        }
+        Some(q)
+    };
+    if exponent < -1022 {
+        // Subnormal range: the significand counts units of 2**-1074.
+        if exponent < -1075 {
+            return Some(if negative { -0.0 } else { 0.0 });
+        }
+        let scaled = &a << 1074u32;
+        let quotient = &scaled / &b;
+        let remainder = &scaled % &b;
+        let q = round_quotient(quotient, remainder, &b)?;
+        // q <= 2**52; when it equals 2**52 the bits naturally encode the
+        // smallest normal number (biased exponent 1, zero fraction).
+        return Some(f64::from_bits(sign_bit | q));
+    }
+    let shift = 52 - exponent;
+    let (scaled_numerator, scaled_denominator) = if shift >= 0 {
+        (&a << shift as u32, b.clone())
+    } else {
+        (a.clone(), &b << (-shift) as u32)
+    };
+    let quotient = &scaled_numerator / &scaled_denominator;
+    let remainder = &scaled_numerator % &scaled_denominator;
+    let mut significand = round_quotient(quotient, remainder, &scaled_denominator)?;
+    if significand == (1u64 << 53) {
+        significand >>= 1;
+        exponent += 1;
+    }
+    if exponent > 1023 {
+        return None;
+    }
+    let fraction = significand & ((1u64 << 52) - 1);
+    let biased = (exponent + 1023) as u64;
+    Some(f64::from_bits(sign_bit | (biased << 52) | fraction))
 }
 
 fn floor_div(a: i64, b: i64) -> i64 {
@@ -1914,27 +2021,13 @@ fn big_div(a: i64, b: i64) -> i64 {
             if y.sign() == Sign::NoSign {
                 return zero_div("division by zero");
             }
-            let denominator = value::bigint_to_f64(&y).unwrap_or_else(|| {
-                if y.sign() == Sign::Minus {
-                    f64::NEG_INFINITY
-                } else {
-                    f64::INFINITY
-                }
-            });
-            let Some(numerator) = value::bigint_to_f64(&x) else {
-                // Both operands may exceed the `f64` range while their ratio
-                // does not (`10**400 / 10**400 == 1.0`). Scale the exact
-                // quotient by `2^54` so the result keeps full precision.
-                let scaled = (&x << DIV_SCALE) / &y;
-                let Some(quotient) = value::bigint_to_f64(&scaled) else {
-                    return float_overflow();
-                };
-                let scale = 2f64.powi(DIV_SCALE as i32);
-                return value::float_new(quotient / scale);
-            };
-            // A denominator too large for `f64` still divides exactly to a
-            // signed zero, so it becomes an infinity instead of an error.
-            value::float_new(numerator / denominator)
+            match bigint_ratio_to_f64(&x, &y) {
+                Some(quotient) => value::float_new(quotient),
+                None => exc::raise_with_message(
+                    OVERFLOW_ERROR,
+                    "integer division result too large for a float",
+                ),
+            }
         }
         (Some(BigOperand::Int(x)), Some(BigOperand::Float(y))) => {
             if y == 0.0 {
@@ -1949,14 +2042,10 @@ fn big_div(a: i64, b: i64) -> i64 {
             if y.sign() == Sign::NoSign {
                 return zero_div("division by zero");
             }
-            let denominator = value::bigint_to_f64(&y).unwrap_or_else(|| {
-                if y.sign() == Sign::Minus {
-                    f64::NEG_INFINITY
-                } else {
-                    f64::INFINITY
-                }
-            });
-            value::float_new(x / denominator)
+            match value::bigint_to_f64(&y) {
+                Some(denominator) => value::float_new(x / denominator),
+                None => float_overflow(),
+            }
         }
         (Some(BigOperand::Float(x)), Some(BigOperand::Float(y))) => {
             if y == 0.0 {
@@ -2465,13 +2554,13 @@ fn bound_method_equality(a: i64, b: i64) -> Option<bool> {
 /// Compares two closure cells by contents; an empty cell orders below every
 /// non-empty one and two empty cells are equal (CPython's `cell_richcompare`).
 fn compare_cells(op: u32, a: i64, b: i64) -> i64 {
-    let a_contents = value::cell_get(a);
-    let b_contents = value::cell_get(b);
-    match (a_contents == value::NONE, b_contents == value::NONE) {
+    let a_empty = value::cell_is_empty(a);
+    let b_empty = value::cell_is_empty(b);
+    match (a_empty, b_empty) {
         (true, true) => ordered_result(op, Some(Ordering::Equal)),
         (true, false) => ordered_result(op, Some(Ordering::Less)),
         (false, true) => ordered_result(op, Some(Ordering::Greater)),
-        (false, false) => compare(op, a_contents, b_contents),
+        (false, false) => compare(op, value::cell_get(a), value::cell_get(b)),
     }
 }
 
@@ -2685,7 +2774,7 @@ fn sequence_order(a: &[i64], b: &[i64]) -> Option<Ordering> {
 
 fn is_container(v: i64) -> bool {
     value::as_list(v).is_some()
-        || value::as_dict(v).is_some()
+        || value::mapping_pairs(v).is_some()
         || value::as_iter(v).is_some()
         || value::as_tuple(v).is_some()
         || value::as_set(v).is_some()
@@ -2821,6 +2910,20 @@ pub(crate) fn unop(op: u32, a: i64) -> i64 {
         }
         // `~x == -x - 1`; `as_integer` also accepts `bool`, matching Python.
         OP_INVERT => {
+            if a == value::TRUE || a == value::FALSE {
+                let message = value::str_alloc(
+                    "`~bool` is deprecated, use `~int(bool)` instead.".to_string(),
+                );
+                let category = exc::exception_class(exc::DEPRECATION_WARNING);
+                let roots = crate::heap::root_values(&[message, category]);
+                crate::modules::warnings::call("warn", &[message, category]);
+                crate::heap::release_roots(roots);
+                if exc::pending() {
+                    return value::NONE;
+                }
+                let n = if a == value::TRUE { 1 } else { 0 };
+                return int_result(!n);
+            }
             if let Some(n) = value::as_bigint(a) {
                 return value::bigint_new(-n - BigInt::from(1));
             }

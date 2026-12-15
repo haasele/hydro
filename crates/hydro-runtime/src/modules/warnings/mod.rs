@@ -372,10 +372,14 @@ fn warn(args: &[i64]) -> i64 {
         return type_error("stacklevel must be an integer");
     }
     // `stacklevel` 1 (the default) attributes the warning to the statement
-    // that called `warn`; the runtime publishes that call site as the current
-    // file/line, so the recorded `filename`/`lineno` match CPython. Larger
-    // `stacklevel`s are not resolved (native module code has no Python frame).
-    let (mut filename, line, _) = exc::current_location();
+    // that called `warn`; larger levels walk outwards through the active
+    // Hydro call frames, matching CPython's `sys._getframe` walk.
+    let level = int_arg(stacklevel).unwrap_or(1).max(1) as usize;
+    let (mut filename, line, _) = if level > 1 {
+        exc::location_at_depth(level - 1).unwrap_or_else(exc::current_location)
+    } else {
+        exc::current_location()
+    };
     // No published Python frame (for example when `warn` is driven directly
     // through the ABI): CPython reports the location as `<unknown>`.
     if filename.is_empty() {

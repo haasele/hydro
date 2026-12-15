@@ -986,11 +986,16 @@ fn std_stream_constant(fd: i64) -> i64 {
     stream
 }
 
-/// Fresh list for `sys.argv`; each string is appended through the list so a
-/// collection during a later allocation cannot free an earlier entry.
+/// Cached, identity-stable `sys.argv`; each string is appended through the
+/// list so a collection during a later allocation cannot free an earlier
+/// entry. Like CPython's `sys.argv`, assignments to elements are observable.
 fn argv_list() -> i64 {
+    if let Some(cached) = globals::registry_get("sys.argv") {
+        return cached;
+    }
     let values = crate::argv();
     let list = value::list_new(Vec::with_capacity(values.len()));
+    globals::registry_set("sys.argv", list);
     for argument in values {
         let item = value::str_alloc(argument);
         container::list_append(list, item);

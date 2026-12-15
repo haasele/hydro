@@ -8,7 +8,7 @@ use super::super::prelude::*;
 /// Node constructors are declared as functions (so `ast.Name(...)` lowers as a
 /// module call) even though `module_get` returns the corresponding native
 /// class value: class identity is what `isinstance`/subclassing need.
-pub(crate) static AST_FUNCTIONS: [FunctionSpec; 122] = [
+pub(crate) static AST_FUNCTIONS: [FunctionSpec; 123] = [
         f("literal_eval", 1, 1, Type::Any),
         // `parse(source, filename='<unknown>', mode='exec', *,
         // type_comments=False, feature_version=None)`; the runtime module
@@ -17,6 +17,9 @@ pub(crate) static AST_FUNCTIONS: [FunctionSpec; 122] = [
         f("unparse", 1, 1, Type::Str),
         // `walk(node)`: yields every descendant node, including `node`.
         f("walk", 1, 1, Type::Any),
+        // `get_docstring(node, clean=True)`: docstring extraction used by
+        // `pygettext` and other source tools.
+        f("get_docstring", 1, 2, Type::Any),
         f("fix_missing_locations", 1, 1, Type::Any),
         // `copy_location(new_node, old_node)`: copies the line/column fields.
         f("copy_location", 2, 2, Type::Any),

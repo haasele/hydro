@@ -145,6 +145,10 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
     if !module.is_empty() && !module.starts_with('\0') {
         USER_MODULE_VERSION.fetch_add(1, Ordering::Release);
     }
+    if name == "_\0hydro.unbound" {
+        let sentinel_key = format!("unbound.sentinel:{value:x}");
+        set(REGISTRY_MODULE, &sentinel_key, value);
+    }
 }
 
 /// Reads `module.name` from the store only, without raising; used by runtime

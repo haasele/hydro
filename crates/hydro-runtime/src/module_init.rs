@@ -130,6 +130,18 @@ pub(crate) fn initialize(name: &str) -> i64 {
         // later import retries (and fails again) instead of observing a broken
         // namespace.
         crate::modules::remove_module(name);
+    } else if let Some((parent, child)) = name.rsplit_once('.') {
+        if !parent.is_empty() && !child.is_empty() {
+            if let Some(module) = crate::modules::registry_lookup(name) {
+                if module != crate::value::NONE {
+                    if let Some(parent_module) = crate::modules::registry_lookup(parent) {
+                        if parent_module != crate::value::NONE {
+                            crate::modules::importlib::bind_child(name, module);
+                        }
+                    }
+                }
+            }
+        }
     }
     1
 }

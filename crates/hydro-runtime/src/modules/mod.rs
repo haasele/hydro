@@ -1463,6 +1463,13 @@ pub(crate) fn registry_lookup(name: &str) -> Option<i64> {
     value::as_dict_data(modules)?.get_str(name)
 }
 
+/// Whether `sys.modules[name]` is the blocking `None` sentinel installed by
+/// `test.support.import_helper.import_fresh_module(..., blocked=[...])`.
+pub(crate) fn module_is_blocked(name: &str) -> bool {
+    let modules = sys_modules();
+    value::as_dict_data(modules).and_then(|entries| entries.get_str(name)) == Some(NONE)
+}
+
 /// Module object for `name`, cached in `sys.modules`.
 ///
 /// Repeated materialisations of a module value (`m = errno`, `getattr(errno,

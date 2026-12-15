@@ -69,7 +69,7 @@ pub(crate) extern "C" fn defaultdict_missing_entry(argv: *const i64) -> i64 {
     let factory = value::instance_attr(instance, DEFAULTDICT_FACTORY_ATTR).unwrap_or(NONE);
     if factory == NONE {
         heap::release_roots(roots);
-        return exc::raise_with_message(KEY_ERROR, &value::repr(key));
+        return exc::raise_key_error(key);
     }
     let default = factory_value(factory);
     if !exc::pending() {
@@ -135,7 +135,10 @@ pub(crate) fn defaultdict_native_class() -> i64 {
             ("__init__".to_string(), init, MethodKind::Normal),
             ("__missing__".to_string(), missing, MethodKind::Normal),
         ],
-        Vec::new(),
+        vec![(
+            "__module__".to_string(),
+            value::str_alloc("collections".to_string()),
+        )],
     );
     heap::release_roots(roots);
     heap::release_roots(base_roots);
@@ -431,7 +434,7 @@ pub(crate) fn getitem(dd: i64, key: i64) -> i64 {
         return existing;
     }
     if factory == NONE {
-        return exc::raise_with_message(KEY_ERROR, &value::repr(key));
+        return exc::raise_key_error(key);
     }
     let default = factory_value(factory);
     if exc::pending() {
@@ -477,7 +480,7 @@ pub(crate) fn delitem(dd: i64, key: i64) -> i64 {
         }
         None => {
             drop(state);
-            exc::raise_with_message(KEY_ERROR, &value::repr(key))
+            exc::raise_key_error(key)
         }
     }
 }
@@ -2262,12 +2265,29 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
                 return attribute_error(name);
             };
             if factory == NONE {
-                return exc::raise_with_message(KEY_ERROR, &value::repr(key));
+                return exc::raise_key_error(key);
             }
             factory_value(factory)
         }
         "__copy__" => defaultdict_copy_value(obj),
         "__reduce__" => defaultdict_reduce_value(obj),
+        "__reduce_ex__" => defaultdict_reduce_ex_value(obj),
+        "__ior__" => {
+            let Some(&source) = args.first() else {
+                return type_error("defaultdict.__ior__() missing argument");
+            };
+            match defaultdict_collect(source) {
+                Ok(pairs) => {
+                    if let Some(mut state) = value::defaultdict_state_mut(obj) {
+                        for (key, item) in pairs {
+                            container::dict_insert_barrier(obj, &mut state.pairs, key, item);
+                        }
+                    }
+                    obj
+                }
+                Err(error) => error,
+            }
+        }
         "get" => {
             if let Some(err) = check_arity(name, args.len(), 1, 2) {
                 return err;
@@ -2311,7 +2331,7 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
                     if args.len() == 2 {
                         args[1]
                     } else {
-                        exc::raise_with_message(KEY_ERROR, &value::repr(key))
+                        exc::raise_key_error(key)
                     }
                 }
             }
@@ -2320,15 +2340,9 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity(name, args.len(), 1, 1) {
                 return err;
             }
-            let pairs = if let Some((pairs, _)) = value::as_defaultdict(args[0]) {
-                pairs.to_vec()
-            } else if let Some(pairs) = value::as_dict(args[0]) {
-                pairs.to_vec()
-            } else {
-                return type_error(&format!(
-                    "'{}' object is not iterable",
-                    value::type_name(args[0])
-                ));
+            let pairs = match defaultdict_collect(args[0]) {
+                Ok(pairs) => pairs,
+                Err(error) => return error,
             };
             if let Some(mut state) = value::defaultdict_state_mut(obj) {
                 for (key, item) in pairs {
@@ -4074,7 +4088,7 @@ fn counter_method(name: &str, args: &[i64]) -> i64 {
                     counter_store(obj, pairs);
                     NONE
                 }
-                None => exc::raise_with_message(KEY_ERROR, &value::repr(key)),
+                None => exc::raise_key_error(key),
             }
         }
         "__iter__" => {
@@ -4214,7 +4228,7 @@ fn counter_method(name: &str, args: &[i64]) -> i64 {
                     if args.len() > 2 {
                         args[2]
                     } else {
-                        exc::raise_with_message(KEY_ERROR, &value::repr(key))
+                        exc::raise_key_error(key)
                     }
                 }
             }
@@ -6582,7 +6596,7 @@ fn chainmap_call(op: ChainOp, args: &[i64]) -> i64 {
             };
             match chainmap_lookup(obj, key) {
                 Some(found) => found,
-                None => exc::raise_with_message(KEY_ERROR, &value::repr(key)),
+                None => exc::raise_key_error(key),
             }
         }
         ChainOp::SetItem => {
@@ -6603,7 +6617,7 @@ fn chainmap_call(op: ChainOp, args: &[i64]) -> i64 {
                     return container::delete_subscript(map, key);
                 }
             }
-            exc::raise_with_message(KEY_ERROR, &value::repr(key))
+            exc::raise_key_error(key)
         }
         ChainOp::Get => {
             let Some(&key) = args.get(1) else {
@@ -6643,7 +6657,7 @@ fn chainmap_call(op: ChainOp, args: &[i64]) -> i64 {
             }
             match args.get(2).copied() {
                 Some(default) if default != chainmap_missing() => default,
-                _ => exc::raise_with_message(KEY_ERROR, &value::repr(key)),
+                _ => exc::raise_key_error(key),
             }
         }
         ChainOp::PopItem => {
@@ -7073,6 +7087,30 @@ fn defaultdict_copy_value(obj: i64) -> i64 {
 extern "C" fn defaultdict_reduce_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes the receiver.
     defaultdict_reduce_value(unsafe { *argv })
+}
+
+fn defaultdict_reduce_ex_value(obj: i64) -> i64 {
+    let Some((pairs, factory)) = value::as_defaultdict(obj) else {
+        return exc::raise_with_message(TYPE_ERROR, "cannot pickle 'instance' object");
+    };
+    let class = value::type_class(obj);
+    let pairs = pairs.to_vec();
+    let roots = heap::root_values(&[class, factory]);
+    let args = value::tuple_new(vec![factory]);
+    let args_roots = heap::root_values(&[args]);
+    let items: Vec<i64> = pairs
+        .iter()
+        .map(|(key, item)| value::tuple_new(vec![*key, *item]))
+        .collect();
+    let items_roots = heap::root_values(&items);
+    let dictiter = crate::core::iter::iter_new(value::list_new(items));
+    let dictiter_roots = heap::root_values(&[dictiter]);
+    let result = value::tuple_new(vec![class, args, value::NONE, value::NONE, dictiter]);
+    heap::release_roots(dictiter_roots);
+    heap::release_roots(items_roots);
+    heap::release_roots(args_roots);
+    heap::release_roots(roots);
+    result
 }
 
 fn defaultdict_reduce_value(obj: i64) -> i64 {

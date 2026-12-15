@@ -5704,7 +5704,10 @@ fn emit_function(function: &HFunction, inf: &mut Infer) -> IrFunction {
     } else {
         inf.type_of(function.ret_ty)
     };
-    let body = emit_stmts(&function.body, inf);
+    let mut body = emit_stmts(&function.body, inf);
+    if function.class_method && function.line != 0 {
+        body.insert(0, IrStmt::new(StmtKind::Pass, function.line));
+    }
     IrFunction {
         name: function.name.clone(),
         params,

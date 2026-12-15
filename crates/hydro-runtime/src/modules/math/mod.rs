@@ -3,6 +3,36 @@
 use super::ModuleDef;
 use super::*;
 
+// `x * 2**exponent`, rounded once by the C library so subnormal results are
+// preserved (`2f64.powi(-1074)` underflows to zero before multiplying).
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "ldexp"]
+    fn c_ldexp(x: f64, exponent: i32) -> f64;
+}
+
+fn ldexp_value(x: f64, exponent: i32) -> f64 {
+    #[cfg(unix)]
+    {
+        // SAFETY: `ldexp` is a pure libm function with no preconditions.
+        unsafe { c_ldexp(x, exponent) }
+    }
+    #[cfg(not(unix))]
+    {
+        if exponent > 1023 {
+            if x == 0.0 {
+                x
+            } else {
+                x * f64::INFINITY
+            }
+        } else if exponent < -1022 {
+            x * 2f64.powi(-1022) * 2f64.powi(exponent + 1022)
+        } else {
+            x * 2f64.powi(exponent)
+        }
+    }
+}
+
 fn domain_error() -> i64 {
     exc::raise_with_message(VALUE_ERROR, "math domain error")
 }
@@ -487,7 +517,7 @@ fn math_call(function: &str, args: &[i64]) -> i64 {
                 } else if exponent < -5_000 {
                     0.0_f64.copysign(x)
                 } else {
-                    x * 2f64.powi(exponent as i32)
+                    ldexp_value(x, exponent as i32)
                 };
                 return if result.is_infinite() && x.is_finite() {
                     range_error()
@@ -524,7 +554,7 @@ fn math_call(function: &str, args: &[i64]) -> i64 {
                 // `2f64.powi(n)` is exact for every in-range power of two, so
                 // the multiplication rounds exactly like `ldexp` (a power-of-
                 // two scale never introduces an intermediate rounding error).
-                x * 2f64.powi(exponent)
+                ldexp_value(x, exponent)
             };
             if result.is_infinite() && x.is_finite() {
                 range_error()

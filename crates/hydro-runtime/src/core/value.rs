@@ -685,8 +685,23 @@ fn executing_definition_scope() -> Option<String> {
     // the frame stack already holds the function whose nested `def`/`class`
     // is being created. Prefer it, and only fall back to the value-based call
     // scope when the frame has no usable (non-module, non-exec) name.
-    if let Some(qualified) = crate::exc::current_definition_scope() {
-        return Some(qualified);
+    if let Some(frame_name) = crate::exc::current_definition_scope() {
+        if let Some(current) = current_call_scope() {
+            if as_function(current).is_some() {
+                let name = function_name(current);
+                if !name.is_empty()
+                    && (frame_name == name
+                        || frame_name.ends_with(&format!(".{name}"))
+                        || frame_name.ends_with(&format!(".<locals>.{name}")))
+                {
+                    let qualified = function_qualname(current);
+                    if !qualified.is_empty() {
+                        return Some(qualified);
+                    }
+                }
+            }
+        }
+        return Some(frame_name);
     }
     let current = current_call_scope()?;
     let function = as_function(current)?;
@@ -981,6 +996,17 @@ impl LockState {
     pub(crate) fn repr_state(&self) -> (bool, i64, usize) {
         let inner = self.inner();
         (inner.held, inner.owner, inner.depth)
+    }
+
+    /// `RLock._recursion_count()`: how many times the calling thread holds
+    /// this lock, or 0 when another thread owns it (or it is unlocked).
+    pub(crate) fn recursion_count(&self) -> usize {
+        let inner = self.inner();
+        if inner.held && inner.owner == crate::heap::current_thread_id() {
+            inner.depth
+        } else {
+            0
+        }
     }
 
     /// `lock._at_fork_reinit()`: CPython's post-fork reset. Replaces the
@@ -11029,6 +11055,12 @@ fn create_class(
     }
     for &base in &bases {
         if as_class(base).is_some() {
+            if is_cached_type_class(base) && class_display_name(base) == Some("bool") {
+                return crate::exc::raise_with_message(
+                    crate::exc::TYPE_ERROR,
+                    "type 'bool' is not an acceptable base type",
+                );
+            }
             continue;
         }
         if is_extension_type(base) {
@@ -12347,6 +12379,48 @@ pub(crate) fn cell_new(value: i64) -> i64 {
     alloc(KIND_CELL, ObjData::Cell(value))
 }
 
+/// Whether `v` is a module's unbound-local sentinel object.
+pub(crate) fn is_unbound_sentinel(v: i64) -> bool {
+    if !is_heap(v) {
+        return false;
+    }
+    crate::core::globals::registry_get(&format!("unbound.sentinel:{v:x}")).is_some()
+}
+
+fn cell_empty_marker() -> i64 {
+    const KEY: &str = "hydro.cell.empty";
+    if let Some(marker) = crate::core::globals::registry_get(KEY) {
+        return marker;
+    }
+    let marker = instance_new(object_class());
+    crate::core::globals::registry_set(KEY, marker);
+    marker
+}
+
+/// Whether a closure cell is empty (never assigned or its contents deleted).
+pub(crate) fn cell_is_empty(cell: i64) -> bool {
+    if !is_cell(cell) {
+        return false;
+    }
+    let raw = {
+        let Some(_graph) = lock_container(cell, KIND_CELL) else {
+            return false;
+        };
+        let obj = unsafe { &*((cell & !TAG_MASK) as *const HydroObj) };
+        match obj.data_ref() {
+            ObjDataRef::Cell(value) => value,
+            _ => return false,
+        }
+    };
+    is_unbound_sentinel(raw) || Some(raw) == crate::core::globals::registry_get("hydro.cell.empty")
+}
+
+/// Empties a closure cell (`del cell.cell_contents`).
+pub(crate) fn cell_clear(cell: i64) {
+    let marker = cell_empty_marker();
+    cell_set(cell, marker);
+}
+
 /// Whether `v` is a closure cell (`KIND_CELL`).
 ///
 /// Class creation validates a `__classcell__` namespace entry with this: CPython
@@ -12366,15 +12440,26 @@ pub(crate) fn is_cell(v: i64) -> bool {
 /// Reads the value held by `cell`. Non-cell values yield [`NONE`]; generated
 /// code only calls this for locals the frontend typed as cells.
 pub(crate) fn cell_get(cell: i64) -> i64 {
-    let Some(_graph) = lock_container(cell, KIND_CELL) else {
-        return NONE;
+    let raw = {
+        let Some(_graph) = lock_container(cell, KIND_CELL) else {
+            return NONE;
+        };
+        // SAFETY: heap tag/kind checked under the graph lock.
+        let obj = unsafe { &*((cell & !TAG_MASK) as *const HydroObj) };
+        match obj.data_ref() {
+            ObjDataRef::Cell(value) => value,
+            _ => return NONE,
+        }
     };
-    // SAFETY: heap tag/kind checked under the graph lock.
-    let obj = unsafe { &*((cell & !TAG_MASK) as *const HydroObj) };
-    match obj.data_ref() {
-        ObjDataRef::Cell(value) => value,
-        _ => NONE,
+    if is_unbound_sentinel(raw)
+        || Some(raw) == crate::core::globals::registry_get("hydro.cell.empty")
+    {
+        return crate::exc::raise_with_message(
+            crate::exc::UNBOUND_LOCAL_ERROR,
+            "cannot access local variable where it is not associated with a value",
+        );
     }
+    raw
 }
 
 /// Stores `value` into `cell` and publishes the new GC edge.
@@ -13485,7 +13570,14 @@ fn shared_function_entry(function: i64) -> Option<usize> {
     let FunctionBody::Wrapper { entry, captures } = &func.body else {
         return None;
     };
-    if captures.is_empty() {
+    if captures.is_empty()
+        && !func
+            .metadata
+            .lock()
+            .definition_qualname
+            .as_deref()
+            .is_some_and(|qualname| qualname.contains("<locals>"))
+    {
         Some(*entry)
     } else {
         None
@@ -16023,6 +16115,13 @@ extern "C" fn super_init_entry(argv: *const i64) -> i64 {
     NONE
 }
 
+/// Allocates the lazy builtin `enumerate` iterator for `(iterable, start)`.
+pub(crate) fn enumerate_new(iterable: i64, start: i64) -> i64 {
+    let class = native_class("enumerate");
+    let arguments = [class, iterable, start];
+    enumerate_new_entry(arguments.as_ptr())
+}
+
 /// `enumerate.__new__(cls, iterable, start=0)`: allocates a subclass instance
 /// carrying the secondary iterator and the next index.
 extern "C" fn enumerate_new_entry(argv: *const i64) -> i64 {
@@ -17111,6 +17210,19 @@ fn instance_truthy(v: i64, class: i64) -> bool {
                 return false;
             }
             let Some(length) = as_integer(result) else {
+                if let Some(big) = as_bigint(result) {
+                    if big.sign() == Sign::NoSign {
+                        return false;
+                    }
+                    if big.sign() == Sign::Minus {
+                        crate::exc::raise_with_message(
+                            crate::exc::VALUE_ERROR,
+                            "__len__() should return >= 0",
+                        );
+                        return false;
+                    }
+                    return true;
+                }
                 crate::exc::raise_with_message(
                     crate::exc::TYPE_ERROR,
                     &format!(
@@ -17203,8 +17315,8 @@ pub(crate) fn truthy_value(v: i64) -> i64 {
 /// `None` when the class does not supply the method or the entry cannot be
 /// called as an instance method.
 fn instance_protocol_call(v: i64, class: i64, name: &str) -> Option<i64> {
-    class_lookup(class, name)?;
-    crate::core::ops::instance_method_call(v, name, &[v])
+    let entry = class_lookup(class, name)?;
+    call_instance_slot(v, entry)
 }
 
 /// Protocol-aware truthiness of a class instance: `__bool__`, then `__len__`,
@@ -17228,9 +17340,21 @@ fn instance_truthy_value(v: i64, class: i64) -> i64 {
             return NONE;
         }
         if let Some(length) = as_integer(result) {
+            if length < 0 {
+                return crate::exc::raise_with_message(
+                    crate::exc::VALUE_ERROR,
+                    "__len__() should return >= 0",
+                );
+            }
             return bool_value(length != 0);
         }
         if let Some(length) = as_bigint(result) {
+            if length.sign() == Sign::Minus {
+                return crate::exc::raise_with_message(
+                    crate::exc::VALUE_ERROR,
+                    "__len__() should return >= 0",
+                );
+            }
             return bool_value(length.sign() != Sign::NoSign);
         }
         return crate::exc::raise_with_message(
@@ -17483,7 +17607,28 @@ fn function_value_text(function: &FunctionObj) -> String {
     };
     match builtin_type {
         Some(name) => format!("<class '{name}'>"),
-        None => format!("<function {}>", function.name),
+        None => {
+            if let FunctionBody::BoundMethod {
+                receiver,
+                method,
+                function: target,
+            } = &function.body
+            {
+                let owner_function = if *target != NONE {
+                    *target
+                } else {
+                    crate::core::methods::bound_method_function(*receiver, method).unwrap_or(NONE)
+                };
+                let name = if owner_function != NONE {
+                    function_qualname(owner_function)
+                } else {
+                    function.name.clone()
+                };
+                let receiver_text = repr_depth(*receiver);
+                return format!("<bound method {name} of {receiver_text}>");
+            }
+            format!("<function {}>", function.name)
+        }
     }
 }
 

@@ -2588,6 +2588,7 @@ fn extension_nodes_type_as_any() {
         is_async: false,
         is_generator: false,
         is_module: true,
+        class_method: false,
         line: 1,
         col: 1,
     };

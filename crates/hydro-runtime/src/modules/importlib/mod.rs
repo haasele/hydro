@@ -305,7 +305,7 @@ pub(crate) fn import_module(name_arg: i64, package_arg: i64) -> i64 {
 /// `module_from_spec` (a pure-Python package discovered on the search roots)
 /// stores the pair in its namespace mapping. A read-only parent is reported as
 /// CPython's `ImportWarning` instead of failing the import.
-fn bind_child(name: &str, module: i64) {
+pub(crate) fn bind_child(name: &str, module: i64) {
     let Some((parent, child)) = name.rsplit_once('.') else {
         return;
     };

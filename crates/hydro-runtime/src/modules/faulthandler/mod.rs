@@ -378,7 +378,8 @@ fn dump_traceback_later(args: &[i64]) -> i64 {
     // Arming a second timer cancels the previous one, as CPython does.
     cancel_later();
     let header = timeout_header(micros as u64);
-    let body = traceback_block(true);
+    let mut body = thread_header();
+    frame_lines(&mut body);
     let (cancel, canceled) = mpsc::channel::<()>();
     let wait = Duration::from_micros((micros as u64).max(1));
     let spawned = std::thread::Builder::new()

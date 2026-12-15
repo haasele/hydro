@@ -286,6 +286,19 @@ fn getpreferredencoding(args: &[i64]) -> i64 {
 }
 
 fn getencoding(_args: &[i64]) -> i64 {
+    // With `_locale` blocked (`import_fresh_module('locale', blocked=...)`),
+    // CPython's pure `locale.py` falls back to `sys.getfilesystemencoding()`;
+    // honor a live mock/patch of that sys attribute.
+    if super::module_is_blocked("_locale")
+        || crate::core::globals::attribute_override("sys", "getfilesystemencoding").is_some()
+    {
+        let filesystem =
+            crate::modules::module_get_by_name("sys", "getfilesystemencoding");
+        if exc::pending() {
+            return value::NONE;
+        }
+        return crate::builtins::call(filesystem, 0, std::ptr::null());
+    }
     // CPython's `_locale.getencoding()` is `_Py_GetLocaleEncodingObject()`:
     // `nl_langinfo(CODESET)` of the current locale, or "utf-8" when the
     // platform reports an empty codeset.
@@ -2359,16 +2372,17 @@ const LOCALE_ENCODING_ALIASES: &[(&str, &str)] = &[
 
 /// `locale_alias`: lowercase alias -> C library locale name.
 fn locale_alias() -> i64 {
-    let pairs = LOCALE_ALIASES
-        .iter()
-        .map(|(alias, name)| {
-            (
-                value::str_alloc((*alias).to_string()),
-                value::str_alloc((*name).to_string()),
-            )
-        })
-        .collect();
-    value::dict_new(pairs)
+    let dict = value::dict_new(Vec::new());
+    let roots = crate::heap::root_values(std::slice::from_ref(&dict));
+    for (alias, name) in LOCALE_ALIASES {
+        let key = value::str_alloc((*alias).to_string());
+        let item = value::str_alloc((*name).to_string());
+        let entry_roots = crate::heap::root_values(&[key, item]);
+        crate::container::dict_set(dict, key, item);
+        crate::heap::release_roots(entry_roots);
+    }
+    crate::heap::release_roots(roots);
+    dict
 }
 
 /// The `locale_alias` entry for `name`, if the alias engine knows it.

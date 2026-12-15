@@ -588,6 +588,22 @@ pub(crate) fn call(
     if method == "__new__" {
         if let Some(name) = value::builtin_type_name(obj) {
             if matches!(name, "bool" | "int" | "float" | "str" | "bytes") {
+                if let Some(&target) = args.first() {
+                    let target_name = value::builtin_type_name(target)
+                        .or_else(|| value::class_display_name(target));
+                    if name == "int" && target_name == Some("bool") {
+                        return type_error(
+                            "int.__new__(bool) is not safe, use bool.__new__()".to_string(),
+                        );
+                    }
+                    if name == "bool" && target_name.is_some() && target_name != Some("bool") {
+                        return type_error(format!(
+                            "bool.__new__({}): {} is not a subtype of bool",
+                            target_name.unwrap_or("object"),
+                            target_name.unwrap_or("object")
+                        ));
+                    }
+                }
                 let roots = crate::heap::root_values(&args);
                 let result = builtins::scalar_new_from_args(args.len(), args.as_ptr());
                 crate::heap::release_roots(roots);
@@ -616,6 +632,20 @@ pub(crate) fn call(
     if is_builtin_int_type(obj) {
         return int_class_method(obj, &method, &args, &[]);
     }
+    if is_builtin_bool_type(obj)
+        && matches!(
+            method.as_str(),
+            "from_bytes"
+                | "to_bytes"
+                | "bit_length"
+                | "bit_count"
+                | "as_integer_ratio"
+                | "__index__"
+                | "__sizeof__"
+        )
+    {
+        return int_class_method(obj, &method, &args, &[]);
+    }
     if is_builtin_bytes_type(obj) {
         return bytes_class_method(obj, &method, &args, &[]);
     }
@@ -630,6 +660,7 @@ pub(crate) fn call(
             if builtin_type_method_names(base).is_some_and(|names| names.contains(&method.as_str()))
             {
                 return match base {
+                    "int" => int_class_method(obj, &method, &args, &[]),
                     "bytes" => bytes_class_method(obj, &method, &args, &[]),
                     "bytearray" => {
                         if method == "fromhex" {
@@ -2702,6 +2733,7 @@ fn class_member_method(class: i64, method: &str, argc: usize, argv: *const i64) 
                             };
                             let roots = crate::heap::root_values(&args);
                             let result = match base {
+                                "int" | "bool" => int_class_method(class, method, &args, &[]),
                                 "bytes" => bytes_class_method(class, method, &args, &[]),
                                 "bytearray" if method == "fromhex" => {
                                     let result = bytes_class_method(class, method, &args, &[]);
@@ -3646,6 +3678,22 @@ pub(crate) fn call_kw(
         return crate::modules::argparse::method_kw(obj, &method, &mut args, &keywords);
     }
     if value::as_class(obj).is_some() {
+        // Subclasses of native scalar/bytes types inherit their classmethods
+        // (`myint.from_bytes(..., signed=...)`), which bind keywords here just
+        // like the builtin type spelling below.
+        if let Some(base) = native_class_base_name(obj) {
+            if builtin_type_method_names(base).is_some_and(|names| names.contains(&method.as_str()))
+            {
+                match base {
+                    "int" | "bool" => {
+                        return int_class_method(obj, &method, &args, &keywords.items)
+                    }
+                    "bytes" => return bytes_class_method(obj, &method, &args, &keywords.items),
+                    "float" => return float_class_method(obj, &method, &args, &keywords.items),
+                    _ => {}
+                }
+            }
+        }
         match value::class_lookup(obj, &method) {
             Some(value::ClassEntry::Method(kind, function))
                 if matches!(kind, MethodKind::Classmethod | MethodKind::Staticmethod) =>
@@ -3998,6 +4046,20 @@ pub(crate) fn call_kw(
     // `int.from_bytes` binds `byteorder` and the keyword-only `signed`;
     // `to_bytes`/`bit_length` do the same for integer receivers.
     if is_builtin_int_type(obj) {
+        return int_class_method(obj, &method, &args, &keywords.items);
+    }
+    if is_builtin_bool_type(obj)
+        && matches!(
+            method.as_str(),
+            "from_bytes"
+                | "to_bytes"
+                | "bit_length"
+                | "bit_count"
+                | "as_integer_ratio"
+                | "__index__"
+                | "__sizeof__"
+        )
+    {
         return int_class_method(obj, &method, &args, &keywords.items);
     }
     if is_builtin_bytes_type(obj) {
@@ -4425,12 +4487,19 @@ fn builtin_type_namespace_name(obj: i64) -> Option<&'static str> {
         value::FunctionBody::Native {
             module: "builtins",
             name,
-        } => match *name {
-            "object" => "object",
-            "complex" => "complex",
-            "slice" => "slice",
-            _ => return None,
-        },
+        } => {
+            if let Some(builtin) = hydro_ir::Builtin::from_name(name) {
+                if value::is_builtin_type(&builtin) {
+                    return Some(builtin.name());
+                }
+            }
+            match *name {
+                "object" => "object",
+                "complex" => "complex",
+                "slice" => "slice",
+                _ => return None,
+            }
+        }
         _ => return None,
     })
 }
@@ -5439,8 +5508,19 @@ fn default_reduce(obj: i64, protocol: i64) -> i64 {
         } else {
             reconstructor
         };
-        let roots = crate::heap::root_values(&[reconstructor, class, state]);
-        let args = value::tuple_new(vec![class, value::object_class(), NONE]);
+        let (base, contents) = if value::as_list(obj).is_some() {
+            let items = value::as_list(obj).unwrap_or_default().to_vec();
+            let contents = value::list_new(items);
+            (value::native_class("list"), contents)
+        } else if let Some(pairs) = value::mapping_pairs(obj) {
+            let pairs = pairs.to_vec();
+            let contents = value::dict_new(pairs);
+            (value::native_class("dict"), contents)
+        } else {
+            (value::object_class(), NONE)
+        };
+        let roots = crate::heap::root_values(&[reconstructor, class, state, base, contents]);
+        let args = value::tuple_new(vec![class, base, contents]);
         let result = value::tuple_new(vec![reconstructor, args, state]);
         crate::heap::release_roots(roots);
         return result;
@@ -6315,6 +6395,9 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     // Closure cells expose `cell_contents`; an empty cell raises ValueError.
     if value::is_cell(obj) {
         if attr == "cell_contents" {
+            if value::cell_is_empty(obj) {
+                return exc::raise_with_message(VALUE_ERROR, "Cell is empty");
+            }
             let contents = value::cell_get(obj);
             if contents == NONE {
                 return exc::raise_with_message(VALUE_ERROR, "Cell is empty");
@@ -6999,7 +7082,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         if matches!(
             attr,
             "acquire" | "release" | "locked" | "__enter__" | "__exit__" | "_at_fork_reinit"
-        ) || (attr == "_is_owned" && lock.is_reentrant())
+        ) || ((attr == "_is_owned" || attr == "_recursion_count") && lock.is_reentrant())
         {
             return value::bound_method_new(obj, attr.to_string());
         }
@@ -7136,7 +7219,17 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         // `collections` dispatcher, so `d.keys()` works from compiled code.
         if matches!(
             attr,
-            "get" | "keys" | "values" | "items" | "pop" | "update" | "clear" | "copy"
+            "get"
+                | "keys"
+                | "values"
+                | "items"
+                | "pop"
+                | "update"
+                | "clear"
+                | "copy"
+                | "__reduce__"
+                | "__reduce_ex__"
+                | "__ior__"
         ) {
             return value::bound_method_new(obj, attr.to_string());
         }
@@ -7887,7 +7980,8 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             "stop" => return value::bigint_new(bounds.stop()),
             "step" => return value::bigint_new(bounds.step()),
             "__class__" => return value::type_class(obj),
-            "count" | "index" | "__contains__" | "__getitem__" | "__iter__" | "__len__" => {
+            "count" | "index" | "__contains__" | "__getitem__" | "__iter__" | "__len__"
+            | "__reduce__" | "__reduce_ex__" => {
                 return value::bound_method_new(obj, attr.to_string())
             }
             _ => return attribute_error(obj, attr),
@@ -8834,7 +8928,7 @@ fn delete_attr_named(obj: i64, attr: &str) -> i64 {
     }
     if value::is_cell(obj) {
         if attr == "cell_contents" {
-            value::cell_set(obj, NONE);
+            value::cell_clear(obj);
             return NONE;
         }
         return attribute_error(obj, attr);
@@ -9038,7 +9132,8 @@ fn std_stream_attr(obj: i64, attr: &str) -> i64 {
         return attribute_error(obj, attr);
     };
     match attr {
-        "write" | "flush" | "isatty" | "fileno" | "readline" | "read" | "reconfigure" => {
+        "write" | "flush" | "isatty" | "fileno" | "readline" | "read" | "reconfigure"
+        | "close" => {
             value::bound_method_new(obj, attr.to_string())
         }
         "encoding" => value::str_alloc("utf-8".to_string()),
@@ -9224,9 +9319,14 @@ fn process_attr(obj: i64, attr: &str) -> i64 {
         // A dynamically typed receiver reads `p.start`/`p.join`/... through
         // the attribute getter, so the method surface must be bound here; the
         // bodies live in `process_method`.
-        "start" | "join" | "terminate" | "is_alive" | "exitcode" => {
+        "start" | "join" | "terminate" | "is_alive" => {
             value::bound_method_new(obj, attr.to_string())
         }
+        // `multiprocessing.Process.exitcode` is a property in CPython.
+        "exitcode" => match crate::process::process_exitcode(process) {
+            Some(code) => ops::int_result(code),
+            None => NONE,
+        },
         "name" => {
             let name = process.name.clone();
             value::str_alloc(name)
@@ -9577,6 +9677,16 @@ fn is_builtin_int_type(obj: i64) -> bool {
     matches!(
         &function.body,
         value::FunctionBody::Builtin(hydro_ir::Builtin::Int)
+    )
+}
+
+fn is_builtin_bool_type(obj: i64) -> bool {
+    let Some(function) = value::as_function(obj) else {
+        return false;
+    };
+    matches!(
+        &function.body,
+        value::FunctionBody::Builtin(hydro_ir::Builtin::Bool)
     )
 }
 
@@ -10071,6 +10181,33 @@ fn buffer_bytes(object: i64) -> Result<Vec<u8>, i64> {
             "cannot convert 'str' object to bytes".to_string(),
         ));
     }
+    // CPython's bytes-like conversion prefers a user `__bytes__` method over
+    // the iterable path (`int.from_bytes(ValidBytes())`).
+    let method = getattr(object, b"__bytes__".as_ptr(), 9);
+    if exc::pending() {
+        if exc::pending_tag() == ATTRIBUTE_ERROR as i64 {
+            exc::clear();
+        } else {
+            return Err(NONE);
+        }
+    } else if method != NONE {
+        let produced = crate::builtins::call(method, 0, std::ptr::null());
+        if exc::pending() {
+            return Err(NONE);
+        }
+        if let Some(bytes) = value::as_bytes(produced) {
+            return Ok(bytes.to_vec());
+        }
+        if let Some(view) = value::as_memoryview(produced) {
+            return value::memoryview_bytes(view)
+                .map(|bytes| bytes.to_vec())
+                .map_err(|message| exc::raise_with_message(VALUE_ERROR, message));
+        }
+        return Err(type_error(format!(
+            "__bytes__ returned non-bytes (type {})",
+            value::type_name(produced)
+        )));
+    }
     let iterator = crate::iter::iter_new(object);
     if exc::pending() {
         // Replace the iterator protocol's diagnostic with the constructor's
@@ -10344,7 +10481,22 @@ pub(crate) fn int_sizeof(value_arg: i64) -> Option<i64> {
 /// the first positional argument supplies the receiver.
 fn int_class_method(obj: i64, method: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     match method {
-        "from_bytes" => int_from_bytes(args, keywords),
+        "from_bytes" => {
+            let result = int_from_bytes(args, keywords);
+            if exc::pending() {
+                return result;
+            }
+            if is_builtin_bool_type(obj) {
+                return value::bool_value(value::truthy(result));
+            }
+            if value::as_class(obj).is_some() && value::native_scalar_base(obj).is_some() {
+                // Construct the subclass through the normal class call so a
+                // user `__new__`/`__init__` override runs (`myint.from_bytes`).
+                let argument = result;
+                return crate::builtins::call(obj, 1, &argument as *const i64);
+            }
+            result
+        }
         "to_bytes" | "bit_length" | "bit_count" | "as_integer_ratio" | "__index__"
         | "__sizeof__" => {
             let Some((receiver, rest)) = args.split_first() else {
@@ -15312,6 +15464,22 @@ fn range_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             }
             value::iter_new(obj)
         }
+        // CPython's `range.__reduce__` reconstructs the range from its exact
+        // start/stop/step bounds, which is what pickle/copy use.
+        "__reduce__" | "__reduce_ex__" => {
+            let max = if method == "__reduce_ex__" { 1 } else { 0 };
+            if let Some(err) = check_arity("range", method, args.len(), 0, max) {
+                return err;
+            }
+            let start = value::bigint_new(bounds.start());
+            let stop = value::bigint_new(bounds.stop());
+            let step = value::bigint_new(bounds.step());
+            let roots = crate::heap::root_values(&[start, stop, step]);
+            let args_tuple = value::tuple_new(vec![start, stop, step]);
+            let result = value::tuple_new(vec![value::type_class(obj), args_tuple]);
+            crate::heap::release_roots(roots);
+            result
+        }
         "count" => {
             if let Some(err) = check_arity("range", method, args.len(), 1, 1) {
                 return err;
@@ -16942,6 +17110,19 @@ fn lock_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             lock.at_fork_reinit();
             NONE
         }
+        // `RLock._recursion_count()`: the holder's reentrancy depth, or 0.
+        // CPython's pure-Python `_RLock` exposes this to
+        // `multiprocessing.resource_tracker`; the native lock provides it
+        // directly.
+        "_recursion_count" => {
+            if !lock.is_reentrant() {
+                return attribute_error(obj, method);
+            }
+            if let Some(err) = check_arity("lock", method, args.len(), 0, 0) {
+                return err;
+            }
+            value::encode_int(lock.recursion_count() as i64).unwrap_or(NONE)
+        }
         // `RLock._is_owned()`: whether the calling thread holds the lock.
         // A non-blocking acquire from the owner only raises the recursion
         // depth, so it is undone immediately; from another thread it fails.
@@ -17567,6 +17748,18 @@ fn std_stream_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 Ok(()) => NONE,
                 Err(error) => exc::raise_with_message(OS_ERROR, &format!("flush: {error}")),
             }
+        }
+        // Standard streams share the process descriptors; closing one flushes
+        // buffered output and succeeds like CPython's `TextIOWrapper.close`
+        // (`multiprocessing.util._close_stdin` replaces stdin afterwards).
+        "close" => {
+            if let Some(err) = check_arity(stream.name(), method, args.len(), 0, 0) {
+                return err;
+            }
+            if stream.fd() != 0 {
+                let _ = flush_std_stream(stream.fd());
+            }
+            NONE
         }
         "isatty" => {
             if let Some(err) = check_arity(stream.name(), method, args.len(), 0, 0) {

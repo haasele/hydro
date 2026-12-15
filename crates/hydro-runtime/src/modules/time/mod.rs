@@ -92,7 +92,7 @@ fn time_struct_time_class() -> i64 {
 
 /// Allocates a `struct_time` from the nine mandatory items plus the optional
 /// zone name and UTC offset.
-fn struct_time_new(items: &[i64], zone: i64, gmtoff: i64) -> i64 {
+pub(crate) fn struct_time_new(items: &[i64], zone: i64, gmtoff: i64) -> i64 {
     let class = time_struct_time_class();
     let instance = value::instance_new(class);
     let roots = heap::root_values(&[instance]);
@@ -110,6 +110,10 @@ fn struct_time_new(items: &[i64], zone: i64, gmtoff: i64) -> i64 {
 /// The fields are read from the attribute table instead of comparing against
 /// the cached class: a concurrent module-registry reset may republish the
 /// class object, and identity must not decide whether a value is a struct_time.
+pub(crate) fn is_struct_time(instance: i64) -> bool {
+    struct_time_fields(instance).is_some()
+}
+
 fn struct_time_fields(instance: i64) -> Option<[i64; 9]> {
     value::as_instance(instance)?;
     let mut fields = [NONE; 9];
@@ -610,6 +614,100 @@ fn time_mktime(args: &[i64]) -> i64 {
 
 /// Converts a filled `libc::tm` into a `struct_time` instance.
 #[cfg(unix)]
+/// Wall-clock fields and zone data for a Unix timestamp in the process's
+/// current local timezone.
+pub(crate) struct LocalTime {
+    pub(crate) year: i64,
+    pub(crate) month: u32,
+    pub(crate) day: u32,
+    pub(crate) hour: u32,
+    pub(crate) minute: u32,
+    pub(crate) second: u32,
+    pub(crate) gmtoff: i64,
+    pub(crate) zone: String,
+}
+
+#[cfg(unix)]
+pub(crate) fn local_time_at(seconds: i64) -> Option<LocalTime> {
+    let _guard = TZ_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // SAFETY: `tzset` has no preconditions; the lock serialises the database.
+    unsafe { c_tzset() };
+    let stamp = seconds as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&stamp, &mut tm) }.is_null() {
+        return None;
+    }
+    let zone = if tm.tm_zone.is_null() {
+        String::new()
+    } else {
+        // SAFETY: a non-null `tm_zone` points at a NUL-terminated string owned
+        // by the timezone database until the next `tzset`.
+        unsafe { CStr::from_ptr(tm.tm_zone) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    Some(LocalTime {
+        year: i64::from(tm.tm_year) + 1900,
+        month: (tm.tm_mon + 1).clamp(1, 12) as u32,
+        day: tm.tm_mday.clamp(1, 31) as u32,
+        hour: tm.tm_hour.clamp(0, 23) as u32,
+        minute: tm.tm_min.clamp(0, 59) as u32,
+        second: tm.tm_sec.clamp(0, 60) as u32,
+        gmtoff: tm.tm_gmtoff as i64,
+        zone,
+    })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn local_time_at(_seconds: i64) -> Option<LocalTime> {
+    None
+}
+
+/// Converts a local wall-clock date/time into Unix seconds using `mktime`.
+#[cfg(unix)]
+pub(crate) fn local_timestamp_at(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<i64> {
+    let _guard = TZ_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // SAFETY: `tzset` has no preconditions; the lock serialises the database.
+    unsafe { c_tzset() };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = (year - 1900) as libc::c_int;
+    tm.tm_mon = (month as libc::c_int) - 1;
+    tm.tm_mday = day as libc::c_int;
+    tm.tm_hour = hour as libc::c_int;
+    tm.tm_min = minute as libc::c_int;
+    tm.tm_sec = second as libc::c_int;
+    tm.tm_isdst = -1;
+    let stamp = unsafe { libc::mktime(&mut tm) };
+    if stamp == -1 {
+        None
+    } else {
+        Some(stamp as i64)
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn local_timestamp_at(
+    _year: i64,
+    _month: u32,
+    _day: u32,
+    _hour: u32,
+    _minute: u32,
+    _second: u32,
+) -> Option<i64> {
+    None
+}
+
 fn struct_time_from_tm(tm: &libc::tm) -> i64 {
     let items = [
         encode_int(i64::from(tm.tm_year) + 1900),
@@ -930,6 +1028,60 @@ fn time_tzname() -> i64 {
             value::str_alloc(String::new()),
         ])
     }
+}
+
+/// `time.timezone`/`time.altzone`: standard and DST offsets in seconds west of
+/// UTC, computed from the C timezone database for the current `TZ`.
+#[cfg(unix)]
+fn time_zone_offsets() -> (i64, i64) {
+    let _guard = TZ_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // SAFETY: `tzset` has no preconditions; the lock serialises reads.
+    unsafe { c_tzset() };
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut now_tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&now, &mut now_tm) }.is_null() {
+        return (0, 0);
+    }
+    let year = now_tm.tm_year;
+    let sample = |month: libc::c_int| -> Option<(i64, bool)> {
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        tm.tm_year = year;
+        tm.tm_mon = month;
+        tm.tm_mday = 1;
+        tm.tm_hour = 12;
+        tm.tm_isdst = -1;
+        let stamp = unsafe { libc::mktime(&mut tm) };
+        if stamp == -1 {
+            return None;
+        }
+        let mut local: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&stamp, &mut local) }.is_null() {
+            return None;
+        }
+        Some((local.tm_gmtoff as i64, local.tm_isdst > 0))
+    };
+    let jan = sample(0);
+    let jul = sample(6);
+    let standard = match (jan, jul) {
+        (Some((offset, false)), _) => offset,
+        (_, Some((offset, false))) => offset,
+        (Some((offset, _)), _) => offset,
+        (_, Some((offset, _))) => offset,
+        _ => 0,
+    };
+    let daylight = match (jan, jul) {
+        (Some((offset, true)), _) => offset,
+        (_, Some((offset, true))) => offset,
+        _ => standard,
+    };
+    (-standard, -daylight)
+}
+
+#[cfg(not(unix))]
+fn time_zone_offsets() -> (i64, i64) {
+    (0, 0)
 }
 
 /// `time.daylight`: non-zero when the local timezone observes DST.
@@ -1772,7 +1924,8 @@ fn time_constant(name: &str) -> Option<i64> {
         "tzname" => time_tzname(),
         "daylight" => encode_int(time_daylight()),
         "_STRUCT_TM_ITEMS" => time_struct_tm_items(),
-        "timezone" | "altzone" => encode_int(0),
+        "timezone" => encode_int(time_zone_offsets().0),
+        "altzone" => encode_int(time_zone_offsets().1),
         "CLOCK_REALTIME" => encode_int(libc::CLOCK_REALTIME as i64),
         "CLOCK_MONOTONIC" => encode_int(libc::CLOCK_MONOTONIC as i64),
         "CLOCK_PROCESS_CPUTIME_ID" => encode_int(libc::CLOCK_PROCESS_CPUTIME_ID as i64),

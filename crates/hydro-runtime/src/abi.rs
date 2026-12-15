@@ -2642,6 +2642,17 @@ pub extern "C" fn hydro_runtime_init() {
     // A fresh program run starts with no module globals (the unittest class
     // registry is cleared by `heap::reset`).
     crate::core::globals::reset();
+    // A JIT program's `__main__` module carries its source path as `__file__`,
+    // like CPython's script entry. `multiprocessing`'s spawn preparation uses
+    // it to re-import the main module in the child.
+    if let Some(source) = crate::concurrency::process::jit_source() {
+        let path = value::str_alloc(source.to_string_lossy().into_owned());
+        crate::core::globals::set("__main__", "__file__", path);
+    }
+    // A script entry has no module spec/payload package, like CPython's
+    // `__main__.__spec__ = None`; multiprocessing's spawn preparation tests it
+    // to decide whether to re-import the main module by path.
+    crate::core::globals::set("__main__", "__spec__", value::NONE);
     // Initializer registrations belong to the previous compilation unit;
     // after a JIT module is dropped their code pointers are stale.
     // `hydro_main` registers this program's module bodies right after this

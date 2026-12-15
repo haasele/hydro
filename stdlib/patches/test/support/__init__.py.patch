@@ -8,7 +8,59 @@
  import _opcode
  import os
  import re
-@@ -426,6 +425,7 @@
+@@ -115,8 +114,34 @@
+ # that contains Python's regression test suite
+ TEST_SUPPORT_DIR = os.path.dirname(os.path.abspath(__file__))
+ TEST_HOME_DIR = os.path.dirname(TEST_SUPPORT_DIR)
++if not os.path.isdir(os.path.join(TEST_HOME_DIR, 'translationdata')):
++    # Hydro: test.support lives in the vendored stdlib, while the official
++    # harness exposes the pinned source test data on sys.path.
++    for _candidate in sys.path:
++        if not _candidate:
++            continue
++        _test_dir = os.path.join(_candidate, 'test')
++        if os.path.isdir(os.path.join(_test_dir, 'translationdata')):
++            TEST_HOME_DIR = _test_dir
++            break
++    del _candidate
+ STDLIB_DIR = os.path.dirname(TEST_HOME_DIR)
+ REPO_ROOT = os.path.dirname(STDLIB_DIR)
++if not os.path.isdir(os.path.join(REPO_ROOT, 'Tools')):
++    # Hydro: the vendored stdlib root has no CPython Tools/ tree; the official
++    # test harness exposes the pinned source Tools/ next to a sys.path root, so
++    # locate that root for source-tool tests (i18n_helper/pygettext).
++    for _candidate in sys.path:
++        if not _candidate:
++            continue
++        if (os.path.basename(_candidate.rstrip(os.sep)) == 'Lib'
++                and os.path.isdir(os.path.join(os.path.dirname(_candidate.rstrip(os.sep)), 'Tools'))):
++            REPO_ROOT = os.path.dirname(_candidate.rstrip(os.sep))
++            break
++        if os.path.isdir(os.path.join(_candidate, 'Tools')):
++            REPO_ROOT = _candidate
++            break
++    del _candidate
+ 
+ 
+ class Error(Exception):
+@@ -171,6 +196,16 @@
+     if pattern is None:
+         pattern = "test*"
+     top_dir = STDLIB_DIR
++    # Hydro: the official harness resolves `test.test_<x>` package tests from
++    # a temporary helper root while `test.support` itself stays in the vendored
++    # tree, so `pkg_dir` need not live under `STDLIB_DIR`. Discovery names
++    # modules relative to `top_level_dir`; when the package sits elsewhere,
++    # derive the import root from the package's own path instead of producing
++    # an empty suite.
++    package_dir = os.path.abspath(pkg_dir)
++    stdlib_dir = os.path.abspath(top_dir)
++    if package_dir != stdlib_dir and not package_dir.startswith(stdlib_dir + os.sep):
++        top_dir = os.path.dirname(os.path.dirname(package_dir))
+     package_tests = loader.discover(start_dir=pkg_dir,
+                                     top_level_dir=top_dir,
+                                     pattern=pattern)
+@@ -426,6 +461,7 @@
  def skip_if_buildbot(reason=None):
      """Decorator raising SkipTest if running on a buildbot."""
      import getpass
@@ -16,7 +68,7 @@
      if not reason:
          reason = 'not suitable for buildbots'
      try:
-@@ -520,8 +520,18 @@
+@@ -520,8 +556,18 @@
  SOCK_MAX_SIZE = 16 * 1024 * 1024 + 1
  
  # decorator for skipping tests on non-IEEE 754 platforms
@@ -36,7 +88,7 @@
      "test requires IEEE 754 doubles")
  
  def requires_zlib(reason='requires zlib'):
-@@ -1402,7 +1412,13 @@
+@@ -1402,7 +1448,13 @@
                          not sysconfig.get_config_var('WITH_DOC_STRINGS'))
  
  HAVE_PY_DOCSTRINGS = _check_docstrings.__doc__ is not None
@@ -51,29 +103,12 @@
  
  requires_docstrings = unittest.skipUnless(HAVE_DOCSTRINGS,
                                            "test requires docstrings")
-@@ -171,6 +171,16 @@
-     if pattern is None:
-         pattern = "test*"
-     top_dir = STDLIB_DIR
-+    # Hydro: the official harness resolves `test.test_<x>` package tests from
-+    # a temporary helper root while `test.support` itself stays in the vendored
-+    # tree, so `pkg_dir` need not live under `STDLIB_DIR`. Discovery names
-+    # modules relative to `top_level_dir`; when the package sits elsewhere,
-+    # derive the import root from the package's own path instead of producing
-+    # an empty suite.
-+    package_dir = os.path.abspath(pkg_dir)
-+    stdlib_dir = os.path.abspath(top_dir)
-+    if package_dir != stdlib_dir and not package_dir.startswith(stdlib_dir + os.sep):
-+        top_dir = os.path.dirname(os.path.dirname(package_dir))
-     package_tests = loader.discover(start_dir=pkg_dir,
-                                     top_level_dir=top_dir,
-                                     pattern=pattern)
-@@ -3043,15 +3059,24 @@
+@@ -3043,15 +3095,24 @@
  @contextlib.contextmanager
  def force_color(color: bool):
      import _colorize
 -    from .os_helper import EnvironmentVarGuard
- 
+-
 -    with (
 -        swap_attr(_colorize, "can_colorize", lambda *, file=None: color),
 -        EnvironmentVarGuard() as env,
@@ -81,6 +116,7 @@
 -        env.unset("FORCE_COLOR", "NO_COLOR", "PYTHON_COLORS")
 -        env.set("FORCE_COLOR" if color else "NO_COLOR", "1")
 -        yield
++
 +    with swap_attr(_colorize, "can_colorize", lambda *, file=None: color):
 +        # Hydro: `EnvironmentVarGuard` lives in `os_helper`, which this module
 +        # imports lazily.  Keep the same save/restore contract inline so

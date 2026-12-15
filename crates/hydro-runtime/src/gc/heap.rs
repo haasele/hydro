@@ -5135,6 +5135,11 @@ unsafe fn trace(addr: usize) {
                     for &value in &state.data.arg_values {
                         mark_value(value);
                     }
+                    // Keyword-backed payload (ExceptionGroup's `$exceptions`
+                    // tuple, `AttributeError.name`, ...) is also a GC edge.
+                    for &(_, value) in &state.data.keywords {
+                        mark_value(value);
+                    }
                     for &(_, value) in attrs.iter() {
                         mark_value(value);
                     }
