@@ -5466,7 +5466,9 @@ pub(crate) enum ObjData {
     /// Immutable byte string; holds no Hydro values.
     Bytes(Vec<u8>),
     /// `random.Random` generator; holds no Hydro values.
-    Random(RandomState),
+    /// Boxed so the mt19937 state (2.5 KB) does not inflate every `ObjData`
+    /// that is moved through allocation.
+    Random(Box<RandomState>),
     /// `pathlib.Path`; a plain path string, so no Hydro children.
     Path(PathState),
     /// `argparse.ArgumentParser`; traces its option definitions.
@@ -6258,6 +6260,10 @@ pub(crate) unsafe fn write_payload(kind: u32, data: ObjData, dst: *mut u8) {
                         unsafe { ptr::write($dst as *mut $ty, value) };
                     }
                 )*
+                ObjData::Random(state) => {
+                    assert_eq!(kind, KIND_RANDOM, "object kind {kind} is not a random generator");
+                    unsafe { ptr::write($dst as *mut RandomState, *state) };
+                }
                 ObjData::Range { start, stop, step } => {
                     assert_eq!(kind, KIND_RANGE, "object kind {kind} is not a range");
                     unsafe {
@@ -6326,7 +6332,6 @@ pub(crate) unsafe fn write_payload(kind: u32, data: ObjData, dst: *mut u8) {
         KIND_CSVREADER, CsvReader, CsvReaderState,
         KIND_CSVWRITER, CsvWriter, CsvWriterState,
         KIND_BYTES, Bytes, Vec<u8>,
-        KIND_RANDOM, Random, RandomState,
         KIND_PATH, Path, PathState,
         KIND_ARG_PARSER, ArgParser, crate::modules::argparse::ArgParserState,
         KIND_NAMESPACE, Namespace, NamespaceState,
@@ -9410,6 +9415,11 @@ pub(crate) fn interpolation_alloc(
 /// losslessly; genuinely malformed bytes are replaced defensively, since the
 /// ABI contract is UTF-8.
 pub(crate) fn str_from_bytes(bytes: &[u8]) -> i64 {
+    // Valid UTF-8 never contains the surrogate sequences WTF-8 adds, so it is
+    // copied unchanged (the common case, and far cheaper than the char loop).
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return str_alloc(text.to_owned());
+    }
     match wtf8_text(bytes) {
         Some(text) => str_alloc(text),
         // Defensive fallback for genuinely malformed bytes (the ABI contract
@@ -10357,12 +10367,12 @@ pub(crate) fn random_new(seed: Option<u64>) -> i64 {
         Some(seed) => RandomState::seeded(seed),
         None => RandomState::from_entropy(),
     };
-    alloc(KIND_RANDOM, ObjData::Random(state))
+    alloc(KIND_RANDOM, ObjData::Random(Box::new(state)))
 }
 
 /// Allocates a `random.SystemRandom` object (OS entropy, seed ignored).
 pub(crate) fn random_new_os() -> i64 {
-    alloc(KIND_RANDOM, ObjData::Random(RandomState::os_backed()))
+    alloc(KIND_RANDOM, ObjData::Random(Box::new(RandomState::os_backed())))
 }
 
 /// Allocates a `pathlib.Path` from an owned path string.
