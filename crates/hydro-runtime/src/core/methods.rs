@@ -16351,7 +16351,10 @@ fn set_intersect_into(target: i64, operands: &[i64]) -> Option<i64> {
         };
         let other_items = value::as_set(other).unwrap_or_default().to_vec();
         if let Some(mut items) = value::set_items_mut(target) {
-            items.retain(|item| container::set_contains(&other_items, *item));
+            let probe = container::SetProbe::new(&other_items);
+            items.retain(|item| probe.contains(*item));
+            drop(items);
+            value::set_reindex(target);
         }
     }
     None
@@ -16367,7 +16370,10 @@ fn set_difference_into(target: i64, operands: &[i64]) -> Option<i64> {
         };
         let other_items = value::as_set(other).unwrap_or_default().to_vec();
         if let Some(mut items) = value::set_items_mut(target) {
-            items.retain(|item| !container::set_contains(&other_items, *item));
+            let probe = container::SetProbe::new(&other_items);
+            items.retain(|item| !probe.contains(*item));
+            drop(items);
+            value::set_reindex(target);
         }
     }
     None
@@ -16381,16 +16387,15 @@ fn set_symmetric_difference_into(target: i64, operand: i64) -> Option<i64> {
         Err(err) => return Some(err),
     };
     let other_items = value::as_set(other).unwrap_or_default().to_vec();
-    if let Some(mut items) = value::set_items_mut(target) {
-        for &item in &other_items {
-            match container::set_find(items.as_slice(), item) {
-                Some(index) => {
-                    items.remove(index);
+    for &item in &other_items {
+        match container::set_find_value(target, item) {
+            Some(index) => {
+                if let Some(mut data) = value::set_data_mut(target) {
+                    data.remove(index);
                 }
-                None => {
-                    items.push(item);
-                    crate::heap::write_barrier_edge(target, item);
-                }
+            }
+            None => {
+                container::insert_set_item(target, item);
             }
         }
     }
@@ -16405,14 +16410,14 @@ fn set_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("set", method, args.len(), 0, 1) {
                 return err;
             }
-            let Some(mut items) = value::set_items_mut(obj) else {
+            let Some(mut data) = value::set_data_mut(obj) else {
                 return type_error(format!(
                     "descriptor '__init__' requires a 'set' object but received a '{}'",
                     value::type_name(obj)
                 ));
             };
-            items.clear();
-            drop(items);
+            data.clear();
+            drop(data);
             match args.first().copied() {
                 Some(source) => set_method(obj, "update", &[source]),
                 None => NONE,
@@ -16473,8 +16478,8 @@ fn set_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("set", method, args.len(), 0, 0) {
                 return err;
             }
-            if let Some(mut items) = value::set_items_mut(obj) {
-                items.clear();
+            if let Some(mut data) = value::set_data_mut(obj) {
+                data.clear();
             }
             NONE
         }
@@ -16482,13 +16487,13 @@ fn set_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("set", method, args.len(), 0, 0) {
                 return err;
             }
-            let Some(mut items) = value::set_items_mut(obj) else {
+            let Some(mut data) = value::set_data_mut(obj) else {
                 return attribute_error(obj, method);
             };
-            match items.pop() {
+            match data.pop_last() {
                 Some(item) => item,
                 None => {
-                    drop(items);
+                    drop(data);
                     exc::raise_with_message(KEY_ERROR, "pop from an empty set")
                 }
             }
@@ -16588,6 +16593,7 @@ fn set_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             // The receiver is copied because the operand may be a generator
             // that mutates it; its elements stay reachable through `obj`.
             let receiver = receiver.to_vec();
+            let receiver_probe = container::SetProbe::new(&receiver);
             let mut disjoint = true;
             // Hashability is checked per element and the scan stops at the
             // first shared element, so later operands are never examined.
@@ -16595,7 +16601,7 @@ fn set_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 if let Some(err) = check_set_hashable(item) {
                     return Err(err);
                 }
-                if container::set_contains(&receiver, item) {
+                if receiver_probe.contains(item) {
                     disjoint = false;
                     return Ok(false);
                 }

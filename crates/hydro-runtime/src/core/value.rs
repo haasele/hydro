@@ -4337,12 +4337,17 @@ pub(crate) struct Attributes {
     entries: Mutex<Vec<(String, i64)>>,
     /// Name → position in `entries`. Only inspected while the entries lock is
     /// held; `index_valid` records whether it reflects the current vector.
-    index: Mutex<HashMap<String, usize>>,
+    index: Mutex<NameMap<usize>>,
     index_valid: AtomicBool,
     /// Set once any entry has ever been inserted. Only ever flips false→true,
     /// so `get` can skip both table locks when the table is still empty. A
     /// stale `true` merely takes the ordinary locked path.
     has_entries: AtomicBool,
+    /// Set once any reserved (NUL-prefixed) entry was stored. Payload probes
+    /// (`as_list`, `as_str`, `scalar_payload`, ...) read reserved names on every
+    /// attribute access; a table that never held one answers them with a single
+    /// atomic load instead of locking and hashing.
+    has_reserved: AtomicBool,
     /// Live instance mapping (`0` when `__dict__` was never materialised).
     live: AtomicI64,
 }
@@ -4356,13 +4361,45 @@ const SMALL_ATTR_SCAN: usize = 8;
 /// mapping itself, and `dir` deduplicates the `__dict__` name it already adds.
 const LIVE_DICT_KEY: &str = "__dict__";
 
+/// Fast non-cryptographic hasher for short identifier keys (attribute, method
+/// and class-member names). `std`'s SipHash dominated attribute lookups.
+#[derive(Default)]
+pub(crate) struct NameHasher(u64);
+
+impl std::hash::Hasher for NameHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut hash = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]));
+            hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+        let mut tail = 0u64;
+        for (shift, &byte) in chunks.remainder().iter().enumerate() {
+            tail |= u64::from(byte) << (shift * 8);
+        }
+        self.0 = (hash.rotate_left(5) ^ tail).wrapping_mul(K);
+    }
+}
+
+/// `String`-keyed map using [`NameHasher`].
+pub(crate) type NameMap<V> = HashMap<String, V, std::hash::BuildHasherDefault<NameHasher>>;
+
 impl Attributes {
     fn new() -> Attributes {
         Attributes {
             entries: Mutex::new(Vec::new()),
-            index: Mutex::new(HashMap::new()),
+            index: Mutex::new(NameMap::default()),
             index_valid: AtomicBool::new(true),
             has_entries: AtomicBool::new(false),
+            has_reserved: AtomicBool::new(false),
             live: AtomicI64::new(0),
         }
     }
@@ -4376,7 +4413,7 @@ impl Attributes {
     }
 
     /// Locks the name index.
-    fn lock_index(&self) -> MutexGuard<'_, HashMap<String, usize>> {
+    fn lock_index(&self) -> MutexGuard<'_, NameMap<usize>> {
         self.index
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -4385,7 +4422,7 @@ impl Attributes {
     /// Returns the name index for `entries`, rebuilding it when a mutation
     /// invalidated it. The caller must hold the entries lock; the lock order
     /// is always entries first, then index.
-    fn ensure_index(&self, entries: &[(String, i64)]) -> MutexGuard<'_, HashMap<String, usize>> {
+    fn ensure_index(&self, entries: &[(String, i64)]) -> MutexGuard<'_, NameMap<usize>> {
         let mut index = self.lock_index();
         if !self.index_valid.load(std::sync::atomic::Ordering::Acquire) {
             index.clear();
@@ -4445,6 +4482,9 @@ impl Attributes {
             return None;
         }
         let reserved = name.starts_with('\u{0}');
+        if reserved && !self.has_reserved.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         if !reserved {
             if let Some(mapping) = self.live_dict() {
                 return Attributes::live_lookup(mapping, name);
@@ -4478,6 +4518,10 @@ impl Attributes {
 
     /// Stores `name` in a locked table, keeping the first insertion position.
     fn set_entry(&self, entries: &mut Vec<(String, i64)>, owner: i64, name: String, value: i64) {
+        if name.starts_with('\u{0}') {
+            self.has_reserved
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         self.has_entries
             .store(true, std::sync::atomic::Ordering::Release);
         let mut index = self.ensure_index(entries.as_slice());
@@ -4751,7 +4795,7 @@ pub(crate) struct ClassState {
     pub(crate) metaclass: i64,
     pub(crate) methods: Vec<(String, i64, MethodKind)>,
     /// Method name → position in `methods`; filled once at construction.
-    pub(crate) method_positions: HashMap<String, usize>,
+    pub(crate) method_positions: NameMap<usize>,
     pub(crate) attrs: Vec<(String, i64)>,
     /// The frozen body namespace in publication order (attribute names in
     /// the order the class statement evaluated them, followed by method names
@@ -4759,7 +4803,7 @@ pub(crate) struct ClassState {
     /// `Cls.__dict__` iterate this one list, so their orders never diverge.
     pub(crate) definition_order: Vec<String>,
     /// Attribute name → position in `attrs`; filled once at construction.
-    pub(crate) attr_positions: HashMap<String, usize>,
+    pub(crate) attr_positions: NameMap<usize>,
     /// Attributes assigned through `Cls.name = value` after creation.
     pub(crate) overlay: Attributes,
     /// Names removed through `del Cls.name` after creation.
@@ -7711,6 +7755,7 @@ pub(crate) fn instance_class_name(v: i64) -> Option<&'static str> {
 /// A class body cannot define the same name twice (the frontend diagnoses
 /// it), but a subclass attribute may shadow a base-class method, so attribute
 /// and method lookups share one namespace walk.
+#[derive(Clone, Copy)]
 pub(crate) enum ClassEntry {
     /// Frozen class attribute value (including a runtime class assignment).
     Attr(i64),
@@ -7794,7 +7839,76 @@ fn object_protocol_slot(name: &str) -> Option<ClassEntry> {
 ///
 /// The linearization is computed at class creation; the iteration cap below is
 /// defensive against a malformed heap object.
+/// Version of every class namespace. Bumped whenever a class namespace can
+/// change after creation (runtime attribute assignment/deletion, metaclass
+/// reassignment, dataclass method installation, class construction) and after
+/// each collection, because a freed class may be reallocated at the same
+/// address. A cached lookup is only valid for the epoch it was filled in.
+static CLASS_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Invalidates every cached class-attribute lookup.
+pub(crate) fn bump_class_epoch() {
+    CLASS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+const LOOKUP_CACHE_SLOTS: usize = 4096;
+
+struct LookupSlot {
+    epoch: u64,
+    class: i64,
+    name: Box<str>,
+    entry: Option<ClassEntry>,
+}
+
+thread_local! {
+    static LOOKUP_CACHE: RefCell<Vec<LookupSlot>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Looks up `name` through the MRO of `class` (see [`class_lookup_uncached`]),
+/// memoising hits and misses per thread. Dunder probes (`__getattr__`,
+/// `__set_name__`, ...) mostly miss, and every miss otherwise walks the whole
+/// linearization taking one table lock per ancestor.
 pub(crate) fn class_lookup(class: i64, name: &str) -> Option<ClassEntry> {
+    use std::hash::Hasher as _;
+    let epoch = CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let mut hasher = NameHasher(class as u64);
+    hasher.write(name.as_bytes());
+    let index = (hasher.finish() >> 20) as usize & (LOOKUP_CACHE_SLOTS - 1);
+    let hit = LOOKUP_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let slot = cache.get(index)?;
+        (slot.epoch == epoch && slot.class == class && &*slot.name == name).then_some(slot.entry)
+    });
+    if let Some(entry) = hit {
+        return entry;
+    }
+    let entry = class_lookup_uncached(class, name);
+    // The lookup itself may have bumped the epoch (lazy class setup); only
+    // memoise results computed under the epoch that is still current.
+    if CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch {
+        LOOKUP_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.is_empty() {
+                cache.extend((0..LOOKUP_CACHE_SLOTS).map(|_| LookupSlot {
+                    epoch: 0,
+                    class: 0,
+                    name: Box::from(""),
+                    entry: None,
+                }));
+            }
+            let slot = &mut cache[index];
+            slot.epoch = epoch;
+            slot.class = class;
+            if &*slot.name != name {
+                slot.name = Box::from(name);
+            }
+            slot.entry = entry;
+        });
+    }
+    entry
+}
+
+fn class_lookup_uncached(class: i64, name: &str) -> Option<ClassEntry> {
     let state = as_class(class)?;
     if let Some(entry) = class_own_lookup(class, name) {
         return Some(entry);
@@ -7829,6 +7943,9 @@ pub(crate) fn class_lookup(class: i64, name: &str) -> Option<ClassEntry> {
 /// `type` default it inherits.
 pub(crate) fn class_lookup_owner(class: i64, name: &str) -> Option<i64> {
     let state = as_class(class)?;
+    // A name no ancestor defines (the common dunder probe) is answered from
+    // the memoised lookup without walking the linearization again.
+    class_lookup(class, name)?;
     if class_own_lookup(class, name).is_some() {
         return Some(class);
     }
@@ -7917,6 +8034,7 @@ pub(crate) fn class_set_metaclass(class: i64, metaclass: i64) -> bool {
     state
         .overlay
         .set(class, ASSIGNED_METACLASS_ATTR.to_string(), metaclass);
+    bump_class_epoch();
     true
 }
 
@@ -8049,6 +8167,7 @@ pub(crate) fn class_set_attr(class: i64, name: String, value: i64) -> bool {
         }
     }
     state.overlay.set(class, name, value);
+    bump_class_epoch();
     true
 }
 
@@ -8060,6 +8179,7 @@ pub(crate) fn class_delete_attr(class: i64, name: &str) -> bool {
     let Some(state) = as_class(class) else {
         return false;
     };
+    bump_class_epoch();
     if state.overlay.remove(name).is_some() {
         return true;
     }
@@ -9293,6 +9413,14 @@ pub(crate) fn set_data_mut(v: i64) -> Option<ContainerGuard<SetData>> {
     match obj.data_mut() {
         ObjDataMut::Set(data) => Some(ContainerGuard::new(data, graph)),
         _ => None,
+    }
+}
+
+/// Rebuilds the hash index of the set `v` after a caller edited the raw
+/// element vector obtained from [`set_items_mut`].
+pub(crate) fn set_reindex(v: i64) {
+    if let Some(mut data) = set_data_mut(v) {
+        data.reindex();
     }
 }
 
@@ -11850,6 +11978,7 @@ fn set_class_mro(class: i64, mro: Vec<i64>) {
     }
     if let ObjDataMut::Class(state) = obj.data_mut() {
         state.mro = mro;
+        bump_class_epoch();
     }
 }
 
@@ -12068,11 +12197,11 @@ fn allocate_class(
     has_dict: bool,
     definition_order: Vec<String>,
 ) -> i64 {
-    let mut method_positions = HashMap::with_capacity(methods.len());
+    let mut method_positions = NameMap::with_capacity_and_hasher(methods.len(), Default::default());
     for (position, (name, _, _)) in methods.iter().enumerate() {
         method_positions.entry(name.clone()).or_insert(position);
     }
-    let mut attr_positions = HashMap::with_capacity(attrs.len());
+    let mut attr_positions = NameMap::with_capacity_and_hasher(attrs.len(), Default::default());
     for (position, (name, _)) in attrs.iter().enumerate() {
         attr_positions.entry(name.clone()).or_insert(position);
     }
@@ -12489,17 +12618,32 @@ pub(crate) fn is_unbound_sentinel(v: i64) -> bool {
     if !is_heap(v) {
         return false;
     }
-    crate::core::globals::registry_get(&format!("unbound.sentinel:{v:x}")).is_some()
+    crate::core::globals::is_unbound_sentinel_value(v)
+}
+
+/// The value standing for an empty closure cell, or `0` before the first
+/// `del cell.cell_contents` created it (valid user values are never `0`).
+static CELL_EMPTY_MARKER: AtomicI64 = AtomicI64::new(0);
+
+/// Forgets the cached empty-cell marker (a fresh program run).
+pub(crate) fn forget_cell_empty_marker() {
+    CELL_EMPTY_MARKER.store(0, std::sync::atomic::Ordering::Release);
 }
 
 fn cell_empty_marker() -> i64 {
     const KEY: &str = "hydro.cell.empty";
     if let Some(marker) = crate::core::globals::registry_get(KEY) {
+        CELL_EMPTY_MARKER.store(marker, std::sync::atomic::Ordering::Release);
         return marker;
     }
     let marker = instance_new(object_class());
     crate::core::globals::registry_set(KEY, marker);
+    CELL_EMPTY_MARKER.store(marker, std::sync::atomic::Ordering::Release);
     marker
+}
+
+fn is_cell_empty_marker(v: i64) -> bool {
+    v != 0 && v == CELL_EMPTY_MARKER.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Whether a closure cell is empty (never assigned or its contents deleted).
@@ -12517,7 +12661,7 @@ pub(crate) fn cell_is_empty(cell: i64) -> bool {
             _ => return false,
         }
     };
-    is_unbound_sentinel(raw) || Some(raw) == crate::core::globals::registry_get("hydro.cell.empty")
+    is_unbound_sentinel(raw) || is_cell_empty_marker(raw)
 }
 
 /// Empties a closure cell (`del cell.cell_contents`).
@@ -12556,9 +12700,7 @@ pub(crate) fn cell_get(cell: i64) -> i64 {
             _ => return NONE,
         }
     };
-    if is_unbound_sentinel(raw)
-        || Some(raw) == crate::core::globals::registry_get("hydro.cell.empty")
-    {
+    if is_unbound_sentinel(raw) || is_cell_empty_marker(raw) {
         return crate::exc::raise_with_message(
             crate::exc::UNBOUND_LOCAL_ERROR,
             "cannot access local variable where it is not associated with a value",
@@ -15329,7 +15471,7 @@ thread_local! {
     /// the heap is still thread-local. The classes are heap objects and are
     /// registered as *permanent* thread roots (`heap::add_thread_root`); the
     /// cache is cleared by the runtime reset before the heap is freed.
-    static TYPE_CLASS_CACHE: RefCell<HashMap<String, CachedClass>> = RefCell::new(HashMap::new());
+    static TYPE_CLASS_CACHE: RefCell<NameMap<CachedClass>> = RefCell::new(NameMap::default());
     /// Cached `type` metadata built on first use: the `__dict__` mapping, the
     /// `__annotations__` descriptor it holds and the `type.__annotations__`
     /// mapping. Registered as GC roots and cleared with the class cache, so a
@@ -15343,14 +15485,14 @@ thread_local! {
 /// slot owner must agree in every thread. Building a fresh native class per
 /// thread breaks identity across worker threads (for example comparing an
 /// `int` against an `IntEnum` member created on the main thread).
-static SHARED_TYPE_CLASS_CACHE: LazyLock<Mutex<HashMap<String, CachedClass>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static SHARED_TYPE_CLASS_CACHE: LazyLock<Mutex<NameMap<CachedClass>>> =
+    LazyLock::new(|| Mutex::new(NameMap::default()));
 
 /// Process-wide `type` metadata matching [`SHARED_TYPE_CLASS_CACHE`].
 static SHARED_TYPE_METADATA: LazyLock<Mutex<[Option<i64>; 3]>> =
     LazyLock::new(|| Mutex::new([None; 3]));
 
-fn lock_shared_type_classes() -> MutexGuard<'static, HashMap<String, CachedClass>> {
+fn lock_shared_type_classes() -> MutexGuard<'static, NameMap<CachedClass>> {
     SHARED_TYPE_CLASS_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

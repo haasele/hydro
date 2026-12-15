@@ -684,9 +684,9 @@ pub(crate) fn binop(op: u32, a: i64, b: i64) -> i64 {
     // `[] & d.keys()`: the dict view supplies the reflected set operation
     // even though the left operand is a plain iterable.
     if matches!(op, OP_BIT_AND | OP_BIT_OR | OP_BIT_XOR | OP_SUB)
+        && value::as_dict_view(b).is_some()
         && !container::is_set_like(a)
         && crate::core::iter::is_iterable(a)
-        && value::as_dict_view(b).is_some()
     {
         let set_op = match op {
             OP_BIT_AND => container::SetOp::And,
@@ -1480,8 +1480,9 @@ pub(crate) fn sub(a: i64, b: i64) -> i64 {
         let result = value::set_new(Vec::new());
         let xs = value::as_set(a).unwrap_or(&[]);
         let ys = value::as_set(b).unwrap_or(&[]);
+        let probe = container::SetProbe::new(ys);
         for &item in xs {
-            if !container::set_contains(ys, item) {
+            if !probe.contains(item) {
                 container::insert_set_item(result, item);
             }
         }

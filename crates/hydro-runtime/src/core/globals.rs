@@ -33,8 +33,45 @@ use crate::value::NONE;
 /// user code concurrently without a GIL, so a thread-local store would make a
 /// module invisible to every other thread. `RwLock` keeps reads (the common
 /// case: name resolution) parallel while a write serialises.
-static GLOBALS: LazyLock<RwLock<HashMap<String, i64>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+static GLOBALS: LazyLock<RwLock<GlobalMap>> = LazyLock::new(|| RwLock::new(GlobalMap::default()));
+
+/// Store map keyed by `module\0name`, hashed with the cheap identifier hasher
+/// (every global read goes through it).
+type GlobalMap = HashMap<String, i64, std::hash::BuildHasherDefault<crate::value::NameHasher>>;
+
+/// Values registered as a module's unbound-local sentinel. Closure-cell reads
+/// test their content against this set on every access, so it must not cost a
+/// formatted key plus a global-store lookup.
+static UNBOUND_SENTINELS: LazyLock<RwLock<std::collections::HashSet<i64>>> =
+    LazyLock::new(|| RwLock::new(std::collections::HashSet::new()));
+
+/// Whether `value` was registered as an unbound-local sentinel.
+const SENTINEL_BIT_WORDS: usize = 64;
+static SENTINEL_BITS: [AtomicU64; SENTINEL_BIT_WORDS] =
+    [const { AtomicU64::new(0) }; SENTINEL_BIT_WORDS];
+
+fn sentinel_bit_position(value: i64) -> (usize, u64) {
+    let mixed = ((value as u64) >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52;
+    let bit = (mixed as usize) % (SENTINEL_BIT_WORDS * 64);
+    (bit / 64, 1u64 << (bit % 64))
+}
+
+fn sentinel_bit_set(value: i64) -> bool {
+    let (word, mask) = sentinel_bit_position(value);
+    SENTINEL_BITS[word].load(Ordering::Acquire) & mask != 0
+}
+
+pub(crate) fn is_unbound_sentinel_value(value: i64) -> bool {
+    // Lock-free pre-filter: a closure cell read probes this for every value, and
+    // nearly none are sentinels.
+    if !sentinel_bit_set(value) {
+        return false;
+    }
+    UNBOUND_SENTINELS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&value)
+}
 
 /// Binding insertion order per module.
 ///
@@ -68,14 +105,14 @@ pub(crate) fn user_module_version() -> u64 {
 
 /// Reads the store. Poisoning is ignored: the map stays a valid set of tagged
 /// values even if a test panics while holding the lock.
-fn read_globals() -> RwLockReadGuard<'static, HashMap<String, i64>> {
+fn read_globals() -> RwLockReadGuard<'static, GlobalMap> {
     GLOBALS
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Writes the store, ignoring poisoning like [`read_globals`].
-fn write_globals() -> RwLockWriteGuard<'static, HashMap<String, i64>> {
+fn write_globals() -> RwLockWriteGuard<'static, GlobalMap> {
     GLOBALS
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -148,6 +185,12 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
     if name == "_\0hydro.unbound" {
         let sentinel_key = format!("unbound.sentinel:{value:x}");
         set(REGISTRY_MODULE, &sentinel_key, value);
+        let (word, mask) = sentinel_bit_position(value);
+        SENTINEL_BITS[word].fetch_or(mask, Ordering::Release);
+        UNBOUND_SENTINELS
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(value);
     }
 }
 
@@ -156,6 +199,17 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
 /// bindings. Public reads use [`get`]/[`lookup`], which also consult the
 /// cached `globals()` view.
 pub(crate) fn try_get(module: &str, name: &str) -> Option<i64> {
+    // Build the key on the stack: a global read must not allocate.
+    let total = module.len() + 1 + name.len();
+    if total <= 256 {
+        let mut buffer = [0u8; 256];
+        buffer[..module.len()].copy_from_slice(module.as_bytes());
+        buffer[module.len()] = 0;
+        buffer[module.len() + 1..total].copy_from_slice(name.as_bytes());
+        // SAFETY: both parts are valid UTF-8 and NUL is ASCII.
+        let store_key = unsafe { std::str::from_utf8_unchecked(&buffer[..total]) };
+        return read_globals().get(store_key).copied();
+    }
     let store_key = key(module, name);
     read_globals().get(&store_key).copied()
 }
@@ -205,6 +259,14 @@ fn builtin_fallback(name: &str) -> Option<i64> {
 /// before any worker thread runs: the caller clears module state other threads
 /// may be using. Threads must never call the runtime reset.
 pub(crate) fn reset() {
+    for word in &SENTINEL_BITS {
+        word.store(0, Ordering::Release);
+    }
+    UNBOUND_SENTINELS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    crate::value::forget_cell_empty_marker();
     write_globals().clear();
     write_order().clear();
     HAS_ATTRIBUTE_OVERRIDES.store(false, Ordering::Release);

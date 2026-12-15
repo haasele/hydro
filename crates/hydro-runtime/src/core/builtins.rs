@@ -3786,10 +3786,63 @@ pub(crate) fn call_kw(
         // A generated function may still use its metadata for omitted
         // defaults; only native/builtin values fall back to the positional
         // call here.
-        if value::function_signature(function).is_empty()
-            || value::function_full_entry(function) == 0
-        {
+        let signature = value::function_signature(function);
+        let entry = value::function_full_entry(function);
+        if signature.is_empty() || entry == 0 {
             return call(function, argc, argv);
+        }
+        // An exact positional call binds nothing by name: build the slot vector
+        // on the stack (positional arguments plus the hidden closure-capture
+        // slots, which carry their value as the parameter default) and hand it
+        // to the uniform full entry directly instead of running the generic
+        // binder, which copies the signature, the name and every slot per call.
+        const FAST_SLOTS: usize = 16;
+        let is_capture = |param: &value::ParamMeta| {
+            param.kind == ParamKind::KwOnly && param.name.starts_with("\u{0}capture")
+        };
+        if signature.len() <= FAST_SLOTS
+            && signature.iter().all(|param| {
+                matches!(param.kind, ParamKind::Positional | ParamKind::PosOnly)
+                    || is_capture(param)
+            })
+            && signature.iter().filter(|param| !is_capture(param)).count() == argc
+        {
+            if let Some(func) = value::as_function(function) {
+                if matches!(&func.body, FunctionBody::Wrapper { .. })
+                    && func.flags & (value::FUNCTION_FLAG_ASYNC | value::FUNCTION_FLAG_GENERATOR)
+                        == 0
+                {
+                    // SAFETY: caller contract; `argc` values are readable (checked
+                    // non-null above when `argc > 0`).
+                    let args: &[i64] = if argc == 0 {
+                        &[]
+                    } else {
+                        unsafe { std::slice::from_raw_parts(argv, argc) }
+                    };
+                    let mut slots = [NONE; FAST_SLOTS];
+                    let mut next = 0usize;
+                    let mut complete = true;
+                    for (index, param) in signature.iter().enumerate() {
+                        if is_capture(param) {
+                            // Hidden parameters always keep their literal default
+                            // (`default_for_param` ignores `__kwdefaults__` for them).
+                            match param.default {
+                                Some(captured) => slots[index] = captured,
+                                None => {
+                                    complete = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            slots[index] = args[next];
+                            next += 1;
+                        }
+                    }
+                    if complete {
+                        return call_full_entry(entry, &slots[..signature.len()]);
+                    }
+                }
+            }
         }
     }
     if kwargc > 0

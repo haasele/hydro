@@ -261,3 +261,31 @@ fn dynamic_format_specs_are_evaluated_by_the_runtime() {
         "Unknown format code 'q' for object of type 'int'",
     );
 }
+
+#[test]
+fn string_io_many_small_writes_stay_consistent_with_reads() {
+    let _guard = test_guard();
+    hydro_runtime_init();
+    let stream = call("io", "StringIO", &[]);
+    assert_no_error();
+    let mut expected = String::new();
+    for index in 0..500 {
+        let piece = format!("é{index}\n");
+        let written = method(stream, "write", &[text(&piece)]);
+        assert_int(written, piece.chars().count() as i64);
+        expected.push_str(&piece);
+        // Interleaved queries must observe every pending append.
+        if index % 97 == 0 {
+            assert_int(method(stream, "tell", &[]), expected.chars().count() as i64);
+            assert_str(method(stream, "getvalue", &[]), &expected);
+        }
+    }
+    assert_str(method(stream, "getvalue", &[]), &expected);
+    assert_int(method(stream, "seek", &[int(0)]), 0);
+    assert_str(method(stream, "readline", &[]), "é0\n");
+    // A write after a read starts at the read position and overwrites.
+    assert_int(method(stream, "write", &[text("XY")]), 2);
+    let after = expected.replacen("é1\n", "XY\n", 1);
+    assert_str(method(stream, "getvalue", &[]), &after);
+    assert_no_error();
+}

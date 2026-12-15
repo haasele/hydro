@@ -844,8 +844,8 @@ fn decode_value(
             let set = value::set_new(Vec::new());
             for _ in 0..count {
                 let item = decode_value(reader, depth + 1, spawn, memo)?;
-                if let Some(mut items) = value::set_items_mut(set) {
-                    items.push(item);
+                if let Some(mut data) = value::set_data_mut(set) {
+                    data.insert(item);
                     crate::heap::write_barrier_edge(set, item);
                 }
             }
@@ -1045,8 +1045,8 @@ fn decode_memo(
             crate::heap::push_scoped_root(set);
             for _ in 0..count {
                 let item = decode_value(reader, depth + 1, spawn, memo)?;
-                if let Some(mut items) = value::set_items_mut(set) {
-                    items.push(item);
+                if let Some(mut data) = value::set_data_mut(set) {
+                    data.insert(item);
                     crate::heap::write_barrier_edge(set, item);
                 }
             }

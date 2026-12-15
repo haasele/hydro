@@ -342,18 +342,24 @@ fn function_name(ptr: *const c_uchar, len: usize) -> String {
 
 /// Decodes a required UTF-8 name, returning `None` for a NULL/empty buffer or
 /// an invalid length. Empty names are not valid class or attribute names.
-fn required_name(ptr: *const c_uchar, len: usize) -> Option<String> {
+fn required_name_ref(ptr: *const c_uchar, len: usize) -> Option<std::borrow::Cow<'static, str>> {
     if ptr.is_null() || len == 0 || len > isize::MAX as usize {
         return None;
     }
     // SAFETY: ABI contract: `ptr..ptr+len` is readable; length checked above.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let text = String::from_utf8_lossy(bytes).into_owned();
+    // Generated code passes names as static data, so a valid-UTF-8 name is
+    // borrowed instead of copied on every global access.
+    let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let text = String::from_utf8_lossy(bytes);
     if text.is_empty() {
         None
     } else {
         Some(text)
     }
+}
+
+fn required_name(ptr: *const c_uchar, len: usize) -> Option<String> {
+    required_name_ref(ptr, len).map(std::borrow::Cow::into_owned)
 }
 
 /// Creates a class object: `class Name(Base):` with already-lowered methods
@@ -1429,8 +1435,8 @@ pub extern "C" fn hydro_global_get(
     name_len: usize,
 ) -> i64 {
     let (Some(module), Some(name)) = (
-        required_name(module_ptr, module_len),
-        required_name(name_ptr, name_len),
+        required_name_ref(module_ptr, module_len),
+        required_name_ref(name_ptr, name_len),
     ) else {
         return exc::raise_with_message(
             exc::TYPE_ERROR,
@@ -1443,7 +1449,10 @@ pub extern "C" fn hydro_global_get(
     // approximately), run it now, exactly like CPython's import of the module
     // the name came from. Outside module initialisation every linked body has
     // already run, so the check is one atomic load.
-    if crate::core::globals::try_get(&module, &name).is_none() {
+    if let Some(value) = crate::core::globals::try_get(&module, &name) {
+        return value;
+    }
+    {
         if crate::module_init::is_initializing() {
             crate::module_init::initialize(&module);
             if exc::pending() {
@@ -1455,7 +1464,7 @@ pub extern "C" fn hydro_global_get(
         // consult the module attribute surface, including a runtime-installed
         // PEP 562 `__getattr__` (anyio's lazy importer). A same-module read is
         // an ordinary global load and stays a `NameError` when unbound.
-        let same_module = exc::frame_module_at(0).as_deref() == Some(module.as_str());
+        let same_module = exc::frame_module_at(0).as_deref() == Some(&*module);
         if !same_module && crate::core::globals::lookup(&module, "__getattr__").is_some() {
             let value = crate::modules::module_get_by_name(&module, &name);
             if exc::pending() && exc::pending_tag() == exc::ATTRIBUTE_ERROR as i64 {

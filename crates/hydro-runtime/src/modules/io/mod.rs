@@ -1105,6 +1105,12 @@ fn bytes_io_class() -> i64 {
 
 const IO_DATA: &str = "_hydro_io_data";
 const IO_POS: &str = "_hydro_io_pos";
+/// Pending UTF-8 bytes appended after `IO_DATA` by `StringIO.write` (a
+/// bytearray, or absent/`None`). Every reader goes through [`io_data`], which
+/// merges them first, so an append never copies the whole buffer.
+const IO_TAIL: &str = "_hydro_io_tail";
+/// Character count of `IO_DATA` plus the pending tail while a tail exists.
+const IO_LEN: &str = "_hydro_io_len";
 const IO_CLOSED: &str = "closed";
 
 /// Raises `ValueError` when an in-memory stream has been closed.
@@ -1125,7 +1131,58 @@ fn io_store(instance: i64, name: &str, value: i64) {
 }
 
 pub(crate) fn io_data(instance: i64) -> i64 {
+    io_flush_tail(instance);
     value::instance_attr(instance, IO_DATA).unwrap_or(NONE)
+}
+
+/// Merges the pending `StringIO.write` appends into `IO_DATA`.
+fn io_flush_tail(instance: i64) {
+    let Some(tail) = value::instance_attr(instance, IO_TAIL) else {
+        return;
+    };
+    if tail == NONE {
+        return;
+    }
+    let appended = value::bytearray_bytes_mut(tail).map(std::mem::take).unwrap_or_default();
+    io_store(instance, IO_TAIL, NONE);
+    io_store(instance, IO_LEN, NONE);
+    if appended.is_empty() {
+        return;
+    }
+    let mut merged: Vec<u8> = value::instance_attr(instance, IO_DATA)
+        .and_then(value::as_str)
+        .map(|text| text.as_bytes().to_vec())
+        .unwrap_or_default();
+    merged.extend_from_slice(&appended);
+    io_store(instance, IO_DATA, value::str_from_bytes(&merged));
+}
+
+/// `StringIO.write` at the end of the buffer: appends to the pending tail.
+/// Returns `None` when the write is not a plain append.
+fn string_io_append(instance: i64, text: &str) -> Option<i64> {
+    let pos = io_pos(instance);
+    let length = match value::instance_attr(instance, IO_LEN).and_then(value::as_integer) {
+        Some(length) => length as usize,
+        None => value::instance_attr(instance, IO_DATA)
+            .and_then(value::as_str)
+            .map_or(0, |data| data.chars().count()),
+    };
+    if pos != length {
+        return None;
+    }
+    let tail = match value::instance_attr(instance, IO_TAIL) {
+        Some(tail) if tail != NONE => tail,
+        _ => {
+            let tail = value::bytearray_new(Vec::new());
+            io_store(instance, IO_TAIL, tail);
+            tail
+        }
+    };
+    value::bytearray_bytes_mut(tail)?.extend_from_slice(text.as_bytes());
+    let written = text.chars().count();
+    io_store(instance, IO_LEN, ops::int_result((length + written) as i64));
+    io_set_pos(instance, pos + written);
+    Some(ops::int_result(written as i64))
 }
 
 pub(crate) fn io_pos(instance: i64) -> usize {
@@ -1405,7 +1462,10 @@ fn string_io_method(method: &str, args: &[i64]) -> i64 {
         // Constructing the cached class directly (`from io import StringIO`)
         // runs this slot with `[instance, initial_value]`; the module-level
         // constructor path uses `string_io_new` instead.
-        "__init__" => string_io_init(instance, args.get(1).copied()),
+        "__init__" => {
+            io_flush_tail(instance);
+            string_io_init(instance, args.get(1).copied())
+        }
         "write" => {
             if let Some(error) = io_open_check(instance) {
                 return error;
@@ -1422,6 +1482,9 @@ fn string_io_method(method: &str, args: &[i64]) -> i64 {
                     ),
                 );
             };
+            if let Some(result) = string_io_append(instance, text) {
+                return result;
+            }
             let text = text.to_string();
             let mut chars: Vec<char> = value::as_str(io_data(instance))
                 .unwrap_or_default()
@@ -1517,6 +1580,7 @@ fn string_io_method(method: &str, args: &[i64]) -> i64 {
             if let Some(error) = io_open_check(instance) {
                 return error;
             }
+            io_flush_tail(instance);
             match value::instance_attr(instance, IO_DATA) {
                 Some(data) => data,
                 None => value::str_alloc(String::new()),

@@ -385,3 +385,108 @@ fn literals_copy_input_buffers() {
     );
     assert_eq!(decode_len(hydro_len(hydro_set_new(0, std::ptr::null()))), 0);
 }
+
+fn tagged_bool(flag: bool) -> i64 {
+    if flag {
+        hydro_true()
+    } else {
+        hydro_false()
+    }
+}
+
+/// Calls a method by name with `args` and returns the result.
+fn call_method(receiver: i64, name: &str, args: &[i64]) -> i64 {
+    hydro_method(
+        receiver,
+        name.as_ptr(),
+        name.len(),
+        args.len(),
+        args.as_ptr(),
+    )
+}
+
+/// Sets above the probe-index threshold (16 items): every operation must keep
+/// the persistent index consistent with a `HashSet` model, including after
+/// `set(list)`, `pop`, `discard` and the in-place update methods.
+#[test]
+fn large_set_operations_keep_the_index_consistent() {
+    let _guard = guard();
+    hydro_runtime_init();
+
+    for seed in [21, 22, 0xFEED] {
+        let mut rng = SplitMix64::new(seed);
+        let mut left_items = Vec::new();
+        let mut right_items = Vec::new();
+        for _ in 0..300 {
+            left_items.push(int(rng.below(400) as i64));
+        }
+        for _ in 0..200 {
+            right_items.push(int(rng.below(400) as i64 + 150));
+        }
+        let left_model: HashSet<i64> = left_items.iter().copied().collect();
+        let right_model: HashSet<i64> = right_items.iter().copied().collect();
+        let left = hydro_set_from(hydro_list_new(left_items.len(), left_items.as_ptr()));
+        let right = hydro_set_from(hydro_list_new(right_items.len(), right_items.as_ptr()));
+        assert_set(left, &left_model);
+        assert_set(right, &right_model);
+
+        let inter = call_method(left, "intersection", &[right]);
+        assert_set(
+            inter,
+            &left_model.intersection(&right_model).copied().collect(),
+        );
+        let diff = call_method(left, "difference", &[right]);
+        assert_set(
+            diff,
+            &left_model.difference(&right_model).copied().collect(),
+        );
+        let sym = call_method(left, "symmetric_difference", &[right]);
+        assert_set(
+            sym,
+            &left_model
+                .symmetric_difference(&right_model)
+                .copied()
+                .collect(),
+        );
+        let union = call_method(left, "union", &[right]);
+        assert_set(union, &left_model.union(&right_model).copied().collect());
+        assert_eq!(
+            call_method(left, "isdisjoint", &[right]),
+            tagged_bool(left_model.is_disjoint(&right_model))
+        );
+        assert_eq!(
+            call_method(inter, "issubset", &[left]),
+            tagged_bool(true),
+            "an intersection is a subset of its operands"
+        );
+
+        // Mutate with the index in play, then query membership again.
+        let mut model = left_model.clone();
+        for _ in 0..120 {
+            let value = int(rng.below(400) as i64);
+            if rng.below(2) == 0 {
+                call_method(left, "discard", &[value]);
+                model.remove(&value);
+            } else {
+                hydro_set_add(left, value);
+                model.insert(value);
+            }
+        }
+        for _ in 0..20 {
+            let popped = call_method(left, "pop", &[]);
+            assert!(model.remove(&popped), "pop returned a non-member");
+        }
+        assert_set(left, &model);
+        call_method(left, "intersection_update", &[right]);
+        let kept: HashSet<i64> = model.intersection(&right_model).copied().collect();
+        assert_set(left, &kept);
+        for value in &right_model {
+            assert_eq!(
+                hydro_binop(OP_IN, *value, left),
+                tagged_bool(kept.contains(value)),
+                "membership after in-place update"
+            );
+        }
+        assert_eq!(hydro_exc_pending(), 0);
+    }
+}

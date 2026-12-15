@@ -10,8 +10,6 @@
 //! several threads requires a user lock (`_thread.allocate_lock`); the
 //! runtime only keeps its own registry and heap metadata mutex-protected.
 
-use std::collections::HashMap;
-
 use num_bigint::{BigInt, Sign};
 
 use crate::exc::{self, INDEX_ERROR, TYPE_ERROR, VALUE_ERROR};
@@ -95,7 +93,6 @@ pub(crate) fn set_from(iterable: i64) -> i64 {
     // The result lives in a Rust local while the loop runs, so the collector
     // cannot see it; root it (and every element before it is hashed).
     let result_root = crate::heap::root_values(&[result]);
-    let mut index: HashMap<u64, Vec<u32>> = HashMap::new();
     loop {
         let mut item = NONE;
         let status = crate::iter::iter_next(iterator, &mut item);
@@ -113,7 +110,7 @@ pub(crate) fn set_from(iterable: i64) -> i64 {
         // `key_hash`/`equals` may allocate or run a user `__hash__`/`__eq__`,
         // which can collect; keep the item reachable for that window.
         let item_root = crate::heap::root_values(&[item]);
-        let ok = set_insert_indexed(result, &mut index, item);
+        let ok = set_insert_indexed(result, item);
         crate::heap::release_roots(item_root);
         if !ok {
             crate::heap::release_roots(result_root);
@@ -131,7 +128,7 @@ pub(crate) fn set_from(iterable: i64) -> i64 {
 /// allocate or raise. Returns `false` when they raised a pending exception.
 /// `index` must describe only elements this builder appended to `set`, so the
 /// recorded positions match the set's first-occurrence order.
-fn set_insert_indexed(set: i64, index: &mut HashMap<u64, Vec<u32>>, item: i64) -> bool {
+fn set_insert_indexed(set: i64, item: i64) -> bool {
     // Bucket by the value `hash()` exposes, not the internal `key_hash`: a user
     // `__hash__` can return `hash(other)` and must collide with `other`
     // (`test_numeric_tower.test_hash_normalization`).
@@ -139,26 +136,15 @@ fn set_insert_indexed(set: i64, index: &mut HashMap<u64, Vec<u32>>, item: i64) -
     if exc::pending() {
         return false;
     }
-    if let Some(bucket) = index.get(&hash) {
-        let items = value::as_set(set).unwrap_or(&[]);
-        for &position in bucket {
-            if equals(items[position as usize], item) {
-                return true;
-            }
-            if exc::pending() {
-                return false;
-            }
-        }
-    }
+    let duplicate = value::set_data(set).is_some_and(|data| data.find_hashed_or_scan(hash, item));
     if exc::pending() {
         return false;
     }
-    if let Some(mut items) = value::set_items_mut(set) {
-        let position = items.len() as u32;
-        items.push(item);
-        crate::heap::write_barrier_edge(set, item);
-        drop(items);
-        index.entry(hash).or_default().push(position);
+    if !duplicate {
+        if let Some(mut data) = value::set_data_mut(set) {
+            data.push_hashed_or_plain(item, hash);
+            crate::heap::write_barrier_edge(set, item);
+        }
     }
     true
 }
@@ -184,9 +170,8 @@ fn build_set(items: Vec<i64>) -> i64 {
     let items_root = crate::heap::root_values(&items);
     let result = value::set_new(Vec::new());
     let result_root = crate::heap::root_values(&[result]);
-    let mut index: HashMap<u64, Vec<u32>> = HashMap::new();
     for item in items {
-        if !set_insert_indexed(result, &mut index, item) {
+        if !set_insert_indexed(result, item) {
             crate::heap::release_roots(result_root);
             crate::heap::release_roots(items_root);
             return NONE;
@@ -249,6 +234,28 @@ pub(crate) fn set_find(items: &[i64], target: i64) -> Option<usize> {
     crate::heap::release_roots(start_frozen);
     crate::heap::release_roots(start);
     found
+}
+
+/// Membership probe over a slice of unique elements: a hash index when the
+/// slice is large enough for it to pay off, a linear scan otherwise.
+pub(crate) struct SetProbe<'a> {
+    items: &'a [i64],
+    index: Option<SetData>,
+}
+
+impl<'a> SetProbe<'a> {
+    pub(crate) fn new(items: &'a [i64]) -> SetProbe<'a> {
+        let index = (items.len() > 16).then(|| SetData::new(items.to_vec()));
+        SetProbe { items, index }
+    }
+
+    pub(crate) fn contains(&self, target: i64) -> bool {
+        match &self.index {
+            // A plain-set operand is probed in its frozen form (see `set_find`).
+            Some(index) if !value::is_plain_set(target) => index.contains(target),
+            _ => set_contains(self.items, target),
+        }
+    }
 }
 
 /// Membership under Python equality.
@@ -686,15 +693,21 @@ impl DictData {
     }
 }
 
-/// Insertion-ordered unique elements with a hash index over them, so
-/// construction and membership do not degrade to quadratic deep equality.
+/// Insertion-ordered unique elements with an open-addressing hash index over
+/// them, so construction, membership, insertion, removal and `pop` stay O(1)
+/// (O(n) memmove for a removal from the middle) instead of degrading to
+/// quadratic deep equality.
 ///
-/// The index is rebuilt lazily after a mutation path that hands out the raw
-/// `Vec` (see [`SetData::invalidate`]); programs that only insert through the
-/// set API keep it current.
+/// `table` stores `position + 1` per slot (0 = empty), `hashes` the public
+/// `hash()` of each element. A mutation path that hands out the raw `Vec` calls
+/// [`SetData::invalidate`] and the caller restores the index with
+/// [`SetData::reindex`] once it is done; while the index is absent lookups
+/// fall back to a linear scan and inserts only append.
 pub(crate) struct SetData {
     pub(crate) items: Vec<i64>,
-    index: Option<HashMap<u64, Vec<u32>>>,
+    hashes: Vec<u64>,
+    table: Vec<u32>,
+    indexed: bool,
 }
 
 impl SetData {
@@ -703,7 +716,9 @@ impl SetData {
     pub(crate) fn new(items: Vec<i64>) -> SetData {
         let mut data = SetData {
             items: Vec::with_capacity(items.len()),
-            index: Some(HashMap::with_capacity(items.len())),
+            hashes: Vec::with_capacity(items.len()),
+            table: Vec::new(),
+            indexed: true,
         };
         for item in items {
             data.insert(item);
@@ -723,16 +738,31 @@ impl SetData {
         self.items.is_empty()
     }
 
+    fn find_hashed(&self, hash: u64, target: i64) -> Option<usize> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let mask = self.table.len() - 1;
+        let mut slot = slot_of(hash, mask);
+        loop {
+            let entry = self.table[slot];
+            if entry == 0 {
+                return None;
+            }
+            let position = entry as usize - 1;
+            if self.hashes[position] == hash && equals(self.items[position], target) {
+                return Some(position);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
     /// Position of the element equal to `target` under Python equality.
     pub(crate) fn find(&self, target: i64) -> Option<usize> {
-        let Some(index) = &self.index else {
+        if !self.indexed {
             return self.items.iter().position(|&item| equals(item, target));
-        };
-        let bucket = index.get(&set_element_hash(target))?;
-        bucket.iter().copied().find_map(|position| {
-            let position = position as usize;
-            equals(self.items[position], target).then_some(position)
-        })
+        }
+        self.find_hashed(set_element_hash(target), target)
     }
 
     pub(crate) fn contains(&self, target: i64) -> bool {
@@ -741,53 +771,158 @@ impl SetData {
 
     /// Appends `item` unless an equal element is already present.
     pub(crate) fn insert(&mut self, item: i64) -> bool {
-        if self.contains(item) {
+        if !self.indexed {
+            if self.contains(item) {
+                return false;
+            }
+            self.items.push(item);
+            return true;
+        }
+        let hash = set_element_hash(item);
+        if self.find_hashed(hash, item).is_some() {
             return false;
         }
-        let position = self.items.len() as u32;
-        self.items.push(item);
-        if let Some(index) = &mut self.index {
-            index
-                .entry(set_element_hash(item))
-                .or_default()
-                .push(position);
-        }
+        self.push_hashed(item, hash);
         true
     }
 
-    /// Removes the element at `position`, rebuilding the index because the
-    /// removal shifts every later position.
+    /// Whether an element equal to `item` is present, given its `hash()`.
+    pub(crate) fn find_hashed_or_scan(&self, hash: u64, item: i64) -> bool {
+        if self.indexed {
+            self.find_hashed(hash, item).is_some()
+        } else {
+            self.items.iter().any(|&stored| equals(stored, item))
+        }
+    }
+
+    /// Appends `item` (known to be new) whose `hash()` is `hash`.
+    pub(crate) fn push_hashed_or_plain(&mut self, item: i64, hash: u64) {
+        if self.indexed {
+            self.push_hashed(item, hash);
+        } else {
+            self.items.push(item);
+        }
+    }
+
+    fn push_hashed(&mut self, item: i64, hash: u64) {
+        if (self.items.len() + 1) * 2 > self.table.len() {
+            let grown = (self.table.len() * 2).max(8);
+            self.rebuild_table(grown);
+        }
+        let position = self.items.len();
+        self.items.push(item);
+        self.hashes.push(hash);
+        let mask = self.table.len() - 1;
+        let mut slot = slot_of(hash, mask);
+        while self.table[slot] != 0 {
+            slot = (slot + 1) & mask;
+        }
+        self.table[slot] = position as u32 + 1;
+    }
+
+    fn rebuild_table(&mut self, size: usize) {
+        self.table.clear();
+        self.table.resize(size, 0);
+        let mask = size - 1;
+        for (position, &hash) in self.hashes.iter().enumerate() {
+            let mut slot = slot_of(hash, mask);
+            while self.table[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.table[slot] = position as u32 + 1;
+        }
+    }
+
+    /// Empties the table slot that holds `position` (backward-shift deletion,
+    /// so linear probing stays valid without tombstones).
+    fn erase_position(&mut self, position: usize) {
+        let mask = self.table.len() - 1;
+        let wanted = position as u32 + 1;
+        let mut hole = slot_of(self.hashes[position], mask);
+        while self.table[hole] != wanted {
+            hole = (hole + 1) & mask;
+        }
+        let mut probe = hole;
+        loop {
+            probe = (probe + 1) & mask;
+            let entry = self.table[probe];
+            if entry == 0 {
+                break;
+            }
+            let ideal = slot_of(self.hashes[entry as usize - 1], mask);
+            let within = if hole <= probe {
+                hole < ideal && ideal <= probe
+            } else {
+                hole < ideal || ideal <= probe
+            };
+            if !within {
+                self.table[hole] = entry;
+                hole = probe;
+            }
+        }
+        self.table[hole] = 0;
+    }
+
+    /// Removes the element at `position`; later positions shift down by one.
     pub(crate) fn remove(&mut self, position: usize) -> i64 {
+        if !self.indexed {
+            return self.items.remove(position);
+        }
+        self.erase_position(position);
+        let last = position + 1 == self.items.len();
         let item = self.items.remove(position);
-        self.reindex();
+        self.hashes.remove(position);
+        if !last {
+            let boundary = position as u32 + 1;
+            for entry in &mut self.table {
+                if *entry > boundary {
+                    *entry -= 1;
+                }
+            }
+        }
         item
+    }
+
+    /// Removes and returns the most recently added element.
+    pub(crate) fn pop_last(&mut self) -> Option<i64> {
+        if self.items.is_empty() {
+            return None;
+        }
+        let position = self.items.len() - 1;
+        Some(self.remove(position))
     }
 
     pub(crate) fn clear(&mut self) {
         self.items.clear();
-        if let Some(index) = &mut self.index {
-            index.clear();
-        }
+        self.hashes.clear();
+        self.table.clear();
     }
 
-    /// Drops the index; the next [`SetData::find`] falls back to linear search
-    /// (and further inserts keep the index absent).
+    /// Drops the index; lookups scan linearly until [`SetData::reindex`].
     pub(crate) fn invalidate(&mut self) {
-        self.index = None;
+        self.indexed = false;
+        self.hashes.clear();
+        self.table.clear();
     }
 
-    fn reindex(&mut self) {
-        let Some(index) = &mut self.index else {
-            return;
-        };
-        index.clear();
-        index.reserve(self.items.len());
-        for (position, &item) in self.items.iter().enumerate() {
-            index
-                .entry(set_element_hash(item))
-                .or_default()
-                .push(position as u32);
+    /// Rebuilds the index over the current elements after a bulk mutation of
+    /// the raw vector. Equal elements are not merged: the callers only filter
+    /// or reorder elements that were already unique.
+    pub(crate) fn reindex(&mut self) {
+        self.hashes.clear();
+        self.table.clear();
+        self.indexed = true;
+        let hashes: Vec<u64> = self
+            .items
+            .iter()
+            .map(|&item| set_element_hash(item))
+            .collect();
+        self.hashes = hashes;
+        let mut size = 8;
+        while size < self.items.len() * 2 {
+            size *= 2;
         }
+        self.rebuild_table(size);
     }
 }
 
@@ -1406,7 +1541,8 @@ pub(crate) fn dict_view_elements(view: &value::DictViewState) -> Option<Vec<i64>
 
 /// Set-like equality: same size and every element of `left` in `right`.
 pub(crate) fn set_like_equal(left: &[i64], right: &[i64]) -> bool {
-    left.len() == right.len() && left.iter().all(|item| set_contains(right, *item))
+    let probe = SetProbe::new(right);
+    left.len() == right.len() && left.iter().all(|item| probe.contains(*item))
 }
 
 /// Set operators supported on sets and `dict_keys`/`dict_items` views.
@@ -1521,7 +1657,8 @@ pub(crate) fn set_inclusion(a: i64, b: i64, ordering: SetOrdering) -> Option<boo
     }
     let left = set_like_elements(a)?;
     let right = set_like_elements(b)?;
-    let subset = left.iter().all(|item| set_contains(&right, *item));
+    let probe = SetProbe::new(&right);
+    let subset = left.iter().all(|item| probe.contains(*item));
     Some(match ordering {
         SetOrdering::Subset => subset,
         SetOrdering::ProperSubset => subset && left.len() != right.len(),

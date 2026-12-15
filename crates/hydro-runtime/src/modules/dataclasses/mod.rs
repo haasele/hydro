@@ -1129,6 +1129,7 @@ pub(crate) fn install_class_method(
             state.method_positions.insert(name.to_string(), position);
         }
     }
+    value::bump_class_epoch();
     heap::write_barrier_edge(class, function);
 }
 

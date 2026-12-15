@@ -279,6 +279,9 @@ fn micros(duration: Duration) -> u64 {
 /// Records one completed collection. `pause` is the stop-the-world time
 /// (local mode: the whole collection), `mark`/`sweep` are the phase times.
 fn record_collection(pause: Duration, mark: Duration, sweep: Duration, freed: usize) {
+    // A freed class may be reallocated at the same address: drop every cached
+    // class-attribute lookup (see `value::class_lookup`).
+    crate::value::bump_class_epoch();
     let pause_us = micros(pause);
     STAT_COLLECTIONS.fetch_add(1, Ordering::Relaxed);
     STAT_PAUSE_TOTAL_US.fetch_add(pause_us, Ordering::Relaxed);
@@ -4819,6 +4822,7 @@ fn collect_state(heap: &mut HeapState, extra_root: Option<i64>) -> usize {
     let mark_time = mark_start.elapsed();
     let sweep_start = Instant::now();
     let freed = sweep(heap);
+    crate::value::bump_class_epoch();
     let sweep_time = sweep_start.elapsed();
     heap.last_collection_objects = heap.objects.len();
     heap.last_collection_stack_bytes = crate::core::fiber::live_stack_bytes();
@@ -4861,8 +4865,12 @@ fn sweep(heap: &mut HeapState) -> usize {
         objects,
         addresses,
         pool,
+        threshold,
         ..
     } = heap;
+    // Room for the allocations up to the next collection: without it every
+    // cycle regrew (and rehashed) both registries from the survivors.
+    let headroom = (*threshold).min(1 << 20);
     objects.retain(|&obj| {
         // SAFETY: `obj` is a live registered object. White objects are
         // unreachable and released exactly once; every surviving colour
@@ -4883,18 +4891,21 @@ fn sweep(heap: &mut HeapState) -> usize {
     // (`reserve` is a no-op when the old capacity already covers the smaller
     // live set), so no collection path allocates a fresh set.
     addresses.clear();
-    addresses.reserve(objects.len());
+    addresses.reserve(objects.len() + headroom);
+    objects.reserve(headroom);
     addresses.extend(objects.iter().map(|&obj| obj as usize));
 
     // A tracked finalizer record must not outlive its cell: the pool may hand
     // the address to a new object, which must be finalizable again.
     forget_finalized_local(addresses);
 
-    if capacity_is_oversized(objects.capacity(), objects.len()) {
+    if capacity_is_oversized(objects.capacity(), objects.len() + headroom) {
         objects.shrink_to_fit();
+        objects.reserve(headroom);
     }
-    if capacity_is_oversized(addresses.capacity(), addresses.len()) {
+    if capacity_is_oversized(addresses.capacity(), addresses.len() + headroom) {
         addresses.shrink_to_fit();
+        addresses.reserve(headroom);
     }
 
     freed
@@ -6754,6 +6765,8 @@ mod tests {
         mark_survivor(live_a_tagged);
         mark_survivor(live_b_tagged);
 
+        // No growth headroom: this test pins the exact reuse of the allocations.
+        heap.threshold = 0;
         let objects_capacity = heap.objects.capacity();
         let addresses_capacity = heap.addresses.capacity();
 

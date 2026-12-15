@@ -39,7 +39,6 @@
 //! from the resumer's frame, and a precise collection must not break that
 //! cycle by reclaiming the cell whose native stack it is executing on.
 
-use std::alloc::{self, Layout};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -403,12 +402,26 @@ pub(crate) fn unraisable_reports() -> u64 {
 
 impl AlignedStack {
     fn new(size: usize) -> Option<AlignedStack> {
-        let layout = Layout::from_size_align(size, 16).ok()?;
-        // SAFETY: the layout has a non-zero size.
-        let ptr = unsafe { alloc::alloc(layout) };
-        if ptr.is_null() {
+        // Anonymous private mapping: every page starts zeroed and is returned
+        // to the kernel on release, so a later stack can never inherit stale
+        // words that the conservative scan would mistake for live references
+        // (a recycled allocator chunk did, and needed a 1 MiB wipe per
+        // finished generator). Untouched pages cost nothing.
+        // SAFETY: plain anonymous mapping request; the result is checked.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
             return None;
         }
+        let ptr = ptr.cast::<u8>();
         LIVE_STACK_BYTES.fetch_add(size as u64, Ordering::Relaxed);
         LIVE_STACKS.fetch_add(1, Ordering::Relaxed);
         Some(AlignedStack { ptr, len: size })
@@ -437,12 +450,9 @@ impl AlignedStack {
         if self.ptr.is_null() || self.len == 0 {
             return;
         }
-        let Ok(layout) = Layout::from_size_align(self.len, 16) else {
-            return;
-        };
-        // SAFETY: the pointer/layout pair is exactly what `new` allocated;
+        // SAFETY: the pointer/length pair is exactly what `new` mapped;
         // `release` runs at most once per allocation.
-        unsafe { alloc::dealloc(self.ptr, layout) };
+        unsafe { libc::munmap(self.ptr.cast(), self.len) };
         LIVE_STACK_BYTES.fetch_sub(self.len as u64, Ordering::Relaxed);
         LIVE_STACKS.fetch_sub(1, Ordering::Relaxed);
         self.ptr = std::ptr::null_mut();
@@ -855,27 +865,10 @@ impl FiberState {
         // be wiped; drop the descriptors so no collection walks them.
         self.saved_roots.clear();
         self.frame_owner = std::ptr::null_mut();
-        // The stack and both register frames are dead: zero them so the
-        // conservative roots registered for the object's lifetime cannot
-        // retain values the body left behind.
-        if !self.stack.ptr.is_null() && self.stack.len > 0 {
-            // SAFETY: the stack allocation is owned by `self` and outlives
-            // this call; nothing runs on it any more. `None` is a valid
-            // tagged value, so a retained frame record that still points at
-            // these (dead) precise slots reports `None` locals instead of
-            // feeding the collector an invalid word.
-            let words = self.stack.len / std::mem::size_of::<i64>();
-            let slots = self.stack.ptr as *mut i64;
-            for index in 0..words {
-                unsafe { *slots.add(index) = NONE };
-            }
-            let rest = self.stack.len % std::mem::size_of::<i64>();
-            if rest > 0 {
-                unsafe {
-                    std::ptr::write_bytes(slots.cast::<u8>().add(words * 8), 0, rest);
-                }
-            }
-        }
+        // The stack storage is released at the end of this function, so it is
+        // not wiped word by word first (1 MiB of stores per finished generator
+        // dominated generator-heavy programs). The collector skips the range
+        // once `done` is set and the frame records above were cleared.
         // SAFETY: both contexts are owned storage of `self`; a finished fiber
         // is never switched to again.
         unsafe {

@@ -23,6 +23,31 @@ initial state of the first runnable core.
   json_dumps 0.18 (0.17), json_loads 0.19 (0.16), dict_insert 0.20 (0.18),
   string_concat 0.24 (0.21), list_comp 0.24 (0.22), sum_genexp 0.68 (0.62).
 
+### Performance — pybench gap (set ops, closures, attributes, StringIO)
+
+Found by running the user-supplied pybench (53 workloads) against CPython; the
+worst offenders were 10–1000× slower.
+
+- Sets: `SetData` is an open-addressing index with stored hashes; sets built by
+  `set(...)`/`pop`/`discard`/`*_update` keep it (they used to invalidate it, so
+  every set operation was O(n·m)); intersections/differences/equality probe
+  the larger operand through a temporary index. `a & b` on 20k elements:
+  343 ms → 0.2 ms.
+- `a - b` on non-set operands no longer calls `is_iterable(a)` first (it
+  raised and cleared a `TypeError` per float subtraction).
+- Closure calls with captures take the exact-positional fast path in
+  `call_kw` (no signature binder, no `__kwdefaults__` lock); closure cell
+  reads and unbound-sentinel checks are lock-free; global lookups build their
+  key on the stack and use a non-SipHash hasher. Recursive closure `fib(32)`:
+  4.8 s → 1.4 s.
+- Class attribute lookups are memoised (epoch-invalidated); instance attribute
+  tables answer reserved-name payload probes with one atomic load when they
+  never held one. Method-call micro benchmark 374 ms → 232 ms.
+- `io.StringIO.write` appends to a pending tail (20k writes 562 → 21 ms);
+  `deque` length checks no longer copy the deque; finished generators no
+  longer wipe their 1 MiB stack (fiber stacks are anonymous mappings, which
+  start zeroed); the local-heap sweep keeps allocation headroom.
+
 ### Official tests — round 16 (C34/C34b)
 
 - Runtime and stdlib compatibility fixes: lazy keyword-accepting `enumerate`

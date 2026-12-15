@@ -5659,7 +5659,7 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let Some(data) = deque_ensure_data(obj) else {
                 return type_error("deque instance has no storage");
             };
-            if deque_items(obj).is_empty() {
+            if deque_len(obj) == 0 {
                 return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
             }
             let mut popped = NONE;
@@ -5777,7 +5777,7 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let Some(data) = deque_ensure_data(obj) else {
                 return type_error("deque instance has no storage");
             };
-            let length = deque_items(obj).len();
+            let length = deque_len(obj);
             if let Some(limit) = deque_limit(obj) {
                 if length >= limit {
                     return exc::raise_with_message(
@@ -5859,7 +5859,7 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let Some(data) = deque_ensure_data(obj) else {
                 return type_error("deque instance has no storage");
             };
-            let length = deque_items(obj).len();
+            let length = deque_len(obj);
             if length == 0 {
                 return NONE;
             }
