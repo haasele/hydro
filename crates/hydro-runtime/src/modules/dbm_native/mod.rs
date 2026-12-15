@@ -163,8 +163,8 @@ mod imp {
     const DBM_REPLACE: c_int = 1;
     const DBM_INSERT: c_int = 0;
 
-    #[link(name = "gdbm")]
-    extern "C" {
+    lazy_c_lib! {
+        ["libgdbm.so.6", "libgdbm.so"];
         fn gdbm_open(
             file: *const c_char,
             block_size: c_int,
@@ -184,11 +184,10 @@ mod imp {
         fn gdbm_count(dbf: *mut c_void, count: *mut u64) -> c_int;
         fn gdbm_strerror(error: c_int) -> *const c_char;
         fn gdbm_errno_location() -> *mut c_int;
-        static gdbm_version_number: [c_int; 3];
     }
 
-    #[link(name = "gdbm_compat")]
-    extern "C" {
+    lazy_c_lib! {
+        ["libgdbm_compat.so.4", "libgdbm_compat.so"];
         fn dbm_open(file: *mut c_char, flags: c_int, mode: c_int) -> *mut c_void;
         fn dbm_close(dbf: *mut c_void);
         fn dbm_fetch(dbf: *mut c_void, key: Datum) -> Datum;
@@ -1738,7 +1737,15 @@ mod imp {
             (GDBM_MODULE, "_GDBM_VERSION") => {
                 // SAFETY: `gdbm_version_number` is a three-element constant
                 // array exported by libgdbm.
-                let version = unsafe { gdbm_version_number };
+                let version = {
+                    static CACHE: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    crate::lazy_c::int3(
+                        &["libgdbm.so.6", "libgdbm.so"],
+                        "gdbm_version_number\0",
+                        &CACHE,
+                    )
+                };
                 value::tuple_new(vec![
                     integer(i64::from(version[0])),
                     integer(i64::from(version[1])),

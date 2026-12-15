@@ -136,8 +136,8 @@ type UnparsedEntityDeclHandler = unsafe extern "C" fn(
     *const c_char,
 );
 
-#[link(name = "expat")]
-extern "C" {
+lazy_c_lib! {
+    ["libexpat.so.1", "libexpat.so"];
     fn XML_ParserCreate(encoding: *const c_char) -> XmlParser;
     fn XML_ParserCreateNS(encoding: *const c_char, separator: c_char) -> XmlParser;
     fn XML_ExternalEntityParserCreate(

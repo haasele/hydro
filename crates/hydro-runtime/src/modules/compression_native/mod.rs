@@ -172,8 +172,8 @@ struct BzStream {
     opaque: *mut c_void,
 }
 
-#[link(name = "bz2")]
-extern "C" {
+lazy_c_lib! {
+    ["libbz2.so.1.0", "libbz2.so.1", "libbz2.so"];
     fn BZ2_bzCompressInit(
         strm: *mut BzStream,
         block_size_100k: c_int,
@@ -275,8 +275,8 @@ struct LzmaStream {
     reserved_enum2: c_int,
 }
 
-#[link(name = "lzma")]
-extern "C" {
+lazy_c_lib! {
+    ["liblzma.so.5", "liblzma.so"];
     fn lzma_easy_encoder(strm: *mut LzmaStream, preset: u32, check: c_int) -> c_int;
     fn lzma_stream_encoder(
         strm: *mut LzmaStream,

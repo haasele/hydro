@@ -157,8 +157,8 @@ struct ZdictParams {
     dict_id: c_uint,
 }
 
-#[link(name = "zstd")]
-extern "C" {
+lazy_c_lib! {
+    ["libzstd.so.1", "libzstd.so"];
     fn ZSTD_versionString() -> *const c_char;
     fn ZSTD_versionNumber() -> c_uint;
     fn ZSTD_isError(code: usize) -> c_uint;

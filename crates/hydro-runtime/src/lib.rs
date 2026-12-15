@@ -32,11 +32,52 @@
 // IR values are wired in as their callers land, so unused items are expected.
 #![allow(dead_code)]
 
+/// Declares C functions of a shared library that is opened on first use
+/// (`dlopen`/`dlsym`) instead of being a startup dependency of every binary.
+///
+/// Every program that links the runtime used to load zlib, sqlite3, expat,
+/// bz2, lzma and gdbm before `main`, which cost roughly 0.6 ms of dynamic
+/// loading per process. The declarations keep the plain `fn name(args) -> ret;`
+/// shape of an `extern "C"` block, so call sites are unchanged.
+macro_rules! lazy_c_lib {
+    (
+        $libs:expr;
+        $(
+            $(#[link_name = $sym:literal])?
+            $vis:vis fn $name:ident($($arg:ident : $ty:ty),* $(,)?) $(-> $ret:ty)?;
+        )*
+    ) => {
+        $(
+            #[allow(non_snake_case, clippy::too_many_arguments)]
+            $vis unsafe fn $name($($arg: $ty),*) $(-> $ret)? {
+                static CACHE: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                let symbol: &'static str = lazy_c_sym!($name $(, $sym)?);
+                let address = crate::lazy_c::symbol(&$libs, symbol, &CACHE);
+                // SAFETY: the declaration mirrors the C prototype of the symbol.
+                let function: unsafe extern "C" fn($($ty),*) $(-> $ret)? =
+                    unsafe { std::mem::transmute::<usize, _>(address) };
+                unsafe { function($($arg),*) }
+            }
+        )*
+    };
+}
+
+macro_rules! lazy_c_sym {
+    ($name:ident) => {
+        concat!(stringify!($name), "\0")
+    };
+    ($name:ident, $sym:literal) => {
+        concat!($sym, "\0")
+    };
+}
+
 mod capi;
 mod concurrency;
 mod core;
 mod csv;
 mod gc;
+mod lazy_c;
 mod module_init;
 mod modules;
 mod native;

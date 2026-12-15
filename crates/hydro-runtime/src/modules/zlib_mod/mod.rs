@@ -119,8 +119,8 @@ struct ZStream {
     reserved: c_ulong,
 }
 
-#[link(name = "z")]
-extern "C" {
+lazy_c_lib! {
+    ["libz.so.1", "libz.so"];
     fn zlibVersion() -> *const c_char;
     fn deflateInit2_(
         strm: *mut ZStream,

@@ -226,8 +226,8 @@ const SQLITE_TEXT: c_int = 3;
 const SQLITE_BLOB: c_int = 4;
 const SQLITE_NULL: c_int = 5;
 
-#[link(name = "sqlite3")]
-extern "C" {
+lazy_c_lib! {
+    ["libsqlite3.so.0", "libsqlite3.so"];
     fn sqlite3_open_v2(
         filename: *const c_char,
         database: *mut *mut Sqlite3,
@@ -313,7 +313,6 @@ extern "C" {
         destructor: Destructor,
     );
     fn sqlite3_result_error(context: *mut SqliteContext, text: *const c_char, length: c_int);
-    #[allow(clippy::too_many_arguments)]
     fn sqlite3_create_function_v2(
         database: *mut Sqlite3,
         name: *const c_char,
