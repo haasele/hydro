@@ -1768,6 +1768,7 @@ module threading
   fn settrace min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn setprofile min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn _register_atexit min=1 max=18446744073709551615 ret=None params=["func"] dynamic_keywords=true
+  fn _shutdown min=0 max=0 ret=None params=[] dynamic_keywords=false
   const local ty=Any
   const BrokenBarrierError ty=Any
   const _dangling ty=List
@@ -3536,6 +3537,7 @@ module ast
   fn parse min=1 max=5 ret=Any params=[] dynamic_keywords=true
   fn unparse min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn walk min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn get_docstring min=1 max=2 ret=Any params=[] dynamic_keywords=false
   fn fix_missing_locations min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn copy_location min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _node_visit min=2 max=2 ret=Any params=[] dynamic_keywords=false
@@ -6249,6 +6251,7 @@ module _ast
   fn parse min=1 max=5 ret=Any params=[] dynamic_keywords=true
   fn unparse min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn walk min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn get_docstring min=1 max=2 ret=Any params=[] dynamic_keywords=false
   fn fix_missing_locations min=1 max=1 ret=Any params=[] dynamic_keywords=false
   fn copy_location min=2 max=2 ret=Any params=[] dynamic_keywords=false
   fn _node_visit min=2 max=2 ret=Any params=[] dynamic_keywords=false

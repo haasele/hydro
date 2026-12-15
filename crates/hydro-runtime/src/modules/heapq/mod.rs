@@ -656,10 +656,17 @@ fn getattr_module(module: &str, name: &str) -> Option<i64> {
     if module != "heapq" {
         return None;
     }
+    // When the accelerator is blocked, importing `heapq` serves the pure
+    // Python module, whose functions report `__module__ == 'heapq'`.
+    let owner = if super::module_is_blocked("_heapq") {
+        "heapq"
+    } else {
+        "_heapq"
+    };
     let spec = hydro_ir::stdlib::module("_heapq")?;
     let function = spec.functions.iter().find(|item| item.name == name)?;
     Some(value::native_function_cached(
-        "_heapq",
+        owner,
         function.name,
         function.max_args,
     ))

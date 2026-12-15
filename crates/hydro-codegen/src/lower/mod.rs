@@ -1179,7 +1179,7 @@ fn body_order(program: &Program, options: &CodegenOptions) -> Vec<usize> {
 /// module bodies, deferred-import initializers and synthesized helpers — have
 /// no entry and keep their first statement line.
 fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
-    fn walk(stmts: &[Stmt], lines: &mut HashMap<FunctionId, u32>) {
+    fn walk(program: &Program, stmts: &[Stmt], lines: &mut HashMap<FunctionId, u32>) {
         for stmt in stmts {
             match &stmt.kind {
                 StmtKind::Closure { function, .. } => {
@@ -1187,7 +1187,14 @@ fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
                 }
                 StmtKind::ClassDef { methods, .. } => {
                     for method in methods {
-                        lines.entry(method.function).or_insert(stmt.line);
+                        let line = program
+                            .functions
+                            .get(method.function as usize)
+                            .and_then(|function| function.body.first())
+                            .map(|first| first.line)
+                            .filter(|line| *line != 0)
+                            .unwrap_or(stmt.line);
+                        lines.entry(method.function).or_insert(line);
                     }
                 }
                 StmtKind::If {
@@ -1195,8 +1202,8 @@ fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
                     else_body,
                     ..
                 } => {
-                    walk(then_body, lines);
-                    walk(else_body, lines);
+                    walk(program, then_body, lines);
+                    walk(program, else_body, lines);
                 }
                 StmtKind::While {
                     body, else_body, ..
@@ -1207,8 +1214,8 @@ fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
                 | StmtKind::ForEach {
                     body, else_body, ..
                 } => {
-                    walk(body, lines);
-                    walk(else_body, lines);
+                    walk(program, body, lines);
+                    walk(program, else_body, lines);
                 }
                 StmtKind::Try {
                     body,
@@ -1222,12 +1229,12 @@ fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
                     else_body,
                     finally_body,
                 } => {
-                    walk(body, lines);
+                    walk(program, body, lines);
                     for handler in handlers {
-                        walk(&handler.body, lines);
+                        walk(program, &handler.body, lines);
                     }
-                    walk(else_body, lines);
-                    walk(finally_body, lines);
+                    walk(program, else_body, lines);
+                    walk(program, finally_body, lines);
                 }
                 _ => {}
             }
@@ -1235,7 +1242,7 @@ fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
     }
     let mut lines = HashMap::new();
     for function in &program.functions {
-        walk(&function.body, &mut lines);
+        walk(program, &function.body, &mut lines);
     }
     lines
 }
@@ -4690,13 +4697,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// already one of the `True`/`False` sentinels (compared results, bool
     /// literals), so testing it is one compare instead of the general
     /// immediate/heap truthiness dispatch.
-    fn truthy_cond_typed(&mut self, expr: &Expr, value: Value) -> Result<Value, CodegenError> {
-        if expr.ty == Type::Bool {
-            return Ok(self
-                .builder
-                .ins()
-                .icmp_imm(IntCC::NotEqual, value, FALSE_TAG));
-        }
+    fn truthy_cond_typed(&mut self, _expr: &Expr, value: Value) -> Result<Value, CodegenError> {
+        // A value statically typed `bool` can still be an arbitrary object at
+        // runtime (`__gt__` returning a custom truthiness object), so never
+        // bypass the protocol dispatch.
         self.truthy_cond(value)
     }
 
@@ -5131,7 +5135,18 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         .ins()
                         .stack_store(method_name, names_slot, (index * 8) as i32);
 
+                    let method_line = self
+                        .program
+                        .functions
+                        .get(method.function as usize)
+                        .and_then(|function| function.body.first())
+                        .map(|first| first.line)
+                        .filter(|line| *line != 0)
+                        .unwrap_or(self.current_line);
+                    let saved_line = self.current_line;
+                    self.current_line = method_line;
                     let function = self.lower_function_ref(method.function)?;
+                    self.current_line = saved_line;
                     self.scratch_push(function)?;
                     self.builder
                         .ins()
@@ -7489,6 +7504,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // `try` body.
         self.exc_target = inner_exc;
         self.lower_stmts(body)?;
+        // Exception dispatch below runs runtime helpers from the `try` line;
+        // do not publish that line over the raise/call site recorded by the
+        // body (traceback line numbers and `frame_is_raise_site` rely on it).
+        self.current_line = 0;
         if !self.terminated {
             if else_body.is_empty() {
                 self.emit_finally_normal(cleanup, after)?;
@@ -7784,6 +7803,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // `try` body.
         self.exc_target = inner_exc;
         self.lower_stmts(body)?;
+        // The `except*` dispatch helpers run from the `try` line; keep the
+        // line of the actual raise/call site current.
+        self.current_line = 0;
         if !self.terminated {
             if else_body.is_empty() {
                 self.emit_finally_normal(cleanup, after)?;
@@ -10152,10 +10174,13 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// a string as a docstring when it is the first statement, so anything
     /// else (including an undocumented body) yields `None`.
     fn function_docstring(function: &Function) -> Option<&str> {
-        let statement = function
-            .body
-            .iter()
-            .find(|statement| !matches!(&statement.kind, StmtKind::CellInit { .. }))?;
+        // A class-body method carries a synthetic leading `Pass` marker whose
+        // line is its `def` line (for `co_firstlineno`); skip it along with the
+        // CellInit prologue.
+        let mut statements = function.body.iter().skip_while(|statement| {
+            matches!(&statement.kind, StmtKind::CellInit { .. } | StmtKind::Pass)
+        });
+        let statement = statements.next()?;
         match &statement.kind {
             StmtKind::Expr(expression) => match &expression.kind {
                 ExprKind::Const(Const::Str(text)) => Some(text.as_str()),

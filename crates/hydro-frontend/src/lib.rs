@@ -6327,6 +6327,7 @@ pub(crate) fn build_initializers(
 fn placeholder_function(function: &hydro_ir::Function, inf: &mut Infer) -> HFunction {
     HFunction {
         name: function.name.clone(),
+        class_method: false,
         params: function
             .params
             .iter()

@@ -95,6 +95,9 @@ fn threading_call(function: &str, args: &[i64]) -> i64 {
             crate::modules::atexit::call("register", args);
             NONE
         },
+        // The native thread registry joins worker threads on process exit;
+        // this explicit pre-shutdown hook is a no-op.
+        "_shutdown" => NONE,
         "excepthook" | "__excepthook__" => threading_excepthook(args),
         // The trace/profile hooks are importable but inert: the runtime has
         // no per-line trace callback machinery. CPython stores them and

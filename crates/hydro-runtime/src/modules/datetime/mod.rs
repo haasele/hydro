@@ -3021,11 +3021,65 @@ fn fromtimestamp_method(args: &[i64]) -> i64 {
         Ok(micros) => micros,
         Err(err) => return err,
     };
+    if tzinfo == NONE {
+        return match local_parts_from_micros(micros) {
+            Some(parts) => new_datetime(
+                Date {
+                    year: parts.year,
+                    month: parts.month,
+                    day: parts.day,
+                },
+                Time {
+                    hour: parts.hour,
+                    minute: parts.minute,
+                    second: parts.second,
+                    microsecond: parts.microsecond,
+                },
+                NONE,
+                0,
+            ),
+            None => {
+                let parts = match parts_from_micros(micros) {
+                    Ok(parts) => parts,
+                    Err(err) => return err,
+                };
+                datetime_in_zone(&parts, NONE)
+            }
+        };
+    }
     let parts = match parts_from_micros(micros) {
         Ok(parts) => parts,
         Err(err) => return err,
     };
     datetime_in_zone(&parts, tzinfo)
+}
+
+/// Local wall-clock parts plus the UTC offset and zone name at `micros`
+/// (microseconds since the Unix epoch).
+fn local_parts_from_micros(micros: i128) -> Option<Parts> {
+    let local = local_zone_from_micros(micros)?;
+    let (parts, _, _) = local;
+    Some(parts)
+}
+
+fn local_zone_from_micros(micros: i128) -> Option<(Parts, i64, String)> {
+    let seconds = micros.div_euclid(i128::from(MICROS_PER_SECOND));
+    let microsecond = micros.rem_euclid(i128::from(MICROS_PER_SECOND)) as u32;
+    let seconds = i64::try_from(seconds).ok()?;
+    let local = crate::modules::time::local_time_at(seconds)?;
+    Some((
+        Parts {
+            year: local.year,
+            month: local.month,
+            day: local.day,
+            hour: local.hour,
+            minute: local.minute,
+            second: local.second,
+            microsecond,
+        },
+        local.gmtoff,
+        local.zone,
+    ))
 }
 
 fn combine_method(args: &[i64]) -> i64 {
@@ -3696,27 +3750,70 @@ fn astimezone_method(args: &[i64]) -> i64 {
     if kind_of(receiver) != Some(Kind::DateTime) {
         return type_error("astimezone() requires a datetime object");
     }
-    let tzinfo = match args.get(1).copied() {
+    let requested = match args.get(1).copied() {
         Some(candidate) => match tzinfo_argument(candidate) {
-            Ok(tzinfo) => tzinfo,
+            Ok(tzinfo) => Some(tzinfo),
             Err(err) => return err,
         },
-        None => globals::registry_get(TIMEZONE_UTC_KEY).unwrap_or(NONE),
+        None => None,
     };
     let Some(parts) = parts_of(receiver) else {
         return invalid_instance("invalid datetime object");
     };
-    let mut micros = i128::from(unix_seconds(&parts)) * 1_000_000 + i128::from(parts.microsecond);
-    match offset_of(receiver) {
-        Ok(Some(offset)) => micros -= offset,
-        Ok(None) => {}
-        Err(err) => return err,
-    }
-    let parts = match parts_from_micros(micros) {
-        Ok(parts) => parts,
+    let receiver_offset = match offset_of(receiver) {
+        Ok(offset) => offset,
         Err(err) => return err,
     };
-    datetime_in_zone(&parts, tzinfo)
+    let mut micros = i128::from(unix_seconds(&parts)) * 1_000_000 + i128::from(parts.microsecond);
+    match receiver_offset {
+        Some(offset) => micros -= offset,
+        None => {
+            // A naive datetime is interpreted in the local timezone.
+            let Some(seconds) = crate::modules::time::local_timestamp_at(
+                parts.year,
+                parts.month,
+                parts.day,
+                parts.hour,
+                parts.minute,
+                parts.second,
+            ) else {
+                return exc::raise_with_message(OVERFLOW_ERROR, "timestamp out of range");
+            };
+            micros = i128::from(seconds) * 1_000_000 + i128::from(parts.microsecond);
+        }
+    }
+    match requested {
+        Some(tzinfo) if tzinfo != NONE => {
+            let parts = match parts_from_micros(micros) {
+                Ok(parts) => parts,
+                Err(err) => return err,
+            };
+            datetime_in_zone(&parts, tzinfo)
+        }
+        _ => {
+            let Some((local, gmtoff, zone)) = local_zone_from_micros(micros) else {
+                return exc::raise_with_message(OVERFLOW_ERROR, "timestamp out of range");
+            };
+            let offset = Delta(i128::from(gmtoff) * i128::from(MICROS_PER_SECOND));
+            let name = value::str_alloc(zone);
+            let tzinfo = timezone_instance(offset, name);
+            new_datetime(
+                Date {
+                    year: local.year,
+                    month: local.month,
+                    day: local.day,
+                },
+                Time {
+                    hour: local.hour,
+                    minute: local.minute,
+                    second: local.second,
+                    microsecond: local.microsecond,
+                },
+                tzinfo,
+                0,
+            )
+        }
+    }
 }
 
 /// The calendar date of a `date`/`datetime` receiver.
@@ -3767,7 +3864,7 @@ fn timetuple_method(args: &[i64]) -> i64 {
     };
     let weekday = i64::from(iso_weekday(parts.year, parts.month, parts.day)) - 1;
     let yday = i64::from(day_of_year(&parts));
-    value::tuple_new(vec![
+    let items = [
         encode(parts.year),
         encode(i64::from(parts.month)),
         encode(i64::from(parts.day)),
@@ -3777,7 +3874,8 @@ fn timetuple_method(args: &[i64]) -> i64 {
         encode(weekday),
         encode(yday),
         encode(-1),
-    ])
+    ];
+    crate::modules::time::struct_time_new(&items, value::NONE, value::NONE)
 }
 
 fn toordinal_method(args: &[i64]) -> i64 {

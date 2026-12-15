@@ -1643,7 +1643,7 @@ fn mutableset_remove(args: &[i64]) -> i64 {
         return NONE;
     }
     if !value::truthy(found) {
-        return exc::raise_with_message(KEY_ERROR, &value::repr(elem));
+        return exc::raise_key_error(elem);
     }
     call_method(this, b"discard", &[elem])
 }

@@ -113,8 +113,34 @@ LONG_TIMEOUT = 5 * 60.0
 # that contains Python's regression test suite
 TEST_SUPPORT_DIR = os.path.dirname(os.path.abspath(__file__))
 TEST_HOME_DIR = os.path.dirname(TEST_SUPPORT_DIR)
+if not os.path.isdir(os.path.join(TEST_HOME_DIR, 'translationdata')):
+    # Hydro: test.support lives in the vendored stdlib, while the official
+    # harness exposes the pinned source test data on sys.path.
+    for _candidate in sys.path:
+        if not _candidate:
+            continue
+        _test_dir = os.path.join(_candidate, 'test')
+        if os.path.isdir(os.path.join(_test_dir, 'translationdata')):
+            TEST_HOME_DIR = _test_dir
+            break
+    del _candidate
 STDLIB_DIR = os.path.dirname(TEST_HOME_DIR)
 REPO_ROOT = os.path.dirname(STDLIB_DIR)
+if not os.path.isdir(os.path.join(REPO_ROOT, 'Tools')):
+    # Hydro: the vendored stdlib root has no CPython Tools/ tree; the official
+    # test harness exposes the pinned source Tools/ next to a sys.path root, so
+    # locate that root for source-tool tests (i18n_helper/pygettext).
+    for _candidate in sys.path:
+        if not _candidate:
+            continue
+        if (os.path.basename(_candidate.rstrip(os.sep)) == 'Lib'
+                and os.path.isdir(os.path.join(os.path.dirname(_candidate.rstrip(os.sep)), 'Tools'))):
+            REPO_ROOT = os.path.dirname(_candidate.rstrip(os.sep))
+            break
+        if os.path.isdir(os.path.join(_candidate, 'Tools')):
+            REPO_ROOT = _candidate
+            break
+    del _candidate
 
 
 class Error(Exception):

@@ -503,8 +503,23 @@ fn calendar_helpers_match_cpython() {
     let stamp = call(TIMESTAMP_METHOD, &[moment]);
     assert_eq!(value::as_float(stamp), Some(1_700_000_000.0));
 
+    // A naive `fromtimestamp` interprets the timestamp in the local timezone,
+    // like CPython; an explicit UTC zone gives the UTC wall clock.
     let rebuilt = call(FROMTIMESTAMP_METHOD, &[stamp]);
-    assert_eq!(as_text(call(STR_METHOD, &[rebuilt])), "2023-11-14 22:13:20");
+    let local = crate::modules::time::local_time_at(1_700_000_000).expect("local time");
+    assert_eq!(
+        as_text(call(STR_METHOD, &[rebuilt])),
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            local.year, local.month, local.day, local.hour, local.minute, local.second
+        )
+    );
+    let utc = timezone_instance_for(0, None);
+    let rebuilt_utc = call(FROMTIMESTAMP_METHOD, &[stamp, utc]);
+    assert_eq!(
+        as_text(call(STR_METHOD, &[rebuilt_utc])),
+        "2023-11-14 22:13:20+00:00"
+    );
 
     let date_part = call(DATE_METHOD, &[moment]);
     assert_eq!(as_text(call(STR_METHOD, &[date_part])), "2023-11-14");

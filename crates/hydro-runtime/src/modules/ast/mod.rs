@@ -1257,6 +1257,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "parse" => parse_source(args, &[]),
         "unparse" => unparse(args),
         "walk" => walk(args),
+        "get_docstring" => get_docstring(args),
         "copy_location" => copy_location(args),
         "fix_missing_locations" => fix_missing_locations(args),
         "_node_visit" => match (args.first(), args.get(1)) {
@@ -1416,9 +1417,60 @@ fn parse_source(args: &[i64], keywords: &[(String, i64)]) -> i64 {
     if is_ast_instance(source_value) {
         return source_value;
     }
-    let Some(source) = value::as_str(source_value) else {
+    let decoded_source: Option<String> = if let Some(text) = value::as_str(source_value) {
+        Some(text.to_string())
+    } else if let Some(bytes) = value::as_bytes(source_value) {
+        let bytes = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            &bytes[3..]
+        } else {
+            bytes
+        };
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Some(text.to_string()),
+            Err(_) => {
+                // A PEP 263 coding cookie selects a non-UTF-8 source encoding.
+                let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]);
+                let encoding = head
+                    .lines()
+                    .take(2)
+                    .find_map(|line| {
+                        let trimmed = line.trim_start();
+                        if !trimmed.starts_with('#') {
+                            return None;
+                        }
+                        let (_, rest) = trimmed.split_once("coding")?;
+                        let rest = rest.trim_start();
+                        let rest = rest.strip_prefix(':')?.trim_start();
+                        let rest = rest.strip_prefix('=')?.trim_start();
+                        let name: String = rest
+                            .chars()
+                            .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+                            .collect();
+                        (!name.is_empty()).then_some(name)
+                    })
+                    .unwrap_or_else(|| "latin-1".to_string());
+                let decoded = if encoding.eq_ignore_ascii_case("latin-1")
+                    || encoding.eq_ignore_ascii_case("iso-8859-1")
+                {
+                    Some(bytes.iter().map(|byte| *byte as char).collect::<String>())
+                } else {
+                    None
+                };
+                match decoded {
+                    Some(text) => Some(text),
+                    None => {
+                        return exc::raise_with_message(
+                            VALUE_ERROR,
+                            &format!("unknown encoding: {encoding}"),
+                        )
+                    }
+                }
+            }
+        }
+    } else {
         return type_error("parse() argument 'source' must be a string");
     };
+    let source = decoded_source.unwrap_or_default();
     let filename = match filename {
         NONE => "<unknown>".to_string(),
         value => match value::as_str(value) {
@@ -1440,7 +1492,6 @@ fn parse_source(args: &[i64], keywords: &[(String, i64)]) -> i64 {
     if feature_version != NONE && !valid_feature_version(feature_version) {
         return type_error("parse() argument 'feature_version' must be an int or a version tuple");
     }
-    let source = source.to_string();
     // Parsed nodes are accumulated in Rust-side vectors the collector cannot
     // scan; root each one until the parse returns so a collection mid-parse
     // cannot free a node that is not yet attached to its parent.
@@ -7519,6 +7570,59 @@ fn copy_location(args: &[i64]) -> i64 {
         }
     }
     new_node
+}
+
+/// `ast.get_docstring(node, clean=True)`: the string docstring of a module,
+/// function or class node, cleaned with `inspect.cleandoc` when requested.
+fn get_docstring(args: &[i64]) -> i64 {
+    let Some(&node) = args.first() else {
+        return type_error("get_docstring() missing 1 required positional argument: 'node'");
+    };
+    if !is_ast_instance(node) {
+        return type_error("get_docstring() argument must be an AST node");
+    }
+    let Some(name) = node_name(node) else {
+        return type_error("get_docstring() argument must be an AST node");
+    };
+    if !matches!(name, "Module" | "FunctionDef" | "AsyncFunctionDef" | "ClassDef") {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("'{name}' can't have docstrings"),
+        );
+    }
+    let clean = match args.get(1).copied() {
+        None => true,
+        Some(flag) => value::truthy(flag),
+    };
+    if exc::pending() {
+        return NONE;
+    }
+    let body = field(node, "body");
+    let Some(statements) = value::as_list(body) else {
+        return NONE;
+    };
+    let Some(&first) = statements.first() else {
+        return NONE;
+    };
+    if node_name(first) != Some("Expr") {
+        return NONE;
+    }
+    let expression = field(first, "value");
+    if node_name(expression) != Some("Constant") {
+        return NONE;
+    }
+    let constant = field(expression, "value");
+    let Some(text) = value::as_str(constant) else {
+        return NONE;
+    };
+    let text = value::str_alloc(text.to_string());
+    if !clean {
+        return text;
+    }
+    let roots = heap::root_values(std::slice::from_ref(&text));
+    let cleaned = crate::modules::inspect::call("cleandoc", &[text]);
+    heap::release_roots(roots);
+    cleaned
 }
 
 /// `ast.PyCF_*` compiler flags, from `Include/cpython/compile.h`.

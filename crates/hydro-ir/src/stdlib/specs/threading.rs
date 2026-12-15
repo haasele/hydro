@@ -148,6 +148,9 @@ pub static THREADING: ModuleSpec = ModuleSpec {
         // `_register_atexit(func, *arg, **kwargs)`: CPython's internal
         // pre-shutdown callback registration.
         kw_dynamic("_register_atexit", 1, usize::MAX, Type::None, &["func"]),
+        // `threading._shutdown()`: interpreter-exit join of non-daemon
+        // threads; called by `multiprocessing.process.BaseProcess._bootstrap`.
+        f("_shutdown", 0, 0, Type::None),
     ],
     constants: &[
         // Empty base class; Hydro has no per-thread attribute storage.

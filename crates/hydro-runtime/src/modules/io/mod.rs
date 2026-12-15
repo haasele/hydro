@@ -3898,7 +3898,7 @@ fn open_fd_file(
     encoding: value::FileEncoding,
     buffering: i64,
 ) -> i64 {
-    let path = name.to_string();
+    let path = format!("<fd {name}>");
     let buffered = !(mode.binary && buffering == 0);
     let opened = match (mode.base, mode.plus) {
         ('r', false) => {
@@ -3921,6 +3921,7 @@ fn open_fd_file(
             file.set_class(value::FileClass::FileIO);
         }
     }
+    value::file_set_path_display(opened, value::PathDisplay::Fd(name));
     opened
 }
 
@@ -3946,6 +3947,19 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
         );
     };
     let path = path_os.to_string_lossy().into_owned();
+    let bytes_path = if value::as_str(args[0]).is_some() || value::as_path(args[0]).is_some() {
+        None
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            Some(path_os.as_os_str().as_bytes().to_vec())
+        }
+        #[cfg(not(unix))]
+        {
+            Some(path.clone().into_bytes())
+        }
+    };
 
     let (mode, file_encoding, mode_text, buffering) =
         match parse_open_mode_and_encoding(args) {
@@ -4028,6 +4042,9 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
         if let Some(file) = value::as_file(opened) {
             file.set_class(value::FileClass::FileIO);
         }
+    }
+    if let Some(bytes) = bytes_path {
+        value::file_set_path_display(opened, value::PathDisplay::Bytes(bytes));
     }
     opened
 }

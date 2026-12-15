@@ -2438,41 +2438,10 @@ fn sum_generator(generator: i64, start: i64) -> i64 {
     }
 }
 
-/// `enumerate(iterable, start)`: a list of `(index, value)` tuples. The
-/// result list is the root for the tuples built during the loop.
+/// `enumerate(iterable, start)`: a lazy `enumerate` iterator producing
+/// `(index, value)` pairs one step at a time.
 pub(crate) fn enumerate(iterable: i64, start: i64) -> i64 {
-    let Some(mut index) = integer_argument(start) else {
-        return NONE;
-    };
-    let iterator = iter::iter_new(iterable);
-    if exc::pending() {
-        return NONE;
-    }
-    let result = value::list_new(Vec::new());
-    loop {
-        let mut item = NONE;
-        let status = iter::iter_next(iterator, &mut item);
-        if exc::pending() {
-            return NONE;
-        }
-        if status == 0 {
-            break;
-        }
-        let tagged_index = ops::int_result(index);
-        if exc::pending() {
-            return NONE;
-        }
-        let pair = value::tuple_new(vec![tagged_index, item]);
-        if let Some(mut items) = value::list_items_mut(result) {
-            items.push(pair);
-            crate::heap::write_barrier_edge(result, pair);
-        }
-        index = match index.checked_add(1) {
-            Some(next) => next,
-            None => return exc::raise_with_message(OVERFLOW_ERROR, "integer overflow"),
-        };
-    }
-    result
+    value::enumerate_new(iterable, start)
 }
 
 /// `zip(*iterables)`: a lazy row iterator up to the shortest source.
@@ -4469,6 +4438,59 @@ pub(crate) fn call_kw(
     // entry points expect; every other builtin rejects keywords (matching its
     // direct call lowering).
     if let FunctionBody::Builtin(builtin) = &func.body {
+        // `enumerate(iterable, start=0)`: both parameters are positional or
+        // keyword. Merge positional and keyword slots, rejecting unknown or
+        // duplicate names with CPython's messages.
+        if matches!(builtin, Builtin::Enumerate) {
+            const PARAMS: [&str; 2] = ["iterable", "start"];
+            if argc > PARAMS.len() {
+                return builtin_arity_error("enumerate", "1 or 2", argc);
+            }
+            let mut slots: Vec<Option<i64>> = vec![None; PARAMS.len()];
+            if argc > 0 {
+                // SAFETY: NULL with argc > 0 was rejected at entry.
+                let positional = unsafe { std::slice::from_raw_parts(argv, argc) };
+                for (index, argument) in positional.iter().enumerate() {
+                    slots[index] = Some(*argument);
+                }
+            }
+            if kwargc > 0 {
+                if kw_argv.is_null() {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        "keyword arguments were passed without an argument buffer",
+                    );
+                }
+                // SAFETY: `kw_argv` holds `2 * kwargc` readable values.
+                let pairs = unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) };
+                for pair in pairs.as_chunks::<2>().0 {
+                    let Some(keyword) = value::as_str(pair[0]) else {
+                        return exc::raise_with_message(TYPE_ERROR, "keyword name must be str");
+                    };
+                    let Some(index) = PARAMS.iter().position(|param| *param == keyword) else {
+                        return exc::raise_with_message(
+                            TYPE_ERROR,
+                            &format!("enumerate() got an unexpected keyword argument '{keyword}'"),
+                        );
+                    };
+                    if slots[index].is_some() {
+                        return exc::raise_with_message(
+                            TYPE_ERROR,
+                            &format!("enumerate() got multiple values for argument '{keyword}'"),
+                        );
+                    }
+                    slots[index] = Some(pair[1]);
+                }
+            }
+            let Some(iterable) = slots[0] else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "enumerate() missing required argument 'iterable' (pos 1)",
+                );
+            };
+            let start = slots[1].unwrap_or_else(|| ops::int_result(0));
+            return enumerate(iterable, start);
+        }
         // `type(name, bases, namespace, **kwds)`: CPython forwards the
         // class-header keywords to the metaclass resolved from the bases
         // (`EnumType.__new__(..., boundary=..., _simple=...)`). `type(x, **kw)`
@@ -5553,6 +5575,46 @@ pub(crate) fn deferred_import(module: &str, member: Option<&str>, path: Option<&
             &format!("import of {module} halted; None in sys.modules"),
             module,
         );
+    }
+    if member == Some("*") {
+        // Runtime `from <module> import *` for an ImportError-guarded optional
+        // import: materialize the module (honouring a blocked `sys.modules`
+        // entry) and copy its public bindings into the calling module, or
+        // raise so the handler runs.
+        let module_value = if let Some(value) = modules::registry_lookup(module) {
+            value
+        } else {
+            let name_value = value::str_alloc(module.to_string());
+            let roots = crate::heap::root_values(&[name_value]);
+            let imported = modules::importlib::call("import_module", &[name_value]);
+            crate::heap::release_roots(roots);
+            if exc::pending() {
+                return NONE;
+            }
+            modules::registry_lookup(module).unwrap_or(imported)
+        };
+        let dict = methods::getattr(module_value, b"__dict__".as_ptr(), b"__dict__".len());
+        if exc::pending() {
+            return NONE;
+        }
+        let Some(pairs) = value::as_dict(dict) else {
+            return NONE;
+        };
+        let exports: Vec<(String, i64)> = pairs
+            .iter()
+            .filter_map(|(key, item)| {
+                let name = value::as_str(*key)?;
+                (!name.starts_with('_')).then(|| (name.to_string(), *item))
+            })
+            .collect();
+        let Some(caller) = exc::frame_module_at(0) else {
+            return NONE;
+        };
+        for (name, item) in exports {
+            globals::set(&caller, &name, item);
+            globals::set_in_view(&caller, &name, item);
+        }
+        return NONE;
     }
     let Some(member) = member else {
         if let Some(value) = modules::registry_lookup(module) {
@@ -12277,7 +12339,15 @@ fn instance_of(value: i64, class: i64) -> bool {
         return protocol_instance_of(value, class);
     }
     if value::class_display_name(class) == Some("tuple")
-        && crate::modules::collections::is_namedtuple_instance(value)
+        && (crate::modules::collections::is_namedtuple_instance(value)
+            || crate::modules::time::is_struct_time(value))
+    {
+        return true;
+    }
+    if value::as_defaultdict(value).is_some()
+        && (value::is_native_dict_class(class)
+            || (value::is_cached_type_class(class)
+                && value::class_display_name(class) == Some("defaultdict")))
     {
         return true;
     }
@@ -14431,9 +14501,12 @@ mod tests {
     fn enumerate_and_zip_values() {
         exc::init();
         let source = value::list_new(vec![string("a"), string("b")]);
-        assert_eq!(rendered(enumerate(source, int(0))), "[(0, 'a'), (1, 'b')]");
         assert_eq!(
-            rendered(enumerate(source, int(10))),
+            rendered(list_from(enumerate(source, int(0)))),
+            "[(0, 'a'), (1, 'b')]"
+        );
+        assert_eq!(
+            rendered(list_from(enumerate(source, int(10)))),
             "[(10, 'a'), (11, 'b')]"
         );
         assert!(!exc::pending());
@@ -14881,7 +14954,7 @@ mod tests {
         }
         crate::heap::collect();
 
-        assert_eq!(rendered(enumerated), "[(0, 'a'), (1, 'b')]");
+        assert_eq!(rendered(list_from(enumerated)), "[(0, 'a'), (1, 'b')]");
         assert_eq!(rendered(list_from(zipped)), "[('a',), ('b',)]");
         crate::heap::release_roots(keep);
         assert_eq!(integers(listed), vec![0, 1, 2, 3]);
@@ -18511,6 +18584,8 @@ mod tests {
             &[instance, float_class]
         )));
 
+        // CPython rejects `class Bool(bool)`: `type 'bool' is not an
+        // acceptable base type`.
         let bool_class = value::native_class("bool");
         let bclass = value::class_new_multi(
             "Bool".to_string(),
@@ -18519,20 +18594,14 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        let arg = [int(0)];
-        let instance = call(bclass, 1, arg.as_ptr());
-        assert!(!exc::pending(), "{}", pending_message());
-        assert_eq!(value::as_integer(instance), Some(0));
-        assert_eq!(value::repr(instance), "False");
-        assert!(!value::truthy(instance));
-        assert!(value::truthy(builtin_call(
-            Builtin::Isinstance,
-            &[instance, bool_class]
-        )));
-        assert!(value::truthy(builtin_call(
-            Builtin::Isinstance,
-            &[instance, value::builtin_function_new(Builtin::Bool)]
-        )));
+        assert_eq!(bclass, NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert!(
+            pending_message().contains("type 'bool' is not an acceptable base type"),
+            "{}",
+            pending_message()
+        );
+        exc::clear();
     }
 
     /// `int.__new__(cls, value)` (the path `enum.py` uses to build IntEnum

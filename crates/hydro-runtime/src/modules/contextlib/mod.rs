@@ -1117,7 +1117,25 @@ extern "C" fn exitstack_callback_entry(argv: *const i64) -> i64 {
     // entries are the captures installed by `exitstack_callback_wrapper`; the
     // remaining three are the exception details, which the wrapper ignores.
     let (callback, args, keywords) = unsafe { (*argv, *argv.add(1), *argv.add(2)) };
-    exitstack_invoke(callback, args, keywords, &[])
+    let result = exitstack_invoke(callback, args, keywords, &[]);
+    if exc::pending() {
+        let error = exc::pending_value();
+        exc::prepend_synthetic_traceback(
+            error,
+            "_exit_wrapper",
+            contextlib_source_path(),
+            482,
+        );
+    }
+    result
+}
+
+/// Vendored contextlib source path used by synthetic traceback frames so
+/// `traceback.extract_tb` can resolve the expected source lines.
+fn contextlib_source_path() -> String {
+    crate::modules::bundled_stdlib_root()
+        .map(|root| root.join("contextlib.py").to_string_lossy().into_owned())
+        .unwrap_or_else(|| "contextlib.py".to_string())
 }
 
 /// Builds the `_exit_wrapper` function for `ExitStack.callback`.
@@ -1533,6 +1551,10 @@ fn exitstack_exit(stack: i64, exc_type: i64, exception: i64, traceback: i64) -> 
             let tag = exc::pending_tag();
             let error = exc::pending_value();
             let _ = exc::clear();
+            // CPython's ExitStack.__exit__ calls each callback at line 604;
+            // the propagated exception records that frame before the handler
+            // below catches it.
+            exc::prepend_synthetic_traceback(error, "__exit__", contextlib_source_path(), 604);
             fix_exception_context(error, current, frame_exc);
             heap::push_scoped_root(error);
             pending_raise = Some(error);
@@ -1557,6 +1579,9 @@ fn exitstack_exit(stack: i64, exc_type: i64, exception: i64, traceback: i64) -> 
     }
     let result = match pending_raise {
         Some(error) => {
+            // The outer `raise exc` in CPython's ExitStack.__exit__ adds its
+            // frame at line 619 before propagating the pending exception.
+            exc::prepend_synthetic_traceback(error, "__exit__", contextlib_source_path(), 619);
             // CPython's `raise exc` inside `except BaseException` keeps the
             // chain built above: it re-raises the captured object rather than
             // performing a source-level `raise`, which would add the active
@@ -1946,7 +1971,6 @@ fn contextmanager_enter(manager: i64) -> i64 {
 /// re-raising it preserves the original frame. The generated `with` lowering
 /// passes `None` here, matching that model.
 fn contextmanager_exit(manager: i64, exc_type: i64, exception: i64, traceback: i64) -> i64 {
-    let _ = traceback;
     // `__exit__(ExcType, None, None)` still has to throw an instance of the
     // type into the generator (CPython test_contextlib calls this directly).
     let exception = if exception == NONE && exc_type != NONE {
@@ -1996,6 +2020,13 @@ fn contextmanager_exit(manager: i64, exc_type: i64, exception: i64, traceback: i
     if exc::pending() {
         let pending = exc::pending_value();
         if same_exception(pending, exception) {
+            // CPython's `except BaseException as exc: if exc is value:
+            // exc.__traceback__ = traceback; return False` hides the
+            // generator frame that `throw()` added.
+            exc::set_exception_traceback(exception, traceback);
+            if pending != exception {
+                exc::set_exception_traceback(pending, traceback);
+            }
             let _ = exc::clear();
             return FALSE;
         }
@@ -2016,6 +2047,13 @@ fn contextmanager_exit(manager: i64, exc_type: i64, exception: i64, traceback: i
                 cause == exception || same_exception_payload(cause, exception)
             });
             if caused_by_thrown {
+                // CPython's `_GeneratorContextManager.__exit__` restores the
+                // thrown StopIteration's original traceback (hiding the
+                // generator frame) and reports it as unsuppressed.
+                exc::set_exception_traceback(exception, traceback);
+                if pending != exception {
+                    exc::set_exception_traceback(pending, traceback);
+                }
                 let _ = exc::clear();
                 return FALSE;
             }

@@ -110,6 +110,9 @@ pub struct HFunction {
     /// flags.
     pub is_generator: bool,
     pub is_module: bool,
+    /// Whether this is a class-body method (its definition line is carried by
+    /// a leading marker statement for `__code__.co_firstlineno`).
+    pub class_method: bool,
     pub line: u32,
     pub col: u32,
 }
@@ -3602,6 +3605,7 @@ impl<'a> Lowerer<'a> {
                 is_async: false,
                 is_generator: false,
                 is_module: true,
+                class_method: false,
                 line: 1,
                 col: 1,
             }],
@@ -4712,6 +4716,7 @@ impl<'a> Lowerer<'a> {
                 is_async: false,
                 is_generator: false,
                 is_module: true,
+                class_method: false,
                 line: 0,
                 col: 0,
             });
@@ -5355,6 +5360,7 @@ impl<'a> Lowerer<'a> {
             is_async: false,
             is_generator: false,
             is_module: false,
+            class_method: false,
             line,
             col,
         });
@@ -5549,6 +5555,7 @@ impl<'a> Lowerer<'a> {
                 is_async: false,
                 is_generator: false,
                 is_module: false,
+                class_method: false,
                 line,
                 col,
             });
@@ -5861,13 +5868,35 @@ impl<'a> Lowerer<'a> {
         // `__loader__` still allocates the spec in a hidden local, but does
         // not publish a `__spec__` global it would otherwise claim to export.
         let spec_requested = exports_metadata || self.dunder_loads(body, "__spec__");
-        let spec_needed = spec_requested || self.dunder_loads(body, "__loader__");
-        let spec_local = if spec_requested {
+        let loader_requested = exports_metadata || self.dunder_loads(body, "__loader__");
+        let spec_needed = spec_requested || loader_requested;
+        // A script entry's `__main__.__spec__` is `None` in CPython; the
+        // metadata spec for `__loader__` is still built and kept in a hidden
+        // local when needed.
+        let is_script_main = self.dunder_name == "__main__";
+        let mut loader_spec_local: Option<LocalId> = None;
+        if spec_requested {
             let local = self.dunder_local(module_locals, "__spec__", Ty::Concrete(Type::Any));
-            let value = self.module_spec_expr(is_package);
-            inits.push(Self::dunder_assign(local, value));
-            inits.push(self.dunder_global_set("__spec__", local, Ty::Concrete(Type::Any)));
-            Some(local)
+            if is_script_main {
+                let value = Self::dunder_const(Const::None);
+                inits.push(Self::dunder_assign(local, value));
+                inits.push(self.dunder_global_set("__spec__", local, Ty::Concrete(Type::Any)));
+                if loader_requested {
+                    let hidden = self.functions[0].locals.len() as LocalId;
+                    self.functions[0].locals.push(HLocal {
+                        name: "$spec".to_string(),
+                        ty: Ty::Concrete(Type::Any),
+                    });
+                    let value = self.module_spec_expr(is_package);
+                    inits.push(Self::dunder_assign(hidden, value));
+                    loader_spec_local = Some(hidden);
+                }
+            } else {
+                let value = self.module_spec_expr(is_package);
+                inits.push(Self::dunder_assign(local, value));
+                inits.push(self.dunder_global_set("__spec__", local, Ty::Concrete(Type::Any)));
+                loader_spec_local = Some(local);
+            }
         } else if spec_needed {
             // `__loader__`-only read: keep the spec out of the module
             // namespace, the way CPython's loader sets `__loader__` too.
@@ -5878,19 +5907,19 @@ impl<'a> Lowerer<'a> {
             });
             let value = self.module_spec_expr(is_package);
             inits.push(Self::dunder_assign(local, value));
-            Some(local)
-        } else {
-            None
-        };
+            loader_spec_local = Some(local);
+        }
 
-        if exports_metadata || self.dunder_loads(body, "__loader__") {
+        if loader_requested {
             let local = self.dunder_local(module_locals, "__loader__", Ty::Concrete(Type::Any));
-            // `__loader__` is the spec's loader object; the spec is always
-            // allocated when this branch runs.
+            // `__loader__` is the spec's loader object; the spec local is
+            // always allocated when this branch runs.
             let value = HExpr {
                 kind: HExprKind::GetAttr {
                     object: Box::new(HExpr {
-                        kind: HExprKind::Local(spec_local.expect("spec bound for __loader__")),
+                        kind: HExprKind::Local(
+                            loader_spec_local.expect("spec bound for __loader__"),
+                        ),
                         ty: Ty::Concrete(Type::Any),
                         line: 1,
                         col: 1,
@@ -7160,9 +7189,10 @@ impl<'a> Lowerer<'a> {
     /// where the handler can catch the `ImportError`.
     fn is_from_import_infallible(&self, names: &[ast::Alias], imported: &str) -> bool {
         if names.iter().any(|alias| alias.name.as_str() == "*") {
-            // A wildcard copies a whole namespace and is never a runtime
-            // import; the ordinary collection handles it.
-            return true;
+            // A wildcard is infallible only for linked source modules; a native
+            // module can be blocked through `sys.modules[name] = None`, so its
+            // optional wildcard import must run at runtime.
+            return false;
         }
         if let Some(module) = stdlib::module(imported) {
             return names
@@ -7518,6 +7548,11 @@ impl<'a> Lowerer<'a> {
             for alias in &s.names {
                 let member = alias.name.as_str();
                 if member == "*" {
+                    if self.optional_import_site(scope)
+                        && self.record_optional_star_import(statement, imported, scope)
+                    {
+                        continue;
+                    }
                     self.import_native_star(module, nested, statement);
                     continue;
                 }
@@ -9036,9 +9071,14 @@ impl<'a> Lowerer<'a> {
         let bindings = self.optional_imports.remove(&start)?;
         let mut stores = Vec::with_capacity(bindings.len());
         for binding in bindings {
+            let member = if binding.star {
+                Some("*")
+            } else {
+                binding.member.as_deref()
+            };
             let value = self.deferred_import_expr(
                 &binding.module,
-                binding.member.as_deref(),
+                member,
                 binding.path.as_deref(),
                 line,
                 col,
@@ -9868,6 +9908,9 @@ impl<'a> Lowerer<'a> {
             &capture_cells,
             None,
         )?;
+        if let Some(function) = self.functions.get_mut(id as usize) {
+            function.class_method = true;
+        }
         if !capture_names.is_empty() {
             self.method_captures.insert(id, capture_names);
         }
@@ -10190,6 +10233,7 @@ impl<'a> Lowerer<'a> {
             is_async: decl.is_async,
             is_generator,
             is_module: false,
+            class_method: false,
             line,
             col,
         });
@@ -11547,6 +11591,7 @@ impl<'a> Lowerer<'a> {
             is_async: false,
             is_generator: false,
             is_module: false,
+            class_method: false,
             line,
             col,
         });
@@ -15652,6 +15697,7 @@ impl<'a> Lowerer<'a> {
                 is_async: false,
                 is_generator: false,
                 is_module: false,
+                class_method: false,
                 line,
                 col,
             });
@@ -20482,6 +20528,7 @@ impl<'a> Lowerer<'a> {
             is_async: async_for_clause,
             is_generator: true,
             is_module: false,
+            class_method: false,
             line: fid_line,
             col: fid_col,
         });
@@ -20771,6 +20818,7 @@ impl<'a> Lowerer<'a> {
             is_async: true,
             is_generator: false,
             is_module: false,
+            class_method: false,
             line,
             col,
         });
@@ -23833,6 +23881,7 @@ impl<'a> Lowerer<'a> {
             is_async: false,
             is_generator: false,
             is_module: false,
+            class_method: false,
             line,
             col,
         });
@@ -25521,6 +25570,7 @@ impl<'a> Lowerer<'a> {
                 is_async: false,
                 is_generator: false,
                 is_module: false,
+                class_method: false,
                 line,
                 col,
             });
@@ -25688,6 +25738,7 @@ impl<'a> Lowerer<'a> {
             is_async: false,
             is_generator,
             is_module: false,
+            class_method: false,
             line,
             col,
         });

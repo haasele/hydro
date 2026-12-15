@@ -40,7 +40,7 @@ fn process_exposes_start_join_and_is_alive() {
     assert_eq!(value::type_name(process), "Process");
     // A dynamically typed receiver reads these through the attribute getter,
     // so the method surface must be bound there.
-    for name in ["start", "join", "is_alive", "exitcode"] {
+    for name in ["start", "join", "is_alive"] {
         let bound = attribute(process, name);
         assert!(!exc::pending(), "{name}: {}", message());
         assert!(
@@ -48,13 +48,9 @@ fn process_exposes_start_join_and_is_alive() {
             "{name} must be a bound method"
         );
     }
-    // Before the process exits the bound `exitcode()` answers `None`.
-    let exitcode = attribute(process, "exitcode");
-    assert_eq!(
-        crate::core::builtins::call(exitcode, 0, std::ptr::null()),
-        value::NONE
-    );
-    assert!(!exc::pending(), "exitcode(): {}", message());
+    // Before the process exits the `exitcode` property answers `None`.
+    assert_eq!(attribute(process, "exitcode"), value::NONE);
+    assert!(!exc::pending(), "exitcode: {}", message());
     // Data attributes still answer directly.
     assert_eq!(attribute(process, "daemon"), value::FALSE);
     assert!(!exc::pending());

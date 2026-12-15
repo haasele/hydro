@@ -1826,7 +1826,11 @@ pub(crate) fn frame_depth() -> usize {
 // Source location tracking
 
 pub(crate) fn set_file_ptr(ptr: *const u8, len: usize) {
-    let file = Rc::new(decode_bytes(ptr, len));
+    let mut source = decode_bytes(ptr, len);
+    if source == "<tea -c>" {
+        source = "<string>".to_string();
+    }
+    let file = Rc::new(source);
     STATE.with(|s| {
         let mut state = s.borrow_mut();
         state.file = file;
@@ -2341,6 +2345,20 @@ pub(crate) fn current_frame() -> i64 {
     getframe(0)
 }
 
+/// Source file, line and function name of the activation `depth` frames below
+/// the innermost one (`0` is the currently executing activation).
+pub(crate) fn location_at_depth(depth: usize) -> Option<(String, u32, String)> {
+    with_frames(|frames| {
+        let index = frames.len().checked_sub(depth + 1)?;
+        let activation = frames.get(index)?;
+        Some((
+            (*activation.file).clone(),
+            activation.line,
+            decode_bytes(activation.name, activation.name_len),
+        ))
+    })
+}
+
 /// Module key of the frame at `depth`; `None` when the stack is too shallow or
 /// the activation carries no module (an ABI-only frame).
 pub(crate) fn frame_module_at(depth: usize) -> Option<String> {
@@ -2356,17 +2374,25 @@ pub(crate) fn frame_module_at(depth: usize) -> Option<String> {
 /// though the runtime keeps no compiler-produced qualname on the value.
 pub(crate) fn current_definition_scope() -> Option<String> {
     with_frames(|frames| {
-        let activation = frames.last()?;
-        let module = decode_bytes(activation.module, activation.module_len);
-        let name = decode_bytes(activation.name, activation.name_len);
-        let stripped = if module.is_empty() {
-            name.as_str()
-        } else {
-            name.strip_prefix(module.as_str())
-                .and_then(|rest| rest.strip_prefix('.'))
-                .unwrap_or(name.as_str())
-        };
-        (!stripped.is_empty() && stripped != "<module>").then(|| stripped.to_string())
+        for activation in frames.iter().rev() {
+            let module = decode_bytes(activation.module, activation.module_len);
+            let name = decode_bytes(activation.name, activation.name_len);
+            let stripped = if module.is_empty() {
+                name.as_str()
+            } else {
+                name.strip_prefix(module.as_str())
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .unwrap_or(name.as_str())
+            };
+            // Synthetic lambda capture-binder frames are not Python scopes.
+            if stripped.ends_with("<lambda.bind>") {
+                continue;
+            }
+            if !stripped.is_empty() && stripped != "<module>" {
+                return Some(stripped.to_string());
+            }
+        }
+        None
     })
 }
 
@@ -2792,6 +2818,61 @@ fn traceback_entry(next: i64, frame: i64, lineno: u32) -> i64 {
     crate::heap::release_roots(traceback_roots);
     crate::heap::release_roots(roots);
     traceback
+}
+
+/// Builds a synthetic frame record with the given function name, source file
+/// and current line.
+fn synthetic_frame(name: &str, file: String, line: u32) -> i64 {
+    value::frame_new(Arc::new(FrameData {
+        name: name.to_string(),
+        module: Mutex::new(String::new()),
+        file,
+        first_line: AtomicU32::new(line),
+        line: AtomicU32::new(line),
+        flags: AtomicU32::new(0x3),
+        argcount: AtomicUsize::new(0),
+        trace: Mutex::new(NONE),
+        trace_lines: AtomicBool::new(true),
+        trace_opcodes: AtomicBool::new(false),
+        parent: None,
+        locals: FrameLocals {
+            base: AtomicUsize::new(0),
+            slots: AtomicUsize::new(0),
+            names: Vec::new(),
+            snapshot: Mutex::new(None),
+        },
+        object: Mutex::new((0, NONE)),
+        object_root: Mutex::new(None),
+        live: AtomicBool::new(false),
+    }))
+}
+
+/// Prepends one synthetic traceback entry to `exception`'s explicit chain.
+///
+/// Native runtime functions that stand in for CPython Python-level code (for
+/// example the native `ExitStack.__exit__` and `_exit_wrapper` helpers) call
+/// this so their tracebacks carry the same frame entries as the Python
+/// implementation.
+pub(crate) fn prepend_synthetic_traceback(exception: i64, name: &str, file: String, line: u32) {
+    let Some(data) = value::exception_data(exception) else {
+        return;
+    };
+    let mut existing = explicit_traceback(exception).filter(|&traceback| traceback != NONE);
+    if existing.is_none() {
+        existing = if data.frame.is_empty() && data.file.is_empty() && data.line == 0 {
+            None
+        } else {
+            Some(traceback_entry(NONE, traceback_site_frame(data), data.line))
+        };
+    }
+    let existing = existing.unwrap_or(NONE);
+    let roots = crate::heap::root_values(&[exception, existing]);
+    let frame = synthetic_frame(name, file, line);
+    let frame_roots = crate::heap::root_values(std::slice::from_ref(&frame));
+    let entry = traceback_entry(existing, frame, line);
+    set_exception_traceback(exception, entry);
+    crate::heap::release_roots(frame_roots);
+    crate::heap::release_roots(roots);
 }
 
 /// A synthetic frame record for one recorded raise location.

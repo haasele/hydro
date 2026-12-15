@@ -40,7 +40,7 @@ use crate::builtins as core_builtins;
 use crate::container;
 use crate::core::globals;
 use crate::exc::{
-    self, ATTRIBUTE_ERROR, IMPORT_ERROR, KEY_ERROR, NOT_IMPLEMENTED_ERROR, TYPE_ERROR, VALUE_ERROR,
+    self, ATTRIBUTE_ERROR, IMPORT_ERROR, NOT_IMPLEMENTED_ERROR, TYPE_ERROR, VALUE_ERROR,
 };
 use crate::methods;
 use crate::modules;
@@ -623,7 +623,7 @@ extern "C" fn frozendict_getitem(argv: *const i64) -> i64 {
     };
     match frozendict_find(items, key) {
         Some(pos) => items[pos * 2 + 1],
-        None => exc::raise_with_message(KEY_ERROR, &value::repr(key)),
+        None => exc::raise_key_error(key),
     }
 }
 
@@ -1443,7 +1443,7 @@ fn attribute(name: &str) -> Option<i64> {
     // `iter` by identity (`builtins.iter`), and CPython's builtins are
     // singletons. Type spellings keep their dedicated values below.
     if let Some(builtin) = Builtin::from_name(name) {
-        if name != "object" && !value::is_builtin_type(&builtin) {
+        if name != "object" {
             return Some(value::builtin_function_new(builtin));
         }
     }

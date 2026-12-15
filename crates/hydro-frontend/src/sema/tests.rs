@@ -1966,16 +1966,28 @@ fn class_definitions_emit_the_class_statement_and_self_attribute_stores() {
     assert_eq!(methods.len(), 2);
     let init = &program.functions[methods[0].function as usize];
     assert_eq!(init.name, "C.__init__");
+    // A class-body method carries a leading `Pass` marker at its `def` line
+    // so `co_firstlineno` reports that line; the real body follows it.
     assert!(
-        matches!(&init.body[0].kind, StmtKind::SetAttr { name, .. } if name == "x"),
+        matches!(init.body[0].kind, StmtKind::Pass),
         "{:?}",
         init.body[0].kind
     );
+    assert!(
+        matches!(&init.body[1].kind, StmtKind::SetAttr { name, .. } if name == "x"),
+        "{:?}",
+        init.body[1].kind
+    );
     let get = &program.functions[methods[1].function as usize];
     assert!(
-        matches!(&get.body[0].kind, StmtKind::Return(Some(value)) if matches!(&value.kind, ExprKind::GetAttr { name, .. } if name == "x")),
+        matches!(get.body[0].kind, StmtKind::Pass),
         "{:?}",
         get.body[0].kind
+    );
+    assert!(
+        matches!(&get.body[1].kind, StmtKind::Return(Some(value)) if matches!(&value.kind, ExprKind::GetAttr { name, .. } if name == "x")),
+        "{:?}",
+        get.body[1].kind
     );
 }
 
@@ -2648,6 +2660,7 @@ fn extension_nodes_type_as_any() {
         is_async: false,
         is_generator: false,
         is_module: true,
+        class_method: false,
         line: 1,
         col: 1,
     };

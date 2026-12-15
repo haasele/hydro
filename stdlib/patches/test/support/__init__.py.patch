@@ -77,7 +77,7 @@
  def force_color(color: bool):
      import _colorize
 -    from .os_helper import EnvironmentVarGuard
- 
+-
 -    with (
 -        swap_attr(_colorize, "can_colorize", lambda *, file=None: color),
 -        EnvironmentVarGuard() as env,
@@ -85,6 +85,7 @@
 -        env.unset("FORCE_COLOR", "NO_COLOR", "PYTHON_COLORS")
 -        env.set("FORCE_COLOR" if color else "NO_COLOR", "1")
 -        yield
++
 +    with swap_attr(_colorize, "can_colorize", lambda *, file=None: color):
 +        # Hydro: `EnvironmentVarGuard` lives in `os_helper`, which this module
 +        # imports lazily.  Keep the same save/restore contract inline so
