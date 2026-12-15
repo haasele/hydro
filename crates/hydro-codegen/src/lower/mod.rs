@@ -3156,15 +3156,14 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// `default_expr`). A dynamic wrapper cannot embed such a default, so the
     /// runtime binder must bind it from the attached signature.
     fn function_flags(&mut self, function: &Function) -> Value {
+        let dynamic_defaults = function.params.iter().any(|param| {
+            !matches!(param.kind, ParamKind::VarArg | ParamKind::KwArg)
+                && param.default_expr.is_some()
+        });
         let flags = u32::from(function.is_async)
             | (u32::from(function.is_generator) << 1)
             | (u32::from(function.has_dynamic_signature()) << 2)
-            | (u32::from(
-                function
-                    .params
-                    .iter()
-                    .any(|param| param.default_expr.is_some()),
-            ) << 3);
+            | (u32::from(dynamic_defaults) << 3);
         self.builder.ins().iconst(types::I32, i64::from(flags))
     }
 

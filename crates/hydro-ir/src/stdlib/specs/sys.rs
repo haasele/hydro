@@ -87,6 +87,11 @@ pub static SYS: ModuleSpec = ModuleSpec {
         // creation frames while the depth is non-zero.
         f("get_coroutine_origin_tracking_depth", 0, 0, Type::Int),
         f("set_coroutine_origin_tracking_depth", 1, 1, Type::None),
+        // Async-generator lifecycle hooks read and installed by asyncio's
+        // event loop. `set_asyncgen_hooks` accepts `firstiter`/`finalizer`
+        // positionally or by keyword; omitted hooks keep their prior value.
+        f("get_asyncgen_hooks", 0, 0, Type::Any),
+        kw_dynamic("set_asyncgen_hooks", 0, 2, Type::None, &[]),
         // `displayhook(value)`: the interactive display hook. `None` prints
         // nothing; any other value binds `builtins._` and writes `repr(value)`
         // plus a newline to the current `sys.stdout`.

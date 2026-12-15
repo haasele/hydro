@@ -8,6 +8,41 @@ initial state of the first runnable core.
 
 ## [Unreleased]
 
+### Complete `asyncio` over the vendored CPython 3.14.9 package
+
+- `asyncio` now resolves to the complete vendored CPython 3.14.9 pure-Python
+  package (`stdlib/py/asyncio`) instead of the partial native spec: all 95
+  names in `asyncio.__all__` and the public surfaces of `locks`, `queues`,
+  `streams`, `exceptions`, `events`, `futures`, `tasks`, `timeouts`,
+  `taskgroups`, `runners`, `subprocess`, `protocols`, `transports`, `threads`,
+  `staggered`, `graph`, `base_events`, `selector_events` and `unix_events` are
+  present and follow CPython semantics. `selectors` and `unittest` are served
+  from their vendored CPython sources as well (`BaseSelector`, `SelectorKey`,
+  `IsolatedAsyncioTestCase`).
+- `_asyncio` forwards accelerator names (`Future`, `Task`, `current_task`,
+  `all_tasks`, registry helpers, running-loop accessors, predicates) to the
+  pure-Python objects once they exist, instead of binding fixed native
+  functions with narrower signatures.
+- Added the runtime pieces the pure package needs: `await`-yield propagation
+  through nested coroutines so `Task.__step` can drive Hydro coroutine fibers;
+  `sys.get_asyncgen_hooks`/`set_asyncgen_hooks` with keyword binding;
+  `threading.local` subclass attribute precedence (per-thread values before
+  class attributes); frame `clear()` as a bound method; PEP 562 module
+  `__getattr__` resolution for source-backed modules; `selectors`/`unittest`
+  source-backed package loading; `socket.getnameinfo`; CPython-style default
+  object repr for classes with `__module__`; `_thread.interrupt_main`; and
+  deterministic release of temporary `memoryview` exports before a
+  `bytearray` resize check.
+- Added the differential fixture `tests/modules/asyncio_api.py` (queues with
+  maxsize and shutdown, locks/semaphores/conditions/barriers and waiter
+  fairness, cancellation while waiting, events ping-pong, timeouts, shield,
+  gather/wait/as_completed, loopback TCP and Unix streams, datagram endpoints,
+  subprocess pipes, `to_thread`, `call_soon_threadsafe`/
+  `run_coroutine_threadsafe`) and `examples/asyncio_bench.py`.
+- Official `Lib/test/test_asyncio` status and remaining failures are tracked
+  in `docs/FULL_COMPAT.md`; the gap inventory is in `docs/STDLIB.md` and
+  `docs/COMPATIBILITY.md`.
+
 ### Interactive terminal reads — `getpass` on a PTY
 
 - Fixed `io.FileIO`, `io.BufferedReader` and `io.TextIOWrapper` reads over

@@ -17264,10 +17264,20 @@ fn call_instance_dunder(instance: i64, function: i64) -> i64 {
     crate::core::builtins::call_kw(function, 1, [instance].as_ptr(), 0, std::ptr::null())
 }
 
-/// Deterministic default rendering of an instance: `<ClassName object>`.
-/// The heap address is deliberately omitted so output is reproducible.
-fn instance_default_repr(state: &InstanceState) -> String {
+/// CPython's default object rendering: `<module.Class object at 0x...>` for
+/// classes with an explicit `__module__` (compiled Python classes), and the
+/// deterministic `<ClassName object>` fallback for native classes built
+/// without module metadata.
+fn instance_default_repr(instance: i64, state: &InstanceState) -> String {
     let name = class_display_name(state.class).unwrap_or("instance");
+    if let Some(ClassEntry::Attr(module)) = class_own_lookup(state.class, "__module__") {
+        if let Some(module) = as_str(module) {
+            if !module.is_empty() && module != "builtins" {
+                let qualname = class_qualname(state.class).unwrap_or(name);
+                return format!("<{module}.{qualname} object at 0x{:x}>", instance as usize);
+            }
+        }
+    }
     format!("<{name} object>")
 }
 
@@ -17295,7 +17305,7 @@ pub(crate) fn base_container_repr(v: i64) -> Option<String> {
 /// `__object_repr__` slot again and recurse.
 pub(crate) fn object_default_repr(v: i64) -> String {
     match as_instance(v) {
-        Some(state) => instance_default_repr(state),
+        Some(state) => instance_default_repr(v, state),
         None => repr(v),
     }
 }
@@ -17394,7 +17404,7 @@ pub(crate) fn dict_view_repr(state: &DictViewState, view: i64) -> String {
 pub(crate) fn super_repr(state: &SuperState) -> String {
     let class = class_display_name(state.class).unwrap_or("object");
     let receiver = if let Some(instance) = as_instance(state.object) {
-        instance_default_repr(instance)
+        instance_default_repr(state.object, instance)
     } else if let Some(name) = class_display_name(state.object) {
         format!("<class '{name}'>")
     } else {
@@ -17677,7 +17687,7 @@ pub(crate) fn to_string(v: i64) -> String {
                             // CPython's `slot_tp_str`: a `__str__` that
                             // returns a non-string is a TypeError, never the
                             // default `<Name object>` rendering.
-                            let fallback = instance_default_repr(state);
+                            let fallback = instance_default_repr(v, state);
                             crate::exc::raise_with_message(
                                 crate::exc::TYPE_ERROR,
                                 &format!(
@@ -17705,7 +17715,7 @@ pub(crate) fn to_string(v: i64) -> String {
                                 if let Some(text) = as_str(result) {
                                     return text.to_string();
                                 }
-                                let fallback = instance_default_repr(state);
+                                let fallback = instance_default_repr(v, state);
                                 crate::exc::raise_with_message(
                                     crate::exc::TYPE_ERROR,
                                     &format!(
@@ -17717,7 +17727,7 @@ pub(crate) fn to_string(v: i64) -> String {
                             }
                         }
                     }
-                    instance_default_repr(state)
+                    instance_default_repr(v, state)
                 }
                 ObjDataRef::Fiber(state) => fiber_repr(state),
                 ObjDataRef::ExtFunction(state) => {
@@ -18065,7 +18075,7 @@ fn repr_depth(v: i64) -> String {
                     // is a TypeError. The default rendering below is only a
                     // fallback for this `String`-returning renderer; the caller
                     // surfaces the pending exception at its next check.
-                    let fallback = instance_default_repr(state);
+                    let fallback = instance_default_repr(v, state);
                     crate::exc::raise_with_message(
                         crate::exc::TYPE_ERROR,
                         &format!(
@@ -18092,7 +18102,7 @@ fn repr_depth(v: i64) -> String {
                     if let Some(text) = as_str(result) {
                         return text.to_string();
                     }
-                    let fallback = instance_default_repr(state);
+                    let fallback = instance_default_repr(v, state);
                     crate::exc::raise_with_message(
                         crate::exc::TYPE_ERROR,
                         &format!(
@@ -18113,7 +18123,7 @@ fn repr_depth(v: i64) -> String {
                 return repr_depth(payload);
             }
         }
-        return instance_default_repr(state);
+        return instance_default_repr(v, state);
     }
     if let Some(state) = as_fiber(v) {
         return fiber_repr(state);

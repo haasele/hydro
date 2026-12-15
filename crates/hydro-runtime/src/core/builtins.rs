@@ -5419,12 +5419,18 @@ pub(crate) fn call_full_entry(entry: usize, args: &[i64]) -> i64 {
     // SAFETY: `entry` is the generated trampoline for this exact argument count.
     let trampoline: extern "C" fn(*const i64) -> i64 =
         unsafe { std::mem::transmute::<usize, extern "C" fn(*const i64) -> i64>(entry) };
-    // Root the argument slice for the whole call, including small signatures:
-    // the trampoline allocates while binding and strict precise mode does not
-    // scan the native stack.
-    let roots = crate::heap::root_values(args);
+    const STACK_ARGS: usize = 32;
+    if args.len() <= STACK_ARGS {
+        let mut buffer = [NONE; STACK_ARGS];
+        buffer[..args.len()].copy_from_slice(args);
+        let scope = crate::gc::roots::scope_push(buffer.as_ptr(), args.len());
+        let result = trampoline(buffer.as_ptr());
+        crate::gc::roots::scope_pop(scope);
+        return result;
+    }
+    let scope = crate::gc::roots::scope_push(args.as_ptr(), args.len());
     let result = trampoline(args.as_ptr());
-    crate::heap::release_roots(roots);
+    crate::gc::roots::scope_pop(scope);
     result
 }
 
@@ -12140,6 +12146,14 @@ fn instance_of(value: i64, class: i64) -> bool {
     if value::as_class(class).is_some() {
         if let Some(instance) = value::as_instance(value) {
             if value::is_subclass_of(instance.class, class) {
+                return true;
+            }
+            // Parameterized aliases are built as the native `_GenericAlias`
+            // base; `types.GenericAlias` is its public subclass, so every
+            // alias must satisfy `isinstance(alias, types.GenericAlias)`.
+            if crate::modules::types::is_public_generic_alias(class)
+                && crate::modules::typing::is_generic_alias_class(instance.class)
+            {
                 return true;
             }
         }

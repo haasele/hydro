@@ -11,6 +11,10 @@ pub static THREAD: ModuleSpec = ModuleSpec {
         f("allocate_lock", 0, 0, Type::Any),
         // `_thread.RLock`: the reentrant lock class used by `threading`.
         f("RLock", 0, 0, Type::Any),
+        // `_thread.interrupt_main(signum=SIGINT)`: deliver SIGINT to the
+        // process (the main thread in CPython). asyncio's Runner uses it to
+        // exercise its SIGINT handling.
+        f("interrupt_main", 0, 1, Type::None),
         // `_count()`: the number of live threads (`test.support.threading_helper`
         // polls it while waiting for workers to exit).
         f("_count", 0, 0, Type::Int),

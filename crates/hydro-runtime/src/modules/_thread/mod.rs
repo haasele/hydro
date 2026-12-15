@@ -66,6 +66,28 @@ fn thread_call(function: &str, args: &[i64]) -> i64 {
         "RLock" => value::lock_new_reentrant(),
         // `_count()`: the number of live threads.
         "_count" => encode_int(crate::heap::active_threads() as i64),
+        // `interrupt_main(signum=SIGINT)`: deliver a signal through the
+        // runtime's handler table (SIGINT by default), which raises
+        // KeyboardInterrupt or invokes the installed handler like CPython's
+        // main-thread interrupt.
+        "interrupt_main" => {
+            let signal = match args.first().copied() {
+                None | Some(NONE) => 2,
+                Some(item) => match value::as_integer(item) {
+                    Some(number) => number,
+                    None => {
+                        return exc::raise_with_message(
+                            TYPE_ERROR,
+                            &format!(
+                                "'{}' object cannot be interpreted as an integer",
+                                value::type_name(item)
+                            ),
+                        )
+                    }
+                },
+            };
+            crate::modules::signal_mod::call("raise_signal", &[encode_int(signal)])
+        }
         // `stack_size([size])`: `threading.stack_size` forwards here.
         "stack_size" => thread_stack_size(args),
         _ => missing_attribute("_thread", function),

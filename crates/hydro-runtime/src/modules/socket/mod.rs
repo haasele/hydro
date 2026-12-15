@@ -2087,6 +2087,73 @@ fn getaddrinfo(args: &[i64]) -> i64 {
     value::list_new(entries)
 }
 
+/// `socket.getnameinfo(sockaddr, flags=0)`: resolves a socket address to
+/// `(host, port)` using the platform resolver. The `NI_*` flags are passed
+/// through to `getnameinfo(3)`.
+fn getnameinfo_call(args: &[i64]) -> i64 {
+    let Some(&address_value) = args.first() else {
+        return type_error("getnameinfo() missing required argument 'sockaddr'");
+    };
+    let address = match address_argument(address_value) {
+        Ok(address) => address,
+        Err(err) => return err,
+    };
+    let flags = match optional_int(args, 1, "flags", 0) {
+        Ok(flags) => flags,
+        Err(err) => return err,
+    };
+    let family = if address.host.contains(':') {
+        AF_INET6
+    } else {
+        AF_INET
+    };
+    let addresses = match resolve(&address.host, address.port, family) {
+        Ok(addresses) => addresses,
+        Err(error) => return resolver_error(error),
+    };
+    let Some(addr) = addresses.first().copied() else {
+        return resolver_error(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Name or service not known",
+        ));
+    };
+    #[cfg(unix)]
+    {
+        let (storage, length) = raw_sockaddr(addr);
+        let mut host = [0u8; 1025];
+        let mut service = [0u8; 1025];
+        heap::blocking_enter();
+        // SAFETY: buffers are writable and sized for NI_MAXHOST/NI_MAXSERV;
+        // the sockaddr storage is initialized by `raw_sockaddr`.
+        let status = unsafe {
+            getnameinfo(
+                &storage as *const libc::sockaddr_storage as *const libc::sockaddr,
+                length,
+                host.as_mut_ptr() as *mut libc::c_char,
+                host.len() as libc::socklen_t,
+                service.as_mut_ptr() as *mut libc::c_char,
+                service.len() as libc::socklen_t,
+                flags as libc::c_int,
+            )
+        };
+        heap::blocking_leave();
+        if status != 0 {
+            return os_error("[Errno -2] Name or service not known");
+        }
+        let text = |buffer: &[u8]| {
+            let end = buffer.iter().position(|&byte| byte == 0).unwrap_or(buffer.len());
+            value::str_from_bytes(&buffer[..end])
+        };
+        value::tuple_new(vec![text(&host), text(&service)])
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = addr;
+        let _ = flags;
+        os_error("[Errno 97] Address family not supported by protocol")
+    }
+}
+
 /// `socket.gethostbyname(host)`.
 fn gethostbyname(host: &str) -> i64 {
     if let Ok(ip) = strip_brackets(host).parse::<Ipv4Addr>() {
@@ -2613,6 +2680,7 @@ pub(crate) fn call(module: &str, function: &str, args: &[i64]) -> i64 {
         "gethostname" => value::str_alloc(gethostname()),
         "socketpair" => socketpair(args),
         "getaddrinfo" => getaddrinfo(args),
+        "getnameinfo" => getnameinfo_call(args),
         "gethostbyname" => match value::as_str(args[0]) {
             Some(host) => gethostbyname(host),
             None => type_error("gethostbyname() argument must be str"),
@@ -2760,6 +2828,8 @@ pub(crate) fn call_kw(
             ("create_connection", "address") => 0,
             ("create_connection", "timeout") => 1,
             ("getfqdn", "name") => 0,
+            ("getnameinfo", "sockaddr") => 0,
+            ("getnameinfo", "flags") => 1,
             ("fromfd", "fd") => 0,
             ("fromfd", "family") => 1,
             ("fromfd", "type") => 2,
@@ -2931,6 +3001,9 @@ pub(crate) fn constant(module: &str, name: &str) -> i64 {
         "AI_NUMERICSERV" => encode_int(1024),
         "NI_NUMERICHOST" => encode_int(1),
         "NI_NUMERICSERV" => encode_int(2),
+        "NI_NOFQDN" => encode_int(4),
+        "NI_NAMEREQD" => encode_int(8),
+        "NI_DGRAM" => encode_int(16),
         "IPPROTO_SCTP" => encode_int(132),
         "IPPROTO_UDPLITE" => encode_int(136),
         // IPv6-level options.

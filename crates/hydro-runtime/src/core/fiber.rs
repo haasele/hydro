@@ -3334,6 +3334,10 @@ pub(crate) fn await_value(value: i64) -> i64 {
         // SAFETY: `ptr` is the live calling fiber installed by `resume_raw`.
         unsafe { (*ptr).awaiting = NONE };
     };
+    // Value delivered to the awaited coroutine's next resume. A propagated
+    // `await` yield forwards the value the outer driver sends back in (or an
+    // exception thrown into the outer fiber's suspension point).
+    let mut send_to_inner = NONE;
     loop {
         if unsafe { (*ptr).done } {
             if let Some(caller) = caller {
@@ -3342,12 +3346,35 @@ pub(crate) fn await_value(value: i64) -> i64 {
             return finish_value(value);
         }
         // SAFETY: `ptr` is live and not done.
-        unsafe { resume_raw(ptr, NONE) };
+        unsafe { resume_raw(ptr, send_to_inner) };
+        send_to_inner = NONE;
         if unsafe { (*ptr).done } {
             if let Some(caller) = caller {
                 clear_awaiting(caller);
             }
             return finish_value(value);
+        }
+        if unsafe { (*ptr).await_yield } {
+            // The awaited coroutine delegated to an `await`able that yielded
+            // an item (CPython's `yield from` chain, e.g. a Future's
+            // `__await__` yielding itself to the Task). Propagate the item
+            // outward through the caller's await point, then deliver the
+            // value sent back in to the inner coroutine.
+            let yielded = unsafe { (*ptr).yielded };
+            let sent = await_yield(yielded).unwrap_or(NONE);
+            if exc::pending() {
+                let error = exc::pending_value();
+                let tag = exc::pending_tag();
+                let _ = exc::clear();
+                if tag == exc::GENERATOR_EXIT as i64 {
+                    unsafe { (*ptr).closing = true };
+                }
+                unsafe { (*ptr).injected = Some(error) };
+                send_to_inner = NONE;
+            } else {
+                send_to_inner = sent;
+            }
+            continue;
         }
         let has_request = unsafe { (*ptr).request.is_some() };
         if !has_request {
@@ -3364,10 +3391,15 @@ pub(crate) fn await_value(value: i64) -> i64 {
             let request = unsafe { (*ptr).request.take() };
             let _ = suspend_current(request);
             if exc::pending() {
-                if let Some(caller) = caller {
-                    clear_awaiting(caller);
+                let error = exc::pending_value();
+                let tag = exc::pending_tag();
+                let _ = exc::clear();
+                if tag == exc::GENERATOR_EXIT as i64 {
+                    unsafe { (*ptr).closing = true };
                 }
-                return NONE;
+                unsafe { (*ptr).injected = Some(error) };
+                send_to_inner = NONE;
+                continue;
             }
         }
     }

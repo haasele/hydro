@@ -28,6 +28,19 @@ checkout, and a test is only reported as passing when CPython and Hydro agree.
 
 Machine-readable results are written to `benchmarks/compat/latest.json`.
 
+## asyncio and support modules (manual coverage note)
+
+`asyncio` now resolves to the complete vendored CPython 3.14.9 pure-Python
+package instead of the partial native spec, so all 95 names in
+`asyncio.__all__` and every public name in `asyncio.locks`, `queues`,
+`streams`, `exceptions`, `events`, `futures`, `tasks`, `timeouts`,
+`taskgroups`, `runners`, `subprocess`, `protocols`, `transports`, `threads`,
+`staggered`, `graph` and `coroutines` are present and follow CPython
+semantics. `selectors` and `unittest` are likewise served from their vendored
+sources so `BaseSelector`/`SelectorKey` and `IsolatedAsyncioTestCase` are
+available. See `docs/STDLIB.md` (§ asyncio coverage) for the gap inventory and
+`docs/FULL_COMPAT.md` (§ asyncio) for the official `test_asyncio` status.
+
 <!-- BEGIN GENERATED TABLE -->
 
 Environment: CPython 3.14.9 (`/home/aura/.local/share/uv/python/cpython-3.14.9-linux-x86_64-gnu/bin/python3.14`) · Hydro `tea 0.1.0` · binary `/mnt/Vault/GitHub/tea/target/release/tea`
