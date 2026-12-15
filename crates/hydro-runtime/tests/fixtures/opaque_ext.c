@@ -22,6 +22,13 @@
 #define Py_LIMITED_API 0x030C0000
 #include <Python.h>
 
+/* Older system headers (CPython < 3.11, e.g. Ubuntu 22.04) do not declare
+ * PyType_GetName; an implicit declaration returns `int` and truncates the
+ * pointer. Declare it explicitly so the fixture builds on every runner. */
+#if PY_VERSION_HEX < 0x030B0000
+PyAPI_FUNC(PyObject *) PyType_GetName(PyTypeObject *);
+#endif
+
 typedef struct {
     PyObject_HEAD
     long value;
