@@ -10372,7 +10372,10 @@ pub(crate) fn random_new(seed: Option<u64>) -> i64 {
 
 /// Allocates a `random.SystemRandom` object (OS entropy, seed ignored).
 pub(crate) fn random_new_os() -> i64 {
-    alloc(KIND_RANDOM, ObjData::Random(Box::new(RandomState::os_backed())))
+    alloc(
+        KIND_RANDOM,
+        ObjData::Random(Box::new(RandomState::os_backed())),
+    )
 }
 
 /// Allocates a `pathlib.Path` from an owned path string.
