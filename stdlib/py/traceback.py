@@ -409,15 +409,121 @@ def walk_tb(tb):
 def _walk_tb_with_full_positions(tb):
     # Internal version of walk_tb that yields full code positions including
     # end line and column information.
+    entries = []
     while tb is not None:
+        entries.append(tb)
+        tb = tb.tb_next
+    for index, tb in enumerate(entries):
         positions = _get_code_position(tb.tb_frame.f_code, tb.tb_lasti)
         # Yield tb_lineno when co_positions does not have a line number to
         # maintain behavior with walk_tb.
         if positions[0] is None:
-            yield tb.tb_frame, (tb.tb_lineno, ) + positions[1:]
-        else:
-            yield tb.tb_frame, positions
-        tb = tb.tb_next
+            positions = (tb.tb_lineno, ) + positions[1:]
+            # Hydro code objects keep only line numbers. Recover the source
+            # span of the call into the next frame so `extract_tb()` still
+            # reports columns for a traceback raised inside a called out
+            # expression (CPython derives these from `co_positions()`).
+            next_tb = entries[index + 1] if index + 1 < len(entries) else None
+            span = _hydro_call_span(tb, next_tb)
+            if span is not None:
+                end_lineno, colno, end_colno = span
+                positions = (tb.tb_lineno, end_lineno, colno, end_colno)
+        yield tb.tb_frame, positions
+
+
+
+
+def _hydro_is_ident(ch):
+    return ch.isalnum() or ch == '_'
+
+
+def _hydro_callee_name(code):
+    """Name of the callable expression that entered ``code``.
+
+    Hydro records code objects without instruction positions, so a frame only
+    knows its line. The next traceback frame's qualified name identifies the
+    callee well enough to find the source call expression on that line.
+    """
+    name = getattr(code, 'co_name', '')
+    qualname = getattr(code, 'co_qualname', name) or name
+    parts = [part for part in qualname.split('.') if part and part != '<locals>']
+    if not parts:
+        return name
+    if name.startswith('__') and name.endswith('__') and len(parts) >= 2:
+        return parts[-2]
+    return parts[-1]
+
+
+def _hydro_call_span(tb, next_tb):
+    if next_tb is None:
+        return None
+    target = _hydro_callee_name(next_tb.tb_frame.f_code)
+    if not target:
+        return None
+    line = linecache.getline(tb.tb_frame.f_code.co_filename, tb.tb_lineno)
+    if not line:
+        return None
+    line = line.rstrip('\r\n')
+    search = 0
+    while True:
+        index = line.find(target, search)
+        if index < 0:
+            return None
+        search = index + 1
+        before = line[index - 1] if index else ''
+        after_pos = index + len(target)
+        after = line[after_pos] if after_pos < len(line) else ''
+        if (before and _hydro_is_ident(before)) or (after and _hydro_is_ident(after)):
+            continue
+        close = after_pos
+        while close < len(line) and line[close] in ' \t':
+            close += 1
+        if close >= len(line) or line[close] != '(':
+            continue
+        # Include an attribute receiver chain (`self.InitRaises()`).
+        start = index
+        while start > 0:
+            if line[start - 1] != '.':
+                break
+            dot = start - 1
+            while dot > 0 and line[dot - 1] in ' \t':
+                dot -= 1
+            ident_end = dot
+            while dot > 0 and _hydro_is_ident(line[dot - 1]):
+                dot -= 1
+            if dot == ident_end:
+                break
+            start = dot
+        # Find the matching close parenthesis, skipping string literals.
+        depth = 0
+        i = close
+        quote = None
+        escaped = False
+        end = None
+        while i < len(line):
+            ch = line[i]
+            if quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == '\\':
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+            elif ch in '\'"':
+                quote = ch
+            elif ch in '([{':
+                depth += 1
+            elif ch in ')]}':
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+            i += 1
+        if end is None:
+            continue
+        colno = len(line[:start].encode('utf-8'))
+        end_colno = len(line[:end].encode('utf-8'))
+        return (tb.tb_lineno, colno, end_colno)
 
 
 def _get_code_position(code, instruction_index):

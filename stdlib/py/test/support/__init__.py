@@ -3,7 +3,6 @@
 if __name__ != 'test.support':
     raise ImportError('support must be imported from the test package')
 
-import annotationlib
 import contextlib
 import functools
 import inspect
@@ -3308,6 +3307,7 @@ class EqualToForwardRef:
         self.__owner__ = owner
 
     def __eq__(self, other):
+        import annotationlib
         if not isinstance(other, (EqualToForwardRef, annotationlib.ForwardRef)):
             return NotImplemented
         return (

@@ -1,6 +1,10 @@
 --- a/test/support/__init__.py
 +++ b/test/support/__init__.py
-@@ -7,7 +7,6 @@
+@@ -3,11 +3,9 @@
+ if __name__ != 'test.support':
+     raise ImportError('support must be imported from the test package')
+ 
+-import annotationlib
  import contextlib
  import functools
  import inspect
@@ -8,7 +12,24 @@
  import _opcode
  import os
  import re
-@@ -426,6 +425,7 @@
+@@ -171,6 +169,16 @@
+     if pattern is None:
+         pattern = "test*"
+     top_dir = STDLIB_DIR
++    # Hydro: the official harness resolves `test.test_<x>` package tests from
++    # a temporary helper root while `test.support` itself stays in the vendored
++    # tree, so `pkg_dir` need not live under `STDLIB_DIR`. Discovery names
++    # modules relative to `top_level_dir`; when the package sits elsewhere,
++    # derive the import root from the package's own path instead of producing
++    # an empty suite.
++    package_dir = os.path.abspath(pkg_dir)
++    stdlib_dir = os.path.abspath(top_dir)
++    if package_dir != stdlib_dir and not package_dir.startswith(stdlib_dir + os.sep):
++        top_dir = os.path.dirname(os.path.dirname(package_dir))
+     package_tests = loader.discover(start_dir=pkg_dir,
+                                     top_level_dir=top_dir,
+                                     pattern=pattern)
+@@ -426,6 +434,7 @@
  def skip_if_buildbot(reason=None):
      """Decorator raising SkipTest if running on a buildbot."""
      import getpass
@@ -16,7 +37,7 @@
      if not reason:
          reason = 'not suitable for buildbots'
      try:
-@@ -520,8 +520,18 @@
+@@ -520,8 +529,18 @@
  SOCK_MAX_SIZE = 16 * 1024 * 1024 + 1
  
  # decorator for skipping tests on non-IEEE 754 platforms
@@ -36,7 +57,7 @@
      "test requires IEEE 754 doubles")
  
  def requires_zlib(reason='requires zlib'):
-@@ -1402,7 +1412,13 @@
+@@ -1402,7 +1421,13 @@
                          not sysconfig.get_config_var('WITH_DOC_STRINGS'))
  
  HAVE_PY_DOCSTRINGS = _check_docstrings.__doc__ is not None
@@ -51,24 +72,7 @@
  
  requires_docstrings = unittest.skipUnless(HAVE_DOCSTRINGS,
                                            "test requires docstrings")
-@@ -171,6 +171,16 @@
-     if pattern is None:
-         pattern = "test*"
-     top_dir = STDLIB_DIR
-+    # Hydro: the official harness resolves `test.test_<x>` package tests from
-+    # a temporary helper root while `test.support` itself stays in the vendored
-+    # tree, so `pkg_dir` need not live under `STDLIB_DIR`. Discovery names
-+    # modules relative to `top_level_dir`; when the package sits elsewhere,
-+    # derive the import root from the package's own path instead of producing
-+    # an empty suite.
-+    package_dir = os.path.abspath(pkg_dir)
-+    stdlib_dir = os.path.abspath(top_dir)
-+    if package_dir != stdlib_dir and not package_dir.startswith(stdlib_dir + os.sep):
-+        top_dir = os.path.dirname(os.path.dirname(package_dir))
-     package_tests = loader.discover(start_dir=pkg_dir,
-                                     top_level_dir=top_dir,
-                                     pattern=pattern)
-@@ -3043,15 +3059,24 @@
+@@ -3043,15 +3068,24 @@
  @contextlib.contextmanager
  def force_color(color: bool):
      import _colorize
@@ -101,3 +105,11 @@
  
  
  def force_colorized(func):
+@@ -3273,6 +3307,7 @@
+         self.__owner__ = owner
+ 
+     def __eq__(self, other):
++        import annotationlib
+         if not isinstance(other, (EqualToForwardRef, annotationlib.ForwardRef)):
+             return NotImplemented
+         return (

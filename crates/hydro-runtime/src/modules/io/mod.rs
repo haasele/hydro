@@ -1139,6 +1139,20 @@ pub(crate) fn io_set_pos(instance: i64, pos: usize) {
     io_store(instance, IO_POS, ops::int_result(pos as i64));
 }
 
+/// Returns the mutable byte buffer of an `io.BytesIO` instance, promoting a
+/// legacy immutable `bytes` snapshot (left by a wrapper that rewrote the
+/// attribute directly) to a bytearray so later writes stay in place.
+fn bytes_io_mutable_data(instance: i64) -> i64 {
+    let data = io_data(instance);
+    if value::as_bytearray(data).is_some() {
+        return data;
+    }
+    let bytes = value::as_bytes(data).unwrap_or(&[]).to_vec();
+    let buffer = value::bytearray_new(bytes);
+    io_store(instance, IO_DATA, buffer);
+    buffer
+}
+
 fn io_size_arg(value: i64) -> Result<i64, i64> {
     if let Some(size) = container::index_or_none(value) {
         return Ok(size);
@@ -1610,7 +1624,7 @@ fn bytes_io_init_attrs(instance: i64, initial: Option<i64>) -> i64 {
             }
         },
     };
-    io_store(instance, IO_DATA, value::bytes_new(initial));
+    io_store(instance, IO_DATA, value::bytearray_new(initial));
     io_set_pos(instance, 0);
     io_store(instance, IO_CLOSED, FALSE);
     instance
@@ -1642,29 +1656,31 @@ fn bytes_io_method(method: &str, args: &[i64]) -> i64 {
                 );
             };
             let data = data.to_vec();
-            let mut bytes: Vec<u8> = value::as_bytes(io_data(instance)).unwrap_or(&[]).to_vec();
             let pos = io_pos(instance);
-            while bytes.len() < pos {
-                bytes.push(0);
-            }
-            for (index, byte) in data.iter().enumerate() {
-                let at = pos + index;
-                if at < bytes.len() {
-                    bytes[at] = *byte;
-                } else {
-                    bytes.push(*byte);
-                }
-            }
             let written = data.len();
-            io_store(instance, IO_DATA, value::bytes_new(bytes));
-            io_set_pos(instance, pos + written);
+            let buffer = bytes_io_mutable_data(instance);
+            let Some(bytes) = value::bytearray_bytes_mut(buffer) else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "BytesIO buffer is not a mutable bytearray",
+                );
+            };
+            if bytes.len() < pos {
+                bytes.resize(pos, 0);
+            }
+            let end = pos + written;
+            if bytes.len() < end {
+                bytes.resize(end, 0);
+            }
+            bytes[pos..end].copy_from_slice(&data);
+            io_set_pos(instance, end);
             ops::int_result(written as i64)
         }
         "read" | "readline" | "read1" => {
             if let Some(error) = io_open_check(instance) {
                 return error;
             }
-            let data: Vec<u8> = value::as_bytes(io_data(instance)).unwrap_or(&[]).to_vec();
+            let data = value::as_bytes(io_data(instance)).unwrap_or(&[]);
             let pos = io_pos(instance).min(data.len());
             let limit = match args.get(1).copied() {
                 None | Some(NONE) => -1,
@@ -1712,12 +1728,14 @@ fn bytes_io_method(method: &str, args: &[i64]) -> i64 {
                     ),
                 );
             };
-            let data: Vec<u8> = value::as_bytes(io_data(instance)).unwrap_or(&[]).to_vec();
-            let pos = io_pos(instance).min(data.len());
-            let end = data.len().min(pos.saturating_add(capacity));
-            let count = end - pos;
+            let (end, count, slice) = {
+                let data = value::as_bytes(io_data(instance)).unwrap_or(&[]);
+                let pos = io_pos(instance).min(data.len());
+                let end = data.len().min(pos.saturating_add(capacity));
+                (end, end - pos, data[pos..end].to_vec())
+            };
             if let Some(target) = value::bytearray_bytes_mut(buffer) {
-                target[..count].copy_from_slice(&data[pos..end]);
+                target[..count].copy_from_slice(&slice);
             }
             io_set_pos(instance, end);
             ops::int_result(count as i64)
@@ -1759,10 +1777,8 @@ fn bytes_io_method(method: &str, args: &[i64]) -> i64 {
             if let Some(error) = io_open_check(instance) {
                 return error;
             }
-            match value::instance_attr(instance, IO_DATA) {
-                Some(data) => data,
-                None => value::bytes_new(Vec::new()),
-            }
+            let bytes = value::as_bytes(io_data(instance)).unwrap_or(&[]).to_vec();
+            value::bytes_new(bytes)
         }
         "__iter__" => io_enter(instance),
         "__next__" => {
@@ -1811,11 +1827,8 @@ fn bytes_io_method(method: &str, args: &[i64]) -> i64 {
                 );
             }
             let size = size as usize;
-            let mut bytes: Vec<u8> =
-                value::as_bytes(io_data(instance)).unwrap_or(&[]).to_vec();
-            if size < bytes.len() {
+            if let Some(bytes) = value::bytearray_bytes_mut(bytes_io_mutable_data(instance)) {
                 bytes.truncate(size);
-                io_store(instance, IO_DATA, value::bytes_new(bytes));
             }
             ops::int_result(size as i64)
         }
@@ -2818,12 +2831,10 @@ fn buffered_random_method(method: &str, args: &[i64]) -> i64 {
                 &format!("negative size value {requested}"),
             );
         }
-        let mut data: Vec<u8> = value::as_bytes(io_data(raw)).unwrap_or(&[]).to_vec();
         let size = usize::try_from(requested).unwrap_or(usize::MAX);
-        if data.len() > size {
-            data.truncate(size);
+        if let Some(bytes) = value::bytearray_bytes_mut(bytes_io_mutable_data(raw)) {
+            bytes.truncate(size);
         }
-        io_store(raw, IO_DATA, value::bytes_new(data));
         return ops::int_result(requested);
     }
     let mut forwarded = Vec::with_capacity(args.len());

@@ -1,7 +1,6 @@
 import collections.abc
 import contextlib
 import errno
-import logging
 import os
 import re
 import stat
@@ -406,6 +405,7 @@ if sys.platform.startswith("win"):
             # Increase the timeout and try again
             time.sleep(timeout)
             timeout *= 2
+        import logging
         logging.getLogger(__name__).warning(
             'tests may fail, delete still pending for %s',
             pathname,
@@ -540,6 +540,7 @@ def temp_dir(path=None, quiet=False):
         except OSError as exc:
             if not quiet:
                 raise
+            import logging
             logging.getLogger(__name__).warning(
                 "tests may fail, unable to create temporary directory %r: %s",
                 path,
@@ -578,6 +579,7 @@ def change_cwd(path, quiet=False):
     except OSError as exc:
         if not quiet:
             raise
+        import logging
         logging.getLogger(__name__).warning(
             'tests may fail, unable to change the current working directory '
             'to %r: %s',

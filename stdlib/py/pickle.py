@@ -198,19 +198,21 @@ class _Framer:
     def __init__(self, file_write):
         self.file_write = file_write
         self.current_frame = None
+        self._frame_len = 0
 
     def start_framing(self):
         self.current_frame = io.BytesIO()
+        self._frame_len = 0
 
     def end_framing(self):
-        if self.current_frame and self.current_frame.tell() > 0:
+        if self.current_frame and self._frame_len > 0:
             self.commit_frame(force=True)
             self.current_frame = None
 
     def commit_frame(self, force=False):
         if self.current_frame:
             f = self.current_frame
-            if f.tell() >= self._FRAME_SIZE_TARGET or force:
+            if self._frame_len >= self._FRAME_SIZE_TARGET or force:
                 data = f.getbuffer()
                 write = self.file_write
                 if len(data) >= self._FRAME_SIZE_MIN:
@@ -230,10 +232,13 @@ class _Framer:
                 # contents via an unreleased memoryview of the previous
                 # io.BytesIO instance.
                 self.current_frame = io.BytesIO()
+                self._frame_len = 0
 
     def write(self, data):
         if self.current_frame:
-            return self.current_frame.write(data)
+            written = self.current_frame.write(data)
+            self._frame_len += len(data)
+            return written
         else:
             return self.file_write(data)
 
@@ -544,7 +549,50 @@ class _Pickler:
         return GET + repr(i).encode("ascii") + b'\n'
 
     def save(self, obj, save_persistent_id=True):
-        self.framer.commit_frame()
+        framer = self.framer
+        if framer.current_frame is not None and framer._frame_len >= framer._FRAME_SIZE_TARGET:
+            framer.commit_frame()
+
+        # Fast path for the base pickler: no subclass hooks exist, so skip the
+        # persistent-id/reducer probes and dispatch directly.
+        if type(self) is _Pickler:
+            t = type(obj)
+            if t is int:
+                self.save_long(obj)
+                return
+            if t is float:
+                self.save_float(obj)
+                return
+            if obj is None:
+                self.write(NONE)
+                return
+            if t is bool:
+                self.save_bool(obj)
+                return
+            if (t is list or t is dict or t is tuple or t is set or
+                    t is frozenset or t is str or t is bytes or
+                    t is bytearray):
+                x = self.memo.get(id(obj))
+                if x is not None:
+                    self.write(self.get(x[0]))
+                    return
+                if t is list:
+                    self.save_list(obj)
+                elif t is dict:
+                    self.save_dict(obj)
+                elif t is tuple:
+                    self.save_tuple(obj)
+                elif t is set:
+                    self.save_set(obj)
+                elif t is frozenset:
+                    self.save_frozenset(obj)
+                elif t is str:
+                    self.save_str(obj)
+                elif t is bytes:
+                    self.save_bytes(obj)
+                else:
+                    self.save_bytearray(obj)
+                return
 
         # Check for persistent id (defined by a subclass)
         if save_persistent_id:
@@ -1027,6 +1075,99 @@ class _Pickler:
                 write(APPEND)
             return
 
+        if (type(self) is _Pickler and type(items) is list and
+                all(type(x) is int for x in items)):
+            # Fast batch path for exact base Pickler over int lists: encode
+            # directly into one buffer with the same MARK/APPENDS and frame
+            # boundary rules, avoiding a Python save/write call per element.
+            framer = self.framer
+            framed = self.proto >= 4 and framer.current_frame is not None
+            if framed:
+                buf = bytearray(framer.current_frame.getvalue())
+            else:
+                buf = bytearray()
+            target = _Framer._FRAME_SIZE_TARGET
+            pack_int = pack
+            encode = encode_long
+
+            def flush():
+                data = bytes(buf)
+                if len(data) >= _Framer._FRAME_SIZE_MIN:
+                    framer.file_write(FRAME + pack_int("<Q", len(data)))
+                framer.file_write(data)
+                buf.clear()
+
+            for batch in batched(items, self._BATCHSIZE):
+                if len(batch) != 1:
+                    buf.extend(MARK)
+                    for x in batch:
+                        if framed and len(buf) >= target:
+                            flush()
+                        if x >= 0:
+                            if x <= 0xff:
+                                buf.extend(BININT1)
+                                buf.append(x)
+                                continue
+                            if x <= 0xffff:
+                                buf.extend(BININT2)
+                                buf.extend(pack_int("<H", x))
+                                continue
+                        if -0x80000000 <= x <= 0x7fffffff:
+                            buf.extend(BININT)
+                            buf.extend(pack_int("<i", x))
+                            continue
+                        if self.proto >= 2:
+                            encoded = encode(x)
+                            n = len(encoded)
+                            if n < 256:
+                                buf.extend(LONG1)
+                                buf.append(n)
+                            else:
+                                buf.extend(LONG4)
+                                buf.extend(pack_int("<i", n))
+                            buf.extend(encoded)
+                        else:
+                            buf.extend(LONG)
+                            buf.extend(repr(x).encode("ascii"))
+                            buf.extend(b"L\n")
+                    buf.extend(APPENDS)
+                else:
+                    x = batch[0]
+                    if framed and len(buf) >= target:
+                        flush()
+                    if 0 <= x <= 0xff:
+                        buf.extend(BININT1)
+                        buf.append(x)
+                    elif 0 <= x <= 0xffff:
+                        buf.extend(BININT2)
+                        buf.extend(pack_int("<H", x))
+                    elif -0x80000000 <= x <= 0x7fffffff:
+                        buf.extend(BININT)
+                        buf.extend(pack_int("<i", x))
+                    elif self.proto >= 2:
+                        encoded = encode(x)
+                        n = len(encoded)
+                        if n < 256:
+                            buf.extend(LONG1)
+                            buf.append(n)
+                        else:
+                            buf.extend(LONG4)
+                            buf.extend(pack_int("<i", n))
+                        buf.extend(encoded)
+                    else:
+                        buf.extend(LONG)
+                        buf.extend(repr(x).encode("ascii"))
+                        buf.extend(b"L\n")
+                    buf.extend(APPEND)
+            if framed:
+                frame = io.BytesIO(bytes(buf))
+                frame.seek(0, 2)
+                framer.current_frame = frame
+                framer._frame_len = len(buf)
+            elif buf:
+                framer.file_write(bytes(buf))
+            return
+
         start = 0
         for batch in batched(items, self._BATCHSIZE):
             batch_len = len(batch)
@@ -1311,19 +1452,143 @@ class _Unpickler:
         self.proto = 0
         read = self.read
         dispatch = self.dispatch
+        fast = type(self) is _Unpickler
+        unframer = self._unframer
+        frame = unframer.current_frame if fast else None
         try:
             while True:
-                key = read(1)
+                if frame is not None:
+                    key = frame.read(1)
+                    if not key:
+                        unframer.current_frame = None
+                        frame = None
+                        key = read(1)
+                else:
+                    key = read(1)
                 if not key:
                     raise EOFError
                 assert isinstance(key, bytes_types)
+                k = key[0]
+                if fast:
+                    # Inline the hot opcodes for the base unpickler; the
+                    # observable dispatch table remains the fallback for every
+                    # other opcode and for subclasses.
+                    if k == 75:  # BININT1
+                        if frame is not None:
+                            byte = frame.read(1)
+                            if len(byte) == 1:
+                                self.append(byte[0])
+                                continue
+                            if not byte:
+                                unframer.current_frame = None
+                                frame = None
+                                self.load_binint1()
+                                continue
+                            raise UnpicklingError(
+                                "pickle exhausted before end of frame")
+                        self.append(read(1)[0])
+                        continue
+                    if k == 77:  # BININT2
+                        if frame is not None:
+                            raw = frame.read(2)
+                            if len(raw) == 2:
+                                self.append(raw[0] | (raw[1] << 8))
+                                continue
+                            if not raw:
+                                unframer.current_frame = None
+                                frame = None
+                                self.load_binint2()
+                                continue
+                            raise UnpicklingError(
+                                "pickle exhausted before end of frame")
+                        self.append(unpack('<H', read(2))[0])
+                        continue
+                    if k == 74:  # BININT
+                        if frame is not None:
+                            raw = frame.read(4)
+                            if len(raw) == 4:
+                                self.append(unpack('<i', raw)[0])
+                                continue
+                            if not raw:
+                                unframer.current_frame = None
+                                frame = None
+                                self.load_binint()
+                                continue
+                            raise UnpicklingError(
+                                "pickle exhausted before end of frame")
+                        self.append(unpack('<i', read(4))[0])
+                        continue
+                    if k == 93:  # EMPTY_LIST
+                        self.append([])
+                        continue
+                    if k == 94:  # MEMOIZE
+                        memo = self.memo
+                        memo[len(memo)] = self.stack[-1]
+                        continue
+                    if k == 101:  # APPENDS
+                        items = self.pop_mark()
+                        list_obj = self.stack[-1]
+                        try:
+                            list_obj.extend(items)
+                        except AttributeError:
+                            for item in items:
+                                list_obj.append(item)
+                        continue
+                    if k == 40:  # MARK
+                        self.metastack.append(self.stack)
+                        self.stack = []
+                        self.append = self.stack.append
+                        continue
+                    if k == 128:  # PROTO
+                        if frame is not None:
+                            raw = frame.read(1)
+                            if len(raw) == 1:
+                                proto = raw[0]
+                            elif not raw:
+                                unframer.current_frame = None
+                                frame = None
+                                proto = read(1)[0]
+                            else:
+                                raise UnpicklingError(
+                                    "pickle exhausted before end of frame")
+                        else:
+                            proto = read(1)[0]
+                        if not 0 <= proto <= HIGHEST_PROTOCOL:
+                            raise ValueError(
+                                "unsupported pickle protocol: %d" % proto)
+                        self.proto = proto
+                        continue
+                    if k == 149:  # FRAME
+                        if frame is not None:
+                            raw = frame.read(8)
+                            if len(raw) != 8:
+                                if not raw:
+                                    unframer.current_frame = None
+                                    frame = None
+                                    raw = read(8)
+                                else:
+                                    raise UnpicklingError(
+                                        "pickle exhausted before end of frame")
+                        else:
+                            raw = read(8)
+                        frame_size, = unpack('<Q', raw)
+                        if frame_size > sys.maxsize:
+                            raise ValueError(
+                                "frame size > sys.maxsize: %d" % frame_size)
+                        unframer.load_frame(frame_size)
+                        frame = unframer.current_frame
+                        continue
+                    if k == 46:  # STOP
+                        raise _Stop(self.stack.pop())
                 # The C accelerator reports an unknown opcode as
                 # `UnpicklingError`; the pure dispatch table would otherwise
                 # raise a bare `KeyError`, so translate it here.
                 try:
-                    dispatch[key[0]](self)
+                    dispatch[k](self)
                 except KeyError:
                     raise UnpicklingError("invalid load key, %r." % key[0:1])
+                if fast:
+                    frame = unframer.current_frame
         except _Stop as stopinst:
             return stopinst.value
 

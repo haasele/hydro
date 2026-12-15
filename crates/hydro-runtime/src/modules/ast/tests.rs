@@ -47,6 +47,14 @@ fn containers_are_parsed() {
     assert_eq!(pairs.len(), 1);
     assert_eq!(value::as_str(pairs[0].0), Some("k"));
     assert_eq!(as_list(pairs[0].1).map(|items| items.len()), Some(2));
+
+    // A bare tuple expression without parentheses (dbm's directory-file
+    // format is `'key', (pos, size)`).
+    let bare = evaluate("'a', (0, 5),");
+    let items = as_tuple(bare).expect("bare tuple");
+    assert_eq!(items.len(), 2);
+    assert_eq!(value::as_str(items[0]), Some("a"));
+    assert_eq!(as_tuple(items[1]).map(|tuple| tuple.len()), Some(2));
     assert!(!exc::pending());
 }
 

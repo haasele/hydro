@@ -7586,12 +7586,39 @@ impl LiteralParser {
 
     /// Parses one value and rejects trailing non-whitespace input.
     fn parse_document(&mut self) -> Result<i64, String> {
-        let parsed = self.parse_value(0)?;
+        let first = self.parse_value(0)?;
         self.skip_whitespace();
+        // CPython's `literal_eval` accepts a bare tuple expression without
+        // parentheses (`'a', (0, 5)` in a dbm directory file). Parse any
+        // comma-separated continuation into a tuple.
+        if self.peek() == Some(',') {
+            // Accumulate in a rooted list so a later item's allocation cannot
+            // collect an earlier string or container.
+            let items = value::list_new(vec![first]);
+            loop {
+                if !self.eat(',') {
+                    break;
+                }
+                self.skip_whitespace();
+                if self.position == self.chars.len() || self.peek() == Some(')') {
+                    break;
+                }
+                let item = self.parse_value(0)?;
+                push_item(items, item);
+                self.skip_whitespace();
+            }
+            if self.position != self.chars.len() {
+                return Err("unexpected trailing characters".to_string());
+            }
+            let items = value::as_list(items)
+                .map(|items| items.to_vec())
+                .unwrap_or_default();
+            return Ok(value::tuple_new(items));
+        }
         if self.position != self.chars.len() {
             return Err("unexpected trailing characters".to_string());
         }
-        Ok(parsed)
+        Ok(first)
     }
 
     fn peek(&self) -> Option<char> {

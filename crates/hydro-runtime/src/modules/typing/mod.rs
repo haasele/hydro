@@ -927,6 +927,16 @@ fn generic_alias_class() -> i64 {
                     alias_mro_entries_entry as *const () as usize,
                 ),
             ),
+            // `iter(alias)` yields the alias marked `__unpacked__` (PEP 646
+            // unpacking), matching CPython 3.14's GenericAlias iterator.
+            (
+                "__iter__".to_string(),
+                entry_method(
+                    "_generic_alias_iter",
+                    &["self"],
+                    alias_iter_entry as *const () as usize,
+                ),
+            ),
             // CPython's `_BaseGenericAlias.__getattr__`: `__name__`/
             // `__qualname__` synthesize from the typing spelling (`_name`) or
             // the origin's name, and other non-dunder names relay to the
@@ -941,6 +951,27 @@ fn generic_alias_class() -> i64 {
             ),
         ],
     )
+}
+
+/// `_GenericAlias.__iter__`: yields one copy of this alias marked
+/// `__unpacked__`, which renders as `*tuple[int]` (or
+/// `typing.Unpack[typing.List[int]]` for a typing alias).
+extern "C" fn alias_iter_entry(argv: *const i64) -> i64 {
+    // SAFETY: the method binder passes `self`.
+    let alias = unsafe { *argv };
+    let class = value::instance_class_value(alias).unwrap_or_else(|| cached_class("_GenericAlias"));
+    let unpacked = value::instance_new(class);
+    let roots = heap::root_values(&[alias, unpacked]);
+    for attribute in ["__origin__", "__args__", "__parameters__", "_name"] {
+        if let Some(item) = value::instance_attr(alias, attribute) {
+            value::instance_setattr(unpacked, attribute.to_string(), item);
+        }
+    }
+    value::instance_setattr(unpacked, "__unpacked__".to_string(), TRUE);
+    let items = value::tuple_new(vec![unpacked]);
+    let result = crate::core::iter::iter_new(items);
+    heap::release_roots(roots);
+    result
 }
 
 /// `_GenericAlias.__getattr__(self, name)`: synthesize `__name__` and
@@ -1482,6 +1513,17 @@ fn annotated_metadata(v: i64) -> Option<&'static [i64]> {
 /// Renders an alias as `origin[arg, ...]`, or just `origin` without
 /// arguments.
 fn generic_alias_text(instance: i64, depth: usize) -> String {
+    let unpacked = value::instance_attr(instance, "__unpacked__").is_some_and(value::truthy);
+    let decorate = |rendered: String| -> String {
+        if !unpacked {
+            return rendered;
+        }
+        if alias_display_name(instance).is_some() {
+            format!("typing.Unpack[{rendered}]")
+        } else {
+            format!("*{rendered}")
+        }
+    };
     // An `Annotated[...]` alias stores the annotated type in `__origin__`,
     // so its repr puts the origin back inside the brackets followed by the
     // metadata values.
@@ -1505,15 +1547,15 @@ fn generic_alias_text(instance: i64, depth: usize) -> String {
         None => alias_origin_text(origin),
     };
     let Some(args) = value::instance_attr(instance, "__args__").and_then(value::as_tuple) else {
-        return origin_text;
+        return decorate(origin_text);
     };
     if args.is_empty() {
         // `typing.Tuple[()]` is the one empty-argument alias CPython spells
         // with an explicit empty tuple.
         if alias_display_name(instance) == Some("Tuple") {
-            return format!("{origin_text}[()]");
+            return decorate(format!("{origin_text}[()]"));
         }
-        return origin_text;
+        return decorate(origin_text);
     }
     let mut rendered = String::with_capacity(origin_text.len() + 2);
     rendered.push_str(&origin_text);
@@ -1525,7 +1567,7 @@ fn generic_alias_text(instance: i64, depth: usize) -> String {
         rendered.push_str(&alias_arg_text(*arg, depth + 1));
     }
     rendered.push(']');
-    rendered
+    decorate(rendered)
 }
 
 /// Name of an alias origin: a class or builtin name, otherwise the origin's
@@ -4486,6 +4528,7 @@ fn generic_alias_build(origin: i64, items: Vec<i64>, name: Option<&str>) -> i64 
     value::instance_setattr(instance, "__origin__".to_string(), origin);
     value::instance_setattr(instance, "__args__".to_string(), args_tuple);
     value::instance_setattr(instance, "__parameters__".to_string(), collected);
+    value::instance_setattr(instance, "__unpacked__".to_string(), FALSE);
     if let Some((text, _)) = display.as_ref() {
         value::instance_setattr(instance, "_name".to_string(), *text);
     }

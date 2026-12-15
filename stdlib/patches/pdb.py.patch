@@ -1,0 +1,21 @@
+--- a/pdb.py
++++ b/pdb.py
+@@ -84,7 +84,6 @@
+ import signal
+ import socket
+ import typing
+-import asyncio
+ import inspect
+ import weakref
+ import builtins
+@@ -722,6 +721,10 @@
+             self._chained_exception_index = 0
+ 
+     def _get_asyncio_task(self):
++        # Hydro: import asyncio lazily; the debugger's usual non-async paths
++        # never need it and pulling the whole asyncio graph at module import
++        # makes importing doctest/pdb much heavier than CPython.
++        import asyncio
+         try:
+             task = asyncio.current_task()
+         except RuntimeError:

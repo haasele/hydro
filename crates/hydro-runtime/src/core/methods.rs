@@ -4904,6 +4904,8 @@ pub(crate) fn builtin_type_method_names(name: &str) -> Option<&'static [&'static
             "__getitem__",
             "__iter__",
             "__len__",
+            "__reduce__",
+            "__reduce_ex__",
         ],
         "memoryview" => &[
             "cast",
@@ -6416,6 +6418,9 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         }
     }
     if value::as_frame(obj).is_some() {
+        if attr == "clear" {
+            return value::bound_method_new(obj, attr.to_string());
+        }
         if let Some(attribute) = exc::frame_attr(obj, attr) {
             return attribute;
         }
@@ -7887,7 +7892,8 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             "stop" => return value::bigint_new(bounds.stop()),
             "step" => return value::bigint_new(bounds.step()),
             "__class__" => return value::type_class(obj),
-            "count" | "index" | "__contains__" | "__getitem__" | "__iter__" | "__len__" => {
+            "count" | "index" | "__contains__" | "__getitem__" | "__iter__" | "__len__"
+            | "__reduce__" | "__reduce_ex__" => {
                 return value::bound_method_new(obj, attr.to_string())
             }
             _ => return attribute_error(obj, attr),
@@ -15266,6 +15272,23 @@ fn range_search(
     Some(())
 }
 
+/// `range.__reduce__`/`__reduce_ex__`: `(type(self), (start, stop, step))`.
+/// Reconstruction through the canonical class and exact bounds preserves big
+/// ranges and matches CPython's reducer tuple.
+fn range_reduce(obj: i64, bounds: &value::RangeBounds) -> i64 {
+    let class = value::type_class(obj);
+    let start = value::bigint_new(bounds.start());
+    let stop = value::bigint_new(bounds.stop());
+    let step = value::bigint_new(bounds.step());
+    let roots = crate::heap::root_values(&[class, start, stop, step]);
+    let args = value::tuple_new(vec![start, stop, step]);
+    let args_roots = crate::heap::root_values(std::slice::from_ref(&args));
+    let result = value::tuple_new(vec![class, args]);
+    crate::heap::release_roots(args_roots);
+    crate::heap::release_roots(roots);
+    result
+}
+
 /// Methods of a lazy `range` object.
 ///
 /// `index`/`count` are CPython's one-argument `METH_O` methods. Exact integer
@@ -15311,6 +15334,18 @@ fn range_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 return err;
             }
             value::iter_new(obj)
+        }
+        "__reduce__" => {
+            if let Some(err) = check_arity("range", method, args.len(), 0, 0) {
+                return err;
+            }
+            range_reduce(obj, &bounds)
+        }
+        "__reduce_ex__" => {
+            if let Some(err) = check_arity("range", method, args.len(), 1, 1) {
+                return err;
+            }
+            range_reduce(obj, &bounds)
         }
         "count" => {
             if let Some(err) = check_arity("range", method, args.len(), 1, 1) {
