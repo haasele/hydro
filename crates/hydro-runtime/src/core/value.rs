@@ -3759,6 +3759,10 @@ impl FileState {
     /// only: writing a `str` into a binary file raises `ValueError`.
     pub(crate) fn write(&self, text: &str) -> Result<usize, FileError> {
         if !self.writable {
+            // A closed file reports `ValueError` before the mode check.
+            if self.lock().body.is_none() {
+                return Err(FileError::Closed);
+            }
             return Err(FileError::Os("file not open for writing".to_string()));
         }
         let binary = self.binary;
@@ -3864,6 +3868,10 @@ impl FileState {
     /// only: writing bytes into a text file raises `ValueError`.
     pub(crate) fn write_bytes(&self, data: &[u8]) -> Result<usize, FileError> {
         if !self.writable {
+            // A closed file reports `ValueError` before the mode check.
+            if self.lock().body.is_none() {
+                return Err(FileError::Closed);
+            }
             return Err(FileError::Os("file not open for writing".to_string()));
         }
         let binary = self.binary;
