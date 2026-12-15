@@ -4933,13 +4933,17 @@ fn partition_whites(heap: &mut HeapState) -> Vec<*mut HydroObj> {
         }
     }
     heap.objects = live;
-    heap.objects.shrink_to_fit();
+    // Keep room for the allocations up to the next collection: shrinking to
+    // the survivors made every cycle regrow (and rehash) the registry.
+    let headroom = heap.threshold.min(1 << 20);
+    heap.objects.reserve(headroom);
 
-    let mut addresses =
-        AddressSet::with_capacity_and_hasher(heap.objects.len(), BuildHasherDefault::default());
+    let mut addresses = AddressSet::with_capacity_and_hasher(
+        heap.objects.len() + headroom,
+        BuildHasherDefault::default(),
+    );
     addresses.extend(heap.objects.iter().map(|&obj| obj as usize));
     heap.addresses = addresses;
-    heap.addresses.shrink_to_fit();
 
     whites
 }

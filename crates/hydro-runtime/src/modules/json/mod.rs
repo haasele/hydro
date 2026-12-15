@@ -604,7 +604,8 @@ fn dumps_value(
         return Ok(());
     }
     if let Some(n) = value::as_integer(v) {
-        out.push_str(&n.to_string());
+        use std::fmt::Write as _;
+        let _ = write!(out, "{n}");
         return Ok(());
     }
     if let Some(n) = value::as_bigint(v) {
@@ -662,38 +663,44 @@ fn dumps_value(
         if depth >= MAX_JSON_DEPTH || stack.contains(&v) {
             return Err(circular_error());
         }
-        // Render the keys once; `sort_keys` then only reorders this table.
-        // Rendering allocates Rust strings (never Hydro objects), so the values
-        // stay reachable through the dict while the table is built.
-        let mut entries: Vec<(String, i64)> = Vec::with_capacity(pairs.len());
-        for (key, item) in pairs.iter() {
-            entries.push((json_key(*key, options.ensure_ascii)?, *item));
-        }
         if options.sort_keys {
+            // Render the keys once; `sort_keys` then only reorders this table.
+            // Rendering allocates Rust strings (never Hydro objects), so the
+            // values stay reachable through the dict while the table is built.
+            let mut entries: Vec<(String, i64)> = Vec::with_capacity(pairs.len());
+            for (key, item) in pairs.iter() {
+                entries.push((json_key(*key, options.ensure_ascii)?, *item));
+            }
             entries.sort_by(|left, right| left.0.cmp(&right.0));
-        }
-        stack.push(v);
-        out.push('{');
-        for (index, (key, item)) in entries.iter().enumerate() {
-            if index > 0 {
-                if options.indent.is_some() {
-                    out.push(',');
-                } else {
-                    out.push_str(&options.item_separator);
-                }
+            stack.push(v);
+            out.push('{');
+            for (index, (key, item)) in entries.iter().enumerate() {
+                write_dict_separator(out, options, index, depth);
+                out.push_str(key);
+                out.push_str(&options.key_separator);
+                dumps_value(*item, depth + 1, stack, out, options)?;
             }
             if let Some(level) = options.indent {
-                out.push('\n');
-                write_indent(out, level, depth + 1);
+                if !entries.is_empty() {
+                    out.push('\n');
+                    write_indent(out, level, depth);
+                }
             }
-            out.push_str(key);
-            out.push_str(&options.key_separator);
-            dumps_value(*item, depth + 1, stack, out, options)?;
-        }
-        if let Some(level) = options.indent {
-            if !entries.is_empty() {
-                out.push('\n');
-                write_indent(out, level, depth);
+        } else {
+            // No reordering needed: stream keys straight into the output.
+            stack.push(v);
+            out.push('{');
+            for (index, (key, item)) in pairs.iter().enumerate() {
+                write_dict_separator(out, options, index, depth);
+                write_json_key(*key, options.ensure_ascii, out)?;
+                out.push_str(&options.key_separator);
+                dumps_value(*item, depth + 1, stack, out, options)?;
+            }
+            if let Some(level) = options.indent {
+                if !pairs.is_empty() {
+                    out.push('\n');
+                    write_indent(out, level, depth);
+                }
             }
         }
         out.push('}');
@@ -718,6 +725,31 @@ fn dumps_value(
         return result;
     }
     Err(serialize_error(v))
+}
+
+/// Writes the separator (and indentation) that precedes dict entry `index`.
+fn write_dict_separator(out: &mut String, options: &JsonOptions, index: usize, depth: usize) {
+    if index > 0 {
+        if options.indent.is_some() {
+            out.push(',');
+        } else {
+            out.push_str(&options.item_separator);
+        }
+    }
+    if let Some(level) = options.indent {
+        out.push('\n');
+        write_indent(out, level, depth + 1);
+    }
+}
+
+/// Appends a rendered dict key to `out` (string keys without a temporary).
+fn write_json_key(key: i64, ensure_ascii: bool, out: &mut String) -> Result<(), i64> {
+    if let Some(s) = value::as_str(key) {
+        write_json_string(s, ensure_ascii, out);
+        return Ok(());
+    }
+    out.push_str(&json_key(key, ensure_ascii)?);
+    Ok(())
 }
 
 /// Renders a dict key. Scalars are accepted and always emitted as a quoted

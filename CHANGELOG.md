@@ -8,6 +8,21 @@ initial state of the first runnable core.
 
 ## [Unreleased]
 
+### Performance — P14 (micro-benchmark regressions since October)
+
+- The bisect pointed at the T017e merge; the root cause was `ObjData` growing to
+  2552 bytes (the inline mt19937 state of `random.Random`), so every allocation
+  moved ~2.5 KB several times (about 30 % of the runtime in `memmove`). The
+  variant is boxed; `ObjData` is now about 470 bytes.
+- Dict index: open-addressing table with stored hashes instead of
+  `HashMap<u64, Vec<u32>>` (SipHash plus one `Vec` per key).
+- `str_from_bytes` copies valid UTF-8 directly; the GC registry keeps headroom
+  after a sweep instead of shrinking and rehashing every cycle; `json.dumps`
+  streams dict keys and writes integers without temporaries.
+- Server measurements (AOT, ratio to CPython 3.14.10, October in brackets):
+  json_dumps 0.18 (0.17), json_loads 0.19 (0.16), dict_insert 0.20 (0.18),
+  string_concat 0.24 (0.21), list_comp 0.24 (0.22), sum_genexp 0.68 (0.62).
+
 ### Official tests — round 16 (C34/C34b)
 
 - Runtime and stdlib compatibility fixes: lazy keyword-accepting `enumerate`

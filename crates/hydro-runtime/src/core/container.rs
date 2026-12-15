@@ -505,12 +505,22 @@ pub(crate) fn unpack_star(value: i64, before: usize, after: usize) -> i64 {
 /// rebuilds the index.
 pub(crate) struct DictData {
     entries: Vec<(i64, i64)>,
-    index: HashMap<u64, Vec<u32>>,
+    /// Key hash of every entry, parallel to `entries` (rebuilds and probes
+    /// compare it before the slower Python equality).
+    hashes: Vec<u64>,
+    /// Open-addressing table of `position + 1` (0 = empty), a power of two
+    /// in length and kept at most half full, probed linearly.
+    table: Vec<u32>,
     /// Bumped whenever the set of keys changes (a new key is appended, a pair
     /// is removed, or a non-empty dict is cleared). Value overwrites leave it
     /// untouched, so a dict iterator can tell a safe overwrite from a key
     /// insertion/removal (CPython's `dictionary changed keys` check).
     epoch: u64,
+}
+
+#[inline]
+fn slot_of(hash: u64, mask: usize) -> usize {
+    (hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask
 }
 
 impl DictData {
@@ -520,9 +530,13 @@ impl DictData {
     pub(crate) fn new(entries: Vec<(i64, i64)>) -> DictData {
         let mut data = DictData {
             entries: Vec::with_capacity(entries.len()),
-            index: HashMap::with_capacity(entries.len()),
+            hashes: Vec::with_capacity(entries.len()),
+            table: Vec::new(),
             epoch: 0,
         };
+        if !entries.is_empty() {
+            data.rebuild_table((entries.len() * 2).next_power_of_two().max(8));
+        }
         for (key, value) in entries {
             data.set(key, value);
         }
@@ -535,43 +549,63 @@ impl DictData {
 
     /// Position of the entry whose key equals `key` under Python equality.
     pub(crate) fn find(&self, key: i64) -> Option<usize> {
-        let bucket = self.index.get(&key_hash(key))?;
-        for &position in bucket {
-            let position = position as usize;
-            if equals(self.entries[position].0, key) {
+        self.find_hashed(key_hash(key), key)
+    }
+
+    #[inline]
+    fn find_hashed(&self, hash: u64, key: i64) -> Option<usize> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let mask = self.table.len() - 1;
+        let mut slot = slot_of(hash, mask);
+        loop {
+            let stored = self.table[slot];
+            if stored == 0 {
+                return None;
+            }
+            let position = (stored - 1) as usize;
+            if self.hashes[position] == hash && equals(self.entries[position].0, key) {
                 return Some(position);
             }
+            slot = (slot + 1) & mask;
         }
-        None
     }
 
     /// Value of the entry whose key is the string `target`, without allocating
-    /// a key value. String keys hash by their bytes, so the bucket is reachable
+    /// a key value. String keys hash by their bytes, so the slot is reachable
     /// directly from the borrowed text (`sys.modules` lookups run in tight
     /// loops and must not scan or allocate).
     pub(crate) fn get_str(&self, target: &str) -> Option<i64> {
-        let bucket = self.index.get(&(py_hash_bytes(target.as_bytes()) as u64))?;
-        for &position in bucket {
-            let (key, value) = self.entries[position as usize];
-            if value::as_str(key) == Some(target) {
-                return Some(value);
-            }
+        if self.table.is_empty() {
+            return None;
         }
-        None
+        let hash = py_hash_bytes(target.as_bytes()) as u64;
+        let mask = self.table.len() - 1;
+        let mut slot = slot_of(hash, mask);
+        loop {
+            let stored = self.table[slot];
+            if stored == 0 {
+                return None;
+            }
+            let position = (stored - 1) as usize;
+            if self.hashes[position] == hash {
+                let (key, value) = self.entries[position];
+                if value::as_str(key) == Some(target) {
+                    return Some(value);
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
     /// Overwrites the value of an existing key (keeping its position) or
     /// appends a new entry. Returns `true` when a new entry was appended.
     pub(crate) fn set(&mut self, key: i64, value: i64) -> bool {
         let hash = key_hash(key);
-        if let Some(bucket) = self.index.get(&hash) {
-            for &position in bucket {
-                let entry = &mut self.entries[position as usize];
-                if equals(entry.0, key) {
-                    entry.1 = value;
-                    return false;
-                }
-            }
+        if let Some(position) = self.find_hashed(hash, key) {
+            self.entries[position].1 = value;
+            return false;
         }
         self.push_entry(hash, key, value);
         true
@@ -580,9 +614,19 @@ impl DictData {
     /// Appends `key` (known to be absent) and indexes its position.
     fn push_entry(&mut self, hash: u64, key: i64, value: i64) {
         self.epoch = self.epoch.wrapping_add(1);
-        let position = self.entries.len() as u32;
+        if (self.entries.len() + 1) * 2 > self.table.len() {
+            let grown = (self.table.len() * 2).max(8);
+            self.rebuild_table(grown);
+        }
+        let position = self.entries.len();
         self.entries.push((key, value));
-        self.index.entry(hash).or_default().push(position);
+        self.hashes.push(hash);
+        let mask = self.table.len() - 1;
+        let mut slot = slot_of(hash, mask);
+        while self.table[slot] != 0 {
+            slot = (slot + 1) & mask;
+        }
+        self.table[slot] = position as u32 + 1;
     }
 
     /// Removes the entry for `key`, rebuilding the index because the removal
@@ -590,8 +634,9 @@ impl DictData {
     pub(crate) fn remove(&mut self, key: i64) -> Option<(i64, i64)> {
         let position = self.find(key)?;
         let pair = self.entries.remove(position);
+        self.hashes.remove(position);
         self.epoch = self.epoch.wrapping_add(1);
-        self.reindex();
+        self.rebuild_table(self.table.len());
         Some(pair)
     }
 
@@ -601,7 +646,8 @@ impl DictData {
             self.epoch = self.epoch.wrapping_add(1);
         }
         self.entries.clear();
-        self.index.clear();
+        self.hashes.clear();
+        self.table.clear();
     }
 
     /// Appends every pair with dict semantics (duplicates overwrite in place).
@@ -624,14 +670,18 @@ impl DictData {
         self.len() == 0
     }
 
-    fn reindex(&mut self) {
-        self.index.clear();
-        self.index.reserve(self.entries.len());
-        for (position, (key, _)) in self.entries.iter().enumerate() {
-            self.index
-                .entry(key_hash(*key))
-                .or_default()
-                .push(position as u32);
+    /// Rebuilds the slot table with `size` slots (a power of two) from the
+    /// stored hashes.
+    fn rebuild_table(&mut self, size: usize) {
+        self.table.clear();
+        self.table.resize(size, 0);
+        let mask = size - 1;
+        for (position, &hash) in self.hashes.iter().enumerate() {
+            let mut slot = slot_of(hash, mask);
+            while self.table[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.table[slot] = position as u32 + 1;
         }
     }
 }
