@@ -2532,9 +2532,14 @@ fn typed_dict_create(name: i64, bases: i64, namespace: i64, total: i64) -> i64 {
 /// `Protocol`/`TypedDict` as native placeholder classes, so the ancestry is
 /// the available runtime marker.
 fn class_chain_contains(class: i64, name: &str) -> bool {
-    value::class_mro(class)
-        .iter()
-        .any(|&current| value::as_class(current).is_some_and(|state| state.name == name))
+    let class = value::builtin_type_class(class).unwrap_or(class);
+    value::as_class(class).is_some_and(|state| {
+        state.name == name
+            || state
+                .mro
+                .iter()
+                .any(|&current| value::as_class(current).is_some_and(|base| base.name == name))
+    })
 }
 
 /// `typing.is_typeddict(tp)` plus the construction dispatch used by
@@ -3536,14 +3541,21 @@ pub(crate) fn generic_alias_class_value() -> i64 {
 pub(crate) fn is_generic_alias_class(class: i64) -> bool {
     // `types.GenericAlias` is a thin subclass of `_GenericAlias` whose display
     // name is the public spelling; calling either builds an alias.
-    value::as_class(class).is_some()
+    // The name check keeps the registry lookup (and its key formatting) off
+    // the instantiation path of every ordinary class.
+    matches!(
+        value::class_display_name(class),
+        Some("_GenericAlias" | "GenericAlias")
+    ) && value::as_class(class).is_some()
         && (class == cached_class("_GenericAlias")
             || value::class_display_name(class) == Some("GenericAlias"))
 }
 
 /// Whether `class` is the `typing.NamedTuple` special-form class.
 pub(crate) fn is_namedtuple_class(class: i64) -> bool {
-    value::as_class(class).is_some() && class == placeholder_class("NamedTuple")
+    value::class_display_name(class) == Some("NamedTuple")
+        && value::as_class(class).is_some()
+        && class == placeholder_class("NamedTuple")
 }
 
 /// `typing.NamedTuple(typename, fields=None, /, *, rename=False,

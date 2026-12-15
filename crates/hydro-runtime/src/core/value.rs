@@ -3579,14 +3579,54 @@ impl FileState {
                 return Ok(Some(String::new()));
             }
             let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)
-                .map_err(|error| FileError::Os(error.to_string()))?;
+            // For the single-byte-newline encodings, read only up to the end of
+            // the line instead of the whole rest of the file: iterating a file
+            // line by line was quadratic (every `readline` decoded and counted
+            // everything after it, then seeked back).
+            let line_framed = matches!(
+                (*resolved).native(),
+                FileEncoding::Utf8
+                    | FileEncoding::Utf8Sig
+                    | FileEncoding::Ascii
+                    | FileEncoding::Latin1
+            );
+            let mut hit_newline = false;
+            if line_framed && max.is_none() {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let got = match file.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(got) => got,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(FileError::Os(error.to_string())),
+                    };
+                    let from = bytes.len();
+                    bytes.extend_from_slice(&chunk[..got]);
+                    if bytes[from..].contains(&b'\n') {
+                        hit_newline = true;
+                        break;
+                    }
+                }
+            } else {
+                file.read_to_end(&mut bytes)
+                    .map_err(|error| FileError::Os(error.to_string()))?;
+            }
             let skip = if start == 0 {
                 (*bom).min(bytes.len())
             } else {
                 0
             };
-            let text = decode_file_text(&bytes[skip..], *resolved)?;
+            let decode_end = if hit_newline {
+                // Decode through the first newline only: the chunk may end in
+                // the middle of the next line's multibyte character.
+                bytes[skip..]
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map_or(bytes.len(), |index| skip + index + 1)
+            } else {
+                bytes.len()
+            };
+            let text = decode_file_text(&bytes[skip..decode_end], *resolved)?;
             let total = text.chars().count();
             if total == 0 {
                 return Ok(None);
@@ -8006,6 +8046,16 @@ pub(crate) fn class_lookup_after_owner(
 ///
 /// A builtin type spelling (`int`, `list`, ...) names the same class as its
 /// cached native class, so both spellings report the identical hierarchy.
+/// Whether `test` holds for `class` or any ancestor on its MRO, without
+/// materialising the MRO (the attribute-store hot path asks this per store).
+pub(crate) fn class_mro_iter(class: i64, mut test: impl FnMut(i64) -> bool) -> bool {
+    let class = builtin_type_class(class).unwrap_or(class);
+    let Some(state) = as_class(class) else {
+        return false;
+    };
+    test(class) || state.mro.iter().any(|&ancestor| test(ancestor))
+}
+
 pub(crate) fn class_mro(class: i64) -> Vec<i64> {
     let class = builtin_type_class(class).unwrap_or(class);
     let Some(state) = as_class(class) else {
@@ -8076,9 +8126,10 @@ pub(crate) fn exception_tag_of_derived_class(class: i64) -> Option<u32> {
     if let Some(tag) = crate::exc::exception_tag_of_class(class) {
         return Some(tag);
     }
-    class_mro(class)
+    let class = builtin_type_class(class).unwrap_or(class);
+    as_class(class)?
+        .mro
         .iter()
-        .skip(1)
         .find_map(|&ancestor| crate::exc::exception_tag_of_class(ancestor))
 }
 
@@ -8406,15 +8457,56 @@ fn class_slot_function(class: i64, name: &str) -> Option<i64> {
     }
 }
 
+thread_local! {
+    /// `(heap generation, class epoch, object, __new__, __init__)`: every class
+    /// instantiation and attribute store compares against these, and resolving
+    /// `object` through the native-class cache each time cost a hash, a
+    /// registry check and a root registration per call.
+    static OBJECT_SLOTS: std::cell::Cell<ObjectSlots> =
+        const { std::cell::Cell::new(ObjectSlots { generation: 0, epoch: 0, class: 0, new: None, init: None }) };
+}
+
+#[derive(Clone, Copy)]
+struct ObjectSlots {
+    generation: u64,
+    epoch: u64,
+    class: i64,
+    new: Option<i64>,
+    init: Option<i64>,
+}
+
+fn object_slots() -> ObjectSlots {
+    let generation = crate::heap::generation();
+    let epoch = CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let cached = OBJECT_SLOTS.with(|slots| slots.get());
+    if cached.generation == generation && cached.epoch == epoch && cached.class != 0 {
+        return cached;
+    }
+    let class = object_class();
+    let fresh = ObjectSlots {
+        generation,
+        epoch,
+        class,
+        new: class_slot_function(class, "__new__"),
+        init: class_slot_function(class, "__init__"),
+    };
+    // Resolving can allocate and bump the epoch; only a stable read is cached.
+    if CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch && !crate::heap::is_shared()
+    {
+        OBJECT_SLOTS.with(|slots| slots.set(fresh));
+    }
+    fresh
+}
+
 /// Whether `function` is `object.__new__` (CPython's `tp_new == object_new`).
 pub(crate) fn is_object_new(function: i64) -> bool {
-    class_slot_function(object_class(), "__new__") == Some(function)
+    object_slots().new == Some(function)
 }
 
 /// Whether `function` is `object.__init__` (CPython's
 /// `tp_init == object_init`).
 pub(crate) fn is_object_init(function: i64) -> bool {
-    class_slot_function(object_class(), "__init__") == Some(function)
+    object_slots().init == Some(function)
 }
 
 /// Whether `class` resolves `__init__` to anything but `object.__init__`
@@ -17165,6 +17257,13 @@ pub(crate) fn object_class() -> i64 {
 /// Unlike [`object_class`] this never creates the class, so a side-effect-free
 /// check is available on hot paths.
 pub(crate) fn is_object_class(v: i64) -> bool {
+    let cached = OBJECT_SLOTS.with(|slots| slots.get());
+    if cached.class != 0
+        && cached.generation == crate::heap::generation()
+        && cached.epoch == CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return cached.class == v;
+    }
     cached_class_name_is("object", v)
 }
 

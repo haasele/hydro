@@ -8627,7 +8627,7 @@ fn class_namespace_attribute(class: i64, name: &str) -> Option<i64> {
 
 /// Whether `class` or an ancestor declares `name` in `__slots__`.
 fn class_defines_slot(class: i64, name: &str) -> bool {
-    value::class_mro(class).iter().any(|&ancestor| {
+    value::class_mro_iter(class, |ancestor| {
         value::as_class(ancestor).is_some_and(|state| state.slots.iter().any(|slot| slot == name))
     })
 }
@@ -8650,7 +8650,7 @@ fn class_defines_attribute(class: i64, name: &str) -> bool {
 /// has no instance dictionary. Ignoring that ancestor keeps a slots-only
 /// subclass of `object` (every class, via the implicit base) dictionary-free.
 fn class_has_instance_dict(class: i64) -> bool {
-    value::class_mro(class).iter().any(|&ancestor| {
+    value::class_mro_iter(class, |ancestor| {
         !value::is_object_class(ancestor)
             && value::as_class(ancestor)
                 .map(|state| state.has_dict)
@@ -8667,30 +8667,22 @@ fn class_allows_instance_attr(class: i64, name: &str) -> bool {
     if value::as_class(class).is_none() {
         return true;
     }
-    for &ancestor in value::class_mro(class).iter() {
+    value::class_mro_iter(class, |ancestor| {
         let Some(current) = value::as_class(ancestor) else {
-            continue;
+            return false;
         };
         if value::is_object_class(ancestor) {
-            continue;
+            return false;
         }
-        if current.has_dict {
-            return true;
-        }
-        if current.slots.iter().any(|slot| slot == name) {
-            return true;
-        }
-        if current.attrs.iter().any(|(existing, _)| existing == name)
+        current.has_dict
+            || current.slots.iter().any(|slot| slot == name)
+            || current.attrs.iter().any(|(existing, _)| existing == name)
             || current
                 .methods
                 .iter()
                 .any(|(existing, _, _)| existing == name)
             || current.overlay.get(name).is_some()
-        {
-            return true;
-        }
-    }
-    false
+    })
 }
 
 /// `TypeError` for a `__class__` assignment CPython reserves for mutable heap
@@ -14581,6 +14573,17 @@ fn bytearray_method(obj: i64, method: &str, args: &[i64]) -> i64 {
         "__iadd__" => {
             if let Some(err) = check_arity("bytearray", method, args.len(), 1, 1) {
                 return err;
+            }
+            // Append in place: building `obj + other` and copying it back made
+            // every `b += chunk` cost the whole buffer three times over.
+            if let Some(extra) = value::as_bytearray(args[0])
+                .cloned()
+                .or_else(|| ops::byte_like_payload(args[0]))
+            {
+                if let Some(bytes) = value::bytearray_bytes_mut(obj) {
+                    bytes.extend_from_slice(&extra);
+                }
+                return obj;
             }
             let added = ops::binop(ops::OP_ADD, obj, args[0]);
             if exc::pending() {

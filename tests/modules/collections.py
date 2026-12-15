@@ -96,3 +96,46 @@ try:
     collections.Counter()["x"] + None
 except TypeError as exc:
     print(type(exc).__name__)
+
+# Queue use: `popleft` leaves dead front slots that every other operation must
+# fold away transparently (len/bool/index/iteration/extend/rotate/pickling).
+q = collections.deque()
+for i in range(300):
+    q.append(i)
+popped = [q.popleft() for _ in range(150)]
+print(popped[0], popped[-1], len(q), bool(q), q[0], q[-1], list(q)[:3], 149 in q, 150 in q)
+q.append(300)
+q.appendleft(-1)
+print(len(q), q[0], q[1], q[-1], sum(q))
+for _ in range(100):
+    q.popleft()
+    q.append(0)
+q.extend([7, 8])
+q.rotate(2)
+print(len(q), q[0], q[1], list(q)[-4:], q.count(0), list(reversed(q))[:3])
+while q:
+    q.popleft()
+print(len(q), bool(q))
+try:
+    q.popleft()
+except IndexError as exc:
+    print(type(exc).__name__)
+bounded = collections.deque(maxlen=3)
+for i in range(10):
+    bounded.append(i)
+    if i % 4 == 3:
+        bounded.popleft()
+print(list(bounded), len(bounded))
+
+# `bytearray +=` extends in place and accepts every bytes-like operand.
+ba = bytearray(b"ab")
+alias = ba
+ba += b"cd"
+ba += bytearray(b"ef")
+ba += memoryview(b"gh")
+ba += ba[:2]
+print(ba, alias is ba, len(ba))
+try:
+    ba += "text"
+except TypeError as exc:
+    print(type(exc).__name__, len(ba))

@@ -6,6 +6,20 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (pybench follow-up)
+
+### Performance
+- Text files in update mode (`w+`/`r+`) read line by line in chunks instead of
+  decoding the whole rest of the file on every `readline` (iterating 80k lines
+  was quadratic).
+- `deque.popleft` is O(1): dead front slots are tracked by a head offset and
+  folded away lazily; `append`/`popleft` queues are linear.
+- `bytearray += x` extends in place instead of copying the buffer three times.
+- String-accumulator loops (`s += "x"`) use the builder even when the final
+  value is never read.
+- Class instantiation and attribute stores no longer format registry keys,
+  scan the exception-class cache linearly or copy MROs per call.
+
 ## [Unreleased]
 
 ### Performance — P14 (micro-benchmark regressions since October)

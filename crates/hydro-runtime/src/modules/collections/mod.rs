@@ -5027,8 +5027,43 @@ fn deque_instance(obj: i64) -> bool {
         .is_some_and(|class| value::is_subclass_of(class, deque_class()))
 }
 
-fn deque_data(obj: i64) -> Option<i64> {
+/// Hidden count of dead slots at the front of the backing list. `popleft`
+/// advances it instead of shifting the whole list (which made draining a
+/// queue quadratic); every other operation first folds it back through
+/// [`deque_data`].
+const DEQUE_HEAD_ATTR: &str = "\u{0}deque_head";
+
+fn deque_head(obj: i64) -> usize {
+    value::instance_attr(obj, DEQUE_HEAD_ATTR)
+        .and_then(value::as_integer)
+        .and_then(|head| usize::try_from(head).ok())
+        .unwrap_or(0)
+}
+
+fn deque_set_head(obj: i64, head: usize) {
+    value::instance_setattr(
+        obj,
+        DEQUE_HEAD_ATTR.to_string(),
+        ops::int_result(head as i64),
+    );
+}
+
+/// The backing list without folding the dead front slots away.
+fn deque_data_raw(obj: i64) -> Option<i64> {
     deque_instance(obj).then(|| value::instance_attr(obj, DEQUE_DATA_ATTR))?
+}
+
+fn deque_data(obj: i64) -> Option<i64> {
+    let data = deque_data_raw(obj)?;
+    let head = deque_head(obj);
+    if head > 0 {
+        if let Some(mut items) = value::list_items_mut(data) {
+            let dead = head.min(items.len());
+            items.drain(..dead);
+        }
+        deque_set_head(obj, 0);
+    }
+    Some(data)
 }
 
 fn deque_items(obj: i64) -> Vec<i64> {
@@ -5039,9 +5074,10 @@ fn deque_items(obj: i64) -> Vec<i64> {
 }
 
 fn deque_len(obj: i64) -> usize {
-    deque_data(obj)
+    let head = deque_head(obj);
+    deque_data_raw(obj)
         .and_then(value::as_list)
-        .map_or(0, |items| items.len())
+        .map_or(0, |items| items.len().saturating_sub(head))
 }
 
 /// Mutation version of a deque, read by the tracked deque iterators in
@@ -5154,10 +5190,17 @@ fn deque_collect(source: i64) -> Result<Vec<i64>, i64> {
 }
 
 fn deque_push_right(obj: i64, item: i64) -> i64 {
-    let Some(data) = deque_ensure_data(obj) else {
+    let limit = deque_limit(obj);
+    // An unbounded append never needs the dead front slots folded away, which
+    // keeps `append`/`popleft` queues linear.
+    let raw = if limit.is_none() {
+        deque_data_raw(obj)
+    } else {
+        None
+    };
+    let Some(data) = raw.or_else(|| deque_ensure_data(obj)) else {
         return type_error("deque operation on a non-deque object");
     };
-    let limit = deque_limit(obj);
     if limit == Some(0) {
         // CPython still advances its state through the trimming pop.
         deque_bump(obj);
@@ -5656,16 +5699,30 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             }
         }
         DequeOp::PopLeft => {
-            let Some(data) = deque_ensure_data(obj) else {
+            let Some(data) = deque_data_raw(obj) else {
                 return type_error("deque instance has no storage");
             };
             if deque_len(obj) == 0 {
                 return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
             }
+            let head = deque_head(obj);
             let mut popped = NONE;
+            let mut next_head = head + 1;
             if let Some(mut items) = value::list_items_mut(data) {
-                popped = items.remove(0);
+                popped = items[head];
+                // Drop the reference so the dead slot does not keep it alive.
+                items[head] = NONE;
+                // Fold the dead prefix away once it dominates the list, so
+                // memory stays proportional to the live length.
+                if next_head >= items.len() {
+                    items.clear();
+                    next_head = 0;
+                } else if next_head >= 64 && next_head * 2 >= items.len() {
+                    items.drain(..next_head);
+                    next_head = 0;
+                }
             }
+            deque_set_head(obj, next_head);
             deque_bump(obj);
             popped
         }

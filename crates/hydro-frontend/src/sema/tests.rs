@@ -3245,10 +3245,12 @@ fn reading_the_accumulator_inside_the_loop_keeps_concatenation() {
 }
 
 #[test]
-fn accumulator_without_a_read_after_the_loop_keeps_concatenation() {
+fn accumulator_without_a_read_after_the_loop_still_uses_the_builder() {
+    // Dropping the final value must not bring back the quadratic copy: the
+    // builder is finished right after the loop whether or not it is read.
     let source = "s = \"\"\nfor _ in range(3):\n    s += \"x\"\n";
-    assert!(!has_builder_local(source));
-    assert_eq!(builder_appends(loop_body(&module_body(source))), 0);
+    assert!(has_builder_local(source));
+    assert_eq!(builder_appends(loop_body(&module_body(source))), 1);
 }
 
 #[test]

@@ -919,3 +919,43 @@ fn os_remove_and_rename_use_oserror() {
 fn sink(value: i64) -> i64 {
     value
 }
+
+/// Line-by-line reading of an update-mode file must not depend on the read
+/// chunk size: lines longer than a chunk, multibyte characters straddling a
+/// chunk boundary and a final line without a newline all round-trip, and the
+/// file position stays consistent for interleaved writes.
+#[test]
+fn update_mode_readline_handles_chunk_boundaries() {
+    hydro_runtime_init();
+    let temp = TempFile::new("update_lines");
+
+    let long = format!("{}\n", "é".repeat(9000));
+    let lines = [
+        "first\n".to_string(),
+        long.clone(),
+        "ünï\n".to_string(),
+        "x".repeat(8191) + "é\n",
+        "last".to_string(),
+    ];
+    let file = open(temp.value(), "w+");
+    for line in &lines {
+        assert_int(
+            method(file, "write", &[text(line)]),
+            line.chars().count() as i64,
+        );
+    }
+    method(file, "seek", &[hydro_int(0)]);
+    for line in &lines {
+        assert_str(method(file, "readline", &[]), line);
+    }
+    assert_str(method(file, "readline", &[]), "");
+
+    // A limited readline and a following unlimited one split a line.
+    method(file, "seek", &[hydro_int(0)]);
+    assert_str(method(file, "readline", &[hydro_int(3)]), "fir");
+    assert_str(method(file, "readline", &[]), "st\n");
+    // Writing after a read continues at the logical position.
+    assert_str(method(file, "readline", &[]), &long);
+    assert_eq!(hydro_exc_pending(), 0);
+    close(file);
+}

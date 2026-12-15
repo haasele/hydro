@@ -1315,7 +1315,7 @@ pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> O
 /// generic path reuses it so `s += value` behaves exactly like `s + value`.
 /// The bytes a buffer-protocol operand exports, for the `+` concatenation
 /// paths (`bytearray + array.array`, `bytes + memoryview`).
-fn byte_like_payload(v: i64) -> Option<Vec<u8>> {
+pub(crate) fn byte_like_payload(v: i64) -> Option<Vec<u8>> {
     if let Some(bytes) = value::as_bytes(v) {
         return Some(bytes.to_vec());
     }

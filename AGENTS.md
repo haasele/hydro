@@ -83,8 +83,8 @@ was not regenerated after this slice.
 
 ### Test counts (canonical — update only here)
 
-`cargo nextest run --workspace` on 2026-12-15: **4210 tests run
-(4210 passed, 1 skipped)**; the per-crate breakdown below is from 2026-12-13 (4055)
+`cargo nextest run --workspace` on 2026-12-15: **4211 tests run
+(4211 passed, 1 skipped)**; the per-crate breakdown below is from 2026-12-13 (4055)
 and is refreshed with the next full count:
 
 | Crate | Tests |

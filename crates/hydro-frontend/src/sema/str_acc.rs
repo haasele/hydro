@@ -17,7 +17,7 @@
 //! while/for ...:             # header and else-clause never touch s
 //!     s += <str>             # or `s = s + <str>`, unconditionally
 //!     <statements without s>
-//! <statements; at least one reads s>
+//! <statements>
 //! ```
 //!
 //! Everything else keeps the generic `hydro_binop` path unchanged: aliasing
@@ -667,14 +667,9 @@ fn find_plans(function: &Function) -> Vec<Plan> {
         let Some((loop_index, appends)) = found else {
             continue;
         };
-        // The pass is only useful (and only applied) when the final value is
-        // read afterwards; the builder is finished right after the loop.
-        let read_after = body[loop_index + 1..]
-            .iter()
-            .any(|stmt| stmt_use(stmt, accumulator).read);
-        if !read_after {
-            continue;
-        }
+        // The builder is finished right after the loop, so the rewrite is
+        // valid (and avoids the quadratic copy) even when the final value is
+        // never read; the benchmark-style `s += "x"` loop is exactly that.
         plans.push(Plan {
             init,
             loop_index,

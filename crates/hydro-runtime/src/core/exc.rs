@@ -570,6 +570,7 @@ pub(crate) fn exception_class(tag: u32) -> i64 {
     }
     crate::heap::add_global_root(class);
     cache.insert(tag, class);
+    lock_class_tags().insert(class, tag);
     class
 }
 
@@ -579,10 +580,7 @@ pub(crate) fn exception_class(tag: u32) -> i64 {
 /// `type(ValueError('x')) is ValueError` relies on both paths resolving to
 /// the cached class for the same tag.
 pub(crate) fn exception_tag_of_class(class: i64) -> Option<u32> {
-    lock_class_cache()
-        .iter()
-        .find(|(_, cached)| **cached == class)
-        .map(|(tag, _)| *tag)
+    lock_class_tags().get(&class).copied()
 }
 
 /// CPython 3.14 built-in exception classes that have no `ExcKind` tag in the
@@ -1718,6 +1716,17 @@ pub(crate) fn handlers_state_empty() -> bool {
 /// the cache before the heap is freed.
 static CLASS_CACHE: LazyLock<Mutex<HashMap<u32, i64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Reverse of [`CLASS_CACHE`] (class value to tag): class instantiation asks
+/// "is this a native exception class" on every call, which was a linear scan.
+static CLASS_TAGS: LazyLock<Mutex<HashMap<i64, u32>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lock_class_tags() -> MutexGuard<'static, HashMap<i64, u32>> {
+    CLASS_TAGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn lock_class_cache() -> MutexGuard<'static, HashMap<u32, i64>> {
     CLASS_CACHE
@@ -3564,6 +3573,7 @@ pub(crate) fn init() {
     // frees right after this call; dropping the cache prevents a later run
     // from handing out a dangling pointer.
     lock_class_cache().clear();
+    lock_class_tags().clear();
     // Sessions and notes hold values (and permanent thread roots) from the
     // heap that is about to be freed.
     STAR_SESSIONS.with(|sessions| sessions.borrow_mut().clear());
