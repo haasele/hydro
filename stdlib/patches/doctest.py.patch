@@ -1,6 +1,22 @@
 --- a/doctest.py
 +++ b/doctest.py
-@@ -265,8 +265,11 @@
+@@ -93,15 +93,12 @@
+ ]
+ 
+ import __future__
+-import difflib
+ import functools
+ import inspect
+ import linecache
+ import os
+-import pdb
+ import re
+ import sys
+-import traceback
+ import unittest
+ from io import StringIO, IncrementalNewlineDecoder
+ from collections import namedtuple
+@@ -265,14 +262,18 @@
      Add the given number of space characters to the beginning of
      every non-blank line in `s`, and return the result.
      """
@@ -14,7 +30,103 @@
  
  def _exception_traceback(exc_info):
      """
-@@ -607,6 +610,100 @@
+     Return a string containing a traceback message for the given
+     exc_info tuple (as returned by sys.exc_info()).
+     """
++    import traceback
+     # Get a traceback message.
+     excout = StringIO()
+     exc_type, exc_val, exc_tb = exc_info
+@@ -379,41 +380,54 @@
+         start = i+1
+     return msg[start: end]
+ 
+-class _OutputRedirectingPdb(pdb.Pdb):
+-    """
+-    A specialized version of the python debugger that redirects stdout
+-    to a given stream when interacting with the user.  Stdout is *not*
+-    redirected when traced code is executed.
+-    """
+-    def __init__(self, out):
+-        self.__out = out
+-        self.__debugger_used = False
+-        # do not play signal games in the pdb
+-        pdb.Pdb.__init__(self, stdout=out, nosigint=True)
+-        # still use input() to get user input
+-        self.use_rawinput = 1
+-
+-    def set_trace(self, frame=None, *, commands=None):
+-        self.__debugger_used = True
+-        if frame is None:
+-            frame = sys._getframe().f_back
+-        pdb.Pdb.set_trace(self, frame, commands=commands)
+-
+-    def set_continue(self):
+-        # Calling set_continue unconditionally would break unit test
+-        # coverage reporting, as Bdb.set_continue calls sys.settrace(None).
+-        if self.__debugger_used:
+-            pdb.Pdb.set_continue(self)
++_OutputRedirectingPdb = None
+ 
+-    def trace_dispatch(self, *args):
+-        # Redirect stdout to the given stream.
+-        save_stdout = sys.stdout
+-        sys.stdout = self.__out
+-        # Call Pdb's trace dispatch method.
+-        try:
+-            return pdb.Pdb.trace_dispatch(self, *args)
+-        finally:
+-            sys.stdout = save_stdout
++
++def _output_redirecting_pdb_class():
++    """Build the stdout-redirecting debugger lazily, without importing pdb
++    unless a doctest actually enters the debugger."""
++    global _OutputRedirectingPdb
++    if _OutputRedirectingPdb is None:
++        import pdb as _pdb
++
++        class _OutputRedirectingPdbClass(_pdb.Pdb):
++            """
++            A specialized version of the python debugger that redirects stdout
++            to a given stream when interacting with the user.  Stdout is *not*
++            redirected when traced code is executed.
++            """
++            def __init__(self, out):
++                self.__out = out
++                self.__debugger_used = False
++                # do not play signal games in the pdb
++                _pdb.Pdb.__init__(self, stdout=out, nosigint=True)
++                # still use input() to get user input
++                self.use_rawinput = 1
++
++            def set_trace(self, frame=None, *, commands=None):
++                self.__debugger_used = True
++                if frame is None:
++                    frame = sys._getframe().f_back
++                _pdb.Pdb.set_trace(self, frame, commands=commands)
++
++            def set_continue(self):
++                # Calling set_continue unconditionally would break unit test
++                # coverage reporting, as Bdb.set_continue calls sys.settrace(None).
++                if self.__debugger_used:
++                    _pdb.Pdb.set_continue(self)
++
++            def trace_dispatch(self, *args):
++                # Redirect stdout to the given stream.
++                save_stdout = sys.stdout
++                sys.stdout = self.__out
++                # Call Pdb's trace dispatch method.
++                try:
++                    return _pdb.Pdb.trace_dispatch(self, *args)
++                finally:
++                    sys.stdout = save_stdout
++
++        _OutputRedirectingPdb = _OutputRedirectingPdbClass
++    return _OutputRedirectingPdb
+ 
+ # [XX] Normalize with respect to os.path.pardir?
+ def _module_relative_path(module, test_path):
+@@ -607,6 +621,100 @@
  ## 3. DocTestParser
  ######################################################################
  
@@ -115,7 +227,7 @@
  class DocTestParser:
      """
      A class used to parse strings containing doctest examples.
-@@ -672,7 +769,7 @@
+@@ -672,7 +780,7 @@
          output = []
          charno, lineno = 0, 0
          # Find all doctest examples in the string:
@@ -124,7 +236,7 @@
              # Add the pre-example text to `output`.
              output.append(string[charno:m.start()])
              # Update lineno (lines before this example)
-@@ -801,8 +898,10 @@
+@@ -801,8 +909,10 @@
          return options
  
      # This regular expression finds the indentation of every non-blank
@@ -137,7 +249,32 @@
  
      def _min_indent(self, s):
          "Return the minimum indentation of any non-blank line in `s`"
-@@ -1799,7 +1898,10 @@
+@@ -1420,6 +1530,7 @@
+ 
+             # The example raised an exception:  check if it was expected.
+             else:
++                import traceback
+                 formatted_ex = traceback.format_exception_only(*exc_info[:2])
+                 if issubclass(exc_info[0], SyntaxError):
+                     # SyntaxError / IndentationError is special:
+@@ -1549,9 +1660,10 @@
+         # Note that the interactive output will go to *our*
+         # save_stdout, even if that's not the real sys.stdout; this
+         # allows us to write test cases for the set_trace behavior.
++        import pdb
+         save_trace = sys.gettrace()
+         save_set_trace = pdb.set_trace
+-        self.debugger = _OutputRedirectingPdb(save_stdout)
++        self.debugger = _output_redirecting_pdb_class()(save_stdout)
+         self.debugger.reset()
+         pdb.set_trace = self.debugger.set_trace
+ 
+@@ -1795,11 +1907,15 @@
+         output (`got`).  `optionflags` is the set of option flags used
+         to compare `want` and `got`.
+         """
++        import difflib
+         want = example.want
          # If <BLANKLINE>s are being used, then replace blank lines
          # with <BLANKLINE> in the actual output string.
          if not (optionflags & DONT_ACCEPT_BLANKLINE):

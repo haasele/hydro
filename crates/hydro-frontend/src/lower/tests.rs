@@ -23102,6 +23102,36 @@ fn with_missing_protocol_methods_raise_type_error() {
             )
         )
     }
+    fn message_text(expr: &HExpr, out: &mut String) -> bool {
+        match &expr.kind {
+            HExprKind::Const(Const::Str(text)) => out.push_str(text),
+            HExprKind::Bin {
+                op: BinOp::Add,
+                lhs,
+                rhs,
+            } => {
+                message_text(lhs, out);
+                message_text(rhs, out);
+                return true;
+            }
+            // A message with the asynchronous-protocol hint selects between
+            // two concrete strings at runtime.
+            HExprKind::IfExp { then, orelse, .. } => {
+                let mut a = String::new();
+                let mut b = String::new();
+                message_text(then, &mut a);
+                message_text(orelse, &mut b);
+                if a.is_empty() || b.is_empty() {
+                    return false;
+                }
+                out.push_str(&b);
+            }
+            // Dynamic pieces such as `type(cm).__name__`; the static message
+            // fragments carry the checked wording.
+            _ => {}
+        }
+        true
+    }
     fn raises_type_error(stmt: &HStmt, method: &str) -> bool {
         let HStmtKind::Raise {
             exc: Some(ExcKind::TypeError),
@@ -23111,12 +23141,10 @@ fn with_missing_protocol_methods_raise_type_error() {
         else {
             return false;
         };
-        matches!(
-            &message.kind,
-            HExprKind::Bin { op: BinOp::Add, rhs, .. }
-                if matches!(&rhs.kind, HExprKind::Const(Const::Str(text))
-                    if text.contains("context manager protocol") && text.contains(method))
-        )
+        let mut text = String::new();
+        message_text(message, &mut text)
+            && text.contains("context manager protocol")
+            && text.contains(method)
     }
 
     // CPython resolves `__exit__` first, then `__enter__`.

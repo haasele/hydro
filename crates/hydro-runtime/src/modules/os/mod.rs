@@ -4019,7 +4019,7 @@ fn os_chown(args: &[i64]) -> i64 {
         None | Some(NONE) => true,
         Some(flag) => value::truthy(flag),
     };
-    let Some(path) = value::as_path_like(path_value) else {
+    let Some((path_os, path)) = os_filesystem_operand(path_value) else {
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!(
@@ -4031,7 +4031,7 @@ fn os_chown(args: &[i64]) -> i64 {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        let Ok(c_path) = CString::new(std::ffi::OsStr::new(path).as_bytes()) else {
+        let Ok(c_path) = CString::new(path_os.as_os_str().as_bytes()) else {
             return exc::raise_with_message(VALUE_ERROR, "embedded null byte");
         };
         // SAFETY: `c_path` is NUL-terminated and the ids are plain integers.
@@ -4049,7 +4049,7 @@ fn os_chown(args: &[i64]) -> i64 {
             }
         };
         if result != 0 {
-            return os_stat_error(std::io::Error::last_os_error(), path);
+            return os_stat_error(std::io::Error::last_os_error(), &path);
         }
         NONE
     }
@@ -4077,7 +4077,7 @@ fn os_utime(args: &[i64]) -> i64 {
         None | Some(NONE) => true,
         Some(flag) => value::truthy(flag),
     };
-    let Some(path) = value::as_path_like(path_value) else {
+    let Some((path_os, path)) = os_filesystem_operand(path_value) else {
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!(
@@ -4144,7 +4144,7 @@ fn os_utime(args: &[i64]) -> i64 {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        let Ok(c_path) = CString::new(std::ffi::OsStr::new(path).as_bytes()) else {
+        let Ok(c_path) = CString::new(path_os.as_os_str().as_bytes()) else {
             return exc::raise_with_message(VALUE_ERROR, "embedded null byte");
         };
         let flags = if follow_symlinks {
@@ -4157,7 +4157,7 @@ fn os_utime(args: &[i64]) -> i64 {
         let result =
             unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), stamp.as_ptr(), flags) };
         if result != 0 {
-            return os_stat_error(std::io::Error::last_os_error(), path);
+            return os_stat_error(std::io::Error::last_os_error(), &path);
         }
         NONE
     }
@@ -4312,7 +4312,7 @@ fn os_mknod(args: &[i64]) -> i64 {
             }
         },
     };
-    let Some(path) = value::as_path_like(path_value) else {
+    let Some((path_os, _)) = os_filesystem_operand(path_value) else {
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!(
@@ -4324,7 +4324,7 @@ fn os_mknod(args: &[i64]) -> i64 {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        let Ok(c_path) = CString::new(std::ffi::OsStr::new(path).as_bytes()) else {
+        let Ok(c_path) = CString::new(path_os.as_os_str().as_bytes()) else {
             return exc::raise_with_message(VALUE_ERROR, "embedded null byte");
         };
         // SAFETY: `c_path` is a NUL-terminated path; `mknod` only reads the
@@ -6778,7 +6778,7 @@ fn os_get_terminal_size(_args: &[i64]) -> i64 {
 /// `os.open(path, flags, mode=0o777)`: opens a file and returns the new
 /// descriptor. The caller owns it; `os.close` is not part of this slice.
 fn os_open(args: &[i64]) -> i64 {
-    let Some(path) = value::as_path_like(args[0]) else {
+    let Some((path_os, path)) = os_filesystem_operand(args[0]) else {
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!(
@@ -6811,14 +6811,24 @@ fn os_open(args: &[i64]) -> i64 {
             }
         },
     };
-    let Ok(c_path) = CString::new(path) else {
-        return exc::raise_with_message(VALUE_ERROR, "embedded null byte");
+    #[cfg(unix)]
+    let c_path = {
+        use std::os::unix::ffi::OsStrExt;
+        match CString::new(path_os.as_os_str().as_bytes()) {
+            Ok(path) => path,
+            Err(_) => return exc::raise_with_message(VALUE_ERROR, "embedded null byte"),
+        }
+    };
+    #[cfg(not(unix))]
+    let c_path = match CString::new(path_os.to_string_lossy().as_bytes()) {
+        Ok(path) => path,
+        Err(_) => return exc::raise_with_message(VALUE_ERROR, "embedded null byte"),
     };
     // SAFETY: `c_path` is NUL-terminated and both flags values are integers;
     // the variadic mode is only read when `O_CREAT` is set.
     let fd = unsafe { libc::open(c_path.as_ptr(), flags as libc::c_int, mode as libc::c_uint) };
     if fd < 0 {
-        return os_syscall_error("open", std::io::Error::last_os_error(), Some(path));
+        return os_syscall_error("open", std::io::Error::last_os_error(), Some(&path));
     }
     encode_int(i64::from(fd))
 }

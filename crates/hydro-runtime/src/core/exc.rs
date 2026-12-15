@@ -1767,10 +1767,18 @@ pub(crate) fn set_synthetic_location(file: &str, frame: &str, line: u32) {
 }
 
 pub(crate) fn set_line(line: u32) {
-    // Generated code is about to run: the activation name is authoritative
-    // again, so an interpreter frame visited earlier cannot leak in.
-    STATE.with(|s| s.borrow_mut().frame.clear());
-    STATE.with(|s| s.borrow_mut().line = line);
+    // Generated code is about to run: the activation name and source file are
+    // authoritative again, so an interpreter `exec` visited earlier cannot
+    // leak its synthetic location into later generated frames.
+    let top_file = with_frames(|frames| frames.last().map(|frame| frame.file.clone()));
+    STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        state.frame.clear();
+        if let Some(file) = top_file {
+            state.file = file;
+        }
+        state.line = line;
+    });
     with_frames(|frames| {
         if let Some(frame) = frames.last_mut() {
             frame.line = line;
@@ -1910,6 +1918,24 @@ pub(crate) fn frame_leave() {
     let Some(mut activation) = popped else {
         return;
     };
+    // Restore the caller's published location as the thread's active one.
+    // Generated code caches the last line it published, so an inline
+    // operation after a Python call assumes the source location was not
+    // changed by the callee (or by a runtime-compiled `exec`); leaving the
+    // callee's final line/file in the global state would otherwise
+    // misattribute a later raise in the caller.
+    let caller = with_frames(|frames| frames.last().map(|frame| (frame.file.clone(), frame.line)));
+    STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        state.frame.clear();
+        match caller {
+            Some((file, line)) => {
+                state.file = file;
+                state.line = line;
+            }
+            None => state.line = 0,
+        }
+    });
     // The common path never materialised the record: dropping the activation
     // is all that is left, and its slots are dead with the caller's storage.
     let Some(data) = activation.cached.take() else {

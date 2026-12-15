@@ -1744,7 +1744,7 @@ impl ModuleLoader {
                 // the program eagerly.
                 let lazy_script =
                     unit.name == "__main__" && lower::dispatches_from_sys_argv(&unit.module.body);
-                let lazy_support = unit.name.starts_with("test.support");
+                let lazy_support = lazy_stdlib_nested_unit(&unit.name);
                 unit.deferred.iter().filter_map(move |(module, _)| {
                     if lazy_script || (lazy_support && test_support_lazy_target(module)) {
                         None
@@ -2804,7 +2804,7 @@ impl ModuleLoader {
         // rarely-used functions) and a command-line script that dispatches on
         // `sys.argv`, where a given run reaches only one branch. Native modules
         // still resolve through the builtin table.
-        let lazy_support = deferred && current.starts_with("test.support");
+        let lazy_support = deferred && lazy_stdlib_nested_unit(current);
         let lazy_script = deferred && scan.lazy_nested;
         let deps_before = scan.deps.len();
         for stmt in stmts {
@@ -3869,6 +3869,18 @@ fn is_bundled_stdlib_path(path: &Path) -> bool {
 /// First dotted component of a module name (`test.support` -> `test`).
 fn top_package(name: &str) -> &str {
     name.split('.').next().unwrap_or(name)
+}
+
+/// Whether nested imports of this unit stay deferred instead of being
+/// preloaded into the program.
+///
+/// `test.support` is imported by every official test child and `pdb` is
+/// pulled in by `doctest` just to redirect debugger output; both name heavy
+/// optional dependencies only inside rarely-used functions. Their nested
+/// imports resolve through the runtime compiler when one of those functions
+/// actually runs.
+fn lazy_stdlib_nested_unit(name: &str) -> bool {
+    name.starts_with("test.support") || name == "pdb"
 }
 
 /// Whether a nested import inside `test.support` should stay deferred.

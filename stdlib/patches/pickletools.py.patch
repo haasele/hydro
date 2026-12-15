@@ -1,0 +1,247 @@
+--- a/pickletools.py
++++ b/pickletools.py
+@@ -208,6 +208,7 @@
+         self.doc = doc
+ 
+ from struct import unpack as _unpack
++from struct import pack as _pack
+ 
+ def read_uint1(f):
+     r"""
+@@ -2265,10 +2266,131 @@
+ ##############################################################################
+ # A pickle opcode generator.
+ 
+-def _genops(data, yield_end_pos=False):
+-    if isinstance(data, bytes_types):
+-        data = io.BytesIO(data)
++_CODE2OP_BYTE_TABLE = None
++_CODE2OP_KIND_TABLE = None
++
++
++def _code2op_byte_table():
++    global _CODE2OP_BYTE_TABLE, _CODE2OP_KIND_TABLE
++    table = _CODE2OP_BYTE_TABLE
++    if table is None:
++        table = [None] * 256
++        kinds = [0] * 256
++        for key, value in code2op.items():
++            byte = ord(key)
++            table[byte] = value
++            if value.arg is not None:
++                name = value.name
++                if name == 'BININT1':
++                    kinds[byte] = 1
++                elif name == 'BININT2':
++                    kinds[byte] = 2
++                elif name == 'BININT':
++                    kinds[byte] = 3
++                elif name == 'FRAME':
++                    kinds[byte] = 4
++                else:
++                    kinds[byte] = 5
++        _CODE2OP_BYTE_TABLE = table
++        _CODE2OP_KIND_TABLE = kinds
++    return table, _CODE2OP_KIND_TABLE
++
++
++class _BytesReader:
++    __slots__ = ('data', 'pos')
++
++    def __init__(self, data, pos):
++        self.data = data
++        self.pos = pos
++
++    def read(self, n=-1):
++        if n is None or n < 0:
++            chunk = self.data[self.pos:]
++            self.pos = len(self.data)
++            return chunk
++        end = self.pos + n
++        if end > len(self.data):
++            end = len(self.data)
++        chunk = self.data[self.pos:end]
++        self.pos = end
++        return chunk
++
++    def readline(self):
++        newline = self.data.find(b'\n', self.pos)
++        if newline < 0:
++            end = len(self.data)
++        else:
++            end = newline + 1
++        chunk = self.data[self.pos:end]
++        self.pos = end
++        return chunk
++
++    def tell(self):
++        return self.pos
++
++
++def _genops_bytes(data, yield_end_pos):
++    table, kinds = _code2op_byte_table()
++    n = len(data)
++    pos = 0
++    while True:
++        start = pos
++        if start >= n:
++            raise ValueError("pickle exhausted before seeing STOP")
++        code_byte = data[start]
++        opcode = table[code_byte]
++        if opcode is None:
++            code = data[start:start + 1]
++            raise ValueError("at position %s, opcode %r unknown" % (start, code))
++        pos = start + 1
++        kind = kinds[code_byte]
++        if kind == 0:
++            arg = None
++        elif kind == 1:
++            if pos < n:
++                arg = data[pos]
++                pos += 1
++            else:
++                reader = _BytesReader(data, pos)
++                arg = opcode.arg.reader(reader)
++                pos = reader.pos
++        elif kind == 2:
++            if pos + 2 <= n:
++                arg = data[pos] | (data[pos + 1] << 8)
++                pos += 2
++            else:
++                reader = _BytesReader(data, pos)
++                arg = opcode.arg.reader(reader)
++                pos = reader.pos
++        elif kind == 3:
++            if pos + 4 <= n:
++                arg = int.from_bytes(data[pos:pos + 4], 'little', signed=True)
++                pos += 4
++            else:
++                reader = _BytesReader(data, pos)
++                arg = opcode.arg.reader(reader)
++                pos = reader.pos
++        elif kind == 4:
++            if pos + 8 <= n:
++                arg = int.from_bytes(data[pos:pos + 8], 'little')
++                pos += 8
++            else:
++                reader = _BytesReader(data, pos)
++                arg = opcode.arg.reader(reader)
++                pos = reader.pos
++        else:
++            reader = _BytesReader(data, pos)
++            arg = opcode.arg.reader(reader)
++            pos = reader.pos
++        if yield_end_pos:
++            yield opcode, arg, start, pos
++        else:
++            yield opcode, arg, start
++        if code_byte == 46:
++            assert opcode.name == 'STOP'
++            break
+ 
++def _genops_stream(data, yield_end_pos):
+     if hasattr(data, "tell"):
+         getpos = data.tell
+     else:
+@@ -2297,6 +2419,14 @@
+             assert opcode.name == 'STOP'
+             break
+ 
++
++def _genops(data, yield_end_pos=False):
++    if isinstance(data, bytes):
++        return _genops_bytes(data, yield_end_pos)
++    if isinstance(data, bytes_types):
++        data = io.BytesIO(data)
++    return _genops_stream(data, yield_end_pos)
++
+ def genops(pickle):
+     """Generate all the opcodes in a pickle.
+ 
+@@ -2360,34 +2490,70 @@
+             opcodes.append((pos, end_pos))
+     del oldids
+ 
+-    # Copy the opcodes except for PUTS without a corresponding GET
+-    out = io.BytesIO()
+-    # Write the PROTO header before any framing
+-    out.write(protoheader)
+-    pickler = pickle._Pickler(out, proto)
+-    if proto >= 4:
+-        pickler.framer.start_framing()
++    # Copy the opcodes except for PUTS without a corresponding GET. This is
++    # the same framing and memo rewriting as pickle._Pickler/_Framer, kept
++    # inline so large pickles do not pay a Python-level pickler call and
++    # BytesIO write/tell round trip per opcode.
++    out = bytearray(protoheader)
++    target = pickle._Framer._FRAME_SIZE_TARGET
++    frame_size_min = pickle._Framer._FRAME_SIZE_MIN
++    frame = bytearray() if proto >= 4 else None
++    pack_frame = _pack
++    frame_opcode = pickle.FRAME
+     idx = 0
+     for op, arg in opcodes:
+         frameless = False
+         if op is put:
+             if arg not in newids:
+                 continue
+-            data = pickler.put(idx)
++            if proto >= 4:
++                data = pickle.MEMOIZE
++            elif proto >= 1:
++                if idx < 256:
++                    data = pickle.BINPUT + pack_frame("<B", idx)
++                else:
++                    data = pickle.LONG_BINPUT + pack_frame("<I", idx)
++            else:
++                data = pickle.PUT + repr(idx).encode("ascii") + b'\n'
+             newids[arg] = idx
+             idx += 1
+         elif op is get:
+-            data = pickler.get(newids[arg])
++            target_idx = newids[arg]
++            if proto >= 1:
++                if target_idx < 256:
++                    data = pickle.BINGET + pack_frame("<B", target_idx)
++                else:
++                    data = pickle.LONG_BINGET + pack_frame("<I", target_idx)
++            else:
++                data = pickle.GET + repr(target_idx).encode("ascii") + b'\n'
+         else:
+             data = p[op:arg]
+-            frameless = len(data) > pickler.framer._FRAME_SIZE_TARGET
+-        pickler.framer.commit_frame(force=frameless)
+-        if frameless:
+-            pickler.framer.file_write(data)
++            frameless = len(data) > target
++        if frame is not None:
++            if frameless:
++                if frame:
++                    if len(frame) >= frame_size_min:
++                        out.extend(frame_opcode)
++                        out.extend(pack_frame("<Q", len(frame)))
++                    out.extend(frame)
++                    frame.clear()
++                out.extend(data)
++                continue
++            if len(frame) >= target:
++                if len(frame) >= frame_size_min:
++                    out.extend(frame_opcode)
++                    out.extend(pack_frame("<Q", len(frame)))
++                out.extend(frame)
++                frame.clear()
++            frame.extend(data)
+         else:
+-            pickler.write(data)
+-    pickler.framer.end_framing()
+-    return out.getvalue()
++            out.extend(data)
++    if frame:
++        if len(frame) >= frame_size_min:
++            out.extend(frame_opcode)
++            out.extend(pack_frame("<Q", len(frame)))
++        out.extend(frame)
++    return bytes(out)
+ 
+ ##############################################################################
+ # A symbolic pickle disassembler.

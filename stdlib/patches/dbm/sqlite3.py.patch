@@ -1,0 +1,15 @@
+--- a/dbm/sqlite3.py
++++ b/dbm/sqlite3.py
+@@ -71,7 +71,11 @@
+         if flag != "ro":
+             # This is an optimization only; it's ok if it fails.
+             with suppress(sqlite3.OperationalError):
+-                self._cx.execute("PRAGMA journal_mode = wal")
++                # Hydro: close the PRAGMA cursor explicitly; the runtime is not
++                # reference-counted, so an abandoned row-producing cursor keeps
++                # its statement (and a read lock) alive until collection.
++                pragma = self._cx.execute("PRAGMA journal_mode = wal")
++                pragma.close()
+ 
+             if flag == "rwc":
+                 self._execute(BUILD_TABLE)

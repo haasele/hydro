@@ -532,6 +532,33 @@ pub(crate) fn reversed_range_source(iter: i64) -> Option<i64> {
     Some(state_slot(state.target, 0))
 }
 
+/// Looks up a builtin by name in `builtins.__dict__` the way CPython's
+/// `_PyEval_GetBuiltin` does, including the dictionary equality probe and its
+/// possible user `__eq__` side effects. Missing entries fall back to the cached
+/// runtime builtin value.
+fn reduce_builtin(name: &str, fallback: hydro_ir::Builtin) -> i64 {
+    let default = value::builtin_function_new(fallback);
+    let Some(dict) = crate::core::globals::registry_get("module.dict:builtins") else {
+        return default;
+    };
+    let key = value::str_alloc(name.to_string());
+    let roots = crate::heap::root_values(&[key]);
+    let result = crate::core::container::subscript(dict, key);
+    crate::heap::release_roots(roots);
+    if exc::pending() {
+        if exc::pending_tag() == i64::from(crate::exc::KEY_ERROR) {
+            exc::clear();
+            return default;
+        }
+        return value::NONE;
+    }
+    if result == value::NONE {
+        default
+    } else {
+        result
+    }
+}
+
 /// `iterator.__reduce__()` for every runtime iterator kind, following the
 /// CPython reducer of the underlying C iterator type.
 ///
@@ -542,6 +569,30 @@ pub(crate) fn reversed_range_source(iter: i64) -> Option<i64> {
 /// `None` index, and a reversed list iterator reduces through the canonical
 /// `reversed` builtin.
 pub(crate) fn reduce_value(obj: i64) -> i64 {
+    let Some(initial) = value::as_iter(obj) else {
+        return exc::raise_with_message(TYPE_ERROR, "object is not an iterator");
+    };
+    let from_callable = initial.from_callable;
+    let mutation_kind = initial.mutation_kind;
+    // CPython's iterator reducers fetch `iter`/`reversed` from the builtins
+    // namespace before reading the iterator state (`_PyEval_GetBuiltin`). That
+    // lookup can run a user `__eq__` on a colliding key in `builtins.__dict__`
+    // (bpo-101765), mutating or exhausting this iterator; read the state only
+    // after the lookup has completed.
+    let reversed_list = !from_callable && mutation_kind == TRACK_LIST_REVERSED;
+    let iter_fn = if reversed_list {
+        value::builtin_function_new(hydro_ir::Builtin::Iter)
+    } else {
+        reduce_builtin("iter", hydro_ir::Builtin::Iter)
+    };
+    let reversed_fn = if reversed_list {
+        reduce_builtin("reversed", hydro_ir::Builtin::Reversed)
+    } else {
+        iter_fn
+    };
+    if exc::pending() {
+        return value::NONE;
+    }
     let Some(state) = value::as_iter(obj) else {
         return exc::raise_with_message(TYPE_ERROR, "object is not an iterator");
     };
@@ -550,7 +601,6 @@ pub(crate) fn reduce_value(obj: i64) -> i64 {
     let exhausted = state.exhausted;
     let from_callable = state.from_callable;
     let mutation_kind = state.mutation_kind;
-    let iter_fn = value::builtin_function_new(hydro_ir::Builtin::Iter);
 
     if from_callable {
         // `calliter_reduce`: `(iter, (callable, sentinel))` until the sentinel
@@ -573,7 +623,6 @@ pub(crate) fn reduce_value(obj: i64) -> i64 {
         return reduce_range(iter_fn, &bounds, index);
     }
     if mutation_kind == TRACK_LIST_REVERSED {
-        let reversed_fn = value::builtin_function_new(hydro_ir::Builtin::Reversed);
         if exhausted {
             return reduce_pair(reversed_fn, vec![value::list_new(Vec::new())], None);
         }

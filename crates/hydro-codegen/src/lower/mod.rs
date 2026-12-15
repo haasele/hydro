@@ -3622,6 +3622,15 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             Type::Str => self.runtime.str_index,
             _ => self.runtime.subscript,
         };
+        if !try_list && !try_str {
+            // The receiver's static type is neither list nor str (a dict
+            // class namespace, for example): the hoisted view cannot take a
+            // fast path, so call the runtime directly instead of branching to
+            // blocks that would have no fast lowering.
+            let result = self.call_rt(slow_id, &[object, index])?;
+            self.emit_exc_check()?;
+            return Ok(result);
+        }
         let join = self.builder.create_block();
         self.builder.append_block_param(join, types::I64);
         let slow = self.builder.create_block();
@@ -7416,9 +7425,16 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         }
 
         // `except` dispatch.
+        let dispatch_line = self.current_line;
         if let Some(dispatch) = dispatch {
             self.switch_to(dispatch);
             self.exc_target = handler_exc;
+            // Dispatch and handler entry run runtime helpers that can observe
+            // the catching frame's line. Publishing the `try` line here would
+            // overwrite the raise site's line and make the exception look like
+            // it was raised in the `try` header, adding a spurious traceback
+            // entry; keep the line at whatever the failing statement set.
+            self.current_line = 0;
 
             let pending_id = self.runtime.exc_pending;
             let pending = self.call_rt(pending_id, &[])?;
@@ -7485,7 +7501,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         self.define_var(parked, exception)?;
                         let clear_id = self.runtime.exc_clear;
                         self.call_rt(clear_id, &[])?;
+                        self.current_line = expr.line;
                         let matcher = self.lower_expr(expr)?;
+                        self.current_line = 0;
                         // A matcher expression that raised (an undefined
                         // name, a failing call) replaces the exception being
                         // dispatched; propagate it unchanged.
@@ -7558,6 +7576,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             // No handler matched: propagate to the enclosing target.
             let target = self.exc_target;
             self.emit_jump_exc_target(target)?;
+        }
+        if dispatch.is_some() {
+            self.current_line = dispatch_line;
         }
 
         if let Some(id) = cleanup {

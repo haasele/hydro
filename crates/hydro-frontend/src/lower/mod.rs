@@ -2575,6 +2575,10 @@ struct OptionalImport {
     /// `from <module> import *`: the statement only runs the import at runtime,
     /// because the module's namespace cannot be enumerated at compile time.
     star: bool,
+    /// A dotted `import pkg.sub` also imports the leaf submodule for its side
+    /// effect (and publishes it on `pkg`); this entry evaluates that import
+    /// without storing a binding.
+    side_effect: bool,
 }
 
 /// Lexical scope an import statement is collected from.
@@ -2666,6 +2670,11 @@ pub struct Lowerer<'a> {
     /// keep a star import from a compiled extension from shadowing a local
     /// definition of the same name.
     module_def_names: HashSet<String>,
+    /// Earliest source offset of each module-level binding (assignments,
+    /// definitions and conditional bindings). Used to decide whether a
+    /// package's own attribute exists when `from <self> import <name>` runs
+    /// inside the package initializer.
+    module_binding_starts: HashMap<String, usize>,
     /// Compiled-extension paths this unit star-imports. The extension's
     /// namespace cannot be enumerated at compile time, so an otherwise
     /// unresolved name is lowered to a lazy extension member read.
@@ -3592,6 +3601,7 @@ impl<'a> Lowerer<'a> {
             module_all: None,
             star_bindings: HashMap::new(),
             module_def_names: HashSet::new(),
+            module_binding_starts: HashMap::new(),
             extension_stars: Vec::new(),
             extension_star_bindings: Vec::new(),
             extension_star_imports: Vec::new(),
@@ -4155,6 +4165,8 @@ impl<'a> Lowerer<'a> {
         self.module_all = module_all_names(&module.body);
         self.module_def_names.clear();
         collect_module_def_names(&module.body, &mut self.module_def_names);
+        self.module_binding_starts.clear();
+        collect_module_binding_starts(&module.body, &mut self.module_binding_starts);
         // Star imports are expanded before signatures are registered, but a
         // later top-level `def` shadows the imported name. Record the source
         // offsets now so `import_user_star`/`import_native_star` can tell
@@ -7043,6 +7055,7 @@ impl<'a> Lowerer<'a> {
                 member: member.map(str::to_string),
                 path: path.map(str::to_string),
                 star: false,
+                side_effect: false,
             });
     }
 
@@ -7076,6 +7089,7 @@ impl<'a> Lowerer<'a> {
                 member: None,
                 path: None,
                 star: true,
+                side_effect: false,
             });
         true
     }
@@ -7220,6 +7234,19 @@ impl<'a> Lowerer<'a> {
                 ExtensionLookup::Incompatible { .. } | ExtensionLookup::Missing => None,
             };
             self.record_optional_import(statement, binding, module, None, path.as_deref());
+            if alias.asname.is_none() && imported.contains('.') {
+                self.optional_imports
+                    .entry(statement)
+                    .or_default()
+                    .push(OptionalImport {
+                        binding: String::new(),
+                        module: imported.to_string(),
+                        member: None,
+                        path,
+                        star: false,
+                        side_effect: true,
+                    });
+            }
             return;
         }
         if !self.claim_import_binding(binding, nested) {
@@ -7604,7 +7631,16 @@ impl<'a> Lowerer<'a> {
                 // yields the function.
                 let submodule = format!("{imported}.{member}");
                 let package_defines = if self_package {
+                    // Inside its own initializer the package attribute only
+                    // exists if a binding for it ran before this import. A
+                    // fallback assignment in a later handler (`try: from dbm
+                    // import ndbm / except ImportError: ndbm = None`) does not
+                    // shadow the submodule when the import itself executes.
                     self.self_export(member).is_some()
+                        && self
+                            .module_binding_starts
+                            .get(member)
+                            .is_none_or(|start| *start < statement)
                 } else {
                     base.as_ref()
                         .is_some_and(|module| module.exports.contains_key(member))
@@ -8702,6 +8738,19 @@ impl<'a> Lowerer<'a> {
         let mut stores = Vec::new();
         for alias in &s.names {
             let binding = import_binding(alias);
+            if alias.asname.is_none()
+                && alias.name.as_str().contains('.')
+                && self.deferred_imports.contains_key(&binding)
+            {
+                // `import pkg.sub` also imports the leaf and publishes it on
+                // the parent package; the deferred binding only names `pkg`.
+                let value = self.deferred_import_expr(alias.name.as_str(), None, None, line, col);
+                stores.push(HStmt {
+                    kind: HStmtKind::Expr(value),
+                    line,
+                    col,
+                });
+            }
             if self.push_deferred_import_store(&mut stores, fs, &binding, line, col) {
                 continue;
             }
@@ -8920,10 +8969,11 @@ impl<'a> Lowerer<'a> {
                 line,
                 col,
             );
-            if binding.star {
+            if binding.star || binding.side_effect {
                 // Nothing to bind: evaluating the runtime import is the whole
                 // statement, so an absent module raises `ImportError` here and
-                // the handler runs.
+                // the handler runs. A dotted import's leaf submodule is loaded
+                // for its side effect before the top-level binding is stored.
                 stores.push(HStmt {
                     kind: HStmtKind::Expr(value),
                     line,
@@ -12880,6 +12930,21 @@ impl<'a> Lowerer<'a> {
         let mut body = Vec::new();
         for alias in &s.names {
             let binding = import_binding(alias);
+            if alias.asname.is_none()
+                && alias.name.as_str().contains('.')
+                && self.deferred_imports.contains_key(&binding)
+            {
+                // `import pkg.sub` imports the leaf submodule as well as
+                // binding the top-level package. The deferred binding stores
+                // only the package, so evaluate the dotted import for its side
+                // effect (which publishes `pkg.sub` on the parent).
+                let value = self.deferred_import_expr(alias.name.as_str(), None, None, line, col);
+                body.push(HStmt {
+                    kind: HStmtKind::Expr(value),
+                    line,
+                    col,
+                });
+            }
             let eager_deferred = self
                 .deferred_imports
                 .get(&binding)
@@ -22306,25 +22371,82 @@ impl<'a> Lowerer<'a> {
         self.not_expr(present, line, col)
     }
 
-    /// `raise TypeError(repr($with) + " does not support the context manager
-    /// protocol (missed <method> method)")`.
+    /// `raise TypeError("'<type>' object does not support the context manager
+    /// protocol (missed <method> method)")`, with CPython's asynchronous
+    /// context-manager hint when the object only implements that protocol.
     fn with_missing_protocol_raise(
         &mut self,
         object: &HExpr,
-        method: &str,
+        method: &'static str,
         line: u32,
         col: u32,
     ) -> HStmt {
-        let repr = self.builtin_expr(Builtin::Repr, vec![object.clone()], Type::Str, line, col);
-        let suffix = HExpr {
-            kind: HExprKind::Const(Const::Str(format!(
-                " does not support the context manager protocol (missed {method} method)"
-            ))),
+        let type_value = HExpr {
+            kind: HExprKind::Call {
+                callee: Callee::Builtin(Builtin::Type),
+                args: vec![object.clone()],
+            },
+            ty: Ty::Concrete(Type::Any),
+            line,
+            col,
+        };
+        let plain = self.with_protocol_message(
+            &type_value,
+            "context manager protocol",
+            method,
+            "",
+            line,
+            col,
+        );
+        let async_hint = " but it supports the asynchronous context manager \
+             protocol. Did you mean to use 'async with'?";
+        let hinted = self.with_protocol_message(
+            &type_value,
+            "context manager protocol",
+            method,
+            async_hint,
+            line,
+            col,
+        );
+        let has_attr = |name: &'static str| HExpr {
+            kind: HExprKind::ModuleCall {
+                module: "builtins".to_string(),
+                function: "hasattr".to_string(),
+                args: vec![
+                    object.clone(),
+                    HExpr {
+                        kind: HExprKind::Const(Const::Str(name.to_string())),
+                        ty: Ty::Concrete(Type::Str),
+                        line,
+                        col,
+                    },
+                ],
+                keywords: Vec::new(),
+            },
+            ty: Ty::Concrete(Type::Bool),
+            line,
+            col,
+        };
+        let has_async = HExpr {
+            kind: HExprKind::BoolOp {
+                op: hydro_ir::BoolOp::Or,
+                lhs: Box::new(has_attr("__aexit__")),
+                rhs: Box::new(has_attr("__aenter__")),
+            },
+            ty: Ty::Concrete(Type::Bool),
+            line,
+            col,
+        };
+        let message = HExpr {
+            kind: HExprKind::IfExp {
+                test: Box::new(has_async),
+                then: Box::new(hinted),
+                orelse: Box::new(plain),
+            },
             ty: Ty::Concrete(Type::Str),
             line,
             col,
         };
-        let message = self.bin_expr(BinOp::Add, repr, suffix, Type::Str, line, col);
         HStmt {
             kind: HStmtKind::Raise {
                 exc: Some(ExcKind::TypeError),
@@ -32570,6 +32692,99 @@ fn collect_module_def_names(stmts: &[ast::Stmt], out: &mut HashSet<String>) {
                 collect_module_def_names(&s.finalbody, out);
             }
             ast::Stmt::With(s) => collect_module_def_names(&s.body, out),
+            _ => {}
+        }
+    }
+}
+
+/// Earliest source offset of each module-level binding, following the same
+/// module-scope control-flow blocks as [`collect_module_def_names`].
+fn collect_module_binding_starts(stmts: &[ast::Stmt], out: &mut HashMap<String, usize>) {
+    for stmt in stmts {
+        let start = usize::from(stmt.range().start());
+        let mut record = |name: String| {
+            out.entry(name).or_insert(start);
+        };
+        match stmt {
+            ast::Stmt::Assign(s) => {
+                let mut names = HashSet::new();
+                for target in &s.targets {
+                    collect_target_bound_names(target, &mut names);
+                }
+                for name in names {
+                    record(name);
+                }
+            }
+            ast::Stmt::AugAssign(s) => {
+                let mut names = HashSet::new();
+                collect_target_bound_names(&s.target, &mut names);
+                for name in names {
+                    record(name);
+                }
+            }
+            ast::Stmt::AnnAssign(s) => {
+                if s.value.is_some() {
+                    let mut names = HashSet::new();
+                    collect_target_bound_names(&s.target, &mut names);
+                    for name in names {
+                        record(name);
+                    }
+                }
+            }
+            ast::Stmt::TypeAlias(s) => {
+                if let ast::Expr::Name(name) = &*s.name {
+                    record(name.id.to_string());
+                }
+            }
+            ast::Stmt::FunctionDef(s) => record(s.name.to_string()),
+            ast::Stmt::AsyncFunctionDef(s) => record(s.name.to_string()),
+            ast::Stmt::ClassDef(s) => record(s.name.to_string()),
+            ast::Stmt::If(s) => {
+                collect_module_binding_starts(&s.body, out);
+                collect_module_binding_starts(&s.orelse, out);
+            }
+            ast::Stmt::While(s) => {
+                collect_module_binding_starts(&s.body, out);
+                collect_module_binding_starts(&s.orelse, out);
+            }
+            ast::Stmt::For(s) => {
+                let mut names = HashSet::new();
+                collect_target_bound_names(&s.target, &mut names);
+                for name in names {
+                    record(name);
+                }
+                collect_module_binding_starts(&s.body, out);
+                collect_module_binding_starts(&s.orelse, out);
+            }
+            ast::Stmt::AsyncFor(s) => {
+                let mut names = HashSet::new();
+                collect_target_bound_names(&s.target, &mut names);
+                for name in names {
+                    record(name);
+                }
+                collect_module_binding_starts(&s.body, out);
+                collect_module_binding_starts(&s.orelse, out);
+            }
+            ast::Stmt::Try(s) => {
+                collect_module_binding_starts(&s.body, out);
+                for handler in &s.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    collect_module_binding_starts(&handler.body, out);
+                }
+                collect_module_binding_starts(&s.orelse, out);
+                collect_module_binding_starts(&s.finalbody, out);
+            }
+            ast::Stmt::TryStar(s) => {
+                collect_module_binding_starts(&s.body, out);
+                for handler in &s.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    collect_module_binding_starts(&handler.body, out);
+                }
+                collect_module_binding_starts(&s.orelse, out);
+                collect_module_binding_starts(&s.finalbody, out);
+            }
+            ast::Stmt::With(s) => collect_module_binding_starts(&s.body, out),
+            ast::Stmt::AsyncWith(s) => collect_module_binding_starts(&s.body, out),
             _ => {}
         }
     }
