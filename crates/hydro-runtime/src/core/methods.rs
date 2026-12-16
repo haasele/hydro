@@ -1128,7 +1128,7 @@ fn super_method(proxy: i64, method: &str, args: &[i64]) -> i64 {
             crate::heap::release_roots(roots);
             return result;
         }
-        if std::env::var_os("HYDRO_DEBUG_SUPER").is_some() {
+        if debug_super() {
             let mro: Vec<&str> = value::class_mro(owner)
                 .iter()
                 .map(|&class| value::class_display_name(class).unwrap_or("<non-class>"))
@@ -1156,7 +1156,7 @@ fn super_method(proxy: i64, method: &str, args: &[i64]) -> i64 {
     // The method that runs belongs to `entry_owner`; a `super()` inside its
     // body must continue after that class, not after the receiver's.
     let _defining_guard = DefiningClassGuard::enter(entry_owner);
-    if std::env::var_os("HYDRO_DEBUG_SUPER").is_some() {
+    if debug_super() {
         let detail = match &entry {
             value::ClassEntry::Method(kind, function) => format!(
                 "Method({kind:?}) sig={} full={}",
@@ -1201,7 +1201,7 @@ fn super_getattr(proxy: i64, attr: &str) -> Option<i64> {
             return Some(callable);
         }
     }
-    if entry.is_none() && std::env::var_os("HYDRO_DEBUG_SUPER").is_some() {
+    if entry.is_none() && debug_super() {
         let mro: Vec<&str> = value::class_mro(owner)
             .iter()
             .map(|&class| value::class_display_name(class).unwrap_or("<non-class>"))
@@ -1370,7 +1370,7 @@ fn call_bound_entry(
         MethodKind::Classmethod => Some(owner),
         MethodKind::Staticmethod => None,
     };
-    if std::env::var_os("HYDRO_DEBUG_SUPER").is_some() {
+    if debug_super() {
         eprintln!(
             "call_bound_entry method={method} args={} bound={} sig={} full={}",
             args.len(),
@@ -5221,12 +5221,75 @@ pub(crate) fn getattr(obj: i64, name: *const u8, name_len: usize) -> i64 {
     result
 }
 
+/// `HYDRO_DEBUG_SUPER` tracing, read once: the checks sit on the method-call
+/// path, where a `getenv` per call was measurable.
+fn debug_super() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("HYDRO_DEBUG_SUPER").is_some())
+}
+
 /// Class entry of a user-defined attribute-protocol hook (`__getattribute__`,
 /// `__getattr__`, `__setattr__`, `__delattr__`).
 ///
 /// `object`'s entry is the default implementation and is skipped, as are
 /// properties and plain class attributes: only methods are protocol slots.
 fn instance_attribute_hook(class: i64, name: &str) -> Option<value::ClassEntry> {
+    // Every attribute read and write probes these four names, and nearly every
+    // class defines none of them. Memoise the answer per class for the current
+    // class epoch (any class mutation bumps it).
+    let hook = match name {
+        "__getattribute__" => 0u8,
+        "__getattr__" => 1,
+        "__setattr__" => 2,
+        "__delattr__" => 3,
+        _ => return instance_attribute_hook_uncached(class, name),
+    };
+    const SLOTS: usize = 1024;
+    struct HookSlot {
+        epoch: u64,
+        class: i64,
+        hook: u8,
+        entry: Option<value::ClassEntry>,
+    }
+    thread_local! {
+        static HOOKS: std::cell::RefCell<Vec<HookSlot>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let epoch = value::class_epoch();
+    let index = ((class as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize % (SLOTS / 4)
+        * 4
+        + hook as usize;
+    let hit = HOOKS.with(|slots| {
+        let slots = slots.borrow();
+        let slot = slots.get(index)?;
+        (slot.epoch == epoch && slot.class == class && slot.hook == hook).then_some(slot.entry)
+    });
+    if let Some(entry) = hit {
+        return entry;
+    }
+    let entry = instance_attribute_hook_uncached(class, name);
+    if value::class_epoch() == epoch {
+        HOOKS.with(|slots| {
+            let mut slots = slots.borrow_mut();
+            if slots.is_empty() {
+                slots.extend((0..SLOTS).map(|_| HookSlot {
+                    epoch: 0,
+                    class: 0,
+                    hook: 0,
+                    entry: None,
+                }));
+            }
+            slots[index] = HookSlot {
+                epoch,
+                class,
+                hook,
+                entry,
+            };
+        });
+    }
+    entry
+}
+
+fn instance_attribute_hook_uncached(class: i64, name: &str) -> Option<value::ClassEntry> {
     if value::class_lookup_owner(class, name).is_some_and(value::is_object_class) {
         return None;
     }

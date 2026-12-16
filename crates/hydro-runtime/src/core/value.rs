@@ -7886,6 +7886,12 @@ fn object_protocol_slot(name: &str) -> Option<ClassEntry> {
 /// address. A cached lookup is only valid for the epoch it was filled in.
 static CLASS_EPOCH: AtomicU64 = AtomicU64::new(1);
 
+/// Current class-lookup epoch: a memoised answer about a class is valid only
+/// while this value is unchanged.
+pub(crate) fn class_epoch() -> u64 {
+    CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Invalidates every cached class-attribute lookup.
 pub(crate) fn bump_class_epoch() {
     CLASS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);

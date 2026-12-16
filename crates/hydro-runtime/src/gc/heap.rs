@@ -2956,16 +2956,46 @@ pub(crate) fn set_handled_mirror(values: &[i64]) {
 /// [`push_scoped_root`] instead.
 /// A no-op outside the runtime, where no collector can run.
 pub(crate) fn add_thread_root(value: i64) {
+    // Hot paths (`native_class` re-roots a cached class on every hit) add the
+    // same few values millions of times. A permanent root is only ever released
+    // with its thread or by a heap reset (which bumps the generation), so a
+    // per-thread record of what this thread already added makes the repeat
+    // O(1) and lock-free instead of a mutex plus a linear scan.
+    let generation = generation();
+    let known = ROOTED_BY_THREAD.with(|seen| {
+        let seen = seen.borrow();
+        seen.0 == generation && seen.1.contains(&value)
+    });
+    if known {
+        return;
+    }
     let Some(gc) = current_gc() else {
         return;
     };
-    let mut roots = gc
-        .permanent_roots
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !roots.contains(&value) {
-        roots.push(value);
+    {
+        let mut roots = gc
+            .permanent_roots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !roots.contains(&value) {
+            roots.push(value);
+        }
     }
+    ROOTED_BY_THREAD.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if seen.0 != generation {
+            seen.0 = generation;
+            seen.1.clear();
+        }
+        seen.1.insert(value);
+    });
+}
+
+thread_local! {
+    /// Permanent roots this thread already added in the recorded heap
+    /// generation (see [`add_thread_root`]).
+    static ROOTED_BY_THREAD: RefCell<(u64, std::collections::HashSet<i64>)> =
+        RefCell::new((0, std::collections::HashSet::new()));
 }
 
 /// Pushes `values` onto the calling thread's scoped out-of-stack roots and

@@ -2615,15 +2615,19 @@ fn lru_key(instance: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
 }
 
 fn cache_lookup(cache: i64, key: i64) -> Option<i64> {
-    value::as_dict(cache)?
-        .iter()
-        .find(|(candidate, _)| crate::container::equals(*candidate, key))
-        .map(|(_, stored)| *stored)
+    // Hash lookup, not a scan of every entry: a large cache was O(n) per call.
+    let data = value::as_dict_data(cache)?;
+    let index = crate::container::dict_find(data, key)?;
+    data.entries().get(index).map(|(_, stored)| *stored)
 }
 
 /// Moves `key` to the most-recently-used position of the order list.
 fn touch_order(order: i64, key: i64) {
     if let Some(mut items) = value::list_items_mut(order) {
+        // Already the most recent entry (the repeated-call case): nothing moves.
+        if items.last().is_some_and(|&last| last == key) {
+            return;
+        }
         items.retain(|&queued| !crate::container::equals(queued, key));
         items.push(key);
     }
@@ -2665,7 +2669,9 @@ fn lru_call(instance: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     let roots = heap::root_values(&[instance, wrapped, cache, order, key]);
     if let Some(stored) = cache_lookup(cache, key) {
         set_counter(instance, LRU_HITS, counter(instance, LRU_HITS) + 1);
-        touch_order(order, key);
+        if maxsize.is_some() {
+            touch_order(order, key);
+        }
         heap::release_roots(roots);
         return stored;
     }
@@ -2682,8 +2688,8 @@ fn lru_call(instance: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     }
     let result_roots = heap::root_values(&[result]);
     crate::container::dict_set(cache, key, result);
-    touch_order(order, key);
     if let Some(limit) = maxsize {
+        touch_order(order, key);
         trim_cache(cache, order, limit);
     }
     heap::release_roots(result_roots);
@@ -3677,4 +3683,3 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
 
 #[cfg(test)]
 mod tests;
-
