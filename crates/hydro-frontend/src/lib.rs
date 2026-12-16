@@ -1338,6 +1338,22 @@ impl ModuleLoader {
         // package body — exactly like `importlib.import_module` at
         // attribute-access time. Nested packages keep their tables lazy.
         let dynamic = dynamic_import_candidates(&module, &name, &package);
+        // A package initializer names submodules that run after it, so they are
+        // loaded once its unit exists. Any other unit (the entry script, a
+        // plain module) imports vendored stdlib modules by name from its own
+        // code: those units load first and the importer depends on them.
+        let after_importer = !package.is_empty() && !package.contains('.') && package == name;
+        if !after_importer && !dynamic.is_empty() {
+            self.stack.push((key.clone(), name.clone()));
+            for target in
+                self.load_dynamic_import_modules(usize::MAX, &dynamic, &importer_dir, &root, false)
+            {
+                if !scan.deps.contains(&target) {
+                    scan.deps.push(target);
+                }
+            }
+            self.stack.pop();
+        }
 
         let index = self.units.len();
         self.units.push(LoadedModule {
@@ -1361,7 +1377,9 @@ impl ModuleLoader {
         });
         self.loaded.insert(key, index);
         self.by_name.insert(name, index);
-        self.load_dynamic_import_modules(index, &dynamic, &importer_dir, &root);
+        if after_importer {
+            self.load_dynamic_import_modules(index, &dynamic, &importer_dir, &root, true);
+        }
         Some(index)
     }
 
@@ -1465,7 +1483,9 @@ impl ModuleLoader {
         candidates: &[String],
         importer_dir: &Path,
         module_root: &Path,
-    ) {
+        after_importer: bool,
+    ) -> Vec<usize> {
+        let mut linked = Vec::new();
         for name in candidates {
             if self.by_name.contains_key(name) {
                 continue;
@@ -1489,12 +1509,17 @@ impl ModuleLoader {
                 self.failed = failed_before;
                 continue;
             }
-            for unit in self.units[units_before..].iter_mut() {
-                if !unit.deps.contains(&importing) {
-                    unit.deps.push(importing);
+            if after_importer {
+                for unit in self.units[units_before..].iter_mut() {
+                    if !unit.deps.contains(&importing) {
+                        unit.deps.push(importing);
+                    }
                 }
+            } else if let Some(&unit) = self.by_name.get(name) {
+                linked.push(unit);
             }
         }
+        linked
     }
 
     /// Records a namespace package resolved by the search path.
@@ -4743,6 +4768,22 @@ fn collect_nested_dispatch_literals(expr: &ast::Expr, out: &mut Vec<String>) {
             }
         }
         ast::Expr::Call(call) => {
+            // `__import__("mod")` / `importlib.import_module("mod")` name their
+            // module explicitly. Unlike an arbitrary string argument, such a
+            // literal is an import request, so an absolute name is recorded and
+            // the caller decides whether it names a vendored stdlib module.
+            let callee = match call.func.as_ref() {
+                ast::Expr::Name(name) => Some(name.id.as_str()),
+                ast::Expr::Attribute(attribute) => Some(attribute.attr.as_str()),
+                _ => None,
+            };
+            if matches!(callee, Some("__import__" | "import_module")) {
+                if let Some(ast::Expr::Constant(constant)) = call.args.first() {
+                    if let ast::Constant::Str(value) = &constant.value {
+                        out.push(value.clone());
+                    }
+                }
+            }
             for argument in &call.args {
                 collect_nested_dispatch_literals(argument, out);
             }
@@ -6558,6 +6599,28 @@ mod tests {
             initializer_names(&program).contains(&"subprocess.<module>"),
             "{program:?}"
         );
+    }
+
+    #[test]
+    fn entry_dynamic_import_of_a_vendored_module_links_it() {
+        // A compiled program carries no stdlib tree: `__import__("shlex")`
+        // in the entry script must link the vendored module at build time,
+        // exactly like `import shlex`.
+        for source in [
+            "x = __import__(\"shlex\")\nprint(x.split('a b'))\n",
+            "from typing import Any\nx: Any = __import__(\"signal\")\nprint(x.SIGTERM)\n",
+        ] {
+            let dir = TestDir::new("entry-dynamic-stdlib");
+            let main = dir.write("main.py", source);
+            let program = program(&main);
+            let names = initializer_names(&program);
+            let module = if source.contains("shlex") {
+                "shlex.<module>"
+            } else {
+                "signal.<module>"
+            };
+            assert!(names.contains(&module), "{module} missing: {names:?}");
+        }
     }
 
     #[test]
