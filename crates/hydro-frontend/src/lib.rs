@@ -1148,7 +1148,13 @@ impl ModuleLoader {
         filename: &str,
         display: &Path,
     ) -> Result<PreparedModule, Vec<Diagnostic>> {
-        let Some(hydro) = &self.hydro else {
+        // Hydro-semantics rules govern the project's own files; the vendored
+        // CPython standard library is plain Python and is compiled as such.
+        let Some(hydro) = self
+            .hydro
+            .as_ref()
+            .filter(|_| !is_bundled_stdlib_path(display))
+        else {
             let (module, templates) = parse_module(source, filename)?;
             return Ok((module, templates, composables::HydroModule::default()));
         };
@@ -6621,6 +6627,22 @@ mod tests {
             };
             assert!(names.contains(&module), "{module} missing: {names:?}");
         }
+    }
+
+    #[test]
+    fn project_entry_dynamic_import_of_a_vendored_module_links_it() {
+        let dir = TestDir::new("project-dynamic-stdlib");
+        dir.write(
+            "hydro.toml",
+            "[project]\nname = \"p\"\nsemantics = \"hydro\"\n[app]\nentry = \"executors.main\"\n",
+        );
+        dir.write(
+            "executors/main.py",
+            "from typing import Any\nsignal: Any = __import__(\"signal\")\nprint(signal.SIGTERM)\n",
+        );
+        let program = compile_project(&dir.path).expect("project compiles");
+        let names = initializer_names(&program);
+        assert!(names.contains(&"signal.<module>"), "{names:?}");
     }
 
     #[test]
