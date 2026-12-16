@@ -452,18 +452,3 @@ documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 Setup, gate and commit rules: [`CONTRIBUTING.md`](CONTRIBUTING.md). Before
 larger changes, a look at [`AGENTS.md`](AGENTS.md) and
 [`docs/TODO.md`](docs/TODO.md) is worthwhile (the current state of work is documented there).
-
-## License
-
-Hydro is **source-available** under the [Functional Source License 1.1, ALv2 future
-license](LICENSE) (FSL-1.1-ALv2): free to use, copy, modify and redistribute for any
-purpose except a *Competing Use* (offering it as a commercial product or service that
-substitutes for it). Every version converts to the Apache License 2.0 two years after
-its release ([`LICENSE-APACHE`](LICENSE-APACHE)). Programs you compile with the toolchain,
-including the embedded runtime, can be distributed under any terms
-([`LICENSE-EXCEPTIONS.md`](LICENSE-EXCEPTIONS.md)). Names and logos are covered by the
-[trademark policy](TRADEMARKS.md); third-party and vendored licenses are listed in
-[`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md). Commercial licenses and enterprise
-support are available from the licensor. Contributions: see
-[`CONTRIBUTING.md`](CONTRIBUTING.md). This is not legal advice.
-
