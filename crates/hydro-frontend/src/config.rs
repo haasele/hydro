@@ -627,12 +627,18 @@ output = \"dist/app\"
         assert_eq!(release.mode, Some(TargetMode::Brew));
         assert_eq!(release.output.as_deref(), Some("dist/app"));
         for (bad, expected) in [
-            ("[targets.dev]\nmode = \"fly\"\n", "unknown target mode `fly`"),
+            (
+                "[targets.dev]\nmode = \"fly\"\n",
+                "unknown target mode `fly`",
+            ),
             ("[targets.dev]\nargs = \"x\"\n", "array of quoted strings"),
             ("[targets.dev]\n[targets.dev]\n", "duplicate target `dev`"),
             ("[targets.]\n", "invalid target name"),
             ("[targets.dev]\nwat = \"x\"\n", "unknown key `wat`"),
-            ("[targets.dev]\nentry = \"a\"\nentry = \"b\"\n", "duplicate key `entry`"),
+            (
+                "[targets.dev]\nentry = \"a\"\nentry = \"b\"\n",
+                "duplicate key `entry`",
+            ),
         ] {
             let diagnostics = parse_hydro_toml(bad, "hydro.toml").expect_err(bad);
             assert!(
