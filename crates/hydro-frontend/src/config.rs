@@ -1,7 +1,7 @@
 //! `hydro.toml` discovery and strict parsing (`docs/HYDRO_SEMANTICS.md`).
 //!
 //! Only the small, documented grammar is accepted: sections `[project]`,
-//! `[types]`, `[app]`, `[conventions]` and `[build]`, string values (and the
+//! `[types]`, `[app]`, `[conventions]`, `[build]` and `[targets.NAME]`, string values (and the
 //! boolean `[build] prune`), comments and blank lines. Unknown sections, keys
 //! or values are errors instead of being ignored, so a typo cannot silently
 //! select the wrong semantics mode or typing mode.
@@ -54,6 +54,50 @@ pub struct ProjectConfig {
     pub conventions: Option<ConventionConfig>,
     /// `[build] prune` (default `true`): hydro native dead-code pruning.
     pub prune: Option<bool>,
+    /// `[targets.NAME]` tables in file order.
+    pub targets: Vec<Target>,
+}
+
+impl ProjectConfig {
+    /// The target called `name`.
+    pub fn target(&self, name: &str) -> Option<&Target> {
+        self.targets.iter().find(|target| target.name == name)
+    }
+}
+
+/// How a named target is run by the toolchain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetMode {
+    /// `tea infuse` / `tea run`: JIT execution.
+    Infuse,
+    /// `tea brew`: ahead-of-time build.
+    Brew,
+}
+
+impl TargetMode {
+    /// Parses the `mode` value of a target.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "infuse" => Some(Self::Infuse),
+            "brew" => Some(Self::Brew),
+            _ => None,
+        }
+    }
+}
+
+/// A `[targets.NAME]` table: a named way to run or build the project.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Target {
+    /// The name after `targets.`.
+    pub name: String,
+    /// Entry module (dotted) or project-relative `.py` path; falls back to `[app] entry`.
+    pub entry: Option<String>,
+    /// `infuse` (default) or `brew`.
+    pub mode: Option<TargetMode>,
+    /// Output path for `brew`, relative to the project root.
+    pub output: Option<String>,
+    /// Extra arguments passed to the program (`infuse`) or the build.
+    pub args: Vec<String>,
 }
 
 /// A configuration file found by walking up from an entry path.
@@ -139,6 +183,7 @@ pub fn parse_hydro_toml(source: &str, path: &str) -> Result<ProjectConfig, Vec<D
     let mut section = Section::Root;
     let mut seen: HashSet<(Section, String)> = HashSet::new();
     let mut diagnostics = Vec::new();
+    let mut target_name = String::new();
 
     for (index, raw_line) in source.lines().enumerate() {
         let line_number = index as u32 + 1;
@@ -157,6 +202,37 @@ pub fn parse_hydro_toml(source: &str, path: &str) -> Result<ProjectConfig, Vec<D
                 continue;
             }
             let name = line[1..line.len() - 1].trim();
+            if let Some(target) = name.strip_prefix("targets.") {
+                let valid = !target.is_empty()
+                    && target
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                if !valid {
+                    diagnostics.push(config_error(
+                        path,
+                        line_number,
+                        format!("invalid target name `{target}`"),
+                        "use letters, digits, `_` and `-`, for example `[targets.dev]`",
+                    ));
+                    section = Section::Unknown;
+                } else if config.target(target).is_some() {
+                    diagnostics.push(config_error(
+                        path,
+                        line_number,
+                        format!("duplicate target `{target}`"),
+                        "each `[targets.NAME]` table may appear once",
+                    ));
+                    section = Section::Unknown;
+                } else {
+                    target_name = target.to_string();
+                    config.targets.push(Target {
+                        name: target_name.clone(),
+                        ..Target::default()
+                    });
+                    section = Section::Target;
+                }
+                continue;
+            }
             section = match name {
                 "project" => Section::Project,
                 "types" => Section::Types,
@@ -168,7 +244,7 @@ pub fn parse_hydro_toml(source: &str, path: &str) -> Result<ProjectConfig, Vec<D
                         path,
                         line_number,
                         format!("unknown section `[{name}]`"),
-                        "known sections are `[project]`, `[types]`, `[app]`, `[conventions]` and `[build]`",
+                        "known sections are `[project]`, `[types]`, `[app]`, `[conventions]`, `[build]` and `[targets.NAME]`",
                     ));
                     Section::Unknown
                 }
@@ -194,6 +270,30 @@ pub fn parse_hydro_toml(source: &str, path: &str) -> Result<ProjectConfig, Vec<D
                 "missing key before `=`",
                 "write a documented key such as `semantics`",
             ));
+            continue;
+        }
+        if section == Section::Target && key == "args" {
+            let Some(items) = parse_string_array(value) else {
+                diagnostics.push(config_error(
+                    path,
+                    line_number,
+                    "value for `args` must be an array of quoted strings",
+                    "write `args = [\"--verbose\", \"input.txt\"]`",
+                ));
+                continue;
+            };
+            if !seen.insert((section, format!("{target_name}.args"))) {
+                diagnostics.push(config_error(
+                    path,
+                    line_number,
+                    "duplicate key `args`",
+                    "remove the repeated assignment",
+                ));
+                continue;
+            }
+            if let Some(target) = config.targets.last_mut() {
+                target.args = items;
+            }
             continue;
         }
         if section == Section::Build && key == "prune" {
@@ -228,7 +328,12 @@ pub fn parse_hydro_toml(source: &str, path: &str) -> Result<ProjectConfig, Vec<D
             continue;
         };
 
-        if !seen.insert((section, key.to_string())) {
+        let seen_key = if section == Section::Target {
+            format!("{target_name}.{key}")
+        } else {
+            key.to_string()
+        };
+        if !seen.insert((section, seen_key)) {
             diagnostics.push(config_error(
                 path,
                 line_number,
@@ -280,6 +385,29 @@ pub fn parse_hydro_toml(source: &str, path: &str) -> Result<ProjectConfig, Vec<D
                 )),
             },
             (Section::App, "entry") => config.app_entry = Some(value),
+            (Section::Target, "entry") => {
+                if let Some(target) = config.targets.last_mut() {
+                    target.entry = Some(value);
+                }
+            }
+            (Section::Target, "output") => {
+                if let Some(target) = config.targets.last_mut() {
+                    target.output = Some(value);
+                }
+            }
+            (Section::Target, "mode") => match TargetMode::parse(&value) {
+                Some(mode) => {
+                    if let Some(target) = config.targets.last_mut() {
+                        target.mode = Some(mode);
+                    }
+                }
+                None => diagnostics.push(config_error(
+                    path,
+                    line_number,
+                    format!("unknown target mode `{value}`"),
+                    "use `mode = \"infuse\"` or `mode = \"brew\"`",
+                )),
+            },
             (Section::Build, "prune") => unreachable!("handled before string parsing"),
             (Section::Conventions, _) => {
                 let conventions = config
@@ -301,6 +429,7 @@ pub fn parse_hydro_toml(source: &str, path: &str) -> Result<ProjectConfig, Vec<D
                     Section::Types => "`mode`",
                     Section::App => "`entry`",
                     Section::Build => "`prune`",
+                    Section::Target => "`entry`, `mode`, `output`, `args`",
                     Section::Conventions => "",
                     Section::Unknown => "",
                 };
@@ -331,6 +460,7 @@ enum Section {
     App,
     Conventions,
     Build,
+    Target,
     Unknown,
 }
 
@@ -363,6 +493,40 @@ fn strip_comment(line: &str) -> &str {
         }
     }
     line
+}
+
+/// Parses a one-line array of quoted strings: `["a", 'b']`.
+fn parse_string_array(text: &str) -> Option<Vec<String>> {
+    let inner = text.strip_prefix('[')?.strip_suffix(']')?.trim();
+    let mut items = Vec::new();
+    let mut rest = inner;
+    while !rest.is_empty() {
+        let quote = rest.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let mut end = None;
+        let mut escaped = false;
+        for (index, character) in rest.char_indices().skip(1) {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' && quote == '"' {
+                escaped = true;
+            } else if character == quote {
+                end = Some(index);
+                break;
+            }
+        }
+        let end = end?;
+        items.push(parse_string(&rest[..=end])?);
+        rest = rest[end + 1..].trim_start();
+        if let Some(after) = rest.strip_prefix(',') {
+            rest = after.trim_start();
+        } else if !rest.is_empty() {
+            return None;
+        }
+    }
+    Some(items)
 }
 
 /// Parses a bare TOML boolean (`true` or `false`).
@@ -436,6 +600,46 @@ entry = \"executors.main\"
         assert_eq!(config.app_entry.as_deref(), Some("executors.main"));
         assert_eq!(config.semantics, Some(SemanticsMode::HydroNative));
         assert_eq!(config.types, Some(TypeMode::Implied));
+    }
+
+    #[test]
+    fn targets_are_parsed_strictly() {
+        let source = "\
+[app]
+entry = \"executors.main\"
+
+[targets.dev]
+mode = \"infuse\"
+args = [\"--verbose\", 'a b']
+
+[targets.release]
+entry = \"executors.main\"
+mode = \"brew\"
+output = \"dist/app\"
+";
+        let config = parse_hydro_toml(source, "hydro.toml").expect("valid targets");
+        assert_eq!(config.targets.len(), 2);
+        let dev = config.target("dev").expect("dev");
+        assert_eq!(dev.mode, Some(TargetMode::Infuse));
+        assert_eq!(dev.args, vec!["--verbose".to_string(), "a b".to_string()]);
+        assert_eq!(dev.entry, None);
+        let release = config.target("release").expect("release");
+        assert_eq!(release.mode, Some(TargetMode::Brew));
+        assert_eq!(release.output.as_deref(), Some("dist/app"));
+        for (bad, expected) in [
+            ("[targets.dev]\nmode = \"fly\"\n", "unknown target mode `fly`"),
+            ("[targets.dev]\nargs = \"x\"\n", "array of quoted strings"),
+            ("[targets.dev]\n[targets.dev]\n", "duplicate target `dev`"),
+            ("[targets.]\n", "invalid target name"),
+            ("[targets.dev]\nwat = \"x\"\n", "unknown key `wat`"),
+            ("[targets.dev]\nentry = \"a\"\nentry = \"b\"\n", "duplicate key `entry`"),
+        ] {
+            let diagnostics = parse_hydro_toml(bad, "hydro.toml").expect_err(bad);
+            assert!(
+                diagnostics.iter().any(|d| d.message.contains(expected)),
+                "{bad:?}: {diagnostics:?}"
+            );
+        }
     }
 
     #[test]

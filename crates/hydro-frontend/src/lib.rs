@@ -28,7 +28,7 @@ pub mod session;
 pub mod strict;
 
 pub use composables::Registry;
-pub use config::{parse_hydro_toml, ProjectConfig};
+pub use config::{parse_hydro_toml, ProjectConfig, Target, TargetMode};
 pub use conventions::{
     apply_convention_suggestions, check_conventions, check_conventions_with_config,
     suggest_conventions, write_conventions, CategoryProfile, ConventionConfig, ConventionRule,

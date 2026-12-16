@@ -159,7 +159,33 @@ entry = "executors.main"
 
 [build]
 prune = true                 # graph-based dead-code pruning (default true)
+
+[targets.dev]                # named way to run or build the project
+mode = "infuse"              # infuse (default) | brew
+args = ["--verbose"]         # extra program arguments
+
+[targets.release]
+entry = "executors.main"     # dotted module or project-relative .py path; default: [app] entry
+mode = "brew"
+output = "dist/app"          # brew only, relative to the project root
 ```
+
+### Targets
+
+`[targets.NAME]` tables name a run or build. `NAME` uses letters, digits, `_` and `-`; `entry`, `mode`,
+`output` and `args` (a one-line array of quoted strings) are the only keys; duplicates and unknown
+keys are `HYD0401`. Tea resolves them (`tea infuse dev`, `tea run dev`, `tea brew release`):
+
+- A file or path argument always wins over a target of the same name.
+- `tea infuse` and `tea run` without an argument run the `default` target, else `[app] entry`
+  (`tea run` only inside a Hydro project, otherwise it stays `uv run`).
+- A target runs only in its own mode: `tea infuse release` (a `brew` target) and `tea brew dev` (an
+  `infuse` target) are usage errors that name the right command.
+- `tea brew NAME` builds the whole application when the target's entry is `[app] entry`, otherwise
+  that single file, and writes to `output` unless `-o` is given.
+- `tea run NAME` runs a Hydro target before falling back to a `uv run` script of that name.
+- `tea init --use-hydro-semantics` also writes a minimal `pyproject.toml` (never overwriting one), so
+  `tea sync`, `tea add` and `uv sync` work.
 
 `[build] prune` is a bare boolean (`true`/`false`); any other value or key is
 `HYD0401`. It only has an effect in Hydro-native projects. The API opt-out is
