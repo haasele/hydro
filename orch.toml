@@ -1,0 +1,19 @@
+# Configuration for the standalone orchestrator (../orch). These values are the
+# orchestrator's defaults, written out so they are visible and editable here.
+[project]
+state_dir = ".hydro"
+main_branch = "main"
+companions = ["tea"]
+
+[guards]
+forbidden = [
+  "scripts/verify.sh",
+  "tests/compat/",
+  ".github/",
+  "Cargo.lock",
+  "AGENTS.md",
+  "docs/ARCHITECTURE.md",
+  "crates/hydro-ir/src/ir.rs",
+  "crates/hydro-ir/src/model.rs",
+  "include/hydro_native.h",
+]
