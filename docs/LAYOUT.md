@@ -42,8 +42,7 @@ repository root.
 │   ├── prune_stdlib_project/  stdlib-heavy pruning fixture (HS5b)
 │   ├── prune_import_project/  cross-module import pruning fixture (HS5c)
 │   └── prune_lazy_stdlib_project/  lazy stdlib import pruning fixture (HS5c)
-├── tools/orch/                orchestrator: dispatcher (orch.py, orchlib/), cargo build-slot shim and
-│                              remote release builds, monitor/ (web UI on :8765), specs/tests
+├── scripts/tests/             tests of the triage helper scripts
 ├── examples/                  JIT/AOT examples + expected/*.txt
 ├── stdlib/                    vendored pure-Python stdlib modules (CPython 3.14.9)
 │   ├── py/                    vendored pure-Python modules; enum.py has Hydro adaptations (see PATCHES.md)

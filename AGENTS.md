@@ -261,6 +261,13 @@ python3 scripts/check_benchmarks.py
   this file must agree; test counts live here and nowhere else; no invented
   measurements or "done" claims.
 
+## Orchestrator
+
+The dispatcher/monitor lives in its own repository, `../orch` (GitHub
+`haasele/orch`, split out of `tools/orch` on 2026-12-16 with its history).
+Run it as `uv run --python 3.14.9 ../orch/orch.py run <spec> --repo <lane>/hydro`;
+Hydro task specs stay in `.hydro/orch-specs/`.
+
 ## Working agreement for subagents
 
 - Every agent owns **disjoint files**; no edits to other agents' crates.

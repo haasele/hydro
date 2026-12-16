@@ -45,7 +45,7 @@ Relevance manifest
 ------------------
 
 ``--relevant`` reads ``tests/orch/relevant.json`` (written by
-``tools/orch/baseline.py relevant``) and runs only the listed tests.  Every
+``orch/baseline.py relevant`` of the standalone orch repository) and runs only the listed tests.  Every
 other selected test is skipped without running either interpreter, so the
 oracle and Hydro time spent on tests the oracle already fails in this
 environment drops to zero.  Without ``--relevant`` all discovered tests are
@@ -1758,7 +1758,7 @@ def main(argv: list[str] | None = None) -> int:
             relevant = triage_cache.load_relevant(DEFAULT_RELEVANT)
         except (OSError, ValueError) as exc:
             log(f"error: {exc}")
-            log("hint: write it with `python3 tools/orch/baseline.py relevant`")
+            log("hint: write it with `python3 <orch>/baseline.py relevant`")
             return 2
         kept, skipped_irrelevant = triage_cache.select_relevant(
             [subject_name(path) for path in paths], relevant

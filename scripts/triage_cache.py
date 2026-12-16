@@ -2,7 +2,7 @@
 """Pure helpers for the official-suite triage: oracle cache and relevance.
 
 ``scripts/cpython_triage.py`` imports this module; it never starts an
-interpreter, so ``tools/orch/tests`` can exercise it directly.
+interpreter, so ``scripts/tests`` can exercise it directly.
 
 Oracle cache
 ------------
@@ -23,7 +23,7 @@ partially invalid file degrades to a cache miss; it is never fatal.
 Relevance manifest
 ------------------
 
-``tests/orch/relevant.json`` is written by ``tools/orch/baseline.py relevant``
+``tests/orch/relevant.json`` is written by the standalone orch repository's ``baseline.py relevant``
 and lists the tests that matter for Hydro parity.  Tests whose oracle result is
 ``expected_fail`` (the oracle fails here too) or ``cpython_fail`` (the oracle
 failed while Hydro passed) are excluded and must not be executed.
