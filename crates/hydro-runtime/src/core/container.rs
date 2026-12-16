@@ -3080,24 +3080,35 @@ pub(crate) fn slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i
             let _ = slice_error(err);
             return NONE;
         }
-        let Some(values) = slice_assignment_values(new_value) else {
-            return NONE;
-        };
-        let mut bytes = Vec::with_capacity(values.len());
-        for item in values {
-            let Some(byte) = byte_value(item) else {
-                let _ = if value::as_integer(item).is_some() {
-                    exc::raise_with_message(VALUE_ERROR, "byte must be in range(0, 256)")
-                } else {
-                    type_error(format!(
-                        "'{}' object cannot be interpreted as an integer",
-                        value::type_name(item)
-                    ))
-                };
+        // `bytes`/`bytearray` sources (the sieve idiom `a[i*i::i] = bytes(n)`)
+        // are copied directly; the generic path would box every byte and walk
+        // the iterator protocol one element at a time.
+        let direct = value::as_bytes(new_value)
+            .map(<[u8]>::to_vec)
+            .or_else(|| value::as_bytearray(new_value).map(|source| source.to_vec()));
+        let bytes = if let Some(bytes) = direct {
+            bytes
+        } else {
+            let Some(values) = slice_assignment_values(new_value) else {
                 return NONE;
             };
-            bytes.push(byte);
-        }
+            let mut bytes = Vec::with_capacity(values.len());
+            for item in values {
+                let Some(byte) = byte_value(item) else {
+                    let _ = if value::as_integer(item).is_some() {
+                        exc::raise_with_message(VALUE_ERROR, "byte must be in range(0, 256)")
+                    } else {
+                        type_error(format!(
+                            "'{}' object cannot be interpreted as an integer",
+                            value::type_name(item)
+                        ))
+                    };
+                    return NONE;
+                };
+                bytes.push(byte);
+            }
+            bytes
+        };
         let Some(len) = value::as_bytearray(obj).map(|bytes| bytes.len()) else {
             return NONE;
         };
@@ -3114,23 +3125,29 @@ pub(crate) fn slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i
             target.splice(low..high, bytes);
             return NONE;
         }
-        let positions = slice_positions(start, stop, step);
-        if positions.len() != bytes.len() {
+        let count = slice_position_count(start, stop, step);
+        if count != bytes.len() {
             let _ = exc::raise_with_message(
                 VALUE_ERROR,
                 &format!(
                     "attempt to assign bytes of size {} to extended slice of size {}",
                     bytes.len(),
-                    positions.len()
+                    count
                 ),
             );
             return NONE;
         }
-        for (position, &byte) in positions.into_iter().zip(bytes.iter()) {
-            if position >= target.len() {
+        // Walk the positions in place instead of materialising them first.
+        let mut position = start;
+        for &byte in &bytes {
+            if position < 0 || position as usize >= target.len() {
                 break;
             }
-            target[position] = byte;
+            target[position as usize] = byte;
+            position = match position.checked_add(step) {
+                Some(next) => next,
+                None => break,
+            };
         }
         return NONE;
     }
@@ -3543,6 +3560,26 @@ fn slice_indices(
 /// Indices visited by `for i in range(start, stop, step)` with Python's
 /// exclusive stop. `start` and `stop` are already clamped into
 /// `-1..=len`, so every yielded index is a valid element position.
+/// Number of positions `slice_positions(start, stop, step)` would produce,
+/// without building them.
+fn slice_position_count(start: i64, stop: i64, step: i64) -> usize {
+    if step > 0 {
+        if start >= stop || start < 0 {
+            return 0;
+        }
+        ((stop - start - 1) / step + 1) as usize
+    } else if step < 0 {
+        if start <= stop {
+            return 0;
+        }
+        let step = -(step as i128);
+        let span = (start as i128) - (stop as i128);
+        ((span - 1) / step + 1) as usize
+    } else {
+        0
+    }
+}
+
 fn slice_positions(start: i64, stop: i64, step: i64) -> Vec<usize> {
     let mut positions = Vec::new();
     let mut index = start;
@@ -4084,6 +4121,23 @@ fn int_float_eq(i: i64, f: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn slice_position_count_matches_the_materialised_positions() {
+        for len in 0..12i64 {
+            for step in [-5i64, -3, -2, -1, 1, 2, 3, 7] {
+                for start in -1..=len {
+                    for stop in -1..=len + 1 {
+                        assert_eq!(
+                            slice_position_count(start, stop, step),
+                            slice_positions(start, stop, step).len(),
+                            "start={start} stop={stop} step={step}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     use super::*;
     use crate::exc::KEY_ERROR;
     use crate::value::{encode_int, TRUE};

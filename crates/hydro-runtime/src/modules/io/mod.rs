@@ -575,6 +575,12 @@ const IND_SEEN: &str = "_hydro_ind_seen";
 /// behind the public `newlines` attribute. `doctest` constructs it with
 /// `decoder=None`, which decodes `str` input directly.
 fn incremental_newline_decoder_class() -> i64 {
+    // Answer from the registry before building the method table: every
+    // `io.open`/`BytesIO()` call used to allocate all native methods first and
+    // only then find the cached class.
+    if let Some(cached) = globals::registry_get("io.IncrementalNewlineDecoder") {
+        return cached;
+    }
     in_memory_class(
         "IncrementalNewlineDecoder",
         value::object_class(),
@@ -918,6 +924,12 @@ pub(crate) fn io_file_class(class: value::FileClass) -> i64 {
 }
 
 fn string_io_class() -> i64 {
+    // Answer from the registry before building the method table: every
+    // `io.open`/`BytesIO()` call used to allocate all native methods first and
+    // only then find the cached class.
+    if let Some(cached) = globals::registry_get("io.StringIO") {
+        return cached;
+    }
     let class = in_memory_class(
         "StringIO",
         io_base_class("TextIOBase"),
@@ -1011,6 +1023,12 @@ fn string_io_class() -> i64 {
 }
 
 fn bytes_io_class() -> i64 {
+    // Answer from the registry before building the method table: every
+    // `io.open`/`BytesIO()` call used to allocate all native methods first and
+    // only then find the cached class.
+    if let Some(cached) = globals::registry_get("io.BytesIO") {
+        return cached;
+    }
     in_memory_class(
         "BytesIO",
         io_base_class("BufferedIOBase"),
@@ -1918,6 +1936,12 @@ const TW_ENCODING: &str = "_hydro_tw_encoding";
 /// instances; the wrapped file object lives in an instance attribute, so the
 /// wrapper's lifetime keeps the buffer reachable.
 fn text_io_wrapper_class() -> i64 {
+    // Answer from the registry before building the method table: every
+    // `io.open`/`BytesIO()` call used to allocate all native methods first and
+    // only then find the cached class.
+    if let Some(cached) = globals::registry_get("io.TextIOWrapper") {
+        return cached;
+    }
     let native = |name: &'static str, arity: usize| value::native_function_new("io", name, arity);
     let mut methods = vec![
         ("read".to_string(), native("TextIOWrapper.read", 2)),
@@ -2603,6 +2627,12 @@ fn buffered_writer_new(args: &[i64]) -> i64 {
 /// second [`value::FileClass::BufferedRandom`] view, like the other buffered
 /// wrappers.
 fn buffered_random_class() -> i64 {
+    // Answer from the registry before building the method table: every
+    // `io.open`/`BytesIO()` call used to allocate all native methods first and
+    // only then find the cached class.
+    if let Some(cached) = globals::registry_get("io.BufferedRandom") {
+        return cached;
+    }
     let native = |name: &'static str, arity: usize| value::native_function_new("io", name, arity);
     in_memory_class(
         "BufferedRandom",
@@ -2648,6 +2678,12 @@ fn buffered_random_close(instance: i64) -> i64 {
 /// semantics of user-defined `RawIOBase` subclasses (the official tests use
 /// them heavily).
 fn buffered_rw_pair_class() -> i64 {
+    // Answer from the registry before building the method table: every
+    // `io.open`/`BytesIO()` call used to allocate all native methods first and
+    // only then find the cached class.
+    if let Some(cached) = globals::registry_get("io.BufferedRWPair") {
+        return cached;
+    }
     let native = |name: &'static str, arity: usize| value::native_function_new("io", name, arity);
     in_memory_class(
         "BufferedRWPair",
