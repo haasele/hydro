@@ -3518,6 +3518,31 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         reference
     }
 
+    /// Publishes the deferred fast-loop roots before a direct call into
+    /// generated code. The callee can allocate and start a collection exactly
+    /// like a runtime helper, so a local that only lives in a Cranelift
+    /// variable (a boxed float assigned in the loop body, say) must already be
+    /// in the precise shadow frame. Returns whether a flush happened, to be
+    /// passed to [`Self::fast_call_leave`].
+    fn fast_call_enter(&mut self) -> Result<bool, CodegenError> {
+        let fast = self.fast_loop.is_some() && !self.fast_in_call;
+        if fast {
+            self.fast_in_call = true;
+            self.fast_flush_roots()?;
+        }
+        Ok(fast)
+    }
+
+    /// Counterpart of [`Self::fast_call_enter`]: clears the scratch slots the
+    /// flush wrote.
+    fn fast_call_leave(&mut self, fast: bool) -> Result<(), CodegenError> {
+        if fast {
+            self.fast_clear_pending_roots()?;
+            self.fast_in_call = false;
+        }
+        Ok(())
+    }
+
     fn call_rt(&mut self, id: FuncId, args: &[Value]) -> Result<Value, CodegenError> {
         let fast = self.fast_loop.is_some() && !self.fast_in_call;
         if fast {
@@ -11036,7 +11061,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 CodegenError::new(format!("class initializer {init} was not declared"))
             })?;
             let reference = self.func_ref(target);
+            let fast_call = self.fast_call_enter()?;
             let call = self.builder.ins().call(reference, &values);
+            self.fast_call_leave(fast_call)?;
             let _ = self
                 .builder
                 .inst_results(call)
@@ -11088,7 +11115,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             CodegenError::new(format!("class initializer {init} was not declared"))
         })?;
         let reference = self.func_ref(target);
+        let fast_call = self.fast_call_enter()?;
         let call = self.builder.ins().call(reference, &values);
+        self.fast_call_leave(fast_call)?;
         let _ = self
             .builder
             .inst_results(call)
@@ -11188,7 +11217,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .get(&id)
             .ok_or_else(|| CodegenError::new(format!("call to undeclared function id {id}")))?;
         let reference = self.func_ref(target);
+        let fast_call = self.fast_call_enter()?;
         let call = self.builder.ins().call(reference, &values);
+        self.fast_call_leave(fast_call)?;
         let result = self
             .builder
             .inst_results(call)
