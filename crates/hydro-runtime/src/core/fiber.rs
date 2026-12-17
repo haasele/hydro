@@ -404,8 +404,14 @@ pub(crate) fn unraisable_reports() -> u64 {
 /// instead of unmapping it: creating and destroying one `mmap` per
 /// coroutine (plus its page faults) cost about a quarter of an `asyncio`
 /// context switch. The pool only holds standard-sized stacks, so the resident
-/// worst case is `FIBER_STACK_POOL_MAX` MiB of already-touched pages.
-const FIBER_STACK_POOL_MAX: usize = 48;
+/// worst case is `FIBER_STACK_POOL_MAX` MiB of already-touched pages (in
+/// practice a few KiB per stack: only the top of a stack is touched).
+///
+/// The bound has to cover the coroutines alive at once in a busy event loop:
+/// 100 tasks that each await a nested coroutine hold ~300 stacks, and with a
+/// smaller pool every contended `asyncio.Lock` acquisition mapped and unmapped
+/// a fresh stack (an `mmap`/`munmap` pair plus page faults, ~15 us).
+const FIBER_STACK_POOL_MAX: usize = 1024;
 
 /// Address/length pairs of pooled stacks (the length is always
 /// [`FIBER_STACK_SIZE`]). A stack in the pool is not counted as live.
