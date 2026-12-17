@@ -539,6 +539,23 @@ fn is_closed(obj: i64) -> bool {
 // select.poll
 // -------------------------------------------------------------------------
 
+/// Builds a list from freshly allocated elements, rooting each one until the
+/// list owns it: the elements sit in a Rust `Vec` the collector cannot scan,
+/// and a collection triggered by the next allocation would otherwise free
+/// (and later reuse) the earlier ones while the finished list still points
+/// at them.
+fn rooted_list(elements: impl Iterator<Item = i64>) -> i64 {
+    let mark = heap::root_values(&[]);
+    let mut items = Vec::new();
+    for element in elements {
+        heap::push_scoped_root(element);
+        items.push(element);
+    }
+    let list = value::list_new(items);
+    heap::release_roots(mark);
+    list
+}
+
 fn poll_entries_attr(obj: i64) -> Vec<(i32, i16)> {
     let mut entries = Vec::new();
     for item in instance_list(obj, "_entries") {
@@ -560,11 +577,12 @@ fn poll_entries_attr(obj: i64) -> Vec<(i32, i16)> {
 }
 
 fn store_poll_entries(obj: i64, entries: Vec<(i32, i16)>) {
-    let items: Vec<i64> = entries
-        .into_iter()
-        .map(|(fd, mask)| value::list_new(vec![encode_int(fd as i64), encode_int(mask as i64)]))
-        .collect();
-    set_instance_attr(obj, "_entries", value::list_new(items));
+    let list = rooted_list(
+        entries
+            .into_iter()
+            .map(|(fd, mask)| value::list_new(vec![encode_int(fd as i64), encode_int(mask as i64)])),
+    );
+    set_instance_attr(obj, "_entries", list);
 }
 
 fn poll_new() -> i64 {
@@ -707,11 +725,11 @@ fn poll_poll(args: &[i64]) -> i64 {
         Err(_) if exc::pending() => return NONE,
         Err(error) => return os_error(&error.to_string()),
     };
-    let items: Vec<i64> = ready
-        .into_iter()
-        .map(|(fd, mask)| value::tuple_new(vec![encode_int(fd as i64), encode_int(mask as i64)]))
-        .collect();
-    value::list_new(items)
+    rooted_list(
+        ready
+            .into_iter()
+            .map(|(fd, mask)| value::tuple_new(vec![encode_int(fd as i64), encode_int(mask as i64)])),
+    )
 }
 
 /// `poll.__init__`: a poll object is only created by `select.poll()`.
@@ -1200,17 +1218,14 @@ fn selector_entries(selector: i64) -> Vec<Registration> {
 }
 
 fn store_selector_entries(selector: i64, entries: Vec<Registration>) {
-    let items: Vec<i64> = entries
-        .into_iter()
-        .map(|entry| {
-            value::list_new(vec![
-                encode_int(entry.fd as i64),
-                encode_int(entry.events as i64),
-                entry.key,
-            ])
-        })
-        .collect();
-    set_instance_attr(selector, "_entries", value::list_new(items));
+    let list = rooted_list(entries.into_iter().map(|entry| {
+        value::list_new(vec![
+            encode_int(entry.fd as i64),
+            encode_int(entry.events as i64),
+            entry.key,
+        ])
+    }));
+    set_instance_attr(selector, "_entries", list);
 }
 
 fn selector_object(name: &str) -> i64 {
@@ -1376,16 +1391,11 @@ fn selector_select(args: &[i64]) -> i64 {
         Err(_) if exc::pending() => return NONE,
         Err(error) => return os_error(&error.to_string()),
     };
-    let mut results = Vec::new();
-    for (fd, revents) in ready {
-        if let Some(entry) = entries.iter().find(|entry| entry.fd == fd) {
-            results.push(value::tuple_new(vec![
-                entry.key,
-                encode_int(selector_revents(revents)),
-            ]));
-        }
-    }
-    value::list_new(results)
+    rooted_list(ready.into_iter().filter_map(|(fd, revents)| {
+        entries.iter().find(|entry| entry.fd == fd).map(|entry| {
+            value::tuple_new(vec![entry.key, encode_int(selector_revents(revents))])
+        })
+    }))
 }
 
 fn selector_get_key(args: &[i64]) -> i64 {
