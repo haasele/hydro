@@ -2682,7 +2682,7 @@ struct ScopedRoots {
 }
 
 /// Size of the per-thread ring of recently created native objects.
-const RECENT_ROOTS: usize = 128;
+const RECENT_ROOTS: usize = 256;
 
 thread_local! {
     /// Registration of the calling thread; `None` outside the runtime (and in
@@ -3546,6 +3546,11 @@ pub(crate) fn allocate(kind: u32, data: ObjData) -> i64 {
         if let Some(addr) = pending {
             push_work(addr);
         }
+        // Native code routinely keeps freshly built values in a Rust `Vec`
+        // (tuple parts, list items) the collector cannot scan while it makes
+        // the next allocation, which may start a collection. Remembering the
+        // newest objects as roots makes that pattern safe by construction.
+        note_recent(tagged);
         tagged
     } else {
         HEAP.with(|cell| {
