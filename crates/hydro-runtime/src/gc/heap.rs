@@ -1489,11 +1489,29 @@ struct DrainPins(Vec<i64>);
 impl Drop for DrainPins {
     fn drop(&mut self) {
         let mut state = lock_finalizers();
-        for &instance in &self.0 {
-            if let Some(position) = state.draining.iter().position(|&value| value == instance) {
-                state.draining.swap_remove(position);
+        if self.0.len() <= 8 {
+            for &instance in &self.0 {
+                if let Some(position) = state.draining.iter().position(|&value| value == instance) {
+                    state.draining.swap_remove(position);
+                }
             }
+            return;
         }
+        // A large batch (many abandoned async generators at once) removed its
+        // pins with one linear search each, quadratic in the batch size. Count
+        // the pins to release and drop that many matching entries in one
+        // pass; a value pinned twice by different holders keeps its other pin.
+        let mut release: HashMap<i64, usize> = HashMap::with_capacity(self.0.len());
+        for &instance in &self.0 {
+            *release.entry(instance).or_insert(0) += 1;
+        }
+        state.draining.retain(|value| match release.get_mut(value) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                false
+            }
+            _ => true,
+        });
     }
 }
 
@@ -1781,24 +1799,25 @@ pub(crate) fn run_pending_finalizers() -> bool {
     let batch: Vec<PendingFinalizer> = {
         let mut state = lock_finalizers();
         let mut batch = Vec::new();
-        let mut index = 0;
-        while index < state.pending.len() {
-            let runnable = {
-                let item = &state.pending[index];
-                if item.fiber {
-                    item.owner == owner
-                } else {
-                    item.shared || item.owner == owner
-                }
+        // One pass in queue order: runnable entries move to the batch, the
+        // rest stay queued in their original order. (Removing them one by one
+        // from the middle was quadratic in the queue length.)
+        let queued = std::mem::take(&mut state.pending);
+        let mut remaining = Vec::with_capacity(queued.len());
+        for item in queued {
+            let runnable = if item.fiber {
+                item.owner == owner
+            } else {
+                item.shared || item.owner == owner
             };
             if runnable {
-                let item = state.pending.remove(index);
                 PENDING_FINALIZERS.fetch_sub(1, Ordering::AcqRel);
                 batch.push(item);
             } else {
-                index += 1;
+                remaining.push(item);
             }
         }
+        state.pending = remaining;
         state
             .draining
             .extend(batch.iter().map(|item| item.instance));
