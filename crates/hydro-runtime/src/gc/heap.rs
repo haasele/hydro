@@ -3556,9 +3556,11 @@ pub(crate) fn allocate(kind: u32, data: ObjData) -> i64 {
         HEAP.with(|cell| {
             let mut heap = cell.borrow_mut();
             let tagged = register_box(&mut heap, kind, data);
+            // Earlier allocations stay rooted for the collection below.
             if heap.collection_due() {
                 collect_state(&mut heap, Some(tagged));
             }
+            note_recent(tagged);
             tagged
         })
     }
