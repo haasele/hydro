@@ -440,6 +440,15 @@ pub(crate) struct FunctionMetadata {
     state: Mutex<FunctionMetadataState>,
 }
 
+/// Memoised answer for the class whose namespace owns a function under a given
+/// method name. Only valid while the class epoch recorded with it is current.
+struct DefiningClassCache {
+    epoch: u64,
+    owner: i64,
+    method: String,
+    class: Option<i64>,
+}
+
 pub(crate) struct FunctionMetadataState {
     /// Assigned `__name__`; `None` reports the definition name.
     pub(crate) name: Option<String>,
@@ -480,6 +489,9 @@ pub(crate) struct FunctionMetadataState {
     /// An assigned `__type_params__` tuple. Like [`Self::code`], the tuple is
     /// rooted when stored.
     pub(crate) type_params: Option<i64>,
+    /// Memoised defining class for a bound method call. Boxed so the
+    /// function value stays in the smaller size class when the cache is empty.
+    defining_class: Option<Box<DefiningClassCache>>,
 }
 
 impl FunctionMetadata {
@@ -513,6 +525,7 @@ impl FunctionMetadata {
                 dict: NONE,
                 code: None,
                 type_params: None,
+                defining_class: None,
             }),
         }
     }
@@ -538,6 +551,7 @@ impl FunctionMetadata {
         i64,
         Option<i64>,
         Option<i64>,
+        Option<i64>,
     ) {
         let state = self.lock();
         (
@@ -548,6 +562,7 @@ impl FunctionMetadata {
             state.dict,
             state.name_value,
             state.qualname_value,
+            state.defining_class.as_ref().and_then(|cache| cache.class),
         )
     }
 }
@@ -4392,6 +4407,15 @@ pub(crate) struct Attributes {
     live: AtomicI64,
 }
 
+/// Global epoch of visible attribute state. Bumped whenever a lookup can
+/// observe a different value, so callers can memoise results.
+static INSTANCE_ATTR_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Invalidates memoised attribute lookups.
+fn bump_instance_attr_epoch() {
+    INSTANCE_ATTR_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 /// Attribute tables up to this size are searched linearly, avoiding the name
 /// index and its hashing for the common small-instance case.
 const SMALL_ATTR_SCAN: usize = 8;
@@ -4442,6 +4466,11 @@ impl Attributes {
             has_reserved: AtomicBool::new(false),
             live: AtomicI64::new(0),
         }
+    }
+
+    /// Current version of the visible attribute state.
+    pub(crate) fn generation(&self) -> u64 {
+        INSTANCE_ATTR_EPOCH.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Locks the table, ignoring poisoning: a panic in user code must not make
@@ -4557,22 +4586,32 @@ impl Attributes {
     }
 
     /// Stores `name` in a locked table, keeping the first insertion position.
-    fn set_entry(&self, entries: &mut Vec<(String, i64)>, owner: i64, name: String, value: i64) {
+    fn set_entry(&self, entries: &mut Vec<(String, i64)>, owner: i64, name: &str, value: i64) {
         if name.starts_with('\u{0}') {
             self.has_reserved
                 .store(true, std::sync::atomic::Ordering::Release);
         }
         self.has_entries
             .store(true, std::sync::atomic::Ordering::Release);
-        let mut index = self.ensure_index(entries.as_slice());
-        match index.get(&name).copied() {
-            Some(position) => entries[position].1 = value,
-            None => {
-                let position = entries.len();
-                entries.push((name.clone(), value));
-                index.insert(name, position);
+        if entries.len() <= SMALL_ATTR_SCAN {
+            if let Some((_, existing)) = entries.iter_mut().find(|(key, _)| key.as_str() == name) {
+                *existing = value;
+            } else {
+                entries.push((name.to_string(), value));
+                self.invalidate_index();
+            }
+        } else {
+            let mut index = self.ensure_index(entries.as_slice());
+            match index.get(name).copied() {
+                Some(position) => entries[position].1 = value,
+                None => {
+                    let position = entries.len();
+                    entries.push((name.to_string(), value));
+                    index.insert(name.to_string(), position);
+                }
             }
         }
+        bump_instance_attr_epoch();
         crate::heap::write_barrier_edge(owner, value);
     }
 
@@ -4580,6 +4619,12 @@ impl Attributes {
     /// insertion barrier is published while the table is still locked, so a
     /// concurrent marker cannot miss the new edge.
     pub(crate) fn set(&self, owner: i64, name: String, value: i64) {
+        self.set_str(owner, &name, value);
+    }
+
+    /// [`Self::set`] taking a borrowed name, allocating the key only when an
+    /// entry must actually be inserted.
+    pub(crate) fn set_str(&self, owner: i64, name: &str, value: i64) {
         if name.starts_with('\u{0}') {
             let mut entries = self.lock();
             self.set_entry(&mut entries, owner, name, value);
@@ -4599,7 +4644,7 @@ impl Attributes {
             // outside the table lock: allocation can collect, and the
             // collector takes this lock while tracing the instance.
             let roots = crate::heap::root_values(&[owner, mapping, value]);
-            let key = str_alloc(name.clone());
+            let key = str_alloc(name.to_string());
             let _ = crate::heap::root_values(&[key]);
             let entries = self.lock();
             if self.live.load(std::sync::atomic::Ordering::Acquire) != mapping {
@@ -4660,6 +4705,7 @@ impl Attributes {
             let position = *self.ensure_index(entries.as_slice()).get(name)?;
             let removed = entries.remove(position).1;
             self.invalidate_index();
+            bump_instance_attr_epoch();
             return Some(removed);
         }
         loop {
@@ -4670,6 +4716,7 @@ impl Attributes {
                     let position = *self.ensure_index(entries.as_slice()).get(name)?;
                     let removed = entries.remove(position).1;
                     self.invalidate_index();
+                    bump_instance_attr_epoch();
                     return Some(removed);
                 }
                 continue;
@@ -4689,6 +4736,9 @@ impl Attributes {
                     entries.remove(position);
                     self.invalidate_index();
                 }
+            }
+            if removed.is_some() {
+                bump_instance_attr_epoch();
             }
             drop(entries);
             return removed;
@@ -4740,6 +4790,7 @@ impl Attributes {
             crate::heap::write_barrier_edge(owner, mapping);
             self.live
                 .store(mapping, std::sync::atomic::Ordering::Release);
+            bump_instance_attr_epoch();
             drop(entries);
             crate::heap::release_roots(mapping_root);
             crate::heap::release_roots(owner_root);
@@ -4766,6 +4817,7 @@ impl Attributes {
             crate::heap::write_barrier_edge(owner, mapping);
             self.live
                 .store(mapping, std::sync::atomic::Ordering::Release);
+            bump_instance_attr_epoch();
         }
         crate::heap::release_roots(roots);
     }
@@ -4780,6 +4832,7 @@ impl Attributes {
         let mut entries = self.lock();
         entries.retain(|(name, _)| name.starts_with('\u{0}'));
         self.live.store(0, std::sync::atomic::Ordering::Release);
+        bump_instance_attr_epoch();
     }
 
     /// Refreshes the entries mirror from the live mapping so reflection
@@ -4807,6 +4860,7 @@ impl Attributes {
         entries.push((LIVE_DICT_KEY.to_string(), mapping));
         entries.extend(visible);
         self.invalidate_index();
+        bump_instance_attr_epoch();
     }
 }
 
@@ -8540,6 +8594,34 @@ pub(crate) fn class_own_function(class: i64, name: &str) -> Option<i64> {
     }
 }
 
+/// The class in `owner`'s MRO whose own namespace defines `method` as
+/// `function`, memoised on the function metadata and invalidated by
+/// [`class_epoch`]. Returns `None` for non-function values.
+pub(crate) fn function_defining_class(function: i64, owner: i64, method: &str) -> Option<i64> {
+    let func = as_function(function)?;
+    let epoch = class_epoch();
+    {
+        let state = func.metadata.lock();
+        if let Some(cache) = state.defining_class.as_ref() {
+            if cache.epoch == epoch && cache.owner == owner && cache.method == method {
+                return cache.class;
+            }
+        }
+    }
+    let computed = class_lookup_owner(owner, method)
+        .filter(|&candidate| class_own_function(candidate, method) == Some(function));
+    let mut state = func.metadata.lock();
+    if class_epoch() == epoch {
+        state.defining_class = Some(Box::new(DefiningClassCache {
+            epoch,
+            owner,
+            method: method.to_string(),
+            class: computed,
+        }));
+    }
+    computed
+}
+
 /// The live `instance.__dict__` mapping, materialised on first use.
 ///
 /// Attribute reads and writes go through the same mapping afterwards, so
@@ -8584,8 +8666,13 @@ pub(crate) fn instance_attr(instance: i64, name: &str) -> Option<i64> {
 
 /// Stores an instance data attribute, preserving its first insertion position.
 pub(crate) fn instance_setattr(instance: i64, name: String, value: i64) {
+    instance_setattr_str(instance, &name, value);
+}
+
+/// [`instance_setattr`] taking a borrowed attribute name.
+pub(crate) fn instance_setattr_str(instance: i64, name: &str, value: i64) {
     if let Some(attrs) = instance_attributes(instance) {
-        attrs.set(instance, name, value);
+        attrs.set_str(instance, name, value);
     }
 }
 

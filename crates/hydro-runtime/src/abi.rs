@@ -2431,10 +2431,11 @@ pub extern "C" fn hydro_root_release(token: u64) {
 // Typed projections used by generated HNA wrappers.
 
 /// Classifies a constant method-name lookup for the dynamic-call lowering:
-/// returns 1 when `value` is a plain native builtin and `name` is one of its
-/// methods, so the call has no observable attribute lookup to evaluate before
-/// its arguments. Any other receiver or missing name returns 0 and keeps the
-/// full attribute-read-then-call order.
+/// returns 1 when `value` is a plain native builtin with `name` one of its
+/// methods, or a plain class instance whose named class entry is a plain
+/// generated method, so the call has no observable attribute lookup to
+/// evaluate before its arguments. Any other receiver or missing name returns 0
+/// and keeps the full attribute-read-then-call order.
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI contract: caller passes a readable byte slot.
 pub extern "C" fn hydro_plain_method_receiver(

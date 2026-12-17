@@ -10624,12 +10624,13 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // A dynamic method call (`obj.name(args...)`) arrives as a constant
         // attribute read followed by an indirect call so the attribute lookup
         // happens before the arguments (matching CPython for `__getattr__` and
-        // property receivers). A plain native builtin receiver has a pure
-        // method lookup with no user code, so when the name is one of its
-        // methods the bound-method allocation can be skipped and the call goes
-        // straight to `hydro_method` after the arguments are evaluated. The
-        // runtime guard falls back to the full ordered lookup for every other
-        // receiver or missing attribute.
+        // property receivers). A plain native builtin receiver or a plain class
+        // instance whose named class entry is a plain generated method has a
+        // pure method lookup with no user code, so when the runtime predicate
+        // accepts the receiver and name the bound-method allocation can be
+        // skipped and the call goes straight to `hydro_method` after the
+        // arguments are evaluated. The runtime guard falls back to the full
+        // ordered lookup for every other receiver or missing attribute.
         if star.is_none() {
             if let ExprKind::GetAttr { object, name } = &callee.kind {
                 return self.lower_plain_method_call(object, name, args);
@@ -10696,9 +10697,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     }
 
     /// Lower `obj.name(args...)` with the bounded fast path for plain native
-    /// builtin receivers. The slow branch keeps CPython's attribute-read
-    /// before argument evaluation for user objects, classes, modules and
-    /// extension values.
+    /// builtin receivers and plain class instances whose named class entry is a
+    /// plain generated method. The slow branch keeps CPython's attribute-read
+    /// before argument evaluation for user objects, classes, modules, extension
+    /// values and any other receiver or name the runtime predicate rejects.
     fn lower_plain_method_call(
         &mut self,
         object: &'a Expr,
@@ -12920,6 +12922,74 @@ mod tests {
         ));
         let object = crate::compile_object(&program).expect("plain method call must lower");
         assert!(!object.is_empty());
+    }
+
+    #[test]
+    fn method_call_without_keywords_skips_getattr() {
+        let text =
+            |value: &str| Expr::new(ExprKind::Const(Const::Str(value.to_string())), Type::Str, 1);
+        let program = program_assigning(Expr::new(
+            ExprKind::MethodCall {
+                object: Box::new(text("ab")),
+                method: "upper".to_string(),
+                args: Vec::new(),
+                star: None,
+                keywords: Vec::new(),
+                double_star: None,
+            },
+            Type::Str,
+            1,
+        ));
+        let object = crate::compile_object(&program).expect("plain method call must lower");
+        assert_eq!(runtime_call_sites(&object, "hydro_getattr"), 0);
+        assert!(runtime_call_sites(&object, "hydro_method") > 0);
+    }
+
+    #[test]
+    fn getattr_attribute_read_does_not_use_plain_method_fast_path() {
+        let text =
+            |value: &str| Expr::new(ExprKind::Const(Const::Str(value.to_string())), Type::Str, 1);
+        let program = program_assigning(Expr::new(
+            ExprKind::GetAttr {
+                object: Box::new(text("ab")),
+                name: "upper".to_string(),
+            },
+            Type::Any,
+            1,
+        ));
+        let object =
+            crate::compile_object(&program).expect("attribute read must lower to hydro_getattr");
+        assert!(runtime_call_sites(&object, "hydro_getattr") > 0);
+        assert_eq!(
+            runtime_call_sites(&object, "hydro_plain_method_receiver"),
+            0
+        );
+    }
+
+    #[test]
+    fn indirect_call_of_getattr_uses_plain_method_fast_path() {
+        let text =
+            |value: &str| Expr::new(ExprKind::Const(Const::Str(value.to_string())), Type::Str, 1);
+        let program = program_assigning(Expr::new(
+            ExprKind::IndirectCall {
+                callee: Box::new(Expr::new(
+                    ExprKind::GetAttr {
+                        object: Box::new(text("ab")),
+                        name: "upper".to_string(),
+                    },
+                    Type::Function,
+                    1,
+                )),
+                args: Vec::new(),
+                star: None,
+            },
+            Type::Str,
+            1,
+        ));
+        let object = crate::compile_object(&program)
+            .expect("indirect call of an attribute must lower through the method fast path");
+        assert!(runtime_call_sites(&object, "hydro_plain_method_receiver") > 0);
+        assert!(runtime_call_sites(&object, "hydro_method") > 0);
     }
 
     #[test]
