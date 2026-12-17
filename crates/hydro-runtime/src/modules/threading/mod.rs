@@ -2270,6 +2270,8 @@ fn threading_local_class() -> i64 {
 
 /// The per-thread dictionary table of a `threading.local` instance.
 fn local_storage(instance: i64, create: bool) -> i64 {
+    // Two threads touching a fresh local must agree on one table.
+    let _graph = crate::heap::graph_lock();
     if let Some(storage) = value::instance_attr(instance, LOCAL_STORAGE) {
         if storage != NONE {
             return storage;
@@ -2288,6 +2290,11 @@ fn local_storage(instance: i64, create: bool) -> i64 {
 /// The calling thread's dictionary inside a `threading.local` value, created
 /// on first access.
 fn local_thread_dict(storage: i64) -> i64 {
+    // The table is shared by every thread that touched the local: the
+    // membership test, the read and the first-access insert must be one
+    // step, or a concurrent insert makes `in` and the lookup disagree
+    // (`KeyError: <thread id>` inside `asyncio.events._get_running_loop`).
+    let _graph = crate::heap::graph_lock();
     let ident = crate::core::ops::int_result(heap::current_thread_id());
     let roots = heap::root_values(&[ident]);
     if ops::binop(ops::OP_IN, ident, storage) == TRUE {
