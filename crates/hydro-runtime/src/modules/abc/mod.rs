@@ -375,6 +375,58 @@ pub(crate) fn is_virtual_instance(value: i64, ancestor: i64) -> bool {
 /// the cost exponential in the number of edges (it hung
 /// `collections_abc_classes_and_inheritance_checks`).
 fn registered_under(abc: i64, ancestor: i64) -> bool {
+    // `isinstance`/`issubclass` against an ABC asks this once per registered
+    // edge, and every ask walked the class graph. The answer depends only on
+    // the class graph (the class epoch also advances after every collection,
+    // so a recycled class address cannot alias) and on the registered edges,
+    // which only ever grow, so it is memoised per thread.
+    const SLOTS: usize = 512;
+    #[derive(Clone, Copy, Default)]
+    struct Slot {
+        abc: i64,
+        ancestor: i64,
+        epoch: u64,
+        edges: usize,
+        answer: bool,
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<Slot>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let epoch = value::class_epoch();
+    let edges = VIRTUAL_EDGES.load(Ordering::Relaxed);
+    let index = ((abc as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (ancestor as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)) as usize
+        >> 7
+        & (SLOTS - 1);
+    let hit = CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let slot = cache.get(index)?;
+        (slot.epoch == epoch && slot.edges == edges && slot.abc == abc && slot.ancestor == ancestor)
+            .then_some(slot.answer)
+    });
+    if let Some(answer) = hit {
+        return answer;
+    }
+    let answer = registered_under_uncached(abc, ancestor);
+    if value::class_epoch() == epoch {
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.is_empty() {
+                cache.resize(SLOTS, Slot::default());
+            }
+            cache[index] = Slot {
+                abc,
+                ancestor,
+                epoch,
+                edges,
+                answer,
+            };
+        });
+    }
+    answer
+}
+
+fn registered_under_uncached(abc: i64, ancestor: i64) -> bool {
     let mut pending = vec![abc];
     let mut seen: Vec<i64> = Vec::new();
     while let Some(current) = pending.pop() {
