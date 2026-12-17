@@ -4091,6 +4091,11 @@ pub(crate) fn call_kw(
         if value::class_display_name(class) == Some("socket") {
             return crate::modules::socket::call_kw("socket", "socket", &args, keywords);
         }
+        if value::is_semlock_class(class) {
+            return crate::modules::multiprocessing::semlock::semlock_construct(
+                class, &args, &keywords,
+            );
+        }
         // The cached `builtins.frozendict` class builds an immutable mapping
         // instance (its keywords are data entries) instead of a blank native
         // instance.
@@ -7073,6 +7078,15 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
             unsafe { std::slice::from_raw_parts(argv, argc) }
         };
         return crate::modules::socket::call("socket", "socket", args);
+    }
+    if value::is_semlock_class(class) {
+        let args: &[i64] = if argc == 0 {
+            &[]
+        } else {
+            // SAFETY: argc > 0 implies a non-null, readable buffer.
+            unsafe { std::slice::from_raw_parts(argv, argc) }
+        };
+        return crate::modules::multiprocessing::semlock::semlock_construct(class, args, &[]);
     }
     // The `datetime` value classes are cached native classes whose instances
     // carry the date/time fields as attributes. Calling the class value runs
@@ -12295,6 +12309,9 @@ fn named_type_check(value: i64, name: &str) -> Option<bool> {
         // `socket.SocketType` is the cached class `type()` reports for a
         // socket object, so `isinstance(s, socket.SocketType)` holds.
         "socket" => value::as_socket(value).is_some(),
+        // `_multiprocessing.SemLock` is the cached class `type()` reports for
+        // a semaphore/lock object.
+        "SemLock" => value::as_semlock(value).is_some(),
         // `types.FunctionType`: every function value (`def`, lambda,
         // builtin/bound/native) reports the cached `function` type name, but a
         // `functools.partial` is an instance of `functools.partial`.
@@ -12386,6 +12403,12 @@ fn supports_protocol_instance(value: i64, protocol: &str) -> bool {
 ///   `type` matches every class value.
 fn instance_of(value: i64, class: i64) -> bool {
     if value::is_object_class(class) {
+        return true;
+    }
+    // `_multiprocessing.SemLock` is not necessarily in the native class cache
+    // yet (its class is cached in the module registry), so recognize the
+    // semaphore payload against any class spelled `SemLock` directly.
+    if value::as_semlock(value).is_some() && value::is_semlock_class(class) {
         return true;
     }
     // Fast path: a real class instance is an instance of every class in its

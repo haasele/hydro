@@ -402,7 +402,10 @@ no CPython is needed at runtime.
         Process/Queue/fork/waitpid/_exit, real spawn (exec,
         function registry, payload/queue FDs, no module body in the child),
         Pool (fork+spawn, per-worker queues, context manager) and
-        Process/Pool.terminate.
+        Process/Pool.terminate. Native `_multiprocessing.SemLock` uses POSIX
+        named semaphores and unblocks the Python-level `Queue`, `Lock`,
+        `Semaphore`, `JoinableQueue` and `ProcessPoolExecutor`; verified by
+        `tests/modules/multiprocessing_sync.py` and the SemLock Rust tests.
       - [x] P2-20d Serialization for process boundaries (pickle-compatible or
         own format), incl. function references.
         Own HYD1 format (`pickle` = hex, mp.Queue = binary;
@@ -1115,10 +1118,11 @@ listed as unsupported with a reason.
 
 - [ ] P7-19 Batch J — 11 modules: concurrency, async and subinterpreters. Needs P2
       scheduler/GC work and P7-04.
-      Modules (all `[ ]` in the ledger):
-      `_contextvars`, `contextvars`, `_asyncio`, `concurrent`,
-      `_threading_local`, `_interpchannels`, `_interpqueues`,
-      `_interpreters`, `_multiprocessing`, `_posixshmem`, `_queue`
+      Modules (ledger below; `_multiprocessing` API slice is checked, parity
+      remains P7-05):
+       `_contextvars`, `contextvars`, `_asyncio`, `concurrent`,
+       `_threading_local`, `_interpchannels`, `_interpqueues`,
+       `_interpreters`, `_posixshmem`, `_queue`
 
 - [ ] P7-20 Batch K — 17 modules: large native extension surfaces (Tk, curses,
       Unicode data, multibyte codecs and `ctypes`). Needs P4-04c and
@@ -1410,7 +1414,7 @@ platform-unsupported rather than implemented.
 - [ ] `_lzma`
 - [ ] `_md5`
 - [ ] `_multibytecodec`
-- [ ] `_multiprocessing`
+- [x] `_multiprocessing`
 - [ ] `_pickle`
 - [ ] `_posixshmem`
 - [ ] `_posixsubprocess`

@@ -133,7 +133,7 @@ pub(crate) fn fork() -> Result<i64, String> {
 pub(crate) fn child_after_fork() {
     heap::after_fork_child();
     modules::after_fork_child();
-    exc::init();
+    exc::after_fork_child();
 }
 
 /// Flushes the standard streams before `_exit` (which skips destructors).
@@ -719,6 +719,20 @@ pub(crate) fn new_queue(maxsize: usize) -> Result<i64, String> {
     Ok(value::mp_queue_new(fds[0], fds[1], maxsize))
 }
 
+/// Creates a socketpair-backed joinable queue such as
+/// `multiprocessing.JoinableQueue`.
+pub(crate) fn new_joinable_queue(maxsize: usize) -> Result<i64, String> {
+    let mut fds: [libc::c_int; 2] = [0; 2];
+    // SAFETY: `fds` is a valid array of two descriptors for the call.
+    let result = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    clear_cloexec(fds[0]);
+    clear_cloexec(fds[1]);
+    Ok(value::mp_queue_new_joinable(fds[0], fds[1], maxsize))
+}
+
 /// Makes `fd` survive an `execve` performed by a spawned child.
 fn clear_cloexec(fd: i32) {
     // SAFETY: `fd` is a valid descriptor owned by the queue; failure leaves
@@ -975,6 +989,9 @@ pub(crate) fn queue_put(
         write_frame(queue.write_fd, &payload, block, timeout)
     };
     heap::blocking_leave();
+    if result.is_ok() {
+        queue.record_put();
+    }
     result
 }
 
@@ -997,5 +1014,6 @@ pub(crate) fn queue_get(
     };
     heap::blocking_leave();
     let bytes = frame?;
+    queue.record_get();
     serialize::decode(&bytes, false).map_err(MpError::Pickle)
 }

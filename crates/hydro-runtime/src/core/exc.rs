@@ -3564,6 +3564,8 @@ pub(crate) fn clear() -> i64 {
 }
 
 pub(crate) fn init() {
+    // See below for the fork variant; both share the thread-state reset
+    // without invalidating classes that survive a fork.
     STATE.with(|s| *s.borrow_mut() = State::default());
     // Trace/profile callbacks and the coroutine origin depth belong to the
     // thread state that is being torn down; their values point into the heap
@@ -3582,6 +3584,21 @@ pub(crate) fn init() {
     PRESERVED_RERAISE.with(|slot| *slot.borrow_mut() = None);
     TRACEBACK_CLASS_CACHE.with(|cache| *cache.borrow_mut() = None);
     value::clear_type_class_cache();
+    crate::heap::set_pending_mirror(value::NONE);
+    crate::heap::set_handled_mirror(&[]);
+    HANDLERS_NONEMPTY.with(|cell| cell.set(false));
+    PENDING_NONEMPTY.with(|cell| cell.set(false));
+}
+
+/// Resets the calling thread's exception state in a freshly forked child.
+///
+/// Unlike [`init`], the heap survives `fork`, so cached exception and native
+/// type classes keep their identity and remain valid; clearing those caches
+/// would create parallel classes that no longer match inherited objects.
+pub(crate) fn after_fork_child() {
+    STATE.with(|s| *s.borrow_mut() = State::default());
+    crate::core::trace::reset();
+    PRESERVED_RERAISE.with(|slot| *slot.borrow_mut() = None);
     crate::heap::set_pending_mirror(value::NONE);
     crate::heap::set_handled_mirror(&[]);
     HANDLERS_NONEMPTY.with(|cell| cell.set(false));

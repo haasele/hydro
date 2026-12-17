@@ -538,6 +538,9 @@ pub(crate) fn call(
     if value::as_socket(obj).is_some() {
         return crate::modules::socket::method(obj, &method, &args);
     }
+    if value::as_semlock(obj).is_some() {
+        return crate::modules::multiprocessing::semlock::semlock_method(obj, &method, &args);
+    }
     // Class-protocol slots of a builtin type spelling reached through a
     // method call (`int.mro()`, `type(42).mro()`), which does not read the
     // attribute first. This runs before the type-specific dispatchers: they
@@ -3863,6 +3866,14 @@ pub(crate) fn call_kw(
             _ => return keywords.reject("socket", &method),
         }
     }
+    if value::as_semlock(obj).is_some() {
+        return crate::modules::multiprocessing::semlock::semlock_method_kw(
+            obj,
+            &method,
+            &args,
+            &keywords.items,
+        );
+    }
     if value::as_instance(obj).is_some() {
         // Generated user methods carry full parameter metadata and a uniform
         // full-argv trampoline. Bind all parameter kinds (including
@@ -6985,6 +6996,9 @@ fn container_method(type_name: &str, receiver: i64, method: &str, args: &[i64]) 
 /// The default attribute lookup: data descriptors, the instance dictionary,
 /// class attributes and every native receiver kind.
 fn getattr_named(obj: i64, attr: &str) -> i64 {
+    if value::as_semlock(obj).is_some() {
+        return crate::modules::multiprocessing::semlock::semlock_attr(obj, attr);
+    }
     // A subclass of a native container (`class L(list): data = []`) keeps its
     // class attributes and overrides ahead of the builtin container methods.
     if value::as_list(obj).is_some()
@@ -7768,6 +7782,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 | "__exit__"
                 | "notify"
                 | "notify_all"
+                | "_at_fork_reinit"
         ) {
             return value::bound_method_new(obj, attr.to_string());
         }
@@ -7825,11 +7840,25 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         }
         return attribute_error(obj, attr);
     }
-    if value::as_mp_queue(obj).is_some() {
+    if let Some(queue) = value::as_mp_queue(obj) {
         // A dynamically typed receiver reads `q.put`/`q.get` through the
         // attribute getter, so expose the queue's method surface here as
         // bound values; the bodies live in `mp_queue_method`.
-        if matches!(attr, "put" | "put_nowait" | "get" | "get_nowait") {
+        let common = matches!(
+            attr,
+            "put"
+                | "put_nowait"
+                | "get"
+                | "get_nowait"
+                | "qsize"
+                | "empty"
+                | "full"
+                | "close"
+                | "join_thread"
+                | "cancel_join_thread"
+        );
+        let joinable = queue.joinable && matches!(attr, "task_done" | "join");
+        if common || joinable {
             return value::bound_method_new(obj, attr.to_string());
         }
         return attribute_error(obj, attr);
@@ -8822,6 +8851,9 @@ fn setattr_slow(obj: i64, attr: &str, new_value: i64) -> i64 {
 
 /// The default `obj.name = value` assignment (see [`setattr`]).
 fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
+    if value::as_semlock(obj).is_some() {
+        return crate::modules::multiprocessing::semlock::semlock_setattr(obj, attr, new_value);
+    }
     if let Some(result) = crate::modules::argparse::handle_setattr(obj, attr, new_value) {
         return result;
     }
@@ -18147,7 +18179,7 @@ fn thread_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             // Snapshot `daemon` with the other owned inputs: the child's
             // `current_thread()` placeholder reads it from the registry.
             let daemon = thread.daemon.load(Ordering::Acquire);
-            match modules::spawn_thread(target, argv, Some(finished), daemon) {
+            match modules::spawn_thread(target, argv, Some(finished), daemon, Some(obj)) {
                 Ok(id) => {
                     // `obj` keeps the Thread object reachable; re-derive the
                     // reference instead of carrying one across the spawn.
@@ -18263,6 +18295,11 @@ fn event_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                     owned.remove(index);
                 }
             });
+            NONE
+        }
+        "_at_fork_reinit" => {
+            OWNED_EVENTS.with(|owned| owned.borrow_mut().retain(|id| *id != obj));
+            event.clear();
             NONE
         }
         "_is_owned" => {
@@ -18489,8 +18526,8 @@ fn process_method(obj: i64, method: &str, args: &[i64]) -> i64 {
 fn mp_error(putting: bool, error: process::MpError) -> i64 {
     use crate::process::MpError;
     match error {
-        MpError::Full => exc::raise_with_message(RUNTIME_ERROR, "queue.Full"),
-        MpError::Empty => exc::raise_with_message(RUNTIME_ERROR, "queue.Empty"),
+        MpError::Full => exc::raise_value(crate::modules::queue::error_class("Full")),
+        MpError::Empty => exc::raise_value(crate::modules::queue::error_class("Empty")),
         MpError::Closed => exc::raise_with_message(RUNTIME_ERROR, "queue is closed"),
         MpError::Io(message) => exc::raise_with_message(RUNTIME_ERROR, &message),
         MpError::Pickle(error) => {
@@ -18565,8 +18602,56 @@ fn mp_queue_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 Err(error) => mp_error(false, error),
             }
         }
-        // `qsize`/`empty`/`full` need a cross-process item count, which the
-        // metadata-only `maxsize` cannot provide: they are not exposed.
+        "qsize" => {
+            if let Some(err) = check_arity("Queue", method, args.len(), 0, 0) {
+                return err;
+            }
+            ops::int_result(queue.item_count() as i64)
+        }
+        "empty" => {
+            if let Some(err) = check_arity("Queue", method, args.len(), 0, 0) {
+                return err;
+            }
+            value::bool_value(queue.item_count() == 0)
+        }
+        "full" => {
+            if let Some(err) = check_arity("Queue", method, args.len(), 0, 0) {
+                return err;
+            }
+            value::bool_value(queue.maxsize > 0 && queue.item_count() >= queue.maxsize)
+        }
+        "close" | "join_thread" | "cancel_join_thread" => {
+            if let Some(err) = check_arity("Queue", method, args.len(), 0, 0) {
+                return err;
+            }
+            NONE
+        }
+        "task_done" => {
+            if let Some(err) = check_arity("Queue", method, args.len(), 0, 0) {
+                return err;
+            }
+            if !queue.joinable {
+                return attribute_error(obj, method);
+            }
+            if !queue.task_done() {
+                return exc::raise_with_message(VALUE_ERROR, "task_done() called too many times");
+            }
+            NONE
+        }
+        "join" => {
+            if let Some(err) = check_arity("Queue", method, args.len(), 0, 0) {
+                return err;
+            }
+            if !queue.joinable {
+                return attribute_error(obj, method);
+            }
+            while queue.unfinished() > 0 {
+                crate::heap::blocking_enter();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                crate::heap::blocking_leave();
+            }
+            NONE
+        }
         _ => attribute_error(obj, method),
     }
 }

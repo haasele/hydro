@@ -185,7 +185,9 @@ pub(crate) fn resolve_class_reference(module: &str, qualname: &str) -> Result<i6
     }
     let module_value = value::str_alloc(module.to_string());
     let roots = heap::root_values(std::slice::from_ref(&module_value));
-    let imported = crate::modules::builtins::import_from_core(&[module_value]);
+    // Passing a truthy `fromlist` makes `__import__` return the leaf module
+    // for dotted names (`concurrent.futures.process`), not its top package.
+    let imported = crate::modules::builtins::import_from_core(&[module_value, NONE, NONE, TRUE]);
     heap::release_roots(roots);
     if exc::pending() {
         return Err(exc::pending_value());
@@ -218,7 +220,7 @@ pub(crate) fn resolve_class_reference(module: &str, qualname: &str) -> Result<i6
 /// global table. Walk live frames owned by `module` and read the first
 /// qualified-name component from their locals, then resolve remaining nested
 /// components through normal attribute access.
-pub(super) fn resolve_live_frame_name(module: &str, qualname: &str) -> Option<i64> {
+pub(crate) fn resolve_live_frame_name(module: &str, qualname: &str) -> Option<i64> {
     let mut segments = qualname.split('.');
     let first = segments.next()?;
     let rest: Vec<&str> = segments.collect();

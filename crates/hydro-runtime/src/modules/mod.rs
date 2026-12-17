@@ -907,6 +907,14 @@ fn module_get_default_named(module: &str, name: &str) -> i64 {
     if let Some(value) = call_module_getattr(module, name) {
         return value;
     }
+    // Module-level bindings of a currently executing module body may not have
+    // been mirrored into the globals store yet (notably `__main__` functions
+    // read during pickling). Consult the live `<module>` frame's locals.
+    if stdlib::module(module).is_none() {
+        if let Some(value) = crate::modules::pickle::resolve_live_frame_name(module, name) {
+            return value;
+        }
+    }
     missing_attribute(module, name)
 }
 

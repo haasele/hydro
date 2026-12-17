@@ -91,6 +91,19 @@ static ORDER: LazyLock<RwLock<HashMap<String, Vec<String>>>> =
 /// store lookup.
 static HAS_ATTRIBUTE_OVERRIDES: AtomicBool = AtomicBool::new(false);
 
+/// Values published by the capture-free function cache.
+///
+/// The cache keeps one first-class function per compiled definition across
+/// the process; a forked child inherits it, which lets native pickle resolve a
+/// `__main__` function whose module binding was never materialised in the
+/// globals store.
+pub(crate) fn function_cache_values() -> Vec<i64> {
+    entries(REGISTRY_MODULE)
+        .into_iter()
+        .filter_map(|(name, value)| name.starts_with("\0hydro.fn\0").then_some(value))
+        .collect()
+}
+
 /// Bumped whenever a user (non reserved) module global is stored.
 ///
 /// The module registry discovers user modules by scanning this store, which is

@@ -5562,6 +5562,7 @@ unsafe fn trace(addr: usize) {
                 | ObjDataRef::Pattern(_)
                 | ObjDataRef::Match(_)
                 | ObjDataRef::Socket(_)
+                | ObjDataRef::SemLock(_)
                 | ObjDataRef::CsvReader(_)
                 | ObjDataRef::ExtFunction(_)
                 | ObjDataRef::Capsule { .. }

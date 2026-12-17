@@ -41,6 +41,8 @@ identical to the CPython 3.14.9 `LICENSE`.
 | `turtle.py` | Hydro reimplementation of the public API; CPython's file generates source at import time and requires `tkinter`, which Hydro does not provide. | `Lib/turtle.py` |
 | `_symtable.py` | Hydro-only pure-Python source scanner producing the complete symbol-table hierarchy that `symtable` consumes, including PEP 649 `__annotate__` blocks, PEP 695 type-parameter/type-alias/type-variable scopes, inlined list/set/dict comprehensions and their cells, PEP 263 decoding for bytes sources, and `SyntaxError`s carrying the compile filename and source position. | none (CPython C extension) |
 | `_tracemalloc.py` | Hydro-only pure-Python `_tracemalloc` state shim; the heap exposes no allocation hooks. | none (CPython C extension) |
+| `multiprocessing/context.py` | Hydro's runtime launches children directly through its native fork runtime and has no spawn/forkserver bootstrap, so the platform default context is `fork` when `sys.implementation.name == 'hydro'`; CPython's platform selection is unchanged. Each fixed-method `_Popen` imports its implementation under a distinct local name because Hydro's function-local import lowering shares bindings by local name across sibling methods. | `Lib/multiprocessing/context.py` |
+| `multiprocessing/queues.py` | Hydro's function-local import lowering does not rebind an existing parameter slot, so `Queue.__init__` imports `SEM_VALUE_MAX` under a fresh local and assigns it to `maxsize`; the queue's semaphore starts unbounded instead of at zero. Behaviour is otherwise unchanged. | `Lib/multiprocessing/queues.py` |
 
 ## Notes
 
