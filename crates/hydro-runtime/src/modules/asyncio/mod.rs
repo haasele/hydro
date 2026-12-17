@@ -68,6 +68,9 @@ use crate::iter;
 use crate::value::{self, FALSE, NONE, TRUE};
 use hydro_ir::MethodKind;
 
+mod future;
+mod task;
+
 /// Failure path for a member that exists in the spec table but not here.
 fn missing_attribute(function: &str) -> i64 {
     exc::raise_with_message(
@@ -403,6 +406,7 @@ fn loop_running() -> bool {
 /// freed; the persistent root itself is cleared by the heap reset.
 pub(crate) fn reset() {
     LOOP.with(|cell| *cell.borrow_mut() = None);
+    task::reset();
 }
 
 /// Wakes a task whose cancellation was requested while it sat in a timer or
@@ -1579,10 +1583,12 @@ fn current_loop_value() -> Option<i64> {
 
 fn publish_running_loop(loop_value: i64) {
     globals::registry_set(RUNNING_LOOP_KEY, loop_value);
+    task::set_running_loop_state(loop_value);
 }
 
 fn clear_running_loop() {
     globals::registry_set(RUNNING_LOOP_KEY, NONE);
+    task::set_running_loop_state(NONE);
 }
 
 /// The loop object reported by `get_running_loop()` while the driver runs.
@@ -2001,6 +2007,15 @@ fn is_coroutine(args: &[i64]) -> i64 {
 /// `asyncio.events` owns the policy hook (`_set_event_loop_policy`); every
 /// other name belongs to the top-level `asyncio` surface.
 pub(crate) fn call_module(module: &str, function: &str, args: &[i64]) -> i64 {
+    if module == "_asyncio" {
+        if let Some(result) = task::call(function, args) {
+            return result;
+        }
+        if let Some(result) = future::call(function, args) {
+            return result;
+        }
+        return call(function, args);
+    }
     if module == "asyncio.events" {
         return match function {
             // The runtime has no pluggable policy: clearing it is accepted and
@@ -2072,6 +2087,9 @@ fn accelerator_value(name: &str) -> Option<i64> {
 /// cache-backed sentinel, so a failure to produce it surfaces as the same
 /// `AttributeError` the legacy arm raised.
 fn constant_module(module: &str, name: &str) -> Option<i64> {
+    if module == "_asyncio" {
+        return future::module_value(name).or_else(|| task::module_value(name));
+    }
     if module == "asyncio.events" && name == "_event_loop_policy" {
         return Some(NONE);
     }
@@ -2097,6 +2115,18 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
 /// `asyncio.coroutines._is_coroutine` and the `_asyncio` accelerator names;
 /// every other name falls through to the central spec.
 fn getattr_module(module: &str, name: &str) -> Option<i64> {
+    if module == "_asyncio" {
+        if let Some(value) = future::module_value(name).or_else(|| task::module_value(name)) {
+            return Some(value);
+        }
+        // The `_asyncio` central table inherits the `asyncio` function list,
+        // but CPython's accelerator exposes only Future/Task and the loop/task
+        // bookkeeping helpers; do not leak `asyncio.run`/`sleep`/etc.
+        return Some(exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            &format!("module '_asyncio' has no attribute '{name}'"),
+        ));
+    }
     if module == "asyncio" && name == "CancelledError" {
         return Some(exc::exception_class(CANCELLED_ERROR));
     }
@@ -2111,6 +2141,30 @@ fn getattr_module(module: &str, name: &str) -> Option<i64> {
     Some(coroutines_constant("_is_coroutine").unwrap_or_else(|| {
         crate::modules::missing_attribute("asyncio.coroutines", "_is_coroutine")
     }))
+}
+
+/// The CPython 3.14.9 `_asyncio` public attribute set; `dir(_asyncio)` uses
+/// this instead of the inherited `asyncio` spec table.
+pub(crate) fn accelerator_names() -> &'static [&'static str] {
+    &[
+        "Future",
+        "Task",
+        "_enter_task",
+        "_get_running_loop",
+        "_leave_task",
+        "_register_eager_task",
+        "_register_task",
+        "_set_running_loop",
+        "_swap_current_task",
+        "_unregister_eager_task",
+        "_unregister_task",
+        "all_tasks",
+        "current_task",
+        "future_add_to_awaited_by",
+        "future_discard_from_awaited_by",
+        "get_event_loop",
+        "get_running_loop",
+    ]
 }
 
 /// Entry points consumed by the shared dispatcher through the generated

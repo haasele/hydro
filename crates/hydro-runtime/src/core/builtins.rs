@@ -2875,10 +2875,68 @@ fn call_function_value(
                 }
             } else if arity != argc {
                 // Indirect calls (imported aliases, values) bypass the
-                // frontend's static default filling. When full metadata is
-                // available, let the runtime binder fill omitted defaults
-                // and report missing/extra positional arguments precisely.
+                // frontend's static default filling. A plain positional
+                // signature that only omits trailing defaults can bind those
+                // defaults straight from the attached signature slots; this
+                // is the hot path for callbacks like `gather`'s
+                // `_done_callback(fut, cur_task=cur_task)`.
                 if func.full_entry != 0 && !func.signature.is_empty() {
+                    if func.flags & (value::FUNCTION_FLAG_ASYNC | value::FUNCTION_FLAG_GENERATOR)
+                        == 0
+                        && argc < arity
+                    {
+                        const FAST_SLOTS: usize = 16;
+                        let capture = |param: &value::ParamMeta| {
+                            param.kind == ParamKind::KwOnly
+                                && param.name.starts_with("\u{0}capture")
+                        };
+                        if func.signature.len() <= FAST_SLOTS
+                            && func.signature.iter().all(|param| {
+                                matches!(param.kind, ParamKind::Positional | ParamKind::PosOnly)
+                                    || capture(param)
+                            })
+                            && func.signature.iter().filter(|p| !capture(p)).count() >= argc
+                        {
+                            let args: &[i64] = if argc == 0 {
+                                &[]
+                            } else {
+                                // SAFETY: argc > 0 was checked against a
+                                // non-null buffer at entry.
+                                unsafe { std::slice::from_raw_parts(argv, argc) }
+                            };
+                            let mut slots = [value::NONE; FAST_SLOTS];
+                            let mut next = 0usize;
+                            let mut complete = true;
+                            for (index, param) in func.signature.iter().enumerate() {
+                                if capture(param) {
+                                    match param.default {
+                                        Some(default) => slots[index] = default,
+                                        None => {
+                                            complete = false;
+                                            break;
+                                        }
+                                    }
+                                } else if next < argc {
+                                    slots[index] = args[next];
+                                    next += 1;
+                                } else {
+                                    match param.default {
+                                        Some(default) => slots[index] = default,
+                                        None => {
+                                            complete = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if complete && next == argc {
+                                return call_full_entry(
+                                    func.full_entry,
+                                    &slots[..func.signature.len()],
+                                );
+                            }
+                        }
+                    }
                     return call_kw(function, argc, argv, 0, std::ptr::null());
                 }
                 return exc::raise_with_message(
@@ -8756,25 +8814,33 @@ fn dir_value(object: i64) -> i64 {
                 Err(message) => return modules::extension::raised_error(&message),
             }
         } else {
-            match stdlib::module(&module_name) {
-                Some(spec) => {
-                    names.extend(spec.functions.iter().map(|f| f.name.to_string()));
-                    names.extend(spec.constants.iter().map(|c| c.name.to_string()));
-                    if module_name == "builtins" {
-                        names.push("eval".to_string());
-                        names.push("exec".to_string());
+            if module_name == "_asyncio" {
+                names.extend(
+                    crate::modules::asyncio::accelerator_names()
+                        .iter()
+                        .map(|name| (*name).to_string()),
+                );
+            } else {
+                match stdlib::module(&module_name) {
+                    Some(spec) => {
+                        names.extend(spec.functions.iter().map(|f| f.name.to_string()));
+                        names.extend(spec.constants.iter().map(|c| c.name.to_string()));
+                        if module_name == "builtins" {
+                            names.push("eval".to_string());
+                            names.push("exec".to_string());
+                        }
                     }
-                }
-                None => {
-                    // Compiled user module: a PEP 562 `__dir__` wins over the
-                    // namespace enumeration, exactly like CPython's `dir()`.
-                    if let Some(result) = modules::module_dir_value(&module_name) {
-                        return result;
+                    None => {
+                        // Compiled user module: a PEP 562 `__dir__` wins over the
+                        // namespace enumeration, exactly like CPython's `dir()`.
+                        if let Some(result) = modules::module_dir_value(&module_name) {
+                            return result;
+                        }
+                        // Otherwise the globals side store plus any names bound
+                        // dynamically through its `globals()` view.
+                        names.extend(globals::names(&module_name));
+                        names.extend(globals::view_names(&module_name));
                     }
-                    // Otherwise the globals side store plus any names bound
-                    // dynamically through its `globals()` view.
-                    names.extend(globals::names(&module_name));
-                    names.extend(globals::view_names(&module_name));
                 }
             }
         }

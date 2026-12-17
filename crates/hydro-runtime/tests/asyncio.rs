@@ -6,6 +6,7 @@
 //! the process-wide heap and thread registry are isolated.
 
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use hydro_runtime::abi::{
     hydro_async_generator_new, hydro_await, hydro_binop, hydro_builtin_function, hydro_call,
@@ -443,6 +444,30 @@ extern "C" fn gather_root(_argv: *const i64) -> i64 {
     hydro_await(combined)
 }
 
+extern "C" fn returns_argument(argv: *const i64) -> i64 {
+    // SAFETY: the fiber was created with one argument.
+    unsafe { *argv }
+}
+
+/// `await asyncio.gather(*(coro(i) for i in range(10_000)))`.
+extern "C" fn gather_ten_thousand_root(_argv: *const i64) -> i64 {
+    // Keep every task reachable from a Hydro global while later fibers and
+    // the gather collection allocate; a bare Rust `Vec` is not scanned.
+    let tasks = list(&[]);
+    set_global("gather_10k_tasks", tasks);
+    for value in 0..10_000 {
+        let task = coro(returns_argument, &[hydro_int(value)]);
+        append(tasks, task);
+    }
+    let count = decode(hydro_len(tasks)) as usize;
+    let mut arguments = Vec::with_capacity(count);
+    for index in 0..count {
+        arguments.push(hydro_subscript(tasks, hydro_int(index as i64)));
+    }
+    let combined = module("asyncio", "gather", &arguments);
+    hydro_await(combined)
+}
+
 extern "C" fn task_group_getattr_root(_argv: *const i64) -> i64 {
     let class = module_get("asyncio", "TaskGroup");
     let group = hydro_call(class, 0, std::ptr::null());
@@ -704,6 +729,22 @@ fn gather_returns_an_awaitable_result_list() {
     assert_eq!(decode(hydro_len(result)), 2);
     assert_eq!(decode(hydro_subscript(result, hydro_int(0))), 1);
     assert_eq!(decode(hydro_subscript(result, hydro_int(1))), 2);
+}
+
+#[test]
+fn gather_ten_thousand_tasks_is_bounded() {
+    let _rt = RuntimeTest::new();
+    let start = Instant::now();
+    let result = run(gather_ten_thousand_root, &[]);
+    let elapsed = start.elapsed();
+    assert_eq!(hydro_exc_pending(), 0);
+    assert_eq!(decode(hydro_len(result)), 10_000);
+    assert_eq!(decode(hydro_subscript(result, hydro_int(0))), 0);
+    assert_eq!(decode(hydro_subscript(result, hydro_int(9_999))), 9_999);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "10k task gather took {elapsed:?}"
+    );
 }
 
 #[test]

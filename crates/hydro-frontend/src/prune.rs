@@ -1043,11 +1043,14 @@ fn build_meta(
         };
         program.functions.len()
     ];
+    let function_count = program.functions.len();
     for (unit_index, &(start, end)) in unit_ranges.iter().enumerate() {
         let file = relative_file(root, &units[unit_index].display);
-        for id in start..end.min(program.functions.len()) {
-            meta[id] = FunctionMeta {
-                name: program.functions[id].name.clone(),
+        let stop = end.min(function_count);
+        for (id, slot) in meta.iter_mut().enumerate().take(stop).skip(start) {
+            let function = &program.functions[id];
+            *slot = FunctionMeta {
+                name: function.name.clone(),
                 file: file.clone(),
                 unit: unit_index,
                 is_module_body: id == start,

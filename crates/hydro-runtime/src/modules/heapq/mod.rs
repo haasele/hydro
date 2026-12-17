@@ -53,13 +53,54 @@ fn compare(op: u32, a: i64, b: i64) -> Result<bool, i64> {
     }
 }
 
+/// Comparison context for one heap operation.
+///
+/// Resolves `asyncio.events.TimerHandle` once per operation. Only exact
+/// instances of that resolved class take the fast path: subclasses (which may
+/// override any comparison) and every other type keep ordinary dispatch.
+#[derive(Clone, Copy)]
+struct Comparer {
+    timer_class: Option<i64>,
+}
+
+impl Comparer {
+    fn resolve() -> Self {
+        let timer_class = crate::core::globals::lookup("asyncio.events", "TimerHandle")
+            .filter(|&class| value::as_class(class).is_some());
+        Self { timer_class }
+    }
+
+    fn compare(&self, op: u32, a: i64, b: i64) -> Result<bool, i64> {
+        if op == ops::OP_LT {
+            if let Some(timer_class) = self.timer_class {
+                if value::instance_class_value(a) == Some(timer_class)
+                    && value::instance_class_value(b) == Some(timer_class)
+                {
+                    if let (Some(left), Some(right)) = (
+                        value::instance_attr(a, "_when"),
+                        value::instance_attr(b, "_when"),
+                    ) {
+                        let result = ops::binop(ops::OP_LT, left, right);
+                        return if exc::pending() {
+                            Err(result)
+                        } else {
+                            Ok(value::truthy(result))
+                        };
+                    }
+                }
+            }
+        }
+        compare(op, a, b)
+    }
+}
+
 /// Compares two keys: `Some(Less)`/`Some(Greater)` for a strict order and
 /// `None` when neither operand is less (equal or unordered, like NaN).
-fn key_order(a: i64, b: i64) -> Result<Option<Ordering>, i64> {
-    if compare(ops::OP_LT, a, b)? {
+fn key_order(a: i64, b: i64, comparer: &Comparer) -> Result<Option<Ordering>, i64> {
+    if comparer.compare(ops::OP_LT, a, b)? {
         return Ok(Some(Ordering::Less));
     }
-    if compare(ops::OP_LT, b, a)? {
+    if comparer.compare(ops::OP_LT, b, a)? {
         return Ok(Some(Ordering::Greater));
     }
     Ok(None)
@@ -67,8 +108,8 @@ fn key_order(a: i64, b: i64) -> Result<Option<Ordering>, i64> {
 
 /// Heap ordering. Equal keys order later elements as "smaller" so they sit at
 /// the root and are the first to be replaced, keeping earlier ties.
-fn heap_less(a: &Entry, b: &Entry, kind: HeapKind) -> Result<bool, i64> {
-    match key_order(a.key, b.key)? {
+fn heap_less(a: &Entry, b: &Entry, kind: HeapKind, comparer: &Comparer) -> Result<bool, i64> {
+    match key_order(a.key, b.key, comparer)? {
         Some(Ordering::Less) => Ok(kind == HeapKind::Min),
         Some(Ordering::Greater) => Ok(kind == HeapKind::Max),
         Some(Ordering::Equal) | None => Ok(a.order > b.order),
@@ -78,10 +119,10 @@ fn heap_less(a: &Entry, b: &Entry, kind: HeapKind) -> Result<bool, i64> {
 /// Heap ordering for the ordinary operations: `true` when `a` belongs closer
 /// to the root than `b`. `Max` reverses the comparison, matching CPython's
 /// `_siftdown_max`/`_siftup_max` (`parent < newitem`).
-fn order_less(a: i64, b: i64, kind: HeapKind) -> Result<bool, i64> {
+fn order_less(a: i64, b: i64, kind: HeapKind, comparer: &Comparer) -> Result<bool, i64> {
     match kind {
-        HeapKind::Min => compare(ops::OP_LT, a, b),
-        HeapKind::Max => compare(ops::OP_LT, b, a),
+        HeapKind::Min => comparer.compare(ops::OP_LT, a, b),
+        HeapKind::Max => comparer.compare(ops::OP_LT, b, a),
     }
 }
 
@@ -144,11 +185,12 @@ fn entry_sift_down(
     start: usize,
     mut pos: usize,
     kind: HeapKind,
+    comparer: &Comparer,
 ) -> Result<(), i64> {
     let new_item = entries[pos];
     while pos > start {
         let parent = (pos - 1) / 2;
-        if heap_less(&new_item, &entries[parent], kind)? {
+        if heap_less(&new_item, &entries[parent], kind, comparer)? {
             entries[pos] = entries[parent];
             pos = parent;
         } else {
@@ -159,7 +201,7 @@ fn entry_sift_down(
     Ok(())
 }
 
-fn entry_sift_up(entries: &mut [Entry], pos: usize, kind: HeapKind) -> Result<(), i64> {
+fn entry_sift_up(entries: &mut [Entry], pos: usize, kind: HeapKind, comparer: &Comparer) -> Result<(), i64> {
     let end = entries.len();
     let start = pos;
     let new_item = entries[pos];
@@ -167,7 +209,7 @@ fn entry_sift_up(entries: &mut [Entry], pos: usize, kind: HeapKind) -> Result<()
     let mut child = 2 * pos + 1;
     while child < end {
         let right = child + 1;
-        if right < end && !heap_less(&entries[child], &entries[right], kind)? {
+        if right < end && !heap_less(&entries[child], &entries[right], kind, comparer)? {
             child = right;
         }
         entries[pos] = entries[child];
@@ -175,32 +217,32 @@ fn entry_sift_up(entries: &mut [Entry], pos: usize, kind: HeapKind) -> Result<()
         child = 2 * pos + 1;
     }
     entries[pos] = new_item;
-    entry_sift_down(entries, start, pos, kind)
+    entry_sift_down(entries, start, pos, kind, comparer)
 }
 
-fn entry_heapify(entries: &mut [Entry], kind: HeapKind) -> Result<(), i64> {
+fn entry_heapify(entries: &mut [Entry], kind: HeapKind, comparer: &Comparer) -> Result<(), i64> {
     for pos in (0..entries.len() / 2).rev() {
-        entry_sift_up(entries, pos, kind)?;
+        entry_sift_up(entries, pos, kind, comparer)?;
     }
     Ok(())
 }
 
-fn entry_heap_replace(entries: &mut [Entry], item: Entry, kind: HeapKind) -> Result<Entry, i64> {
+fn entry_heap_replace(entries: &mut [Entry], item: Entry, kind: HeapKind, comparer: &Comparer) -> Result<Entry, i64> {
     if entries.is_empty() {
         return Err(index_error());
     }
     let result = entries[0];
     entries[0] = item;
-    entry_sift_up(entries, 0, kind)?;
+    entry_sift_up(entries, 0, kind, comparer)?;
     Ok(result)
 }
 
-fn sift_down(heap: &HeapList, start: usize, mut pos: usize, kind: HeapKind) -> Result<(), i64> {
+fn sift_down_with(heap: &HeapList, start: usize, mut pos: usize, kind: HeapKind, comparer: &Comparer) -> Result<(), i64> {
     let new_item = heap.get(pos)?;
     while pos > start {
         let parent_pos = (pos - 1) / 2;
         let parent = heap.get(parent_pos)?;
-        if order_less(new_item, parent, kind)? {
+        if order_less(new_item, parent, kind, comparer)? {
             heap.set(pos, parent)?;
             pos = parent_pos;
         } else {
@@ -210,7 +252,13 @@ fn sift_down(heap: &HeapList, start: usize, mut pos: usize, kind: HeapKind) -> R
     heap.set(pos, new_item)
 }
 
-fn sift_up(heap: &HeapList, pos: usize, kind: HeapKind) -> Result<(), i64> {
+#[cfg(test)]
+fn sift_down(heap: &HeapList, start: usize, pos: usize, kind: HeapKind) -> Result<(), i64> {
+    let comparer = Comparer::resolve();
+    sift_down_with(heap, start, pos, kind, &comparer)
+}
+
+fn sift_up(heap: &HeapList, pos: usize, kind: HeapKind, comparer: &Comparer) -> Result<(), i64> {
     let end = heap.len();
     let start = pos;
     let new_item = heap.get(pos)?;
@@ -221,7 +269,7 @@ fn sift_up(heap: &HeapList, pos: usize, kind: HeapKind) -> Result<(), i64> {
         if right < end {
             let left_item = heap.get(child)?;
             let right_item = heap.get(right)?;
-            if !order_less(left_item, right_item, kind)? {
+            if !order_less(left_item, right_item, kind, comparer)? {
                 child = right;
             }
         }
@@ -231,46 +279,46 @@ fn sift_up(heap: &HeapList, pos: usize, kind: HeapKind) -> Result<(), i64> {
         child = 2 * pos + 1;
     }
     heap.set(pos, new_item)?;
-    sift_down(heap, start, pos, kind)
+    sift_down_with(heap, start, pos, kind, comparer)
 }
 
-fn heap_push(heap: &HeapList, item: i64, kind: HeapKind) -> Result<(), i64> {
+fn heap_push(heap: &HeapList, item: i64, kind: HeapKind, comparer: &Comparer) -> Result<(), i64> {
     heap.push(item)?;
-    sift_down(heap, 0, heap.len() - 1, kind)
+    sift_down_with(heap, 0, heap.len() - 1, kind, comparer)
 }
 
-fn heap_pop(heap: &HeapList, kind: HeapKind) -> Result<i64, i64> {
+fn heap_pop(heap: &HeapList, kind: HeapKind, comparer: &Comparer) -> Result<i64, i64> {
     let last = heap.pop()?;
     if heap.len() == 0 {
         return Ok(last);
     }
     let result = heap.get(0)?;
     heap.set(0, last)?;
-    sift_up(heap, 0, kind)?;
+    sift_up(heap, 0, kind, comparer)?;
     Ok(result)
 }
 
-fn heap_replace(heap: &HeapList, item: i64, kind: HeapKind) -> Result<i64, i64> {
+fn heap_replace(heap: &HeapList, item: i64, kind: HeapKind, comparer: &Comparer) -> Result<i64, i64> {
     let result = heap.get(0)?;
     heap.set(0, item)?;
-    sift_up(heap, 0, kind)?;
+    sift_up(heap, 0, kind, comparer)?;
     Ok(result)
 }
 
-fn heap_pushpop(heap: &HeapList, item: i64, kind: HeapKind) -> Result<i64, i64> {
-    if heap.len() > 0 && order_less(heap.get(0)?, item, kind)? {
+fn heap_pushpop(heap: &HeapList, item: i64, kind: HeapKind, comparer: &Comparer) -> Result<i64, i64> {
+    if heap.len() > 0 && order_less(heap.get(0)?, item, kind, comparer)? {
         let result = heap.get(0)?;
         heap.set(0, item)?;
-        sift_up(heap, 0, kind)?;
+        sift_up(heap, 0, kind, comparer)?;
         Ok(result)
     } else {
         Ok(item)
     }
 }
 
-fn heapify(heap: &HeapList, kind: HeapKind) -> Result<(), i64> {
+fn heapify(heap: &HeapList, kind: HeapKind, comparer: &Comparer) -> Result<(), i64> {
     for pos in (0..heap.len() / 2).rev() {
-        sift_up(heap, pos, kind)?;
+        sift_up(heap, pos, kind, comparer)?;
     }
     Ok(())
 }
@@ -293,24 +341,25 @@ fn heap_operation(function: &str, args: &[i64]) -> i64 {
         HeapKind::Min
     };
     let base = function.strip_suffix("_max").unwrap_or(function);
+    let comparer = Comparer::resolve();
     match base {
-        "heappush" => match heap_push(&heap, item, kind) {
+        "heappush" => match heap_push(&heap, item, kind, &comparer) {
             Ok(()) => NONE,
             Err(error) => error,
         },
-        "heappop" => match heap_pop(&heap, kind) {
+        "heappop" => match heap_pop(&heap, kind, &comparer) {
             Ok(item) => item,
             Err(error) => error,
         },
-        "heapify" => match heapify(&heap, kind) {
+        "heapify" => match heapify(&heap, kind, &comparer) {
             Ok(()) => NONE,
             Err(error) => error,
         },
-        "heappushpop" => match heap_pushpop(&heap, item, kind) {
+        "heappushpop" => match heap_pushpop(&heap, item, kind, &comparer) {
             Ok(item) => item,
             Err(error) => error,
         },
-        "heapreplace" => match heap_replace(&heap, item, kind) {
+        "heapreplace" => match heap_replace(&heap, item, kind, &comparer) {
             Ok(item) => item,
             Err(error) => error,
         },
@@ -387,26 +436,26 @@ fn decorate_keys(items: &[i64], key: i64) -> Result<i64, i64> {
 
 /// Final ordering: `nlargest` descending, `nsmallest` ascending, with equal
 /// keys keeping their original order.
-fn output_less(a: &Entry, b: &Entry, largest: bool) -> Result<bool, i64> {
-    match key_order(a.key, b.key)? {
+fn output_less(a: &Entry, b: &Entry, largest: bool, comparer: &Comparer) -> Result<bool, i64> {
+    match key_order(a.key, b.key, comparer)? {
         Some(Ordering::Less) => Ok(!largest),
         Some(Ordering::Greater) => Ok(largest),
         Some(Ordering::Equal) | None => Ok(a.order < b.order),
     }
 }
 
-fn merge_sort(mut entries: Vec<Entry>, largest: bool) -> Result<Vec<Entry>, i64> {
+fn merge_sort(mut entries: Vec<Entry>, largest: bool, comparer: &Comparer) -> Result<Vec<Entry>, i64> {
     let len = entries.len();
     if len <= 1 {
         return Ok(entries);
     }
     let right = entries.split_off(len / 2);
-    let left = merge_sort(entries, largest)?;
-    let right = merge_sort(right, largest)?;
+    let left = merge_sort(entries, largest, comparer)?;
+    let right = merge_sort(right, largest, comparer)?;
     let mut merged = Vec::with_capacity(len);
     let (mut i, mut j) = (0usize, 0usize);
     while i < left.len() && j < right.len() {
-        if output_less(&right[j], &left[i], largest)? {
+        if output_less(&right[j], &left[i], largest, comparer)? {
             merged.push(right[j]);
             j += 1;
         } else {
@@ -481,25 +530,26 @@ fn nlargest_nsmallest(args: &[i64], largest: bool) -> i64 {
     } else {
         HeapKind::Max
     };
+    let comparer = Comparer::resolve();
     if n < entries.len() {
         let mut bounded = entries[..n].to_vec();
-        if let Err(error) = entry_heapify(&mut bounded, kind) {
+        if let Err(error) = entry_heapify(&mut bounded, kind, &comparer) {
             return error;
         }
         for &candidate in &entries[n..] {
-            let replace = match heap_less(&bounded[0], &candidate, kind) {
+            let replace = match heap_less(&bounded[0], &candidate, kind, &comparer) {
                 Ok(replace) => replace,
                 Err(error) => return error,
             };
             if replace {
-                if let Err(error) = entry_heap_replace(&mut bounded, candidate, kind) {
+                if let Err(error) = entry_heap_replace(&mut bounded, candidate, kind, &comparer) {
                     return error;
                 }
             }
         }
         entries = bounded;
     }
-    let sorted = match merge_sort(entries, largest) {
+    let sorted = match merge_sort(entries, largest, &comparer) {
         Ok(sorted) => sorted,
         Err(error) => return error,
     };
@@ -541,6 +591,7 @@ fn merge(args: &[i64], key: i64, reverse: bool) -> i64 {
     let roots = gc::root_values(&handles);
     let mut positions = vec![0usize; sources.len()];
     let result = value::list_new(Vec::new());
+    let comparer = Comparer::resolve();
     loop {
         let mut best: Option<usize> = None;
         for index in 0..sources.len() {
@@ -567,9 +618,9 @@ fn merge(args: &[i64], key: i64, reverse: bool) -> i64 {
                 .copied()
                 .unwrap_or(NONE);
             let less = if reverse {
-                compare(ops::OP_LT, right, left)
+                comparer.compare(ops::OP_LT, right, left)
             } else {
-                compare(ops::OP_LT, left, right)
+                comparer.compare(ops::OP_LT, left, right)
             };
             match less {
                 Ok(true) => best = Some(index),

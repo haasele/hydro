@@ -29102,9 +29102,9 @@ impl<'a> Lowerer<'a> {
                 None => return true,
             }
         }
-        for index in capture_count..param_count {
+        for (index, &is_bound) in bound.iter().enumerate().skip(capture_count) {
             let kind = signature.kind_at(index);
-            if kind == ParamKind::VarArg || kind == ParamKind::KwArg || bound[index] {
+            if kind == ParamKind::VarArg || kind == ParamKind::KwArg || is_bound {
                 continue;
             }
             let has_default = signature.params[index].1.is_some()
