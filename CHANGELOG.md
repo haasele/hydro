@@ -6,6 +6,25 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (P18 attribute/method fast paths)
+
+### Performance
+- Plain class-instance attribute reads and writes use `(class, epoch, name)`
+  inline caches keyed by the raw ABI name pointer (names are content-validated)
+  and skip the generic receiver-kind probes; borrowed UTF-8 name decoding
+  removes the per-read `String` allocation, small attribute tables skip the
+  index lock on stores, and instance attribute reads are memoised against the
+  attribute-table epoch while `__dict__` remains authoritative. Descriptors,
+  properties, `__slots__`, attribute hooks, `threading.local`, builtin
+  subclasses and special attributes keep their existing paths and semantics.
+- Plain class-instance method calls dispatch through `hydro_method*` without
+  materialising a bound-method snapshot; the runtime guard for
+  `hydro_getattr`-then-call shapes also recognises plain generated methods.
+  Zero-argument `super()` defining-class lookups are memoised on the function
+  object, invalidated by the class epoch and traced by the collector.
+- Added `benchmarks/hydro/attr_construct.py` and
+  `benchmarks/hydro/attr_method.py` to the micro-benchmark harness.
+
 ## Unreleased (pybench follow-up)
 
 ### Performance

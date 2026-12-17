@@ -5364,6 +5364,7 @@ unsafe fn trace(addr: usize) {
                         dictionary,
                         name_value,
                         qualname_value,
+                        defining_class,
                     ) = function.metadata.trace_edges();
                     if let Some(doc) = doc {
                         mark_value(doc);
@@ -5382,6 +5383,9 @@ unsafe fn trace(addr: usize) {
                     }
                     if let Some(qualname_value) = qualname_value {
                         mark_value(qualname_value);
+                    }
+                    if let Some(defining_class) = defining_class {
+                        mark_value(defining_class);
                     }
                     if dictionary != crate::value::NONE {
                         mark_value(dictionary);

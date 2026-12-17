@@ -120,6 +120,11 @@ pub(crate) fn call(
     if let Some(result) = fast_bytes_method(obj, name, name_len, argc, argv) {
         return result;
     }
+    if value::as_instance(obj).is_some() {
+        if let Some(result) = plain_instance_method_call(obj, name, name_len, argc, argv) {
+            return result;
+        }
+    }
     let Some(method) = decode_name(name, name_len) else {
         return attribute_error(obj, "");
     };
@@ -1386,8 +1391,7 @@ fn call_bound_entry(
         // is trusted only when it really is this function's defining class;
         // otherwise the caller's context (a `super()` chain, a base hook) is
         // kept.
-        let defining = value::class_lookup_owner(owner, method)
-            .filter(|&candidate| value::class_own_function(candidate, method) == Some(function));
+        let defining = value::function_defining_class(function, owner, method);
         let _defining_guard = defining.map(DefiningClassGuard::enter);
         // A generated Python method called without keywords can go straight
         // through its wrapper, which already binds positional arguments,
@@ -1568,11 +1572,15 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
             return builtins::call(result, argc, argv);
         }
         if !is_data_descriptor(entry) {
-            if let Some(attribute) = value::instance_attr(obj, method) {
+            if let Some(attribute) =
+                instance_attr_for_instance(obj, class, method, method.as_ptr() as usize)
+            {
                 return builtins::call(attribute, argc, argv);
             }
         }
-    } else if let Some(attribute) = value::instance_attr(obj, method) {
+    } else if let Some(attribute) =
+        instance_attr_for_instance(obj, class, method, method.as_ptr() as usize)
+    {
         return builtins::call(attribute, argc, argv);
     }
     // A class instance deriving from a native container inherits that
@@ -1701,9 +1709,7 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
             && value::function_full_entry(function) != 0
             && generated_wrapper_positional(function)
         {
-            let defining = value::class_lookup_owner(class, method).filter(|&candidate| {
-                value::class_own_function(candidate, method) == Some(function)
-            });
+            let defining = value::function_defining_class(function, class, method);
             let _defining_guard = defining.map(DefiningClassGuard::enter);
             let bound = match kind {
                 hydro_ir::MethodKind::Normal | hydro_ir::MethodKind::Property => Some(obj),
@@ -2831,13 +2837,11 @@ fn class_member_method(class: i64, method: &str, argc: usize, argv: *const i64) 
         };
         // `super()` in the classmethod body continues after the class that
         // defines it, even when the method is reached through a subclass.
-        let defining = value::class_lookup_owner(class, method)
-            .filter(|&candidate| value::class_own_function(candidate, method) == Some(function));
+        let defining = value::function_defining_class(function, class, method);
         let _defining_guard = defining.map(DefiningClassGuard::enter);
         return call_user_method(class, class, kind, function, method, &args, &[]);
     }
-    let defining = value::class_lookup_owner(class, method)
-        .filter(|&candidate| value::class_own_function(candidate, method) == Some(function));
+    let defining = value::function_defining_class(function, class, method);
     let _defining_guard = defining.map(DefiningClassGuard::enter);
     let receiver = (kind == MethodKind::Classmethod).then_some(class);
     let mut call_args = Vec::with_capacity(argc + 1);
@@ -5149,6 +5153,528 @@ pub(crate) fn metaclass_class_repr(class: i64) -> Option<i64> {
     ))
 }
 
+const PLAIN_CLASS_SLOTS: usize = 1024;
+const NAME_PLAN_SLOTS: usize = 1024;
+const INSTANCE_ATTR_SLOTS: usize = 2048;
+
+#[derive(Clone, Copy)]
+enum GetPlan {
+    Missing,
+    DataDescriptor(value::ClassEntry),
+    NonData(value::ClassEntry),
+}
+
+#[derive(Clone, Copy)]
+enum SetPlan {
+    DataDescriptor,
+    Slow,
+    Write,
+    Denied,
+    ReadOnly,
+}
+
+struct PlainClassSlot {
+    epoch: u64,
+    class: i64,
+    plain: bool,
+}
+
+struct GetPlanSlot {
+    epoch: u64,
+    class: i64,
+    name: Box<str>,
+    plan: GetPlan,
+}
+
+struct SetPlanSlot {
+    epoch: u64,
+    class: i64,
+    name: Box<str>,
+    plan: SetPlan,
+}
+
+struct InstanceAttrSlot {
+    epoch: u64,
+    instance: i64,
+    generation: u64,
+    name: Box<str>,
+    present: bool,
+    has_value: bool,
+    value: i64,
+}
+
+thread_local! {
+    static PLAIN_CLASSES: RefCell<Vec<PlainClassSlot>> = const { RefCell::new(Vec::new()) };
+    static GET_PLANS: RefCell<Vec<GetPlanSlot>> = const { RefCell::new(Vec::new()) };
+    static SET_PLANS: RefCell<Vec<SetPlanSlot>> = const { RefCell::new(Vec::new()) };
+    static INSTANCE_ATTRS: RefCell<Vec<InstanceAttrSlot>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Direct-mapped inline-cache index from raw name-pointer bits and an integer
+/// key. No string hashing: stored names are validated by content on hit.
+#[inline]
+fn inline_slot_index(ptr_bits: usize, key: u64, slots: usize) -> usize {
+    let mut hash = (ptr_bits as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ key.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
+    hash ^= hash >> 32;
+    (hash as usize) & (slots - 1)
+}
+
+/// Whether `class` is a plain user class: it exists, is not a cached native
+/// type class, has no native builtin ancestor other than `object`, defines no
+/// attribute-protocol hooks, and is not a `threading.local`.
+fn plain_class(class: i64) -> bool {
+    let epoch = value::class_epoch();
+    let index = inline_slot_index(0, class as u64, PLAIN_CLASS_SLOTS);
+    let hit = PLAIN_CLASSES.with(|cache| {
+        let cache = cache.borrow();
+        let slot = cache.get(index)?;
+        (slot.epoch == epoch && slot.class == class).then_some(slot.plain)
+    });
+    if let Some(plain) = hit {
+        return plain;
+    }
+    let plain = plain_class_uncached(class);
+    if value::class_epoch() == epoch {
+        PLAIN_CLASSES.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.is_empty() {
+                cache.extend((0..PLAIN_CLASS_SLOTS).map(|_| PlainClassSlot {
+                    epoch: 0,
+                    class: 0,
+                    plain: false,
+                }));
+            }
+            let slot = &mut cache[index];
+            slot.epoch = epoch;
+            slot.class = class;
+            slot.plain = plain;
+        });
+    }
+    plain
+}
+
+fn plain_class_uncached(class: i64) -> bool {
+    if value::as_class(class).is_none() {
+        return false;
+    }
+    if value::is_cached_type_class(class) || value::builtin_type_class(class).is_some() {
+        return false;
+    }
+    if value::class_lookup(class, "__hydro_threading_local__").is_some() {
+        return false;
+    }
+    for &ancestor in value::class_mro(class).iter() {
+        if value::is_object_class(ancestor) {
+            continue;
+        }
+        if value::is_cached_type_class(ancestor) || value::builtin_type_class(ancestor).is_some() {
+            return false;
+        }
+    }
+    !plain_hook_defined(class, "__getattribute__")
+        && !plain_hook_defined(class, "__getattr__")
+        && !plain_hook_defined(class, "__setattr__")
+        && !plain_hook_defined(class, "__delattr__")
+}
+
+/// Side-effect-free counterpart of [`instance_attribute_hook`] for plain
+/// classes: walks the explicit linearization without falling back to
+/// `object`'s cached protocol slots, so probing hooks never materialises
+/// `object`. The first ancestor that owns `name` decides.
+fn plain_hook_defined(class: i64, name: &str) -> bool {
+    for &ancestor in value::class_mro(class).iter() {
+        if value::is_object_class(ancestor) {
+            continue;
+        }
+        match value::class_own_lookup(ancestor, name) {
+            Some(value::ClassEntry::Method(
+                MethodKind::Normal | MethodKind::Classmethod | MethodKind::Staticmethod,
+                _,
+            )) => return true,
+            Some(value::ClassEntry::Attr(item)) => {
+                return value::as_function(item).is_some()
+                    || value::as_ext_function(item).is_some();
+            }
+            Some(_) => return false,
+            None => {}
+        }
+    }
+    false
+}
+
+/// The class of a real instance with no scalar/container payload when it is a
+/// plain class; `None` keeps receivers with special native branches on the
+/// slow path.
+fn plain_instance_class_of(obj: i64) -> Option<i64> {
+    let state = value::as_instance(obj)?;
+    let class = state.class;
+    if !plain_class(class) {
+        return None;
+    }
+    if value::scalar_payload(obj).is_some() || value::container_payload(obj).is_some() {
+        return None;
+    }
+    // Instances of native-class subclasses carry a reserved payload or class
+    // marker that getattr/call/instance_method dispatch before the generic
+    // instance branch; keep them off the plain-instance fast paths.
+    if value::as_path(obj).is_some()
+        || value::as_super(obj).is_some()
+        || value::as_descriptor(obj).is_some()
+        || crate::modules::asyncio::is_task_group(obj)
+    {
+        return None;
+    }
+    Some(class)
+}
+
+/// Cached get plan for `(class, epoch, attr)`. The name bytes are validated even
+/// though the index comes from the raw pointer, so pointer reuse cannot alias.
+fn get_plan(class: i64, attr: &str, raw_name_ptr: usize) -> GetPlan {
+    let epoch = value::class_epoch();
+    let index = inline_slot_index(raw_name_ptr, class as u64, NAME_PLAN_SLOTS);
+    let hit = GET_PLANS.with(|cache| {
+        let cache = cache.borrow();
+        let slot = cache.get(index)?;
+        (slot.epoch == epoch && slot.class == class && &*slot.name == attr).then_some(slot.plan)
+    });
+    if let Some(plan) = hit {
+        return plan;
+    }
+    let plan = match value::class_lookup(class, attr) {
+        None => GetPlan::Missing,
+        Some(entry) if is_data_descriptor(&entry) => GetPlan::DataDescriptor(entry),
+        Some(entry) => GetPlan::NonData(entry),
+    };
+    if value::class_epoch() == epoch {
+        GET_PLANS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.is_empty() {
+                cache.extend((0..NAME_PLAN_SLOTS).map(|_| GetPlanSlot {
+                    epoch: 0,
+                    class: 0,
+                    name: Box::from(""),
+                    plan: GetPlan::Missing,
+                }));
+            }
+            let slot = &mut cache[index];
+            slot.epoch = epoch;
+            slot.class = class;
+            if &*slot.name != attr {
+                slot.name = Box::from(attr);
+            }
+            slot.plan = plan;
+        });
+    }
+    plan
+}
+
+fn class_entry_for_plain(class: i64, attr: &str, raw_name_ptr: usize) -> Option<value::ClassEntry> {
+    match get_plan(class, attr, raw_name_ptr) {
+        GetPlan::Missing => None,
+        GetPlan::DataDescriptor(entry) | GetPlan::NonData(entry) => Some(entry),
+    }
+}
+
+fn compute_set_plan(class: i64, attr: &str) -> SetPlan {
+    if value::as_class(class).is_none() {
+        return SetPlan::Slow;
+    }
+    if value::class_lookup(class, attr)
+        .filter(is_data_descriptor)
+        .is_some()
+    {
+        return SetPlan::DataDescriptor;
+    }
+    if !class_allows_instance_attr(class, attr) {
+        return SetPlan::Denied;
+    }
+    if !class_has_instance_dict(class) && !class_defines_slot(class, attr) {
+        if class_defines_attribute(class, attr) {
+            return SetPlan::ReadOnly;
+        }
+        return SetPlan::Denied;
+    }
+    SetPlan::Write
+}
+
+/// Cached set plan for `(class, epoch, attr)`.
+fn set_plan(class: i64, attr: &str, raw_name_ptr: usize) -> SetPlan {
+    let epoch = value::class_epoch();
+    let index = inline_slot_index(raw_name_ptr, class as u64, NAME_PLAN_SLOTS);
+    let hit = SET_PLANS.with(|cache| {
+        let cache = cache.borrow();
+        let slot = cache.get(index)?;
+        (slot.epoch == epoch && slot.class == class && &*slot.name == attr).then_some(slot.plan)
+    });
+    if let Some(plan) = hit {
+        return plan;
+    }
+    let plan = compute_set_plan(class, attr);
+    if value::class_epoch() == epoch {
+        SET_PLANS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.is_empty() {
+                cache.extend((0..NAME_PLAN_SLOTS).map(|_| SetPlanSlot {
+                    epoch: 0,
+                    class: 0,
+                    name: Box::from(""),
+                    plan: SetPlan::Slow,
+                }));
+            }
+            let slot = &mut cache[index];
+            slot.epoch = epoch;
+            slot.class = class;
+            if &*slot.name != attr {
+                slot.name = Box::from(attr);
+            }
+            slot.plan = plan;
+        });
+    }
+    plan
+}
+
+fn instance_attr_cache_store(
+    obj: i64,
+    attr: &str,
+    raw_name_ptr: usize,
+    epoch: u64,
+    generation: u64,
+    result: Option<i64>,
+) {
+    let index = inline_slot_index(raw_name_ptr, obj as u64, INSTANCE_ATTR_SLOTS);
+    INSTANCE_ATTRS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_empty() {
+            cache.extend((0..INSTANCE_ATTR_SLOTS).map(|_| InstanceAttrSlot {
+                epoch: 0,
+                instance: 0,
+                generation: 0,
+                name: Box::from(""),
+                present: false,
+                has_value: false,
+                value: NONE,
+            }));
+        }
+        let slot = &mut cache[index];
+        slot.epoch = epoch;
+        slot.instance = obj;
+        slot.generation = generation;
+        if &*slot.name != attr {
+            slot.name = Box::from(attr);
+        }
+        slot.present = true;
+        match result {
+            Some(result) => {
+                slot.has_value = true;
+                slot.value = result;
+            }
+            None => {
+                slot.has_value = false;
+                slot.value = NONE;
+            }
+        }
+    });
+}
+
+/// Fast instance attribute lookup keyed by `(epoch, instance, generation,
+/// name)`; the instance keeps its attribute edge alive while the generation
+/// is unchanged and a collection bumps the class epoch.
+fn instance_attr_fast(obj: i64, attr: &str, raw_name_ptr: usize) -> Option<i64> {
+    let Some(attrs) = value::instance_attributes(obj) else {
+        return value::instance_attr(obj, attr);
+    };
+    if attrs.live_dict().is_some() {
+        return value::instance_attr(obj, attr);
+    }
+    let epoch = value::class_epoch();
+    let generation = attrs.generation();
+    let index = inline_slot_index(raw_name_ptr, obj as u64, INSTANCE_ATTR_SLOTS);
+    let hit = INSTANCE_ATTRS.with(|cache| {
+        let cache = cache.borrow();
+        let slot = cache.get(index)?;
+        if slot.present
+            && slot.epoch == epoch
+            && slot.instance == obj
+            && slot.generation == generation
+            && &*slot.name == attr
+        {
+            Some(if slot.has_value {
+                Some(slot.value)
+            } else {
+                None
+            })
+        } else {
+            None
+        }
+    });
+    if let Some(found) = hit {
+        return found;
+    }
+    let result = value::instance_attr(obj, attr);
+    if value::class_epoch() == epoch
+        && attrs.generation() == generation
+        && attrs.live_dict().is_none()
+    {
+        instance_attr_cache_store(obj, attr, raw_name_ptr, epoch, generation, result);
+    }
+    result
+}
+
+fn instance_attr_for_instance(
+    obj: i64,
+    class: i64,
+    attr: &str,
+    raw_name_ptr: usize,
+) -> Option<i64> {
+    let plain = plain_instance_class_of(obj) == Some(class);
+    if plain {
+        instance_attr_fast(obj, attr, raw_name_ptr)
+    } else {
+        value::instance_attr(obj, attr)
+    }
+}
+
+/// Materialises the cached native `object` class once per heap generation on
+/// the fast getattr/setattr paths, preserving the baseline lazy side effect
+/// that the old hook probe performed. Method dispatch and attribute-table
+/// access stay side-effect free.
+fn seed_object_class_for_generation() {
+    thread_local! {
+        static SEEDED: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+    }
+    let generation = crate::heap::generation();
+    let seeded = SEEDED.with(|cell| cell.get() == generation);
+    if !seeded {
+        let _ = value::object_class();
+        SEEDED.with(|cell| cell.set(crate::heap::generation()));
+    }
+}
+
+fn plain_instance_getattr(obj: i64, attr: &str, raw_name_ptr: usize) -> Option<i64> {
+    if matches!(attr, "__class__" | "__dict__" | "__flags__") {
+        return None;
+    }
+    let class = plain_instance_class_of(obj)?;
+    seed_object_class_for_generation();
+    let plan = get_plan(class, attr, raw_name_ptr);
+    if let GetPlan::DataDescriptor(entry) = plan {
+        if let Some(result) = data_descriptor_get(obj, class, &entry) {
+            return Some(result);
+        }
+    }
+    if let Some(attribute) = instance_attr_fast(obj, attr, raw_name_ptr) {
+        return Some(attribute);
+    }
+    match plan {
+        GetPlan::Missing => {
+            if attr == "__doc__" {
+                return Some(getattr_named(class, "__doc__"));
+            }
+            if attr == "cell_contents" {
+                return None;
+            }
+            Some(attribute_error(obj, attr))
+        }
+        GetPlan::DataDescriptor(entry) | GetPlan::NonData(entry) => Some(match entry {
+            value::ClassEntry::Attr(item) => {
+                if is_descriptor_function(item) {
+                    value::bound_method_snapshot(obj, attr.to_string(), item)
+                } else if let Some(result) = descriptor_get(item, obj, class) {
+                    result
+                } else {
+                    item
+                }
+            }
+            value::ClassEntry::Method(MethodKind::Property, function) => {
+                let args = [obj];
+                builtins::call(function, 1, args.as_ptr())
+            }
+            value::ClassEntry::Method(MethodKind::Normal, function) => {
+                value::bound_method_snapshot(obj, attr.to_string(), function)
+            }
+            value::ClassEntry::Method(_, _) => value::bound_method_new(obj, attr.to_string()),
+        }),
+    }
+}
+
+fn plain_instance_setattr(
+    obj: i64,
+    attr: &str,
+    raw_name_ptr: usize,
+    new_value: i64,
+) -> Option<i64> {
+    if matches!(attr, "__class__" | "__dict__") {
+        return None;
+    }
+    let class = plain_instance_class_of(obj)?;
+    seed_object_class_for_generation();
+    match set_plan(class, attr, raw_name_ptr) {
+        SetPlan::DataDescriptor | SetPlan::Slow => None,
+        SetPlan::Denied => Some(instance_setattr_missing(obj, class, attr)),
+        SetPlan::ReadOnly => Some(instance_read_only_attribute(obj, attr)),
+        SetPlan::Write => {
+            value::instance_setattr_str(obj, attr, new_value);
+            Some(NONE)
+        }
+    }
+}
+
+fn plain_instance_method_call(
+    obj: i64,
+    name: *const u8,
+    name_len: usize,
+    argc: usize,
+    argv: *const i64,
+) -> Option<i64> {
+    let attr = decode_name_borrowed(name, name_len)?;
+    if attr == "throw" {
+        return None;
+    }
+    let class = plain_instance_class_of(obj)?;
+    let raw_name_ptr = name as usize;
+    let entry = class_entry_for_plain(class, attr, raw_name_ptr)?;
+    let (kind, function) = match entry {
+        value::ClassEntry::Method(MethodKind::Property, _) => return None,
+        value::ClassEntry::Method(kind, function) => (kind, function),
+        value::ClassEntry::Attr(_) => return None,
+    };
+    if value::function_signature(function).is_empty()
+        || value::function_full_entry(function) == 0
+        || !generated_wrapper_positional(function)
+    {
+        return None;
+    }
+    if argc > 0 && (argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>()) {
+        return Some(type_error(format!(
+            "{}.{}() received {} argument(s) without an argument buffer",
+            value::type_name_of(obj),
+            attr,
+            argc
+        )));
+    }
+    if let Some(attribute) = instance_attr_fast(obj, attr, raw_name_ptr) {
+        return Some(builtins::call(attribute, argc, argv));
+    }
+    let defining = value::function_defining_class(function, class, attr);
+    let _defining_guard = defining.map(DefiningClassGuard::enter);
+    let bound = match kind {
+        MethodKind::Normal | MethodKind::Property => Some(obj),
+        MethodKind::Classmethod => Some(class),
+        MethodKind::Staticmethod => None,
+    };
+    let args = if argc == 0 {
+        &[][..]
+    } else {
+        // SAFETY: `argc`/`argv` validated above and the ABI guarantees the
+        // buffer holds `argc` readable values.
+        unsafe { std::slice::from_raw_parts(argv, argc) }
+    };
+    Some(call_bound_generated(function, bound, args))
+}
+
 /// Dispatches `obj.<name>` for data attributes of native objects, class
 /// instances, class objects and built-in exception objects.
 ///
@@ -5168,23 +5694,50 @@ pub(crate) fn metaclass_class_repr(class: i64) -> Option<i64> {
 /// find falls back to a class-defined `__getattr__`. `object`'s own slots are
 /// the default implementations, so they never re-enter the hooks.
 /// Whether `obj.<name>` resolves to a method of a plain native builtin value
-/// (so the lookup cannot run user code and evaluating arguments after it is
-/// observably identical to evaluating them before the method call).
+/// or a plain class instance whose class entry is a generated method with no
+/// user code ahead of the call, so evaluating arguments after the lookup is
+/// observably identical to evaluating them before the method call.
 pub(crate) fn plain_method_receiver(obj: i64, name: &str) -> bool {
-    if !value::is_plain_builtin(obj) {
+    if value::is_plain_builtin(obj) {
+        let receiver_type = value::type_name(obj);
+        return builtin_type_method_names(receiver_type)
+            .is_some_and(|methods| methods.contains(&name));
+    }
+    // `__class__`, `__dict__` and `__flags__` have special attribute semantics
+    // in getattr that a direct method dispatch must preserve.
+    if name.is_empty() || matches!(name, "__class__" | "__dict__" | "__flags__") {
         return false;
     }
-    let receiver_type = value::type_name(obj);
-    builtin_type_method_names(receiver_type).is_some_and(|methods| methods.contains(&name))
+    let Some(class) = plain_instance_class_of(obj) else {
+        return false;
+    };
+    let Some(entry) = class_entry_for_plain(class, name, name.as_ptr() as usize) else {
+        return false;
+    };
+    matches!(
+        entry,
+        value::ClassEntry::Method(kind, function)
+            if kind != MethodKind::Property
+                && !value::function_signature(function).is_empty()
+                && value::function_full_entry(function) != 0
+                && generated_wrapper_positional(function)
+    )
 }
 
 pub(crate) fn getattr(obj: i64, name: *const u8, name_len: usize) -> i64 {
-    let Some(attr) = decode_name(name, name_len) else {
+    let Some(attr) = decode_name_borrowed(name, name_len) else {
         return attribute_error(obj, "");
     };
+    if let Some(result) = plain_instance_getattr(obj, attr, name as usize) {
+        return result;
+    }
+    getattr_slow(obj, attr)
+}
+
+fn getattr_slow(obj: i64, attr: &str) -> i64 {
     if let Some(class) = value::instance_class_value(obj) {
         if let Some(entry) = instance_attribute_hook(class, "__getattribute__") {
-            let name_value = value::str_alloc(attr);
+            let name_value = value::str_alloc(attr.to_string());
             let roots = crate::heap::root_values(&[name_value]);
             let result =
                 call_bound_entry(obj, class, entry, "__getattribute__", &[name_value], &[]);
@@ -5198,12 +5751,12 @@ pub(crate) fn getattr(obj: i64, name: *const u8, name_len: usize) -> i64 {
     // `__getattr__` fallback below.
     if let Some(class) = value::instance_class_value(obj) {
         if value::class_lookup(class, "__hydro_threading_local__").is_some() {
-            if let Some(item) = crate::modules::threading::local_thread_attribute(obj, &attr) {
+            if let Some(item) = crate::modules::threading::local_thread_attribute(obj, attr) {
                 return item;
             }
         }
     }
-    let result = getattr_named(obj, &attr);
+    let result = getattr_named(obj, attr);
     if !exc::pending() || exc::pending_tag() != ATTRIBUTE_ERROR as i64 {
         return result;
     }
@@ -5214,7 +5767,7 @@ pub(crate) fn getattr(obj: i64, name: *const u8, name_len: usize) -> i64 {
         return result;
     };
     exc::clear();
-    let name_value = value::str_alloc(attr);
+    let name_value = value::str_alloc(attr.to_string());
     let roots = crate::heap::root_values(&[name_value]);
     let result = call_bound_entry(obj, class, entry, "__getattr__", &[name_value], &[]);
     crate::heap::release_roots(roots);
@@ -8208,12 +8761,19 @@ fn fiber_rename(obj: i64, attr: &str, text: &str) -> i64 {
 /// `object.__setattr__(...)` slot is the default assignment below, so it
 /// bypasses the override exactly like CPython.
 pub(crate) fn setattr(obj: i64, name: *const u8, name_len: usize, new_value: i64) -> i64 {
-    let Some(attr) = decode_name(name, name_len) else {
+    let Some(attr) = decode_name_borrowed(name, name_len) else {
         return attribute_error(obj, "");
     };
+    if let Some(result) = plain_instance_setattr(obj, attr, name as usize, new_value) {
+        return result;
+    }
+    setattr_slow(obj, attr, new_value)
+}
+
+fn setattr_slow(obj: i64, attr: &str, new_value: i64) -> i64 {
     if let Some(class) = value::instance_class_value(obj) {
         if let Some(entry) = instance_attribute_hook(class, "__setattr__") {
-            let name_value = value::str_alloc(attr);
+            let name_value = value::str_alloc(attr.to_string());
             let roots = crate::heap::root_values(&[name_value, new_value]);
             let result = call_bound_entry(
                 obj,
@@ -8227,7 +8787,7 @@ pub(crate) fn setattr(obj: i64, name: *const u8, name_len: usize, new_value: i64
             return result;
         }
     }
-    setattr_named(obj, &attr, new_value)
+    setattr_named(obj, attr, new_value)
 }
 
 /// The default `obj.name = value` assignment (see [`setattr`]).
@@ -9442,15 +10002,22 @@ fn process_attr(obj: i64, attr: &str) -> i64 {
     }
 }
 
-/// Decodes the method name. `None` covers `NULL`, empty and non-UTF-8 names,
-/// all of which surface as an `AttributeError` on the receiver.
-fn decode_name(ptr: *const u8, len: usize) -> Option<String> {
+/// Borrowed method-name decoder with the same `NULL`, empty, length and UTF-8
+/// rejection as [`decode_name`]. Callers must not keep the returned
+/// string past the lifetime of the input buffer.
+fn decode_name_borrowed<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
     if ptr.is_null() || len == 0 || len > isize::MAX as usize {
         return None;
     }
     // SAFETY: ABI contract: `ptr..ptr+len` is readable; length checked above.
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    std::str::from_utf8(bytes).ok().map(str::to_owned)
+    std::str::from_utf8(bytes).ok()
+}
+
+/// Decodes the method name. `None` covers `NULL`, empty and non-UTF-8 names,
+/// all of which surface as an `AttributeError` on the receiver.
+fn decode_name(ptr: *const u8, len: usize) -> Option<String> {
+    decode_name_borrowed(ptr, len).map(str::to_owned)
 }
 
 /// Copies the argument vector, rejecting `argc > 0` with a `NULL` buffer

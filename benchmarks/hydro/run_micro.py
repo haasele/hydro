@@ -43,6 +43,8 @@ WORKLOADS = [
     ("map_lambda", "map_lambda.py", 5),
     ("filter_lambda", "filter_lambda.py", 5),
     ("lambda_call", "lambda_call.py", 5),
+    ("attr_construct", "attr_construct.py", 5),
+    ("attr_method", "attr_method.py", 5),
     ("reduce_add", "reduce_add.py", 5),
     ("math_loop", "math_loop.py", 5),
     ("json_dumps", "json_dumps.py", 5),
