@@ -948,19 +948,11 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
+    /// The index `MEMOIZE` assigns: the number of memoized objects, exactly
+    /// like CPython's `len(memo)`. (Scanning the keys for their maximum made
+    /// every memoization linear and `loads` quadratic.)
     fn next_memo_index(&self) -> i64 {
-        let Some(entries) = value::as_dict(self.memo) else {
-            return 0;
-        };
-        let maximum = entries
-            .iter()
-            .filter_map(|(key, _)| value::as_integer(*key))
-            .max();
-        match maximum {
-            Some(maximum) if maximum >= 0 => maximum.saturating_add(1),
-            Some(_) => 0,
-            None => 0,
-        }
+        value::as_dict(self.memo).map_or(0, |entries| entries.len() as i64)
     }
 
     fn ensure_copyreg(&mut self) -> Result<i64, ()> {
