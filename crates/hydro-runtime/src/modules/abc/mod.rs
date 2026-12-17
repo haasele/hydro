@@ -453,12 +453,28 @@ fn registered_under_uncached(abc: i64, ancestor: i64) -> bool {
 }
 
 /// The live edge list, if any registration happened.
-fn virtual_edges() -> Option<&'static [i64]> {
-    value::as_list(globals::registry_get(VIRTUAL_KEY)?)
+///
+/// A snapshot taken under the list's lock: other threads register edges (and
+/// each thread builds its own cached classes that register themselves), so a
+/// borrowed view into the backing vector would read freed memory after a push
+/// reallocates it.
+fn virtual_edges() -> Option<Vec<i64>> {
+    let list = globals::registry_get(VIRTUAL_KEY)?;
+    value::list_items_mut(list).map(|items| items.clone())
 }
 
-fn abstract_markers() -> Option<&'static [i64]> {
-    value::as_list(globals::registry_get(ABSTRACT_KEY)?)
+/// Whether `v` is recorded as an abstract marker (read under the list lock).
+fn abstract_marker_contains(v: i64) -> bool {
+    globals::registry_get(ABSTRACT_KEY)
+        .and_then(value::list_items_mut)
+        .is_some_and(|markers| markers.contains(&v))
+}
+
+/// Whether no abstract marker is recorded.
+fn abstract_markers_empty() -> bool {
+    globals::registry_get(ABSTRACT_KEY)
+        .and_then(value::list_items_mut)
+        .is_none_or(|markers| markers.is_empty())
 }
 
 fn bump_token() {
@@ -834,7 +850,7 @@ pub(crate) fn mark_abstract(function: i64) {
 }
 
 fn is_abstract(v: i64) -> bool {
-    abstract_markers().is_some_and(|markers| markers.contains(&v))
+    abstract_marker_contains(v)
 }
 
 fn add_abstract(function: i64) {
@@ -1016,7 +1032,7 @@ pub(crate) fn check_instantiable(class: i64) -> Option<i64> {
     // deleted, so no class can report an effective abstract name. This keeps
     // the check off the hot construction path for programs that never use
     // `abc`.
-    if abstract_markers().is_none_or(|markers| markers.is_empty())
+    if abstract_markers_empty()
         && deleted_markers().is_none_or(|markers| markers.is_empty())
     {
         return None;
