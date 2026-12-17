@@ -970,6 +970,116 @@ fn intern_returns_one_object_per_text() {
         assert_eq!(message(), "module 'helper' has no attribute 'missing'");
     }
 
+    #[test]
+    fn sys_modules_syncs_new_user_modules_incrementally() {
+        let _heap_guard = crate::heap::heap_reset_test_guard();
+        globals::reset();
+        exc::init();
+        let first = get("sys", "modules");
+        assert_eq!(first, get("sys", "modules"), "reads must share identity");
+
+        // Store globals for two new user modules, interleaved out of
+        // alphabetical order, plus a second binding for an existing module.
+        globals::set("zeta.mod", "answer", int(1));
+        globals::set("helper", "answer", int(2));
+        globals::set("eta.mod", "answer", int(3));
+        globals::set("helper", "extra", int(4));
+
+        let modules = get("sys", "modules");
+        assert_eq!(modules, first, "sync must keep the dict identity");
+        let keys: Vec<String> = value::as_dict(modules)
+            .expect("dict")
+            .iter()
+            .filter_map(|(key, _)| value::as_str(*key).map(str::to_string))
+            .collect();
+        for (name, field, expected) in [
+            ("eta.mod", "answer", 3),
+            ("helper", "answer", 2),
+            ("helper", "extra", 4),
+            ("zeta.mod", "answer", 1),
+        ] {
+            let module = registry_value(modules, name).expect("module present");
+            assert_eq!(
+                value::as_module(module).map(|module| module.name()),
+                Some(name),
+                "module value carries its name"
+            );
+            assert_eq!(get(name, field), int(expected));
+            assert_eq!(
+                keys.iter().filter(|key| *key == name).count(),
+                1,
+                "{name} must appear exactly once in sys.modules"
+            );
+        }
+        let helper = registry_value(modules, "helper").expect("helper");
+        let zeta = registry_value(modules, "zeta.mod").expect("zeta.mod");
+        let eta = registry_value(modules, "eta.mod").expect("eta.mod");
+
+        // A later module is discovered by the next sync; earlier values keep
+        // their identity.
+        globals::set("theta.mod", "answer", int(5));
+        let modules = get("sys", "modules");
+        assert_eq!(modules, first);
+        assert_eq!(registry_value(modules, "helper"), Some(helper));
+        assert_eq!(registry_value(modules, "zeta.mod"), Some(zeta));
+        assert_eq!(registry_value(modules, "eta.mod"), Some(eta));
+        assert_eq!(
+            value::as_module(registry_value(modules, "theta.mod").expect("theta.mod"))
+                .map(|module| module.name()),
+            Some("theta.mod")
+        );
+
+        // Reset rewinds the user-module list: stale entries disappear and the
+        // cursor clamps so the first read after reset still works.
+        globals::reset();
+        let fresh = get("sys", "modules");
+        assert_ne!(fresh, first, "reset drops the cached dict");
+        assert!(registry_value(fresh, "helper").is_none());
+        assert!(registry_value(fresh, "zeta.mod").is_none());
+        assert!(registry_value(fresh, "theta.mod").is_none());
+        globals::set("afterreset.mod", "answer", int(6));
+        let modules = get("sys", "modules");
+        assert_eq!(modules, fresh);
+        assert!(registry_value(modules, "afterreset.mod").is_some());
+        assert!(registry_value(modules, "helper").is_none());
+    }
+
+    #[test]
+    fn removed_module_stays_out_of_sys_modules_during_sync() {
+        let _heap_guard = crate::heap::heap_reset_test_guard();
+        globals::reset();
+        exc::init();
+        globals::set("a_removed.mod", "answer", int(1));
+        let modules = get("sys", "modules");
+        let doomed = registry_value(modules, "a_removed.mod").expect("module registered");
+        assert_eq!(
+            value::as_module(doomed).map(|module| module.name()),
+            Some("a_removed.mod")
+        );
+
+        crate::modules::remove_module("a_removed.mod");
+        let modules = get("sys", "modules");
+        assert!(registry_value(modules, "a_removed.mod").is_none());
+
+        // Syncing another module later must not resurrect the removed entry
+        // from the append-only user-module list.
+        globals::set("z_fresh.mod", "answer", int(2));
+        let modules = get("sys", "modules");
+        assert!(
+            registry_value(modules, "a_removed.mod").is_none(),
+            "remove_module must persist across incremental syncs"
+        );
+        assert!(registry_value(modules, "z_fresh.mod").is_some());
+
+        // publish_module re-inserts it explicitly.
+        let replacement = value::module_value("a_removed.mod".to_string());
+        let roots = crate::heap::root_values(&[replacement]);
+        crate::modules::publish_module("a_removed.mod", replacement);
+        crate::heap::release_roots(roots);
+        let modules = get("sys", "modules");
+        assert_eq!(registry_value(modules, "a_removed.mod"), Some(replacement));
+    }
+
     extern "C" fn pep562_getattr(argv: *const i64) -> i64 {
         // SAFETY: a one-argument wrapper receives a one-element buffer.
         let name = unsafe { *argv };

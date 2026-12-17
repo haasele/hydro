@@ -19,8 +19,8 @@
 //! same map (see [`MODULE_ATTR_MODULE`]); [`reset`] clears it with the rest of
 //! a program run.
 
-use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::exc::{self, NAME_ERROR};
@@ -91,16 +91,42 @@ static ORDER: LazyLock<RwLock<HashMap<String, Vec<String>>>> =
 /// store lookup.
 static HAS_ATTRIBUTE_OVERRIDES: AtomicBool = AtomicBool::new(false);
 
-/// Bumped whenever a user (non reserved) module global is stored.
-///
-/// The module registry discovers user modules by scanning this store, which is
-/// far too expensive to repeat on every name resolution. Consumers cache the
-/// version they last synced and skip the scan while it is unchanged.
-static USER_MODULE_VERSION: AtomicU64 = AtomicU64::new(0);
+/// User modules seen since the last [`reset`], in first-binding order, and the
+/// set of their names for O(1) duplicate checks.
+#[derive(Default)]
+struct UserModuleNames {
+    names: Vec<String>,
+    seen: HashSet<String, std::hash::BuildHasherDefault<crate::value::NameHasher>>,
+}
 
-/// Returns the current user-module generation (see [`USER_MODULE_VERSION`]).
-pub(crate) fn user_module_version() -> u64 {
-    USER_MODULE_VERSION.load(Ordering::Acquire)
+/// Recorded user-module names.
+///
+/// The module registry discovers user modules without scanning the global
+/// store: every module name is recorded once on its first binding and stays
+/// recorded (append-only) until [`reset`]. Names are ordered by first binding
+/// here and sorted by the query functions. `set` records a module only after
+/// releasing GLOBALS, so this lock never nests inside it.
+static USER_MODULES: LazyLock<RwLock<UserModuleNames>> =
+    LazyLock::new(|| RwLock::new(UserModuleNames::default()));
+
+/// Number of distinct user-module names recorded in [`USER_MODULES`].
+static USER_MODULE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of distinct user module names recorded since the last [`reset`].
+pub(crate) fn user_module_count() -> usize {
+    USER_MODULE_COUNT.load(Ordering::Acquire)
+}
+
+/// User-module names appended at indices `start..count`, sorted
+/// lexicographically; empty when `start` is past the recorded names.
+pub(crate) fn module_names_since(start: usize) -> Vec<String> {
+    let user_modules = read_user_modules();
+    if start >= user_modules.names.len() {
+        return Vec::new();
+    }
+    let mut names = user_modules.names[start..].to_vec();
+    names.sort();
+    names
 }
 
 /// Reads the store. Poisoning is ignored: the map stays a valid set of tagged
@@ -128,6 +154,26 @@ fn write_order() -> RwLockWriteGuard<'static, HashMap<String, Vec<String>>> {
     ORDER
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn read_user_modules() -> RwLockReadGuard<'static, UserModuleNames> {
+    USER_MODULES
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Records `module` once as a user module; its name persists until [`reset`].
+fn record_user_module(module: &str) {
+    if read_user_modules().seen.contains(module) {
+        return;
+    }
+    let mut user_modules = USER_MODULES
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if user_modules.seen.insert(module.to_string()) {
+        user_modules.names.push(module.to_string());
+        USER_MODULE_COUNT.store(user_modules.names.len(), Ordering::Release);
+    }
 }
 
 /// Pseudo-module that owns runtime cache entries kept in the globals store.
@@ -164,23 +210,24 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
     heap::add_global_root(value);
     let store_key = key(module, name);
     // Replacing a binding keeps its module-dict position; a first insertion
-    // appends to the module's order.
+    // appends to the module's order (for user modules).
     let is_new = {
         let mut globals = write_globals();
         let is_new = !globals.contains_key(&store_key);
         globals.insert(store_key, value);
         is_new
     };
-    if is_new {
+    // Reserved pseudo-modules carry runtime caches, not user modules, so they
+    // are neither ordered nor recorded as user modules.
+    let is_user_module = !module.is_empty() && !module.starts_with('\0');
+    if is_new && is_user_module {
         write_order()
             .entry(module.to_string())
             .or_default()
             .push(name.to_string());
     }
-    // Reserved pseudo-modules carry runtime caches, not user modules, so they
-    // must not invalidate the module-registry scan.
-    if !module.is_empty() && !module.starts_with('\0') {
-        USER_MODULE_VERSION.fetch_add(1, Ordering::Release);
+    if is_user_module {
+        record_user_module(module);
     }
     if name == "_\0hydro.unbound" {
         let sentinel_key = format!("unbound.sentinel:{value:x}");
@@ -270,7 +317,14 @@ pub(crate) fn reset() {
     write_globals().clear();
     write_order().clear();
     HAS_ATTRIBUTE_OVERRIDES.store(false, Ordering::Release);
-    USER_MODULE_VERSION.fetch_add(1, Ordering::Release);
+    {
+        let mut user_modules = USER_MODULES
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        user_modules.names.clear();
+        user_modules.seen.clear();
+    }
+    USER_MODULE_COUNT.store(0, Ordering::Release);
     // Function attribute dictionaries are keyed by generated wrapper; the
     // wrappers belong to the program being dropped.
     crate::value::clear_shared_function_attributes();
@@ -282,24 +336,16 @@ pub(crate) fn reset() {
     crate::value::clear_char_cache();
 }
 
-/// Names of the user modules that own at least one stored global, sorted
+/// Names of the user modules recorded since the last [`reset`], sorted
 /// lexicographically.
 ///
-/// This is the discovery source for the runtime module registry: a compiled
-/// user module has no native spec, so its entries in the globals store are the
-/// evidence that it was loaded. The reserved registry pseudo-module is
-/// excluded.
+/// A module is recorded on its first binding and stays recorded when its last
+/// binding is removed; only [`reset`] drops names. This is the discovery
+/// source for the runtime module registry: a compiled user module has no
+/// native spec, so its recorded bindings are the evidence that it was loaded.
+/// The reserved registry pseudo-module is excluded.
 pub(crate) fn module_names() -> Vec<String> {
-    let globals = read_globals();
-    let mut names = BTreeSet::new();
-    for key in globals.keys() {
-        if let Some((module, _)) = key.split_once('\0') {
-            if !module.is_empty() {
-                names.insert(module.to_string());
-            }
-        }
-    }
-    names.into_iter().collect()
+    module_names_since(0)
 }
 
 /// Reads a runtime cache entry owned by [`REGISTRY_MODULE`].
@@ -719,6 +765,52 @@ mod tests {
         reset();
         assert!(!module_names().contains(&"zebra".to_string()));
         assert_eq!(registry_get("sys.modules"), None);
+    }
+
+    #[test]
+    fn user_module_names_are_incremental_and_append_only() {
+        let _guard = test_guard();
+        reset();
+        assert_eq!(user_module_count(), 0);
+        assert!(module_names_since(0).is_empty());
+
+        set("zebra", "value", int(1));
+        assert_eq!(user_module_count(), 1);
+        assert_eq!(module_names_since(0), vec!["zebra".to_string()]);
+
+        set("alpha", "value", int(2));
+        set("alpha", "other", int(3));
+        // Rebinding an existing module does not record a new name.
+        set("alpha", "value", int(4));
+        assert_eq!(user_module_count(), 2);
+        assert_eq!(
+            module_names_since(0),
+            vec!["alpha".to_string(), "zebra".to_string()]
+        );
+        assert_eq!(module_names_since(1), vec!["alpha".to_string()]);
+        assert!(module_names_since(2).is_empty());
+
+        // Reserved pseudo-modules are not user modules and are never recorded.
+        registry_set("cached", int(5));
+        assert_eq!(user_module_count(), 2);
+        let names = module_names();
+        assert_eq!(names, vec!["alpha".to_string(), "zebra".to_string()]);
+        assert_eq!(module_names_since(0), names);
+
+        // Names are append-only: removing a module's last binding keeps its
+        // name until reset.
+        assert!(remove("zebra", "value"));
+        assert_eq!(try_get("zebra", "value"), None);
+        assert_eq!(
+            module_names(),
+            vec!["alpha".to_string(), "zebra".to_string()]
+        );
+        assert_eq!(user_module_count(), 2);
+
+        reset();
+        assert_eq!(user_module_count(), 0);
+        assert!(module_names_since(0).is_empty());
+        assert!(module_names().is_empty());
     }
 
     #[test]

@@ -1442,10 +1442,14 @@ const SYS_PATH_CACHE: &str = "sys.path";
 /// `sys.path_importer_cache`: a real dict, cached for stable identity.
 const SYS_PATH_IMPORTER_CACHE: &str = "sys.path_importer_cache";
 
-/// User-module generation already merged into the cached `sys.modules` dict.
+/// Cursor into the append-only user-module name list already merged into the
+/// cached `sys.modules` dict.
 ///
-/// Starts at `u64::MAX` so the first read always performs the scan.
-static LAST_USER_MODULE_SYNC: AtomicU64 = AtomicU64::new(u64::MAX);
+/// `globals::module_names_since` returns the names appended after this index,
+/// so each sync only visits newly discovered modules instead of rescanning the
+/// whole globals store. `globals::reset` rewinds the list; a cursor larger
+/// than the current count is clamped back to the start.
+static LAST_USER_MODULE_SYNC: AtomicUsize = AtomicUsize::new(0);
 
 /// `sys.modules`: native modules from [`stdlib::MODULES`] plus every compiled
 /// user module discovered in the globals store, in deterministic order.
@@ -1479,29 +1483,25 @@ fn sys_modules() -> i64 {
 
 /// Inserts user modules discovered in the globals store into `modules`.
 ///
-/// Native names win because they were inserted first; `module_names` is
-/// sorted, so new user entries are appended deterministically. Once a module
-/// is registered it stays for the rest of the run (like CPython's
-/// `sys.modules`); only [`globals::reset`] clears the registry.
+/// The globals store records user module names in append-only discovery
+/// order, and [`LAST_USER_MODULE_SYNC`] tracks how many have already been
+/// merged, so each sync only visits modules appended since the previous one
+/// instead of rescanning every global on each lookup. The batch is sorted, so
+/// new user entries are appended deterministically while the cached dict's
+/// identity stays stable (no rebuild). Native names win because they were
+/// inserted first. Once a module is registered it stays for the rest of the
+/// run (like CPython's `sys.modules`); only [`globals::reset`] clears the
+/// registry, and a cursor past the rewound count is clamped back to zero.
 fn sync_user_modules(modules: i64) {
-    // The globals store is scanned for user modules, which is O(globals) and
-    // therefore far too expensive to repeat on every name resolution (a tight
-    // loop resolving `sorted`/`list` would otherwise rescan the whole store on
-    // every iteration). Skip the scan while no user module global was stored.
-    let version = globals::user_module_version();
-    if LAST_USER_MODULE_SYNC.load(Ordering::Acquire) == version {
+    let end = globals::user_module_count();
+    let start = LAST_USER_MODULE_SYNC.load(Ordering::Acquire);
+    if start == end {
         return;
     }
-    let mut known: HashSet<String> = value::as_dict(modules)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|(key, _)| value::as_str(*key).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    for name in globals::module_names() {
-        if !known.insert(name.clone()) {
+    // A reset rewound the append-only list; merge from the beginning again.
+    let start = if start > end { 0 } else { start };
+    for name in globals::module_names_since(start) {
+        if registry_contains(modules, &name) {
             continue;
         }
         let key = value::str_alloc(name.clone());
@@ -1510,7 +1510,7 @@ fn sync_user_modules(modules: i64) {
         container::dict_set(modules, key, module);
         crate::heap::release_roots(roots);
     }
-    LAST_USER_MODULE_SYNC.store(version, Ordering::Release);
+    LAST_USER_MODULE_SYNC.store(end, Ordering::Release);
 }
 
 /// Whether the registry dict already maps `name`, without rebuilding it.
