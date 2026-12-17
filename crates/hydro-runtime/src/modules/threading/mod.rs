@@ -439,11 +439,16 @@ fn thread_start(args: &[i64]) -> i64 {
     let thread = value::thread_new_with_daemon(target, Vec::new(), name, daemon);
     heap::release_roots(target_roots);
     let thread_roots = heap::root_values(std::slice::from_ref(&thread));
+    if let Some(native) = value::as_thread(thread) {
+        // The worker's `current_thread()` resolves the Python-level Thread
+        // instance rather than this internal native object, so attributes
+        // assigned before `start()` (Pool's `_state`) stay visible.
+        native.set_attr("_owner".to_string(), instance);
+    }
+    value::instance_setattr(instance, "_native".to_string(), thread);
     let result = crate::core::methods::call(thread, b"start".as_ptr(), 5, 0, std::ptr::null());
     if exc::pending() {
         value::instance_setattr(instance, "_started".to_string(), value::FALSE);
-    } else {
-        value::instance_setattr(instance, "_native".to_string(), thread);
     }
     heap::release_roots(thread_roots);
     heap::release_roots(roots);
@@ -2042,6 +2047,9 @@ fn threading_constant(name: &str) -> Option<i64> {
 /// as functions, but the module value must expose the cached classes.
 fn threading_getattr(name: &str) -> Option<i64> {
     match name {
+        // Hydro threads expose the runtime ident as `native_id` without a
+        // separate `_set_native_id` bootstrap step.
+        "_HAVE_THREAD_NATIVE_ID" => Some(FALSE),
         // The module value is the class (so `hasattr(threading.Thread,
         // "start")`, `isinstance` and subclassing work); calls still lower to
         // the same module dispatch and construct through it.

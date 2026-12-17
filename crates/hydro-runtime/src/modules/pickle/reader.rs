@@ -497,11 +497,57 @@ fn legacy_mapping(module: &str, name: &str) -> (String, String) {
     pickle_legacy_global_name(module, name)
 }
 
+/// Reports whether a `__main__` function name is known to the process
+/// function cache or registered for spawn, so the pickle reader will be able
+/// to resolve a `STACK_GLOBAL`/`GLOBAL` reference after `loads`.
+pub(super) fn main_function_known(name: &str) -> bool {
+    let leaf = name.rsplit('.').next().unwrap_or(name);
+    let cached = crate::core::globals::function_cache_values()
+        .into_iter()
+        .filter(|value| value::as_function(*value).is_some())
+        .any(|value| {
+            (value::function_qualname(value) == name || value::function_qualname(value) == leaf)
+                && value::function_module(value)
+                    .and_then(value::as_str)
+                    .is_some_and(|module| module == "__main__")
+        });
+    cached || crate::spawn::lookup(leaf).is_some()
+}
+
 fn resolve_global(module: &str, name: &str, proto: i64) -> Result<i64, ()> {
     let marker = crate::heap::root_values(&[]);
     let result = resolve_global_inner(module, name, proto);
     crate::heap::release_roots(marker);
     result
+}
+
+/// Resolves a top-level `__main__` function through the process function
+/// cache when its module binding was only lowered into JIT locals.
+fn resolve_main_function(name: &str) -> Option<i64> {
+    let leaf = name.rsplit('.').next().unwrap_or(name);
+    for value in crate::core::globals::function_cache_values() {
+        if value::as_function(value).is_none() {
+            continue;
+        }
+        if value::function_qualname(value) != name && value::function_qualname(value) != leaf {
+            continue;
+        }
+        let Some(module) = value::function_module(value) else {
+            continue;
+        };
+        if value::as_str(module) == Some("__main__") {
+            return Some(value);
+        }
+    }
+    // A `def` first evaluated after the workers forked is absent from the
+    // inherited function cache, but its wrapper is registered at program start.
+    let (wrapper, arity) = crate::spawn::lookup(leaf)?;
+    let function = value::function_new_with_flags(wrapper, arity, leaf.to_string(), 0);
+    let roots = crate::heap::root_values(std::slice::from_ref(&function));
+    let module = value::str_alloc("__main__".to_string());
+    value::function_set_module(function, module);
+    crate::heap::release_roots(roots);
+    Some(function)
 }
 
 fn resolve_global_inner(module: &str, name: &str, proto: i64) -> Result<i64, ()> {
@@ -529,6 +575,11 @@ fn resolve_global_inner(module: &str, name: &str, proto: i64) -> Result<i64, ()>
                     if let Some(local) = super::resolve_live_frame_name(module, name) {
                         return Ok(local);
                     }
+                    if module == "__main__" {
+                        if let Some(local) = resolve_main_function(name) {
+                            return Ok(local);
+                        }
+                    }
                     crate::exc::raise_with_message(
                         crate::exc::ATTRIBUTE_ERROR,
                         &format!("Can't resolve path '{}' on module '{}'", name, module),
@@ -548,6 +599,11 @@ fn resolve_global_inner(module: &str, name: &str, proto: i64) -> Result<i64, ()>
             crate::exc::clear();
             if let Some(local) = super::resolve_live_frame_name(module, name) {
                 return Ok(local);
+            }
+            if module == "__main__" {
+                if let Some(local) = resolve_main_function(name) {
+                    return Ok(local);
+                }
             }
             crate::exc::raise_with_message(crate::exc::ATTRIBUTE_ERROR, &message);
         }

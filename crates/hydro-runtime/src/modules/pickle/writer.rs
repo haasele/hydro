@@ -1880,7 +1880,15 @@ impl Writer {
                     if pending() {
                         crate::exc::clear();
                     }
-                    if !native_function {
+                    // A `__main__` function may not be mirrored into the
+                    // globals store yet when pickled from another thread; its
+                    // name is validated by the reader against the live main
+                    // module frame instead.
+                    let main_function = module_name == "__main__"
+                        && value::as_function(obj).is_some()
+                        && !global_name.contains("<locals>")
+                        && super::reader::main_function_known(&global_name);
+                    if !native_function && !main_function {
                         raise_pickling(&format!(
                             "Can't pickle {}: it's not found as {}.{}",
                             value::repr(obj),

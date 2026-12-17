@@ -185,6 +185,9 @@ pub(crate) const KIND_FRAME: u32 = 48;
 /// Code object attached to a frame (`frame.f_code`). Holds the immutable
 /// name/file/line/varname metadata of one generated function.
 pub(crate) const KIND_CODE: u32 = 49;
+/// POSIX semaphore/lock (`_multiprocessing.SemLock`). Holds native atomics and
+/// an OS semaphore handle; no Hydro GC edges.
+pub(crate) const KIND_SEMLOCK: u32 = 50;
 
 /// Function flag: created by `async def`, a call produces a coroutine.
 pub(crate) const FUNCTION_FLAG_ASYNC: u32 = 1;
@@ -1822,21 +1825,133 @@ pub(crate) struct MpQueueState {
     pub(crate) maxsize: usize,
     pub(crate) read: Mutex<MpReadState>,
     pub(crate) write: Mutex<()>,
+    /// Shared counters (`items`, `unfinished`) inherited across `fork`.
+    shared: usize,
+    pub(crate) joinable: bool,
     /// Set once [`Drop`] released the descriptors, so the endpoints are closed
     /// exactly once even if a teardown path runs twice.
     closed: AtomicBool,
 }
 
+/// Cross-process counters for the native `multiprocessing.Queue` surface.
+struct MpQueueShared {
+    items: AtomicUsize,
+    unfinished: AtomicUsize,
+}
+
+impl MpQueueShared {
+    fn new() -> MpQueueShared {
+        MpQueueShared {
+            items: AtomicUsize::new(0),
+            unfinished: AtomicUsize::new(0),
+        }
+    }
+}
+
+fn allocate_queue_shared() -> usize {
+    #[cfg(unix)]
+    {
+        let size = std::mem::size_of::<MpQueueShared>();
+        // SAFETY: an anonymous shared mapping of one `MpQueueShared` cell.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return 0;
+        }
+        // SAFETY: the fresh mapping is writable for `size` bytes.
+        unsafe { std::ptr::write(ptr as *mut MpQueueShared, MpQueueShared::new()) };
+        ptr as usize
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
 impl MpQueueState {
     pub(crate) fn new(read_fd: i32, write_fd: i32, maxsize: usize) -> MpQueueState {
+        MpQueueState::new_with_joinable(read_fd, write_fd, maxsize, false)
+    }
+
+    pub(crate) fn new_with_joinable(
+        read_fd: i32,
+        write_fd: i32,
+        maxsize: usize,
+        joinable: bool,
+    ) -> MpQueueState {
         MpQueueState {
             read_fd,
             write_fd,
             maxsize,
             read: Mutex::new(MpReadState { buffer: Vec::new() }),
             write: Mutex::new(()),
+            shared: allocate_queue_shared(),
+            joinable,
             closed: AtomicBool::new(false),
         }
+    }
+
+    fn shared(&self) -> Option<&MpQueueShared> {
+        if self.shared == 0 {
+            return None;
+        }
+        // SAFETY: the mapping is process-shared for the lifetime of this
+        // queue state (and its forked children).
+        Some(unsafe { &*(self.shared as *const MpQueueShared) })
+    }
+
+    pub(crate) fn record_put(&self) {
+        use std::sync::atomic::Ordering;
+        if let Some(shared) = self.shared() {
+            shared.items.fetch_add(1, Ordering::AcqRel);
+            if self.joinable {
+                shared.unfinished.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    pub(crate) fn record_get(&self) {
+        use std::sync::atomic::Ordering;
+        if let Some(shared) = self.shared() {
+            let _ = shared
+                .items
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                    Some(value.saturating_sub(1))
+                });
+        }
+    }
+
+    pub(crate) fn item_count(&self) -> usize {
+        use std::sync::atomic::Ordering;
+        self.shared()
+            .map_or(0, |shared| shared.items.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn unfinished(&self) -> usize {
+        use std::sync::atomic::Ordering;
+        self.shared()
+            .map_or(0, |shared| shared.unfinished.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn task_done(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let Some(shared) = self.shared() else {
+            return true;
+        };
+        shared
+            .unfinished
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_sub(1)
+            })
+            .is_ok()
     }
 }
 
@@ -1865,6 +1980,16 @@ impl Drop for MpQueueState {
         if self.write_fd >= 0 && self.write_fd != self.read_fd {
             // SAFETY: as above.
             unsafe { libc::close(self.write_fd) };
+        }
+        #[cfg(unix)]
+        if self.shared != 0 {
+            // SAFETY: this process mapped exactly one counter cell here.
+            unsafe {
+                libc::munmap(
+                    self.shared as *mut libc::c_void,
+                    std::mem::size_of::<MpQueueShared>(),
+                );
+            }
         }
     }
 }
@@ -5682,6 +5807,8 @@ pub(crate) enum ObjData {
     Frame(FrameState),
     /// Frame code object ([`KIND_CODE`]); immutable native metadata.
     Code(CodeState),
+    /// POSIX semaphore/lock ([`KIND_SEMLOCK`]); no Hydro children.
+    SemLock(crate::modules::multiprocessing::semlock::SemLockState),
 }
 
 /// Payload of a `range` object ([`KIND_RANGE`]).
@@ -6037,6 +6164,7 @@ pub(crate) enum ObjDataRef<'a> {
     Cell(i64),
     Frame(&'a FrameState),
     Code(&'a CodeState),
+    SemLock(&'a crate::modules::multiprocessing::semlock::SemLockState),
 }
 
 /// Exclusive payload view of a heap object, selected by [`HydroObj::kind`].
@@ -6095,6 +6223,7 @@ pub(crate) enum ObjDataMut<'a> {
     Cell(&'a mut i64),
     Frame(&'a mut FrameState),
     Code(&'a mut CodeState),
+    SemLock(&'a mut crate::modules::multiprocessing::semlock::SemLockState),
 }
 
 impl HydroObj {
@@ -6221,6 +6350,9 @@ impl HydroObj {
                 KIND_CELL => ObjDataRef::Cell(*(payload as *const i64)),
                 KIND_FRAME => ObjDataRef::Frame(&*(payload as *const FrameState)),
                 KIND_CODE => ObjDataRef::Code(&*(payload as *const CodeState)),
+                KIND_SEMLOCK => ObjDataRef::SemLock(
+                    &*(payload as *const crate::modules::multiprocessing::semlock::SemLockState),
+                ),
                 other => panic!("unknown object kind {other}"),
             }
         }
@@ -6308,6 +6440,9 @@ impl HydroObj {
                 KIND_CELL => ObjDataMut::Cell(&mut *(payload as *mut i64)),
                 KIND_FRAME => ObjDataMut::Frame(&mut *(payload as *mut FrameState)),
                 KIND_CODE => ObjDataMut::Code(&mut *(payload as *mut CodeState)),
+                KIND_SEMLOCK => ObjDataMut::SemLock(
+                    &mut *(payload as *mut crate::modules::multiprocessing::semlock::SemLockState),
+                ),
                 other => panic!("unknown object kind {other}"),
             }
         }
@@ -6387,6 +6522,11 @@ macro_rules! for_each_payload_type {
         $m!(KIND_CELL, Cell, i64);
         $m!(KIND_FRAME, Frame, FrameState);
         $m!(KIND_CODE, Code, CodeState);
+        $m!(
+            KIND_SEMLOCK,
+            SemLock,
+            crate::modules::multiprocessing::semlock::SemLockState
+        );
     };
 }
 
@@ -6517,6 +6657,7 @@ pub(crate) unsafe fn write_payload(kind: u32, data: ObjData, dst: *mut u8) {
         KIND_CELL, Cell, i64,
         KIND_FRAME, Frame, FrameState,
         KIND_CODE, Code, CodeState,
+        KIND_SEMLOCK, SemLock, crate::modules::multiprocessing::semlock::SemLockState,
     }
 }
 
@@ -7331,6 +7472,24 @@ pub(crate) fn as_match(v: i64) -> Option<&'static crate::modules::re::MatchState
     }
 }
 
+/// Borrows the native state of a `_multiprocessing.SemLock` object.
+pub(crate) fn as_semlock(
+    v: i64,
+) -> Option<&'static crate::modules::multiprocessing::semlock::SemLockState> {
+    if !is_heap(v) {
+        return None;
+    }
+    // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
+    let obj = unsafe { as_obj(v) }?;
+    if obj.kind != KIND_SEMLOCK {
+        return None;
+    }
+    match obj.data_ref() {
+        ObjDataRef::SemLock(state) => Some(state),
+        _ => None,
+    }
+}
+
 /// Borrows the native state of a `socket` object.
 pub(crate) fn as_socket(v: i64) -> Option<&'static crate::modules::socket::SocketState> {
     if !is_heap(v) {
@@ -7523,6 +7682,11 @@ pub(crate) fn frame_new(data: std::sync::Arc<crate::exc::FrameData>) -> i64 {
 /// Allocates the code object attached to a frame.
 pub(crate) fn code_new(state: CodeState) -> i64 {
     alloc(KIND_CODE, ObjData::Code(state))
+}
+
+/// Allocates a `_multiprocessing.SemLock` object around native semaphore state.
+pub(crate) fn semlock_new(state: crate::modules::multiprocessing::semlock::SemLockState) -> i64 {
+    alloc(KIND_SEMLOCK, ObjData::SemLock(state))
 }
 
 /// CPython `code.co_flags` bits (`Include/cpython/code.h`). Codegen already
@@ -13094,7 +13258,16 @@ pub(crate) fn function_new_with_flags(
     name: String,
     flags: u32,
 ) -> i64 {
-    let metadata = FunctionMetadata::with_definition(&name);
+    // A module-level definition lowered lazily inside a function (for example
+    // a `def` first used inside `if __name__ == '__main__':`) must keep its
+    // bare qualname. The spawn registry records every compiled module-level
+    // wrapper by its source name, so matching entry identifies that case.
+    let module_level = crate::spawn::lookup(&name).is_some_and(|(entry, _)| entry == wrapper);
+    let metadata = if module_level {
+        FunctionMetadata::new()
+    } else {
+        FunctionMetadata::with_definition(&name)
+    };
     let def_line = crate::exc::source_line();
     alloc(
         KIND_FUNCTION,
@@ -13127,7 +13300,12 @@ pub(crate) fn closure_new_with_flags(
     flags: u32,
 ) -> i64 {
     let def_line = crate::exc::source_line();
-    let metadata = FunctionMetadata::with_definition(&name);
+    let module_level = crate::spawn::lookup(&name).is_some_and(|(entry, _)| entry == wrapper);
+    let metadata = if module_level {
+        FunctionMetadata::new()
+    } else {
+        FunctionMetadata::with_definition(&name)
+    };
     alloc(
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {
@@ -15106,6 +15284,16 @@ pub(crate) fn mp_queue_new(read_fd: i32, write_fd: i32, maxsize: usize) -> i64 {
     )
 }
 
+/// Allocates a joinable `multiprocessing.Queue` with shared task counters.
+pub(crate) fn mp_queue_new_joinable(read_fd: i32, write_fd: i32, maxsize: usize) -> i64 {
+    alloc(
+        KIND_MPQUEUE,
+        ObjData::MpQueue(MpQueueState::new_with_joinable(
+            read_fd, write_fd, maxsize, true,
+        )),
+    )
+}
+
 /// Rebuilds a `multiprocessing.Queue` from descriptors inherited across the
 /// `exec` performed by the spawn start method; no new socketpair is created.
 pub(crate) fn mp_queue_from_fds(read_fd: i32, write_fd: i32) -> i64 {
@@ -15658,6 +15846,7 @@ pub(crate) fn type_name(v: i64) -> &'static str {
             Some(ObjDataRef::Cell(_)) => "cell",
             Some(ObjDataRef::Frame(_)) => "frame",
             Some(ObjDataRef::Code(_)) => "code",
+            Some(ObjDataRef::SemLock(_)) => "SemLock",
             Some(ObjDataRef::Template(_)) => "Template",
             Some(ObjDataRef::Interpolation(_)) => "Interpolation",
             Some(ObjDataRef::ByteArray(_)) => "bytearray",
@@ -15891,6 +16080,8 @@ pub(crate) fn native_class(name: &str) -> i64 {
         // reads `CodeType.__init__` (through `inspect.signature`) and
         // `dir(CodeType)` to build fake code objects.
         code_native_class()
+    } else if name == "SemLock" {
+        crate::modules::multiprocessing::semlock::semlock_class()
     } else if name == "partial" {
         class_new_multi(
             "partial".to_string(),
@@ -17425,6 +17616,14 @@ pub(crate) fn is_partial_class(v: i64) -> bool {
     cached_class_name_is("partial", v)
 }
 
+/// Whether `class` is the `_multiprocessing.SemLock` class.
+pub(crate) fn is_semlock_class(class: i64) -> bool {
+    if class_display_name(class) != Some("SemLock") {
+        return false;
+    }
+    class == crate::modules::multiprocessing::semlock::semlock_class()
+}
+
 /// Cached native `frozenset` class.
 pub(crate) fn frozenset_class() -> i64 {
     native_class("frozenset")
@@ -17506,6 +17705,9 @@ fn native_scalar_builtin(v: i64) -> Option<hydro_ir::Builtin> {
 }
 
 pub(crate) fn type_class(v: i64) -> i64 {
+    if as_semlock(v).is_some() {
+        return crate::modules::multiprocessing::semlock::semlock_class();
+    }
     if let Some(instance) = as_instance(v) {
         return instance.class;
     }
@@ -17723,8 +17925,9 @@ pub(crate) fn truthy(v: i64) -> bool {
             Some(ObjDataRef::StdStream(_)) => true,
             // Cells are internal; they are always truthy.
             Some(ObjDataRef::Cell(_)) => true,
-            // Frames and code objects are always truthy.
+            // Frames, code objects and semaphores are always truthy.
             Some(ObjDataRef::Frame(_)) | Some(ObjDataRef::Code(_)) => true,
+            Some(ObjDataRef::SemLock(_)) => true,
             None => true,
         };
     }
@@ -18456,6 +18659,9 @@ pub(crate) fn to_string(v: i64) -> String {
                 ObjDataRef::Cell(value) => to_string(value),
                 ObjDataRef::Frame(_) => repr_depth(v),
                 ObjDataRef::Code(_) => repr_depth(v),
+                ObjDataRef::SemLock(_) => {
+                    format!("<_multiprocessing.SemLock object at 0x{:x}>", v as usize)
+                }
             };
         }
     }

@@ -6,6 +6,9 @@ use crate::modules::_thread::{
     thread_name,
 };
 
+pub(crate) mod semlock;
+mod specs;
+
 /// Exception classes `multiprocessing` re-exports from its context module.
 ///
 /// CPython defines them in `multiprocessing/context.py` and copies them into
@@ -52,7 +55,7 @@ fn multiprocessing_exception(name: &str) -> i64 {
 /// The package's exception constants (see [`MULTIPROCESSING_EXCEPTIONS`]).
 fn multiprocessing_constant(module: &str, name: &str) -> Option<i64> {
     if module == "_multiprocessing" && name == "SemLock" {
-        return Some(multiprocessing_semlock_class());
+        return Some(semlock::semlock_class());
     }
     if !matches!(module, "multiprocessing" | "_multiprocessing")
         || !MULTIPROCESSING_EXCEPTIONS.contains(&name)
@@ -60,29 +63,6 @@ fn multiprocessing_constant(module: &str, name: &str) -> Option<i64> {
         return None;
     }
     Some(multiprocessing_exception(name))
-}
-
-/// `_multiprocessing.SemLock`: the native semaphore type.
-///
-/// `multiprocessing.synchronize` imports and subclasses it, and reads
-/// `SemLock.SEM_VALUE_MAX` while its module body runs. The runtime has no POSIX
-/// semaphore implementation, so the class exists with the documented limit and
-/// no constructible state; code that actually creates one reports that it is
-/// unsupported instead of failing to compile or import.
-fn multiprocessing_semlock_class() -> i64 {
-    const KEY: &str = "multiprocessing.SemLock.class";
-    if let Some(class) = globals::registry_get(KEY) {
-        return class;
-    }
-    let limit = crate::modules::encode_int(i64::from(i32::MAX));
-    let class =
-        value::class_new_full("SemLock".to_string(), NONE, Vec::new(), vec![
-            ("SEM_VALUE_MAX".to_string(), limit),
-        ]);
-    if class != NONE {
-        globals::registry_set(KEY, class);
-    }
-    class
 }
 
 /// Parses a descriptor argument as a C `int`, mirroring `os`'s checks.
@@ -246,17 +226,21 @@ fn multiprocessing_recv(args: &[i64]) -> i64 {
 /// `multiprocessing.resource_tracker` uses it for its `"semaphore"` cleanup
 /// entry, so a failure is reported as `OSError` exactly like the C helper.
 fn multiprocessing_sem_unlink(args: &[i64]) -> i64 {
-    let Some(&argument) = args.first() else {
+    if args.len() != 1 {
         return exc::raise_with_message(
             TYPE_ERROR,
-            "sem_unlink() missing required argument 'name'",
+            &format!(
+                "_multiprocessing.sem_unlink() takes exactly one argument ({} given)",
+                args.len()
+            ),
         );
-    };
+    }
+    let argument = args[0];
     let Some(name) = value::as_str(argument) else {
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!(
-                "sem_unlink() argument 1 must be str, not '{}'",
+                "sem_unlink() argument must be str, not {}",
                 value::type_name(argument)
             ),
         );
@@ -268,7 +252,7 @@ fn multiprocessing_sem_unlink(args: &[i64]) -> i64 {
     {
         // SAFETY: `path` is a valid NUL-terminated C string.
         if unsafe { libc::sem_unlink(path.as_ptr()) } != 0 {
-            return raise_descriptor_error(std::io::Error::last_os_error());
+            return semlock::raise_os_error(std::io::Error::last_os_error());
         }
         NONE
     }
@@ -339,6 +323,30 @@ fn pool_processes(value_arg: i64) -> Result<usize, i64> {
     Ok(usize::try_from(processes).unwrap_or(usize::MAX))
 }
 
+/// Parses the optional `value` argument for the package-level semaphore
+/// factories, defaulting to 1 like CPython's `Semaphore()`.
+fn package_semaphore_value(args: &[i64]) -> Result<i32, i64> {
+    let argument = optional(args, 0);
+    if argument == NONE {
+        return Ok(1);
+    }
+    let Some(number) = value::to_bigint(argument) else {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "Semaphore() argument 1 must be int, not {}",
+                value::type_name(argument)
+            ),
+        ));
+    };
+    number
+        .to_i64()
+        .and_then(|number| i32::try_from(number).ok())
+        .ok_or_else(|| {
+            exc::raise_with_message(OVERFLOW_ERROR, "Python int too large to convert to C int")
+        })
+}
+
 fn multiprocessing_call(function: &str, args: &[i64]) -> i64 {
     match function {
         "Process" => {
@@ -386,8 +394,39 @@ fn multiprocessing_call(function: &str, args: &[i64]) -> i64 {
         // The package re-exports the reentrant lock factory, so a call builds
         // the same native lock `threading.RLock()` does.
         "RLock" => value::lock_new_reentrant(),
+        // Package-level synchronization factories when the Python wrapper
+        // classes are not linked into the program. They are backed by the
+        // native POSIX `SemLock` so their state is shared across `fork`.
+        "Lock" => semlock::anonymous_lock(1, 1, 1),
+        "Semaphore" => match package_semaphore_value(args) {
+            Ok(number) => semlock::anonymous_lock(1, number, i32::MAX),
+            Err(err) => err,
+        },
+        "BoundedSemaphore" => match package_semaphore_value(args) {
+            Ok(number) => semlock::anonymous_lock(1, number, number),
+            Err(err) => err,
+        },
+        "JoinableQueue" => match maxsize_argument(optional(args, 0)) {
+            Ok(maxsize) => process::new_joinable_queue(maxsize).unwrap_or_else(|message| {
+                exc::raise_with_message(RUNTIME_ERROR, &format!("JoinableQueue(): {message}"))
+            }),
+            Err(err) => err,
+        },
+        "SimpleQueue" => process::new_queue(0).unwrap_or_else(|message| {
+            exc::raise_with_message(RUNTIME_ERROR, &format!("SimpleQueue(): {message}"))
+        }),
         "get_start_method" => value::str_alloc(process::get_start_method()),
         "get_context" => module_value_by_name("multiprocessing"),
+        "SemLock.acquire"
+        | "SemLock.release"
+        | "SemLock.__enter__"
+        | "SemLock.__exit__"
+        | "SemLock._count"
+        | "SemLock._is_mine"
+        | "SemLock._get_value"
+        | "SemLock._is_zero"
+        | "SemLock._after_fork"
+        | "SemLock._rebuild" => semlock::semlock_native_entry(function, args),
         "send" => multiprocessing_send(args),
         "recv" => multiprocessing_recv(args),
         "sem_unlink" => multiprocessing_sem_unlink(args),
@@ -467,6 +506,13 @@ fn multiprocessing_call_kw(function: &str, args: &[i64], keywords: &[(String, i6
         }
         "set_start_method" => multiprocessing_set_start_method(args, Some(keywords)),
         _ => {
+            if let Some(method) = function.strip_prefix("SemLock.") {
+                if let Some(&first) = args.first() {
+                    if value::as_semlock(first).is_some() {
+                        return semlock::semlock_method_kw(first, method, &args[1..], keywords);
+                    }
+                }
+            }
             if let Some((name, _)) = keywords.first() {
                 return exc::raise_with_message(
                     TYPE_ERROR,
@@ -496,7 +542,17 @@ fn multiprocessing_getattr(module: &str, name: &str) -> Option<i64> {
         return Some(multiprocessing_exception(name));
     }
     if name != "context" {
-        return None;
+        let function = match name {
+            "Lock" => value::native_function_new("multiprocessing", "Lock", 0),
+            "Semaphore" => value::native_function_new("multiprocessing", "Semaphore", 1),
+            "BoundedSemaphore" => {
+                value::native_function_new("multiprocessing", "BoundedSemaphore", 1)
+            }
+            "JoinableQueue" => value::native_function_new("multiprocessing", "JoinableQueue", 1),
+            "SimpleQueue" => value::native_function_new("multiprocessing", "SimpleQueue", 0),
+            _ => return None,
+        };
+        return Some(function);
     }
     Some(
         registry_lookup("multiprocessing.context")
@@ -509,6 +565,7 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call_kw: Some(multiprocessing_call_kw),
     constant_module: Some(multiprocessing_constant),
     getattr_module: Some(multiprocessing_getattr),
+    function_spec: Some(specs::function_spec),
     ..ModuleDef::EMPTY
 };
 

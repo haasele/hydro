@@ -293,15 +293,15 @@ if sys.platform != 'win32':
         _start_method = 'fork'
         @staticmethod
         def _Popen(process_obj):
-            from .popen_fork import Popen
-            return Popen(process_obj)
+            from .popen_fork import Popen as ForkPopen
+            return ForkPopen(process_obj)
 
     class SpawnProcess(process.BaseProcess):
         _start_method = 'spawn'
         @staticmethod
         def _Popen(process_obj):
-            from .popen_spawn_posix import Popen
-            return Popen(process_obj)
+            from .popen_spawn_posix import Popen as SpawnPopen
+            return SpawnPopen(process_obj)
 
         @staticmethod
         def _after_fork():
@@ -312,8 +312,8 @@ if sys.platform != 'win32':
         _start_method = 'forkserver'
         @staticmethod
         def _Popen(process_obj):
-            from .popen_forkserver import Popen
-            return Popen(process_obj)
+            from .popen_forkserver import Popen as ForkServerPopen
+            return ForkServerPopen(process_obj)
 
     class ForkContext(BaseContext):
         _name = 'fork'
@@ -337,6 +337,11 @@ if sys.platform != 'win32':
     }
 
     def _get_platform_default_context():
+        # Hydro launches children directly through its native fork runtime;
+        # there is no forkserver or spawn bootstrap, so fork is the only
+        # available default.
+        if sys.implementation.name == 'hydro':
+            return _concrete_contexts['fork']
         # bpo-33725: running arbitrary code after fork() is no longer reliable
         # on macOS since macOS 10.14 (Mojave). Use spawn by default instead.
         # gh-84559: We changed everyones default to a thread safeish one in 3.14.

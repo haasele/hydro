@@ -213,6 +213,7 @@ pub(crate) fn spawn_thread(
     argv: Vec<i64>,
     finished: Option<Arc<AtomicBool>>,
     daemon: bool,
+    thread_object: Option<i64>,
 ) -> Result<i64, String> {
     // All objects created so far (including `function` and every argument)
     // move into the shared heap before a second thread can observe them.
@@ -224,6 +225,21 @@ pub(crate) fn spawn_thread(
         &format!("threading.daemon.{id}"),
         if daemon { TRUE } else { FALSE },
     );
+    // Publish the real `threading.Thread` object before the child starts so
+    // `threading.current_thread()` returns the same object whose attributes
+    // and `_state` the parent configured (multiprocessing.Pool relies on it).
+    if let Some(thread_obj) = thread_object {
+        let mut registered = thread_obj;
+        if let Some(thread) = value::as_thread(thread_obj) {
+            thread.id.store(id, Ordering::Release);
+            if let Some(owner) = thread.attr("_owner") {
+                if value::as_thread(owner).is_none() {
+                    registered = owner;
+                }
+            }
+        }
+        globals::registry_set(&format!("threading.thread.{id}"), registered);
+    }
     let argc = argv.len();
     // Stable argument buffer: the boxed slice lives in the closure until the
     // thread has finished. Its tagged contents are not on either thread's
@@ -314,7 +330,7 @@ pub(crate) fn start_new_thread(function: i64, args_value: i64) -> i64 {
     if let Some(message) = spawn_arity_error(function, argv.len()) {
         return exc::raise_with_message(TYPE_ERROR, &message);
     }
-    match spawn_thread(function, argv, None, false) {
+    match spawn_thread(function, argv, None, false, None) {
         Ok(id) => encode_int(id),
         Err(message) => exc::raise_with_message(RUNTIME_ERROR, &message),
     }

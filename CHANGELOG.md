@@ -6,6 +6,24 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (P20 native `_multiprocessing.SemLock`)
+
+### Added
+- `_multiprocessing.SemLock` is implemented natively with POSIX named
+  semaphores: recursive mutex ownership/depth, semaphore count/value and
+  over-release errors, blocking and timed acquires, `_rebuild`, `_after_fork`
+  and `sem_unlink`. Blocking acquires park without blocking other Hydro
+  threads.
+- `multiprocessing.Lock`, `Semaphore`, `BoundedSemaphore`, `JoinableQueue`
+  and `SimpleQueue` gain native fallbacks backed by `SemLock` and shared
+  queue counters, and `multiprocessing.Queue` exposes `qsize`/`empty`/`full`/
+  `close`/`join_thread` plus joinable `task_done`/`join`.
+- `tests/modules/multiprocessing_sync.py` differentially verifies semaphore
+  semantics, queues, process sync primitives and
+  `concurrent.futures.ProcessPoolExecutor` against CPython 3.14.9 (JIT and
+  AOT); `crates/hydro-runtime/tests/multiprocessing_semlock.rs` covers the
+  native SemLock edge cases.
+
 ## Unreleased (P18 attribute/method fast paths)
 
 ### Performance
