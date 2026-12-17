@@ -6,6 +6,18 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (P21 buffered file I/O)
+
+### Compatibility
+- Seekable `io.open` file streams now buffer writes and read ahead, honoring
+  explicit, line-buffered, and unbuffered modes and caching seekability instead
+  of calling `fstat`/`lseek` per operation. `newline` translation and encoding
+  error handlers (including `namereplace`) follow CPython; `tell()` and append
+  writes keep the exact cursor; buffered data flushes on `flush()`, `close()`,
+  `seek()`, `tell()`, `truncate()`, `read*()`, `fileno()`, `detach()`,
+  context-manager exit, and object drop. Behavior matches CPython 3.14.9 for
+  `a`, `x`, `r+`, `w+`, and `open(fd)` descriptor ownership.
+
 ## Unreleased (P20 native `_multiprocessing.SemLock`)
 
 ### Added

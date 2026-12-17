@@ -409,5 +409,7 @@ fn collection_keeps_writer_file_alive() {
     let row = list(&[text("alive")]);
     assert_eq!(method(writer, "writerow", &[row]), hydro_none());
     assert_eq!(hydro_exc_pending(), 0);
+    // Buffered output reaches disk when teardown drops the open file.
+    hydro_runtime_init();
     assert_eq!(temp.contents(), "alive\r\n");
 }
