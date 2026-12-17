@@ -357,18 +357,30 @@ pub(crate) fn future_set_cancel_message(obj: i64, value: i64) -> i64 {
 
 pub(crate) fn future_init_internal(obj: i64, loop_arg: i64) -> i64 {
     let _roots = RootGuard::new(&[obj, loop_arg]);
-    value::instance_setattr(obj, FUT_LOOP.to_string(), NONE);
+    // Only the loop and the state are stored eagerly. Every other hidden
+    // attribute reads as its default (`None`/`False`) while absent, so a fresh
+    // future carries two attributes instead of twelve (each store costs a
+    // name allocation and a lock, and more than eight make the table build a
+    // name index per object). A repeated `__init__` removes whatever the
+    // earlier life left behind first.
+    if value::instance_attr(obj, FUT_STATE).is_some() {
+        for name in [
+            FUT_RESULT,
+            FUT_EXCEPTION,
+            FUT_EXCEPTION_TB,
+            FUT_CALLBACKS,
+            FUT_SOURCE_TB,
+            FUT_CANCEL_MSG,
+            FUT_CANCELLED_EXC,
+            FUT_LOG_TB,
+            FUT_BLOCKING,
+            FUT_AWAITED_BY,
+        ] {
+            value::instance_remove_attr(obj, name);
+        }
+    }
     value::instance_setattr(obj, FUT_STATE.to_string(), tagged_int(FUTURE_PENDING));
-    value::instance_setattr(obj, FUT_RESULT.to_string(), NONE);
-    value::instance_setattr(obj, FUT_EXCEPTION.to_string(), NONE);
-    value::instance_setattr(obj, FUT_EXCEPTION_TB.to_string(), NONE);
-    value::instance_setattr(obj, FUT_CALLBACKS.to_string(), NONE);
-    value::instance_setattr(obj, FUT_SOURCE_TB.to_string(), NONE);
-    value::instance_setattr(obj, FUT_CANCEL_MSG.to_string(), NONE);
-    value::instance_setattr(obj, FUT_CANCELLED_EXC.to_string(), NONE);
-    value::instance_setattr(obj, FUT_LOG_TB.to_string(), FALSE);
-    value::instance_setattr(obj, FUT_BLOCKING.to_string(), FALSE);
-    value::instance_setattr(obj, FUT_AWAITED_BY.to_string(), NONE);
+    value::instance_setattr(obj, FUT_LOOP.to_string(), NONE);
 
     let loop_value = if loop_arg == NONE {
         let resolved = super::task::get_event_loop_internal();

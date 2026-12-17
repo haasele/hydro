@@ -1079,6 +1079,21 @@ fn task_init_impl(
     eager_start: i64,
 ) -> i64 {
     let start = heap::root_values(&[task, coro, loop_arg, name_arg, context_arg]);
+    // A second `__init__` starts from a clean task; a first one stores only
+    // the non-default fields below (absent reads as `False`/`0`/`None`).
+    if value::instance_attr(task, TASK_CORO).is_some() {
+        for name in [
+            TASK_MUST_CANCEL,
+            TASK_LOG_DESTROY_PENDING,
+            TASK_NUM_CANCELS,
+            TASK_FUT_WAITER,
+            TASK_CORO,
+            TASK_CONTEXT,
+            TASK_NAME,
+        ] {
+            value::instance_remove_attr(task, name);
+        }
+    }
     let init = future::future_init_internal(task, loop_arg);
     let _ = init;
     if exc::pending() {
@@ -1087,14 +1102,6 @@ fn task_init_impl(
     }
     // Reset task-specific fields before validation, so a partly initialized
     // Task never logs a pending-destroy warning.
-    set_attr(task, TASK_MUST_CANCEL, FALSE);
-    set_attr(task, TASK_LOG_DESTROY_PENDING, FALSE);
-    set_attr(task, TASK_NUM_CANCELS, int_value(0));
-    set_attr(task, TASK_FUT_WAITER, NONE);
-    set_attr(task, TASK_CORO, NONE);
-    set_attr(task, TASK_CONTEXT, NONE);
-    set_attr(task, TASK_NAME, NONE);
-
     let is_coroutine = if fiber::kind(coro) == Some(FiberKind::Coroutine) {
         true
     } else {
@@ -1127,10 +1134,7 @@ fn task_init_impl(
     };
     heap::push_scoped_root(context_value);
     set_attr(task, TASK_CONTEXT, context_value);
-    set_attr(task, TASK_FUT_WAITER, NONE);
-    set_attr(task, TASK_MUST_CANCEL, FALSE);
     set_attr(task, TASK_LOG_DESTROY_PENDING, TRUE);
-    set_attr(task, TASK_NUM_CANCELS, int_value(0));
     set_attr(task, TASK_CORO, coro);
 
     let name_value = if name_arg == NONE {
