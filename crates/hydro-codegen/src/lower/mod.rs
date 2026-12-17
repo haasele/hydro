@@ -7462,9 +7462,15 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             CompEmit::Dict(key, value) => {
                 // Python evaluates the key before the value.
                 let key = self.lower_expr(key)?;
+                // The key is a fresh heap value held only in a register while
+                // the value expression runs (and may allocate and collect):
+                // keep it in a scratch root.
+                let mark = self.scratch_mark();
+                self.scratch_push(key)?;
                 let value = self.lower_expr(value)?;
                 let result = self.builder.use_var(result_var);
                 let _ = self.call_rt(self.runtime.dict_set, &[result, key, value])?;
+                self.scratch_release(mark)?;
                 self.emit_exc_check()?;
             }
         }
