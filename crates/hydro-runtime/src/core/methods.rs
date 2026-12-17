@@ -15123,7 +15123,7 @@ fn bytes_method(obj: i64, data: &[u8], method: &str, args: &[i64]) -> i64 {
 /// them).
 /// CPython refuses a size change while a writable buffer export is live.
 fn bytearray_resize_forbidden(obj: i64) -> Option<i64> {
-    value::buffer_has_exports(obj).then(|| {
+    value::buffer_has_exports_settled(obj).then(|| {
         exc::raise_with_message(
             exc::BUFFER_ERROR,
             "Existing exports of data: object cannot be re-sized",

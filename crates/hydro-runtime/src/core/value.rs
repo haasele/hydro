@@ -6639,6 +6639,20 @@ pub(crate) fn buffer_has_exports(v: i64) -> bool {
     BUFFER_PINS.with(|pins| pins.borrow().get(&key).copied().unwrap_or(0) > 0)
 }
 
+/// [`buffer_has_exports`] for a resize check: a temporary `memoryview`
+/// (`bytes(memoryview(buf)[:n])`, the idiom asyncio streams use) keeps its
+/// export until the collector finalises it, where CPython releases it by
+/// reference count. Before refusing the resize, collect once so views that are
+/// already unreachable stop counting; a view still in use keeps its export and
+/// the resize is refused as before.
+pub(crate) fn buffer_has_exports_settled(v: i64) -> bool {
+    if !buffer_has_exports(v) {
+        return false;
+    }
+    crate::heap::collect_explicit();
+    buffer_has_exports(v)
+}
+
 fn register_buffer_export(exporter: i64) -> i64 {
     if as_bytearray(exporter).is_none() && !crate::modules::array_mod::is_array(exporter) {
         return 0;

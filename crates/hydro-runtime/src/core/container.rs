@@ -2448,7 +2448,8 @@ pub(crate) fn subscript_set(obj: i64, index: i64, new_value: i64) -> i64 {
         return slice_set(obj, start, stop, step, new_value);
     }
     if value::as_bytearray(obj).is_some() {
-        if crate::builtins::slice_bounds(index).is_some() && value::buffer_has_exports(obj) {
+        if crate::builtins::slice_bounds(index).is_some() && value::buffer_has_exports_settled(obj)
+        {
             return exc::raise_with_message(
                 exc::BUFFER_ERROR,
                 "Existing exports of data: object cannot be re-sized",
@@ -2607,7 +2608,7 @@ pub(crate) fn delete_subscript(obj: i64, index: i64) -> i64 {
     // Deleting a bytearray element shrinks the sequence; memoryview elements
     // are fixed-size slots, so deletion is rejected like Python does.
     if value::as_bytearray(obj).is_some() {
-        if value::buffer_has_exports(obj) {
+        if value::buffer_has_exports_settled(obj) {
             return exc::raise_with_message(
                 exc::BUFFER_ERROR,
                 "Existing exports of data: object cannot be re-sized",
@@ -3315,7 +3316,7 @@ pub(crate) fn slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i
         return memoryview_slice_set(view, start, stop, step, new_value);
     }
     if value::as_bytearray(obj).is_some() || value::as_memoryview(obj).is_some() {
-        if value::buffer_has_exports(obj) {
+        if value::buffer_has_exports_settled(obj) {
             return exc::raise_with_message(
                 exc::BUFFER_ERROR,
                 "Existing exports of data: object cannot be re-sized",
@@ -3486,7 +3487,7 @@ pub(crate) fn slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i
 pub(crate) fn delete_slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
     // Deleting a bytearray slice shrinks the sequence; a view has fixed slots.
     if value::as_bytearray(obj).is_some() {
-        if value::buffer_has_exports(obj) {
+        if value::buffer_has_exports_settled(obj) {
             return exc::raise_with_message(
                 exc::BUFFER_ERROR,
                 "Existing exports of data: object cannot be re-sized",
