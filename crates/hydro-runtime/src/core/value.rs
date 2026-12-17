@@ -15128,6 +15128,10 @@ pub(crate) fn function_set_signature(function: i64, signature: Vec<ParamMeta>) {
     }
     let obj = unsafe { &mut *((function & !TAG_MASK) as *mut HydroObj) };
     if obj.kind == KIND_FUNCTION {
+        // The marker iterates `signature` under the graph lock while mutators
+        // run; a closure is created (and its signature installed) after the
+        // collector may already hold its address as a grey root.
+        let _graph = crate::heap::graph_lock();
         if let ObjDataMut::Function(func) = obj.data_mut() {
             // Positional-only parameters count for arity and are reported by
             // name in "missing required argument" messages; keyword binding
@@ -15955,6 +15959,7 @@ pub(crate) fn function_defaults(function: i64) -> i64 {
 /// updates the attached signature so later calls through the runtime binder
 /// observe the new defaults.
 pub(crate) fn function_set_defaults(function: i64, defaults: i64) -> bool {
+    let _graph = crate::heap::graph_lock();
     let positional = function_positional_indices(function);
     if defaults == NONE {
         let Some(func) = function_object_mut(function) else {
@@ -15988,6 +15993,7 @@ pub(crate) fn function_set_defaults(function: i64, defaults: i64) -> bool {
 
 /// Clears every positional default (`del f.__defaults__`).
 pub(crate) fn function_clear_defaults(function: i64) {
+    let _graph = crate::heap::graph_lock();
     if let Some(func) = function_object_mut(function) {
         for param in &mut func.signature {
             if matches!(param.kind, ParamKind::Positional | ParamKind::PosOnly) {
@@ -16020,6 +16026,7 @@ pub(crate) fn function_kwdefaults(function: i64) -> i64 {
 
 /// Replaces `function.__kwdefaults__` (a mapping, or [`NONE`] to clear).
 pub(crate) fn function_set_kwdefaults(function: i64, defaults: i64) -> bool {
+    let _graph = crate::heap::graph_lock();
     if defaults == NONE {
         function_clear_kwdefaults(function);
         if let Some(func) = as_function(function) {
@@ -16055,6 +16062,7 @@ pub(crate) fn function_set_kwdefaults(function: i64, defaults: i64) -> bool {
 
 /// Clears every keyword-only default (`del f.__kwdefaults__`).
 pub(crate) fn function_clear_kwdefaults(function: i64) {
+    let _graph = crate::heap::graph_lock();
     if let Some(func) = function_object_mut(function) {
         for param in &mut func.signature {
             if param.kind == ParamKind::KwOnly && !param.name.starts_with('\0') {
@@ -16366,6 +16374,7 @@ pub(crate) fn function_set_code(function: i64, code: i64) -> bool {
         return false;
     };
     if let Some(snapshot) = code_body_snapshot(code) {
+        let _graph = crate::heap::graph_lock();
         target.body = snapshot.body;
         target.arity = snapshot.arity;
         target.full_entry = snapshot.full_entry;

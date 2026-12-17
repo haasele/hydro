@@ -5402,9 +5402,15 @@ unsafe fn trace(addr: usize) {
                 // own their keys and partials own the callable and bound
                 // arguments. Names of attribute getters are plain strings.
                 ObjDataRef::Function(function) => {
-                    for param in &function.signature {
-                        if let Some(default) = param.default {
-                            mark_value(default);
+                    // Mutators of `signature` (closure creation, `__defaults__`,
+                    // `__code__`) take the same lock, so the vector is never
+                    // read while it is replaced.
+                    {
+                        let _graph = graph_lock();
+                        for param in &function.signature {
+                            if let Some(default) = param.default {
+                                mark_value(default);
+                            }
                         }
                     }
                     // Assigned metadata slots and the attribute dictionary are
