@@ -18112,14 +18112,6 @@ fn lock_method(obj: i64, method: &str, args: &[i64]) -> i64 {
 
 // threading.Thread / Event, queue.Queue, multiprocessing.Process / Queue
 
-thread_local! {
-    /// Event objects (which also back `threading.Condition`) entered or
-    /// acquired by this thread, innermost last. The native Condition lock
-    /// protocol is a no-op, so this stack supplies `_is_owned` and balances
-    /// `with condition:` without changing the event flag used by `wait`.
-    static OWNED_EVENTS: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
-}
-
 /// Parses an optional timeout: `None` stays `None`, numbers become a
 /// non-negative duration.
 fn timeout_argument(method: &str, v: i64) -> Result<Option<Duration>, i64> {
@@ -18266,56 +18258,7 @@ fn event_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     let Some(event) = value::as_event(obj) else {
         return attribute_error(obj, method);
     };
-    // The native Event also backs `threading.Condition`, whose lock protocol
-    // is a no-op. Track this thread's entered/acquired event objects so
-    // `_is_owned` and balanced `__enter__`/`__exit__` report real state
-    // without touching the event flag that `wait`/`set` use.
     match method {
-        "acquire" => {
-            OWNED_EVENTS.with(|owned| owned.borrow_mut().push(obj));
-            value::TRUE
-        }
-        "release" => {
-            OWNED_EVENTS.with(|owned| {
-                let mut owned = owned.borrow_mut();
-                if let Some(index) = owned.iter().rposition(|id| *id == obj) {
-                    owned.remove(index);
-                }
-            });
-            NONE
-        }
-        "__enter__" => {
-            OWNED_EVENTS.with(|owned| owned.borrow_mut().push(obj));
-            obj
-        }
-        "__exit__" => {
-            OWNED_EVENTS.with(|owned| {
-                let mut owned = owned.borrow_mut();
-                if let Some(index) = owned.iter().rposition(|id| *id == obj) {
-                    owned.remove(index);
-                }
-            });
-            NONE
-        }
-        "_at_fork_reinit" => {
-            OWNED_EVENTS.with(|owned| owned.borrow_mut().retain(|id| *id != obj));
-            event.clear();
-            NONE
-        }
-        "_is_owned" => {
-            if let Some(err) = check_arity("Event", method, args.len(), 0, 0) {
-                return err;
-            }
-            let owned = OWNED_EVENTS.with(|owned| owned.borrow().contains(&obj));
-            value::bool_value(owned)
-        }
-        "notify" | "notify_all" => {
-            if event.is_condition() && !OWNED_EVENTS.with(|owned| owned.borrow().contains(&obj)) {
-                return exc::raise_with_message(RUNTIME_ERROR, "cannot notify on un-acquired lock");
-            }
-            event.set();
-            NONE
-        }
         "set" | "clear" | "is_set" => {
             if let Some(err) = check_arity("Event", method, args.len(), 0, 0) {
                 return err;
@@ -18335,11 +18278,6 @@ fn event_method(obj: i64, method: &str, args: &[i64]) -> i64 {
         "wait" => {
             if let Some(err) = check_arity("Event", method, args.len(), 0, 1) {
                 return err;
-            }
-            // CPython's `Condition.wait` requires the associated lock to be
-            // held by the calling thread; `Event.wait` has no such rule.
-            if event.is_condition() && !OWNED_EVENTS.with(|owned| owned.borrow().contains(&obj)) {
-                return exc::raise_with_message(RUNTIME_ERROR, "cannot wait on un-acquired lock");
             }
             let timeout = match args.first().copied() {
                 Some(arg) => match timeout_argument(method, arg) {

@@ -69,7 +69,20 @@ fn threading_call(function: &str, args: &[i64]) -> i64 {
         "_PyRLock" => value::lock_new_reentrant(),
         "_CRLock" => value::lock_new_reentrant(),
         "Event" => value::event_new(),
-        "Condition" => value::condition_new(),
+        // `Condition` is a class value (see `condition_class`) so a module
+        // call constructs through the class and runs the native `__init__`.
+        "Condition" => crate::builtins::call(condition_class(), args.len(), args.as_ptr()),
+        "_condition_init" => condition_init(args),
+        "_condition_acquire" => condition_acquire(args),
+        "_condition_release" => condition_release(args),
+        "_condition_enter" => condition_enter(args),
+        "_condition_exit" => condition_exit(args),
+        "_condition_wait" => condition_wait(args),
+        "_condition_wait_for" => condition_wait_for(args),
+        "_condition_notify" => condition_notify(args, false),
+        "_condition_notify_all" => condition_notify(args, true),
+        "_condition_is_owned" => condition_is_owned_method(args),
+        "_condition_repr" => condition_repr(args),
         // `Semaphore`/`BoundedSemaphore` are class values (see
         // `semaphore_class`), so a module call constructs through the class
         // and runs the native `__init__`.
@@ -1757,6 +1770,361 @@ fn semaphore_repr(args: &[i64]) -> i64 {
         None => format!("<threading.Semaphore at {address:#x}: value={current}>"),
     };
     value::str_alloc(text)
+}
+
+// threading.Condition
+//
+// A native class that follows CPython's algorithm: the condition owns (or is
+// handed) a real lock, and every waiter parks on a private lock that
+// `notify` releases. The state lives in two instance attributes, `_lock` and
+// `_waiters` (a list of the waiters' locks), which the collector traces like
+// any other attribute.
+
+const CONDITION_LOCK: &str = "_lock";
+const CONDITION_WAITERS: &str = "_waiters";
+
+fn condition_native(name: &'static str, arity: usize) -> i64 {
+    value::native_function_new("threading", name, arity)
+}
+
+/// The cached `threading.Condition` class.
+fn condition_class() -> i64 {
+    const KEY: &str = "threading.Condition.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let table: [(&str, &'static str, usize); 11] = [
+        ("__init__", "_condition_init", 2),
+        ("acquire", "_condition_acquire", 3),
+        ("release", "_condition_release", 1),
+        ("__enter__", "_condition_enter", 1),
+        ("__exit__", "_condition_exit", 4),
+        ("wait", "_condition_wait", 2),
+        ("wait_for", "_condition_wait_for", 3),
+        ("notify", "_condition_notify", 2),
+        ("notify_all", "_condition_notify_all", 1),
+        ("_is_owned", "_condition_is_owned", 1),
+        ("__repr__", "_condition_repr", 1),
+    ];
+    let methods: Vec<(String, i64, hydro_ir::MethodKind)> = table
+        .iter()
+        .map(|(name, native, arity)| {
+            (
+                name.to_string(),
+                condition_native(native, *arity),
+                hydro_ir::MethodKind::Normal,
+            )
+        })
+        .collect();
+    let roots: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
+    let function_roots = heap::root_values(&roots);
+    let class = value::class_new_full("Condition".to_string(), NONE, methods, Vec::new());
+    let class_roots = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(KEY, class);
+    heap::release_roots(class_roots);
+    heap::release_roots(function_roots);
+    class
+}
+
+/// Calls `lock.<name>(*args)` on any lock-like object.
+fn condition_lock_call(lock: i64, name: &str, args: &[i64]) -> i64 {
+    crate::core::methods::call(lock, name.as_ptr(), name.len(), args.len(), args.as_ptr())
+}
+
+/// The `(lock, waiters)` pair of a constructed condition.
+fn condition_parts(args: &[i64], method: &str) -> Result<(i64, i64, i64), i64> {
+    let Some(&instance) = args.first() else {
+        return Err(exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("Condition.{method}() missing self"),
+        ));
+    };
+    match (
+        value::instance_attr(instance, CONDITION_LOCK),
+        value::instance_attr(instance, CONDITION_WAITERS),
+    ) {
+        (Some(lock), Some(waiters)) => Ok((instance, lock, waiters)),
+        _ => Err(exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            "Condition is not initialised: construct it through threading.Condition()",
+        )),
+    }
+}
+
+/// `Condition._is_owned` for a native or foreign lock.
+fn condition_owned(lock: i64) -> bool {
+    if let Some(native) = value::as_lock(lock) {
+        return if native.is_reentrant() {
+            native.recursion_count() > 0
+        } else {
+            // CPython's fallback: a plain lock another thread cannot be told
+            // apart from, so "locked" counts as owned.
+            native.locked()
+        };
+    }
+    let answer = condition_lock_call(lock, "_is_owned", &[]);
+    if exc::pending() {
+        exc::clear();
+        let got = condition_lock_call(lock, "acquire", &[value::FALSE]);
+        if exc::pending() {
+            exc::clear();
+            return false;
+        }
+        if value::truthy(got) {
+            condition_lock_call(lock, "release", &[]);
+            if exc::pending() {
+                exc::clear();
+            }
+            return false;
+        }
+        return true;
+    }
+    value::truthy(answer)
+}
+
+fn condition_init(args: &[i64]) -> i64 {
+    let Some(&instance) = args.first() else {
+        return exc::raise_with_message(TYPE_ERROR, "Condition.__init__() missing self");
+    };
+    let lock = match args.get(1).copied() {
+        None | Some(NONE) => value::lock_new_reentrant(),
+        Some(lock) => lock,
+    };
+    let roots = heap::root_values(&[instance, lock]);
+    let waiters = value::list_new(Vec::new());
+    value::instance_setattr(instance, CONDITION_LOCK.to_string(), lock);
+    value::instance_setattr(instance, CONDITION_WAITERS.to_string(), waiters);
+    heap::release_roots(roots);
+    NONE
+}
+
+/// `Condition.acquire(*args)`: forwards to the underlying lock.
+fn condition_acquire(args: &[i64]) -> i64 {
+    let (_, lock, _) = match condition_parts(args, "acquire") {
+        Ok(parts) => parts,
+        Err(err) => return err,
+    };
+    let rest: Vec<i64> = args[1..].to_vec();
+    condition_lock_call(lock, "acquire", &rest)
+}
+
+fn condition_release(args: &[i64]) -> i64 {
+    let (_, lock, _) = match condition_parts(args, "release") {
+        Ok(parts) => parts,
+        Err(err) => return err,
+    };
+    condition_lock_call(lock, "release", &[])
+}
+
+fn condition_enter(args: &[i64]) -> i64 {
+    let (_, lock, _) = match condition_parts(args, "__enter__") {
+        Ok(parts) => parts,
+        Err(err) => return err,
+    };
+    condition_lock_call(lock, "__enter__", &[])
+}
+
+fn condition_exit(args: &[i64]) -> i64 {
+    let (_, lock, _) = match condition_parts(args, "__exit__") {
+        Ok(parts) => parts,
+        Err(err) => return err,
+    };
+    condition_lock_call(lock, "__exit__", &args[1..])
+}
+
+fn condition_is_owned_method(args: &[i64]) -> i64 {
+    let (_, lock, _) = match condition_parts(args, "_is_owned") {
+        Ok(parts) => parts,
+        Err(err) => return err,
+    };
+    value::bool_value(condition_owned(lock))
+}
+
+/// The wait itself. Returns whether a `notify` woke the waiter (`false` on a
+/// timeout) or the raised exception.
+fn condition_wait_for_notify(
+    lock: i64,
+    waiters: i64,
+    timeout: Option<f64>,
+) -> Result<bool, i64> {
+    if !condition_owned(lock) {
+        return Err(exc::raise_with_message(
+            RUNTIME_ERROR,
+            "cannot wait on un-acquired lock",
+        ));
+    }
+    let waiter = value::lock_new();
+    let roots = heap::root_values(&[waiter, lock, waiters]);
+    let Some(waiter_lock) = value::as_lock(waiter) else {
+        heap::release_roots(roots);
+        return Err(exc::raise_with_message(
+            RUNTIME_ERROR,
+            "cannot create the waiter lock",
+        ));
+    };
+    waiter_lock.acquire(true);
+    if let Some(mut items) = value::list_items_mut(waiters) {
+        items.push(waiter);
+    }
+    // `RLock._release_save`: drop every recursion level, restore them after.
+    let depth = value::as_lock(lock)
+        .filter(|native| native.is_reentrant())
+        .map_or(1, |native| native.recursion_count().max(1));
+    for _ in 0..depth {
+        condition_lock_call(lock, "release", &[]);
+        if exc::pending() {
+            heap::release_roots(roots);
+            return Err(NONE);
+        }
+    }
+    let notified = match timeout {
+        None => waiter_lock.acquire_timed(true, None),
+        Some(seconds) if seconds > 0.0 => waiter_lock.acquire_timed(true, Some(seconds)),
+        Some(_) => waiter_lock.acquire_timed(false, None),
+    };
+    // `_acquire_restore`: take the lock back before anything else runs.
+    for _ in 0..depth {
+        condition_lock_call(lock, "acquire", &[]);
+    }
+    if !notified {
+        if let Some(mut items) = value::list_items_mut(waiters) {
+            items.retain(|&candidate| candidate != waiter);
+        }
+    }
+    heap::release_roots(roots);
+    if exc::pending() {
+        return Err(NONE);
+    }
+    Ok(notified)
+}
+
+fn condition_timeout(arg: Option<i64>) -> Result<Option<f64>, i64> {
+    match arg {
+        None | Some(NONE) => Ok(None),
+        Some(argument) => semaphore_timeout(argument).map(|d| Some(d.as_secs_f64())),
+    }
+}
+
+/// `Condition.wait(timeout=None)`.
+fn condition_wait(args: &[i64]) -> i64 {
+    let (_, lock, waiters) = match condition_parts(args, "wait") {
+        Ok(parts) => parts,
+        Err(err) => return err,
+    };
+    let timeout = match condition_timeout(args.get(1).copied()) {
+        Ok(timeout) => timeout,
+        Err(err) => return err,
+    };
+    match condition_wait_for_notify(lock, waiters, timeout) {
+        Ok(notified) => value::bool_value(notified),
+        Err(err) => err,
+    }
+}
+
+/// `Condition.wait_for(predicate, timeout=None)`.
+fn condition_wait_for(args: &[i64]) -> i64 {
+    let (_, lock, waiters) = match condition_parts(args, "wait_for") {
+        Ok(parts) => parts,
+        Err(err) => return err,
+    };
+    let Some(&predicate) = args.get(1) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "Condition.wait_for() missing required argument: 'predicate'",
+        );
+    };
+    let mut waittime = match condition_timeout(args.get(2).copied()) {
+        Ok(timeout) => timeout,
+        Err(err) => return err,
+    };
+    let mut endtime: Option<Instant> = None;
+    let mut result = crate::builtins::call(predicate, 0, std::ptr::null());
+    if exc::pending() {
+        return NONE;
+    }
+    while !value::truthy(result) {
+        if let Some(seconds) = waittime {
+            match endtime {
+                None => {
+                    endtime = Some(Instant::now() + Duration::from_secs_f64(seconds.max(0.0)));
+                }
+                Some(end) => {
+                    let now = Instant::now();
+                    if now >= end {
+                        break;
+                    }
+                    waittime = Some((end - now).as_secs_f64());
+                }
+            }
+        }
+        if let Err(err) = condition_wait_for_notify(lock, waiters, waittime) {
+            return err;
+        }
+        result = crate::builtins::call(predicate, 0, std::ptr::null());
+        if exc::pending() {
+            return NONE;
+        }
+    }
+    result
+}
+
+/// `Condition.notify(n=1)` / `Condition.notify_all()`.
+fn condition_notify(args: &[i64], all: bool) -> i64 {
+    let (_, lock, waiters) = match condition_parts(args, "notify") {
+        Ok(parts) => parts,
+        Err(err) => return err,
+    };
+    let count = if all {
+        i64::MAX
+    } else {
+        match args.get(1).copied() {
+            None | Some(NONE) => 1,
+            Some(argument) => match value::as_integer(argument) {
+                Some(count) => count,
+                None => {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!(
+                            "'{}' object cannot be interpreted as an integer",
+                            value::type_name(argument)
+                        ),
+                    )
+                }
+            },
+        }
+    };
+    if !condition_owned(lock) {
+        return exc::raise_with_message(RUNTIME_ERROR, "cannot notify on un-acquired lock");
+    }
+    let woken: Vec<i64> = match value::list_items_mut(waiters) {
+        Some(mut items) => {
+            let take = usize::try_from(count.max(0)).unwrap_or(usize::MAX).min(items.len());
+            items.drain(..take).collect()
+        }
+        None => Vec::new(),
+    };
+    let roots = heap::root_values(&woken);
+    for waiter in woken {
+        if let Some(waiter_lock) = value::as_lock(waiter) {
+            // An already released waiter (its wait timed out) is skipped.
+            waiter_lock.release();
+        }
+    }
+    heap::release_roots(roots);
+    NONE
+}
+
+fn condition_repr(args: &[i64]) -> i64 {
+    let (_, lock, waiters) = match condition_parts(args, "__repr__") {
+        Ok(parts) => parts,
+        Err(err) => return err,
+    };
+    let lock_text = value::repr(lock);
+    if exc::pending() {
+        exc::clear();
+    }
+    let count = value::list_items_mut(waiters).map_or(0, |items| items.len());
+    value::str_alloc(format!("<Condition({lock_text}, {count})>"))
 }
 
 // threading.excepthook / threading._dangling

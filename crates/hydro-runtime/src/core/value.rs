@@ -1343,9 +1343,6 @@ impl ThreadState {
 pub(crate) struct EventState {
     flag: Mutex<bool>,
     changed: Condvar,
-    /// Set when `threading.Condition` (rather than `threading.Event`) created
-    /// this value: its lock-ownership checks and `notify` semantics differ.
-    condition: AtomicBool,
 }
 
 impl EventState {
@@ -1353,19 +1350,7 @@ impl EventState {
         EventState {
             flag: Mutex::new(false),
             changed: Condvar::new(),
-            condition: AtomicBool::new(false),
         }
-    }
-
-    /// Marks this event as the backing state of a `threading.Condition`.
-    pub(crate) fn mark_condition(&self) {
-        self.condition
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Whether the value was created as a `threading.Condition`.
-    pub(crate) fn is_condition(&self) -> bool {
-        self.condition.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn flag(&self) -> std::sync::MutexGuard<'_, bool> {
@@ -16623,16 +16608,6 @@ pub(crate) fn thread_new_with_daemon(
 /// Allocates a `threading.Event` object.
 pub(crate) fn event_new() -> i64 {
     alloc(KIND_EVENT, ObjData::Event(EventState::new()))
-}
-
-/// Allocates a `threading.Condition` backing value (an event with the
-/// condition-lock ownership protocol enabled).
-pub(crate) fn condition_new() -> i64 {
-    let value = event_new();
-    if let Some(event) = as_event(value) {
-        event.mark_condition();
-    }
-    value
 }
 
 /// Allocates a `queue.Queue` object. `maxsize <= 0` means unbounded.

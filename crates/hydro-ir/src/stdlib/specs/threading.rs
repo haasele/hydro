@@ -119,9 +119,26 @@ pub static THREADING: ModuleSpec = ModuleSpec {
         f("_barrier_parties", 1, 1, Type::Int),
         f("_barrier_n_waiting", 1, 1, Type::Int),
         f("_barrier_broken", 1, 1, Type::Bool),
-        // `Condition(lock=None)`: lock/notify surface used by
-        // `concurrent.futures`; the runtime backs it with the Event object.
-        f("Condition", 0, 1, Type::Any),
+        // `Condition(lock=None)`: a native class with a real lock and a
+        // waiter list; the `_condition_*` entries are its method bodies.
+        kw("Condition", 0, 1, Type::Any, &["lock"]),
+        kw_dynamic("_condition_init", 1, 2, Type::None, &["self", "lock"]),
+        f("_condition_acquire", 1, 3, Type::Any),
+        f("_condition_release", 1, 1, Type::None),
+        f("_condition_enter", 1, 1, Type::Any),
+        f("_condition_exit", 1, 4, Type::Any),
+        kw_dynamic("_condition_wait", 1, 2, Type::Any, &["self", "timeout"]),
+        kw_dynamic(
+            "_condition_wait_for",
+            2,
+            3,
+            Type::Any,
+            &["self", "predicate", "timeout"],
+        ),
+        kw_dynamic("_condition_notify", 1, 2, Type::None, &["self", "n"]),
+        f("_condition_notify_all", 1, 1, Type::None),
+        f("_condition_is_owned", 1, 1, Type::Bool),
+        f("_condition_repr", 1, 1, Type::Str),
         f("get_ident", 0, 0, Type::Int),
         f("active_count", 0, 0, Type::Int),
         // `enumerate()`: the live `Thread` objects, main thread first.
