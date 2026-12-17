@@ -16383,6 +16383,18 @@ fn container_native_class(name: &str) -> i64 {
 /// Used to recognise the native-class subclass instances that unwrap a
 /// builtin payload, without paying an attribute-table lock on every ordinary
 /// instance.
+/// Whether instances of `class` are native `super`/`property`/`TaskGroup`
+/// receivers (class-level markers); such instances stay off the plain fast
+/// paths. Callers cache the answer per class epoch.
+pub(crate) fn class_marks_native_receiver(class: i64) -> bool {
+    class_carries_marker(class, SUPER_CLASS_MARKER)
+        || class_carries_marker(class, PROPERTY_CLASS_MARKER)
+        || matches!(
+            class_lookup(class, crate::modules::asyncio::TASK_GROUP_MARKER),
+            Some(ClassEntry::Attr(marker)) if marker == TRUE
+        )
+}
+
 fn class_carries_marker(class: i64, marker: &str) -> bool {
     let Some(state) = as_class(class) else {
         return false;

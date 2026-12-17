@@ -607,7 +607,7 @@ fn current_task() -> i64 {
 // -------------------------------------------------------------------------
 
 /// Marker attribute identifying the native `TaskGroup` class.
-const TASK_GROUP_MARKER: &str = "__asyncio_task_group__";
+pub(crate) const TASK_GROUP_MARKER: &str = "__asyncio_task_group__";
 const TASK_GROUP_TASKS: &str = "_tasks";
 
 /// `asyncio.TaskGroup()`: the native class's zero-argument constructor.

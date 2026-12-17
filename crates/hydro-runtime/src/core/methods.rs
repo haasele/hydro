@@ -5274,6 +5274,13 @@ fn plain_class_uncached(class: i64) -> bool {
             return false;
         }
     }
+    // Class-level markers of native-class subclasses (super, property,
+    // TaskGroup) keep their receivers on the slow paths. They depend only on
+    // the class, so they are decided once per class and epoch here instead of
+    // probing the class on every call.
+    if value::class_marks_native_receiver(class) {
+        return false;
+    }
     !plain_hook_defined(class, "__getattribute__")
         && !plain_hook_defined(class, "__getattr__")
         && !plain_hook_defined(class, "__setattr__")
@@ -5320,11 +5327,8 @@ fn plain_instance_class_of(obj: i64) -> Option<i64> {
     // Instances of native-class subclasses carry a reserved payload or class
     // marker that getattr/call/instance_method dispatch before the generic
     // instance branch; keep them off the plain-instance fast paths.
-    if value::as_path(obj).is_some()
-        || value::as_super(obj).is_some()
-        || value::as_descriptor(obj).is_some()
-        || crate::modules::asyncio::is_task_group(obj)
-    {
+    // Only the instance-level `Path` payload still needs a per-object check.
+    if value::as_path(obj).is_some() {
         return None;
     }
     Some(class)
