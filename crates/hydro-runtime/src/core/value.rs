@@ -4403,6 +4403,12 @@ pub(crate) struct Attributes {
     /// attribute access; a table that never held one answers them with a single
     /// atomic load instead of locking and hashing.
     has_reserved: AtomicBool,
+    /// One bit per hash bucket of the reserved names ever stored here. A probe
+    /// for a payload that cannot be present (`as_list` on a `deque`, `as_str`
+    /// on a `BytesIO`, ...) answers from this word alone instead of locking
+    /// the table and scanning it; a set bit only means "maybe". Bits are never
+    /// cleared, so a removed name just costs the ordinary locked lookup.
+    reserved_mask: AtomicU64,
     /// Live instance mapping (`0` when `__dict__` was never materialised).
     live: AtomicI64,
 }
@@ -4456,6 +4462,17 @@ impl std::hash::Hasher for NameHasher {
 /// `String`-keyed map using [`NameHasher`].
 pub(crate) type NameMap<V> = HashMap<String, V, std::hash::BuildHasherDefault<NameHasher>>;
 
+/// The [`Attributes::reserved_mask`] bit of a reserved name (FNV-1a folded to
+/// six bits).
+#[inline]
+fn reserved_name_bit(name: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in name.as_bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    1u64 << ((hash >> 32) & 63)
+}
+
 impl Attributes {
     fn new() -> Attributes {
         Attributes {
@@ -4464,6 +4481,7 @@ impl Attributes {
             index_valid: AtomicBool::new(true),
             has_entries: AtomicBool::new(false),
             has_reserved: AtomicBool::new(false),
+            reserved_mask: AtomicU64::new(0),
             live: AtomicI64::new(0),
         }
     }
@@ -4551,7 +4569,14 @@ impl Attributes {
             return None;
         }
         let reserved = name.starts_with('\u{0}');
-        if reserved && !self.has_reserved.load(std::sync::atomic::Ordering::Acquire) {
+        if reserved
+            && (!self.has_reserved.load(std::sync::atomic::Ordering::Acquire)
+                || self
+                    .reserved_mask
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    & reserved_name_bit(name)
+                    == 0)
+        {
             return None;
         }
         if !reserved {
@@ -4588,6 +4613,10 @@ impl Attributes {
     /// Stores `name` in a locked table, keeping the first insertion position.
     fn set_entry(&self, entries: &mut Vec<(String, i64)>, owner: i64, name: &str, value: i64) {
         if name.starts_with('\u{0}') {
+            // The mask is published before `has_reserved`, so a reader that
+            // sees the flag also sees the bit.
+            self.reserved_mask
+                .fetch_or(reserved_name_bit(name), std::sync::atomic::Ordering::AcqRel);
             self.has_reserved
                 .store(true, std::sync::atomic::Ordering::Release);
         }
