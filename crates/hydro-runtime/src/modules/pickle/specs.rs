@@ -4,6 +4,15 @@ use super::*;
 
 static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
     (
+        "loads",
+        native_dynamic_member(
+            "loads",
+            1,
+            5,
+            &["data", "fix_imports", "encoding", "errors", "buffers"],
+        ),
+    ),
+    (
         "Pickler.__init__",
         native_dynamic_member("Pickler.__init__", 1, 3, &["self", "file", "protocol"]),
     ),
@@ -59,6 +68,18 @@ static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
     (
         "PickleBuffer.__bytes__",
         native_member("PickleBuffer.__bytes__", 1, 1),
+    ),
+    (
+        "PickleBuffer.__init__",
+        native_dynamic_member("PickleBuffer.__init__", 1, 2, &["self", "buffer"]),
+    ),
+    (
+        "PickleBuffer.__buffer__",
+        native_dynamic_member("PickleBuffer.__buffer__", 1, 2, &["self", "flags"]),
+    ),
+    (
+        "PickleBuffer.__release_buffer__",
+        native_dynamic_member("PickleBuffer.__release_buffer__", 1, 2, &["self", "buffer"]),
     ),
 ];
 
