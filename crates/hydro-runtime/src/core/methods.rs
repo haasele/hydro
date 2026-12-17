@@ -478,13 +478,13 @@ pub(crate) fn call(
     if value::as_list(obj).is_some() {
         return list_method(obj, &method, &args);
     }
-    if value::as_dict(obj).is_some() {
+    if value::dict_data(obj).is_some() {
         return dict_method(obj, &method, &args);
     }
     if value::as_tuple(obj).is_some() {
         return tuple_method(obj, &method, &args);
     }
-    if value::as_set(obj).is_some() {
+    if value::set_data(obj).is_some() {
         return set_method(obj, &method, &args);
     }
     if value::as_lock(obj).is_some() {
@@ -1694,13 +1694,13 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
         if value::as_list(obj).is_some() {
             return list_method(obj, method, &args);
         }
-        if value::as_dict(obj).is_some() {
+        if value::dict_data(obj).is_some() {
             return dict_method(obj, method, &args);
         }
         if value::as_tuple(obj).is_some() {
             return tuple_method(obj, method, &args);
         }
-        if value::as_set(obj).is_some() {
+        if value::set_data(obj).is_some() {
             return set_method(obj, method, &args);
         }
         return attribute_error(obj, method);
@@ -2355,7 +2355,7 @@ fn annotations_descriptor_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 return err;
             }
             let (owner, annotations) = (args[0], args[1]);
-            if value::as_dict(annotations).is_none() {
+            if value::dict_data(annotations).is_none() {
                 return type_error(format!(
                     "__annotations__ must be set to a dictionary, not a '{}'",
                     value::type_name(annotations)
@@ -3563,7 +3563,7 @@ pub(crate) fn call_kw(
         }
         return list_method(obj, &method, args.as_slice());
     }
-    if value::as_dict(obj).is_some() {
+    if value::dict_data(obj).is_some() {
         match method.as_str() {
             // `d.update([source], **kwargs)`: keywords are entries layered on
             // top of the positional source, with later keys winning.
@@ -5998,7 +5998,7 @@ fn default_reduce_state(obj: i64) -> i64 {
         return object_getstate_entry(arguments.as_ptr());
     }
     match optional_attribute(obj, "__dict__") {
-        Some(dictionary) if value::as_dict(dictionary).is_some_and(|pairs| !pairs.is_empty()) => {
+        Some(dictionary) if value::dict_data(dictionary).is_some_and(|dict| !dict.is_empty()) => {
             dictionary
         }
         _ => NONE,
@@ -6022,7 +6022,7 @@ fn reduce_newobj(self_value: i64, class: i64) -> i64 {
         if value::as_tuple(args).is_none() {
             return type_error("__getnewargs_ex__ must return a tuple of args".to_string());
         }
-        if value::as_dict(keywords).is_none() {
+        if value::dict_data(keywords).is_none() {
             return type_error("__getnewargs_ex__ must return a dict of kwargs".to_string());
         }
         let newobj = value::function_new_with_flags(
@@ -6219,7 +6219,11 @@ fn default_reduce(obj: i64, protocol: i64) -> i64 {
         NONE
     };
     let list_root = crate::heap::root_values(std::slice::from_ref(&listiter));
-    let dictiter = if value::mapping_pairs(obj).is_some() {
+    let dictiter = if value::dict_data(obj).is_some()
+        || value::as_defaultdict(obj).is_some()
+        || crate::modules::collections::is_ordereddict_instance(obj)
+        || value::native_dict_data(obj, false).is_some()
+    {
         reduce_container_iterator(obj)
     } else {
         NONE
@@ -6662,7 +6666,7 @@ pub(crate) fn function_globals_or_empty(function: i64) -> Option<i64> {
 /// through `globals()["__builtins__"]` is replaced by its namespace dict, and a
 /// missing binding reports the interpreter's `builtins` dict.
 fn builtins_mapping(value_to_map: i64) -> Option<i64> {
-    if value::as_dict(value_to_map).is_some() {
+    if value::dict_data(value_to_map).is_some() {
         return Some(value_to_map);
     }
     let module = value::as_module(value_to_map)?;
@@ -6683,12 +6687,8 @@ fn function_builtins_value(function: i64) -> i64 {
         return builtins;
     }
     if let Some(namespace) = function_globals_or_empty(function) {
-        if let Some(builtins) = value::as_dict(namespace)
-            .and_then(|pairs| {
-                pairs.iter().find_map(|(key, item)| {
-                    (value::as_str(*key) == Some("__builtins__")).then_some(*item)
-                })
-            })
+        if let Some(builtins) = value::dict_data(namespace)
+            .and_then(|dict| dict.get_str("__builtins__"))
             .and_then(builtins_mapping)
         {
             return builtins;
@@ -6976,7 +6976,7 @@ fn container_subclass_type_name(obj: i64) -> Option<&'static str> {
         Some("list")
     } else if value::as_tuple(obj).is_some() {
         Some("tuple")
-    } else if value::as_set(obj).is_some() {
+    } else if value::set_data(obj).is_some() {
         Some("set")
     } else {
         None
@@ -7002,9 +7002,9 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     // A subclass of a native container (`class L(list): data = []`) keeps its
     // class attributes and overrides ahead of the builtin container methods.
     if value::as_list(obj).is_some()
-        || value::as_dict(obj).is_some()
+        || value::dict_data(obj).is_some()
         || value::as_tuple(obj).is_some()
-        || value::as_set(obj).is_some()
+        || value::set_data(obj).is_some()
         || value::as_str(obj).is_some()
         || value::as_bytes(obj).is_some()
     {
@@ -7693,7 +7693,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
         }
     }
     if !has_instance_container_payload(obj)
-        && value::as_dict(obj).is_some()
+        && value::dict_data(obj).is_some()
         && matches!(
             attr,
             "get"
@@ -7715,7 +7715,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     {
         return value::bound_method_new(obj, attr.to_string());
     }
-    if !has_instance_container_payload(obj) && value::as_set(obj).is_some() {
+    if !has_instance_container_payload(obj) && value::set_data(obj).is_some() {
         // Native bound method values let set methods be passed as callbacks
         // (`_SINGLE_CELLS.issuperset` in rich) as well as called.
         if matches!(
@@ -8983,7 +8983,7 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
             "__name__" | "__qualname__" if value::as_str(new_value).is_none() => {
                 return type_error(format!("{attr} must be set to a string object"));
             }
-            "__dict__" if value::as_dict(new_value).is_none() => {
+            "__dict__" if value::dict_data(new_value).is_none() => {
                 return type_error(format!(
                     "__dict__ must be set to a dictionary, not a '{}'",
                     value::type_name(new_value)
@@ -8992,7 +8992,7 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
             "__defaults__" if new_value != NONE && value::as_tuple(new_value).is_none() => {
                 return type_error("__defaults__ must be set to a tuple object".to_string());
             }
-            "__kwdefaults__" if new_value != NONE && value::as_dict(new_value).is_none() => {
+            "__kwdefaults__" if new_value != NONE && value::dict_data(new_value).is_none() => {
                 return type_error("__kwdefaults__ must be set to a dict object".to_string());
             }
             "__code__" if value::as_code(new_value).is_none() => {
@@ -9077,7 +9077,7 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
         // The `type` builtin carries the class annotations slot that every
         // other builtin does not have: `type.__annotations__ = {...}`.
         if is_builtin_type_type(obj) && attr == "__annotations__" {
-            if value::as_dict(new_value).is_none() {
+            if value::dict_data(new_value).is_none() {
                 return type_error(format!(
                     "__annotations__ must be set to a dictionary, not a '{}'",
                     value::type_name(new_value)
@@ -11535,12 +11535,12 @@ fn str_maketrans(args: &[i64]) -> i64 {
             }
         }
         None => {
-            let Some(source) = value::as_dict_data(first) else {
+            let Some(source) = value::dict_data(first) else {
                 return type_error(
                     "if you give only one argument to maketrans it must be a dict".to_string(),
                 );
             };
-            for &(key, item) in source.entries() {
+            for (key, item) in source.live_entries() {
                 if let Some(text) = value::as_str(key) {
                     let mut chars = text.chars();
                     let (Some(character), None) = (chars.next(), chars.next()) else {
@@ -12918,7 +12918,7 @@ fn str_method(obj: i64, s: String, method: &str, args: &[i64]) -> i64 {
             }
             // CPython accepts either a mapping or a 256-entry sequence
             // (`email.quoprimime` builds a list of per-octet replacements).
-            let dict_table = value::as_dict_data(args[0]);
+            let dict_table = value::dict_data(args[0]);
             let seq_table = if dict_table.is_none() {
                 match value::as_list(args[0]).or_else(|| value::as_tuple(args[0])) {
                     Some(items) => Some(items),
@@ -17135,7 +17135,7 @@ fn set_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("set", method, args.len(), 0, 0) {
                 return err;
             }
-            ops::int_result(value::as_set(obj).map_or(0, |items| items.len() as i64))
+            ops::int_result(value::set_data(obj).map_or(0, |data| data.len() as i64))
         }
         "add" => {
             if let Some(err) = check_arity("set", method, args.len(), 1, 1) {
@@ -17343,7 +17343,7 @@ fn dict_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_hashable(args[0]) {
                 return err;
             }
-            let found = value::as_dict_data(obj).is_some_and(|dict| dict.find(args[0]).is_some());
+            let found = value::dict_data(obj).is_some_and(|dict| dict.find(args[0]).is_some());
             if exc::pending() {
                 return NONE;
             }
@@ -17353,7 +17353,7 @@ fn dict_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("dict", method, args.len(), 0, 0) {
                 return err;
             }
-            crate::ops::int_result(value::as_dict(obj).map_or(0, |pairs| pairs.len() as i64))
+            crate::ops::int_result(value::dict_data(obj).map_or(0, |dict| dict.len() as i64))
         }
         "get" => {
             if let Some(err) = check_arity("dict", method, args.len(), 1, 2) {
@@ -17362,7 +17362,7 @@ fn dict_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_hashable(args[0]) {
                 return err;
             }
-            let found = value::as_dict_data(obj).and_then(|dict| {
+            let found = value::dict_data(obj).and_then(|dict| {
                 dict.find(args[0])
                     .map(|position| dict.entries()[position].1)
             });
@@ -17386,10 +17386,10 @@ fn dict_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             }
             let key = args[0];
             let default = args.get(1).copied().unwrap_or(NONE);
-            if let Some(position) = value::as_dict_data(obj).and_then(|dict| dict.find(key)) {
-                return value::as_dict_data(obj)
-                    .map(|dict| dict.entries()[position].1)
-                    .unwrap_or(default);
+            if let Some(existing) = value::dict_data(obj)
+                .and_then(|dict| dict.find(key).map(|position| dict.entries()[position].1))
+            {
+                return existing;
             }
             if let Some(mut pairs) = value::dict_pairs_mut(obj) {
                 container::dict_insert_barrier(obj, &mut pairs, key, default);
@@ -17624,7 +17624,7 @@ fn dict_native_method(method: &str, args: &[i64], keywords: &[(String, i64)]) ->
                 return err;
             }
             let key = rest[0];
-            if let Some(found) = value::as_dict_data(storage)
+            if let Some(found) = value::dict_data(storage)
                 .and_then(|dict| dict.find(key).map(|position| dict.entries()[position].1))
             {
                 return found;
@@ -17732,7 +17732,7 @@ fn dict_keyword_entry(argv: *const i64, method: &str) -> i64 {
 /// A plain `dict` is its own storage; a native `dict` subclass instance gets
 /// its reserved storage dict, created on demand.
 fn dict_mapping_storage(receiver: i64) -> Option<i64> {
-    if value::as_dict_data(receiver).is_some() {
+    if value::dict_data(receiver).is_some() {
         return Some(receiver);
     }
     value::native_dict_data(receiver, true)
@@ -17782,7 +17782,8 @@ fn dict_update(storage: i64, rest: &[i64], keywords: &[(String, i64)]) -> i64 {
 }
 
 fn dict_popitem(receiver: i64, storage: i64) -> i64 {
-    let last = value::as_dict(storage).and_then(|pairs| pairs.last().map(|(key, _)| *key));
+    let last =
+        value::dict_data(storage).and_then(|dict| dict.last_live_entry().map(|(key, _)| key));
     let Some(key) = last else {
         return exc::raise_with_message(KEY_ERROR, "popitem(): dictionary is empty");
     };
@@ -17839,7 +17840,7 @@ fn dict_fromkeys(receiver: i64, rest: &[i64]) -> i64 {
         } else {
             receiver
         }
-    } else if value::as_dict(receiver).is_some() {
+    } else if value::dict_data(receiver).is_some() {
         // A plain dict instance reached through its classmethod builds a
         // plain dict, like `dict.fromkeys`.
         NONE

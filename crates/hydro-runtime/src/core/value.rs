@@ -6038,10 +6038,9 @@ impl Attributes {
 
     /// The value stored under `name` in a live mapping, if any.
     fn live_lookup(mapping: i64, name: &str) -> Option<i64> {
-        as_dict_data(mapping).and_then(|dict| {
-            dict.entries()
-                .iter()
-                .find_map(|(key, value)| (as_str(*key) == Some(name)).then_some(*value))
+        dict_data(mapping).and_then(|dict| {
+            dict.live_entries()
+                .find_map(|(key, value)| (as_str(key) == Some(name)).then_some(value))
         })
     }
 
@@ -6198,11 +6197,10 @@ impl Attributes {
                 }
                 continue;
             };
-            let visible: Vec<(String, i64)> = match as_dict_data(mapping) {
+            let visible: Vec<(String, i64)> = match dict_data(mapping) {
                 Some(dict) => dict
-                    .entries()
-                    .iter()
-                    .filter_map(|(key, value)| as_str(*key).map(|name| (name.to_string(), *value)))
+                    .live_entries()
+                    .filter_map(|(key, value)| as_str(key).map(|name| (name.to_string(), value)))
                     .collect(),
                 None => Vec::new(),
             };
@@ -6243,10 +6241,11 @@ impl Attributes {
             }
             let removed = {
                 let mut dict = dict_pairs_mut(mapping)?;
+                // The guard's backing slice may contain tombstones; only live
+                // entries are candidates for removal.
                 let key = dict
-                    .entries()
-                    .iter()
-                    .find_map(|(key, _)| (as_str(*key) == Some(name)).then_some(*key))?;
+                    .live_entries()
+                    .find_map(|(key, _)| (as_str(key) == Some(name)).then_some(key))?;
                 dict.remove(key).map(|(_, value)| value)
             };
             // Keep the reflection cache from resurrecting the removed name.
@@ -6364,11 +6363,10 @@ impl Attributes {
         let Some(mapping) = self.live_dict() else {
             return;
         };
-        let visible: Vec<(String, i64)> = match as_dict_data(mapping) {
+        let visible: Vec<(String, i64)> = match dict_data(mapping) {
             Some(dict) => dict
-                .entries()
-                .iter()
-                .filter_map(|(key, value)| as_str(*key).map(|name| (name.to_string(), *value)))
+                .live_entries()
+                .filter_map(|(key, value)| as_str(key).map(|name| (name.to_string(), value)))
                 .collect(),
             None => return,
         };
@@ -10199,7 +10197,7 @@ pub(crate) fn instance_set_dict(instance: i64, mapping: i64) -> bool {
     let Some(attrs) = instance_attributes(instance) else {
         return false;
     };
-    if as_dict(mapping).is_none() {
+    if dict_data(mapping).is_none() {
         return false;
     }
     attrs.adopt_live_dict(instance, mapping);
@@ -10373,9 +10371,12 @@ pub(crate) fn as_list(v: i64) -> Option<&'static [i64]> {
     container_payload_of(v, KIND_LIST).and_then(as_list)
 }
 
-/// Borrows a dict's payload (entries plus key index).
+/// The raw indexed payload of a dict (or of a mapping instance).
+///
+/// Never compacts tombstones; callers that need a dense slice go through
+/// [`as_dict_data`] or [`as_dict`].
 #[inline]
-pub(crate) fn as_dict_data(v: i64) -> Option<&'static DictData> {
+pub(crate) fn dict_data(v: i64) -> Option<&'static DictData> {
     if !is_heap(v) {
         return None;
     }
@@ -10383,16 +10384,34 @@ pub(crate) fn as_dict_data(v: i64) -> Option<&'static DictData> {
     let obj = unsafe { as_obj(v) }?;
     if obj.kind == KIND_DICT {
         // SAFETY: the allocator installed a `DictData` payload for this kind.
-        return Some(unsafe { &*(obj.data as *const crate::core::container::DictData) });
+        return match obj.data_ref() {
+            ObjDataRef::Dict(data) => Some(data),
+            _ => None,
+        };
     }
     if obj.kind == KIND_INSTANCE {
         // A mapping instance such as `os.environ` (`os._Environ`) carries its
         // backing dict as a hidden attribute; the mapping protocol and the
         // environment helpers read the live entries through it.
         let storage = instance_attr(v, MAPPING_STORAGE_ATTR)?;
-        return as_dict_data(storage);
+        return dict_data(storage);
     }
     None
+}
+
+/// Borrows a dict's payload (entries plus key index), compacting tombstones
+/// so the returned backing entries are dense.
+#[inline]
+pub(crate) fn as_dict_data(v: i64) -> Option<&'static DictData> {
+    let data = dict_data(v)?;
+    if data.has_tombstones() {
+        // Readers need a dense backing slice; tombstones are compacted under
+        // the graph lock so a concurrent mutator cannot race the rewrite.
+        let _graph = crate::heap::graph_lock();
+        // SAFETY: rooted object; payload is a `DictData`; graph lock held.
+        unsafe { (*(data as *const DictData as *mut DictData)).compact() };
+    }
+    Some(data)
 }
 
 /// Hidden instance attribute that stores a mapping instance's backing dict.
@@ -10428,10 +10447,16 @@ pub(crate) fn as_set(v: i64) -> Option<&'static [i64]> {
         // A `set`/`frozenset` subclass instance behaves as the set it carries.
         return container_payload_of(v, KIND_SET).and_then(as_set);
     }
-    match obj.data_ref() {
-        ObjDataRef::Set(data) => Some(data.items()),
-        _ => None,
+    // SAFETY: the allocator installed a `SetData` payload for this kind.
+    // Readers need a dense backing slice; tombstones are compacted under the
+    // graph lock so a concurrent mutator cannot race the rewrite.
+    let data = obj.data as *mut SetData;
+    if unsafe { (*data).has_tombstones() } {
+        let _graph = crate::heap::graph_lock();
+        // SAFETY: rooted object; payload is a `SetData`; graph lock held.
+        unsafe { (*data).compact() };
     }
+    Some(unsafe { (*data).items() })
 }
 
 /// The indexed payload of a set (or of a `set`/`frozenset` subclass instance).
@@ -10477,7 +10502,7 @@ pub(crate) fn is_exact_frozenset(v: i64) -> bool {
 
 /// Whether `v` is a mutable `set` (including a `set` subclass instance).
 pub(crate) fn is_plain_set(v: i64) -> bool {
-    as_set(v).is_some() && !is_frozen_set(v)
+    set_data(v).is_some() && !is_frozen_set(v)
 }
 
 /// The set payload a frozenset instance owns, for callers that need the
@@ -11107,6 +11132,10 @@ pub(crate) fn list_items_mut(v: i64) -> Option<ContainerGuard<Vec<i64>>> {
 }
 
 /// Returns exclusive access to a dict's payload. See [`list_items_mut`].
+///
+/// Guard acquisition deliberately does not compact: removal loops mutate the
+/// payload in place with tombstones, so compaction is left to readers and
+/// bulk operations. Callers iterating the guard must use [`DictData::live_entries`].
 pub(crate) fn dict_pairs_mut(v: i64) -> Option<ContainerGuard<DictData>> {
     let graph = lock_container(v, KIND_DICT)?;
     // SAFETY: see `list_items_mut`.
@@ -11134,7 +11163,8 @@ pub(crate) fn set_items_mut(v: i64) -> Option<ContainerGuard<Vec<i64>>> {
     match obj.data_mut() {
         ObjDataMut::Set(data) => {
             // The caller may mutate the raw vector arbitrarily; drop the index
-            // so a later lookup cannot trust it.
+            // so a later lookup cannot trust it. `invalidate` compacts first,
+            // so the handed-out vector is dense and tombstone-free.
             data.invalidate();
             Some(ContainerGuard::new(&mut data.items, graph))
         }
@@ -13872,7 +13902,7 @@ fn validate_class_namespace(metaclass: i64, namespace: i64, metaclass_is_class: 
 /// Whether `value` can serve as a class-body namespace (`PyMapping_Check`:
 /// a mapping-like object accepts item access).
 fn is_mapping_namespace(value: i64) -> bool {
-    if as_dict(value).is_some() {
+    if dict_data(value).is_some() {
         return true;
     }
     let class = type_class(value);
@@ -15492,10 +15522,9 @@ pub(crate) fn default_for_param(
     match assigned_kwdefaults {
         None => param.default,
         Some(NONE) => None,
-        Some(dictionary) => as_dict(dictionary).and_then(|pairs| {
-            pairs.iter().find_map(|(key, item)| {
-                (as_str(*key) == Some(param.name.as_str())).then_some(*item)
-            })
+        Some(dictionary) => dict_data(dictionary).and_then(|data| {
+            data.live_entries()
+                .find_map(|(key, item)| (as_str(key) == Some(param.name.as_str())).then_some(item))
         }),
     }
 }
@@ -15713,9 +15742,9 @@ pub(crate) fn function_attribute(function: i64, name: &str) -> Option<i64> {
         return Some(FALSE);
     }
     if let Some(dictionary) = shared_function_attr_dict_existing(function) {
-        if let Some(value) = as_dict(dictionary)?
-            .iter()
-            .find_map(|(key, item)| (as_str(*key) == Some(name)).then_some(*item))
+        if let Some(value) = dict_data(dictionary)?
+            .live_entries()
+            .find_map(|(key, item)| (as_str(key) == Some(name)).then_some(item))
         {
             return Some(value);
         }
@@ -15724,9 +15753,9 @@ pub(crate) fn function_attribute(function: i64, name: &str) -> Option<i64> {
     if dictionary == NONE {
         return None;
     }
-    as_dict(dictionary)?
-        .iter()
-        .find_map(|(key, item)| (as_str(*key) == Some(name)).then_some(*item))
+    dict_data(dictionary)?
+        .live_entries()
+        .find_map(|(key, item)| (as_str(key) == Some(name)).then_some(item))
 }
 
 /// Class-protocol attributes of a builtin type spelling.
@@ -15868,7 +15897,7 @@ pub(crate) fn function_setattr(function: i64, name: &str, new_value: i64) -> boo
             true
         }
         "__dict__" => {
-            if as_dict(new_value).is_none() {
+            if dict_data(new_value).is_none() {
                 return false;
             }
             if let Some(entry) = shared_function_entry(function) {
@@ -16274,12 +16303,12 @@ pub(crate) fn function_from_code(code: i64, globals: i64, name: Option<String>) 
     } = snapshot;
     // bpo-42990: an explicit `__builtins__` in the supplied globals wins; a
     // namespace without one inherits the builtins of the code's source scope.
-    let explicit_builtins = as_dict(globals).and_then(|pairs| {
-        pairs.iter().find_map(|(key, item)| {
-            (as_str(*key) == Some("__builtins__"))
-                .then_some(*item)
+    let explicit_builtins = dict_data(globals).and_then(|data| {
+        data.live_entries().find_map(|(key, item)| {
+            (as_str(key) == Some("__builtins__"))
+                .then_some(item)
                 .and_then(|bound| {
-                    if as_dict(bound).is_some() {
+                    if dict_data(bound).is_some() {
                         Some(bound)
                     } else {
                         as_module(bound).map(|module| crate::modules::module_dict(module.name()))
@@ -17850,9 +17879,8 @@ fn dict_instance_truthy(v: i64, class: i64) -> bool {
         }
     }
     native_dict_data(v, false)
-        .and_then(as_dict)
-        .map(|pairs| !pairs.is_empty())
-        .unwrap_or(false)
+        .and_then(dict_data)
+        .is_some_and(|data| !data.is_empty())
 }
 
 /// Native `dict` class carrying CPython's mapping surface.
@@ -19378,9 +19406,9 @@ pub(crate) fn truthy(v: i64) -> bool {
             // A view is truthy when it has visible elements, like a sequence.
             Some(ObjDataRef::MemoryView(state)) => !state.is_empty(),
             // Dict views have the truthiness of the dict they observe.
-            Some(ObjDataRef::DictView(state)) => as_dict(state.dict)
-                .map(|pairs| !pairs.is_empty())
-                .unwrap_or(false),
+            Some(ObjDataRef::DictView(state)) => {
+                dict_data(state.dict).is_some_and(|data| !data.is_empty())
+            }
             // `super` proxies and descriptor values are always truthy.
             Some(ObjDataRef::Super(_)) | Some(ObjDataRef::Descriptor(_)) => true,
             // User exception subclass instances were resolved before the
@@ -19456,8 +19484,8 @@ fn instance_truthy(v: i64, class: i64) -> bool {
     if let Some(payload) = scalar_payload(v) {
         return truthy(payload);
     }
-    if let Some(items) = container_payload(v).and_then(as_set) {
-        return !items.is_empty();
+    if let Some(data) = container_payload(v).and_then(set_data) {
+        return !data.is_empty();
     }
     if is_native_dict_subclass(class) && !dict_subclass_overrides_truthiness(class) {
         return dict_instance_truthy(v, class);
@@ -20562,7 +20590,7 @@ fn repr_depth(v: i64) -> String {
             "[...]".to_string()
         } else if as_tuple(v).is_some() {
             "(...)".to_string()
-        } else if as_dict(v).is_some() || as_set(v).is_some() {
+        } else if dict_data(v).is_some() || set_data(v).is_some() {
             "{...}".to_string()
         } else {
             "...".to_string()
