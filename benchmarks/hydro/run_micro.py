@@ -47,6 +47,7 @@ WORKLOADS = [
     ("math_loop", "math_loop.py", 5),
     ("json_dumps", "json_dumps.py", 5),
     ("json_loads", "json_loads.py", 5),
+    ("pickle_roundtrip", "pickle_roundtrip.py", 5),
     ("levenshtein", "levenshtein.py", 5),
     ("threads_serial", "threads_serial.py", 5),
     ("threads_parallel", "threads_parallel.py", 5),

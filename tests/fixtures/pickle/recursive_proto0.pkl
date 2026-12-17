@@ -1,0 +1,9 @@
+((lp0
+g0
+a(dp1
+Vself
+p2
+g1
+sg0
+tp3
+.

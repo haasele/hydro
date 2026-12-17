@@ -399,24 +399,31 @@ fn pickle_roundtrips_containers_and_functions() {
             hydro_true()
         );
 
-        // Function values round-trip through their wrapper address.
+        // Arbitrary native callbacks are not pickleable; the native writer
+        // rejects them with a Python exception instead of encoding a wrapper
+        // address.
         let encoded = module("pickle", "dumps", &[function(add_one_worker, 1, "add_one")]);
-        assert_eq!(hydro_exc_pending(), 0);
-        let restored = module("pickle", "loads", &[encoded]);
-        assert_eq!(hydro_exc_pending(), 0);
-        assert_eq!(decode(hydro_call(restored, 1, [int(41)].as_ptr())), 42);
+        assert_eq!(encoded, hydro_none());
+        assert_eq!(hydro_exc_tag(), hydro_ir::ExcKind::Exception.tag() as i64);
+        hydro_exc_clear();
 
         // Unsupported values and malformed payloads are reported.
         let lock = module("threading", "Lock", &[]);
         assert_eq!(module("pickle", "dumps", &[lock]), hydro_none());
-        assert_eq!(hydro_exc_tag(), 1); // TypeError
+        assert_eq!(hydro_exc_tag(), hydro_ir::ExcKind::Exception.tag() as i64);
         hydro_exc_clear();
         assert_eq!(module("pickle", "loads", &[text("zz")]), hydro_none());
+        assert_eq!(hydro_exc_tag(), 1); // TypeError: unicode input
+        hydro_exc_clear();
+        let malformed = hydro_bytes_new(b"zz".as_ptr(), 2);
+        assert_eq!(module("pickle", "loads", &[malformed]), hydro_none());
         // `pickle.UnpicklingError` is a real `Exception` subclass, so the
         // pending tag is `Exception` (not the old `ValueError`).
         assert_eq!(hydro_exc_tag(), hydro_ir::ExcKind::Exception.tag() as i64);
         hydro_exc_clear();
-        assert_eq!(module("pickle", "loads", &[text("0000")]), hydro_none());
+        let invalid = hydro_bytes_new(b"0000".as_ptr(), 4);
+        assert_eq!(module("pickle", "loads", &[invalid]), hydro_none());
+        assert_eq!(hydro_exc_tag(), hydro_ir::ExcKind::Exception.tag() as i64);
         hydro_exc_clear();
     });
 }

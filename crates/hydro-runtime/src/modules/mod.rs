@@ -602,7 +602,6 @@ fn alias_target(module: &str) -> Option<&'static str> {
         // calls to the one implementation.
         "_json" => "json",
         "_csv" => "csv",
-        "_pickle" => "pickle",
         "_random" => "random",
         "_statistics" => "statistics",
         "_queue" => "queue",
@@ -4196,14 +4195,14 @@ mod tests {
         assert_eq!(exc::pending_tag(), exc::IMPORT_ERROR as i64);
         exc::clear();
 
-        // `pickle._Pickler` is the subclassable base class; `pickle.Pickler`
-        // derives from it (CPython's pure-Python `_Pickler` is likewise the
-        // base of the accelerated reader/writer hierarchy).
-        assert_ne!(get("pickle", "_Pickler"), get("pickle", "Pickler"));
-        assert!(value::is_subclass_of(
-            get("pickle", "Pickler"),
-            get("pickle", "_Pickler")
-        ));
+        // `pickle` re-exports the native `_pickle` classes instead of the
+        // pure-Python fallback hierarchy.
+        assert_eq!(get("pickle", "Pickler"), get("_pickle", "Pickler"));
+        assert_eq!(get("pickle", "Unpickler"), get("_pickle", "Unpickler"));
+        assert_eq!(
+            get("pickle", "PickleBuffer"),
+            get("_pickle", "PickleBuffer")
+        );
 
         // `fnmatch._translate` returns (fragments, star_indices).
         let translated = call(
