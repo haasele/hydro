@@ -1822,6 +1822,47 @@ pub(crate) struct MpQueueState {
 struct MpQueueShared {
     items: AtomicUsize,
     unfinished: AtomicUsize,
+    /// Process-shared robust mutexes serialising whole-frame reads and writes
+    /// across every process that holds the queue's descriptors. A stream
+    /// socket has no message boundaries, so two readers (or writers) in
+    /// different processes would otherwise split or interleave frames.
+    read_lock: libc::pthread_mutex_t,
+    write_lock: libc::pthread_mutex_t,
+}
+
+/// Guard of a process-shared queue mutex; unlocks on drop.
+pub(crate) struct SharedQueueGuard(*mut libc::pthread_mutex_t);
+
+impl Drop for SharedQueueGuard {
+    fn drop(&mut self) {
+        // SAFETY: the guard holds the lock it unlocks.
+        unsafe { libc::pthread_mutex_unlock(self.0) };
+    }
+}
+
+/// Initialises a process-shared, robust mutex in place.
+///
+/// # Safety
+/// `mutex` must point to writable storage that stays mapped for the queue.
+unsafe fn init_shared_mutex(mutex: *mut libc::pthread_mutex_t) {
+    let mut attr: libc::pthread_mutexattr_t = std::mem::zeroed();
+    libc::pthread_mutexattr_init(&mut attr);
+    libc::pthread_mutexattr_setpshared(&mut attr, libc::PTHREAD_PROCESS_SHARED);
+    libc::pthread_mutexattr_setrobust(&mut attr, libc::PTHREAD_MUTEX_ROBUST);
+    libc::pthread_mutex_init(mutex, &attr);
+    libc::pthread_mutexattr_destroy(&mut attr);
+}
+
+fn lock_shared_mutex(mutex: *mut libc::pthread_mutex_t) -> SharedQueueGuard {
+    // SAFETY: `mutex` was initialised by `init_shared_mutex`.
+    unsafe {
+        if libc::pthread_mutex_lock(mutex) == libc::EOWNERDEAD {
+            // The previous holder died mid-frame; the stream may be torn but
+            // the lock itself is usable again.
+            libc::pthread_mutex_consistent(mutex);
+        }
+    }
+    SharedQueueGuard(mutex)
 }
 
 impl MpQueueShared {
@@ -1829,6 +1870,10 @@ impl MpQueueShared {
         MpQueueShared {
             items: AtomicUsize::new(0),
             unfinished: AtomicUsize::new(0),
+            // SAFETY: an all-zero `pthread_mutex_t` is replaced by
+            // `init_shared_mutex` once the cell sits in its mapping.
+            read_lock: unsafe { std::mem::zeroed() },
+            write_lock: unsafe { std::mem::zeroed() },
         }
     }
 }
@@ -1852,7 +1897,12 @@ fn allocate_queue_shared() -> usize {
             return 0;
         }
         // SAFETY: the fresh mapping is writable for `size` bytes.
-        unsafe { std::ptr::write(ptr as *mut MpQueueShared, MpQueueShared::new()) };
+        unsafe {
+            let cell = ptr as *mut MpQueueShared;
+            std::ptr::write(cell, MpQueueShared::new());
+            init_shared_mutex(std::ptr::addr_of_mut!((*cell).read_lock));
+            init_shared_mutex(std::ptr::addr_of_mut!((*cell).write_lock));
+        }
         ptr as usize
     }
     #[cfg(not(unix))]
@@ -1891,6 +1941,23 @@ impl MpQueueState {
         // SAFETY: the mapping is process-shared for the lifetime of this
         // queue state (and its forked children).
         Some(unsafe { &*(self.shared as *const MpQueueShared) })
+    }
+
+    /// Serialises whole-frame reads across processes (`None` without a
+    /// shared mapping, where the process-local mutex is all there is).
+    pub(crate) fn lock_shared_read(&self) -> Option<SharedQueueGuard> {
+        let shared = self.shared()?;
+        Some(lock_shared_mutex(
+            std::ptr::addr_of!(shared.read_lock).cast_mut(),
+        ))
+    }
+
+    /// Serialises whole-frame writes across processes.
+    pub(crate) fn lock_shared_write(&self) -> Option<SharedQueueGuard> {
+        let shared = self.shared()?;
+        Some(lock_shared_mutex(
+            std::ptr::addr_of!(shared.write_lock).cast_mut(),
+        ))
     }
 
     pub(crate) fn record_put(&self) {

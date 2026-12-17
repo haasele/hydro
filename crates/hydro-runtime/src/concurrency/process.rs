@@ -32,7 +32,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::serialize::{self, PickleError};
-use crate::value::{self, FunctionBody, MpQueueState, MpReadState, ProcessState, NO_EXIT_CODE};
+use crate::value::{self, FunctionBody, MpQueueState, ProcessState, NO_EXIT_CODE};
 use crate::{builtins, exc, heap, modules};
 
 /// Upper bound for a single queue frame (guards against malformed lengths).
@@ -742,58 +742,38 @@ fn clear_cloexec(fd: i32) {
     }
 }
 
-fn take_frame(state: &mut MpReadState) -> Result<Option<Vec<u8>>, MpError> {
-    if state.buffer.len() < 4 {
-        return Ok(None);
-    }
-    let len = u32::from_le_bytes([
-        state.buffer[0],
-        state.buffer[1],
-        state.buffer[2],
-        state.buffer[3],
-    ]) as usize;
-    if len > MAX_FRAME {
-        return Err(MpError::Io("queue frame is too large".to_string()));
-    }
-    let total = 4 + len;
-    if state.buffer.len() < total {
-        return Ok(None);
-    }
-    let frame = state.buffer[4..total].to_vec();
-    state.buffer.drain(..total);
-    Ok(Some(frame))
-}
-
-/// Receives once into `state.buffer`. `nonblock` uses `MSG_DONTWAIT`.
-fn recv_once(fd: i32, state: &mut MpReadState, nonblock: bool) -> Result<(), MpError> {
-    let mut scratch = [0u8; 8192];
-    let flags = if nonblock { libc::MSG_DONTWAIT } else { 0 };
-    loop {
-        // SAFETY: `scratch` is a valid writable buffer of `scratch.len()`.
+/// Reads exactly `buffer.len()` bytes, blocking. A peer that closed before
+/// sending anything is `Closed`; one that closed mid-frame is an I/O error.
+fn read_exact(fd: i32, buffer: &mut [u8], at_frame_start: bool) -> Result<(), MpError> {
+    let mut filled = 0usize;
+    while filled < buffer.len() {
+        // SAFETY: the destination range lies inside `buffer`.
         let read = unsafe {
             libc::recv(
                 fd,
-                scratch.as_mut_ptr().cast::<libc::c_void>(),
-                scratch.len(),
-                flags,
+                buffer[filled..].as_mut_ptr().cast::<libc::c_void>(),
+                buffer.len() - filled,
+                0,
             )
         };
         if read > 0 {
-            state.buffer.extend_from_slice(&scratch[..read as usize]);
-            return Ok(());
+            filled += read as usize;
+            continue;
         }
         if read == 0 {
-            return Err(MpError::Closed);
+            return Err(if filled == 0 && at_frame_start {
+                MpError::Closed
+            } else {
+                MpError::Io("queue closed in the middle of a frame".to_string())
+            });
         }
         let error = std::io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::EINTR) => continue,
-            Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
-                return Err(MpError::Empty)
-            }
-            _ => return Err(MpError::Io(format!("queue read: {error}"))),
+        if error.raw_os_error() == Some(libc::EINTR) {
+            continue;
         }
+        return Err(MpError::Io(format!("queue read: {error}")));
     }
+    Ok(())
 }
 
 /// Waits until `fd` is ready. Returns `false` on timeout.
@@ -826,43 +806,41 @@ fn poll_until(fd: i32, events: i16, deadline: Instant) -> Result<bool, MpError> 
     }
 }
 
-/// Reads one complete frame. `state` must be locked by the caller.
+/// Reads one complete frame and consumes nothing beyond it.
+///
+/// The frame is read as an exact header plus body, never with a read-ahead
+/// buffer: the descriptor is shared by every process that inherited the
+/// queue, and bytes a reader pulled past its own frame would be stranded in
+/// that process (a worker that batches several sentinels and exits would
+/// starve its siblings forever). The caller holds the queue's reader locks,
+/// so no other reader can slip into the middle of the frame.
 pub(crate) fn read_frame(
     fd: i32,
-    state: &mut MpReadState,
     block: bool,
     timeout: Option<Duration>,
 ) -> Result<Vec<u8>, MpError> {
-    if let Some(frame) = take_frame(state)? {
-        return Ok(frame);
-    }
     if !block {
-        recv_once(fd, state, true)?;
-        return take_frame(state)?.ok_or(MpError::Empty);
-    }
-    match timeout {
-        None => loop {
-            recv_once(fd, state, false)?;
-            if let Some(frame) = take_frame(state)? {
-                return Ok(frame);
-            }
-        },
-        Some(limit) => {
-            let deadline = Instant::now() + limit;
-            loop {
-                if !poll_until(fd, libc::POLLIN, deadline)? {
-                    return Err(MpError::Empty);
-                }
-                match recv_once(fd, state, true) {
-                    Ok(()) | Err(MpError::Empty) => {}
-                    Err(error) => return Err(error),
-                }
-                if let Some(frame) = take_frame(state)? {
-                    return Ok(frame);
-                }
-            }
+        if !poll_until(fd, libc::POLLIN, Instant::now() + Duration::from_millis(1))? {
+            return Err(MpError::Empty);
+        }
+    } else if let Some(limit) = timeout {
+        if !poll_until(fd, libc::POLLIN, Instant::now() + limit)? {
+            return Err(MpError::Empty);
         }
     }
+    let mut header = [0u8; 4];
+    read_exact(fd, &mut header, true)?;
+    let len = u32::from_le_bytes(header) as usize;
+    if len > MAX_FRAME {
+        return Err(MpError::Io("queue frame is too large".to_string()));
+    }
+    let mut frame = Vec::new();
+    frame
+        .try_reserve_exact(len)
+        .map_err(|_| MpError::Io("queue frame is too large".to_string()))?;
+    frame.resize(len, 0);
+    read_exact(fd, &mut frame, false)?;
+    Ok(frame)
 }
 
 /// Sends one chunk, retrying `EINTR`/partial writes. `nonblock` surfaces
@@ -986,6 +964,7 @@ pub(crate) fn queue_put(
             .write
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _shared = queue.lock_shared_write();
         write_frame(queue.write_fd, &payload, block, timeout)
     };
     heap::blocking_leave();
@@ -1006,11 +985,12 @@ pub(crate) fn queue_get(
     // wait forever on a thread that is itself waiting for a parked thread.
     heap::blocking_enter();
     let frame = {
-        let mut state = queue
+        let _local = queue
             .read
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        read_frame(queue.read_fd, &mut state, block, timeout)
+        let _shared = queue.lock_shared_read();
+        read_frame(queue.read_fd, block, timeout)
     };
     heap::blocking_leave();
     let bytes = frame?;
