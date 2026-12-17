@@ -6649,7 +6649,7 @@ pub(crate) fn buffer_has_exports_settled(v: i64) -> bool {
     if !buffer_has_exports(v) {
         return false;
     }
-    crate::heap::collect();
+    crate::heap::collect_explicit();
     buffer_has_exports(v)
 }
 
