@@ -2697,7 +2697,7 @@ thread_local! {
         RefCell::new(ScopedRoots {
             active: false,
             roots: Vec::new(),
-            recent: [1; RECENT_ROOTS],
+            recent: [!1; RECENT_ROOTS],
             recent_next: 0,
         })
     };
@@ -2815,7 +2815,7 @@ fn publish_scoped_roots(gc: &ThreadGc) {
         published.clear();
         if state.active {
             published.extend_from_slice(&state.roots);
-            published.extend_from_slice(&state.recent);
+            published.extend(state.recent.iter().map(|&word| !word));
         }
     });
 }
@@ -3073,12 +3073,17 @@ pub(crate) fn root_values(values: &[i64]) -> usize {
 /// exists; a collection between two allocations would free the earlier ones.
 /// The last [`RECENT_ROOTS`] objects stay rooted, which covers every such
 /// builder without a marker per site. A no-op outside the runtime.
+#[inline(never)]
 pub(crate) fn note_recent(value: i64) {
     SCOPED_ROOTS.with(|state| {
         let mut state = state.borrow_mut();
         if state.active {
             let slot = state.recent_next;
-            state.recent[slot] = value;
+            // Stored complemented: thread-local storage of a spawned thread
+            // sits inside the stack range the conservative scan walks, and a
+            // plain pointer here would pin every recent object for *every*
+            // collection, explicit ones included.
+            state.recent[slot] = !value;
             state.recent_next = (slot + 1) % RECENT_ROOTS;
         }
     });
@@ -3473,6 +3478,13 @@ thread_local! {
     static EXPLICIT_COLLECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// Set while this thread collects because an allocation found the heap
+    /// over its threshold (see [`allocate`]); only then is the recent-roots
+    /// ring part of the roots.
+    static IN_ALLOC_COLLECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Starts an explicit collection: conservative scans are disabled while a
 /// generated frame is active on this thread (see [`EXPLICIT_COLLECT`]).
 pub(crate) fn enter_explicit_collect() -> bool {
@@ -3535,7 +3547,9 @@ pub(crate) fn allocate(kind: u32, data: ObjData) -> i64 {
             drop(heap);
             // Another collector may be running; it then skips (returns 0),
             // which is fine: that collector will reclaim the garbage.
+            IN_ALLOC_COLLECT.with(|flag| flag.set(true));
             let _ = collect_shared(None);
+            IN_ALLOC_COLLECT.with(|flag| flag.set(false));
             // A collection may have started between the policy check and the
             // allocation; park before touching the heap again.
             safepoint();
@@ -3558,7 +3572,9 @@ pub(crate) fn allocate(kind: u32, data: ObjData) -> i64 {
             let tagged = register_box(&mut heap, kind, data);
             // Earlier allocations stay rooted for the collection below.
             if heap.collection_due() {
+                IN_ALLOC_COLLECT.with(|flag| flag.set(true));
                 collect_state(&mut heap, Some(tagged));
+                IN_ALLOC_COLLECT.with(|flag| flag.set(false));
             }
             note_recent(tagged);
             tagged
@@ -3825,7 +3841,7 @@ pub(crate) fn reset() {
         let mut state = state.borrow_mut();
         state.active = false;
         state.roots.clear();
-        state.recent = [1; RECENT_ROOTS];
+        state.recent = [!1; RECENT_ROOTS];
         state.recent_next = 0;
     });
     // The previous run's shadow frames and their publication are stale: the
@@ -3951,7 +3967,13 @@ fn snapshot_roots(registry: &HashMap<i64, Arc<ThreadGc>>) -> Option<Vec<RootSnap
                 let state = state.borrow();
                 if state.active {
                     let mut roots = state.roots.clone();
-                    roots.extend_from_slice(&state.recent);
+                    // Only a collection started by an allocation can interrupt
+                    // a native owner holding fresh values in a Rust Vec; an
+                    // explicit `gc.collect()` must not be kept from freeing
+                    // garbage by the recent-allocation ring.
+                    if IN_ALLOC_COLLECT.with(std::cell::Cell::get) {
+                        roots.extend(state.recent.iter().map(|&word| !word));
+                    }
                     roots
                 } else {
                     Vec::new()
@@ -4632,7 +4654,7 @@ fn register_current_thread(id: i64, roots: Vec<i64>) {
         let mut state = state.borrow_mut();
         state.active = true;
         state.roots.clear();
-        state.recent = [1; RECENT_ROOTS];
+        state.recent = [!1; RECENT_ROOTS];
         state.recent_next = 0;
     });
     let mut registry = lock_thread_registry();
@@ -4692,7 +4714,7 @@ pub(crate) fn leave_thread() {
         let mut state = state.borrow_mut();
         state.active = false;
         state.roots.clear();
-        state.recent = [1; RECENT_ROOTS];
+        state.recent = [!1; RECENT_ROOTS];
         state.recent_next = 0;
     });
     // The private heap dies with the thread: its queued finalizers can never
@@ -4741,7 +4763,7 @@ pub(crate) fn after_fork_child() {
         let mut state = state.borrow_mut();
         state.active = false;
         state.roots.clear();
-        state.recent = [1; RECENT_ROOTS];
+        state.recent = [!1; RECENT_ROOTS];
         state.recent_next = 0;
     });
     {
@@ -4884,8 +4906,13 @@ fn collect_state(heap: &mut HeapState, extra_root: Option<i64>) -> usize {
             SCOPED_ROOTS.with(|state| {
                 let state = state.borrow();
                 if state.active {
-                    for &root in state.roots.iter().chain(state.recent.iter()) {
+                    for &root in state.roots.iter() {
                         mark_word(root as usize, addresses);
+                    }
+                    if IN_ALLOC_COLLECT.with(std::cell::Cell::get) {
+                        for &word in state.recent.iter() {
+                            mark_word(!word as usize, addresses);
+                        }
                     }
                 }
             });
