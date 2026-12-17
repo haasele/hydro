@@ -1045,6 +1045,8 @@ fn build_meta(
     ];
     for (unit_index, &(start, end)) in unit_ranges.iter().enumerate() {
         let file = relative_file(root, &units[unit_index].display);
+        // `id` is also the function id compared with `start` below.
+        #[allow(clippy::needless_range_loop)]
         for id in start..end.min(program.functions.len()) {
             meta[id] = FunctionMeta {
                 name: program.functions[id].name.clone(),

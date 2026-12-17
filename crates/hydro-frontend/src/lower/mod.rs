@@ -29102,6 +29102,8 @@ impl<'a> Lowerer<'a> {
                 None => return true,
             }
         }
+        // `index` also addresses the signature, so an iterator over `bound` alone does not fit.
+        #[allow(clippy::needless_range_loop)]
         for index in capture_count..param_count {
             let kind = signature.kind_at(index);
             if kind == ParamKind::VarArg || kind == ParamKind::KwArg || bound[index] {
