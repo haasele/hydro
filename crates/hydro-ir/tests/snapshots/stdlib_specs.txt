@@ -1753,7 +1753,18 @@ module threading
   fn _barrier_parties min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn _barrier_n_waiting min=1 max=1 ret=Int params=[] dynamic_keywords=false
   fn _barrier_broken min=1 max=1 ret=Bool params=[] dynamic_keywords=false
-  fn Condition min=0 max=1 ret=Any params=[] dynamic_keywords=false
+  fn Condition min=0 max=1 ret=Any params=["lock"] dynamic_keywords=false
+  fn _condition_init min=1 max=2 ret=None params=["self", "lock"] dynamic_keywords=true
+  fn _condition_acquire min=1 max=3 ret=Any params=[] dynamic_keywords=false
+  fn _condition_release min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn _condition_enter min=1 max=1 ret=Any params=[] dynamic_keywords=false
+  fn _condition_exit min=1 max=4 ret=Any params=[] dynamic_keywords=false
+  fn _condition_wait min=1 max=2 ret=Any params=["self", "timeout"] dynamic_keywords=true
+  fn _condition_wait_for min=2 max=3 ret=Any params=["self", "predicate", "timeout"] dynamic_keywords=true
+  fn _condition_notify min=1 max=2 ret=None params=["self", "n"] dynamic_keywords=true
+  fn _condition_notify_all min=1 max=1 ret=None params=[] dynamic_keywords=false
+  fn _condition_is_owned min=1 max=1 ret=Bool params=[] dynamic_keywords=false
+  fn _condition_repr min=1 max=1 ret=Str params=[] dynamic_keywords=false
   fn get_ident min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn active_count min=0 max=0 ret=Int params=[] dynamic_keywords=false
   fn enumerate min=0 max=0 ret=List params=[] dynamic_keywords=false
