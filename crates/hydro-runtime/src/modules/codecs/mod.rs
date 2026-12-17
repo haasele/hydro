@@ -1973,6 +1973,11 @@ fn make_encoding_map(args: &[i64]) -> i64 {
 /// Encodes `text` as UTF-8, including the lone surrogates a runtime string
 /// may hold.
 fn encode_utf8(text: &str, mode: &ErrorMode) -> Result<Vec<u8>, i64> {
+    // A lone surrogate is stored as U+F0000..U+F07FF, whose UTF-8 lead byte is
+    // 0xF3. Without that byte the payload is already the encoded form.
+    if !text.as_bytes().contains(&0xF3) {
+        return Ok(text.as_bytes().to_vec());
+    }
     let codes: Vec<u32> = value::str_codes(text).collect();
     let mut out = Vec::with_capacity(text.len());
     let mut index = 0usize;
@@ -2107,6 +2112,12 @@ fn surrogate_utf8_bytes(code: u32) -> (u8, u8, u8) {
 /// trailing sequence is left unconsumed; `surrogatepass` accepts the
 /// generalized surrogate forms instead of rejecting them.
 fn decode_utf8(data: &[u8], mode: &ErrorMode, final_: bool) -> Result<(Vec<u32>, usize), i64> {
+    // Valid UTF-8 (the overwhelmingly common input) needs no per-byte state
+    // machine and no error handling; `str::from_utf8` rejects surrogates and
+    // overlong forms exactly like the strict decoder below.
+    if let Ok(text) = std::str::from_utf8(data) {
+        return Ok((text.chars().map(|character| character as u32).collect(), data.len()));
+    }
     let mut out = Vec::with_capacity(data.len());
     let mut offset = 0usize;
     while offset < data.len() {

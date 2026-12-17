@@ -1171,10 +1171,64 @@ pub extern "C" fn hydro_yield_from(value: i64) -> i64 {
 /// The name is the Python-visible spelling (`int`, `map`, ...); unknown names
 /// raise `AttributeError` and return `None`.
 #[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn hydro_builtin_function(name_ptr: *const c_uchar, name_len: usize) -> i64 {
+    // Every reference to `isinstance`, `len`, `getattr`, ... in generated code
+    // lands here; resolving the name and the registry key allocated two
+    // strings per reference. A direct-mapped per-thread cache keyed by the
+    // call site's name bytes answers repeats, valid for one heap generation
+    // (the canonical value is a registry entry of that generation).
+    const SLOTS: usize = 256;
+    struct Slot {
+        generation: u64,
+        name: Box<[u8]>,
+        value: i64,
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<Slot>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let bytes: &[u8] = if name_ptr.is_null() || name_len == 0 || name_len > isize::MAX as usize {
+        &[]
+    } else {
+        // SAFETY: ABI contract: `name_ptr..name_ptr+name_len` is readable.
+        unsafe { std::slice::from_raw_parts(name_ptr, name_len) }
+    };
+    let generation = crate::heap::generation();
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    let index = (hash >> 24) as usize % SLOTS;
+    let hit = CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let slot = cache.get(index)?;
+        (slot.generation == generation && !bytes.is_empty() && &*slot.name == bytes)
+            .then_some(slot.value)
+    });
+    if let Some(value) = hit {
+        return value;
+    }
     let name = function_name(name_ptr, name_len);
     match hydro_ir::Builtin::from_name(&name) {
-        Some(builtin) => value::builtin_function_new(builtin),
+        Some(builtin) => {
+            let result = value::builtin_function_new(builtin);
+            CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.is_empty() {
+                    cache.extend((0..SLOTS).map(|_| Slot {
+                        generation: 0,
+                        name: Box::from(&[][..]),
+                        value: 0,
+                    }));
+                }
+                cache[index] = Slot {
+                    generation,
+                    name: Box::from(bytes),
+                    value: result,
+                };
+            });
+            result
+        }
         None => exc::raise_with_message(
             exc::ATTRIBUTE_ERROR,
             &format!("unknown builtin function '{name}'"),

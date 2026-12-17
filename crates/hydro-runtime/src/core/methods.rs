@@ -8133,6 +8133,32 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
 /// any other failure (a property raising a different exception) propagates
 /// with its own tag. A non-string name is rejected by the builtin itself.
 pub(crate) fn hasattr(obj: i64, name: *const u8, name_len: usize) -> i64 {
+    // The common miss (`hasattr(plain_instance, "optional_thing")`) used to
+    // build and format an `AttributeError` just to throw it away. A plain
+    // instance of a class without attribute hooks, no native payload, no
+    // class-level entry and no instance attribute of that name cannot have
+    // it, so answer directly. Dunder names keep the full path (they carry
+    // many special cases).
+    if let Some(attr) = decode_name(name, name_len) {
+        if !attr.starts_with("__")
+            && value::as_instance(obj).is_some()
+            && value::as_exc_instance(obj).is_none()
+        {
+            if let Some(class) = value::instance_class_value(obj) {
+                if value::container_payload(obj).is_none()
+                    && value::scalar_payload(obj).is_none()
+                    && instance_attribute_hook(class, "__getattribute__").is_none()
+                    && instance_attribute_hook(class, "__getattr__").is_none()
+                    && value::class_lookup(class, &attr).is_none()
+                    && value::instance_attr(obj, &attr).is_none()
+                    && native_builtin_base_name(obj).is_none()
+                    && value::class_lookup(class, "__hydro_threading_local__").is_none()
+                {
+                    return value::FALSE;
+                }
+            }
+        }
+    }
     let _value = getattr(obj, name, name_len);
     if !exc::pending() {
         return value::TRUE;
