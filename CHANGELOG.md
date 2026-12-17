@@ -27,7 +27,40 @@ initial state of the first runnable core.
 
 ## Unreleased (pybench follow-up)
 
+### Added — P17 native `_asyncio` accelerator
+- `_asyncio` is now a native runtime module registered beside `asyncio`:
+  `Future`/`FutureIter`, `Task`, the running/current event-loop accessors,
+  task registration/enter/leave/swap hooks, `current_task`/`all_tasks` and the
+  awaited-by helpers. `asyncio.futures`, `asyncio.tasks` and
+  `asyncio.events` import it exactly as CPython's accelerator; only CPython's
+  `_asyncio` surface is exposed.
+- Native `Task` follows CPython 3.14.9 for `__step`/`__wakeup`, `call_soon`
+  scheduling with the task context, cancellation and `msg` propagation,
+  `cancelling`/`uncancel`, result/exception storage, `get_stack`/
+  `print_stack`, naming, pending-destroy diagnostics, and `TaskGroup`/
+  `timeouts` interplay. Native `Future` covers callbacks, cancellation,
+  `_asyncio_future_blocking`, awaited-by bookkeeping and the explicit loop
+  keyword.
+- Added the CPython 3.14.9 differential fixture
+  `tests/modules/asyncio_native.py` (callback ordering, cancellation
+  propagation, `gather(return_exceptions=...)`, `wait_for`, `TaskGroup`,
+  `Lock`/`Event`/`Queue`/`Semaphore`).
+
 ### Performance
+- Scheduler fixes (P17): the fiber root-range registry is O(1) per
+  registration/removal (address-keyed map) and the stack GC trigger grows
+  geometrically with the live fiber baseline instead of collecting every
+  64 MiB batch of live stacks.
+- Deque mutations operate in place over the backing list/head with lazy front
+  compaction; `remove`/`pop`/`contains`/`index`/`count` no longer snapshot the
+  whole deque. `heapq` comparisons fast-path exact `TimerHandle` instances by
+  comparing `_when` directly, with unchanged fallback semantics.
+- The wrapper binder fills omitted trailing positional defaults directly from
+  signature slots instead of taking the generic keyword binder (the hot path
+  for `asyncio.gather`'s done callback). Local `tea infuse` measurements:
+  gather of 10k tasks 12.7 s -> ~2.1 s, Lock with 100 waiters 12.2 s ->
+  ~0.13 s, 2000 parallel `sleep(5ms)` 3.8 s -> ~0.43 s. The bounded-time Rust
+  regression test runs 10k gathered tasks under 5 seconds.
 - Text files in update mode (`w+`/`r+`) read line by line in chunks instead of
   decoding the whole rest of the file on every `readline` (iterating 80k lines
   was quadratic).

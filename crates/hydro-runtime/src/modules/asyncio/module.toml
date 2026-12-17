@@ -1,3 +1,3 @@
-names = ["asyncio", "asyncio.coroutines", "asyncio.events"]
+names = ["asyncio", "asyncio.coroutines", "asyncio.events", "_asyncio"]
 origin = "rust"
 official_tests = ["test_asyncio"]

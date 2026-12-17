@@ -278,8 +278,67 @@ const fn native_dynamic_member(
 /// spelling that cannot reach a directory: `ntpath.splitroot` is materialised
 /// as a native function bound to the `ntpath` spelling so call dispatch keeps
 /// the Windows path grammar.
-static SUPPLEMENTAL_FUNCTIONS: &[(&str, stdlib::FunctionSpec)] =
-    &[("ntpath.splitroot", native_member("splitroot", 1, 1))];
+static SUPPLEMENTAL_FUNCTIONS: &[(&str, stdlib::FunctionSpec)] = &[
+    ("ntpath.splitroot", native_member("splitroot", 1, 1)),
+    // `_asyncio` is the C accelerator imported by `asyncio.futures`,
+    // `asyncio.tasks` and `asyncio.events`; its signatures differ from the
+    // pure-Python package's (e.g. `current_task(loop=None)`, `all_tasks(loop=None)`,
+    // and bookkeeping hooks absent from `asyncio`'s own spec table).
+    (
+        "_asyncio.get_running_loop",
+        native_member("get_running_loop", 0, 0),
+    ),
+    (
+        "_asyncio.get_event_loop",
+        native_member("get_event_loop", 0, 0),
+    ),
+    (
+        "_asyncio._get_running_loop",
+        native_member("_get_running_loop", 0, 0),
+    ),
+    (
+        "_asyncio._set_running_loop",
+        native_member("_set_running_loop", 1, 1),
+    ),
+    (
+        "_asyncio.current_task",
+        native_keyword_member("current_task", 0, 1, &["loop"]),
+    ),
+    (
+        "_asyncio.all_tasks",
+        native_keyword_member("all_tasks", 0, 1, &["loop"]),
+    ),
+    (
+        "_asyncio._register_task",
+        native_member("_register_task", 1, 1),
+    ),
+    (
+        "_asyncio._register_eager_task",
+        native_member("_register_eager_task", 1, 1),
+    ),
+    (
+        "_asyncio._unregister_task",
+        native_member("_unregister_task", 1, 1),
+    ),
+    (
+        "_asyncio._unregister_eager_task",
+        native_member("_unregister_eager_task", 1, 1),
+    ),
+    ("_asyncio._enter_task", native_member("_enter_task", 2, 2)),
+    ("_asyncio._leave_task", native_member("_leave_task", 2, 2)),
+    (
+        "_asyncio._swap_current_task",
+        native_member("_swap_current_task", 2, 2),
+    ),
+    (
+        "_asyncio.future_add_to_awaited_by",
+        native_member("future_add_to_awaited_by", 2, 2),
+    ),
+    (
+        "_asyncio.future_discard_from_awaited_by",
+        native_member("future_discard_from_awaited_by", 2, 2),
+    ),
+];
 
 /// Resolves a [`SUPPLEMENTAL_FUNCTIONS`] entry by module and member name.
 fn supplemental_function(module: &str, function: &str) -> Option<&'static stdlib::FunctionSpec> {
@@ -612,7 +671,6 @@ fn alias_target(module: &str) -> Option<&'static str> {
         // `_heapq` spec already dispatches into the shared heapq
         // implementation.
         "_struct" => "struct",
-        "_asyncio" => "asyncio",
         // `_multiprocessing` is deliberately absent: it exports `SemLock`,
         // which the Python-level `multiprocessing` package does not. Delegating
         // the spelling to `multiprocessing` would hide `_multiprocessing.
@@ -1238,7 +1296,7 @@ fn call_native_kw_at(
     if argc > MAX_ARGS || kwargc > MAX_ARGS / 2 {
         return exc::raise_with_message(TYPE_ERROR, "argument count is out of range");
     }
-    if (argc > 0 && argv.is_null()) || kw_argv.is_null() {
+    if (argc > 0 && argv.is_null()) || (kwargc > 0 && kw_argv.is_null()) {
         return exc::raise_with_message(
             TYPE_ERROR,
             "function call received arguments without an argument buffer",
@@ -1250,7 +1308,13 @@ fn call_native_kw_at(
     } else {
         unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
     };
-    let words = unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) };
+    let words: &[i64] = if kwargc == 0 {
+        &[]
+    } else {
+        // SAFETY: kwargc > 0 was checked non-null above and the length was
+        // bounded against the argument limit.
+        unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) }
+    };
     let mut keywords: Vec<(String, i64)> = Vec::with_capacity(kwargc);
     for pair in words.chunks(2) {
         let Some(name) = value::as_str(pair[0]) else {

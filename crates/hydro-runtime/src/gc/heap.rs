@@ -188,12 +188,15 @@ const DEFAULT_TARGET_OVERHEAD_PERCENT: u32 = 5;
 /// bursts would otherwise swing the threshold on noise.
 const MIN_ADAPTIVE_INTERVAL_US: u64 = 1_000;
 
-/// Additional fiber-stack bytes allocated since the last collection that make
-/// the next allocation collect.
+/// Minimum additional fiber-stack bytes allocated since the last collection
+/// that make the next allocation collect.
 ///
 /// Fiber stacks are 1 MiB each; without this trigger the object-count
 /// threshold alone would let thousands of abandoned generators pin gigabytes
-/// before the collector ever runs.
+/// before the collector ever runs. The stack trigger is growth-based: once
+/// the live stack set itself exceeds this floor, the next collection waits
+/// for the live bytes to double since the previous collection, so a large
+/// live set is not rescanned after every small batch of newly created stacks.
 const FIBER_STACK_TRIGGER_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Fixed-point scale of the adaptive adjustment factor.
@@ -497,18 +500,21 @@ impl HeapState {
     ///
     /// Fiber stacks are 1 MiB each and are not heap objects, so the object
     /// count alone would let thousands of abandoned generators pin gigabytes
-    /// before a collection. The trigger therefore also fires once another
-    /// [`FIBER_STACK_TRIGGER_BYTES`] of stack storage has been allocated since
-    /// the last collection. The live bytes observed at that collection are the
-    /// base, so a program that legitimately keeps many generators suspended
-    /// does not collect on every allocation.
+    /// before a collection. The trigger therefore also fires on fiber-stack
+    /// growth since the last collection. The live bytes observed at that
+    /// collection are the base, and the allowed growth is
+    /// `max(base, FIBER_STACK_TRIGGER_BYTES)`: at least the fixed floor, and
+    /// once a program legitimately keeps more than the floor suspended, at
+    /// least the whole live baseline. That makes collection sizes grow
+    /// geometrically (doubling) instead of firing after every fixed 64 MiB
+    /// batch of live stacks, while abandoned generator stacks are still
+    /// bounded relative to the live set.
     fn collection_due(&self) -> bool {
+        let stack_base = self.last_collection_stack_bytes;
+        let stack_growth = stack_base.max(FIBER_STACK_TRIGGER_BYTES);
         self.stress
             || self.objects.len() > self.last_collection_objects.saturating_add(self.threshold)
-            || crate::core::fiber::live_stack_bytes()
-                > self
-                    .last_collection_stack_bytes
-                    .saturating_add(FIBER_STACK_TRIGGER_BYTES)
+            || crate::core::fiber::live_stack_bytes() > stack_base.saturating_add(stack_growth)
     }
 
     /// Releases every registered object and clears the registry.
@@ -2702,6 +2708,29 @@ struct FiberRootRange {
     high: usize,
 }
 
+/// Per-fiber root ranges, indexed by [`fiber_root_slot`].
+///
+/// A fiber registers exactly its stack, its own saved registers and its
+/// caller's saved registers, so three fixed slots per fiber give O(1)
+/// insertion and removal by fiber address without scanning the live fiber
+/// set. Traversal visits the same ranges as a flat list would.
+type FiberRootSlots = [Option<FiberRootRange>; 3];
+
+/// Registry of fiber root ranges, keyed by owning fiber payload address.
+///
+/// Hashing the runtime-owned aligned slot addresses with the collector's own
+/// mixer keeps insertion and removal O(1) without `RandomState` overhead.
+type FiberRootMap = HashMap<usize, FiberRootSlots, BuildHasherDefault<AddressHasher>>;
+
+/// Position of `kind` in a [`FiberRootSlots`] array.
+fn fiber_root_slot(kind: crate::fiber::FiberRootKind) -> usize {
+    match kind {
+        crate::fiber::FiberRootKind::Stack => 0,
+        crate::fiber::FiberRootKind::Registers => 1,
+        crate::fiber::FiberRootKind::CallerRegisters => 2,
+    }
+}
+
 /// Conservative root ranges of live fiber objects.
 ///
 /// Registrations live outside the `ThreadGc` record because a fiber object may
@@ -2711,8 +2740,8 @@ struct FiberRootRange {
 /// and a fiber resumed by another thread is never scanned while it runs.
 /// Payloads are unregistered in `Drop` under the registry lock, before the
 /// storage they describe is freed.
-static FIBER_ROOT_RANGES: LazyLock<Mutex<Vec<FiberRootRange>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+static FIBER_ROOT_RANGES: LazyLock<Mutex<FiberRootMap>> =
+    LazyLock::new(|| Mutex::new(FiberRootMap::default()));
 
 /// Source of the per-thread tokens that own suspended fiber root ranges.
 ///
@@ -2736,7 +2765,7 @@ pub(crate) fn current_gc_token() -> u64 {
     })
 }
 
-fn lock_fiber_ranges() -> MutexGuard<'static, Vec<FiberRootRange>> {
+fn lock_fiber_ranges() -> MutexGuard<'static, FiberRootMap> {
     FIBER_ROOT_RANGES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -4417,6 +4446,9 @@ fn collect_shared(extra_root: Option<i64>) -> i64 {
         let mut heap = lock_global();
         let whites = partition_whites(&mut heap);
         heap.last_collection_objects = heap.objects.len();
+        // Keep the stack baseline at the collection peak while the white
+        // payloads are dropped so allocations during the drop do not keep
+        // retrying a collection this collector already owns.
         heap.last_collection_stack_bytes = crate::core::fiber::live_stack_bytes();
         // Colours are no longer a liveness signal from here on.
         WEAK_PARTITIONED.store(true, Ordering::SeqCst);
@@ -4456,6 +4488,10 @@ fn collect_shared(extra_root: Option<i64>) -> i64 {
             // available for reuse and must not be dereferenced afterwards.
             heap.pool.reclaim(obj);
         }
+        // The white fiber stacks were only released when the payloads were
+        // dropped above, so record the true live baseline here rather than
+        // while the doomed stacks still counted toward `live_stack_bytes`.
+        heap.last_collection_stack_bytes = crate::core::fiber::live_stack_bytes();
         MARKING.store(false, Ordering::SeqCst);
         WEAK_FROZEN.store(false, Ordering::SeqCst);
         WEAK_PARTITIONED.store(false, Ordering::SeqCst);
@@ -5604,7 +5640,7 @@ fn scan_fiber_root_ranges(
     only_owner: Option<u64>,
 ) {
     let ranges = lock_fiber_ranges();
-    for range in ranges.iter() {
+    for range in ranges.values().flat_map(|slots| slots.iter().flatten()) {
         let fiber = range.fiber as *const crate::fiber::FiberState;
         // SAFETY: the entry was registered by a live `FiberState` and is
         // removed under this lock before the payload (and its storage) is
@@ -5832,8 +5868,11 @@ pub(crate) fn register_fiber_range(
     if fiber.is_null() || low == 0 || high <= low {
         return;
     }
-    lock_fiber_ranges().push(FiberRootRange {
-        fiber: fiber as usize,
+    let owner = fiber as usize;
+    let mut ranges = lock_fiber_ranges();
+    let slots = ranges.entry(owner).or_insert([None; 3]);
+    slots[fiber_root_slot(kind)] = Some(FiberRootRange {
+        fiber: owner,
         kind,
         low,
         high,
@@ -5846,7 +5885,7 @@ pub(crate) fn unregister_fiber_ranges(fiber: *mut crate::fiber::FiberState) {
         return;
     }
     let owner = fiber as usize;
-    lock_fiber_ranges().retain(|range| range.fiber != owner);
+    lock_fiber_ranges().remove(&owner);
 }
 
 /// The calling thread's effective stack bounds: the innermost fiber override

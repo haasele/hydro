@@ -1381,7 +1381,7 @@ platform-unsupported rather than implemented.
 
 #### Extension (2026-10-25 baseline: 62, 4 importable, 58 open)
 
-- [ ] `_asyncio`
+- [x] `_asyncio`
 - [x] `_bisect`
 - [ ] `_blake2`
 - [ ] `_bz2`
