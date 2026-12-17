@@ -359,7 +359,7 @@ fn append_mode_and_unicode_write() {
     assert_eq!(hydro_exc_pending(), 0);
     // Write returns characters, not bytes.
     assert_int(written, 2);
-    assert_int(method(file, "tell", &[]), 2);
+    assert_int(method(file, "tell", &[]), 8);
     method(file, "flush", &[]);
     assert_eq!(hydro_exc_pending(), 0);
     close(file);
@@ -957,5 +957,107 @@ fn update_mode_readline_handles_chunk_boundaries() {
     // Writing after a read continues at the logical position.
     assert_str(method(file, "readline", &[]), &long);
     assert_eq!(hydro_exc_pending(), 0);
+    close(file);
+}
+
+#[test]
+fn buffered_write_flushes_on_seek() {
+    hydro_runtime_init();
+    let temp = TempFile::new("flush-seek");
+
+    let file = open(temp.value(), "w+");
+    let written = method(file, "write", &[text("buffered-seek")]);
+    assert_eq!(hydro_exc_pending(), 0);
+    assert_int(written, 13);
+
+    // Seeking an update stream flushes the pending write buffer.
+    method(file, "seek", &[hydro_int(0)]);
+    assert_eq!(hydro_exc_pending(), 0);
+    assert_eq!(
+        std::fs::read(&temp.path).expect("read raw file"),
+        b"buffered-seek"
+    );
+    assert_str(method(file, "read", &[]), "buffered-seek");
+    close(file);
+}
+
+#[test]
+fn buffered_write_flushes_on_fileno() {
+    hydro_runtime_init();
+    let temp = TempFile::new("flush-fileno");
+
+    let file = open(temp.value(), "wb");
+    let written = method(file, "write", &[bytes(b"flush-fileno")]);
+    assert_eq!(hydro_exc_pending(), 0);
+    assert_int(written, 12);
+
+    // Asking for the descriptor flushes the pending write buffer first.
+    let fd = method(file, "fileno", &[]);
+    assert_eq!(hydro_exc_pending(), 0);
+    assert!(hydro_to_int(fd) > 0, "fileno returns a descriptor");
+    assert_eq!(
+        std::fs::read(&temp.path).expect("read raw file"),
+        b"flush-fileno"
+    );
+    close(file);
+}
+
+#[test]
+fn buffered_write_flushes_on_drop() {
+    hydro_runtime_init();
+    let temp = TempFile::new("flush-drop");
+
+    let file = open(temp.value(), "w");
+    let written = method(file, "write", &[text("flush-drop")]);
+    assert_eq!(hydro_exc_pending(), 0);
+    assert_int(written, 10);
+
+    // Reinitializing frees the old heap, dropping live FileState values; the
+    // drop path must flush buffered bytes to the file.
+    hydro_runtime_init();
+    assert_eq!(
+        std::fs::read(&temp.path).expect("read raw file"),
+        b"flush-drop"
+    );
+}
+
+#[test]
+fn buffered_tell_is_exact_and_flushes() {
+    hydro_runtime_init();
+    let temp = TempFile::new("tell-exact");
+
+    let file = open(temp.value(), "w");
+    let written = method(file, "write", &[text("hello")]);
+    assert_eq!(hydro_exc_pending(), 0);
+    assert_int(written, 5);
+    assert_int(method(file, "tell", &[]), 5);
+    assert_eq!(std::fs::read(&temp.path).expect("read raw file"), b"hello");
+    close(file);
+
+    let file = open(temp.value(), "wb");
+    let written = method(file, "write", &[bytes(b"\x00abc\xff")]);
+    assert_eq!(hydro_exc_pending(), 0);
+    assert_int(written, 5);
+    assert_int(method(file, "tell", &[]), 5);
+    assert_eq!(
+        std::fs::read(&temp.path).expect("read raw file"),
+        b"\x00abc\xff"
+    );
+    close(file);
+
+    let file = open(temp.value(), "w");
+    method(file, "write", &[text("start\n")]);
+    assert_eq!(hydro_exc_pending(), 0);
+    close(file);
+
+    let file = open(temp.value(), "a");
+    let written = method(file, "write", &[text("tail")]);
+    assert_eq!(hydro_exc_pending(), 0);
+    assert_int(written, 4);
+    assert_int(method(file, "tell", &[]), 10);
+    assert_eq!(
+        std::fs::read(&temp.path).expect("read raw file"),
+        b"start\ntail"
+    );
     close(file);
 }

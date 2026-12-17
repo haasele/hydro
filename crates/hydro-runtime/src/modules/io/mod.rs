@@ -1,28 +1,28 @@
 //! `io`/`_io`: the stream hierarchy and `open`.
 //!
 //! Hydro's in-memory and file-backed streams are native objects sharing the
-//! CPython class names. `io.open` accepts the full mode syntax but only
-//! implements buffering itself: `buffering`, `errors` and `newline` mean
-//! "use the default" for every optional argument. Universal-newline
-//! translation is not implemented: `newline` is accepted and ignored for text
-//! mode, as are `errors`. Binary mode rejects `encoding`, `newline` and
-//! `errors` with `ValueError`, like CPython.
+//! CPython class names. `io.open` parses CPython 3.14's file options:
+//! `buffering` selects buffered, line-buffered, unbuffered or an explicit
+//! buffer size for seekable regular files (raw `FileIO` streams and
+//! `buffering=0` binary opens stay direct), `encoding` selects the text codec,
+//! `errors` selects the codec error handler and `newline` selects universal,
+//! untranslated or explicit line-ending translation. Binary mode rejects
+//! `encoding`, `newline` and `errors` with `ValueError`, like CPython.
 
 use super::ModuleDef;
 use super::*;
 mod specs;
 
-/// `io.open(file, mode="r", encoding=None, newline=None, errors=None)`.
+/// `io.open(file, mode="r", buffering=None, encoding=None, errors=None,
+/// newline=None, closefd=True, opener=None)`.
 ///
 /// UTF-8 text mode (`r`, `w`, `a`, `x`, optionally with `t`) and binary mode
 /// (the same letters with `b`) are implemented. A keyword call arrives with
 /// `None` in every omitted slot (the frontend fills the gaps), so `None` means
-/// "use the default" for every optional argument. Universal-newline
-/// translation is not implemented: `newline` is accepted and ignored for text
-/// mode, as are `errors`. Binary mode rejects `encoding`, `newline` and
-/// `errors` with `ValueError`, like CPython.
-/// `io.UnsupportedOperation`: an `OSError`/`ValueError` subclass used by the
-/// `_pyio` file objects.
+/// "use the default" for every optional argument. `buffering`, `encoding`,
+/// `errors` and `newline` follow CPython's rules; see
+/// [`parse_open_arguments`] and [`OpenArguments::resolve`]. Binary mode rejects
+/// `encoding`, `newline` and `errors` with `ValueError`, like CPython.
 fn io_unsupported_operation_class() -> i64 {
     let key = "io.UnsupportedOperation";
     if let Some(class) = globals::registry_get(key) {
@@ -2072,6 +2072,16 @@ fn tw_errors(instance: i64) -> i64 {
     value::instance_attr(instance, TW_ERRORS).unwrap_or(NONE)
 }
 
+/// The wrapper's codec error handler name, defaulting to `"strict"`.
+fn tw_errors_str(instance: i64) -> String {
+    let errors = tw_errors(instance);
+    if errors == NONE {
+        "strict".to_string()
+    } else {
+        value::as_str(errors).unwrap_or("strict").to_string()
+    }
+}
+
 /// The codec this wrapper resolved at construction time.
 fn tw_encoding(instance: i64) -> value::FileEncoding {
     value::instance_attr(instance, TW_ENCODING)
@@ -2098,10 +2108,15 @@ fn tw_check_open(instance: i64) -> Option<i64> {
         None => true,
     };
     if closed || buffer_closed {
-        return Some(exc::raise_with_message(
-            VALUE_ERROR,
-            "I/O operation on closed file.",
-        ));
+        // `detach()` clears the buffer and marks the wrapper closed; CPython
+        // reports the detached state rather than a closed file for operations
+        // on that wrapper. A closed wrapper keeps its buffer reference.
+        let message = if closed && buffer.is_none() {
+            "underlying buffer has been detached"
+        } else {
+            "I/O operation on closed file."
+        };
+        return Some(exc::raise_with_message(VALUE_ERROR, message));
     }
     None
 }
@@ -2179,7 +2194,7 @@ fn text_io_wrapper_init(existing: i64, args: &[i64]) -> i64 {
                 return exc::raise_with_message(
                     TYPE_ERROR,
                     &format!(
-                        "TextIOWrapper() encoding must be str or None, not {}",
+                        "TextIOWrapper() argument 'encoding' must be str or None, not {}",
                         value::type_name(value)
                     ),
                 );
@@ -2203,7 +2218,7 @@ fn text_io_wrapper_init(existing: i64, args: &[i64]) -> i64 {
                 return exc::raise_with_message(
                     TYPE_ERROR,
                     &format!(
-                        "TextIOWrapper() errors must be str or None, not {}",
+                        "TextIOWrapper() argument 'errors' must be str or None, not {}",
                         value::type_name(value)
                     ),
                 )
@@ -2217,7 +2232,7 @@ fn text_io_wrapper_init(existing: i64, args: &[i64]) -> i64 {
                 return exc::raise_with_message(
                     TYPE_ERROR,
                     &format!(
-                        "TextIOWrapper() newline must be str or None, not {}",
+                        "TextIOWrapper() argument 'newline' must be str or None, not {}",
                         value::type_name(value)
                     ),
                 );
@@ -2438,8 +2453,15 @@ fn file_io_new_fd(args: &[i64]) -> i64 {
         binary: true,
         plus: parsed.plus,
     };
-    // FileIO is raw, so ask `open_fd_file` for the unbuffered binary form.
-    open_fd_file(fd, owned, &mode, value::FileEncoding::Utf8, 0)
+    // FileIO is raw: opening it through the configured constructor with the
+    // unbuffered config keeps reads/writes direct and reports `FileIO`.
+    open_fd_file(
+        fd,
+        owned,
+        &mode,
+        value::FileEncoding::Utf8,
+        value::FileConfig::unbuffered(),
+    )
 }
 
 #[cfg(not(unix))]
@@ -2450,14 +2472,17 @@ fn file_io_new_fd(_args: &[i64]) -> i64 {
     )
 }
 
-/// Validates an optional `buffer_size` argument. Both buffered constructors
-/// ignore the value (the native file object is not a separately buffered
-/// wrapper) but reject non-integers and non-positive sizes like CPython.
-fn buffered_size_arg(args: &[i64], constructor: &str) -> Result<(), i64> {
+/// Validates an optional `buffer_size` argument and returns the buffer mode
+/// for the shared native file state: the default buffer when omitted/`None`,
+/// or the explicit size. Non-integers and non-positive sizes are rejected
+/// like CPython.
+fn buffered_size_arg(args: &[i64], constructor: &str) -> Result<value::BufferMode, i64> {
     match args.get(1).copied() {
-        None | Some(NONE) => Ok(()),
+        None | Some(NONE) => Ok(value::BufferMode::Default),
         Some(argument) => match value::as_integer(argument) {
-            Some(size) if size > 0 => Ok(()),
+            Some(size) if size > 0 => Ok(value::BufferMode::Size(
+                usize::try_from(size).unwrap_or(usize::MAX),
+            )),
             Some(_) => Err(exc::raise_with_message(
                 VALUE_ERROR,
                 "buffer size must be strictly positive",
@@ -2513,9 +2538,11 @@ fn buffered_reader_new(args: &[i64]) -> i64 {
     if file.closed() {
         return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
     }
-    if let Err(raised) = buffered_size_arg(args, "BufferedReader") {
-        return raised;
-    }
+    let buffer = match buffered_size_arg(args, "BufferedReader") {
+        Ok(buffer) => buffer,
+        Err(raised) => return raised,
+    };
+    value::file_configure_buffer(raw, buffer);
     match value::file_wrap(raw, value::FileClass::BufferedReader) {
         Some(wrapped) => wrapped,
         None => exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file."),
@@ -2610,9 +2637,11 @@ fn buffered_writer_new(args: &[i64]) -> i64 {
     if file.closed() {
         return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
     }
-    if let Err(raised) = buffered_size_arg(args, "BufferedWriter") {
-        return raised;
-    }
+    let buffer = match buffered_size_arg(args, "BufferedWriter") {
+        Ok(buffer) => buffer,
+        Err(raised) => return raised,
+    };
+    value::file_configure_buffer(raw, buffer);
     match value::file_wrap(raw, value::FileClass::BufferedWriter) {
         Some(wrapped) => wrapped,
         None => exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file."),
@@ -2992,50 +3021,32 @@ fn buffered_random_new(args: &[i64]) -> i64 {
         };
         return exc::raise_with_message(VALUE_ERROR, message);
     }
-    if let Err(raised) = buffered_size_arg(args, "BufferedRandom") {
-        return raised;
-    }
+    let buffer = match buffered_size_arg(args, "BufferedRandom") {
+        Ok(buffer) => buffer,
+        Err(raised) => return raised,
+    };
+    value::file_configure_buffer(raw, buffer);
     match value::file_wrap(raw, value::FileClass::BufferedRandom) {
         Some(wrapped) => wrapped,
         None => exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file."),
     }
 }
 
-/// Decodes raw buffer bytes through the `codecs` dispatcher so the wrapper's
-/// declared encoding and its `errors` handler (`strict`/`ignore`/`replace`
-/// and the registered handlers) are the ones `codecs` already implements.
+/// Decodes raw buffer bytes with the wrapper's declared encoding and its
+/// `errors` handler (`strict`/`ignore`/`replace`/`backslashreplace`/
+/// `surrogateescape`/`xmlcharrefreplace`/`namereplace`).
 fn tw_decode(instance: i64, data: &[u8]) -> Result<String, i64> {
-    let bytes = value::bytes_new(data.to_vec());
-    let encoding = value::str_from_bytes(tw_encoding(instance).name().as_bytes());
-    let decoded = codecs::call("decode", &[bytes, encoding, tw_errors(instance)]);
-    if exc::pending() {
-        return Err(NONE);
-    }
-    match value::as_str(decoded) {
-        Some(text) => Ok(text.to_string()),
-        None => Err(exc::raise_with_message(
-            TYPE_ERROR,
-            "codec decoder returned a non-string",
-        )),
-    }
+    let errors = tw_errors_str(instance);
+    value::decode_file_text_errored(data, tw_encoding(instance), &errors)
+        .map_err(value::raise_file_error)
 }
 
-/// Encodes text through the `codecs` dispatcher with the wrapper's encoding
-/// and error handler, for binary buffers and byte-length accounting.
+/// Encodes text with the wrapper's encoding and error handler, for binary
+/// buffers and byte-length accounting.
 fn tw_encode(instance: i64, text: &str) -> Result<Vec<u8>, i64> {
-    let text = value::str_from_bytes(text.as_bytes());
-    let encoding = value::str_from_bytes(tw_encoding(instance).name().as_bytes());
-    let encoded = codecs::call("encode", &[text, encoding, tw_errors(instance)]);
-    if exc::pending() {
-        return Err(NONE);
-    }
-    match value::as_bytes(encoded) {
-        Some(bytes) => Ok(bytes.to_vec()),
-        None => Err(exc::raise_with_message(
-            TYPE_ERROR,
-            "codec encoder returned non-bytes",
-        )),
-    }
+    let errors = tw_errors_str(instance);
+    value::encode_file_text_errored(text, tw_encoding(instance), &errors)
+        .map_err(value::raise_file_error)
 }
 
 /// Reads the rest of the buffer from the current position. The cursor is left
@@ -3581,6 +3592,11 @@ fn tw_writelines(instance: i64, argument: i64) -> i64 {
 
 fn tw_close(instance: i64) -> i64 {
     if value::instance_attr(instance, "closed") == Some(TRUE) {
+        // Closing an already detached wrapper reports the detached state;
+        // closing a closed wrapper is an idempotent no-op.
+        if tw_buffer(instance).is_none() {
+            return exc::raise_with_message(VALUE_ERROR, "underlying buffer has been detached");
+        }
         return NONE;
     }
     if let Some(stream) = tw_buffer(instance).and_then(bytes_io_instance) {
@@ -3749,6 +3765,32 @@ fn text_io_wrapper_method(method: &str, args: &[i64]) -> i64 {
             let Some(buffer) = tw_buffer(instance) else {
                 return exc::raise_with_message(VALUE_ERROR, "underlying buffer has been detached");
             };
+            // CPython's `detach()` flushes the wrapper before releasing the
+            // buffer so buffered writes reach the underlying stream.
+            if let Some(error) = tw_check_open(instance) {
+                return error;
+            }
+            if let Some(stream) = bytes_io_instance(buffer) {
+                let flushed = bytes_io_method("flush", &[stream]);
+                if exc::pending() {
+                    return flushed;
+                }
+            } else if tw_generic_buffer(buffer) {
+                let flushed = crate::core::methods::call(
+                    buffer,
+                    b"flush".as_ptr(),
+                    "flush".len(),
+                    0,
+                    std::ptr::null(),
+                );
+                if exc::pending() {
+                    return flushed;
+                }
+            } else if let Some(file) = value::as_file(buffer) {
+                if let Err(error) = file.flush() {
+                    return value::raise_file_error(error);
+                }
+            }
             io_store(instance, TW_BUFFER, NONE);
             io_store(instance, "buffer", NONE);
             io_store(instance, "closed", TRUE);
@@ -3784,18 +3826,107 @@ fn text_io_wrapper_method(method: &str, args: &[i64]) -> i64 {
     }
 }
 
-/// Parses `open`'s `mode` and text options.
+/// Parsed `open` mode and optional arguments before the raw stream is opened.
+struct OpenArguments {
+    mode: OpenMode,
+    /// Original mode text, used for `invalid mode` diagnostics.
+    mode_text: String,
+    /// Explicit integer `buffering`, or `None` when omitted/`None`.
+    buffering: Option<i64>,
+    /// Explicit `encoding` name, or `None` when omitted/`None`.
+    encoding: Option<String>,
+    /// Explicit `errors` handler name, or `None` when omitted/`None`.
+    errors: Option<String>,
+    /// Explicit `newline` string, or `None` when omitted/`None`.
+    newline: Option<String>,
+}
+
+impl OpenArguments {
+    /// Validates the options CPython checks after opening (and truncating) the
+    /// raw path/descriptor and builds the buffering configuration.
+    ///
+    /// Text buffering=0, illegal newline values and unknown codec names are
+    /// validated here so a missing path or bad descriptor wins, matching
+    /// CPython 3.14's `open` ordering. A codec error-handler name is not
+    /// validated at open time; it raises `LookupError` only when an error
+    /// occurs.
+    fn resolve(&self) -> Result<(value::FileEncoding, value::FileConfig), i64> {
+        if self.mode.binary {
+            let buffer = match self.buffering {
+                None => value::BufferMode::Default,
+                Some(n) if n < 0 => value::BufferMode::Default,
+                Some(0) => value::BufferMode::Unbuffered,
+                // Line buffering is unsupported in binary mode; CPython
+                // warned while parsing arguments and uses the default buffer.
+                Some(1) => value::BufferMode::Default,
+                Some(n) => value::BufferMode::Size(
+                    usize::try_from(n).unwrap_or(usize::MAX),
+                ),
+            };
+            return Ok((
+                value::FileEncoding::Utf8,
+                value::FileConfig {
+                    buffer,
+                    newline: value::NewlineMode::Universal,
+                    errors: "strict".to_string(),
+                },
+            ));
+        }
+        if self.buffering == Some(0) {
+            return Err(exc::raise_with_message(
+                VALUE_ERROR,
+                "can't have unbuffered text I/O",
+            ));
+        }
+        let newline = match self.newline.as_deref() {
+            None => value::NewlineMode::Universal,
+            Some("") => value::NewlineMode::Untranslated,
+            Some("\n") => value::NewlineMode::Lf,
+            Some("\r") => value::NewlineMode::Cr,
+            Some("\r\n") => value::NewlineMode::CrLf,
+            Some(other) => {
+                return Err(exc::raise_with_message(
+                    VALUE_ERROR,
+                    &format!("illegal newline value: {other}"),
+                ))
+            }
+        };
+        let encoding = match self.encoding.as_deref() {
+            None => value::FileEncoding::Utf8,
+            Some(name) => match value::FileEncoding::from_name(name) {
+                Some(encoding) => encoding,
+                None => {
+                    return Err(exc::raise_with_message(
+                        LOOKUP_ERROR,
+                        &format!("unknown encoding: {name}"),
+                    ))
+                }
+            },
+        };
+        let buffer = match self.buffering {
+            None => value::BufferMode::Default,
+            Some(n) if n < 0 => value::BufferMode::Default,
+            Some(1) => value::BufferMode::LineBuffered,
+            Some(n) => value::BufferMode::Size(
+                usize::try_from(n).unwrap_or(usize::MAX),
+            ),
+        };
+        let errors = self.errors.clone().unwrap_or_else(|| "strict".to_string());
+        Ok((encoding, value::FileConfig { buffer, newline, errors }))
+    }
+}
+
+/// Parses `open`'s mode and optional arguments before the raw stream exists.
 ///
-/// Both the path and the descriptor forms share CPython's mode grammar:
-/// binary mode rejects every text-only argument, and text mode validates
-/// `encoding`, `errors` and `newline`. `buffering` accepts `None` or an
-/// integer in both modes; an unbuffered text stream is rejected like CPython.
-/// The resolved encoding is returned so the opening step starts no stream for
-/// an unknown codec, along with the original mode text used to build
-/// `invalid mode` errors and the resolved buffering size (`-1` when unset).
-fn parse_open_mode_and_encoding(
-    args: &[i64],
-) -> Result<(OpenMode, value::FileEncoding, String, i64), i64> {
+/// Both the path and descriptor forms share CPython's mode grammar and
+/// argument-type checks: the mode is `str`, `buffering` is an integer fitting
+/// C `int`, and `encoding`/`errors`/`newline` are `str` or `None`. Mode syntax
+/// is validated next, and binary mode rejects every non-`None` text-only
+/// argument with CPython's wording. Semantic checks that CPython performs
+/// after opening the raw stream are deferred to [`OpenArguments::resolve`].
+fn parse_open_arguments(args: &[i64]) -> Result<OpenArguments, i64> {
+    // Mode type first, then the optional slots in declaration order; CPython
+    // validates these before it parses the mode value.
     let mode_text = match args.get(1).copied() {
         None | Some(NONE) => "r".to_string(),
         Some(mode) => match value::as_str(mode) {
@@ -3811,101 +3942,123 @@ fn parse_open_mode_and_encoding(
             }
         },
     };
-    let mode = match parse_mode(&mode_text) {
-        Ok(mode) => mode,
-        Err(message) => return Err(exc::raise_with_message(VALUE_ERROR, &message)),
-    };
-
-    // Slot 2 is `buffering`; an integer (or `None`, the runtime's default
-    // buffering) is accepted in both modes.
+    // Slot 2 is `buffering`; CPython converts it to a C int before opening, so
+    // huge values raise OverflowError and non-integers raise TypeError.
     let buffering = match args.get(2).copied() {
-        None | Some(NONE) => -1,
+        None | Some(NONE) => None,
         Some(arg) => match value::as_integer(arg) {
-            Some(buffering) => buffering,
+            Some(buffering) => {
+                if i32::try_from(buffering).is_err() {
+                    return Err(exc::raise_with_message(
+                        OVERFLOW_ERROR,
+                        "Python int too large to convert to C int",
+                    ));
+                }
+                Some(buffering)
+            }
             None => {
+                if value::as_bigint(arg).is_some() {
+                    return Err(exc::raise_with_message(
+                        OVERFLOW_ERROR,
+                        "Python int too large to convert to C int",
+                    ));
+                }
                 return Err(exc::raise_with_message(
                     TYPE_ERROR,
                     &format!(
                         "open() argument 'buffering' must be an integer, not {}",
                         value::type_name(arg)
                     ),
+                ));
+            }
+        },
+    };
+    // Slots 3-5 are text options; their types are checked in every mode
+    // before binary mode rejects non-None values.
+    let encoding = match args.get(3).copied() {
+        None | Some(NONE) => None,
+        Some(arg) => match value::as_str(arg) {
+            Some(name) => Some(name.to_string()),
+            None => {
+                return Err(exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "open() argument 'encoding' must be str or None, not {}",
+                        value::type_name(arg)
+                    ),
                 ))
             }
         },
     };
-    if !mode.binary && buffering == 0 {
-        return Err(exc::raise_with_message(
-            VALUE_ERROR,
-            "can't have unbuffered text I/O",
-        ));
-    }
-
-    // Text mode defaults to UTF-8; an explicit name is resolved before the
-    // stream is opened so an unknown codec leaves no descriptor behind.
-    let mut file_encoding = value::FileEncoding::Utf8;
-
+    let errors = match args.get(4).copied() {
+        None | Some(NONE) => None,
+        Some(arg) => match value::as_str(arg) {
+            Some(name) => Some(name.to_string()),
+            None => {
+                return Err(exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "open() argument 'errors' must be str or None, not {}",
+                        value::type_name(arg)
+                    ),
+                ))
+            }
+        },
+    };
+    let newline = match args.get(5).copied() {
+        None | Some(NONE) => None,
+        Some(arg) => match value::as_str(arg) {
+            Some(text) => Some(text.to_string()),
+            None => {
+                return Err(exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "open() argument 'newline' must be str or None, not {}",
+                        value::type_name(arg)
+                    ),
+                ))
+            }
+        },
+    };
+    let mode = match parse_mode(&mode_text) {
+        Ok(mode) => mode,
+        Err(message) => return Err(exc::raise_with_message(VALUE_ERROR, &message)),
+    };
     if mode.binary {
         // CPython rejects every text-only argument in binary mode instead of
         // ignoring it, so a caller cannot assume an encoding was applied.
-        // Slot 2 is `buffering`; encoding/errors/newline follow in CPython's
-        // declared order.
-        for (slot, name, article) in [
-            (3usize, "encoding", "an"),
-            (4usize, "errors", "an"),
-            (5usize, "newline", "a"),
+        for (present, name, article) in [
+            (encoding.is_some(), "encoding", "an"),
+            (errors.is_some(), "errors", "an"),
+            (newline.is_some(), "newline", "a"),
         ] {
-            if let Some(&arg) = args.get(slot) {
-                if arg != NONE {
-                    return Err(exc::raise_with_message(
-                        VALUE_ERROR,
-                        &format!("binary mode doesn't take {article} {name} argument"),
-                    ));
-                }
+            if present {
+                return Err(exc::raise_with_message(
+                    VALUE_ERROR,
+                    &format!("binary mode doesn't take {article} {name} argument"),
+                ));
             }
         }
-    } else {
-        // Slot 3 is `encoding`; the name is resolved before the stream is
-        // opened, so an unknown codec raises `LookupError` without creating
-        // or truncating anything.
-        if let Some(arg) = args.get(3).copied() {
-            if arg != NONE {
-                let Some(name) = value::as_str(arg) else {
-                    return Err(exc::raise_with_message(
-                        TYPE_ERROR,
-                        &format!(
-                            "open() argument 'encoding' must be str or None, not {}",
-                            value::type_name(arg)
-                        ),
-                    ));
-                };
-                match value::FileEncoding::from_name(name) {
-                    Some(encoding) => file_encoding = encoding,
-                    None => {
-                        return Err(exc::raise_with_message(
-                            LOOKUP_ERROR,
-                            &format!("unknown encoding: {name}"),
-                        ))
-                    }
-                }
-            }
-        }
-        // `errors` and `newline` are accepted for API compatibility; text mode
-        // reads and writes the file unchanged, so they only need type checking.
-        for (slot, name) in [(4usize, "errors"), (5usize, "newline")] {
-            if let Some(&arg) = args.get(slot) {
-                if arg != NONE && value::as_str(arg).is_none() {
-                    return Err(exc::raise_with_message(
-                        TYPE_ERROR,
-                        &format!(
-                            "open() argument '{name}' must be str or None, not {}",
-                            value::type_name(arg)
-                        ),
-                    ));
-                }
+        // CPython emits this warning while selecting the buffering mode,
+        // before the raw path/descriptor is opened.
+        if buffering == Some(1) {
+            let _ = crate::modules::warnings::warn_category(
+                "line buffering (buffering=1) isn't supported in binary mode, the default buffer size will be used",
+                crate::exc::RUNTIME_WARNING,
+            );
+            if exc::pending() {
+                return Err(NONE);
             }
         }
     }
-    Ok((mode, file_encoding, mode_text, buffering))
+    Ok(OpenArguments {
+        mode,
+        mode_text,
+        buffering,
+        encoding,
+        errors,
+        newline,
+    })
 }
 
 /// Converts an integer file-descriptor argument the way CPython does.
@@ -3947,7 +4100,7 @@ fn io_open_fd(args: &[i64]) -> i64 {
         Ok(fd) => fd,
         Err(raised) => return raised,
     };
-    let (mode, file_encoding, _, buffering) = match parse_open_mode_and_encoding(args) {
+    let parsed = match parse_open_arguments(args) {
         Ok(parsed) => parsed,
         Err(raised) => return raised,
     };
@@ -3955,8 +4108,11 @@ fn io_open_fd(args: &[i64]) -> i64 {
         None | Some(NONE) => true,
         Some(argument) => value::truthy(argument),
     };
-    // Validate before duplicating: a closed descriptor must report EBADF even
-    // when the stream would not own it.
+    // Validate and take ownership/duplicate before the semantic text checks:
+    // CPython opens the raw `FileIO` first, so a bad descriptor wins over an
+    // illegal newline and a failing wrapper constructor still closes the
+    // descriptor the raw stream took ownership of (`closefd=True`) while
+    // leaving the caller's descriptor open when `closefd=False`.
     if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
         return fd_os_error(std::io::Error::last_os_error());
     }
@@ -3970,7 +4126,16 @@ fn io_open_fd(args: &[i64]) -> i64 {
         }
         duplicated
     };
-    open_fd_file(fd, owned, &mode, file_encoding, buffering)
+    let (file_encoding, config) = match parsed.resolve() {
+        Ok(resolved) => resolved,
+        Err(raised) => {
+            // SAFETY: `owned` is the descriptor this stream took ownership of
+            // (either the caller's fd when `closefd=True` or our duplicate).
+            unsafe { libc::close(owned); }
+            return raised;
+        }
+    };
+    open_fd_file(fd, owned, &parsed.mode, file_encoding, config)
 }
 
 #[cfg(not(unix))]
@@ -3981,42 +4146,51 @@ fn io_open_fd(_args: &[i64]) -> i64 {
     )
 }
 
-/// Calls the fd-backed file constructor matching `mode`.
+/// Calls the fd-backed configured file constructor matching `mode`.
 ///
 /// `name` is the caller's original descriptor, used only for the object's
 /// `name` attribute; `owned` is the descriptor the stream may close. A binary
-/// stream with `buffering == 0` is raw (`io.FileIO`): a read stream gets a
-/// `FileBody::Raw` that reads the descriptor directly so no bytes are read
-/// ahead, and a write stream keeps its direct-syscall body with the raw class.
-/// Every other mode keeps the constructor's buffered (or text) class and
-/// `BufReader` form.
+/// stream configured with [`value::BufferMode::Unbuffered`] is raw
+/// (`io.FileIO`): the configured constructors keep its reads and writes direct
+/// and the view reports the raw class. Every other mode keeps the
+/// constructor's buffered (or text) class.
 #[cfg(unix)]
 fn open_fd_file(
     name: i32,
     owned: libc::c_int,
     mode: &OpenMode,
     encoding: value::FileEncoding,
-    buffering: i64,
+    config: value::FileConfig,
 ) -> i64 {
     let path = format!("<fd {name}>");
-    let buffered = !(mode.binary && buffering == 0);
+    let unbuffered = config.buffer == value::BufferMode::Unbuffered;
     let opened = match (mode.base, mode.plus) {
-        ('r', false) => {
-            return value::file_new_fd_read(
-                path,
-                owned,
-                mode.base,
-                mode.binary,
-                encoding,
-                buffered,
-            )
-        }
-        (_, true) => {
-            value::file_new_fd_read_write(path, owned, mode.base, mode.binary, encoding)
-        }
-        _ => value::file_new_fd_write(path, owned, mode.base, mode.binary, encoding),
+        ('r', false) => value::file_new_fd_read_configured(
+            path,
+            owned,
+            mode.base,
+            mode.binary,
+            encoding,
+            config,
+        ),
+        (_, true) => value::file_new_fd_read_write_configured(
+            path,
+            owned,
+            mode.base,
+            mode.binary,
+            encoding,
+            config,
+        ),
+        _ => value::file_new_fd_write_configured(
+            path,
+            owned,
+            mode.base,
+            mode.binary,
+            encoding,
+            config,
+        ),
     };
-    if !buffered {
+    if unbuffered {
         if let Some(file) = value::as_file(opened) {
             file.set_class(value::FileClass::FileIO);
         }
@@ -4061,11 +4235,13 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
         }
     };
 
-    let (mode, file_encoding, mode_text, buffering) =
-        match parse_open_mode_and_encoding(args) {
-            Ok(parsed) => parsed,
-            Err(raised) => return raised,
-        };
+    let parsed = match parse_open_arguments(args) {
+        Ok(parsed) => parsed,
+        Err(raised) => return raised,
+    };
+    let mode_base = parsed.mode.base;
+    let mode_binary = parsed.mode.binary;
+    let mode_plus = parsed.mode.plus;
     // For a path, `closefd=False` is meaningless: the runtime owns the handle
     // it opened. CPython rejects it rather than silently ignoring it.
     if let Some(&closefd) = args.get(6) {
@@ -4074,22 +4250,53 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
         }
     }
 
-    let opened = match (mode.base, mode.binary, mode.plus) {
+    let (opened, unbuffered) = match (mode_base, mode_binary, mode_plus) {
         // Binary read mode keeps a live descriptor so `os.lseek(fd, ...)`
         // affects subsequent reads; text mode decodes the snapshot once for
-        // universal-newline handling.
+        // newline/error handling.
         ('r', true, false) => match std::fs::File::open(&path) {
-            Ok(file) => value::file_new_read_binary_live(path, file),
-            Err(error) => os_failure(&path, &error),
+            Ok(file) => {
+                let (_, config) = match parsed.resolve() {
+                    Ok(resolved) => resolved,
+                    Err(raised) => return raised,
+                };
+                let unbuffered = config.buffer == value::BufferMode::Unbuffered;
+                (
+                    value::file_new_read_binary_live_configured(path, file, config),
+                    unbuffered,
+                )
+            }
+            Err(error) => return os_failure(&path, &error),
         },
-        ('r', false, false) => match std::fs::read(&path) {
-            Ok(content) => value::file_new_read_encoded(path, content, file_encoding),
-            Err(error) => os_failure(&path, &error),
+        ('r', false, false) => match std::fs::File::open(&path) {
+            Ok(mut file) => {
+                let (file_encoding, config) = match parsed.resolve() {
+                    Ok(resolved) => resolved,
+                    Err(raised) => return raised,
+                };
+                let unbuffered = config.buffer == value::BufferMode::Unbuffered;
+                use std::io::Read as _;
+                let mut content = Vec::new();
+                if let Err(error) = file.read_to_end(&mut content) {
+                    return os_failure(&path, &error);
+                }
+                drop(file);
+                (
+                    value::file_new_read_encoded_configured(
+                        path,
+                        content,
+                        file_encoding,
+                        config,
+                    ),
+                    unbuffered,
+                )
+            }
+            Err(error) => return os_failure(&path, &error),
         },
         (base, binary, plus) => {
             // Update modes open one real read/write descriptor; plain write
             // modes keep the write-only body.
-            let opened = match (base, mode.plus) {
+            let opened = match (base, mode_plus) {
                 ('r', true) => std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -4123,22 +4330,45 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
                 _ => {
                     return exc::raise_with_message(
                         VALUE_ERROR,
-                        &format!("invalid mode: '{mode_text}'"),
+                        &format!("invalid mode: '{}'", parsed.mode_text),
                     )
                 }
             };
             match opened {
-                Ok(file) if plus => {
-                    value::file_new_read_write_encoded(path, base, file, binary, file_encoding)
+                Ok(file) => {
+                    let (file_encoding, config) = match parsed.resolve() {
+                        Ok(resolved) => resolved,
+                        Err(raised) => return raised,
+                    };
+                    let unbuffered = config.buffer == value::BufferMode::Unbuffered;
+                    let opened = if plus {
+                        value::file_new_read_write_encoded_configured(
+                            path,
+                            base,
+                            file,
+                            binary,
+                            file_encoding,
+                            config,
+                        )
+                    } else {
+                        value::file_new_write_encoded_configured(
+                            path,
+                            base,
+                            file,
+                            binary,
+                            file_encoding,
+                            config,
+                        )
+                    };
+                    (opened, unbuffered)
                 }
-                Ok(file) => value::file_new_write_encoded(path, base, file, binary, file_encoding),
-                Err(error) => os_failure(&path, &error),
+                Err(error) => return os_failure(&path, &error),
             }
         }
     };
     // An unbuffered binary stream is the raw `io.FileIO`, exactly like
     // `io.open(fd, 'wb', 0)` for a descriptor.
-    if mode.binary && buffering == 0 {
+    if mode_binary && unbuffered {
         if let Some(file) = value::as_file(opened) {
             file.set_class(value::FileClass::FileIO);
         }

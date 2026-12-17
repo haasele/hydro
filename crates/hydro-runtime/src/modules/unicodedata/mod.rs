@@ -388,7 +388,7 @@ fn cjk_name_in(db: &'static Tables, cp: u32) -> Option<String> {
 
 /// Full Unicode name of `cp`, or `None` for unassigned characters and names
 /// outside the generated table.
-fn char_name(cp: u32) -> Option<String> {
+pub(crate) fn char_name(cp: u32) -> Option<String> {
     char_name_in(&V16, cp)
 }
 

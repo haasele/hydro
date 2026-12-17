@@ -3957,6 +3957,7 @@ mod tests {
         let plus_file = value::as_file(plus).expect("r+b file");
         assert!(plus_file.binary());
         plus_file.write_bytes(b"xy").expect("write update mode");
+        plus_file.flush().expect("flush r+ file");
         assert_eq!(std::fs::read(&plus_path).expect("read r+ fixture"), b"xy");
 
         let created = root.join("created.bin");
@@ -3966,10 +3967,9 @@ mod tests {
             &[string(&created.to_string_lossy()), string("w+b")],
         );
         assert!(!exc::pending());
-        value::as_file(new_file)
-            .expect("w+b file")
-            .write_bytes(b"payload")
-            .expect("write w+b");
+        let new_file = value::as_file(new_file).expect("w+b file");
+        new_file.write_bytes(b"payload").expect("write w+b");
+        new_file.flush().expect("flush w+b file");
         assert_eq!(
             std::fs::read(&created).expect("read w+b fixture"),
             b"payload"
