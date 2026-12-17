@@ -625,7 +625,7 @@ pub(crate) fn binop(op: u32, a: i64, b: i64) -> i64 {
     // PEP 584: `dict | dict` returns a new plain dict, with the right-hand
     // entries winning. A non-dict operand falls through to the bitwise path,
     // which reports the normal `unsupported operand type(s)` TypeError.
-    if op == OP_BIT_OR && value::mapping_pairs(a).is_some() && value::mapping_pairs(b).is_some() {
+    if op == OP_BIT_OR && is_mapping_kind(a) && is_mapping_kind(b) {
         let factory = value::as_defaultdict(a)
             .map(|(_, factory)| factory)
             .or_else(|| value::as_defaultdict(b).map(|(_, factory)| factory));
@@ -928,7 +928,7 @@ fn contains(left: i64, right: i64, negate: bool) -> i64 {
         container::set_contains(items, left)
     } else if let Some(items) = value::as_tuple(right) {
         container::set_contains(items, left)
-    } else if let Some(data) = value::as_dict_data(right) {
+    } else if let Some(data) = value::dict_data(right) {
         if container::unhashable_name(left).is_some() {
             return exc::raise_with_message(
                 TYPE_ERROR,
@@ -1044,7 +1044,7 @@ fn contains(left: i64, right: i64, negate: bool) -> i64 {
             );
         }
         container::dict_view_contains(view, left)
-    } else if value::as_set(right).is_some() {
+    } else if value::set_data(right).is_some() {
         // A mutable set is accepted as a lookup key (CPython freezes it for
         // the probe); every other unhashable keeps the set-element TypeError.
         if let Some(err) = container::set_lookup_error(left) {
@@ -1471,8 +1471,8 @@ pub(crate) fn sub(a: i64, b: i64) -> i64 {
             (x, y) => value::float_new(to_f64(x) - to_f64(y)),
         };
     }
-    if value::as_set(a).is_some() || value::as_set(b).is_some() {
-        if value::as_set(a).is_none() || value::as_set(b).is_none() {
+    if value::set_data(a).is_some() || value::set_data(b).is_some() {
+        if value::set_data(a).is_none() || value::set_data(b).is_none() {
             return arithmetic_type_error("-", a, b);
         }
         // Allocate first, then read both operands so they stay live roots
@@ -2844,12 +2844,19 @@ fn sequence_order(a: &[i64], b: &[i64]) -> Option<Ordering> {
     Some(a.len().cmp(&b.len()))
 }
 
+fn is_mapping_kind(v: i64) -> bool {
+    value::dict_data(v).is_some()
+        || value::as_defaultdict(v).is_some()
+        || crate::modules::collections::is_ordereddict_instance(v)
+        || value::native_dict_data(v, false).is_some()
+}
+
 fn is_container(v: i64) -> bool {
     value::as_list(v).is_some()
-        || value::mapping_pairs(v).is_some()
+        || is_mapping_kind(v)
         || value::as_iter(v).is_some()
         || value::as_tuple(v).is_some()
-        || value::as_set(v).is_some()
+        || value::set_data(v).is_some()
         || value::range_bounds(v).is_some()
 }
 

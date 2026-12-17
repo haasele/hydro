@@ -596,8 +596,8 @@ pub(crate) fn len(v: i64) -> i64 {
     if let Some(view) = value::as_dict_view(v) {
         return ops::int_result(container::dict_view_len(view) as i64);
     }
-    if let Some(pairs) = value::as_dict(v) {
-        return ops::int_result(pairs.len() as i64);
+    if let Some(dict) = value::dict_data(v) {
+        return ops::int_result(dict.len() as i64);
     }
     if let Some((pairs, _)) = value::as_defaultdict(v) {
         return ops::int_result(pairs.len() as i64);
@@ -605,8 +605,8 @@ pub(crate) fn len(v: i64) -> i64 {
     if let Some(items) = value::as_tuple(v) {
         return ops::int_result(items.len() as i64);
     }
-    if let Some(items) = value::as_set(v) {
-        return ops::int_result(items.len() as i64);
+    if let Some(data) = value::set_data(v) {
+        return ops::int_result(data.len() as i64);
     }
     // `argparse.Namespace` is a native attribute bag whose namespace size is
     // its number of attributes.
@@ -2695,7 +2695,7 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
             // SAFETY: ABI contract; `argc` is the caller's argument count.
             let args = unsafe { std::slice::from_raw_parts(argv, argc) };
             if value::as_code(args[0]).is_some() {
-                if value::as_dict(args[1]).is_none() {
+                if value::dict_data(args[1]).is_none() {
                     return exc::raise_with_message(
                         TYPE_ERROR,
                         "function() globals must be a dict",
@@ -8961,10 +8961,7 @@ fn source_snippet(source: &str) -> String {
 
 /// Reads `name` from a namespace dict, without raising for a miss.
 fn namespace_get(namespace: i64, name: &str) -> Option<i64> {
-    let entries = value::as_dict(namespace)?;
-    entries
-        .iter()
-        .find_map(|(key, item)| (value::as_str(*key) == Some(name)).then_some(*item))
+    value::dict_data(namespace)?.get_str(name)
 }
 
 /// `eval(source[, globals[, locals]])`.
@@ -12284,7 +12281,7 @@ fn named_type_check(value: i64, name: &str) -> Option<bool> {
             // A mapping-like instance such as `os.environ` (`os._Environ`)
             // exposes mapping storage but does not derive from `dict`, so
             // `isinstance(os.environ, dict)` must stay false.
-            (value::as_dict_data(value).is_some() && value::as_instance(value).is_none())
+            (value::dict_data(value).is_some() && value::as_instance(value).is_none())
                 || value::native_dict_data(value, false).is_some()
                 || crate::modules::collections::is_counter_instance(value)
                 || crate::modules::collections::is_ordereddict_instance(value)

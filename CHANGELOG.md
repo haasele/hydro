@@ -6,6 +6,21 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (P22 O(1) dict/set removal)
+
+### Performance
+- Dict entry deletion and set element removal are amortized O(1): removed
+  positions become tombstones, the hash table erases slots by backward-shift
+  deletion, and the backing vectors compact once tombstones outnumber live
+  entries. Live insertion order, `pop`/`popitem`, dict-view iteration and
+  `epoch` key-change detection are unchanged. Non-compacting raw accessors keep
+  method dispatch, lookups and `len()` from forcing compaction between
+  removals; dense reads still compact under the graph lock, and the GC trace
+  skips tombstones. `tests/modules/dict_set_removal.py` differentially checks
+  order, pop/popitem/clear/copy/update, iteration-mutation errors and
+  `WeakSet.discard` against CPython 3.14.9; `container.rs` covers tombstone
+  order, compaction, `None` sentinels and iteration errors.
+
 ## Unreleased (P21 buffered file I/O)
 
 ### Compatibility

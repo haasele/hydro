@@ -250,10 +250,10 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
         || value::as_bytes(obj).is_some()
         || value::as_memoryview(obj).is_some()
         || value::as_dict_view(obj).is_some()
-        || value::as_dict(obj).is_some()
+        || value::dict_data(obj).is_some()
         || value::as_defaultdict(obj).is_some()
         || value::as_tuple(obj).is_some()
-        || value::as_set(obj).is_some()
+        || value::set_data(obj).is_some()
         || value::as_namespace(obj).is_some()
         || value::range_bounds(obj).is_some()
         || value::as_file(obj).is_some()
@@ -264,13 +264,13 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
     {
         // Dicts, sets and dict views are temporarily immutable during
         // iteration: a size change raises instead of yielding shifted data.
-        if value::as_dict(obj).is_some()
+        if value::dict_data(obj).is_some()
             || value::as_defaultdict(obj).is_some()
             || value::as_dict_view(obj).is_some()
         {
             return iter_new_tracked(obj, TRACK_DICT);
         }
-        if value::as_set(obj).is_some() {
+        if value::set_data(obj).is_some() {
             return iter_new_tracked(obj, TRACK_SET);
         }
         value::iter_new(obj)
@@ -408,8 +408,8 @@ fn state_items(list: i64) -> Vec<i64> {
 fn tracked_len(kind: usize, target: i64) -> Option<usize> {
     match kind {
         TRACK_DICT => {
-            if let Some(pairs) = value::as_dict(target) {
-                Some(pairs.len())
+            if let Some(dict) = value::dict_data(target) {
+                Some(dict.len())
             } else if let Some((pairs, _)) = value::as_defaultdict(target) {
                 Some(pairs.len())
             } else {
@@ -417,7 +417,7 @@ fn tracked_len(kind: usize, target: i64) -> Option<usize> {
                 Some(crate::core::container::dict_view_len(view))
             }
         }
-        TRACK_SET => value::as_set(target).map(|items| items.len()),
+        TRACK_SET => value::set_data(target).map(|data| data.len()),
         TRACK_LIST_REVERSED => value::as_list(target).map(|items| items.len()),
         _ => None,
     }
@@ -827,12 +827,12 @@ pub(crate) fn length_hint(iter: i64) -> Option<usize> {
         view.len()
     } else if let Some(view) = value::as_dict_view(target) {
         crate::core::container::dict_view_len(view)
-    } else if let Some(pairs) = value::as_dict(target) {
-        pairs.len()
+    } else if let Some(dict) = value::dict_data(target) {
+        dict.len()
     } else if let Some((pairs, _)) = value::as_defaultdict(target) {
         pairs.len()
-    } else if let Some(items) = value::as_set(target) {
-        items.len()
+    } else if let Some(data) = value::set_data(target) {
+        data.len()
     } else if let Some(pairs) = value::as_namespace(target) {
         pairs.len()
     } else {

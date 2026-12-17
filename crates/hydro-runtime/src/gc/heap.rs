@@ -5128,13 +5128,17 @@ unsafe fn trace(addr: usize) {
                     }
                 }
                 ObjDataRef::Dict(dict) => {
-                    for &(key, value) in dict.entries() {
+                    // Tombstones carry `NONE` sentinels; only live entries
+                    // are GC edges.
+                    for (key, value) in dict.live_entries() {
                         mark_value(key);
                         mark_value(value);
                     }
                 }
                 ObjDataRef::Set(data) => {
-                    for &item in data.items() {
+                    // Tombstones carry `NONE` sentinels; only live items are
+                    // GC edges.
+                    for item in data.live_items() {
                         mark_value(item);
                     }
                 }

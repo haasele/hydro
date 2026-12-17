@@ -506,23 +506,33 @@ pub(crate) fn unpack_star(value: i64, before: usize, after: usize) -> i64 {
 /// Insertion-ordered `(key, value)` entries with an index over the key hashes.
 ///
 /// `entries` is the observable order (iteration, `repr`, `keys()`/`values()`).
-/// `index` maps [`key_hash`] to the positions of the entries sharing that
+/// `table` maps [`key_hash`] to the positions of the live entries sharing that
 /// hash, so a lookup only compares keys inside one bucket. Positions are
-/// stable across overwrites; a removal shifts the later entries and therefore
-/// rebuilds the index.
+/// stable across overwrites. Removing a key erases its table slot by
+/// backward-shift deletion and leaves a tombstone at the old position
+/// (`dead[pos] == true`, `entries[pos] == (NONE, NONE)`, `hashes[pos] == 0`),
+/// so later live entries keep their positions and insertion order. Trailing
+/// tombstones are trimmed and the payload compacts once `dead_count > live`.
 pub(crate) struct DictData {
     entries: Vec<(i64, i64)>,
     /// Key hash of every entry, parallel to `entries` (rebuilds and probes
-    /// compare it before the slower Python equality).
+    /// compare it before the slower Python equality; tombstones store zero).
     hashes: Vec<u64>,
     /// Open-addressing table of `position + 1` (0 = empty), a power of two
-    /// in length and kept at most half full, probed linearly.
+    /// in length and kept at most half full, probed linearly. Entries always
+    /// point at live positions.
     table: Vec<u32>,
     /// Bumped whenever the set of keys changes (a new key is appended, a pair
     /// is removed, or a non-empty dict is cleared). Value overwrites leave it
     /// untouched, so a dict iterator can tell a safe overwrite from a key
     /// insertion/removal (CPython's `dictionary changed keys` check).
     epoch: u64,
+    /// Whether each backing position is a tombstone, parallel to `entries`.
+    dead: Vec<bool>,
+    /// Number of live entries (`len()`), excluding tombstones.
+    live: usize,
+    /// Number of tombstones currently stored in `entries`.
+    dead_count: usize,
 }
 
 #[inline]
@@ -540,6 +550,9 @@ impl DictData {
             hashes: Vec::with_capacity(entries.len()),
             table: Vec::new(),
             epoch: 0,
+            dead: Vec::with_capacity(entries.len()),
+            live: 0,
+            dead_count: 0,
         };
         if !entries.is_empty() {
             data.rebuild_table((entries.len() * 2).next_power_of_two().max(8));
@@ -550,8 +563,40 @@ impl DictData {
         data
     }
 
+    #[inline]
+    fn is_dead(&self, position: usize) -> bool {
+        self.dead.get(position).copied().unwrap_or(false)
+    }
+
+    /// Raw backing slice, which may contain tombstones; callers needing a
+    /// dense view must compact first.
     pub(crate) fn entries(&self) -> &[(i64, i64)] {
         &self.entries
+    }
+
+    /// Live `(key, value)` pairs in insertion order, skipping tombstones.
+    pub(crate) fn live_entries(&self) -> impl Iterator<Item = (i64, i64)> + '_ {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(move |(position, &pair)| (!self.is_dead(position)).then_some(pair))
+    }
+
+    /// Last live `(key, value)` pair in insertion order.
+    ///
+    /// Removal trims trailing tombstones, so this is normally a single-step
+    /// tail read; the backward scan only skips an interior tombstone.
+    pub(crate) fn last_live_entry(&self) -> Option<(i64, i64)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(position, &pair)| (!self.is_dead(position)).then_some(pair))
+    }
+
+    /// Whether any tombstone remains in the backing vectors.
+    pub(crate) fn has_tombstones(&self) -> bool {
+        self.dead_count > 0
     }
 
     /// Position of the entry whose key equals `key` under Python equality.
@@ -621,13 +666,15 @@ impl DictData {
     /// Appends `key` (known to be absent) and indexes its position.
     fn push_entry(&mut self, hash: u64, key: i64, value: i64) {
         self.epoch = self.epoch.wrapping_add(1);
-        if (self.entries.len() + 1) * 2 > self.table.len() {
+        if (self.live + 1) * 2 > self.table.len() {
             let grown = (self.table.len() * 2).max(8);
             self.rebuild_table(grown);
         }
         let position = self.entries.len();
         self.entries.push((key, value));
         self.hashes.push(hash);
+        self.dead.push(false);
+        self.live += 1;
         let mask = self.table.len() - 1;
         let mut slot = slot_of(hash, mask);
         while self.table[slot] != 0 {
@@ -636,25 +683,102 @@ impl DictData {
         self.table[slot] = position as u32 + 1;
     }
 
-    /// Removes the entry for `key`, rebuilding the index because the removal
-    /// shifts every later position.
+    /// Empties the table slot that holds `position` (backward-shift deletion,
+    /// so linear probing stays valid without table tombstones).
+    fn erase_position(&mut self, position: usize) {
+        let mask = self.table.len() - 1;
+        let wanted = position as u32 + 1;
+        let mut hole = slot_of(self.hashes[position], mask);
+        while self.table[hole] != wanted {
+            hole = (hole + 1) & mask;
+        }
+        let mut probe = hole;
+        loop {
+            probe = (probe + 1) & mask;
+            let entry = self.table[probe];
+            if entry == 0 {
+                break;
+            }
+            let ideal = slot_of(self.hashes[entry as usize - 1], mask);
+            let within = if hole <= probe {
+                hole < ideal && ideal <= probe
+            } else {
+                hole < ideal || ideal <= probe
+            };
+            if !within {
+                self.table[hole] = entry;
+                hole = probe;
+            }
+        }
+        self.table[hole] = 0;
+    }
+
+    fn trim_trailing_dead(&mut self) {
+        while !self.entries.is_empty() && self.is_dead(self.entries.len() - 1) {
+            self.entries.pop();
+            self.hashes.pop();
+            self.dead.pop();
+            self.dead_count = self.dead_count.saturating_sub(1);
+        }
+    }
+
+    /// Retains live entries in order and rebuilds the index without changing
+    /// the epoch.
+    pub(crate) fn compact(&mut self) {
+        let mut entries = Vec::with_capacity(self.live);
+        let mut hashes = Vec::with_capacity(self.live);
+        for (position, &pair) in self.entries.iter().enumerate() {
+            if self.is_dead(position) {
+                continue;
+            }
+            entries.push(pair);
+            hashes.push(self.hashes[position]);
+        }
+        self.live = entries.len();
+        self.entries = entries;
+        self.dead = vec![false; self.live];
+        self.dead_count = 0;
+        if self.live == 0 {
+            self.hashes.clear();
+            self.table.clear();
+        } else {
+            self.hashes = hashes;
+            self.rebuild_table((self.live * 2).next_power_of_two().max(8));
+        }
+    }
+
+    /// Removes the entry for `key` in expected O(1) time, leaving a tombstone
+    /// at its position so later live entries keep their insertion order.
     pub(crate) fn remove(&mut self, key: i64) -> Option<(i64, i64)> {
         let position = self.find(key)?;
-        let pair = self.entries.remove(position);
-        self.hashes.remove(position);
+        let pair = self.entries[position];
+        self.erase_position(position);
+        self.entries[position] = (NONE, NONE);
+        self.hashes[position] = 0;
+        if let Some(dead) = self.dead.get_mut(position) {
+            *dead = true;
+        }
+        self.live -= 1;
+        self.dead_count += 1;
         self.epoch = self.epoch.wrapping_add(1);
-        self.rebuild_table(self.table.len());
+        self.trim_trailing_dead();
+        if self.dead_count > self.live {
+            self.compact();
+        }
         Some(pair)
     }
 
     /// Drops every entry and clears the index.
     pub(crate) fn clear(&mut self) {
-        if !self.entries.is_empty() {
+        if self.live > 0 {
             self.epoch = self.epoch.wrapping_add(1);
         }
         self.entries.clear();
         self.hashes.clear();
         self.table.clear();
+        self.dead.clear();
+        self.live = 0;
+        self.dead_count = 0;
     }
 
     /// Appends every pair with dict semantics (duplicates overwrite in place).
@@ -665,7 +789,7 @@ impl DictData {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.live
     }
 
     /// Monotonic counter of key-set changes (see the private `epoch` field).
@@ -678,12 +802,15 @@ impl DictData {
     }
 
     /// Rebuilds the slot table with `size` slots (a power of two) from the
-    /// stored hashes.
+    /// stored live hashes.
     fn rebuild_table(&mut self, size: usize) {
         self.table.clear();
         self.table.resize(size, 0);
         let mask = size - 1;
         for (position, &hash) in self.hashes.iter().enumerate() {
+            if self.is_dead(position) {
+                continue;
+            }
             let mut slot = slot_of(hash, mask);
             while self.table[slot] != 0 {
                 slot = (slot + 1) & mask;
@@ -695,19 +822,30 @@ impl DictData {
 
 /// Insertion-ordered unique elements with an open-addressing hash index over
 /// them, so construction, membership, insertion, removal and `pop` stay O(1)
-/// (O(n) memmove for a removal from the middle) instead of degrading to
-/// quadratic deep equality.
+/// expected instead of degrading to quadratic deep equality.
 ///
 /// `table` stores `position + 1` per slot (0 = empty), `hashes` the public
-/// `hash()` of each element. A mutation path that hands out the raw `Vec` calls
-/// [`SetData::invalidate`] and the caller restores the index with
-/// [`SetData::reindex`] once it is done; while the index is absent lookups
-/// fall back to a linear scan and inserts only append.
+/// `hash()` of each element. Removing an element erases its table slot by
+/// backward-shift deletion and leaves a tombstone at the old position
+/// (`dead[pos] == true`, `items[pos] == NONE`, `hashes[pos] == 0`), so live
+/// positions stay stable and insertion order is preserved; trailing tombstones
+/// are trimmed and the payload compacts once `dead_count > live`.
+///
+/// A mutation path that hands out the raw `Vec` calls [`SetData::invalidate`],
+/// which compacts first so the vector holds only live elements, and the caller
+/// restores the index with [`SetData::reindex`] once it is done; while the
+/// index is absent lookups fall back to a linear scan and inserts only append.
 pub(crate) struct SetData {
     pub(crate) items: Vec<i64>,
+    /// Whether each backing position is a tombstone, parallel to `items`.
+    dead: Vec<bool>,
     hashes: Vec<u64>,
     table: Vec<u32>,
     indexed: bool,
+    /// Number of live elements (`len()`), excluding tombstones.
+    live: usize,
+    /// Number of tombstones currently stored in `items`.
+    dead_count: usize,
 }
 
 impl SetData {
@@ -716,9 +854,12 @@ impl SetData {
     pub(crate) fn new(items: Vec<i64>) -> SetData {
         let mut data = SetData {
             items: Vec::with_capacity(items.len()),
+            dead: Vec::with_capacity(items.len()),
             hashes: Vec::with_capacity(items.len()),
             table: Vec::new(),
             indexed: true,
+            live: 0,
+            dead_count: 0,
         };
         for item in items {
             data.insert(item);
@@ -726,16 +867,36 @@ impl SetData {
         data
     }
 
+    #[inline]
+    fn is_dead(&self, position: usize) -> bool {
+        self.dead.get(position).copied().unwrap_or(false)
+    }
+
+    /// Raw backing slice, which may contain tombstones; callers needing a
+    /// dense view must compact first.
     pub(crate) fn items(&self) -> &[i64] {
         &self.items
     }
 
+    /// Live elements in insertion order, skipping tombstones.
+    pub(crate) fn live_items(&self) -> impl Iterator<Item = i64> + '_ {
+        self.items
+            .iter()
+            .enumerate()
+            .filter_map(move |(position, &item)| (!self.is_dead(position)).then_some(item))
+    }
+
+    /// Whether any tombstone remains in the backing vectors.
+    pub(crate) fn has_tombstones(&self) -> bool {
+        self.dead_count > 0
+    }
+
     pub(crate) fn len(&self) -> usize {
-        self.items.len()
+        self.live
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.live == 0
     }
 
     fn find_hashed(&self, hash: u64, target: i64) -> Option<usize> {
@@ -760,7 +921,12 @@ impl SetData {
     /// Position of the element equal to `target` under Python equality.
     pub(crate) fn find(&self, target: i64) -> Option<usize> {
         if !self.indexed {
-            return self.items.iter().position(|&item| equals(item, target));
+            for (position, &item) in self.items.iter().enumerate() {
+                if !self.is_dead(position) && equals(item, target) {
+                    return Some(position);
+                }
+            }
+            return None;
         }
         self.find_hashed(set_element_hash(target), target)
     }
@@ -776,6 +942,7 @@ impl SetData {
                 return false;
             }
             self.items.push(item);
+            self.live += 1;
             return true;
         }
         let hash = set_element_hash(item);
@@ -791,7 +958,10 @@ impl SetData {
         if self.indexed {
             self.find_hashed(hash, item).is_some()
         } else {
-            self.items.iter().any(|&stored| equals(stored, item))
+            self.items
+                .iter()
+                .enumerate()
+                .any(|(position, &stored)| !self.is_dead(position) && equals(stored, item))
         }
     }
 
@@ -801,17 +971,20 @@ impl SetData {
             self.push_hashed(item, hash);
         } else {
             self.items.push(item);
+            self.live += 1;
         }
     }
 
     fn push_hashed(&mut self, item: i64, hash: u64) {
-        if (self.items.len() + 1) * 2 > self.table.len() {
+        if (self.live + 1) * 2 > self.table.len() {
             let grown = (self.table.len() * 2).max(8);
             self.rebuild_table(grown);
         }
         let position = self.items.len();
         self.items.push(item);
+        self.dead.push(false);
         self.hashes.push(hash);
+        self.live += 1;
         let mask = self.table.len() - 1;
         let mut slot = slot_of(hash, mask);
         while self.table[slot] != 0 {
@@ -825,6 +998,9 @@ impl SetData {
         self.table.resize(size, 0);
         let mask = size - 1;
         for (position, &hash) in self.hashes.iter().enumerate() {
+            if self.is_dead(position) {
+                continue;
+            }
             let mut slot = slot_of(hash, mask);
             while self.table[slot] != 0 {
                 slot = (slot + 1) & mask;
@@ -863,29 +1039,90 @@ impl SetData {
         self.table[hole] = 0;
     }
 
-    /// Removes the element at `position`; later positions shift down by one.
+    /// Drops trailing tombstones so `pop_last` observes the live tail.
+    fn trim_trailing_dead(&mut self) {
+        while !self.items.is_empty() && self.is_dead(self.items.len() - 1) {
+            self.items.pop();
+            self.dead.pop();
+            if self.indexed {
+                self.hashes.pop();
+            }
+            self.dead_count = self.dead_count.saturating_sub(1);
+        }
+    }
+
+    /// Retains live elements in order, clears tombstones and rebuilds the
+    /// table (or clears it when no elements remain).
+    pub(crate) fn compact(&mut self) {
+        let mut items = Vec::with_capacity(self.live);
+        let mut hashes = Vec::with_capacity(if self.indexed { self.live } else { 0 });
+        for (position, &item) in self.items.iter().enumerate() {
+            if self.is_dead(position) {
+                continue;
+            }
+            items.push(item);
+            if self.indexed {
+                hashes.push(self.hashes[position]);
+            }
+        }
+        self.live = items.len();
+        self.items = items;
+        self.dead = vec![false; self.live];
+        self.dead_count = 0;
+        if self.indexed {
+            if self.live == 0 {
+                self.hashes.clear();
+                self.table.clear();
+            } else {
+                self.hashes = hashes;
+                let mut size = 8;
+                while size < self.live * 2 {
+                    size *= 2;
+                }
+                self.rebuild_table(size);
+            }
+        } else {
+            self.hashes.clear();
+            self.table.clear();
+        }
+    }
+
+    /// Removes the element at `position` in expected O(1) time, leaving a
+    /// tombstone so later live elements keep their positions and order.
     pub(crate) fn remove(&mut self, position: usize) -> i64 {
         if !self.indexed {
-            return self.items.remove(position);
+            if self.dead.len() != self.items.len() {
+                self.dead.resize(self.items.len(), false);
+            }
+            let item = self.items[position];
+            self.items[position] = NONE;
+            self.dead[position] = true;
+            self.live = self.live.saturating_sub(1);
+            self.dead_count += 1;
+            self.trim_trailing_dead();
+            if self.dead_count > self.live {
+                self.compact();
+            }
+            return item;
         }
         self.erase_position(position);
-        let last = position + 1 == self.items.len();
-        let item = self.items.remove(position);
-        self.hashes.remove(position);
-        if !last {
-            let boundary = position as u32 + 1;
-            for entry in &mut self.table {
-                if *entry > boundary {
-                    *entry -= 1;
-                }
-            }
+        let item = self.items[position];
+        self.items[position] = NONE;
+        self.hashes[position] = 0;
+        self.dead[position] = true;
+        self.live -= 1;
+        self.dead_count += 1;
+        self.trim_trailing_dead();
+        if self.dead_count > self.live {
+            self.compact();
         }
         item
     }
 
-    /// Removes and returns the most recently added element.
+    /// Removes and returns the most recently added live element.
     pub(crate) fn pop_last(&mut self) -> Option<i64> {
-        if self.items.is_empty() {
+        self.trim_trailing_dead();
+        if self.live == 0 || self.items.is_empty() {
             return None;
         }
         let position = self.items.len() - 1;
@@ -894,21 +1131,29 @@ impl SetData {
 
     pub(crate) fn clear(&mut self) {
         self.items.clear();
+        self.dead.clear();
         self.hashes.clear();
         self.table.clear();
+        self.live = 0;
+        self.dead_count = 0;
     }
 
-    /// Drops the index; lookups scan linearly until [`SetData::reindex`].
+    /// Compacts pending tombstones first, then drops the index; lookups scan
+    /// linearly until [`SetData::reindex`].
     pub(crate) fn invalidate(&mut self) {
+        self.compact();
         self.indexed = false;
         self.hashes.clear();
         self.table.clear();
     }
 
-    /// Rebuilds the index over the current elements after a bulk mutation of
-    /// the raw vector. Equal elements are not merged: the callers only filter
-    /// or reorder elements that were already unique.
+    /// Rebuilds the index over the current (dense, live) elements after a bulk
+    /// mutation of the raw vector. Equal elements are not merged: the callers
+    /// only filter or reorder elements that were already unique.
     pub(crate) fn reindex(&mut self) {
+        self.live = self.items.len();
+        self.dead = vec![false; self.live];
+        self.dead_count = 0;
         self.hashes.clear();
         self.table.clear();
         self.indexed = true;
@@ -1415,7 +1660,7 @@ pub(crate) fn py_hash_ratio(numerator: &BigInt, denominator: &BigInt) -> i64 {
 pub(crate) fn unhashable_name(v: i64) -> Option<&'static str> {
     if value::as_list(v).is_some() {
         Some("list")
-    } else if value::as_dict(v).is_some() || value::as_defaultdict(v).is_some() {
+    } else if value::dict_data(v).is_some() || value::as_defaultdict(v).is_some() {
         Some("dict")
     } else if value::is_plain_set(v) {
         Some("set")
@@ -1486,7 +1731,7 @@ pub(crate) fn set_lookup_error(item: i64) -> Option<i64> {
 
 /// Number of entries a live `dict` view observes.
 pub(crate) fn dict_view_len(view: &value::DictViewState) -> usize {
-    value::as_dict(view.dict).map_or(0, |pairs| pairs.len())
+    value::dict_data(view.dict).map_or(0, |data| data.len())
 }
 
 /// Whether `item` is present in a live `dict` view.
@@ -1494,12 +1739,12 @@ pub(crate) fn dict_view_len(view: &value::DictViewState) -> usize {
 /// Keys compare by key equality, values by value equality and items by a
 /// `(key, value)` pair with both halves equal.
 pub(crate) fn dict_view_contains(view: &value::DictViewState, item: i64) -> bool {
-    let Some(pairs) = value::as_dict(view.dict) else {
+    let Some(data) = value::dict_data(view.dict) else {
         return false;
     };
     match view.kind {
-        value::DictViewKind::Keys => pairs.iter().any(|(key, _)| equals(*key, item)),
-        value::DictViewKind::Values => pairs.iter().any(|(_, value)| equals(*value, item)),
+        value::DictViewKind::Keys => data.live_entries().any(|(key, _)| equals(key, item)),
+        value::DictViewKind::Values => data.live_entries().any(|(_, value)| equals(value, item)),
         value::DictViewKind::Items => {
             let pair = value::as_tuple(item)
                 .or_else(|| value::as_list(item))
@@ -1507,9 +1752,8 @@ pub(crate) fn dict_view_contains(view: &value::DictViewState, item: i64) -> bool
             let Some(pair) = pair else {
                 return false;
             };
-            pairs
-                .iter()
-                .any(|(key, val)| equals(*key, pair[0]) && equals(*val, pair[1]))
+            data.live_entries()
+                .any(|(key, val)| equals(key, pair[0]) && equals(val, pair[1]))
         }
     }
 }
@@ -1520,11 +1764,12 @@ pub(crate) fn dict_view_contains(view: &value::DictViewState, item: i64) -> bool
 /// `dict_items` tuples are accumulated in a heap list so they stay reachable
 /// while later tuples are allocated.
 pub(crate) fn dict_view_elements(view: &value::DictViewState) -> Option<Vec<i64>> {
-    let pairs: Vec<(i64, i64)> = value::as_dict(view.dict)?.to_vec();
+    let data = value::dict_data(view.dict)?;
     match view.kind {
-        value::DictViewKind::Keys => Some(pairs.into_iter().map(|(key, _)| key).collect()),
+        value::DictViewKind::Keys => Some(data.live_entries().map(|(key, _)| key).collect()),
         value::DictViewKind::Values => None,
         value::DictViewKind::Items => {
+            let pairs: Vec<(i64, i64)> = data.live_entries().collect();
             let accumulator = value::list_new(Vec::new());
             for (key, val) in pairs {
                 let item = value::tuple_new(vec![key, val]);
@@ -1564,7 +1809,7 @@ fn set_like_elements(v: i64) -> Option<Vec<i64>> {
 
 /// Whether `v` participates in set operations (`set` or a keys/items view).
 pub(crate) fn is_set_like(v: i64) -> bool {
-    value::as_set(v).is_some()
+    value::set_data(v).is_some()
         || value::as_dict_view(v).is_some_and(|view| view.kind != value::DictViewKind::Values)
 }
 
@@ -1679,12 +1924,12 @@ pub(crate) fn dict_find<P: PairLookup + ?Sized>(pairs: &P, key: i64) -> Option<u
 /// else returns `None`. Used by dict iterators to detect a size change made
 /// during iteration.
 pub(crate) fn dict_like_len(v: i64) -> Option<usize> {
-    if let Some(pairs) = value::as_dict(v) {
-        Some(pairs.len())
+    if let Some(data) = value::dict_data(v) {
+        Some(data.len())
     } else if let Some((pairs, _)) = value::as_defaultdict(v) {
         Some(pairs.len())
     } else if let Some(view) = value::as_dict_view(v) {
-        value::as_dict(view.dict).map(|pairs| pairs.len())
+        value::dict_data(view.dict).map(|data| data.len())
     } else {
         None
     }
@@ -1696,10 +1941,10 @@ pub(crate) fn dict_like_len(v: i64) -> Option<usize> {
 /// epoch of the dict it projects. `defaultdict` and non-dicts are not tracked
 /// and return `None`.
 pub(crate) fn dict_like_epoch(v: i64) -> Option<u64> {
-    if let Some(data) = value::as_dict_data(v) {
+    if let Some(data) = value::dict_data(v) {
         Some(data.key_epoch())
     } else if let Some(view) = value::as_dict_view(v) {
-        value::as_dict_data(view.dict).map(|data| data.key_epoch())
+        value::dict_data(view.dict).map(|data| data.key_epoch())
     } else {
         None
     }
@@ -1756,7 +2001,7 @@ pub(crate) fn list_append(list: i64, item: i64) -> i64 {
 /// Unhashable items raise `TypeError`; other receiver kinds raise `TypeError`
 /// too. Returns `None`.
 pub(crate) fn set_add(set: i64, item: i64) -> i64 {
-    if value::as_set(set).is_none() {
+    if value::set_data(set).is_none() {
         return type_error(format!(
             "descriptor 'add' for 'set' objects doesn't apply to a '{}' object",
             value::type_name(set)
@@ -1773,7 +2018,7 @@ pub(crate) fn set_add(set: i64, item: i64) -> i64 {
 /// key keeps its first position and takes the last value. Unhashable keys and
 /// non-dict receivers raise `TypeError`. Returns `None`.
 pub(crate) fn dict_set(dict: i64, key: i64, new_value: i64) -> i64 {
-    if value::as_dict(dict).is_none() {
+    if value::dict_data(dict).is_none() {
         return type_error(format!(
             "'{}' object does not support item assignment",
             value::type_name(dict)
@@ -1993,7 +2238,7 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
     if let Some(bounds) = value::range_bounds(obj) {
         return range_subscript(&bounds, index);
     }
-    if let Some(dict) = value::as_dict_data(obj) {
+    if let Some(dict) = value::dict_data(obj) {
         if unhashable_name(index).is_some() {
             return type_error(dict_key_unhashable_message(index));
         }
@@ -2919,7 +3164,7 @@ pub(crate) fn slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
     if let Some(result) = instance_slice_get(obj, start, stop, step) {
         return result;
     }
-    if value::as_dict(obj).is_some() {
+    if value::dict_data(obj).is_some() {
         // Python has no slice keys, and a `slice` is unhashable.
         return type_error(unhashable_message("slice"));
     }
@@ -3155,7 +3400,7 @@ pub(crate) fn slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i
         return result;
     }
     if value::as_list(obj).is_none() {
-        if value::as_dict(obj).is_some() || value::as_defaultdict(obj).is_some() {
+        if value::dict_data(obj).is_some() || value::as_defaultdict(obj).is_some() {
             let _ = type_error(unhashable_message("slice"));
         } else {
             let _ = type_error(format!(
@@ -3292,7 +3537,7 @@ pub(crate) fn delete_slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
         return result;
     }
     if value::as_list(obj).is_none() {
-        if value::as_dict(obj).is_some() || value::as_defaultdict(obj).is_some() {
+        if value::dict_data(obj).is_some() || value::as_defaultdict(obj).is_some() {
             let _ = type_error(unhashable_message("slice"));
         } else {
             let _ = type_error(format!(
@@ -3955,15 +4200,31 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
         };
         return set_like_equal(&xs, &ys);
     }
-    if let (Some(view), Some(items)) = (value::as_dict_view(a), value::as_set(b)) {
-        return dict_view_elements(view)
-            .map(|elements| set_like_equal(&elements, items))
-            .unwrap_or(false);
+    if let (Some(view), Some(data)) = (value::as_dict_view(a), value::set_data(b)) {
+        return match dict_view_elements(view) {
+            Some(elements) => {
+                if data.has_tombstones() {
+                    let items: Vec<i64> = data.live_items().collect();
+                    set_like_equal(&elements, &items)
+                } else {
+                    set_like_equal(&elements, data.items())
+                }
+            }
+            None => false,
+        };
     }
-    if let (Some(view), Some(items)) = (value::as_dict_view(b), value::as_set(a)) {
-        return dict_view_elements(view)
-            .map(|elements| set_like_equal(items, &elements))
-            .unwrap_or(false);
+    if let (Some(view), Some(data)) = (value::as_dict_view(b), value::set_data(a)) {
+        return match dict_view_elements(view) {
+            Some(elements) => {
+                if data.has_tombstones() {
+                    let items: Vec<i64> = data.live_items().collect();
+                    set_like_equal(&items, &elements)
+                } else {
+                    set_like_equal(data.items(), &elements)
+                }
+            }
+            None => false,
+        };
     }
     if depth >= crate::modules::recursion_limit().min(128) {
         // CPython follows nested containers to its recursion limit and raises
@@ -4039,22 +4300,21 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
                 .zip(ys.iter())
                 .all(|(x, y)| equals_depth(*x, *y, depth + 1));
     }
-    if let (Some(xs), Some(ys)) = (value::as_set(a), value::as_set(b)) {
+    if let (Some(xs), Some(ys)) = (value::set_data(a), value::set_data(b)) {
         // Sets compare equal when they have the same size and every element
         // is present, regardless of insertion order.
         return xs.len() == ys.len()
             && xs
-                .iter()
-                .all(|x| ys.iter().any(|y| equals_depth(*x, *y, depth + 1)));
+                .live_items()
+                .all(|x| ys.live_items().any(|y| equals_depth(x, y, depth + 1)));
     }
     // Plain dicts carry a hash index: compare through it so equality of two
-    // large dicts is O(n), not one linear scan per key. `as_dict_data` is the
-    // same condition as `as_dict` (a borrowed slice from that payload).
-    if let (Some(xs), Some(ys)) = (value::as_dict_data(a), value::as_dict_data(b)) {
+    // large dicts is O(n), not one linear scan per key.
+    if let (Some(xs), Some(ys)) = (value::dict_data(a), value::dict_data(b)) {
         return xs.len() == ys.len()
-            && xs.entries().iter().all(|(key, val)| {
-                ys.find(*key)
-                    .map(|pos| equals_depth(*val, ys.entries()[pos].1, depth + 1))
+            && xs.live_entries().all(|(key, val)| {
+                ys.find(key)
+                    .map(|pos| equals_depth(val, ys.entries()[pos].1, depth + 1))
                     .unwrap_or(false)
             });
     }
@@ -5159,13 +5419,17 @@ mod tests {
         assert_eq!(invoke(d, "pop", &[int(10)]), int(10));
         let pairs = value::as_dict(d).expect("dict");
         assert_eq!(pairs.len(), 63);
-        assert_eq!(pairs[10], (int(11), int(11)), "later entries shift left");
+        assert_eq!(
+            pairs[10],
+            (int(11), int(11)),
+            "live entries keep insertion order without the removed key"
+        );
         assert_eq!(pairs[62], (int(63), int(63)));
         assert_eq!(pairs[0], (int(0), int(0)));
         assert!(!exc::pending());
 
-        // The removed key is gone (KeyError) while the shifted keys are
-        // still reachable through the rebuilt index.
+        // The removed key is gone (KeyError) while the remaining live keys are
+        // still reachable through the index.
         assert_eq!(subscript(d, int(10)), NONE);
         assert_eq!(exc::pending_tag(), KEY_ERROR as i64);
         assert_eq!(value::to_string(exc::pending_value()), "10");
@@ -5773,6 +6037,484 @@ mod tests {
         assert!(equals(instance, int(3)));
         assert!(equals(int(3), instance));
         assert!(equals(list(&[instance]), list(&[int(99)])));
+        assert!(!exc::pending());
+    }
+
+    fn set_of(items: &[i64]) -> i64 {
+        value::set_new(items.to_vec())
+    }
+
+    fn dict_of(pairs: &[(i64, i64)]) -> i64 {
+        value::dict_new(pairs.to_vec())
+    }
+
+    fn next_step(iterator: i64, out: &mut i64) -> i64 {
+        crate::iter::iter_next(iterator, out)
+    }
+
+    #[test]
+    fn tombstones_preserve_live_insertion_order_across_set_and_dict_ops() {
+        exc::init();
+        let s = set_of(&[int(1), int(2), int(3), int(4)]);
+        invoke(s, "remove", &[int(2)]);
+        assert_eq!(
+            value::as_set(s),
+            Some(&[int(1), int(3), int(4)][..]),
+            "a middle removal keeps live insertion order"
+        );
+        // Reinserting an equal element appends at the end.
+        invoke(s, "add", &[int(2)]);
+        assert_eq!(
+            value::as_set(s),
+            Some(&[int(1), int(3), int(4), int(2)][..])
+        );
+        // Remove the first element and then reinsert it at the end.
+        invoke(s, "remove", &[int(1)]);
+        assert_eq!(value::as_set(s), Some(&[int(3), int(4), int(2)][..]));
+        invoke(s, "add", &[int(1)]);
+        assert_eq!(
+            value::as_set(s),
+            Some(&[int(3), int(4), int(2), int(1)][..])
+        );
+        // copy and update after removals.
+        let copied = invoke(s, "copy", &[]);
+        assert_eq!(
+            value::as_set(copied),
+            Some(&[int(3), int(4), int(2), int(1)][..])
+        );
+        let other = set_of(&[int(2), int(9)]);
+        invoke(s, "update", &[other]);
+        assert_eq!(
+            value::as_set(s),
+            Some(&[int(3), int(4), int(2), int(1), int(9)][..])
+        );
+        // set algebra over sets with tombstone histories.
+        let difference = set_operation(SetOp::Sub, s, other).expect("set-like");
+        assert_eq!(
+            value::as_set(difference),
+            Some(&[int(3), int(4), int(1)][..])
+        );
+        let union = set_operation(SetOp::Or, s, set_of(&[int(7), int(1)])).expect("set-like");
+        assert_eq!(
+            value::as_set(union),
+            Some(&[int(3), int(4), int(2), int(1), int(9), int(7)][..])
+        );
+        invoke(s, "clear", &[]);
+        assert_eq!(value::as_set(s), Some(&[][..]));
+
+        // Dict: interleaved overwrite/remove/reinsert keeps live order.
+        let d = dict_of(&[
+            (int(1), int(10)),
+            (int(2), int(20)),
+            (int(3), int(30)),
+            (int(4), int(40)),
+        ]);
+        invoke(d, "pop", &[int(2)]);
+        dict_set(d, int(3), int(333)); // overwrite keeps position, no epoch bump
+        assert_eq!(
+            value::as_dict(d),
+            Some(&[(int(1), int(10)), (int(3), int(333)), (int(4), int(40))][..])
+        );
+        dict_set(d, int(2), int(222)); // reinsertion appends at the end
+        assert_eq!(
+            value::as_dict(d),
+            Some(
+                &[
+                    (int(1), int(10)),
+                    (int(3), int(333)),
+                    (int(4), int(40)),
+                    (int(2), int(222)),
+                ][..]
+            )
+        );
+        invoke(d, "pop", &[int(1)]);
+        let d_copy = invoke(d, "copy", &[]);
+        assert_eq!(value::as_dict(d_copy), value::as_dict(d));
+        let source = dict_of(&[(int(4), int(444)), (int(9), int(90))]);
+        invoke(d, "update", &[source]);
+        assert_eq!(
+            value::as_dict(d),
+            Some(
+                &[
+                    (int(3), int(333)),
+                    (int(4), int(444)),
+                    (int(2), int(222)),
+                    (int(9), int(90)),
+                ][..]
+            )
+        );
+        invoke(d, "clear", &[]);
+        assert_eq!(value::as_dict(d), Some(&[][..]));
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn removing_first_middle_and_last_keeps_order_and_lookups() {
+        exc::init();
+        let s = set_of(&[int(1), int(2), int(3), int(4), int(5)]);
+        invoke(s, "remove", &[int(1)]);
+        assert_eq!(
+            value::as_set(s),
+            Some(&[int(2), int(3), int(4), int(5)][..])
+        );
+        invoke(s, "remove", &[int(5)]);
+        assert_eq!(value::as_set(s), Some(&[int(2), int(3), int(4)][..]));
+        invoke(s, "remove", &[int(3)]);
+        assert_eq!(value::as_set(s), Some(&[int(2), int(4)][..]));
+        assert!(set_contains_value(s, int(2)));
+        assert!(set_contains_value(s, int(4)));
+        assert!(set_find_value(s, int(2)).is_some());
+        assert!(set_find_value(s, int(4)).is_some());
+        assert_eq!(set_find_value(s, int(1)), None);
+        assert_eq!(set_find_value(s, int(3)), None);
+        assert_eq!(set_find_value(s, int(5)), None);
+
+        let d = dict_of(&[
+            (int(1), int(10)),
+            (int(2), int(20)),
+            (int(3), int(30)),
+            (int(4), int(40)),
+            (int(5), int(50)),
+        ]);
+        invoke(d, "pop", &[int(1)]);
+        invoke(d, "pop", &[int(5)]);
+        invoke(d, "pop", &[int(3)]);
+        assert_eq!(
+            value::as_dict(d),
+            Some(&[(int(2), int(20)), (int(4), int(40))][..])
+        );
+        assert_eq!(subscript(d, int(2)), int(20));
+        assert_eq!(subscript(d, int(4)), int(40));
+        for key in [int(1), int(3), int(5)] {
+            assert_eq!(subscript(d, key), NONE);
+            assert_eq!(exc::pending_tag(), KEY_ERROR as i64);
+            crate::exc::clear();
+        }
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn tombstone_trim_and_compaction_run_at_the_contract_threshold() {
+        exc::init();
+        // Set: removing non-tail positions tombstones them without shifting or
+        // shrinking the raw vector until `dead_count > live`.
+        let s = set_of(&[int(10), int(20), int(30), int(40)]);
+        for (target, expected_live, expected_dead, expected_raw) in
+            [(int(10), 3, 1, 4), (int(20), 2, 2, 4)]
+        {
+            let position = value::set_data(s).unwrap().find(target).unwrap();
+            assert_eq!(value::set_data_mut(s).unwrap().remove(position), target);
+            let raw = value::set_data(s).unwrap();
+            assert_eq!(raw.live, expected_live);
+            assert_eq!(raw.dead_count, expected_dead);
+            assert_eq!(raw.items().len(), expected_raw);
+            assert!(raw.has_tombstones());
+        }
+        let position = value::set_data(s).unwrap().find(int(30)).unwrap();
+        assert_eq!(value::set_data_mut(s).unwrap().remove(position), int(30));
+        let raw = value::set_data(s).unwrap();
+        assert_eq!(raw.live, 1);
+        assert_eq!(raw.dead_count, 0);
+        assert_eq!(raw.items().len(), 1);
+        assert_eq!(raw.items(), &[int(40)]);
+        assert!(!raw.has_tombstones());
+
+        // A read accessor compacts pending tombstones before returning.
+        let pending = set_of(&[int(1), int(2), int(3), int(4)]);
+        let position = value::set_data(pending).unwrap().find(int(2)).unwrap();
+        value::set_data_mut(pending).unwrap().remove(position);
+        let raw = value::set_data(pending).unwrap();
+        assert!(raw.has_tombstones());
+        assert_eq!(raw.items().len(), 4);
+        assert_eq!(value::as_set(pending), Some(&[int(1), int(3), int(4)][..]));
+        let compacted = value::set_data(pending).unwrap();
+        assert!(!compacted.has_tombstones());
+        assert_eq!(compacted.dead_count, 0);
+        assert_eq!(compacted.items().len(), 3);
+
+        // Dict: same threshold via the non-compacting dict guard.
+        let d = dict_of(&[
+            (int(1), int(10)),
+            (int(2), int(20)),
+            (int(3), int(30)),
+            (int(4), int(40)),
+        ]);
+        for (key, expected_live, expected_dead) in [(int(2), 3, 1), (int(3), 2, 2)] {
+            let removed = value::dict_pairs_mut(d).unwrap().remove(key);
+            assert!(removed.is_some());
+            let guard = value::dict_pairs_mut(d).unwrap();
+            assert_eq!(guard.live, expected_live);
+            assert_eq!(guard.dead_count, expected_dead);
+            assert_eq!(guard.entries().len(), 4);
+            assert!(guard.has_tombstones());
+        }
+        let removed = value::dict_pairs_mut(d).unwrap().remove(int(1));
+        assert!(removed.is_some());
+        let guard = value::dict_pairs_mut(d).unwrap();
+        assert_eq!(guard.live, 1);
+        assert_eq!(guard.dead_count, 0);
+        assert_eq!(guard.entries().len(), 1);
+        assert_eq!(guard.entries()[0], (int(4), int(40)));
+        assert!(!guard.has_tombstones());
+        drop(guard);
+
+        // Reading a dict compacts pending tombstones.
+        let pending = dict_of(&[
+            (int(1), int(10)),
+            (int(2), int(20)),
+            (int(3), int(30)),
+            (int(4), int(40)),
+        ]);
+        value::dict_pairs_mut(pending).unwrap().remove(int(2));
+        {
+            let guard = value::dict_pairs_mut(pending).unwrap();
+            assert!(guard.has_tombstones());
+            assert_eq!(guard.entries().len(), 4);
+        }
+        assert_eq!(
+            value::as_dict(pending),
+            Some(&[(int(1), int(10)), (int(3), int(30)), (int(4), int(40))][..])
+        );
+        let guard = value::dict_pairs_mut(pending).unwrap();
+        assert!(!guard.has_tombstones());
+        assert_eq!(guard.dead_count, 0);
+        assert_eq!(guard.entries().len(), 3);
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn pop_and_popitem_return_the_last_live_element_and_pair() {
+        exc::init();
+        let s = set_of(&[int(1), int(2), int(3), int(4), int(5)]);
+        invoke(s, "remove", &[int(5)]); // trailing removal
+        invoke(s, "remove", &[int(2)]); // middle removal
+        assert_eq!(invoke(s, "pop", &[]), int(4));
+        assert_eq!(invoke(s, "pop", &[]), int(3));
+        assert_eq!(invoke(s, "pop", &[]), int(1));
+        assert_eq!(invoke(s, "pop", &[]), NONE);
+        assert_eq!(exc::pending_tag(), KEY_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "pop from an empty set"
+        );
+        crate::exc::clear();
+
+        let d = dict_of(&[
+            (int(1), int(10)),
+            (int(2), int(20)),
+            (int(3), int(30)),
+            (int(4), int(40)),
+            (int(5), int(50)),
+        ]);
+        invoke(d, "pop", &[int(5)]);
+        invoke(d, "pop", &[int(2)]);
+        let popped = invoke(d, "popitem", &[]);
+        assert_eq!(subscript(popped, int(0)), int(4));
+        assert_eq!(subscript(popped, int(1)), int(40));
+        let popped = invoke(d, "popitem", &[]);
+        assert_eq!(subscript(popped, int(0)), int(3));
+        assert_eq!(subscript(popped, int(1)), int(30));
+        let popped = invoke(d, "popitem", &[]);
+        assert_eq!(subscript(popped, int(0)), int(1));
+        assert_eq!(subscript(popped, int(1)), int(10));
+        assert_eq!(invoke(d, "popitem", &[]), NONE);
+        assert_eq!(exc::pending_tag(), KEY_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "popitem(): dictionary is empty"
+        );
+        crate::exc::clear();
+    }
+
+    #[test]
+    fn none_sentinels_survive_tombstones_and_compaction() {
+        exc::init();
+        // A live `None` set element is distinct from a `None` tombstone sentinel.
+        let s = set_of(&[NONE, int(1), int(2), int(3), int(4)]);
+        for target in [int(1), int(2), int(3)] {
+            let position = value::set_data(s).unwrap().find(target).unwrap();
+            value::set_data_mut(s).unwrap().remove(position);
+        }
+        assert_eq!(value::as_set(s), Some(&[NONE, int(4)][..]));
+        assert_eq!(set_find_value(s, NONE), Some(0));
+        assert!(set_contains_value(s, NONE));
+        let raw = value::set_data(s).unwrap();
+        assert!(!raw.has_tombstones());
+        assert_eq!(raw.dead_count, 0);
+        assert_eq!(raw.live_items().collect::<Vec<_>>(), vec![NONE, int(4)]);
+
+        // Removing the live `None` element leaves only non-`None` members live;
+        // a second removal forces compaction while a `None` tombstone remains.
+        let s = set_of(&[NONE, int(7), int(8)]);
+        invoke(s, "remove", &[NONE]);
+        assert_eq!(set_find_value(s, NONE), None);
+        assert_eq!(value::as_set(s), Some(&[int(7), int(8)][..]));
+        invoke(s, "remove", &[int(7)]);
+        assert_eq!(value::as_set(s), Some(&[int(8)][..]));
+        assert_eq!(set_find_value(s, NONE), None);
+        let raw = value::set_data(s).unwrap();
+        assert!(!raw.has_tombstones());
+        assert_eq!(raw.dead_count, 0);
+
+        // A live `(None, None)` dict entry is distinct from a tombstone pair.
+        let d = dict_of(&[
+            (NONE, NONE),
+            (int(1), int(10)),
+            (int(2), int(20)),
+            (int(3), int(30)),
+            (int(4), int(40)),
+        ]);
+        for key in [int(1), int(2), int(3)] {
+            value::dict_pairs_mut(d).unwrap().remove(key);
+        }
+        assert_eq!(
+            value::as_dict(d),
+            Some(&[(NONE, NONE), (int(4), int(40))][..])
+        );
+        assert_eq!(subscript(d, NONE), NONE);
+        assert!(!exc::pending());
+        {
+            let guard = value::dict_pairs_mut(d).unwrap();
+            assert!(!guard.has_tombstones());
+            assert_eq!(
+                guard.live_entries().collect::<Vec<_>>(),
+                vec![(NONE, NONE), (int(4), int(40))]
+            );
+        }
+        // Removed keys are absent even though their tombstone payload was
+        // `(None, None)`.
+        invoke(d, "pop", &[NONE]);
+        assert_eq!(subscript(d, NONE), NONE);
+        assert_eq!(exc::pending_tag(), KEY_ERROR as i64);
+        crate::exc::clear();
+        assert_eq!(value::as_dict(d), Some(&[(int(4), int(40))][..]));
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn iteration_detects_set_and_dict_mutations_and_ignores_overwrites() {
+        exc::init();
+        // Set size change.
+        let s = set_of(&[int(1), int(2), int(3)]);
+        let iterator = crate::iter::iter_of(s);
+        let mut out = NONE;
+        assert_eq!(next_step(iterator, &mut out), 1);
+        assert_eq!(out, int(1));
+        invoke(s, "remove", &[int(3)]);
+        assert_eq!(next_step(iterator, &mut out), 0);
+        assert_eq!(exc::pending_tag(), crate::exc::RUNTIME_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "Set changed size during iteration"
+        );
+        crate::exc::clear();
+
+        // Dict size change.
+        let d = dict_of(&[(int(1), int(10)), (int(2), int(20)), (int(3), int(30))]);
+        let iterator = crate::iter::iter_of(d);
+        assert_eq!(next_step(iterator, &mut out), 1);
+        assert_eq!(out, int(1));
+        invoke(d, "pop", &[int(3)]);
+        assert_eq!(next_step(iterator, &mut out), 0);
+        assert_eq!(exc::pending_tag(), crate::exc::RUNTIME_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "dictionary changed size during iteration"
+        );
+        crate::exc::clear();
+
+        // Dict key-set change of the same size (remove one key, append another).
+        let d = dict_of(&[(int(1), int(10)), (int(2), int(20)), (int(3), int(30))]);
+        let iterator = crate::iter::iter_of(d);
+        assert_eq!(next_step(iterator, &mut out), 1);
+        invoke(d, "pop", &[int(2)]);
+        dict_set(d, int(4), int(40));
+        assert_eq!(next_step(iterator, &mut out), 0);
+        assert_eq!(exc::pending_tag(), crate::exc::RUNTIME_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "dictionary keys changed during iteration"
+        );
+        crate::exc::clear();
+
+        // Dict keys view iterator observes the same key-set change.
+        let d = dict_of(&[(int(1), int(10)), (int(2), int(20)), (int(3), int(30))]);
+        let view = value::dict_view_new(d, value::DictViewKind::Keys);
+        let iterator = crate::iter::iter_of(view);
+        assert_eq!(next_step(iterator, &mut out), 1);
+        invoke(d, "pop", &[int(2)]);
+        dict_set(d, int(4), int(40));
+        assert_eq!(next_step(iterator, &mut out), 0);
+        assert_eq!(exc::pending_tag(), crate::exc::RUNTIME_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "dictionary keys changed during iteration"
+        );
+        crate::exc::clear();
+
+        // Overwriting an existing value during iteration is allowed.
+        let d = dict_of(&[(int(1), int(10)), (int(2), int(20)), (int(3), int(30))]);
+        let iterator = crate::iter::iter_of(d);
+        assert_eq!(next_step(iterator, &mut out), 1);
+        assert_eq!(out, int(1));
+        dict_set(d, int(2), int(222));
+        assert_eq!(next_step(iterator, &mut out), 1);
+        assert_eq!(out, int(2));
+        assert_eq!(next_step(iterator, &mut out), 1);
+        assert_eq!(out, int(3));
+        assert_eq!(next_step(iterator, &mut out), 0);
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn backward_shift_table_erase_keeps_all_remaining_keys_findable() {
+        exc::init();
+        const COUNT: i64 = 96;
+        let s = set_of(&(0..COUNT).map(int).collect::<Vec<_>>());
+        let mut removed: Vec<i64> = (0..COUNT).filter(|k| *k % 3 != 0).collect();
+        removed.sort_by_key(|&k| (k * 73) % 101);
+        for key in &removed {
+            invoke(s, "remove", &[int(*key)]);
+        }
+        for key in 0..COUNT {
+            if key % 3 != 0 {
+                assert_eq!(set_find_value(s, int(key)), None, "removed set key {key}");
+                assert!(!set_contains_value(s, int(key)));
+            } else {
+                assert!(
+                    set_find_value(s, int(key)).is_some(),
+                    "remaining set key {key}"
+                );
+                assert!(set_contains_value(s, int(key)));
+            }
+        }
+        let expected_set: Vec<i64> = (0..COUNT).filter(|k| *k % 3 == 0).map(int).collect();
+        assert_eq!(value::as_set(s), Some(expected_set.as_slice()));
+
+        let d = dict_of(
+            &(0..COUNT)
+                .map(|k| (int(k), int(k * 10)))
+                .collect::<Vec<_>>(),
+        );
+        for key in &removed {
+            invoke(d, "pop", &[int(*key)]);
+        }
+        for key in 0..COUNT {
+            if key % 3 != 0 {
+                assert_eq!(subscript(d, int(key)), NONE, "removed dict key {key}");
+                assert_eq!(exc::pending_tag(), KEY_ERROR as i64);
+                crate::exc::clear();
+                assert!(value::as_dict_data(d).unwrap().find(int(key)).is_none());
+            } else {
+                assert_eq!(subscript(d, int(key)), int(key * 10));
+                assert!(value::as_dict_data(d).unwrap().find(int(key)).is_some());
+            }
+        }
+        let expected_dict: Vec<(i64, i64)> = (0..COUNT)
+            .filter(|k| *k % 3 == 0)
+            .map(|k| (int(k), int(k * 10)))
+            .collect();
+        assert_eq!(value::as_dict(d), Some(expected_dict.as_slice()));
         assert!(!exc::pending());
     }
 }
