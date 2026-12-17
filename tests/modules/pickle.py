@@ -60,3 +60,91 @@ except EOFError as exc:
 print(pickle.loads(pickle.dumps(frozenset([1, 2]))) == frozenset([1, 2]))
 print(pickle.loads(pickle.dumps(bytearray(b"ab"))) == bytearray(b"ab"))
 print(pickle.loads(pickle.dumps(complex(1, 2))) == complex(1, 2))
+
+import _pickle
+print(pickle.Pickler is _pickle.Pickler)
+print(pickle.Unpickler is _pickle.Unpickler)
+print(pickle.dumps is _pickle.dumps)
+print(pickle.loads is _pickle.loads)
+print(pickle.PicklingError is _pickle.PicklingError)
+print(pickle.UnpicklingError is _pickle.UnpicklingError)
+print(pickle.PickleBuffer is _pickle.PickleBuffer)
+
+class HasPersistent(pickle.Pickler):
+    def persistent_id(self, obj):
+        if obj == "magic":
+            return "PID"
+        return None
+
+class LoadsPersistent(pickle.Unpickler):
+    def persistent_load(self, pid):
+        return {"pid": pid}
+
+persist_buf = io.BytesIO()
+HasPersistent(persist_buf, protocol=2).dump(["magic", 1])
+persist_data = persist_buf.getvalue()
+print(persist_data.hex())
+print(LoadsPersistent(io.BytesIO(persist_data)).load())
+
+deep = []
+deep.append(deep)
+loaded_deep = pickle.loads(pickle.dumps(deep, protocol=5))
+print(loaded_deep is loaded_deep[0])
+
+import copyreg
+
+class Box:
+    def __init__(self, value):
+        self.value = value
+
+def box_reduce(box):
+    return (Box, (box.value,))
+
+copyreg.pickle(Box, box_reduce)
+print(pickle.loads(pickle.dumps(Box(12), protocol=2)).value)
+print(pickle.loads(pickle.dumps(Box(12), protocol=4)).value)
+del copyreg.dispatch_table[Box]
+
+class WithState:
+    def __init__(self, n):
+        self.n = n
+    def __getstate__(self):
+        return {"n": self.n + 1}
+    def __setstate__(self, state):
+        self.n = state["n"] * 2
+
+print(pickle.loads(pickle.dumps(WithState(3))).n)
+
+class ReduceNode:
+    def __init__(self, label):
+        self.label = label
+    def __reduce__(self):
+        return (ReduceNode, (self.label,))
+
+print(pickle.loads(pickle.dumps(ReduceNode("r"), protocol=3)).label)
+
+pbufs = []
+pbdata = pickle.dumps(pickle.PickleBuffer(b"abcdef"), protocol=5, buffer_callback=pbufs.append)
+print(pbdata.hex(), len(pbufs), bytes(pbufs[0]).hex())
+print(pickle.loads(pbdata, buffers=[b"abcdef"]))
+
+class TableBox:
+    def __init__(self, value):
+        self.value = value
+
+def table_reduce(box):
+    return (TableBox, (box.value * 2,))
+
+class TablePickler(pickle.Pickler):
+    dispatch_table = {TableBox: table_reduce}
+
+tbuf = io.BytesIO()
+TablePickler(tbuf, protocol=4).dump([TableBox(7)])
+tdata = tbuf.getvalue()
+print(tdata.hex())
+print(pickle.loads(tdata)[0].value)
+
+try:
+    pickle.loads(pickle.dumps([1, 2], protocol=4)[:-1])
+except Exception as exc:
+    print(type(exc).__name__, exc)
