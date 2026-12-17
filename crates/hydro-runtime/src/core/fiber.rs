@@ -400,8 +400,39 @@ pub(crate) fn unraisable_reports() -> u64 {
     UNRAISABLE_REPORTS.load(Ordering::Relaxed)
 }
 
+/// Most stacks kept for reuse. A finished coroutine hands its stack back here
+/// instead of unmapping it: creating and destroying one `mmap` per
+/// coroutine (plus its page faults) cost about a quarter of an `asyncio`
+/// context switch. The pool only holds standard-sized stacks, so the resident
+/// worst case is `FIBER_STACK_POOL_MAX` MiB of already-touched pages.
+const FIBER_STACK_POOL_MAX: usize = 48;
+
+/// Address/length pairs of pooled stacks (the length is always
+/// [`FIBER_STACK_SIZE`]). A stack in the pool is not counted as live.
+static FIBER_STACK_POOL: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+fn lock_stack_pool() -> std::sync::MutexGuard<'static, Vec<usize>> {
+    FIBER_STACK_POOL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl AlignedStack {
     fn new(size: usize) -> Option<AlignedStack> {
+        // A pooled stack still holds the words of its previous owner below the
+        // new frames. That is harmless: the collector scans a suspended
+        // fiber only from its saved stack pointer upwards, and the generated
+        // frames are precise, so stale words never become roots.
+        if size == FIBER_STACK_SIZE {
+            if let Some(address) = lock_stack_pool().pop() {
+                LIVE_STACK_BYTES.fetch_add(size as u64, Ordering::Relaxed);
+                LIVE_STACKS.fetch_add(1, Ordering::Relaxed);
+                return Some(AlignedStack {
+                    ptr: address as *mut u8,
+                    len: size,
+                });
+            }
+        }
         // Anonymous private mapping: every page starts zeroed and is returned
         // to the kernel on release, so a later stack can never inherit stale
         // words that the conservative scan would mistake for live references
@@ -450,9 +481,20 @@ impl AlignedStack {
         if self.ptr.is_null() || self.len == 0 {
             return;
         }
-        // SAFETY: the pointer/length pair is exactly what `new` mapped;
-        // `release` runs at most once per allocation.
-        unsafe { libc::munmap(self.ptr.cast(), self.len) };
+        let pooled = self.len == FIBER_STACK_SIZE && {
+            let mut pool = lock_stack_pool();
+            if pool.len() < FIBER_STACK_POOL_MAX {
+                pool.push(self.ptr as usize);
+                true
+            } else {
+                false
+            }
+        };
+        if !pooled {
+            // SAFETY: the pointer/length pair is exactly what `new` mapped;
+            // `release` runs at most once per allocation.
+            unsafe { libc::munmap(self.ptr.cast(), self.len) };
+        }
         LIVE_STACK_BYTES.fetch_sub(self.len as u64, Ordering::Relaxed);
         LIVE_STACKS.fetch_sub(1, Ordering::Relaxed);
         self.ptr = std::ptr::null_mut();
