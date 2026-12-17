@@ -336,20 +336,6 @@
       "stdout": "/a/b/c.txt\nc.txt c .txt ['.txt']\n('/', 'a', 'b', 'c.txt')\n/a/b /a /\n/a/b/c.md\n/a/b/x.py\n/a/b/c.txt/d/e\n/a/b/c.txt/x/y\n/a/b/c.txt\nTrue\nb/c.txt\nTrue False\nFalse\nTrue\n /\n() \n('a', 'b')\na/b\nTrue\n/a/z\n['.tar', '.gz']\n.\n.hidden \na\nTrue\na\nTrue\na/b\nFalse\n('a', 'b')\nPurePosixPath('a')\nTrue\na/b/c\nc\nTrue\nTrue\nFalse\nValueError\nValueError\nis_relative_to false\nfile:///a/b\n",
       "timed_out": false
     },
-    "3.14.9|pickle|1d2cac80e83bd046d1c9ff3081952e3a9d931a942562a33562a562c3f5981993": {
-      "duration_ms": 38.8,
-      "exit": 0,
-      "stderr": "",
-      "stdout": "roundtrip ok\n5\nb'I1\\n.'\nb'Va\\np0\\n.'\nb'N.'\nb'(lp0\\nI1\\naI2\\na.'\nb'(I1\\ntp0\\n.'\n{1: 'a'}\nTrue\nPoint True\n2\n{'k': [1, 2]}\n[1]\nTrue\n[1]\n5\nTrue\nUnpicklingError\nPicklingError\nEOFError\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\n80025d71002858030000005049447101514b01652e\n[{'pid': 'PID'}, 1]\nTrue\n12\n12\n8\nr\n800597982e 1 616263646566\nb'abcdef'\n80049522000000000000005d948c085f5f6d61696e5f5f948c085461626c65426f789493944b0e85945294612e\n14\nUnpicklingError pickle data was truncated\n",
-      "timed_out": false
-    },
-    "3.14.9|pickle|7786102adefcb542dfff8f0a936c4f2a5ab365773baee8827a5689d698dbcd1f": {
-      "duration_ms": 21.2,
-      "exit": 0,
-      "stderr": "",
-      "stdout": "roundtrip ok\n5\nb'I1\\n.'\nb'Va\\np0\\n.'\nb'N.'\nb'(lp0\\nI1\\naI2\\na.'\nb'(I1\\ntp0\\n.'\n{1: 'a'}\nTrue\nPoint True\n2\n{'k': [1, 2]}\n[1]\nTrue\n[1]\n5\nTrue\nUnpicklingError\nPicklingError\nEOFError\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\nTrue\n80025d71002858030000005049447101514b01652e\n[{'pid': 'PID'}, 1]\nTrue\n12\n12\n8\nr\n800597982e 1 616263646566\nb'abcdef'\n",
-      "timed_out": false
-    },
     "3.14.9|pickle|d0c60c6707463a5459b33ca1df75c861f2fb9f9e1bc0a0a8028b4a59086f2ad1": {
       "duration_ms": 12.6,
       "exit": 0,
