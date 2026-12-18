@@ -18,7 +18,7 @@
 //! same list/dict requires a user lock.
 
 use std::alloc::Layout;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
@@ -11625,15 +11625,63 @@ fn lock_const_table() -> MutexGuard<'static, ConstTable> {
     table
 }
 
+const CONST_SITES: usize = 256;
+
+#[derive(Clone, Copy, Default)]
+struct ConstSite {
+    key: u64,
+    len: usize,
+    value: i64,
+    generation: u64,
+}
+
+thread_local! {
+    /// Per-thread front cache of the literal table: a literal evaluated in a
+    /// loop resolves with one array probe instead of a lock and a hash.
+    static FLOAT_SITES: Cell<[ConstSite; CONST_SITES]> =
+        const { Cell::new([ConstSite { key: 0, len: 0, value: 0, generation: u64::MAX }; CONST_SITES]) };
+    static STR_SITES: Cell<[ConstSite; CONST_SITES]> =
+        const { Cell::new([ConstSite { key: 0, len: 0, value: 0, generation: u64::MAX }; CONST_SITES]) };
+}
+
 /// The interned `float` for the literal `f` (compared by bit pattern, so
 /// `0.0` and `-0.0` stay distinct).
 pub(crate) fn const_float(f: f64) -> i64 {
     let bits = f.to_bits();
+    let generation = crate::heap::generation();
+    let index = (bits.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
+    let hit = FLOAT_SITES.with(|sites| {
+        // SAFETY-free: `Cell<[T; N]>` is read by copying one entry out.
+        let ptr = sites.as_ptr();
+        // SAFETY: `ptr` points at this thread's array; the entry is `Copy`.
+        let site = unsafe { (*ptr)[index] };
+        (site.generation == generation && site.key == bits).then_some(site.value)
+    });
+    if let Some(value) = hit {
+        return value;
+    }
+    let value = const_float_slow(bits, f);
+    FLOAT_SITES.with(|sites| {
+        let ptr = sites.as_ptr();
+        // SAFETY: as above; no other reference to the array exists.
+        unsafe {
+            (*ptr)[index] = ConstSite {
+                key: bits,
+                len: 0,
+                value,
+                generation,
+            };
+        }
+    });
+    value
+}
+
+fn const_float_slow(bits: u64, f: f64) -> i64 {
     if let Some(&interned) = lock_const_table().floats.get(&bits) {
         return interned;
     }
-    // Allocate outside the table lock: the allocation may collect, and the
-    // collector never takes this lock, but a user thread must not block here.
+    // Allocate outside the table lock: the allocation may collect, and a user
+    // thread must not block on the table meanwhile.
     let fresh = float_new(f);
     crate::heap::add_global_root(fresh);
     *lock_const_table().floats.entry(bits).or_insert(fresh)
@@ -11646,6 +11694,39 @@ pub(crate) fn const_str_from_ptr(ptr: *const u8, len: usize) -> i64 {
     }
     // SAFETY: the ABI contract requires `ptr..ptr+len` to be readable.
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let generation = crate::heap::generation();
+    let index = ((ptr as usize >> 3) ^ (len << 4)) & (CONST_SITES - 1);
+    let hit = STR_SITES.with(|sites| {
+        let table = sites.as_ptr();
+        // SAFETY: `table` points at this thread's array; the entry is `Copy`.
+        let site = unsafe { (*table)[index] };
+        // The text is compared so a recycled buffer cannot alias a literal.
+        (site.generation == generation
+            && site.key == ptr as u64
+            && site.len == len
+            && as_str(site.value).is_some_and(|text| text.as_bytes() == bytes))
+        .then_some(site.value)
+    });
+    if let Some(value) = hit {
+        return value;
+    }
+    let value = const_str_slow(bytes);
+    STR_SITES.with(|sites| {
+        let table = sites.as_ptr();
+        // SAFETY: as above; no other reference to the array exists.
+        unsafe {
+            (*table)[index] = ConstSite {
+                key: ptr as u64,
+                len,
+                value,
+                generation,
+            };
+        }
+    });
+    value
+}
+
+fn const_str_slow(bytes: &[u8]) -> i64 {
     if let Some(&interned) = lock_const_table().strs.get(bytes) {
         return interned;
     }
