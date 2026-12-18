@@ -1112,6 +1112,45 @@ fn mark_value(value: i64) {
     mark_grey(addr);
 }
 
+/// Traces the GC-visible children of one frame record and its `f_back` chain.
+///
+/// A frame record's locals snapshot and trace callback live in Rust-side state
+/// that only this traversal can reach. Used both by a retained `frame` object
+/// and by compact traceback log entries holding the `FrameData` before the
+/// chain is materialised.
+fn mark_frame_record(data: &crate::core::exc::FrameData) {
+    let mut current = Some(data);
+    while let Some(data) = current {
+        let snapshot = *data
+            .locals
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(snapshot) = snapshot {
+            if snapshot != crate::value::NONE {
+                mark_value(snapshot);
+            }
+        }
+        let trace = *data
+            .trace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if trace != crate::value::NONE {
+            mark_value(trace);
+        }
+        current = data.parent.as_deref();
+    }
+}
+
+/// Marks the frame records retained by an exception's compact traceback log.
+fn mark_traceback_log(log: &crate::core::exc::TracebackLog) {
+    for entry in log.entries() {
+        if let Some(frame) = entry.activation_frame() {
+            mark_frame_record(frame);
+        }
+    }
+}
+
 /// Marks every pinned weak-reference object as a root.
 ///
 /// `getweakrefs` pins the references it is about to place in a result list:
@@ -2042,10 +2081,14 @@ pub(crate) fn run_pending_finalizers() -> bool {
                 call_finalizer(function, item.instance);
             }
             if exc::pending() {
-                // A raising finalizer is an unraisable exception: report it
-                // through `sys.unraisablehook` with the instance as `object`
-                // and clear the pending slot (CPython's `slot_tp_finalize`).
-                exc::report_unraisable(exc::pending_value(), item.instance, "");
+                // A raising finalizer is CPython's `slot_tp_finalize` report:
+                // `object` is None and `err_msg` names the deallocator; clear
+                // the pending slot afterwards.
+                let message = format!(
+                    "Exception ignored while calling deallocator {}",
+                    crate::value::repr(function)
+                );
+                exc::report_unraisable(exc::pending_value(), crate::value::NONE, &message);
             }
         }
     }
@@ -2240,6 +2283,7 @@ unsafe fn push_white_children(addr: usize, addresses: &AddressSet, out: &mut Vec
             push(state.format_spec);
         }
         ObjDataRef::MemIo(_) => {}
+        ObjDataRef::Complex(_) => {}
         _ => {}
     }
 }
@@ -3200,23 +3244,52 @@ pub(crate) fn blocking_leave() {
 
 /// Mirrors the calling thread's pending exception value (tagged `i64`) into
 /// its registration so parked threads' exception objects stay reachable.
+///
+/// Local-heap mode has no concurrent collector: the thread-local TLS state is
+/// read directly by the only collector, so the mirror is skipped entirely.
+#[inline]
 pub(crate) fn set_pending_mirror(value: i64) {
-    if let Some(gc) = current_gc() {
-        gc.pending.store(value, Ordering::Release);
+    if !shared() {
+        return;
     }
+    with_current_gc(|gc| gc.pending.store(value, Ordering::Release));
 }
 
 /// Mirrors the calling thread's handled-exception stack into its registration
 /// so a collector keeps exceptions that only implicit chaining references.
+#[inline]
 pub(crate) fn set_handled_mirror(values: &[i64]) {
-    if let Some(gc) = current_gc() {
+    if !shared() {
+        return;
+    }
+    with_current_gc(|gc| {
         let mut handled = gc
             .handled
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         handled.clear();
         handled.extend_from_slice(values);
+    });
+}
+
+/// Refreshes the shared-mode handler mirror directly from the live and parked
+/// handler stacks, reusing the registration vector's capacity.
+#[inline]
+pub(crate) fn set_handled_mirror_slices(current: &[i64], saved: &[Vec<i64>]) {
+    if !shared() {
+        return;
     }
+    with_current_gc(|gc| {
+        let mut handled = gc
+            .handled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        handled.clear();
+        handled.extend_from_slice(current);
+        for stack in saved {
+            handled.extend_from_slice(stack);
+        }
+    });
 }
 
 /// Adds `value` to the calling thread's permanent out-of-stack roots so a
@@ -3587,6 +3660,7 @@ fn lock_global() -> MutexGuard<'static, HeapState> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[inline]
 fn shared() -> bool {
     SHARED.load(Ordering::Acquire)
 }
@@ -5677,6 +5751,7 @@ unsafe fn trace(addr: usize) {
                     for &(_, value) in &state.data.keywords {
                         mark_value(value);
                     }
+                    mark_traceback_log(&state.data.traceback_log);
                     for &(_, value) in attrs.iter() {
                         mark_value(value);
                     }
@@ -5874,6 +5949,7 @@ unsafe fn trace(addr: usize) {
                     if let Some(object) = exception.object {
                         mark_value(object);
                     }
+                    mark_traceback_log(&exception.traceback_log);
                 }
                 // A frame object owns its introspection record. The record is
                 // Rust-side state the collector cannot otherwise see, so its
@@ -5886,27 +5962,7 @@ unsafe fn trace(addr: usize) {
                     // through the `parent` links, including the ended callers'
                     // locals snapshots (whose values are Rust-side and only
                     // traced here) and trace callbacks.
-                    let mut current = Some(state.data.as_ref());
-                    while let Some(data) = current {
-                        let snapshot = *data
-                            .locals
-                            .snapshot
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if let Some(snapshot) = snapshot {
-                            if snapshot != crate::value::NONE {
-                                mark_value(snapshot);
-                            }
-                        }
-                        let trace = *data
-                            .trace
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if trace != crate::value::NONE {
-                            mark_value(trace);
-                        }
-                        current = data.parent.as_deref();
-                    }
+                    mark_frame_record(state.data.as_ref());
                 }
                 // Scalars, ranges, locks, events, cross-process
                 // queues, files, csv readers, paths, compiled patterns and
@@ -5933,7 +5989,8 @@ unsafe fn trace(addr: usize) {
                 | ObjDataRef::StdStream(_)
                 | ObjDataRef::BigInt(_)
                 | ObjDataRef::Code(_)
-                | ObjDataRef::MemIo(_) => {}
+                | ObjDataRef::MemIo(_)
+                | ObjDataRef::Complex(_) => {}
                 // A string accumulator is traced with its own kind above,
                 // where the graph lock protects its materialised edge.
                 ObjDataRef::StrBuilder(_) => {}
@@ -6169,6 +6226,7 @@ unsafe fn load_stack_word(addr: usize) -> usize {
 
 /// Runs `f` with the calling thread's collector registration, without the
 /// `Arc` clone of [`current_gc`] (this is on the per-resume path).
+#[inline]
 fn with_current_gc(f: impl FnOnce(&ThreadGc)) {
     GC_SELF.with(|cell| {
         if let Some(gc) = cell.borrow().as_ref() {

@@ -1391,6 +1391,12 @@ pub(crate) fn key_hash(v: i64) -> u64 {
             _ => identity_hash(v),
         };
     }
+    // Native complex values hash by their components, matching int/float when
+    // the imaginary part is zero.
+    if let Some(data) = value::as_complex(v) {
+        let (real, imag) = (data.real, data.imag);
+        return py_hash_complex(real, imag, identity_hash(v)) as u64;
+    }
     let kind = heap_kind(v);
     match kind {
         Some(value::KIND_STR) => {
@@ -4266,6 +4272,19 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
         if let Some(equal) = instance_equality(a, b) {
             return equal;
         }
+    }
+    // Complex equality is value-based across complex, int and float values; a
+    // subclass override already had its chance above. Non-numeric others are
+    // unequal.
+    if crate::builtins::is_complex_instance(a) || crate::builtins::is_complex_instance(b) {
+        let equal = match (
+            crate::builtins::complex_components(a),
+            crate::builtins::complex_components(b),
+        ) {
+            (Some((ar, ai)), Some((br, bi))) => ar == br && ai == bi,
+            _ => false,
+        };
+        return equal;
     }
     // Exact-integer view. A heap `BigInt` is still an integer: inside the
     // tagged range `as_integer` unwraps it into `num_of`, beyond `i64` only

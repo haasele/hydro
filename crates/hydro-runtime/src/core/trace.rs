@@ -617,6 +617,7 @@ pub(crate) fn exception_event(exception: i64) {
 /// `pending()`/call-result check would otherwise deliver the same event again
 /// for every probe. The raise site itself should still use
 /// [`exception_event`] (a bare `raise` of the same object is a new event).
+#[inline]
 pub(crate) fn exception_event_once(exception: i64) {
     if exception == NONE || gettrace() == NONE || in_hook() {
         return;

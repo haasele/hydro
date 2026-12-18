@@ -6506,35 +6506,149 @@ impl Interp {
         }
     }
 
-    /// `match subject:` for the pattern forms the bounded runtime evaluator
-    /// supports: literals/singletons, `|`, captures and wildcards, with
-    /// guards. Sequence/mapping/class patterns stay unsupported and raise
-    /// instead of guessing.
+    /// `match subject:` over the pattern forms the runtime evaluator supports:
+    /// literals/singletons, sequences (with `*rest`), mappings (`**rest`),
+    /// classes (positional via `__match_args__` and keyword attributes), `|`,
+    /// captures and wildcards, with guards.
     fn exec_match(&mut self, node: &ast::StmtMatch) -> Result<(), Flow> {
         let subject = self.eval(&node.subject)?;
         self.roots.push(subject);
         for case in &node.cases {
-            if !self.pattern_matches(&case.pattern, subject)? {
+            let mark = self.roots.mark();
+            let mut bound_names = Vec::new();
+            Self::collect_pattern_bindings(&case.pattern, &mut bound_names);
+            let mut previous = Vec::with_capacity(bound_names.len());
+            for name in &bound_names {
+                let old = dict_lookup(self.locals, name);
+                if let Some(item) = old {
+                    self.roots.push(item);
+                }
+                previous.push(old);
+            }
+            let matched = match self.pattern_matches(&case.pattern, subject) {
+                Ok(matched) => matched,
+                Err(flow) => {
+                    self.restore_pattern_bindings(&bound_names, &previous);
+                    self.roots.truncate(mark);
+                    return Err(flow);
+                }
+            };
+            if !matched {
+                self.restore_pattern_bindings(&bound_names, &previous);
+                self.roots.truncate(mark);
                 continue;
             }
             if let Some(guard) = &case.guard {
                 let result = self.eval(guard)?;
                 self.roots.push(result);
-                if !value::truthy(result) {
+                let truth = value::truthy(result);
+                if exc::pending() {
+                    return Err(Flow::Raise);
+                }
+                if !truth {
+                    self.roots.truncate(mark);
                     continue;
                 }
             }
-            return self.exec_stmts(&case.body);
+            let result = self.exec_stmts(&case.body);
+            self.roots.truncate(mark);
+            return result;
         }
         Ok(())
     }
 
+    /// Names a pattern binds when it matches, in binding order and without
+    /// duplicates.
+    fn collect_pattern_bindings(pattern: &ast::Pattern, out: &mut Vec<String>) {
+        let push = |out: &mut Vec<String>, name: &str| {
+            if !out.iter().any(|existing| existing == name) {
+                out.push(name.to_string());
+            }
+        };
+        match pattern {
+            ast::Pattern::MatchAs(capture) => {
+                if let Some(inner) = &capture.pattern {
+                    Self::collect_pattern_bindings(inner, out);
+                }
+                if let Some(name) = &capture.name {
+                    push(out, name.as_str());
+                }
+            }
+            ast::Pattern::MatchOr(or_pattern) => {
+                for alternative in &or_pattern.patterns {
+                    Self::collect_pattern_bindings(alternative, out);
+                }
+            }
+            ast::Pattern::MatchSequence(sequence) => {
+                for child in &sequence.patterns {
+                    Self::collect_pattern_bindings(child, out);
+                }
+            }
+            ast::Pattern::MatchMapping(mapping) => {
+                for child in &mapping.patterns {
+                    Self::collect_pattern_bindings(child, out);
+                }
+                if let Some(rest) = &mapping.rest {
+                    push(out, rest.as_str());
+                }
+            }
+            ast::Pattern::MatchClass(class) => {
+                for child in &class.patterns {
+                    Self::collect_pattern_bindings(child, out);
+                }
+                for child in &class.kwd_patterns {
+                    Self::collect_pattern_bindings(child, out);
+                }
+            }
+            ast::Pattern::MatchStar(star) => {
+                if let Some(name) = &star.name {
+                    push(out, name.as_str());
+                }
+            }
+            ast::Pattern::MatchValue(_) | ast::Pattern::MatchSingleton(_) => {}
+        }
+    }
+
+    /// Undoes the local bindings a failed pattern made: restores every
+    /// pre-existing local value, or removes a name the pattern introduced.
+    /// CPython only commits a pattern's captures once the whole pattern
+    /// matches, so a failed case must not leave partial bindings behind.
+    fn restore_pattern_bindings(&mut self, names: &[String], previous: &[Option<i64>]) {
+        for (name, old) in names.iter().zip(previous.iter()) {
+            match old {
+                Some(item) => self.set_local(name, *item),
+                None => {
+                    if dict_lookup(self.locals, name).is_some() {
+                        let key = value::str_alloc(name.clone());
+                        self.roots.push(key);
+                        let _ = container::delete_subscript(self.locals, key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tests `pattern` against `subject`. Roots added while evaluating the
+    /// pattern's expressions/attributes are scoped to this call: anything a
+    /// capture binds is stored in the locals mapping (with its write barrier),
+    /// so the scratch roots can be dropped once the result is known.
     fn pattern_matches(&mut self, pattern: &ast::Pattern, subject: i64) -> Result<bool, Flow> {
+        let mark = self.roots.mark();
+        let matched = self.match_pattern(pattern, subject);
+        self.roots.truncate(mark);
+        matched
+    }
+
+    fn match_pattern(&mut self, pattern: &ast::Pattern, subject: i64) -> Result<bool, Flow> {
         match pattern {
             ast::Pattern::MatchValue(value) => {
                 let expected = self.eval(&value.value)?;
                 self.roots.push(expected);
-                Ok(container::equals(subject, expected))
+                let equal = container::equals(subject, expected);
+                if exc::pending() {
+                    return Err(Flow::Raise);
+                }
+                Ok(equal)
             }
             ast::Pattern::MatchSingleton(singleton) => Ok(match singleton.value {
                 ast::Constant::None => subject == value::NONE,
@@ -6561,15 +6675,303 @@ impl Interp {
                 }
                 Ok(true)
             }
+            ast::Pattern::MatchSequence(sequence) => self.match_sequence_pattern(sequence, subject),
+            ast::Pattern::MatchMapping(mapping) => self.match_mapping_pattern(mapping, subject),
+            ast::Pattern::MatchClass(class) => self.match_class_pattern(class, subject),
             ast::Pattern::MatchStar(_) => Err(raise_tag(
                 ExcKind::NotImplementedError,
                 "star pattern outside a sequence",
             )),
-            _ => Err(raise_tag(
-                ExcKind::NotImplementedError,
-                "sequence, mapping and class patterns inside runtime-compiled source",
-            )),
         }
+    }
+
+    /// Whether `subject` is a sequence for a sequence pattern. Native
+    /// lists/tuples/strings/bytes (and their subclasses), ranges, views and
+    /// user classes providing `__getitem__` all qualify; mappings do not.
+    fn is_sequence_pattern_subject(subject: i64) -> bool {
+        if value::as_list(subject).is_some()
+            || value::as_tuple(subject).is_some()
+            || value::as_str(subject).is_some()
+            || value::as_bytes(subject).is_some()
+            || value::as_memoryview(subject).is_some()
+            || value::range_bounds(subject).is_some()
+        {
+            return true;
+        }
+        value::as_instance(subject).is_some_and(|state| {
+            !value::is_native_dict_subclass(state.class)
+                && value::class_lookup(state.class, "__getitem__").is_some()
+        })
+    }
+
+    fn sequence_item(&mut self, subject: i64, position: i64) -> Result<i64, Flow> {
+        let item = container::subscript(subject, ops::int_result(position));
+        if exc::pending() {
+            return Err(Flow::Raise);
+        }
+        self.roots.push(item);
+        Ok(item)
+    }
+
+    fn match_sequence_pattern(
+        &mut self,
+        sequence: &ast::PatternMatchSequence,
+        subject: i64,
+    ) -> Result<bool, Flow> {
+        if !Self::is_sequence_pattern_subject(subject) {
+            return Ok(false);
+        }
+        let length_value = runtime_builtins::len(subject);
+        if exc::pending() {
+            return Err(Flow::Raise);
+        }
+        let Some(length) = value::as_integer(length_value) else {
+            return Err(raise_tag(
+                ExcKind::TypeError,
+                "sequence length is not an integer",
+            ));
+        };
+        if length < 0 {
+            return Err(raise_tag(
+                ExcKind::ValueError,
+                "__len__() should return >= 0",
+            ));
+        }
+        let length = length as usize;
+        let patterns = &sequence.patterns;
+        let count = patterns.len();
+        let star_index = patterns
+            .iter()
+            .position(|pattern| matches!(pattern, ast::Pattern::MatchStar(_)));
+        let fixed = star_index.unwrap_or(count);
+        match star_index {
+            Some(index) => {
+                let required = count - 1;
+                if length < required {
+                    return Ok(false);
+                }
+                if index > length {
+                    return Ok(false);
+                }
+            }
+            None if length != count => return Ok(false),
+            None => {}
+        }
+        for (index, child) in patterns[..fixed].iter().enumerate() {
+            let item = self.sequence_item(subject, index as i64)?;
+            if !self.pattern_matches(child, item)? {
+                return Ok(false);
+            }
+        }
+        if let Some(star_index) = star_index {
+            let after = count - star_index - 1;
+            let suffix_start = length - after;
+            if let ast::Pattern::MatchStar(star) = &patterns[star_index] {
+                if let Some(name) = &star.name {
+                    let mut rest_items = Vec::new();
+                    for position in star_index..suffix_start {
+                        let item = self.sequence_item(subject, position as i64)?;
+                        rest_items.push(item);
+                    }
+                    let rest = value::list_new(rest_items);
+                    self.roots.push(rest);
+                    self.set_local(name.as_str(), rest);
+                }
+            }
+            for offset in 0..after {
+                let child = &patterns[star_index + 1 + offset];
+                let position = suffix_start + offset;
+                let item = self.sequence_item(subject, position as i64)?;
+                if !self.pattern_matches(child, item)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn match_mapping_pattern(
+        &mut self,
+        mapping: &ast::PatternMatchMapping,
+        subject: i64,
+    ) -> Result<bool, Flow> {
+        if value::mapping_pairs(subject).is_none() {
+            return Ok(false);
+        }
+        let mut keys = Vec::with_capacity(mapping.keys.len());
+        let mut values = Vec::with_capacity(mapping.keys.len());
+        for key_expression in &mapping.keys {
+            let key = self.eval(key_expression)?;
+            self.roots.push(key);
+            if container::unhashable_name(key).is_some() {
+                return Err(raise_tag(
+                    ExcKind::TypeError,
+                    &container::dict_key_unhashable_message(key),
+                ));
+            }
+            let Some(pairs) = value::mapping_pairs(subject) else {
+                return Ok(false);
+            };
+            let Some(position) = container::dict_find(pairs, key) else {
+                if exc::pending() {
+                    return Err(Flow::Raise);
+                }
+                return Ok(false);
+            };
+            if exc::pending() {
+                return Err(Flow::Raise);
+            }
+            let item = pairs[position].1;
+            self.roots.push(item);
+            keys.push(key);
+            values.push(item);
+        }
+        for (child, item) in mapping.patterns.iter().zip(values.iter().copied()) {
+            if !self.pattern_matches(child, item)? {
+                return Ok(false);
+            }
+        }
+        if let Some(rest) = &mapping.rest {
+            let Some(pairs) = value::mapping_pairs(subject) else {
+                return Ok(false);
+            };
+            let mut rest_pairs = Vec::new();
+            for &(stored_key, stored_value) in pairs {
+                let mut matched = false;
+                for key in &keys {
+                    if container::equals(stored_key, *key) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if exc::pending() {
+                    return Err(Flow::Raise);
+                }
+                if !matched {
+                    rest_pairs.push((stored_key, stored_value));
+                }
+            }
+            let rest_dict = value::dict_new(rest_pairs);
+            self.roots.push(rest_dict);
+            self.set_local(rest.as_str(), rest_dict);
+        }
+        Ok(true)
+    }
+
+    fn match_class_pattern(
+        &mut self,
+        class: &ast::PatternMatchClass,
+        subject: i64,
+    ) -> Result<bool, Flow> {
+        let class_expression = self.eval(&class.cls)?;
+        self.roots.push(class_expression);
+        let class_value = if value::as_class(class_expression).is_some() {
+            class_expression
+        } else if let Some(canonical) = value::builtin_type_class(class_expression) {
+            self.roots.push(canonical);
+            canonical
+        } else {
+            return Err(raise_tag(
+                ExcKind::TypeError,
+                "called match pattern must be a class",
+            ));
+        };
+        let instance = runtime_builtins::isinstance(subject, class_value);
+        if exc::pending() {
+            return Err(Flow::Raise);
+        }
+        if !value::truthy(instance) {
+            return Ok(false);
+        }
+        let positional = class.patterns.len();
+        if positional > 0 {
+            let match_args = methods::getattr(
+                class_value,
+                b"__match_args__".as_ptr(),
+                "__match_args__".len(),
+            );
+            if exc::pending() {
+                if exc::pending_tag() == i64::from(ExcKind::AttributeError.tag()) {
+                    exc::clear();
+                    let class_name = value::class_display_name(class_value)
+                        .unwrap_or_else(|| value::type_name(class_value));
+                    return Err(raise_tag(
+                        ExcKind::TypeError,
+                        &format!(
+                            "{class_name}() accepts 0 positional sub-patterns ({positional} given)"
+                        ),
+                    ));
+                }
+                return Err(Flow::Raise);
+            }
+            self.roots.push(match_args);
+            let Some(names) = value::as_tuple(match_args) else {
+                let class_name = value::class_display_name(class_value)
+                    .unwrap_or_else(|| value::type_name(class_value));
+                return Err(raise_tag(
+                    ExcKind::TypeError,
+                    &format!(
+                        "{class_name}.__match_args__ must be a tuple (got {})",
+                        value::type_name(match_args)
+                    ),
+                ));
+            };
+            if names.len() < positional {
+                let class_name = value::class_display_name(class_value)
+                    .unwrap_or_else(|| value::type_name(class_value));
+                let suffix = if names.len() == 1 { "" } else { "s" };
+                return Err(raise_tag(
+                    ExcKind::TypeError,
+                    &format!(
+                        "{class_name}() accepts {} positional sub-pattern{suffix} ({positional} given)",
+                        names.len()
+                    ),
+                ));
+            }
+            let mut attribute_names = Vec::with_capacity(positional);
+            for name_value in &names[..positional] {
+                let Some(name) = value::as_str(*name_value) else {
+                    return Err(raise_tag(
+                        ExcKind::TypeError,
+                        &format!(
+                            "__match_args__ elements must be strings (got {})",
+                            value::type_name(*name_value)
+                        ),
+                    ));
+                };
+                attribute_names.push(name);
+            }
+            for (name, child) in attribute_names.into_iter().zip(&class.patterns) {
+                let attribute = methods::getattr(subject, name.as_ptr(), name.len());
+                if exc::pending() {
+                    if exc::pending_tag() == i64::from(ExcKind::AttributeError.tag()) {
+                        exc::clear();
+                        return Ok(false);
+                    }
+                    return Err(Flow::Raise);
+                }
+                self.roots.push(attribute);
+                if !self.pattern_matches(child, attribute)? {
+                    return Ok(false);
+                }
+            }
+        }
+        for (attribute_name, child) in class.kwd_attrs.iter().zip(&class.kwd_patterns) {
+            let name = attribute_name.as_str();
+            let attribute = methods::getattr(subject, name.as_ptr(), name.len());
+            if exc::pending() {
+                if exc::pending_tag() == i64::from(ExcKind::AttributeError.tag()) {
+                    exc::clear();
+                    return Ok(false);
+                }
+                return Err(Flow::Raise);
+            }
+            self.roots.push(attribute);
+            if !self.pattern_matches(child, attribute)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn eval_elements(&mut self, elements: &[ast::Expr]) -> Result<Vec<i64>, Flow> {

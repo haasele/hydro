@@ -1309,6 +1309,12 @@ fn call_native_kw_at(
             "function call received arguments without an argument buffer",
         );
     }
+    // `complex(real=..., imag=...)` needs the three-way distinction between an
+    // omitted component, an explicit `None`, and a positional argument, which
+    // the generic `None`-padding binder used below cannot express.
+    if module_name == "builtins" && function_name == "complex" {
+        return crate::core::builtins::complex_new_keyword(argc, argv, kwargc, kw_argv);
+    }
     // SAFETY: ABI contract: caller passes readable buffers; length checked above.
     let mut args: Vec<i64> = if argc == 0 {
         Vec::new()

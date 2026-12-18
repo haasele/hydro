@@ -519,7 +519,7 @@ fn emit(
         if let Some(data) = value::exception_data(message) {
             if exc::tag_is_subclass(data.tag, WARNING) {
                 let category = exc::exception_class(data.tag);
-                (data.msg.clone(), data.tag, category, false)
+                (crate::exc::exception_message(data), data.tag, category, false)
             } else {
                 return type_error(&format!(
                     "expected a Warning instance or str, not {}",

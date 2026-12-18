@@ -671,7 +671,7 @@ fn take_pending_error(before: i64) -> Option<FormatError> {
     let error = match value::exception_data(after) {
         Some(data) => FormatError {
             tag: data.tag,
-            message: data.msg.clone(),
+            message: crate::exc::exception_message(data),
         },
         None => FormatError::value_error("invalid format operation"),
     };
@@ -1295,6 +1295,11 @@ fn format_native(value: i64, spec_text: &str) -> Result<String, FormatError> {
         };
     }
 
+    if let Some(data) = value::as_complex(value) {
+        let (real, imag) = (data.real, data.imag);
+        return format_complex(real, imag, spec_text);
+    }
+
     if value::is_special(value) {
         return match value >> 3 {
             // `False`/`True`: an empty spec renders the name, any other spec
@@ -1674,6 +1679,118 @@ fn format_float_value(number: f64, spec: &Spec) -> Result<String, FormatError> {
     };
     let prefix = sign.to_string();
     pad(&prefix, &body, &suffix, spec, '>', true)
+}
+
+/// CPython's `complex.__format__` (`format_complex_internal`).
+///
+/// The real and imaginary components share the float formatter; only the
+/// imaginary sign, the optional parentheses and whole-value padding are
+/// complex-specific.
+fn format_complex(real: f64, imag: f64, spec_text: &str) -> Result<String, FormatError> {
+    if spec_text.is_empty() {
+        return Ok(crate::core::builtins::complex_repr_text(real, imag));
+    }
+    let spec = parse_spec(spec_text)?;
+    if spec.fill == '0' || spec.zero {
+        return Err(FormatError::value_error(
+            "Zero padding is not allowed in complex format specifier",
+        ));
+    }
+    if spec.align == Some('=') {
+        return Err(FormatError::value_error(
+            "'=' alignment flag is not allowed in complex format specifier",
+        ));
+    }
+    if let Some(ty) = spec.ty {
+        if !matches!(ty, 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'n') {
+            return Err(unknown_code(ty, "complex"));
+        }
+    }
+
+    // With no presentation type, CPython omits a non-negative-zero real
+    // component and wraps the remaining pair in parentheses; explicit float
+    // presentation types always show both components without parentheses.
+    let skip_re = spec.ty.is_none() && real == 0.0 && !real.is_sign_negative();
+    let add_parens = spec.ty.is_none() && !skip_re;
+
+    let mut component_spec = spec.clone();
+    component_spec.fill = ' ';
+    component_spec.align = None;
+    component_spec.width = None;
+    component_spec.zero = false;
+    if component_spec.ty == Some('n') {
+        // The C locale's `n` presentation is `g`; grouping is preserved.
+        component_spec.ty = Some('g');
+    }
+
+    let render = |number: f64, sign: Option<char>| -> Result<String, FormatError> {
+        let mut part_spec = component_spec.clone();
+        part_spec.sign = sign;
+        let mut rendered = format_float_value(number, &part_spec)?;
+        // Type `None` without a precision uses the shortest repr-like form;
+        // CPython drops the trailing `.0` from integral components.
+        if part_spec.ty.is_none() && part_spec.precision.is_none() {
+            if let Some(stripped) = rendered.strip_suffix(".0") {
+                rendered = stripped.to_string();
+            }
+        }
+        // `#` guarantees a decimal point, including for paths that omit it
+        // (integral repr-like components, `#.0f`, `#.0e`).
+        if part_spec.alternate && number.is_finite() {
+            rendered = ensure_decimal_point(rendered);
+        }
+        Ok(rendered)
+    };
+
+    let mut body = String::new();
+    if add_parens {
+        body.push('(');
+    }
+    if !skip_re {
+        body.push_str(&render(real, spec.sign)?);
+    }
+    // CPython always gives the imaginary part an explicit sign when the real
+    // part is present; when only the imaginary part is shown it follows the
+    // requested sign option.
+    let imag_sign = if skip_re { spec.sign } else { Some('+') };
+    body.push_str(&render(imag, imag_sign)?);
+    body.push('j');
+    if add_parens {
+        body.push(')');
+    }
+    pad("", &body, "", &spec, '>', true)
+}
+
+/// Inserts the decimal point `#` requests when a rendered float component
+/// lacks one (`1` -> `1.`, `1e+20` -> `1.e+20`), keeping its sign prefix.
+fn ensure_decimal_point(text: String) -> String {
+    if text.contains('.') {
+        return text;
+    }
+    let sign_len = if text
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| matches!(*byte, b'+' | b'-' | b' '))
+    {
+        1
+    } else {
+        0
+    };
+    let (sign, rest) = text.split_at(sign_len);
+    let mut out = String::with_capacity(text.len() + 1);
+    out.push_str(sign);
+    match rest.find(['e', 'E']) {
+        Some(index) => {
+            out.push_str(&rest[..index]);
+            out.push('.');
+            out.push_str(&rest[index..]);
+        }
+        None => {
+            out.push_str(rest);
+            out.push('.');
+        }
+    }
+    out
 }
 
 /// Renders `magnitude` in fixed notation with exactly `precision` fractional

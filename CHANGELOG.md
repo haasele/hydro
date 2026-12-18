@@ -37,6 +37,114 @@ initial state of the first runnable core.
   `sys._getframe`, inspect signatures and `traceback.format_exc()` output
   against CPython 3.14.9; it also runs identically under
   `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
+- After integrating `origin/main` (P34, 2026-12-18; release AOT, `taskset -c 2`,
+  three runs per case, ns/op): function call 35.4-36.4 (median 36.3), method
+  call `a.m()` 71.3-75.5 (74.8), property read 57.4-59.1 (58.4), `P(i, i)`
+  construction 186.9-190.3 (188.6), lambda 60.9, closure 64.2, method with
+  defaults 136.2 and keywords 286.9, property set 67.6, generator `send`
+  304.3, `asyncio.sleep(0)` round trip 3051.3. Acceptance shapes hold:
+  function 36.3 ns (<=40), method 74.8 ns (<=80), property 58.4 ns (<=80),
+  construction 188.6 ns (<=200); CPython 3.14.9 on the same host: function
+  27.9, method 24.9, property 23.2, construction 57.7 ns. P27 exception
+  numbers on the same build (release AOT, `taskset -c 2`, five-run medians;
+  JIT in brackets where measured): `raise_catch` 247 ns/op (244-259; JIT
+  265; under the 300 bound; CPython 3.14.9 91), `raise_class` 96 [107],
+  `raise_reraise` 290 [331], `nested_finally` 263 [304], `except_tuple`
+  304 [318], `except_as_unused` 238 [250], `except_as_used` 422 [455],
+  `raise_deep1` 595 [622], `raise_deep3` 917 [960], `stop_iteration` 258
+  [271], `key_error` 237 [259], `no_exception` 4 [5].
+  `tests/modules/call_fast.py` and `tests/modules/exc_fast.py` were
+  re-verified against CPython 3.14.9 under JIT, AOT, `HYDRO_GC_THRESHOLD=50`
+  and `HYDRO_GC_STRESS=1`.
+
+## Unreleased (P27 cheap raise/catch)
+
+### Performance
+- Exception raises now keep tracebacks as compact `(Arc<FrameData>, line)` or
+  synthetic-site records: no traceback object, no per-entry frame object and no
+  attribute-table writes on the common raise/catch path. `traceback` objects,
+  frame objects, `tb_next` chains and `__traceback__` attributes materialise
+  lazily only when observed, while preserving traceback text, line numbers,
+  chaining, `ExceptionGroup`/`except*`, generator `throw()`, `warnings`,
+  `__del__` and pickling.
+- Built-in exception constructors keep a single-string or no-argument payload
+  lazy: `args`, `str()`/`msg` and `arg_reprs` are rendered on observation,
+  avoiding `String` and `repr()` allocations on `raise ValueError("x")`.
+  `ExcData` was compacted (thin `Arc<String>` shared locations, inline
+  one-argument storage, boxed rare argument/keyword/repr lists) so every
+  raise allocates one smaller object.
+- GC exception mirrors are skipped entirely in local-heap mode and written
+  once per pending/handler transition only in shared mode; `pending()` derives
+  from the single pending-value cell (no second flag write on raise/clear), and
+  trace/exception hooks and class-tag lookup take inlined no-hook fast paths.
+- `benchmarks/hydro/exc_raise.py` release AOT results on `taskset -c 2`
+  (ns/op; before from the pre-change baseline, after from the final build):
+
+  | Case | Before AOT | After AOT | Before JIT | After JIT |
+  |---|---:|---:|---:|---:|
+  | `raise_catch` (1M) | 3098 | **285** | 2948 | 340 |
+  | `raise_class` | 2202 | 138 | 2253 | 153 |
+  | `raise_reraise` | 4503 | 344 | 3648 | 420 |
+  | `nested_finally` | 5982 | 310 | 5172 | 370 |
+  | `except_tuple` | 4723 | 344 | 3253 | 396 |
+  | `except_as_unused` | 4601 | 273 | 3160 | 318 |
+  | `except_as_used` | 6029 | 481 | 5711 | 553 |
+  | `raise_deep1` | 8211 | 672 | 8308 | 717 |
+  | `raise_deep3` | 9928 | 1107 | 15721 | 1152 |
+  | `stop_iteration` | 1245 | 308 | 3662 | 323 |
+  | `key_error` | 2112 | 309 | 4202 | 356 |
+  | `no_exception` | 9 | 4 | 22 | 5 |
+
+  CPython 3.14.9 reference for `raise_catch`: 245 ns/op. The acceptance
+  program (`raise_catch`, release AOT build) is 285 ns/op, under the 300 ns/op
+  bound (five-repeat median 288 ns/op).
+- After merging `origin/main` (P32, 2026-12-18; release AOT/JIT on `taskset
+  -c 2`, five-run medians, ns/op): `raise_catch` AOT **251** (247-252), JIT
+  294 (293-298); `raise_class` 101/127; `raise_reraise` 300/365;
+  `nested_finally` 272/340; `except_tuple` 306/354; `except_as_unused`
+  241/283; `except_as_used` 436/519; `raise_deep1` 617/668; `raise_deep3`
+  1010/1059; `stop_iteration` 269/291; `key_error` 250/304; `no_exception`
+  4/5. CPython 3.14.9 on the same host: `raise_catch` 90 ns/op.
+  `tests/modules/exc_fast.py` re-verified against CPython 3.14.9 under JIT,
+  AOT, `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
+- Added `tests/modules/exc_fast.py` covering basic raise/class raise, bare and
+  explicit re-raise, nested `finally`, tuple matching, unused/used `except as`,
+  1- and 3-frame propagation, `StopIteration` from `next()`, `KeyError` from
+  `d[k]`, no-exception `try/except`, `sys.exc_info()`/`sys.exception()` and
+  lazy `__traceback__` identity/chains, `traceback.format_exc()`/
+  `format_exception`/`format_tb`/`extract_tb`, explicit/implicit/`from None`
+  chaining, `ExceptionGroup`/`BaseExceptionGroup` derive/split/subgroup and
+  `except*`, `with` suppression, generator `throw()`, `warnings`, exception in
+  `__del__`, pickling and `add_note()`. It matches CPython 3.14.9 byte-for-byte
+  under JIT, AOT, `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
+
+## Unreleased (P30 fast complex)
+
+### Performance
+- `complex` values now use a compact native `KIND_COMPLEX` GC payload
+  holding `(real: f64, imag: f64)`; class checks, `real`/`imag`,
+  `conjugate`, repr/str and `__format__` read it directly instead of going
+  through an instance attribute table. Binary operators and comparisons on
+  complex values (and complex with int/float) take direct native fast paths
+  that allocate one result; plain float arithmetic and comparisons are also
+  handled without generic protocol dispatch. Complex subclasses keep the
+  scalar payload mechanism, and equality/hash interop, division and power
+  errors, construction, pickling/copy and `cmath` behavior are unchanged.
+- Release AOT binary, `taskset -c 2`: Mandelbrot 90x60 before 98.6 ms
+  median locally (Pybench baseline 160 ms; CPython 3.14.9 8.3 ms), after
+  24.4 ms median (five runs: 23.6, 24.2, 24.4, 24.9, 28.3 ms). The
+  `z*z+c` chain (reset every 1,024 iterations) went from 842.9 ns to
+  90.8 ns per iteration; a steady `zz = zz * zz + c` loop runs 52.2 ns per
+  iteration (51.6-53.2 ns over five runs). Individual operations after:
+  `z*z` 7.8 ns, `z+c` 7.0 ns, `abs` 4.2 ns, `z.real` 5.7 ns,
+  `conjugate` 25.1 ns, `complex(a, b)` 11.4 ns, `1j*x` 9.4 ns,
+  `cmath.sqrt` 13.2 ns, `z**2` 8.2 ns, `==` 4.3 ns, `hash` 13.8 ns.
+- `tests/modules/complex_fast.py` differentially covers construction and
+  parsing, repr/str/format, attributes, arithmetic and ordering errors,
+  power/division-by-zero semantics, equality/hash interop, subclasses,
+  `numbers.Complex` registration, pickling/copy/deepcopy and `cmath`
+  against CPython 3.14.9; it passes JIT/AOT under default GC,
+  `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
 
 ## Unreleased (P26 asyncio core overhead)
 ### Performance

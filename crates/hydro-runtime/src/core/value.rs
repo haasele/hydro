@@ -199,6 +199,15 @@ pub(crate) const KIND_LRU_CACHE: u32 = 52;
 /// `io.BytesIO`/`io.StringIO` native buffer state; holds only native bytes or
 /// text and the cursor, with no Hydro GC edges.
 pub(crate) const KIND_MEMIO: u32 = 53;
+/// Native `complex` value; holds two `f64` components and no Hydro children.
+pub(crate) const KIND_COMPLEX: u32 = 54;
+
+/// Payload of a native `complex` value ([`KIND_COMPLEX`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ComplexData {
+    pub(crate) real: f64,
+    pub(crate) imag: f64,
+}
 
 /// Function flag: created by `async def`, a call produces a coroutine.
 pub(crate) const FUNCTION_FLAG_ASYNC: u32 = 1;
@@ -8102,6 +8111,8 @@ impl From<String> for StrData {
 pub(crate) enum ObjData {
     Str(StrData),
     Float(f64),
+    /// Native complex number ([`KIND_COMPLEX`]); no Hydro children.
+    Complex(ComplexData),
     Exception(ExcData),
     /// Text accumulator for a proved `s += ...` loop ([`KIND_STR_BUILDER`]).
     StrBuilder(StrBuilderState),
@@ -8524,6 +8535,7 @@ pub(crate) struct CodeState {
 pub(crate) enum ObjDataRef<'a> {
     Str(&'a StrData),
     Float(f64),
+    Complex(&'a ComplexData),
     Exception(&'a ExcData),
     StrBuilder(&'a StrBuilderState),
     Template(&'a crate::core::template::TemplateState),
@@ -8594,6 +8606,7 @@ pub(crate) enum ObjDataRef<'a> {
 pub(crate) enum ObjDataMut<'a> {
     Str(&'a mut StrData),
     Float(&'a mut f64),
+    Complex(&'a mut ComplexData),
     Exception(&'a mut ExcData),
     StrBuilder(&'a mut StrBuilderState),
     Template(&'a mut crate::core::template::TemplateState),
@@ -8750,6 +8763,7 @@ impl HydroObj {
                 KIND_MEMIO => {
                     ObjDataRef::MemIo(&*(payload as *const crate::modules::io::MemIoState))
                 }
+                KIND_COMPLEX => ObjDataRef::Complex(&*(payload as *const ComplexData)),
                 KIND_PATTERN => {
                     ObjDataRef::Pattern(&*(payload as *const crate::modules::re::PatternState))
                 }
@@ -8855,6 +8869,7 @@ impl HydroObj {
                 KIND_MEMIO => {
                     ObjDataMut::MemIo(&mut *(payload as *mut crate::modules::io::MemIoState))
                 }
+                KIND_COMPLEX => ObjDataMut::Complex(&mut *(payload as *mut ComplexData)),
                 KIND_PATTERN => {
                     ObjDataMut::Pattern(&mut *(payload as *mut crate::modules::re::PatternState))
                 }
@@ -8974,6 +8989,7 @@ macro_rules! for_each_payload_type {
             SemLock,
             crate::modules::multiprocessing::semlock::SemLockState
         );
+        $m!(KIND_COMPLEX, Complex, ComplexData);
     };
 }
 
@@ -9108,6 +9124,7 @@ pub(crate) unsafe fn write_payload(kind: u32, data: ObjData, dst: *mut u8) {
         KIND_FRAME, Frame, FrameState,
         KIND_CODE, Code, CodeState,
         KIND_SEMLOCK, SemLock, crate::modules::multiprocessing::semlock::SemLockState,
+        KIND_COMPLEX, Complex, ComplexData,
     }
 }
 
@@ -9373,22 +9390,57 @@ pub(crate) unsafe fn as_obj(v: i64) -> Option<&'static HydroObj> {
     Some(&*(addr as *const HydroObj))
 }
 
+/// Borrows the payload of a native `complex` value ([`KIND_COMPLEX`]).
+///
+/// Only the plain native payload matches; a complex subclass instance carries
+/// the native value as its scalar payload and is unwrapped by its callers.
+#[inline]
+pub(crate) fn as_complex(v: i64) -> Option<&'static ComplexData> {
+    if !is_heap(v) {
+        return None;
+    }
+    // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
+    let obj = unsafe { as_obj(v) }?;
+    if obj.kind != KIND_COMPLEX {
+        return None;
+    }
+    // SAFETY: the allocator always writes a `ComplexData` payload for `KIND_COMPLEX`.
+    Some(unsafe { &*(obj.data as *const ComplexData) })
+}
+
+#[inline]
 pub(crate) fn as_float(v: i64) -> Option<f64> {
     if !is_heap(v) {
         return None;
     }
-    if let Some(payload) = scalar_payload(v) {
-        return as_float(payload);
+    // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
+    let obj = unsafe { as_obj(v) }?;
+    if obj.kind == KIND_FLOAT {
+        // SAFETY: the allocator always writes an `f64` payload for `KIND_FLOAT`.
+        return Some(unsafe { *(obj.data as *const f64) });
+    }
+    if obj.kind == KIND_INSTANCE {
+        if let Some(payload) = scalar_payload(v) {
+            return as_float(payload);
+        }
+    }
+    None
+}
+
+/// The `f64` payload of an exact heap `KIND_FLOAT` value, excluding scalar
+/// subclass instances (which must dispatch their overridden dunders).
+#[inline]
+pub(crate) fn as_plain_float(v: i64) -> Option<f64> {
+    if !is_heap(v) {
+        return None;
     }
     // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
     if obj.kind != KIND_FLOAT {
         return None;
     }
-    match obj.data_ref() {
-        ObjDataRef::Float(f) => Some(f),
-        _ => None,
-    }
+    // SAFETY: the allocator always writes an `f64` payload for `KIND_FLOAT`.
+    Some(unsafe { *(obj.data as *const f64) })
 }
 
 pub(crate) fn as_str(v: i64) -> Option<&'static str> {
@@ -12676,8 +12728,15 @@ pub(crate) fn str_from_ptr(ptr: *const u8, len: usize) -> i64 {
     str_from_bytes(bytes)
 }
 
+#[inline(always)]
 pub(crate) fn float_new(f: f64) -> i64 {
     alloc_typed(KIND_FLOAT, f)
+}
+
+/// Allocates a native `complex` value from its two components.
+#[inline(always)]
+pub(crate) fn complex_value_new(real: f64, imag: f64) -> i64 {
+    alloc_typed(KIND_COMPLEX, ComplexData { real, imag })
 }
 
 /// Interned literal objects, shared by every evaluation of an equal literal.
@@ -18191,6 +18250,7 @@ fn fiber_alloc(
     Some(alloc(KIND_FIBER, ObjData::Fiber(state)))
 }
 
+#[inline]
 pub(crate) fn exception_new(data: ExcData) -> i64 {
     alloc_typed(KIND_EXCEPTION, data)
 }
@@ -18925,6 +18985,7 @@ pub(crate) fn type_name(v: i64) -> &'static str {
         return match unsafe { as_obj(v) }.map(|o| o.data_ref()) {
             Some(ObjDataRef::Str(_)) => "str",
             Some(ObjDataRef::Float(_)) => "float",
+            Some(ObjDataRef::Complex(_)) => "complex",
             Some(ObjDataRef::BigInt(_)) => "int",
             Some(ObjDataRef::Exception(e)) => e.name,
             Some(ObjDataRef::List(_)) => "list",
@@ -19616,7 +19677,7 @@ fn scalar_native_class(name: &str) -> i64 {
     } else {
         native_function_new("builtins", "__scalar_new__", usize::MAX)
     };
-    let methods = vec![
+    let mut methods = vec![
         (
             "__format__".to_string(),
             native_function_new("builtins", "__scalar_format__", usize::MAX),
@@ -19641,6 +19702,21 @@ fn scalar_native_class(name: &str) -> i64 {
             MethodKind::Normal,
         ),
     ];
+    if name == "complex" {
+        // The native `complex` class carries its own protocol surface; a
+        // same-named generic slot (`__hash__`) is replaced so mixed-in bases
+        // see the complex hash.
+        for (method_name, function, kind) in crate::core::builtins::complex_class_methods() {
+            if let Some(slot) = methods
+                .iter_mut()
+                .find(|(existing, _, _)| existing.as_str() == method_name.as_str())
+            {
+                *slot = (method_name, function, kind);
+            } else {
+                methods.push((method_name, function, kind));
+            }
+        }
+    }
     class_new_multi(
         name.to_string(),
         vec![object_class()],
@@ -20990,6 +21066,8 @@ pub(crate) fn truthy(v: i64) -> bool {
         // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
         return match unsafe { as_obj(v) }.map(|o| o.data_ref()) {
             Some(ObjDataRef::Str(s)) => !s.is_empty(),
+            // Complex numbers are truthy, including `0+0j`.
+            Some(ObjDataRef::Complex(_)) => true,
             // Internal accumulator: truthy exactly when its text is.
             Some(ObjDataRef::StrBuilder(state)) => match state {
                 StrBuilderState::Building(text) => !text.is_empty(),
@@ -21582,6 +21660,9 @@ pub(crate) fn to_string(v: i64) -> String {
         if let Some(obj) = unsafe { as_obj(v) } {
             return match obj.data_ref() {
                 ObjDataRef::Str(s) => s.text().clone(),
+                ObjDataRef::Complex(data) => {
+                    crate::core::builtins::complex_repr_text(data.real, data.imag)
+                }
                 // Internal accumulator: renders the text it will finish as.
                 ObjDataRef::StrBuilder(state) => match state {
                     StrBuilderState::Building(text) => text.clone(),
@@ -21975,6 +22056,9 @@ fn repr_depth(v: i64) -> String {
         if data.object.is_none() && as_exc_instance(v).is_none() {
             return crate::exc::exception_repr(data);
         }
+    }
+    if let Some(data) = as_complex(v) {
+        return crate::core::builtins::complex_repr_text(data.real, data.imag);
     }
     if let Some(s) = as_str(v) {
         return quote_str(s);
