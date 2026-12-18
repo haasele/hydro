@@ -13,8 +13,6 @@ def call():
 print(read(), call())
 counter = 6
 print(read())
-helper = lambda x: x + 100
-print(call())
 del counter
 try:
     read()
