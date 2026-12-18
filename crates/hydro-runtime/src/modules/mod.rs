@@ -149,14 +149,20 @@ struct NativeCacheEntry {
     spec: &'static stdlib::FunctionSpec,
 }
 
-const NATIVE_CACHE_SIZE: usize = 8;
+/// Set-associativity of the resolved-native cache. Sixteen sets of four
+/// entries keep hot module functions (asyncio's event loop helpers, operator
+/// callbacks, ...) from evicting one another the way the old 8-entry FIFO
+/// did, while a lookup only probes the four entries of one hashed set.
+const NATIVE_CACHE_SETS: usize = 16;
+const NATIVE_CACHE_WAYS: usize = 4;
 
-/// Bounded FIFO cache of resolved native calls. Resolving a name scans the
-/// central spec table; repeated `module.function(...)` call sites instead pay
-/// a pointer/length probe plus a byte comparison and reuse the interned names.
+/// Bounded set-associative cache of resolved native calls. Resolving a name
+/// scans the central spec table; repeated `module.function(...)` call sites
+/// instead pay a pointer/length probe plus a byte comparison and reuse the
+/// interned names.
 struct NativeCache {
-    entries: [Option<NativeCacheEntry>; NATIVE_CACHE_SIZE],
-    next: usize,
+    entries: [[Option<NativeCacheEntry>; NATIVE_CACHE_WAYS]; NATIVE_CACHE_SETS],
+    next: [usize; NATIVE_CACHE_SETS],
     #[cfg(test)]
     hits: usize,
 }
@@ -164,8 +170,8 @@ struct NativeCache {
 thread_local! {
     static NATIVE_CACHE: RefCell<NativeCache> = const {
         RefCell::new(NativeCache {
-            entries: [None; NATIVE_CACHE_SIZE],
-            next: 0,
+            entries: [[None; NATIVE_CACHE_WAYS]; NATIVE_CACHE_SETS],
+            next: [0; NATIVE_CACHE_SETS],
             #[cfg(test)]
             hits: 0,
         })
@@ -173,6 +179,19 @@ thread_local! {
 }
 
 impl NativeCache {
+    fn set_for(
+        module_ptr: usize,
+        module_len: usize,
+        function_ptr: usize,
+        function_len: usize,
+    ) -> usize {
+        let mut hash = (module_ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        hash ^= (function_ptr as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        hash ^= ((module_len as u64) << 32) ^ function_len as u64;
+        hash ^= hash >> 32;
+        (hash as usize) & (NATIVE_CACHE_SETS - 1)
+    }
+
     fn lookup(
         &mut self,
         module_ptr: usize,
@@ -182,7 +201,8 @@ impl NativeCache {
         function_len: usize,
         function: &str,
     ) -> Option<NativeCacheEntry> {
-        let entry = self.entries.iter().flatten().copied().find(|entry| {
+        let set = Self::set_for(module_ptr, module_len, function_ptr, function_len);
+        let entry = self.entries[set].iter().flatten().copied().find(|entry| {
             entry.module_ptr == module_ptr
                 && entry.module_len == module_len
                 && entry.function_ptr == function_ptr
@@ -198,11 +218,21 @@ impl NativeCache {
     }
 
     fn insert(&mut self, entry: NativeCacheEntry) {
-        self.entries[self.next] = Some(entry);
-        self.next += 1;
-        if self.next == NATIVE_CACHE_SIZE {
-            self.next = 0;
-        }
+        let set = Self::set_for(
+            entry.module_ptr,
+            entry.module_len,
+            entry.function_ptr,
+            entry.function_len,
+        );
+        let slot = match self.entries[set].iter().position(Option::is_none) {
+            Some(slot) => slot,
+            None => {
+                let slot = self.next[set];
+                self.next[set] = (slot + 1) % NATIVE_CACHE_WAYS;
+                slot
+            }
+        };
+        self.entries[set][slot] = Some(entry);
     }
 }
 
@@ -337,6 +367,14 @@ static SUPPLEMENTAL_FUNCTIONS: &[(&str, stdlib::FunctionSpec)] = &[
     (
         "_asyncio.future_discard_from_awaited_by",
         native_member("future_discard_from_awaited_by", 2, 2),
+    ),
+    (
+        "_asyncio._hydro_create_task",
+        native_dynamic_member("_hydro_create_task", 1, 1, &["coro"]),
+    ),
+    (
+        "_asyncio._hydro_loop_create_task",
+        native_dynamic_member("_hydro_loop_create_task", 2, 2, &["loop", "coro"]),
     ),
 ];
 
@@ -1258,9 +1296,16 @@ pub(crate) fn call_native_kw(
 /// (`dynamic_keywords` in the central spec). Callers use this to decide
 /// between the positional and keyword dispatch paths.
 pub(crate) fn native_accepts_keywords(module: &str, function: &str) -> bool {
-    resolve_native(module, function)
-        .map(|(_, _, spec)| spec.dynamic_keywords || !spec.params.is_empty())
-        .unwrap_or(false)
+    native_spec(
+        module.as_ptr() as usize,
+        module.len(),
+        module,
+        function.as_ptr() as usize,
+        function.len(),
+        function,
+    )
+    .map(|(_, _, spec)| spec.dynamic_keywords || !spec.params.is_empty())
+    .unwrap_or(false)
 }
 
 /// Keyword variant of [`call_native_at`]: validates the spec's arity, decodes

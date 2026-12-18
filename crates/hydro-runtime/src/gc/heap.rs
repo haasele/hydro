@@ -258,6 +258,8 @@ static STAT_PAUSE_MAX_US: AtomicU64 = AtomicU64::new(0);
 static STAT_MARK_TOTAL_US: AtomicU64 = AtomicU64::new(0);
 static STAT_SWEEP_TOTAL_US: AtomicU64 = AtomicU64::new(0);
 static STAT_FREED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Allocation calls through [`allocate`]/[`allocate_typed`] since reset.
+static STAT_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 /// Precise frames marked by the most recent collection (diagnostic only).
 static STAT_PRECISE_FRAMES: AtomicU64 = AtomicU64::new(0);
 
@@ -328,6 +330,15 @@ pub fn reset_gc_stats() {
     STAT_MARK_TOTAL_US.store(0, Ordering::Relaxed);
     STAT_SWEEP_TOTAL_US.store(0, Ordering::Relaxed);
     STAT_FREED_TOTAL.store(0, Ordering::Relaxed);
+    STAT_ALLOCATIONS.store(0, Ordering::Relaxed);
+}
+
+/// Total heap-object allocations through the collector since reset.
+///
+/// Diagnostic counter used to measure per-task allocation counts; exposed
+/// through the private `gc._hydro_allocation_count` attribute.
+pub(crate) fn allocation_count() -> u64 {
+    STAT_ALLOCATIONS.load(Ordering::Relaxed)
 }
 
 /// Finalises a 64-bit value with the SplitMix64 mixers: two xor-shift
@@ -3920,6 +3931,7 @@ fn register_box_locked_via<F: FnOnce(&mut alloc::ObjectPool) -> *mut HydroObj>(
     make: F,
 ) -> (i64, Option<usize>) {
     let raw = make(&mut heap.pool);
+    STAT_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
     let addr = raw as usize;
     debug_assert_eq!(
         addr & TAG_MASK as usize,

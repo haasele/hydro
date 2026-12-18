@@ -794,6 +794,15 @@ fn function_is_module_global(function: i64, name: &str) -> bool {
         .any(|module| crate::core::globals::lookup(module, name) == Some(function))
 }
 
+/// Sets the Python-visible definition name of a runtime-created native
+/// function without changing its internal `FunctionBody::Native` dispatch
+/// spelling.
+pub(crate) fn function_set_metadata_name(function: i64, name: &str) {
+    if let Some(func) = as_function(function) {
+        func.metadata.lock().name = Some(name.to_string());
+    }
+}
+
 /// Installs a class-qualified `__qualname__` on a method function unless the
 /// program already assigned one.
 pub(crate) fn function_set_class_qualname(function: i64, qualname: String) {

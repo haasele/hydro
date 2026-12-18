@@ -6,6 +6,51 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (P33 cheaper event loop turns)
+
+### Performance
+- Event-loop fixed costs removed from the asyncio switch path: the stock
+  non-debug ready batch runs through `_asyncio._hydro_run_ready_batch` (FIFO,
+  cancelled-handle and `ntodo` snapshot semantics preserved, with the original
+  inline loop as fallback); exact Tasks share one cached Handle and a native
+  step/wakeup dispatcher instead of materialising bound callbacks and separate
+  wakeup Handles; `asyncio.sleep(0)` with the default result returns a shared
+  allocation-free awaitable; `BaseEventLoop.run_forever` caches its bound
+  `_run_once`; `_hydro_fast_poll` skips idle selector polling while tracking
+  selector/wakeup/`_process_events` overrides; and `gather` over exact
+  coroutines schedules tasks, attaches done callbacks and collects results
+  through native helpers with a native completion state, sharing one
+  unchanged-context copy across child callbacks and using unbound container
+  methods. The Python `_done_callback` remains the fallback for non-stock
+  loops, custom awaitables, eager/done futures and error/cancellation paths.
+- Release AOT binary on `taskset -c 2` (best of three in-process repetitions;
+  before figures are the server baselines from the P33 specification):
+  `await asyncio.sleep(0)` round trip before 5.6 us / after **1.82 us**
+  (CPython 3.14.9 1.1 us); `asyncio.gather` of 10,000 tasks awaiting
+  `sleep(0)` before 570 ms / after **117.5 ms** (CPython 32 ms).
+- Heap allocation counter (`gc._hydro_allocation_count`, run under the release
+  AOT binary): creating a Task for an existing coroutine uses 5 heap objects
+  (`Task`, copied `Context`, cached dispatcher callback, cached `Handle`,
+  scheduled WeakSet reference) and awaiting it to completion adds 0; with the
+  coroutine object itself a `create_task` + completion round trip is **6 heap
+  objects**, at the acceptance target.
+- `benchmarks/hydro/asyncio_switch.py` covers the remaining baseline scenarios
+  (create_task+await, Queue put/get, Event set/wait, `call_soon` chains, Lock
+  contention); all run cleanly under the release AOT binary.
+
+### Tests
+- Added `tests/modules/asyncio_switch.py`, differentially covering callback /
+  sleep(0) ordering, cancellation (`cancel`, `uncancel` and gather child
+  cancellation), ContextVar/Context isolation, gather exceptions and
+  `return_exceptions`, TaskGroup success and ExceptionGroup failure, `wait_for`
+  timeout/success/suppression, and Queue/Event/Lock FIFO/cancellation
+  scenarios. It matches CPython 3.14.9 byte-for-byte under the release AOT
+  binary with default GC, `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`;
+  `tests/modules/asyncio_fast.py` and `asyncio_lock_contention.py` also match
+  CPython 3.14.9 unchanged. `future_add_task_waiter_internal` now refuses the
+  direct-waiter path when a single done callback already exists, preserving
+  callback-before-wakeup ordering for existing Future callbacks.
+
 ## Unreleased (P27 cheap raise/catch)
 
 ### Performance

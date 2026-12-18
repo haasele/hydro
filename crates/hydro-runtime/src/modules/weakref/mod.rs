@@ -313,6 +313,17 @@ fn reference_new(args: &[i64]) -> i64 {
 }
 
 /// `ReferenceType.__init__(self, target, callback=None)`.
+/// Allocates and arms a `ReferenceType` for `target` with `callback`.
+///
+/// Internal callers (the asyncio task registry's WeakSet fast path) create
+/// the same class instance `ref(target, callback)` would, without going
+/// through the generic class-call binder.
+pub(crate) fn create_reference(target: i64, callback: i64) -> i64 {
+    let class = reference_class();
+    let args = [class, target, callback];
+    reference_new(&args)
+}
+
 fn reference_init(args: &[i64]) -> i64 {
     if args.len() < 2 {
         return exc::raise_with_message(TYPE_ERROR, "ref() requires a target object");

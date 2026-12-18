@@ -995,6 +995,40 @@ impl SetData {
         true
     }
 
+    /// Position of a stored weak reference whose referent is `target`.
+    ///
+    /// Internal weak registries (`asyncio`'s scheduled-task WeakSet) need to
+    /// discard a task without allocating a temporary `ReferenceType` just to
+    /// probe the set. The stored reference hashes like its referent, so the
+    /// bucket walk compares `hashes[position]` and the weak target identity.
+    pub(crate) fn find_weak_target(&self, hash: u64, target: i64) -> Option<usize> {
+        if self.indexed {
+            if self.table.is_empty() {
+                return None;
+            }
+            let mask = self.table.len() - 1;
+            let mut slot = slot_of(hash, mask);
+            loop {
+                let entry = self.table[slot];
+                if entry == 0 {
+                    return None;
+                }
+                let position = entry as usize - 1;
+                if self.hashes[position] == hash
+                    && !self.is_dead(position)
+                    && crate::heap::weakref_target_raw(self.items[position]) == Some(target)
+                {
+                    return Some(position);
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        self.items.iter().enumerate().find_map(|(position, &item)| {
+            (!self.is_dead(position) && crate::heap::weakref_target_raw(item) == Some(target))
+                .then_some(position)
+        })
+    }
+
     /// Whether an element equal to `item` is present, given its `hash()`.
     pub(crate) fn find_hashed_or_scan(&self, hash: u64, item: i64) -> bool {
         if self.indexed {
@@ -2206,6 +2240,27 @@ pub(crate) fn set_add(set: i64, item: i64) -> i64 {
         return type_error(set_element_unhashable_message(item));
     }
     insert_set_item(set, item);
+    NONE
+}
+
+/// Removes the weak reference to `target` from `set` without allocating a
+/// temporary lookup reference.
+pub(crate) fn set_discard_weak_target(set: i64, target: i64) -> i64 {
+    if value::set_data(set).is_none() {
+        return type_error(format!(
+            "descriptor 'discard' for 'set' objects doesn't apply to a '{}' object",
+            value::type_name(set)
+        ));
+    }
+    if unhashable_name(target).is_some() {
+        return type_error(set_element_unhashable_message(target));
+    }
+    let hash = set_element_hash(target);
+    if let Some(mut data) = value::set_data_mut(set) {
+        if let Some(position) = data.find_weak_target(hash, target) {
+            data.remove(position);
+        }
+    }
     NONE
 }
 

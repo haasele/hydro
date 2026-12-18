@@ -21,6 +21,27 @@
       "stdout": "array('i', [1, 2, 3])\ni 4 3\n1 3 array('i', [2, 3])\n[1, 2, 3, 4, 5, 6]\n[0, 1, 2, 3, 4, 5, 6]\n6 [0, 1, 2, 3, 4, 5]\n[0, 1, 2, 4, 5]\n1 3\n[5, 4, 2, 1, 0]\n0500000004000000020000000100000000000000\nTrue\nTrue\n2 [1, 2, 3] 010002000300\n[256, 512, 768]\n[1.5, -2.0] 8\n[1.5]\n[-1, 0, 127] b\n['h', '\u00e9'] 2\n[]\n[0, 1, 2]\n[5, 4]\n[9, 7, 8, 1, 0]\n[7, 8, 1, 0]\nValueError\nOverflowError\nIndexError\nIndexError\n255\n[-1]\narray\n",
       "timed_out": false
     },
+    "3.14.9|asyncio_fast|25586bffdfdb9f7760e38f5185359ca894e089af897652d48622d876e24e9207": {
+      "duration_ms": 60.5,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "gather_many 400 ('noop', 0) ('noop', 200) ('noop', 399) True\ngather_first_failure ValueError first-boom\ngather_return_exceptions ('noop', 1) ValueError kept-boom ('noop', 3)\ngather_cancel True\ngather_cancelled False\ngather_children True True ['a', 'b']\nlock_initial False\nlock_counter 200 False\nfair_lock_waiting True\nfair_lock ['first', 'second', 'third'] False\nlock_cancel (1, 0, 0, True) True\nlock_after_cancel acquired-after-cancel False\nsleep0_total 1000 [250, 250, 250, 250] [0, 1, 2, 3]\nsleep0_pattern 0123012301230123 01230123\nsleep0_roundrobin True\nsleep0_result zero\nevent_pingpong 300 300 [('ping', 0), ('pong', 0), ('ping', 1)] [('pong', 298), ('ping', 299), ('pong', 299)]\nevent_trace PQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQ\nevent_flags False\nevent_set True True\nevent_clear False\nevent_waiters_pending False []\nevent_fifo [1, 2, 3] [1, 2, 3]\nevent_waiter_cancel ('cancelled', 1, 0, 0, False) False\nevent_after_cancel True\ntimers_gather [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]\ntimer_order ['soon1', 'soon2', 'later0', 'at1']\ntimer_cancelled_handle True False\ntimer_fired ['keep']\ntimer_task_cancel True\ntimer_sleep_result timer-result\ntask_default_name True\ntask_set_name fast-main\ntask_child_default True\ntask_child_custom custom-worker custom-worker\ncontextvars [['unset', 'alpha'], ['unset', 'beta']] unset\ntask_get_stack True True\ncallbacks ['soon', 'later']\nrun_result main-ok\nshutdown_observed ['cancelled'] ['cancelled']\nshutdown_states True False cleaned\n",
+      "timed_out": false
+    },
+    "3.14.9|asyncio_lock_contention|6b42c4aefb2e90ef41946b2182905cd2a00235e36006373d18d6fe2ab8c64900": {
+      "duration_ms": 74.1,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "1 3 True 3\n2 1 True 2\n2 2 True 4\n2 3 False 6\n3 3 True 9\n10 10 True 100\n100 200 False 20000\n100 50 True 5000\n",
+      "timed_out": false
+    },
+    "3.14.9|asyncio_switch|2c51bdb126da369d50e9c4790abd2360f1a52e1847745abcd503d62a3d23c34d": {
+      "duration_ms": 88.9,
+      "exit": 0,
+      "stderr": "",
+      "stdout": "call_soon_fifo ['a', 'b', 'c', 'd', 'b+', 'd+']\nsleep0_trace ['x0', 'y0', 'z0', 'x1', 'y1', 'z1', 'x2', 'y2', 'z2']\nsleep0_results ['x', 'y', 'z']\nsleep0_value zero\ncancel_before_ret True\ncancel_before True 1 ()\ncancel_during_ret True\ncancel_during_suppressed (1, 0, 0) False 0\ncancel_during_reraise True 0\ngather_child_cancel False\ngather_child_cancel_recorded [('CancelledError', ''), 9]\ncontext_tasks ('root', 'one') ('updated', 'two') updated\ncontext_task_copy one two updated\ncontext_call_soon ['captured'] changed\ncontext_gather_callback [('gather-callback', ['g1', 'g2'])] ['g1', 'g2'] after-add\ngather_empty []\ngather_results ['a', 'b']\ngather_first_exception ValueError first\ngather_return_exceptions ['ok', ('ValueError', 'kept-error')]\ntaskgroup_ok ['alpha', 'beta']\ntaskgroup_error ExceptionGroup [('ValueError', 'one'), ('ValueError', 'two')] ['cancelled']\nwait_for_none untimed\nwait_for_timeout TimeoutError\nwait_for_timeout_child ['cancelled']\nwait_for_suppressed suppressed\nwait_for_inner_error ValueError inner-error\nqueue_fifo [1, 2, 3] True\nqueue_fill 2\nqueue_backpressure 2 [] False\nqueue_gets a b\nqueue_resumed 1 [1] True\nqueue_last c 0\nqueue_joined 0 True\nqueue_task_done_join ['x', 'y', 'z'] True\nevent_initial False\nevent_preset True True\nevent_cleared False\nevent_waiters_pending False []\nevent_waiters_results [1, 2, 3]\nevent_waiters_order True [1, 2, 3]\nlock_waiting True []\nlock_fifo [1, 2, 3] False\nlock_cancel_waiter ('cancelled', 1, 0, 0, True)\nlock_before_release True False\nlock_after_release follow-acquired False\nrun main-ok\n",
+      "timed_out": false
+    },
     "3.14.9|asyncio|789b9a3319539cc9dcb1fd0b75b58d8f81fefe8ad0eb32cc84ac2098aedbdf29": {
       "duration_ms": 83.0,
       "exit": 0,
