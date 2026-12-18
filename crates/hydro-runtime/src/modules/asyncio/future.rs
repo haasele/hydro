@@ -500,7 +500,7 @@ pub(crate) fn future_reset_pending_for_reuse(obj: i64, loop_value: i64) -> bool 
             (FUT_AWAITED_BY, NONE),
             (FUT_TASK_WAITER, NONE),
             (FUT_LOG_TB, FALSE),
-            (FUT_BLOCKING, TRUE),
+            (FUT_BLOCKING, FALSE),
         ],
     );
     !exc::pending()
