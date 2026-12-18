@@ -11592,6 +11592,81 @@ pub(crate) fn float_new(f: f64) -> i64 {
     alloc_typed(KIND_FLOAT, f)
 }
 
+/// Interned literal objects, shared by every evaluation of an equal literal.
+///
+/// A literal in a loop body used to allocate a fresh `float`/`str` on every
+/// pass (`x * 1.0000001 + 0.5` allocated four objects per iteration). Literals
+/// are immutable, so one object per distinct value is enough, as in CPython's
+/// code-object constants. Every interned object is rooted for the rest of the
+/// run through [`crate::heap::add_global_root`]; the table is emptied with the
+/// global roots by [`clear_const_cache`].
+#[derive(Default)]
+struct ConstTable {
+    generation: u64,
+    floats: HashMap<u64, i64>,
+    strs: HashMap<Box<[u8]>, i64>,
+}
+
+static CONST_TABLE: std::sync::LazyLock<Mutex<ConstTable>> =
+    std::sync::LazyLock::new(|| Mutex::new(ConstTable::default()));
+
+fn lock_const_table() -> MutexGuard<'static, ConstTable> {
+    let mut table = CONST_TABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // A new program run in the same process must not see objects of the freed
+    // heap.
+    let generation = crate::heap::generation();
+    if table.generation != generation {
+        table.floats.clear();
+        table.strs.clear();
+        table.generation = generation;
+    }
+    table
+}
+
+/// The interned `float` for the literal `f` (compared by bit pattern, so
+/// `0.0` and `-0.0` stay distinct).
+pub(crate) fn const_float(f: f64) -> i64 {
+    let bits = f.to_bits();
+    if let Some(&interned) = lock_const_table().floats.get(&bits) {
+        return interned;
+    }
+    // Allocate outside the table lock: the allocation may collect, and the
+    // collector never takes this lock, but a user thread must not block here.
+    let fresh = float_new(f);
+    crate::heap::add_global_root(fresh);
+    *lock_const_table().floats.entry(bits).or_insert(fresh)
+}
+
+/// The interned `str` for the UTF-8 literal at `ptr..ptr+len`.
+pub(crate) fn const_str_from_ptr(ptr: *const u8, len: usize) -> i64 {
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
+        return str_from_ptr(ptr, len);
+    }
+    // SAFETY: the ABI contract requires `ptr..ptr+len` to be readable.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    if let Some(&interned) = lock_const_table().strs.get(bytes) {
+        return interned;
+    }
+    let fresh = str_from_bytes(bytes);
+    crate::heap::add_global_root(fresh);
+    *lock_const_table()
+        .strs
+        .entry(Box::from(bytes))
+        .or_insert(fresh)
+}
+
+/// Forgets every interned literal (the global roots that kept them alive are
+/// dropped by the same runtime reset).
+pub(crate) fn clear_const_cache() {
+    let mut table = CONST_TABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    table.floats.clear();
+    table.strs.clear();
+}
+
 /// Builds a Python `int` from an arbitrary-precision value: a tagged
 /// immediate when it fits the 61-bit tag range, otherwise a `BigInt` heap
 /// object. Callers that already hold an `i64` use

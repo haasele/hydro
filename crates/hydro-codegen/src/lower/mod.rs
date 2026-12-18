@@ -195,6 +195,10 @@ struct Runtime {
     bytes_new: FuncId,
     bytes_build: FuncId,
     float_new: FuncId,
+    /// Interned float literal (`hydro_const_float`).
+    const_float: FuncId,
+    /// Interned string literal (`hydro_const_str`).
+    const_str: FuncId,
     complex_new: FuncId,
     binop: FuncId,
     /// `str == str` / `str != str` for operands statically typed `str`: native
@@ -431,6 +435,8 @@ impl Runtime {
             // `argc` is `uint64_t` in the ABI: pointer-width.
             bytes_build: declare_runtime(module, "hydro_bytes_build", &[ptr, ptr], Some(i64t))?,
             float_new: declare_runtime(module, "hydro_float_new", &[types::F64], Some(i64t))?,
+            const_float: declare_runtime(module, "hydro_const_float", &[types::F64], Some(i64t))?,
+            const_str: declare_runtime(module, "hydro_const_str", &[ptr, ptr], Some(i64t))?,
             // Complex literals: one tagged `complex` instance with its real
             // and imaginary parts (both binary64).
             complex_new: declare_runtime(
@@ -1750,7 +1756,7 @@ fn wrapper_const<M: Module>(
         Const::Ellipsis => builder.ins().iconst(types::I64, ELLIPSIS_TAG),
         Const::Float(value) => {
             let float = builder.ins().f64const(*value);
-            call_val_extern(module, builder, runtime.float_new, &[float])
+            call_val_extern(module, builder, runtime.const_float, &[float])
         }
         Const::Complex { real, imag } => {
             let real = builder.ins().f64const(*real);
@@ -1762,7 +1768,7 @@ fn wrapper_const<M: Module>(
             let ptr = builder.ins().stack_addr(ptr_ty, slot, 0);
             let len_value = builder.ins().iconst(types::I64, len as i64);
             let len = as_pointer_width(builder, ptr_ty, len_value);
-            call_val_extern(module, builder, runtime.str_new, &[ptr, len])
+            call_val_extern(module, builder, runtime.const_str, &[ptr, len])
         }
         // A literal default is a valid decimal string, so the runtime parse
         // cannot raise here; it returns a tagged int or a heap `BigInt`
@@ -4690,7 +4696,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let (slot, len) = make_bytes_slot(&mut self.builder, text.as_bytes())?;
         let ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
         let len_value = self.builder.ins().iconst(self.ptr_ty, len as i64);
-        let id = self.runtime.str_new;
+        let id = self.runtime.const_str;
         let value = self.call_rt(id, &[ptr, len_value])?;
         self.str_consts.insert(text.to_string(), value);
         Ok(value)
@@ -10166,7 +10172,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             Const::Ellipsis => Ok(self.tagged_int(ELLIPSIS_TAG)),
             Const::Float(value) => {
                 let float = self.builder.ins().f64const(*value);
-                let id = self.runtime.float_new;
+                let id = self.runtime.const_float;
                 self.call_rt(id, &[float])
             }
             Const::Complex { real, imag } => {
@@ -15368,7 +15374,7 @@ mod tests {
             "assert must test the condition dynamically"
         );
         assert!(
-            runtime_call_sites(&object, "hydro_str_new") > 0,
+            runtime_call_sites(&object, "hydro_const_str") > 0,
             "the message must be materialised"
         );
     }

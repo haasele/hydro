@@ -154,6 +154,20 @@ pub extern "C" fn hydro_float_new(f: f64) -> i64 {
     value::float_new(f)
 }
 
+/// Float literal: the interned `float` object for `f`, shared by every
+/// evaluation of the literal and kept alive for the whole run.
+#[no_mangle]
+pub extern "C" fn hydro_const_float(f: f64) -> i64 {
+    value::const_float(f)
+}
+
+/// String literal: the interned `str` object for the UTF-8 text, shared by
+/// every evaluation of the literal and kept alive for the whole run.
+#[no_mangle]
+pub extern "C" fn hydro_const_str(ptr: *const c_uchar, len: usize) -> i64 {
+    value::const_str_from_ptr(ptr, len)
+}
+
 /// Complex literal constructor: one native `complex` instance carrying `real`
 /// and `imag` (both binary64, signs preserved).
 #[no_mangle]

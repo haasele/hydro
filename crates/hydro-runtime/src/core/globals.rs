@@ -351,6 +351,7 @@ pub(crate) fn reset() {
     // Only after the map is empty: no collection can find a value whose root
     // was already dropped.
     heap::clear_global_roots();
+    crate::value::clear_const_cache();
     // The cached one-character strings were process-wide roots that are now
     // gone; drop the static slots so they are re-created for the next run.
     crate::value::clear_char_cache();
