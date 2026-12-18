@@ -11466,8 +11466,15 @@ fn alloc(kind: u32, data: ObjData) -> i64 {
     crate::heap::allocate(kind, data)
 }
 
+/// Allocates an object whose payload type is `T` without building the
+/// 472-byte [`ObjData`] enum; `T` must be the payload type of `kind`.
+#[inline]
+fn alloc_typed<T>(kind: u32, value: T) -> i64 {
+    crate::heap::allocate_typed(kind, value)
+}
+
 pub(crate) fn str_alloc(s: String) -> i64 {
-    alloc(KIND_STR, ObjData::Str(StrData::new(s)))
+    alloc_typed(KIND_STR, StrData::new(s))
 }
 
 /// Allocates a PEP 750 `Template` value. Both vectors hold tagged values:
@@ -11582,7 +11589,7 @@ pub(crate) fn str_from_ptr(ptr: *const u8, len: usize) -> i64 {
 }
 
 pub(crate) fn float_new(f: f64) -> i64 {
-    alloc(KIND_FLOAT, ObjData::Float(f))
+    alloc_typed(KIND_FLOAT, f)
 }
 
 /// Builds a Python `int` from an arbitrary-precision value: a tagged
@@ -11628,7 +11635,7 @@ fn invalid_int_literal(text: &str) -> i64 {
 
 /// Allocates a `bytes` object from an owned buffer.
 pub(crate) fn bytes_new(bytes: Vec<u8>) -> i64 {
-    alloc(KIND_BYTES, ObjData::Bytes(bytes))
+    alloc_typed(KIND_BYTES, bytes)
 }
 
 /// Allocates a `bytearray` from an owned buffer.
@@ -14418,12 +14425,12 @@ pub(crate) fn extension_module_value(name: String, path: String) -> i64 {
 
 /// Allocates an instance of `class` with an empty attribute table.
 pub(crate) fn instance_new(class: i64) -> i64 {
-    alloc(
+    alloc_typed(
         KIND_INSTANCE,
-        ObjData::Instance(InstanceState {
+        InstanceState {
             class,
             attrs: Attributes::new(),
-        }),
+        },
     )
 }
 
@@ -14508,7 +14515,7 @@ pub(crate) fn bytes_from_ptr(ptr: *const u8, len: usize) -> i64 {
 
 pub(crate) fn list_new(items: Vec<i64>) -> i64 {
     let roots = crate::gc::heap::root_values(&items);
-    let result = alloc(KIND_LIST, ObjData::List(items));
+    let result = alloc_typed(KIND_LIST, items);
     crate::gc::heap::release_roots(roots);
     result
 }
@@ -14528,19 +14535,19 @@ pub(crate) fn dict_new(pairs: Vec<(i64, i64)>) -> i64 {
 /// Allocates a dict from an already indexed payload (the constructor path,
 /// which deduplicates while building the index).
 pub(crate) fn dict_new_data(data: DictData) -> i64 {
-    alloc(KIND_DICT, ObjData::Dict(data))
+    alloc_typed(KIND_DICT, data)
 }
 
 pub(crate) fn tuple_new(items: Vec<i64>) -> i64 {
     let roots = crate::gc::heap::root_values(&items);
-    let result = alloc(KIND_TUPLE, ObjData::Tuple(items));
+    let result = alloc_typed(KIND_TUPLE, items);
     crate::gc::heap::release_roots(roots);
     result
 }
 
 pub(crate) fn set_new(items: Vec<i64>) -> i64 {
     let roots = crate::gc::heap::root_values(&items);
-    let result = alloc(KIND_SET, ObjData::Set(SetData::new(items)));
+    let result = alloc_typed(KIND_SET, SetData::new(items));
     crate::gc::heap::release_roots(roots);
     result
 }
@@ -14635,7 +14642,7 @@ pub(crate) fn iter_callable_new(callable: i64, sentinel: i64) -> i64 {
 /// function captures and mutates; the closure captures the cell value itself,
 /// so every reader observes the current binding.
 pub(crate) fn cell_new(value: i64) -> i64 {
-    alloc(KIND_CELL, ObjData::Cell(value))
+    alloc_typed(KIND_CELL, value)
 }
 
 /// Whether `v` is a module's unbound-local sentinel object.
@@ -16857,7 +16864,7 @@ fn fiber_alloc(
 }
 
 pub(crate) fn exception_new(data: ExcData) -> i64 {
-    alloc(KIND_EXCEPTION, ObjData::Exception(data))
+    alloc_typed(KIND_EXCEPTION, data)
 }
 
 /// Allocates a `_thread` lock object (`locked() == False`).

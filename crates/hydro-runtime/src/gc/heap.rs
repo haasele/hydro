@@ -3552,6 +3552,22 @@ fn strict_scans() -> bool {
 /// rescan re-queues every grey object a race could have left unqueued. So the
 /// hottest lock never waits on the worklist lock.
 pub(crate) fn allocate(kind: u32, data: ObjData) -> i64 {
+    allocate_via(move |pool| pool.allocate(kind, data))
+}
+
+/// Allocates an object of `kind` whose payload type is `T`, moving only the
+/// payload instead of the whole [`ObjData`] enum (472 bytes): a `float` is 8
+/// bytes of payload, and the three by-value hand-offs of the enum used to
+/// dominate its cost.
+#[inline]
+pub(crate) fn allocate_typed<T>(kind: u32, value: T) -> i64 {
+    allocate_via(move |pool| pool.allocate_typed(kind, value))
+}
+
+/// Shared body of [`allocate`] and [`allocate_typed`]; `make` creates the
+/// object in the pool once the heap is locked (or borrowed).
+#[inline(always)]
+fn allocate_via<F: FnOnce(&mut alloc::ObjectPool) -> *mut HydroObj>(make: F) -> i64 {
     if shared() {
         safepoint();
         let mut heap = lock_global();
@@ -3569,7 +3585,7 @@ pub(crate) fn allocate(kind: u32, data: ObjData) -> i64 {
             safepoint();
             heap = lock_global();
         }
-        let (tagged, pending) = register_box_locked(&mut heap, kind, data);
+        let (tagged, pending) = register_box_locked_via(&mut heap, make);
         drop(heap);
         if let Some(addr) = pending {
             push_work(addr);
@@ -3583,7 +3599,10 @@ pub(crate) fn allocate(kind: u32, data: ObjData) -> i64 {
     } else {
         HEAP.with(|cell| {
             let mut heap = cell.borrow_mut();
-            let tagged = register_box(&mut heap, kind, data);
+            let (tagged, pending) = register_box_locked_via(&mut heap, make);
+            if let Some(addr) = pending {
+                push_work(addr);
+            }
             // Earlier allocations stay rooted for the collection below.
             if heap.collection_due() {
                 IN_ALLOC_COLLECT.with(|flag| flag.set(true));
@@ -3635,7 +3654,16 @@ fn register_box(heap: &mut HeapState, kind: u32, data: ObjData) -> i64 {
 /// A caller that drops the guard without queueing `Some` address leaves the
 /// object grey but unqueued; the final rescan re-queues exactly that case.
 fn register_box_locked(heap: &mut HeapState, kind: u32, data: ObjData) -> (i64, Option<usize>) {
-    let raw = heap.pool.allocate(kind, data);
+    register_box_locked_via(heap, move |pool| pool.allocate(kind, data))
+}
+
+/// [`register_box_locked`] with the pool insertion supplied by the caller.
+#[inline(always)]
+fn register_box_locked_via<F: FnOnce(&mut alloc::ObjectPool) -> *mut HydroObj>(
+    heap: &mut HeapState,
+    make: F,
+) -> (i64, Option<usize>) {
+    let raw = make(&mut heap.pool);
     let addr = raw as usize;
     debug_assert_eq!(
         addr & TAG_MASK as usize,

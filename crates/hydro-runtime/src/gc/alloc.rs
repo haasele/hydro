@@ -411,15 +411,48 @@ impl ObjectPool {
     /// panics or returns a null pointer on valid input.
     pub(crate) fn allocate(&mut self, kind: u32, data: ObjData) -> *mut HydroObj {
         let layout = payload_layout(kind);
+        // SAFETY: `write_payload` initialises exactly the payload type of
+        // `kind` in the block sized for `layout`.
+        self.allocate_with(kind, layout, |payload| unsafe {
+            write_payload(kind, data, payload)
+        })
+    }
+
+    /// Like [`ObjectPool::allocate`], but moves only the payload `value`
+    /// instead of the whole (several hundred byte) [`ObjData`] enum.
+    ///
+    /// `T` must be the payload type of `kind` (`for_each_payload_type`); the
+    /// debug build checks that its layout matches.
+    #[inline]
+    pub(crate) fn allocate_typed<T>(&mut self, kind: u32, value: T) -> *mut HydroObj {
+        debug_assert_eq!(
+            Layout::new::<T>(),
+            payload_layout(kind),
+            "typed allocation does not match the payload type of kind {kind}"
+        );
+        // SAFETY: the block holds `Layout::new::<T>()` bytes at the payload
+        // alignment; `ptr::write` initialises it without reading.
+        self.allocate_with(kind, Layout::new::<T>(), |payload| unsafe {
+            ptr::write(payload as *mut T, value)
+        })
+    }
+
+    #[inline(always)]
+    fn allocate_with(
+        &mut self,
+        kind: u32,
+        layout: Layout,
+        write: impl FnOnce(*mut u8),
+    ) -> *mut HydroObj {
         let (payload, class) = self.take_block(layout);
         debug_assert!(
             (payload as usize).is_multiple_of(layout.align().max(MIN_ALIGN)),
             "payload block does not satisfy the payload alignment"
         );
-        // SAFETY: `payload` is uninitialised storage for exactly the payload
-        // type selected by `kind`; the block is large enough because the
-        // class covers `payload_layout(kind)`.
-        unsafe { write_payload(kind, data, payload) };
+        // `payload` is uninitialised storage for exactly the payload type
+        // selected by `kind`; the block is large enough because the class
+        // covers `payload_layout(kind)`.
+        write(payload);
 
         let header = self.headers.take() as *mut HydroObj;
         debug_assert_eq!(
