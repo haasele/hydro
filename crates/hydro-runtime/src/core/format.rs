@@ -671,7 +671,7 @@ fn take_pending_error(before: i64) -> Option<FormatError> {
     let error = match value::exception_data(after) {
         Some(data) => FormatError {
             tag: data.tag,
-            message: data.msg.clone(),
+            message: crate::exc::exception_message(data),
         },
         None => FormatError::value_error("invalid format operation"),
     };

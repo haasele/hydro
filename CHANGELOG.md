@@ -6,6 +6,58 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (P27 cheap raise/catch)
+
+### Performance
+- Exception raises now keep tracebacks as compact `(Arc<FrameData>, line)` or
+  synthetic-site records: no traceback object, no per-entry frame object and no
+  attribute-table writes on the common raise/catch path. `traceback` objects,
+  frame objects, `tb_next` chains and `__traceback__` attributes materialise
+  lazily only when observed, while preserving traceback text, line numbers,
+  chaining, `ExceptionGroup`/`except*`, generator `throw()`, `warnings`,
+  `__del__` and pickling.
+- Built-in exception constructors keep a single-string or no-argument payload
+  lazy: `args`, `str()`/`msg` and `arg_reprs` are rendered on observation,
+  avoiding `String` and `repr()` allocations on `raise ValueError("x")`.
+  `ExcData` was compacted (thin `Arc<String>` shared locations, inline
+  one-argument storage, boxed rare argument/keyword/repr lists) so every
+  raise allocates one smaller object.
+- GC exception mirrors are skipped entirely in local-heap mode and written
+  once per pending/handler transition only in shared mode; `pending()` derives
+  from the single pending-value cell (no second flag write on raise/clear), and
+  trace/exception hooks and class-tag lookup take inlined no-hook fast paths.
+- `benchmarks/hydro/exc_raise.py` release AOT results on `taskset -c 2`
+  (ns/op; before from the pre-change baseline, after from the final build):
+
+  | Case | Before AOT | After AOT | Before JIT | After JIT |
+  |---|---:|---:|---:|---:|
+  | `raise_catch` (1M) | 3098 | **285** | 2948 | 340 |
+  | `raise_class` | 2202 | 138 | 2253 | 153 |
+  | `raise_reraise` | 4503 | 344 | 3648 | 420 |
+  | `nested_finally` | 5982 | 310 | 5172 | 370 |
+  | `except_tuple` | 4723 | 344 | 3253 | 396 |
+  | `except_as_unused` | 4601 | 273 | 3160 | 318 |
+  | `except_as_used` | 6029 | 481 | 5711 | 553 |
+  | `raise_deep1` | 8211 | 672 | 8308 | 717 |
+  | `raise_deep3` | 9928 | 1107 | 15721 | 1152 |
+  | `stop_iteration` | 1245 | 308 | 3662 | 323 |
+  | `key_error` | 2112 | 309 | 4202 | 356 |
+  | `no_exception` | 9 | 4 | 22 | 5 |
+
+  CPython 3.14.9 reference for `raise_catch`: 245 ns/op. The acceptance
+  program (`raise_catch`, release AOT build) is 285 ns/op, under the 300 ns/op
+  bound (five-repeat median 288 ns/op).
+- Added `tests/modules/exc_fast.py` covering basic raise/class raise, bare and
+  explicit re-raise, nested `finally`, tuple matching, unused/used `except as`,
+  1- and 3-frame propagation, `StopIteration` from `next()`, `KeyError` from
+  `d[k]`, no-exception `try/except`, `sys.exc_info()`/`sys.exception()` and
+  lazy `__traceback__` identity/chains, `traceback.format_exc()`/
+  `format_exception`/`format_tb`/`extract_tb`, explicit/implicit/`from None`
+  chaining, `ExceptionGroup`/`BaseExceptionGroup` derive/split/subgroup and
+  `except*`, `with` suppression, generator `throw()`, `warnings`, exception in
+  `__del__`, pickling and `add_note()`. It matches CPython 3.14.9 byte-for-byte
+  under JIT, AOT, `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
+
 ## Unreleased (P24 lru_cache and async generators)
 
 ### Performance

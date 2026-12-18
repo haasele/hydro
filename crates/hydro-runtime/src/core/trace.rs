@@ -84,6 +84,7 @@ pub(crate) fn reset() {
     EXCEPTION_REPORTED.with(|seen| seen.borrow_mut().clear());
 }
 
+#[inline]
 fn in_hook() -> bool {
     HOOK_DEPTH.with(Cell::get) != 0
 }
@@ -121,6 +122,7 @@ impl Drop for HookGuard {
 }
 
 /// `sys.gettrace()`: the callback `settrace` installed for this thread.
+#[inline]
 pub(crate) fn gettrace() -> i64 {
     TRACE.with(Cell::get)
 }
@@ -570,6 +572,7 @@ pub(crate) fn exception_event(exception: i64) {
 /// `pending()`/call-result check would otherwise deliver the same event again
 /// for every probe. The raise site itself should still use
 /// [`exception_event`] (a bare `raise` of the same object is a new event).
+#[inline]
 pub(crate) fn exception_event_once(exception: i64) {
     if in_hook() || gettrace() == NONE || exception == NONE {
         return;

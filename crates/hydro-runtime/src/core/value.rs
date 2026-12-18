@@ -17019,6 +17019,7 @@ fn fiber_alloc(
     Some(alloc(KIND_FIBER, ObjData::Fiber(state)))
 }
 
+#[inline]
 pub(crate) fn exception_new(data: ExcData) -> i64 {
     alloc_typed(KIND_EXCEPTION, data)
 }

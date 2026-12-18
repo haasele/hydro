@@ -2677,6 +2677,12 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
         return modules::extension::ext_object_call(function, argc, argv);
     }
     if value::as_class(function).is_some() {
+        if let Some(error) = validate_class_call_args(argc, argv) {
+            return error;
+        }
+        if let Some(tag) = exc::exception_tag_of_class(function) {
+            return instantiate_exception(tag, argc, argv);
+        }
         // Mapping views are not constructible from Python:
         // `type({}.keys())()` raises TypeError in CPython.
         if let Some(name) = value::class_display_name(function) {
@@ -3826,6 +3832,29 @@ pub(crate) fn too_many_positional_message(
     message
 }
 
+/// Decodes the raw keyword name/value buffer into owned keyword pairs,
+/// validating that every name is a `str`.
+fn keyword_pairs(kwargc: usize, kw_argv: *const i64) -> Result<Vec<(String, i64)>, i64> {
+    // SAFETY: the caller validated the buffer for nonzero `kwargc`; empty
+    // keyword lists do not dereference `kw_argv` (which may be NULL).
+    let pairs: &[i64] = if kwargc == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) }
+    };
+    let mut keywords = Vec::with_capacity(kwargc);
+    for pair in pairs.as_chunks::<2>().0 {
+        let Some(keyword) = value::as_str(pair[0]) else {
+            return Err(exc::raise_with_message(
+                TYPE_ERROR,
+                "keyword name must be str",
+            ));
+        };
+        keywords.push((keyword.to_string(), pair[1]));
+    }
+    Ok(keywords)
+}
+
 /// `fn(args..., name=value...)`: runtime keyword binding for a function value.
 ///
 /// Generated functions carry their full parameter metadata and a uniform
@@ -3932,23 +3961,32 @@ pub(crate) fn call_kw(
     }
     if value::as_class(function).is_some() {
         let class = function;
+        // SAFETY: checked above; caller contract.
+        let args: &[i64] = if argc == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(argv, argc) }
+        };
+        // Cached native exception classes construct straight from their
+        // arguments; skip the metaclass and registry checks below.
+        if let Some(tag) = exc::exception_tag_of_class(class) {
+            if kwargc == 0 {
+                return instantiate_exception_kw(tag, args, &[]);
+            }
+            let keywords = match keyword_pairs(kwargc, kw_argv) {
+                Ok(keywords) => keywords,
+                Err(error) => return error,
+            };
+            return instantiate_exception_kw(tag, args, &keywords);
+        }
         if let Some(base) = value::extension_class_base(class) {
             return modules::extension::ext_object_call_kw(base, argc, argv, kwargc, kw_argv);
         }
-        let args = if argc == 0 {
-            Vec::new()
-        } else {
-            // SAFETY: checked above; caller contract.
-            unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
+        let args = args.to_vec();
+        let keywords = match keyword_pairs(kwargc, kw_argv) {
+            Ok(keywords) => keywords,
+            Err(error) => return error,
         };
-        let pairs = unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) };
-        let mut keywords = Vec::with_capacity(kwargc);
-        for pair in pairs.as_chunks::<2>().0 {
-            let Some(keyword) = value::as_str(pair[0]) else {
-                return exc::raise_with_message(TYPE_ERROR, "keyword name must be str");
-            };
-            keywords.push((keyword.to_string(), pair[1]));
-        }
         // A TypedDict is a runtime dict factory (`ConfigDict(title=None, ...)`
         // builds a dict; `typing_extensions` assigns `__call__ = dict` on
         // `_TypedDictMeta`), so it keeps its construction path ahead of the
@@ -3969,9 +4007,6 @@ pub(crate) fn call_kw(
         // path, so it leaves the fast path below in place.
         if let Some(result) = methods::metaclass_call(class, &args, &keywords) {
             return result;
-        }
-        if let Some(tag) = exc::exception_tag_of_class(class) {
-            return instantiate_exception_kw(tag, &args, &keywords);
         }
         // A user class derived from a native exception class packages its
         // keywords through the same subclass-aware exception payload as the
@@ -7096,15 +7131,30 @@ fn init_plan(class: i64) -> Option<InitPlan> {
     })
 }
 
-fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
+/// Validates the argument buffer of a class call, reporting the pending
+/// `TypeError` result when the ABI contract is broken.
+fn validate_class_call_args(argc: usize, argv: *const i64) -> Option<i64> {
     if argc > 0 && argv.is_null() {
-        return exc::raise_with_message(
+        return Some(exc::raise_with_message(
             TYPE_ERROR,
             &format!("class instantiation received {argc} argument(s) without an argument buffer"),
-        );
+        ));
     }
     if argc > isize::MAX as usize / std::mem::size_of::<i64>() {
-        return exc::raise_with_message(TYPE_ERROR, "class instantiation has too many arguments");
+        return Some(exc::raise_with_message(
+            TYPE_ERROR,
+            "class instantiation has too many arguments",
+        ));
+    }
+    None
+}
+
+fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
+    if let Some(error) = validate_class_call_args(argc, argv) {
+        return error;
+    }
+    if let Some(tag) = exc::exception_tag_of_class(class) {
+        return instantiate_exception(tag, argc, argv);
     }
     let args: &[i64] = if argc == 0 {
         &[]
@@ -7362,9 +7412,6 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
                 native_name.unwrap_or("Pattern")
             ),
         );
-    }
-    if let Some(tag) = exc::exception_tag_of_class(class) {
-        return instantiate_exception(tag, argc, argv);
     }
     // A user class derived from a native exception class instantiates as a
     // real exception payload that still remembers its Python class, so

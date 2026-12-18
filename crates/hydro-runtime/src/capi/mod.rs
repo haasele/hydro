@@ -5296,7 +5296,7 @@ fn call_hydro(
 pub(crate) fn take_hydro_error(fallback: &str) -> String {
     let pending = crate::exc::pending_value();
     let message = crate::value::exception_data(pending)
-        .map(|data| format!("{}: {}", data.name, data.msg))
+        .map(|data| format!("{}: {}", data.name, crate::exc::exception_message(data)))
         .unwrap_or_else(|| format!("RuntimeError: {fallback}"));
     crate::exc::clear();
     message

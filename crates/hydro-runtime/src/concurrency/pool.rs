@@ -698,7 +698,7 @@ fn mp_message(error: &process::MpError) -> String {
 fn take_pending_message() -> String {
     let pending = exc::pending_value();
     let message = value::exception_data(pending)
-        .map(|data| format!("{}: {}", data.name, data.msg))
+        .map(|data| format!("{}: {}", data.name, exc::exception_message(data)))
         .unwrap_or_else(|| "Pool task failed".to_string());
     exc::clear();
     message
