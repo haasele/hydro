@@ -2,6 +2,7 @@
 //! `list`, `dict`, `sum`, `enumerate`, `zip`, `ord`, `chr`, `hex`, `bin`,
 //! `oct`, `divmod`, `callable` (ARCHITECTURE §3.2).
 
+use std::cell::Cell;
 use std::io::Write as _;
 
 use hydro_ir::{stdlib, BinOp, Builtin, MethodKind, ParamKind, UnOp};
@@ -353,6 +354,16 @@ fn ascii_escape(repr: &str) -> String {
 /// value is deterministic per process but implementation-defined and not
 /// reproducible against CPython.
 pub(crate) fn hash(v: i64) -> i64 {
+    // Native complex values hash by their components, so `complex(2, 0)` lands
+    // in the same bucket as `2` and `2.0`.
+    if let Some(data) = value::as_complex(v) {
+        let (real, imag) = (data.real, data.imag);
+        return ops::int_result(container::py_hash_complex(
+            real,
+            imag,
+            container::identity_hash(v),
+        ));
+    }
     // Numbers use CPython's documented hash algorithm so equal int/float/
     // Decimal/Fraction values share a hash.
     if let Some(result) = container::py_numeric_hash(v) {
@@ -416,29 +427,32 @@ pub(crate) fn hash(v: i64) -> i64 {
             Some(owner)
                 if owner == value::native_class("str") || owner == value::native_class("bytes")
         );
-        if !inherits_builtin_scalar_hash
-            && value::class_lookup(instance.class, "__hash__").is_some()
-        {
-            let result = methods::call(
-                v,
-                b"__hash__".as_ptr(),
-                "__hash__".len(),
-                0,
-                std::ptr::null(),
-            );
-            if exc::pending() {
-                return NONE;
+        if !inherits_builtin_scalar_hash {
+            if value::class_hash_is_identity(instance.class) {
+                return ops::int_result((container::identity_hash(v) >> 4) as i64);
             }
-            if let Some(n) = value::as_integer(result) {
-                return ops::int_result(if n == -1 { -2 } else { n });
+            if value::class_lookup(instance.class, "__hash__").is_some() {
+                let result = methods::call(
+                    v,
+                    b"__hash__".as_ptr(),
+                    "__hash__".len(),
+                    0,
+                    std::ptr::null(),
+                );
+                if exc::pending() {
+                    return NONE;
+                }
+                if let Some(n) = value::as_integer(result) {
+                    return ops::int_result(if n == -1 { -2 } else { n });
+                }
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "'__hash__' method should return an integer, not {}",
+                        value::type_name_of(result)
+                    ),
+                );
             }
-            return exc::raise_with_message(
-                TYPE_ERROR,
-                &format!(
-                    "'__hash__' method should return an integer, not {}",
-                    value::type_name_of(result)
-                ),
-            );
         }
     }
     // CPython's `hash(str)`/`hash(bytes)` is SipHash-1-3 with the fixed
@@ -482,6 +496,14 @@ pub(crate) fn hash(v: i64) -> i64 {
             acc as i64
         };
         return ops::int_result(result);
+    }
+    // Exception instances inherit `object.__hash__` by default: match the
+    // environment's shifted identity hash directly (the key_hash fallback
+    // below is already shifted, so do not shift it a second time).
+    if let Some(exception) = value::as_exc_instance(v) {
+        if value::class_hash_is_identity(exception.class) {
+            return ops::int_result((container::identity_hash(v) >> 4) as i64);
+        }
     }
     // Everything else keeps the runtime's deterministic key hash, which is
     // consistent with dict/set membership; drop the low 4 bits so it fits the
@@ -1240,6 +1262,10 @@ pub(crate) fn to_float(v: i64) -> i64 {
 
 /// `abs(v)`.
 pub(crate) fn abs(v: i64) -> i64 {
+    if let Some(data) = value::as_complex(v) {
+        let (real, imag) = (data.real, data.imag);
+        return complex_modulus(real, imag);
+    }
     if let Some(n) = value::as_integer(v) {
         return match n.checked_abs() {
             Some(a) => ops::int_result(a),
@@ -2741,25 +2767,25 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
         // `classmethod(types.GenericAlias)` hooks (`_collections_abc`, Cython
         // types) build a parameterized alias instead of a blank instance.
         if crate::modules::typing::is_generic_alias_class(function) {
-            let args = if argc == 0 {
-                Vec::new()
+            // SAFETY: caller contract; NULL with argc > 0 is rejected by
+            // every other branch that reads the buffer.
+            let args: &[i64] = if argc == 0 {
+                &[]
             } else {
-                // SAFETY: caller contract; NULL with argc > 0 is rejected by
-                // every other branch that reads the buffer.
-                unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
+                unsafe { std::slice::from_raw_parts(argv, argc) }
             };
-            return crate::modules::typing::generic_alias_call(&args, &[]);
+            return crate::modules::typing::generic_alias_call(args, &[]);
         }
         // The functional `typing.NamedTuple(typename, fields)` builds a tuple
         // record class; it is a special-form class value, not a normal type.
         if crate::modules::typing::is_namedtuple_class(function) {
-            let args = if argc == 0 {
-                Vec::new()
+            // SAFETY: caller contract; non-NULL buffer for argc > 0.
+            let args: &[i64] = if argc == 0 {
+                &[]
             } else {
-                // SAFETY: caller contract; non-NULL buffer for argc > 0.
-                unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
+                unsafe { std::slice::from_raw_parts(argv, argc) }
             };
-            return crate::modules::typing::namedtuple_functional(&args, &[]);
+            return crate::modules::typing::namedtuple_functional(args, &[]);
         }
         return instantiate(function, argc, argv);
     }
@@ -3051,16 +3077,19 @@ fn call_function_value(
             // (ARCHITECTURE §3/§5); the callee only reads the buffer up to the checked arity.
             let entry: unsafe extern "C" fn(*const i64) -> i64 =
                 unsafe { std::mem::transmute(*entry) };
-            // SAFETY: the generated wrapper is called in-process with its emitted
-            // calling convention; the copied buffer is rooted while the callee may allocate.
-            let roots = if buffer.is_empty() {
+            // The copied buffer stays alive for the duration of the call; mark
+            // its own allocation as a precise root range instead of copying the
+            // values into the scoped-root vector.
+            let scope = if buffer.is_empty() {
                 None
             } else {
-                Some(crate::heap::root_values(&buffer))
+                Some(crate::gc::roots::scope_push(buffer.as_ptr(), buffer.len()))
             };
+            // SAFETY: the generated wrapper is called in-process with its emitted
+            // calling convention; the copied buffer is rooted while the callee may allocate.
             let result = unsafe { entry(argv) };
-            if let Some(roots) = roots {
-                crate::heap::release_roots(roots);
+            if let Some(scope) = scope {
+                crate::gc::roots::scope_pop(scope);
             }
             result
         }
@@ -3213,7 +3242,14 @@ fn call_function_value(
             // `argv..argv+argc` readable.
             call_args
                 .extend_from_slice(unsafe { std::slice::from_raw_parts(argv.add(1), argc - 1) });
-            let roots = crate::heap::root_values(&call_args);
+            let scope = if call_args.is_empty() {
+                None
+            } else {
+                Some(crate::gc::roots::scope_push(
+                    call_args.as_ptr(),
+                    call_args.len(),
+                ))
+            };
             let result = methods::call(
                 unsafe { *argv },
                 name.as_ptr(),
@@ -3221,7 +3257,9 @@ fn call_function_value(
                 call_args.len(),
                 call_args.as_ptr(),
             );
-            crate::heap::release_roots(roots);
+            if let Some(scope) = scope {
+                crate::gc::roots::scope_pop(scope);
+            }
             result
         }
         FunctionBody::Partial {
@@ -3242,15 +3280,24 @@ fn call_function_value(
                 let supplied = unsafe { std::slice::from_raw_parts(argv, argc) };
                 call_args.extend_from_slice(supplied);
             }
-            let roots = crate::heap::root_values(&call_args);
+            let scope = if call_args.is_empty() {
+                None
+            } else {
+                Some(crate::gc::roots::scope_push(
+                    call_args.as_ptr(),
+                    call_args.len(),
+                ))
+            };
             let result = if keywords.is_empty() {
                 call(*inner, call_args.len(), call_args.as_ptr())
             } else {
                 // The bound keyword values move into the target's positional
                 // slots in parameter order.
-                call_with_keywords(*inner, call_args, keywords)
+                call_with_keywords(*inner, &call_args, keywords)
             };
-            crate::heap::release_roots(roots);
+            if let Some(scope) = scope {
+                crate::gc::roots::scope_pop(scope);
+            }
             result
         }
         FunctionBody::Identity => {
@@ -3464,7 +3511,7 @@ fn call_binder_name(function: i64) -> String {
 /// positional argument. A callable without parameter names (native function,
 /// builtin, getter or a dynamic signature) raises `TypeError` instead of
 /// dropping the keywords.
-fn call_with_keywords(target: i64, args: Vec<i64>, keywords: &[(String, i64)]) -> i64 {
+fn call_with_keywords(target: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
     if let Some(func) = value::as_function(target) {
         if let FunctionBody::BoundMethod {
             receiver, method, ..
@@ -3630,9 +3677,15 @@ pub(crate) fn call_star(function: i64, argc: usize, argv: *const i64, star: i64)
         }
     }
     args.extend_from_slice(&items);
-    let roots = crate::heap::root_values(&args);
+    let scope = if args.is_empty() {
+        None
+    } else {
+        Some(crate::gc::roots::scope_push(args.as_ptr(), args.len()))
+    };
     let result = call(function, args.len(), args.as_ptr());
-    crate::heap::release_roots(roots);
+    if let Some(scope) = scope {
+        crate::gc::roots::scope_pop(scope);
+    }
     result
 }
 
@@ -3730,10 +3783,18 @@ pub(crate) fn call_star_kw(
     }
     // Publish every flattened positional and keyword value as a root: the
     // vectors are native memory the collector cannot scan, and the keyword
-    // name allocations below can collect.
-    let mut roots_source: Vec<i64> = args.clone();
-    roots_source.extend(keywords.iter().map(|(_, item)| *item));
-    let roots = crate::heap::root_values(&roots_source);
+    // name allocations below can collect. The positional vector keeps its own
+    // allocation alive for the call, so register it as a root range instead of
+    // copying its values into the scoped-root vector.
+    let args_scope = if args.is_empty() {
+        None
+    } else {
+        Some(crate::gc::roots::scope_push(args.as_ptr(), args.len()))
+    };
+    let roots = crate::heap::root_values(&[]);
+    for (_, item) in &keywords {
+        crate::heap::push_scoped_root(*item);
+    }
     let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
     for (keyword, item) in &keywords {
         let name_value = value::str_alloc(keyword.clone());
@@ -3741,7 +3802,7 @@ pub(crate) fn call_star_kw(
         // memory the collector cannot scan, and the next name allocation may
         // collect this one before the dispatcher sees the pair. The single
         // release below covers these roots because they start after `roots`.
-        crate::heap::root_values(std::slice::from_ref(&name_value));
+        crate::heap::push_scoped_root(name_value);
         pairs.push(name_value);
         pairs.push(*item);
     }
@@ -3753,6 +3814,9 @@ pub(crate) fn call_star_kw(
         pairs.as_ptr(),
     );
     crate::heap::release_roots(roots);
+    if let Some(args_scope) = args_scope {
+        crate::gc::roots::scope_pop(args_scope);
+    }
     result
 }
 
@@ -3898,7 +3962,7 @@ pub(crate) fn call_kw(
                 matches!(param.kind, ParamKind::Positional | ParamKind::PosOnly)
                     || is_capture(param)
             })
-            && signature.iter().filter(|param| !is_capture(param)).count() == argc
+            && signature.iter().filter(|param| !is_capture(param)).count() >= argc
         {
             if let Some(func) = value::as_function(function) {
                 if matches!(&func.body, FunctionBody::Wrapper { .. })
@@ -3926,9 +3990,21 @@ pub(crate) fn call_kw(
                                     break;
                                 }
                             }
-                        } else {
+                        } else if next < args.len() {
                             slots[index] = args[next];
                             next += 1;
+                        } else {
+                            // Omitted trailing positional parameter: bind its
+                            // literal default directly, or fall through to the
+                            // shared binder for the precise missing-argument
+                            // error.
+                            match param.default {
+                                Some(default) => slots[index] = default,
+                                None => {
+                                    complete = false;
+                                    break;
+                                }
+                            }
                         }
                     }
                     if complete {
@@ -3982,22 +4058,70 @@ pub(crate) fn call_kw(
         if let Some(base) = value::extension_class_base(class) {
             return modules::extension::ext_object_call_kw(base, argc, argv, kwargc, kw_argv);
         }
-        let args = args.to_vec();
         let keywords = match keyword_pairs(kwargc, kw_argv) {
             Ok(keywords) => keywords,
             Err(error) => return error,
         };
+        // `complex` is the canonical cached native scalar class B. Keyword
+        // construction must build the `KIND_COMPLEX` payload instead of a
+        // blank `KIND_INSTANCE` with no scalar payload (whose repr recurses).
+        // A subclass inheriting `complex.__new__` shares the same payload and
+        // then runs its own `__init__` when it defines one.
+        if complex_class() == class {
+            return complex_new_keyword(argc, argv, kwargc, kw_argv);
+        }
+        if let Some(("complex", native)) = value::native_scalar_base(class) {
+            if class != native && value::class_lookup_owner(class, "__new__") == Some(native) {
+                let payload = complex_new_keyword(argc, argv, kwargc, kw_argv);
+                if exc::pending() {
+                    return NONE;
+                }
+                let roots = crate::heap::root_values(std::slice::from_ref(&payload));
+                let instance = value::instance_new(class);
+                crate::heap::push_scoped_root(instance);
+                value::instance_set_scalar_payload(instance, payload);
+                let mut roots_source = Vec::with_capacity(1 + args.len() + keywords.len());
+                roots_source.push(instance);
+                roots_source.extend_from_slice(args);
+                roots_source.extend(keywords.iter().map(|(_, item)| *item));
+                crate::heap::root_values(&roots_source);
+                let init_slot = constructor_slot(class, "__init__", instance);
+                if exc::pending() {
+                    crate::heap::release_roots(roots);
+                    return NONE;
+                }
+                if let Some((kind, init)) = init_slot {
+                    let owner = value::class_lookup_owner(class, "__init__");
+                    if !value::is_object_init(init)
+                        && !owner.is_some_and(value::is_cached_type_class)
+                        && !value::function_signature(init).is_empty()
+                        && value::function_full_entry(init) != 0
+                    {
+                        let _defining_guard = owner.map(methods::DefiningClassGuard::enter);
+                        let _ = methods::call_user_method(
+                            instance, class, kind, init, "__init__", args, &keywords,
+                        );
+                        if exc::pending() {
+                            crate::heap::release_roots(roots);
+                            return NONE;
+                        }
+                    }
+                }
+                crate::heap::release_roots(roots);
+                return instance;
+            }
+        }
         // A TypedDict is a runtime dict factory (`ConfigDict(title=None, ...)`
         // builds a dict; `typing_extensions` assigns `__call__ = dict` on
         // `_TypedDictMeta`), so it keeps its construction path ahead of the
         // metaclass hook.
         if crate::modules::typing::is_typeddict_class(class) {
-            return typed_dict_construct(&args, &keywords);
+            return typed_dict_construct(args, &keywords);
         }
         // Functional `typing.NamedTuple(...)`; the keyword map is the
         // deprecated `name=type` field form.
         if crate::modules::typing::is_namedtuple_placeholder_class(class) {
-            return crate::modules::typing::named_tuple_construct(&args, &keywords);
+            return crate::modules::typing::named_tuple_construct(args, &keywords);
         }
         // CPython's call protocol dispatches `Class(...)` through
         // `type(Class).__call__` before any construction machinery, so a
@@ -4005,7 +4129,7 @@ pub(crate) fn call_kw(
         // functional API is `Enum('Name', 'A B', module=...)`) intercepts the
         // call. The native `type.__call__` slot is the default constructor
         // path, so it leaves the fast path below in place.
-        if let Some(result) = methods::metaclass_call(class, &args, &keywords) {
+        if let Some(result) = methods::metaclass_call(class, args, &keywords) {
             return result;
         }
         // A user class derived from a native exception class packages its
@@ -4018,10 +4142,10 @@ pub(crate) fn call_kw(
             // subclass whose `__new__` accepts keyword-only extras builds
             // itself here instead of inheriting the built-in exception
             // constructor's "takes no keyword arguments" contract.
-            if let Some(result) = call_user_new(class, &args, &keywords) {
+            if let Some(result) = call_user_new(class, args, &keywords) {
                 return result;
             }
-            let payload = exc::exception_value_from_call(tag, &args, &[]);
+            let payload = exc::exception_value_from_call(tag, args, &[]);
             if exc::pending() {
                 return NONE;
             }
@@ -4031,7 +4155,7 @@ pub(crate) fn call_kw(
             let instance = value::exc_instance_new(class, data);
             let mut roots_source = Vec::with_capacity(1 + args.len() + keywords.len());
             roots_source.push(instance);
-            roots_source.extend_from_slice(&args);
+            roots_source.extend_from_slice(args);
             roots_source.extend(keywords.iter().map(|(_, item)| *item));
             let roots = crate::heap::root_values(&roots_source);
             let result = match value::class_member(class, "__init__") {
@@ -4040,7 +4164,7 @@ pub(crate) fn call_kw(
                         && value::function_full_entry(init) != 0 =>
                 {
                     let _ = methods::call_user_method(
-                        instance, class, kind, init, "__init__", &args, &keywords,
+                        instance, class, kind, init, "__init__", args, &keywords,
                     );
                     if exc::pending() {
                         NONE
@@ -4070,13 +4194,13 @@ pub(crate) fn call_kw(
         // `classmethod(types.GenericAlias)` hooks (`_collections_abc`, Cython
         // types) build a parameterized alias instead of a blank instance.
         if crate::modules::typing::is_generic_alias_class(class) {
-            return crate::modules::typing::generic_alias_call(&args, &keywords);
+            return crate::modules::typing::generic_alias_call(args, &keywords);
         }
         // The functional `typing.NamedTuple(typename, fields, **kwds)` builds a
         // tuple record class; it is a special-form class value, not a normal
         // type, so it never reaches the instance constructor below.
         if crate::modules::typing::is_namedtuple_class(class) {
-            return crate::modules::typing::namedtuple_functional(&args, &keywords);
+            return crate::modules::typing::namedtuple_functional(args, &keywords);
         }
         // `functools.partial` is a real class value (its type checks and PEP
         // 604 union membership need one), so calling the value must still
@@ -4097,8 +4221,7 @@ pub(crate) fn call_kw(
             value::class_display_name(class),
             Some("date" | "time" | "datetime" | "timedelta" | "timezone" | "tzinfo")
         ) {
-            if let Some(result) = crate::modules::datetime::instantiate_kw(class, &args, &keywords)
-            {
+            if let Some(result) = crate::modules::datetime::instantiate_kw(class, args, &keywords) {
                 return result;
             }
         }
@@ -4119,7 +4242,7 @@ pub(crate) fn call_kw(
                     | "IncrementalNewlineDecoder"
             )
         ) {
-            if let Some(result) = crate::modules::io_instantiate(class, &args, &keywords) {
+            if let Some(result) = crate::modules::io_instantiate(class, args, &keywords) {
                 return result;
             }
         }
@@ -4130,11 +4253,11 @@ pub(crate) fn call_kw(
         // equivalent sibling class from the importing thread; accept any
         // native class spelled `socket` rather than one cached instance.
         if value::class_display_name(class) == Some("socket") {
-            return crate::modules::socket::call_kw("socket", "socket", &args, keywords);
+            return crate::modules::socket::call_kw("socket", "socket", args, keywords);
         }
         if value::is_semlock_class(class) {
             return crate::modules::multiprocessing::semlock::semlock_construct(
-                class, &args, &keywords,
+                class, args, &keywords,
             );
         }
         // The cached `builtins.frozendict` class builds an immutable mapping
@@ -4143,7 +4266,7 @@ pub(crate) fn call_kw(
         if value::class_display_name(class) == Some("frozendict")
             && globals::registry_get("builtins.frozendict") == Some(class)
         {
-            return crate::modules::builtins::frozendict_instantiate(&args, &keywords);
+            return crate::modules::builtins::frozendict_instantiate(args, &keywords);
         }
         // `collections.defaultdict`'s module value is a class (it carries the
         // `__repr__` that `pprint` keys its dispatch table by), so calling the
@@ -4151,13 +4274,13 @@ pub(crate) fn call_kw(
         if value::class_display_name(class) == Some("defaultdict")
             && globals::registry_get("collections.defaultdict.class") == Some(class)
         {
-            return crate::modules::collections::call_kw("defaultdict", &args, &keywords);
+            return crate::modules::collections::call_kw("defaultdict", args, &keywords);
         }
         // `codecs.CodecInfo(...)` builds the native codec-registry entry.
         if value::class_display_name(class) == Some("CodecInfo")
             && globals::registry_get("codecs.CodecInfo.class") == Some(class)
         {
-            return crate::modules::codecs_codecinfo_new(&args, &keywords);
+            return crate::modules::codecs_codecinfo_new(args, &keywords);
         }
         // The `pathlib` pure-path classes construct the same native `Path`
         // value as `pathlib.Path`; the helper validates the identity and the
@@ -4166,14 +4289,14 @@ pub(crate) fn call_kw(
             value::class_display_name(class),
             Some("PurePath" | "PosixPath" | "WindowsPath" | "PurePosixPath" | "PureWindowsPath")
         ) {
-            if let Some(result) = modules::pathlib_instantiate(class, &args, &keywords) {
+            if let Some(result) = modules::pathlib_instantiate(class, args, &keywords) {
                 return result;
             }
         }
         // `type.__call__` runs a compiled `__new__` before the default
         // allocation and `__init__` (pure-Python `_pydatetime` classes build
         // themselves there).
-        if let Some(result) = call_user_new(class, &args, &keywords) {
+        if let Some(result) = call_user_new(class, args, &keywords) {
             return result;
         }
         let instance = value::instance_new(class);
@@ -4184,7 +4307,7 @@ pub(crate) fn call_kw(
                 return NONE;
             }
             let roots = crate::heap::root_values(std::slice::from_ref(&instance));
-            let _ = call_with_keywords(init, args.clone(), &keywords);
+            let _ = call_with_keywords(init, args, &keywords);
             crate::heap::release_roots(roots);
             return if exc::pending() { NONE } else { instance };
         }
@@ -4250,13 +4373,13 @@ pub(crate) fn call_kw(
                             MethodKind::Classmethod => call_args.push(class),
                             _ => call_args.push(instance),
                         }
-                        call_args.extend_from_slice(&args);
+                        call_args.extend_from_slice(args);
                         // The instance, the positional values and the keyword
                         // values are native memory the collector does not scan;
                         // root them before the keyword-name allocations below.
                         let mut roots_source = Vec::with_capacity(1 + args.len() + keywords.len());
                         roots_source.push(instance);
-                        roots_source.extend_from_slice(&args);
+                        roots_source.extend_from_slice(args);
                         roots_source.extend(keywords.iter().map(|(_, item)| *item));
                         let roots = crate::heap::root_values(&roots_source);
                         let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
@@ -4294,8 +4417,7 @@ pub(crate) fn call_kw(
         // positional class-call path above.
         let _defining_guard =
             value::class_lookup_owner(class, "__init__").map(methods::DefiningClassGuard::enter);
-        let _ =
-            methods::call_user_method(instance, class, kind, init, "__init__", &args, &keywords);
+        let _ = methods::call_user_method(instance, class, kind, init, "__init__", args, &keywords);
         return if exc::pending() { NONE } else { instance };
     }
     // An instance with a `__call__` accepts keywords through the method
@@ -4594,7 +4716,6 @@ pub(crate) fn call_kw(
             &format!("'{}' object is not callable", value::type_name_of(function)),
         );
     };
-    let name = func.name.clone();
     // `eval`/`exec` are builtins with named parameters. Bind `source`,
     // `globals` and `locals` keywords into the positional slots their runtime
     // entry points expect; every other builtin rejects keywords (matching its
@@ -4724,11 +4845,11 @@ pub(crate) fn call_kw(
             return dict_build(source, &keywords);
         }
         if matches!(builtin, Builtin::Eval | Builtin::Exec) {
-            let args = if argc == 0 {
-                Vec::new()
+            // SAFETY: nil with argc > 0 was rejected by the caller.
+            let args: &[i64] = if argc == 0 {
+                &[]
             } else {
-                // SAFETY: nil with argc > 0 was rejected by the caller.
-                unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
+                unsafe { std::slice::from_raw_parts(argv, argc) }
             };
             // `exec` takes the keyword-only `closure` as a fourth argument;
             // `eval` keeps the three-argument limit.
@@ -4740,9 +4861,8 @@ pub(crate) fn call_kw(
                     args.len(),
                 );
             }
-            let slot_count = if *builtin == Builtin::Exec { 4 } else { 3 };
-            let mut slots: Vec<Option<i64>> = vec![None; slot_count];
-            for (index, argument) in args.into_iter().enumerate() {
+            let mut slots: [Option<i64>; 4] = [None; 4];
+            for (index, argument) in args.iter().copied().enumerate() {
                 slots[index] = Some(argument);
             }
             let pairs = if kwargc == 0 {
@@ -4787,12 +4907,11 @@ pub(crate) fn call_kw(
                 slots[index] = Some(pair[1]);
                 provided = provided.max(index + 1);
             }
-            let bound: Vec<i64> = slots
-                .into_iter()
-                .take(provided)
-                .map(|slot| slot.unwrap_or(NONE))
-                .collect();
-            return call_builtin_traced(*builtin, function, bound.len(), bound.as_ptr());
+            let mut bound = [NONE; 4];
+            for (index, slot) in slots.into_iter().take(provided).enumerate() {
+                bound[index] = slot.unwrap_or(NONE);
+            }
+            return call_builtin_traced(*builtin, function, provided, bound.as_ptr());
         }
         // `compile(source, filename, mode, flags=0, dont_inherit=False,
         // optimize=-1, *, _feature_version=-1)`: CPython accepts the first
@@ -4801,11 +4920,11 @@ pub(crate) fn call_kw(
         // 3.14). The AST/bytecode path still runs through the positional
         // `builtin_compile` below.
         if matches!(builtin, Builtin::Compile) {
-            let args = if argc == 0 {
-                Vec::new()
+            // SAFETY: nil with argc > 0 was rejected by the caller.
+            let args: &[i64] = if argc == 0 {
+                &[]
             } else {
-                // SAFETY: nil with argc > 0 was rejected by the caller.
-                unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
+                unsafe { std::slice::from_raw_parts(argv, argc) }
             };
             const COMPILE_PARAMS: [&str; 6] = [
                 "source",
@@ -4818,8 +4937,8 @@ pub(crate) fn call_kw(
             if args.len() > COMPILE_PARAMS.len() {
                 return builtin_arity_error("compile", "3 to 6", args.len());
             }
-            let mut slots: Vec<Option<i64>> = vec![None; COMPILE_PARAMS.len()];
-            for (index, argument) in args.into_iter().enumerate() {
+            let mut slots: [Option<i64>; 6] = [None; 6];
+            for (index, argument) in args.iter().copied().enumerate() {
                 slots[index] = Some(argument);
             }
             let pairs = if kwargc == 0 {
@@ -4854,12 +4973,11 @@ pub(crate) fn call_kw(
                 slots[index] = Some(pair[1]);
                 provided = provided.max(index + 1);
             }
-            let bound: Vec<i64> = slots
-                .into_iter()
-                .take(provided)
-                .map(|slot| slot.unwrap_or(NONE))
-                .collect();
-            return call_builtin_traced(*builtin, function, bound.len(), bound.as_ptr());
+            let mut bound = [NONE; 6];
+            for (index, slot) in slots.into_iter().take(provided).enumerate() {
+                bound[index] = slot.unwrap_or(NONE);
+            }
+            return call_builtin_traced(*builtin, function, provided, bound.as_ptr());
         }
         // `property(fget=None, fset=None, fdel=None, doc=None)`: all four
         // parameters are accepted by name (CPython 3.14 makes them
@@ -5301,7 +5419,9 @@ pub(crate) fn call_kw(
     let attached = value::function_signature(function);
     let assigned_kwdefaults = value::function_kwdefaults_slot(function);
     let entry = value::function_full_entry(function);
-    let display = call_binder_name(function);
+    // The display name is only observable in binding errors; build it lazily
+    // so a successful bind does not allocate.
+    let display = || call_binder_name(function);
     // Full signature metadata carries the declared parameter kinds. A value
     // without it — a closure created before metadata attachment, or a
     // registry-reconstructed/unpickled function — may still carry its
@@ -5323,7 +5443,7 @@ pub(crate) fn call_kw(
             else {
                 return exc::raise_with_message(
                     TYPE_ERROR,
-                    &format!("{display}() does not accept keyword arguments"),
+                    &format!("{}() does not accept keyword arguments", display()),
                 );
             };
             owned = recovered;
@@ -5349,18 +5469,21 @@ pub(crate) fn call_kw(
     } else {
         attached
     };
-    let args = if argc == 0 {
-        Vec::new()
+    // SAFETY: argc > 0 implies a readable caller buffer (checked at entry).
+    let args: &[i64] = if argc == 0 {
+        &[]
     } else {
-        // SAFETY: checked above; caller contract.
-        unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
+        unsafe { std::slice::from_raw_parts(argv, argc) }
     };
     let pairs = if kwargc == 0 {
         &[][..]
     } else {
         unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) }
     };
-    let mut keywords: Vec<(String, i64)> = Vec::with_capacity(kwargc);
+    // Keyword names borrow the tagged string payloads (immortal heap
+    // objects); clone only when an error message or **kwargs dict needs an
+    // owned name.
+    let mut keywords: Vec<(&'static str, i64)> = Vec::with_capacity(kwargc);
     for pair in pairs.as_chunks::<2>().0 {
         let Some(keyword) = value::as_str(pair[0]) else {
             return exc::raise_with_message(
@@ -5371,10 +5494,18 @@ pub(crate) fn call_kw(
                 ),
             );
         };
-        keywords.push((keyword.to_string(), pair[1]));
+        keywords.push((keyword, pair[1]));
     }
 
-    let mut slots: Vec<Option<i64>> = vec![None; signature.len()];
+    const STACK_SLOTS: usize = 16;
+    let mut stack_slots = [None; STACK_SLOTS];
+    let mut heap_slots: Vec<Option<i64>> = Vec::new();
+    let slots: &mut [Option<i64>] = if signature.len() <= STACK_SLOTS {
+        &mut stack_slots[..signature.len()]
+    } else {
+        heap_slots.resize(signature.len(), None);
+        heap_slots.as_mut_slice()
+    };
     let mut next_positional = 0usize;
     let mut vararg_items: Vec<i64> = Vec::new();
     for (index, param) in signature.iter().enumerate() {
@@ -5397,13 +5528,13 @@ pub(crate) fn call_kw(
     // CPython processes keyword arguments before the positional arity and
     // missing-argument checks (`initialize_locals` in Python/ceval.c).
     let has_kwargs = signature.iter().any(|param| param.kind == ParamKind::KwArg);
-    let mut extra_keywords: Vec<(String, i64)> = Vec::new();
-    let mut positional_only_keywords: Vec<String> = Vec::new();
-    let mut unexpected: Option<String> = None;
-    for (keyword, argument) in &keywords {
+    let mut extra_keywords: Vec<(&'static str, i64)> = Vec::new();
+    let mut positional_only_keywords: Vec<&'static str> = Vec::new();
+    let mut unexpected: Option<&'static str> = None;
+    for &(keyword, argument) in &keywords {
         let mut matched = false;
         for (index, param) in signature.iter().enumerate() {
-            if param.name != *keyword {
+            if param.name != keyword {
                 continue;
             }
             match param.kind {
@@ -5414,7 +5545,7 @@ pub(crate) fn call_kw(
                 // keyword.
                 ParamKind::PosOnly => {
                     if !has_kwargs {
-                        positional_only_keywords.push(keyword.clone());
+                        positional_only_keywords.push(keyword);
                     }
                     matched = !has_kwargs;
                     break;
@@ -5423,10 +5554,13 @@ pub(crate) fn call_kw(
                     if slots[index].is_some() {
                         return exc::raise_with_message(
                             TYPE_ERROR,
-                            &format!("{display}() got multiple values for argument '{keyword}'"),
+                            &format!(
+                                "{}() got multiple values for argument '{keyword}'",
+                                display()
+                            ),
                         );
                     }
-                    slots[index] = Some(*argument);
+                    slots[index] = Some(argument);
                     matched = true;
                     break;
                 }
@@ -5437,11 +5571,11 @@ pub(crate) fn call_kw(
             continue;
         }
         if has_kwargs {
-            extra_keywords.push((keyword.clone(), *argument));
+            extra_keywords.push((keyword, argument));
             continue;
         }
         if unexpected.is_none() {
-            unexpected = Some(keyword.clone());
+            unexpected = Some(keyword);
         }
     }
     // A positional-only name passed by keyword wins over an unrelated
@@ -5450,13 +5584,14 @@ pub(crate) fn call_kw(
         let conflicts: Vec<&str> = signature
             .iter()
             .filter(|param| param.kind == ParamKind::PosOnly)
-            .filter(|param| positional_only_keywords.contains(&param.name))
+            .filter(|param| positional_only_keywords.contains(&param.name.as_str()))
             .map(|param| param.name.as_str())
             .collect();
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!(
-                "{display}() got some positional-only arguments passed as keyword arguments: '{}'",
+                "{}() got some positional-only arguments passed as keyword arguments: '{}'",
+                display(),
                 conflicts.join(", ")
             ),
         );
@@ -5464,7 +5599,10 @@ pub(crate) fn call_kw(
     if let Some(keyword) = unexpected {
         return exc::raise_with_message(
             TYPE_ERROR,
-            &format!("{display}() got an unexpected keyword argument '{keyword}'"),
+            &format!(
+                "{}() got an unexpected keyword argument '{keyword}'",
+                display()
+            ),
         );
     }
 
@@ -5506,7 +5644,7 @@ pub(crate) fn call_kw(
         return exc::raise_with_message(
             TYPE_ERROR,
             &too_many_positional_message(
-                &display,
+                &display(),
                 positional_count,
                 defaults,
                 args.len(),
@@ -5522,7 +5660,8 @@ pub(crate) fn call_kw(
         .filter(|(index, _)| slots[*index].is_none())
         .map(|(_, param)| param.name.as_str())
         .collect();
-    if let Some(message) = missing_arguments_message(&display, "positional", &missing_positional) {
+    if let Some(message) = missing_arguments_message(&display(), "positional", &missing_positional)
+    {
         return exc::raise_with_message(TYPE_ERROR, &message);
     }
     let missing_keyword_only: Vec<&str> = signature
@@ -5536,7 +5675,7 @@ pub(crate) fn call_kw(
         .map(|(_, param)| param.name.as_str())
         .collect();
     if let Some(message) =
-        missing_arguments_message(&display, "keyword-only", &missing_keyword_only)
+        missing_arguments_message(&display(), "keyword-only", &missing_keyword_only)
     {
         return exc::raise_with_message(TYPE_ERROR, &message);
     }
@@ -5546,10 +5685,17 @@ pub(crate) fn call_kw(
     // kwargs dict and any defaults allocate. Root them until the callee has
     // copied its arguments into its own precise frame.
     let bind_mark = crate::heap::root_values(&[]);
-    let mut input_roots: Vec<i64> = slots.iter().flatten().copied().collect();
-    input_roots.extend_from_slice(&vararg_items);
-    input_roots.extend(extra_keywords.iter().map(|(_, item)| *item));
-    crate::heap::root_values(&input_roots);
+    for slot in slots.iter() {
+        if let Some(argument) = *slot {
+            crate::heap::push_scoped_root(argument);
+        }
+    }
+    for &argument in &vararg_items {
+        crate::heap::push_scoped_root(argument);
+    }
+    for &(_, argument) in &extra_keywords {
+        crate::heap::push_scoped_root(argument);
+    }
     let bound = (|| -> i64 {
         if let Some(index) = signature
             .iter()
@@ -5574,10 +5720,10 @@ pub(crate) fn call_kw(
             .position(|param| param.kind == ParamKind::KwArg)
         {
             let mut pairs = Vec::with_capacity(extra_keywords.len());
-            for (keyword, item) in &extra_keywords {
-                let name_value = value::str_alloc(keyword.clone());
+            for &(keyword, item) in &extra_keywords {
+                let name_value = value::str_alloc(keyword.to_string());
                 crate::heap::push_scoped_root(name_value);
-                pairs.push((name_value, *item));
+                pairs.push((name_value, item));
             }
             let kwargs_value = value::dict_new(pairs);
             crate::heap::push_scoped_root(kwargs_value);
@@ -5595,16 +5741,31 @@ pub(crate) fn call_kw(
                 None => {
                     return exc::raise_with_message(
                         TYPE_ERROR,
-                        &format!("{display}() missing required argument '{}'", param.name),
+                        &format!("{}() missing required argument '{}'", display(), param.name),
                     );
                 }
             }
         }
-        let full: Vec<i64> = slots.into_iter().map(|slot| slot.unwrap_or(NONE)).collect();
+        // Small signatures keep the bound vector on the stack; only the
+        // generator fiber constructors need an owned Vec copy.
+        let mut stack_full = [NONE; STACK_SLOTS];
+        let mut heap_full: Vec<i64> = Vec::new();
+        let full: &[i64] = if slots.len() <= STACK_SLOTS {
+            for (index, slot) in slots.iter().enumerate() {
+                stack_full[index] = slot.unwrap_or(NONE);
+            }
+            &stack_full[..slots.len()]
+        } else {
+            heap_full.resize(slots.len(), NONE);
+            for (index, slot) in slots.iter().enumerate() {
+                heap_full[index] = slot.unwrap_or(NONE);
+            }
+            heap_full.as_slice()
+        };
         if let FunctionBody::Host { token, captures } = &func.body {
             // The shared binder produced one value per user-visible parameter;
             // the interpreter copies captures and these slots into its frame.
-            return crate::host::call_slots(*token, captures, &full, func.flags, &name);
+            return crate::host::call_slots(*token, captures, full, func.flags, &func.name);
         }
         if func.flags & (value::FUNCTION_FLAG_ASYNC | value::FUNCTION_FLAG_GENERATOR) != 0 {
             // Generator/coroutine calls must create a suspended fiber instead of
@@ -5615,17 +5776,19 @@ pub(crate) fn call_kw(
             // (`function takes at most N positional arguments`). Such calls resume
             // through the uniform full-entry trampoline with the complete vector.
             if !signature.iter().all(|param| param.kind.is_positional()) && entry != 0 {
-                let roots = crate::heap::root_values(&full);
+                // Every value in `full` is already rooted by `bind_mark` (or a
+                // per-value scoped root pushed above); only the fiber's owned
+                // copy needs a fresh allocation.
+                let full_vec = full.to_vec();
                 let created = if func.flags & value::FUNCTION_FLAG_ASYNC != 0 {
                     if func.flags & value::FUNCTION_FLAG_GENERATOR != 0 {
-                        value::fiber_async_generator_new(entry, name.clone(), full)
+                        value::fiber_async_generator_new(entry, func.name.clone(), full_vec)
                     } else {
-                        value::fiber_coroutine_new(entry, name.clone(), full)
+                        value::fiber_coroutine_new(entry, func.name.clone(), full_vec)
                     }
                 } else {
-                    value::fiber_generator_new(entry, name.clone(), full)
+                    value::fiber_generator_new(entry, func.name.clone(), full_vec)
                 };
-                crate::heap::release_roots(roots);
                 return match created {
                     Some(fiber) => {
                         if func.flags & value::FUNCTION_FLAG_GENERATOR != 0
@@ -5652,15 +5815,16 @@ pub(crate) fn call_kw(
             // bound positional vector goes through its regular wrapper.
             return call(function, full.len(), full.as_ptr());
         }
-        call_full_entry(entry, &full)
+        call_full_entry(entry, full)
     })();
     crate::heap::release_roots(bind_mark);
     bound
 }
 
 /// Calls a generated full-argv trampoline while keeping every argument value
-/// visible to the collector. Small vectors are copied to a stack array;
-/// unusually large signatures root the array for the duration of the call.
+/// visible to the collector. The caller's slice already holds the arguments;
+/// registering it as a precise root range avoids copying them onto a stack
+/// array on every call.
 pub(crate) fn call_full_entry(entry: usize, args: &[i64]) -> i64 {
     // Full-entry trampolines are generated Python bodies reached through the
     // bound-method binder; charge the recursion budget here too, otherwise a
@@ -5672,14 +5836,11 @@ pub(crate) fn call_full_entry(entry: usize, args: &[i64]) -> i64 {
     // SAFETY: `entry` is the generated trampoline for this exact argument count.
     let trampoline: extern "C" fn(*const i64) -> i64 =
         unsafe { std::mem::transmute::<usize, extern "C" fn(*const i64) -> i64>(entry) };
-    const STACK_ARGS: usize = 32;
-    if args.len() <= STACK_ARGS {
-        let mut buffer = [NONE; STACK_ARGS];
-        buffer[..args.len()].copy_from_slice(args);
-        let scope = crate::gc::roots::scope_push(buffer.as_ptr(), args.len());
-        let result = trampoline(buffer.as_ptr());
-        crate::gc::roots::scope_pop(scope);
-        return result;
+    if args.is_empty() {
+        // Preserve the old non-null, initialised argument buffer for a
+        // zero-argument call without copying the non-empty case.
+        let empty = [NONE];
+        return trampoline(empty.as_ptr());
     }
     let scope = crate::gc::roots::scope_push(args.as_ptr(), args.len());
     let result = trampoline(args.as_ptr());
@@ -6770,7 +6931,7 @@ fn call_user_new(class: i64, args: &[i64], keywords: &[(String, i64)]) -> Option
                 return Some(NONE);
             }
             let roots = crate::heap::root_values(std::slice::from_ref(&result));
-            let _ = call_with_keywords(init, args.to_vec(), keywords);
+            let _ = call_with_keywords(init, args, keywords);
             crate::heap::release_roots(roots);
             return Some(if exc::pending() { NONE } else { result });
         }
@@ -7249,7 +7410,7 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
         };
         return value::partial_new(target, bound.to_vec());
     }
-    if native_name == Some("complex") && globals::registry_get("builtins.complex") == Some(class) {
+    if native_name == Some("complex") && complex_class() == class {
         let args: &[i64] = if argc == 0 {
             &[]
         } else {
@@ -7258,7 +7419,7 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
         };
         return complex_new(args);
     }
-    if native_name == Some("slice") && globals::registry_get("builtins.slice") == Some(class) {
+    if native_name == Some("slice") && cached_slice_class() == Some(class) {
         let args: &[i64] = if argc == 0 {
             &[]
         } else {
@@ -12521,6 +12682,7 @@ fn named_type_check(value: i64, name: &str) -> Option<bool> {
                     .is_some_and(|payload| payload == value::TRUE || payload == value::FALSE)
         }
         "float" => value::as_float(value).is_some(),
+        "complex" => is_complex_instance(value),
         "str" => value::as_str(value).is_some(),
         // `bytearray` is bytes-like but not a `bytes` instance.
         "bytes" => value::as_bytearray(value).is_none() && value::as_bytes(value).is_some(),
@@ -12832,52 +12994,129 @@ fn native_method(entry: extern "C" fn(*const i64) -> i64, arity: usize, name: &s
     value::function_new(entry as *const () as usize, arity, name.to_string())
 }
 
+/// Registry lookups for the cached `complex`/`slice` classes, memoised per
+/// thread until the heap generation or the global-store version changes.
+///
+/// Lazy class creation writes the registry entry (`registry_set` bumps the
+/// store version), so a cached miss is invalidated as soon as the class is
+/// materialised by any thread.
+#[derive(Clone, Copy)]
+struct RegistryClassCache {
+    generation: u64,
+    version: u64,
+    class: Option<i64>,
+}
+
+const EMPTY_REGISTRY_CLASS_CACHE: RegistryClassCache = RegistryClassCache {
+    generation: u64::MAX,
+    version: 0,
+    class: None,
+};
+
+thread_local! {
+    static COMPLEX_CLASS_CACHE: Cell<RegistryClassCache> =
+        const { Cell::new(EMPTY_REGISTRY_CLASS_CACHE) };
+    static SLICE_CLASS_CACHE: Cell<RegistryClassCache> =
+        const { Cell::new(EMPTY_REGISTRY_CLASS_CACHE) };
+}
+
+fn cached_registry_class(
+    key: &str,
+    cache: &'static std::thread::LocalKey<Cell<RegistryClassCache>>,
+) -> Option<i64> {
+    let generation = crate::heap::generation();
+    let version = globals::version();
+    let entry = cache.with(|cell| cell.get());
+    if entry.generation == generation && entry.version == version {
+        return entry.class;
+    }
+    let found = globals::registry_get(key);
+    if crate::heap::generation() == generation && globals::version() == version {
+        cache.with(|cell| {
+            cell.set(RegistryClassCache {
+                generation,
+                version,
+                class: found,
+            })
+        });
+    }
+    found
+}
+
+fn cached_complex_class() -> Option<i64> {
+    cached_registry_class("builtins.complex", &COMPLEX_CLASS_CACHE)
+}
+
+fn cached_slice_class() -> Option<i64> {
+    cached_registry_class("builtins.slice", &SLICE_CLASS_CACHE)
+}
+
 /// The cached `complex` class used by `type(complex value)` and
 /// `isinstance(x, complex)`.
+///
+/// The canonical class is the native scalar class `value::native_class`
+/// creates; registering it makes the module attribute, `type()` and `isinstance`
+/// all name the same object.
 pub(crate) fn complex_class() -> i64 {
+    if let Some(class) = cached_complex_class() {
+        return class;
+    }
     if let Some(class) = globals::registry_get("builtins.complex") {
         return class;
     }
-    let class = value::class_new(
-        "complex".to_string(),
-        NONE,
-        vec![
-            (
-                "__repr__".to_string(),
-                native_method(complex_repr_method, 1, "__repr__"),
-            ),
-            (
-                "conjugate".to_string(),
-                native_method(complex_conjugate, 1, "conjugate"),
-            ),
-            // `complex.__complex__()` is the identity conversion used by
-            // `complex(c)` and `operator.index`-free numeric protocols.
-            (
-                "__complex__".to_string(),
-                native_method(complex_complex_method, 1, "__complex__"),
-            ),
-            // `abs(c)` / `c.__abs__()`: the magnitude, a float.
-            (
-                "__abs__".to_string(),
-                native_method(complex_abs_method, 1, "__abs__"),
-            ),
-            (
-                "__eq__".to_string(),
-                native_method(complex_eq_method, 2, "__eq__"),
-            ),
-            // `pickle` reconstructs a complex value via `__getnewargs__`.
-            (
-                "__getnewargs__".to_string(),
-                native_method(complex_getnewargs_method, 1, "__getnewargs__"),
-            ),
-        ],
-    );
+    let class = value::native_class("complex");
     globals::registry_set("builtins.complex", class);
     class
 }
 
+/// Protocol methods carried by the native `complex` class.
+///
+/// `value::scalar_native_class("complex")` merges these into its generic
+/// scalar surface (replacing same-named entries such as `__hash__`).
+pub(crate) fn complex_class_methods() -> Vec<(String, i64, MethodKind)> {
+    vec![
+        (
+            "conjugate".to_string(),
+            native_method(complex_conjugate, 1, "conjugate"),
+            MethodKind::Normal,
+        ),
+        // `complex.__complex__()` is the identity conversion used by
+        // `complex(c)` and `operator.index`-free numeric protocols.
+        (
+            "__complex__".to_string(),
+            native_method(complex_complex_method, 1, "__complex__"),
+            MethodKind::Normal,
+        ),
+        // `abs(c)` / `c.__abs__()`: the magnitude, a float.
+        (
+            "__abs__".to_string(),
+            native_method(complex_abs_method, 1, "__abs__"),
+            MethodKind::Normal,
+        ),
+        (
+            "__eq__".to_string(),
+            native_method(complex_eq_method, 2, "__eq__"),
+            MethodKind::Normal,
+        ),
+        // `pickle` reconstructs a complex value via `__getnewargs__`.
+        (
+            "__getnewargs__".to_string(),
+            native_method(complex_getnewargs_method, 1, "__getnewargs__"),
+            MethodKind::Normal,
+        ),
+        (
+            "__hash__".to_string(),
+            native_method(complex_hash_method, 1, "__hash__"),
+            MethodKind::Normal,
+        ),
+    ]
+}
+
 /// The cached `slice` class.
 pub(crate) fn slice_class() -> i64 {
+    if let Some(class) = cached_slice_class() {
+        return class;
+    }
     if let Some(class) = globals::registry_get("builtins.slice") {
         return class;
     }
@@ -12915,25 +13154,40 @@ pub(crate) fn slice_class() -> i64 {
     class
 }
 
+#[inline]
 pub(crate) fn is_complex_instance(v: i64) -> bool {
-    // A `complex` subclass instance carries the built complex value as its
-    // scalar payload (`complex.__new__(Sub, 1, 2)`).
-    if let Some(payload) = value::scalar_payload(v) {
-        return is_complex_instance(payload);
+    if value::as_complex(v).is_some() {
+        return true;
     }
-    // The ordinary numeric path must not build a registry key and take the
-    // globals RwLock for a tagged int. Only real instances can match.
-    let Some(class) = value::instance_class_value(v) else {
-        return false;
-    };
-    globals::registry_get("builtins.complex") == Some(class)
+    // A `complex` subclass instance carries the built complex value as its
+    // scalar payload (`complex.__new__(Sub, 1, 2)`). Plain instances cannot
+    // own a reserved payload, so skip the attribute probe entirely for them.
+    if value::instance_has_reserved_attrs(v) {
+        if let Some(payload) = value::scalar_payload(v) {
+            if payload != v {
+                return is_complex_instance(payload);
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn is_slice_instance(v: i64) -> bool {
-    let Some(class) = value::instance_class_value(v) else {
+    let Some(instance) = value::as_instance(v) else {
         return false;
     };
-    globals::registry_get("builtins.slice") == Some(class)
+    cached_slice_class() == Some(instance.class)
+}
+
+/// Reads the `start`/`stop`/`step` attributes of a slice under one table lock.
+fn slice_attrs(v: i64) -> [i64; 3] {
+    let mut out = [None; 3];
+    value::instance_get_attrs(v, &["start", "stop", "step"], &mut out);
+    [
+        out[0].unwrap_or(NONE),
+        out[1].unwrap_or(NONE),
+        out[2].unwrap_or(NONE),
+    ]
 }
 
 /// The three bounds of a `slice` value, or `None` for any other value.
@@ -12941,11 +13195,8 @@ pub(crate) fn slice_bounds(v: i64) -> Option<(i64, i64, i64)> {
     if !is_slice_instance(v) {
         return None;
     }
-    Some((
-        value::instance_attr(v, "start").unwrap_or(NONE),
-        value::instance_attr(v, "stop").unwrap_or(NONE),
-        value::instance_attr(v, "step").unwrap_or(NONE),
-    ))
+    let [start, stop, step] = slice_attrs(v);
+    Some((start, stop, step))
 }
 
 /// Numeric view of `v` for complex construction (`bool`, `int`, `bigint` and
@@ -12961,28 +13212,28 @@ fn numeric_f64(v: i64) -> Option<f64> {
 }
 
 /// `(real, imag)` of a complex value or any numeric value.
+#[inline]
 pub(crate) fn complex_components(v: i64) -> Option<(f64, f64)> {
+    if let Some(data) = value::as_complex(v) {
+        return Some((data.real, data.imag));
+    }
     // Subclass instances store the complex value they wrap as payload.
-    let v = value::scalar_payload(v).unwrap_or(v);
-    if is_complex_instance(v) {
-        let real = value::instance_attr(v, "real").and_then(value::as_float);
-        let imag = value::instance_attr(v, "imag").and_then(value::as_float);
-        return Some((real.unwrap_or(0.0), imag.unwrap_or(0.0)));
+    if value::instance_has_reserved_attrs(v) {
+        if let Some(payload) = value::scalar_payload(v) {
+            if payload != v {
+                if let Some(components) = complex_components(payload) {
+                    return Some(components);
+                }
+            }
+        }
     }
     numeric_f64(v).map(|real| (real, 0.0))
 }
 
-/// Allocates one complex value carrying `real`/`imag` attributes.
+/// Allocates one native complex value from its components.
+#[inline]
 pub(crate) fn build_complex(real: f64, imag: f64) -> i64 {
-    let class = complex_class();
-    let instance = value::instance_new(class);
-    let real_value = value::float_new(real);
-    let imag_value = value::float_new(imag);
-    let roots = crate::heap::root_values(&[instance, real_value, imag_value]);
-    value::instance_setattr(instance, "real".to_string(), real_value);
-    value::instance_setattr(instance, "imag".to_string(), imag_value);
-    crate::heap::release_roots(roots);
-    instance
+    value::complex_value_new(real, imag)
 }
 
 /// Parses the imaginary suffix of a complex literal.
@@ -13086,42 +13337,135 @@ pub(crate) fn complex_new(args: &[i64]) -> i64 {
                 None => exc::raise_with_message(
                     TYPE_ERROR,
                     &format!(
-                        "complex() first argument must be a string or a number, not '{}'",
+                        "complex() argument must be a string or a number, not {}",
                         value::type_name_of(*single)
                     ),
                 ),
             }
         }
         [real, imag] => {
-            let Some(real) = numeric_f64(*real) else {
-                if value::as_bigint(*real).is_some() {
-                    return exc::raise_with_message(
-                        OVERFLOW_ERROR,
-                        "int too large to convert to float",
-                    );
-                }
-                return complex_argument_error(*real, "real");
+            let real = match complex_numeric_argument(*real, "real") {
+                Ok(real) => real,
+                Err(result) => return result,
             };
-            let Some(imag) = numeric_f64(*imag) else {
-                if value::as_bigint(*imag).is_some() {
-                    return exc::raise_with_message(
-                        OVERFLOW_ERROR,
-                        "int too large to convert to float",
-                    );
-                }
-                return complex_argument_error(*imag, "imag");
+            let imag = match complex_numeric_argument(*imag, "imag") {
+                Ok(imag) => imag,
+                Err(result) => return result,
             };
             build_complex(real, imag)
         }
-        _ => exc::raise_with_message(TYPE_ERROR, "complex() takes at most 2 arguments"),
+        _ => exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("complex() takes at most 2 arguments ({} given)", args.len()),
+        ),
     }
+}
+
+/// Converts one positional or keyword component of a `complex` construction.
+fn complex_numeric_argument(v: i64, which: &str) -> Result<f64, i64> {
+    if let Some(number) = numeric_f64(v) {
+        return Ok(number);
+    }
+    if value::as_bigint(v).is_some() {
+        return Err(exc::raise_with_message(
+            OVERFLOW_ERROR,
+            "int too large to convert to float",
+        ));
+    }
+    Err(complex_argument_error(v, which))
+}
+
+/// `complex(real=..., imag=...)`: keyword construction through the module
+/// call ABI. Positional-only `complex(x)` keeps `complex_new`'s string parsing;
+/// keyword components are always numeric.
+pub(crate) fn complex_new_keyword(
+    argc: usize,
+    argv: *const i64,
+    kwargc: usize,
+    kw_argv: *const i64,
+) -> i64 {
+    if argc > 2 {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("complex() takes at most 2 arguments ({argc} given)"),
+        );
+    }
+    if kwargc > 2 {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("complex() takes at most 2 keyword arguments ({kwargc} given)"),
+        );
+    }
+    let positional: &[i64] = if argc == 0 {
+        &[]
+    } else {
+        // SAFETY: ABI contract: caller passes argc readable values.
+        unsafe { std::slice::from_raw_parts(argv, argc) }
+    };
+    let words: &[i64] = if kwargc == 0 {
+        &[]
+    } else {
+        // SAFETY: ABI contract: caller passes kwargc name/value pairs.
+        unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) }
+    };
+    let mut real = positional.first().copied();
+    let mut imag = positional.get(1).copied();
+    let mut real_from_keyword = false;
+    for pair in words.as_chunks::<2>().0 {
+        let Some(name) = value::as_str(pair[0]) else {
+            return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
+        };
+        let position = match name {
+            "real" => 1,
+            "imag" => 2,
+            _ => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("complex() got an unexpected keyword argument '{name}'"),
+                );
+            }
+        };
+        let slot = if name == "real" { &mut real } else { &mut imag };
+        if slot.is_some() {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "argument for complex() given by name ('{name}') and position ({position})"
+                ),
+            );
+        }
+        *slot = Some(pair[1]);
+        if name == "real" {
+            real_from_keyword = true;
+        }
+    }
+    // A positional-only single argument parses strings; a keyword `real` does
+    // not, and neither does any component alongside keywords.
+    if positional.len() == 1 && kwargc == 0 && !real_from_keyword {
+        return complex_new(positional);
+    }
+    let real = match real {
+        Some(v) => match complex_numeric_argument(v, "real") {
+            Ok(real) => real,
+            Err(result) => return result,
+        },
+        None => 0.0,
+    };
+    let imag = match imag {
+        Some(v) => match complex_numeric_argument(v, "imag") {
+            Ok(imag) => imag,
+            Err(result) => return result,
+        },
+        None => 0.0,
+    };
+    build_complex(real, imag)
 }
 
 fn complex_argument_error(v: i64, which: &str) -> i64 {
     exc::raise_with_message(
         TYPE_ERROR,
         &format!(
-            "complex() {which} part must be a number, not '{}'",
+            "complex() argument '{which}' must be a real number, not {}",
             value::type_name_of(v)
         ),
     )
@@ -13138,28 +13482,18 @@ fn complex_part(v: f64) -> String {
     }
 }
 
-fn complex_repr_text(real: f64, imag: f64) -> String {
+pub(crate) fn complex_repr_text(real: f64, imag: f64) -> String {
     let imag_text = complex_part(imag.abs());
+    let imag_negative = imag.is_sign_negative() && !imag.is_nan();
     if real == 0.0 && !real.is_sign_negative() {
-        return format!(
-            "{}{}j",
-            if imag.is_sign_negative() { "-" } else { "" },
-            imag_text
-        );
+        return format!("{}{}j", if imag_negative { "-" } else { "" }, imag_text);
     }
     format!(
         "({}{}{}j)",
         complex_part(real),
-        if imag.is_sign_negative() { "-" } else { "+" },
+        if imag_negative { "-" } else { "+" },
         imag_text
     )
-}
-
-extern "C" fn complex_repr_method(argv: *const i64) -> i64 {
-    // SAFETY: bound method call passes `self` first.
-    let this = unsafe { *argv };
-    let (real, imag) = complex_components(this).unwrap_or((0.0, 0.0));
-    value::str_alloc(complex_repr_text(real, imag))
 }
 
 extern "C" fn complex_getnewargs_method(argv: *const i64) -> i64 {
@@ -13200,6 +13534,12 @@ fn complex_modulus(real: f64, imag: f64) -> i64 {
     value::float_new(modulus)
 }
 
+extern "C" fn complex_hash_method(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes `self` first.
+    let this = unsafe { *argv };
+    hash(this)
+}
+
 extern "C" fn complex_eq_method(argv: *const i64) -> i64 {
     // SAFETY: `__eq__` receives `self` and the other operand.
     let left = unsafe { *argv };
@@ -13216,9 +13556,10 @@ fn build_slice(start: i64, stop: i64, step: i64) -> i64 {
     let class = slice_class();
     let instance = value::instance_new(class);
     let roots = crate::heap::root_values(&[instance, start, stop, step]);
-    value::instance_setattr(instance, "start".to_string(), start);
-    value::instance_setattr(instance, "stop".to_string(), stop);
-    value::instance_setattr(instance, "step".to_string(), step);
+    value::instance_set_attrs_str(
+        instance,
+        &[("start", start), ("stop", stop), ("step", step)],
+    );
     crate::heap::release_roots(roots);
     instance
 }
@@ -13237,9 +13578,7 @@ pub(crate) fn slice_new(args: &[i64]) -> i64 {
 extern "C" fn slice_repr_method(argv: *const i64) -> i64 {
     // SAFETY: bound method call passes `self` first.
     let this = unsafe { *argv };
-    let start = value::instance_attr(this, "start").unwrap_or(NONE);
-    let stop = value::instance_attr(this, "stop").unwrap_or(NONE);
-    let step = value::instance_attr(this, "step").unwrap_or(NONE);
+    let [start, stop, step] = slice_attrs(this);
     let roots = crate::heap::root_values(&[start, stop, step]);
     let rendered = format!(
         "slice({}, {}, {})",
@@ -13276,9 +13615,7 @@ fn slice_bound_argument(v: i64) -> Result<Option<num_bigint::BigInt>, i64> {
 extern "C" fn slice_reduce_method(argv: *const i64) -> i64 {
     // SAFETY: bound method call passes `self` first.
     let this = unsafe { *argv };
-    let start = value::instance_attr(this, "start").unwrap_or(NONE);
-    let stop = value::instance_attr(this, "stop").unwrap_or(NONE);
-    let step = value::instance_attr(this, "step").unwrap_or(NONE);
+    let [start, stop, step] = slice_attrs(this);
     let roots = crate::heap::root_values(&[start, stop, step]);
     let args = value::tuple_new(vec![start, stop, step]);
     let args_roots = crate::heap::root_values(std::slice::from_ref(&args));
@@ -13299,9 +13636,7 @@ extern "C" fn slice_reduce_ex_method(argv: *const i64) -> i64 {
 extern "C" fn slice_hash_method(argv: *const i64) -> i64 {
     // SAFETY: bound method call passes `self` first.
     let this = unsafe { *argv };
-    let start = value::instance_attr(this, "start").unwrap_or(NONE);
-    let stop = value::instance_attr(this, "stop").unwrap_or(NONE);
-    let step = value::instance_attr(this, "step").unwrap_or(NONE);
+    let [start, stop, step] = slice_attrs(this);
     let tuple = value::tuple_new(vec![start, stop, step]);
     let roots = crate::heap::root_values(std::slice::from_ref(&tuple));
     let result = hash(tuple);

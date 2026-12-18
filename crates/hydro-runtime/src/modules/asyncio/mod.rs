@@ -54,11 +54,12 @@
 
 use super::ModuleDef;
 
-use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use crate::core::globals;
+use crate::core::{globals, methods};
 use crate::exc::{
     self, ATTRIBUTE_ERROR, CANCELLED_ERROR, OVERFLOW_ERROR, RUNTIME_ERROR, TIMEOUT_ERROR,
     TYPE_ERROR, VALUE_ERROR,
@@ -68,8 +69,9 @@ use crate::iter;
 use crate::value::{self, FALSE, NONE, TRUE};
 use hydro_ir::MethodKind;
 
-mod future;
-mod task;
+pub(crate) mod future;
+pub(crate) mod sync;
+pub(crate) mod task;
 
 /// Failure path for a member that exists in the spec table but not here.
 fn missing_attribute(function: &str) -> i64 {
@@ -77,6 +79,599 @@ fn missing_attribute(function: &str) -> i64 {
         ATTRIBUTE_ERROR,
         &format!("module 'asyncio' has no attribute '{function}'"),
     )
+}
+
+// -------------------------------------------------------------------------
+// Stock Python loop fast-path callbacks
+// -------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct LoopFastCache {
+    generation: u64,
+    class_epoch: u64,
+    loop_class: i64,
+    call_soon_ok: bool,
+    get_debug_ok: bool,
+    base_class: i64,
+    stock_call_soon: i64,
+    stock_get_debug: i64,
+    handle_class: i64,
+    empty_tuple: i64,
+}
+
+const LOOP_FAST_EMPTY: LoopFastCache = LoopFastCache {
+    generation: u64::MAX,
+    class_epoch: u64::MAX,
+    loop_class: NONE,
+    call_soon_ok: false,
+    get_debug_ok: false,
+    base_class: NONE,
+    stock_call_soon: NONE,
+    stock_get_debug: NONE,
+    handle_class: NONE,
+    empty_tuple: NONE,
+};
+
+thread_local! {
+    static LOOP_FAST: Cell<LoopFastCache> = const { Cell::new(LOOP_FAST_EMPTY) };
+    static CONTEXT_KEYWORD_CACHE: Cell<(u64, i64)> = const { Cell::new((u64::MAX, NONE)) };
+}
+
+fn loop_fast_load() -> LoopFastCache {
+    let generation = crate::heap::generation();
+    LOOP_FAST.with(|cell| {
+        let mut cache = cell.get();
+        if cache.generation != generation {
+            cache = LoopFastCache {
+                generation,
+                ..LOOP_FAST_EMPTY
+            };
+            cell.set(cache);
+        }
+        cache
+    })
+}
+
+fn loop_fast_store(cache: LoopFastCache) {
+    LOOP_FAST.with(|cell| cell.set(cache));
+}
+
+/// Fills the stock `BaseEventLoop.call_soon`/`get_debug` function values from
+/// the class once per heap generation; module absence leaves them unset so a
+/// later load can still enable the fast path.
+fn resolve_loop_fast_stock(cache: &mut LoopFastCache) -> bool {
+    if cache.base_class == NONE {
+        if let Some(class) = globals::lookup("asyncio.base_events", "BaseEventLoop") {
+            if class != NONE && value::as_class(class).is_some() {
+                cache.base_class = class;
+                crate::heap::add_thread_root(class);
+            }
+        }
+    }
+    if cache.base_class == NONE {
+        return false;
+    }
+    if cache.stock_call_soon == NONE {
+        if let Some(function) = value::class_own_function(cache.base_class, "call_soon") {
+            if value::as_function(function).is_some() {
+                cache.stock_call_soon = function;
+                crate::heap::add_thread_root(function);
+            }
+        }
+    }
+    if cache.stock_get_debug == NONE {
+        if let Some(function) = value::class_own_function(cache.base_class, "get_debug") {
+            if value::as_function(function).is_some() {
+                cache.stock_get_debug = function;
+                crate::heap::add_thread_root(function);
+            }
+        }
+    }
+    cache.stock_call_soon != NONE && cache.stock_get_debug != NONE
+}
+
+fn loop_class_capabilities(cache: &mut LoopFastCache, class: i64) -> (bool, bool) {
+    let epoch = value::class_epoch();
+    if cache.loop_class == class && cache.class_epoch == epoch {
+        return (cache.call_soon_ok, cache.get_debug_ok);
+    }
+    if !resolve_loop_fast_stock(cache) {
+        return (false, false);
+    }
+    let subclass = value::is_subclass_of(class, cache.base_class);
+    let call_soon_ok = subclass
+        && matches!(
+            value::class_lookup(class, "call_soon"),
+            Some(value::ClassEntry::Method(MethodKind::Normal, function))
+                if function == cache.stock_call_soon
+        );
+    let get_debug_ok = subclass
+        && matches!(
+            value::class_lookup(class, "get_debug"),
+            Some(value::ClassEntry::Method(MethodKind::Normal, function))
+                if function == cache.stock_get_debug
+        );
+    cache.loop_class = class;
+    cache.class_epoch = value::class_epoch();
+    cache.call_soon_ok = call_soon_ok;
+    cache.get_debug_ok = get_debug_ok;
+    (call_soon_ok, get_debug_ok)
+}
+
+/// Cached Hydro string value for the `context` keyword name used by the
+/// Python `call_soon` fallback.
+pub(crate) fn context_keyword_value() -> i64 {
+    const KEY: &str = "asyncio._asyncio.context_keyword";
+    let generation = crate::heap::generation();
+    let (cached_generation, cached) = CONTEXT_KEYWORD_CACHE.with(Cell::get);
+    if cached_generation == generation && cached != NONE {
+        return cached;
+    }
+    let keyword = match globals::registry_get(KEY) {
+        Some(existing) if existing != NONE => existing,
+        _ => {
+            let created = value::str_alloc("context".to_string());
+            crate::heap::add_thread_root(created);
+            globals::registry_set(KEY, created);
+            created
+        }
+    };
+    CONTEXT_KEYWORD_CACHE.with(|cell| cell.set((generation, keyword)));
+    keyword
+}
+
+/// Builds an `asyncio.events.Handle` directly and appends it to `loop._ready`
+/// when the loop is a stock non-debug `BaseEventLoop`. Returns `None` when the
+/// Python `call_soon` path must run instead.
+fn fast_schedule_handle(
+    loop_obj: i64,
+    callback: i64,
+    args: &[i64],
+    context: i64,
+) -> Option<i64> {
+    let mut cache = loop_fast_load();
+    let state = value::as_instance(loop_obj)?;
+    let class = state.class;
+    let (call_soon_ok, get_debug_ok) = loop_class_capabilities(&mut cache, class);
+    if !(call_soon_ok && get_debug_ok) {
+        loop_fast_store(cache);
+        return None;
+    }
+    let mut out = [None, None, None];
+    value::instance_get_attrs(loop_obj, &["_closed", "_debug", "_ready"], &mut out);
+    if out[0] != Some(FALSE) || out[1] != Some(FALSE) {
+        loop_fast_store(cache);
+        return None;
+    }
+    let Some(ready) = out[2].filter(|&item| item != NONE) else {
+        loop_fast_store(cache);
+        return None;
+    };
+    // `BaseEventLoop._ready` is a `collections.deque`; accept a plain list or
+    // an exact deque whose `append` is the stock method so the direct append
+    // below keeps Python semantics for custom containers.
+    let ready_is_list = value::as_list(ready).is_some() && value::as_instance(ready).is_none();
+    let ready_is_deque = !ready_is_list
+        && crate::modules::collections::deque_instance(ready)
+        && crate::modules::collections::deque_plain_method(ready, "append");
+    if !ready_is_list && !ready_is_deque {
+        loop_fast_store(cache);
+        return None;
+    }
+    if cache.handle_class == NONE {
+        if let Some(class) = globals::lookup("asyncio.events", "Handle") {
+            if class != NONE && value::as_class(class).is_some() {
+                cache.handle_class = class;
+                crate::heap::add_thread_root(class);
+            }
+        }
+    }
+    if cache.handle_class == NONE {
+        loop_fast_store(cache);
+        return None;
+    }
+    loop_fast_store(cache);
+
+    let mark = crate::heap::root_values(&[loop_obj, callback, context, ready]);
+    if !args.is_empty() {
+        crate::heap::root_values(args);
+    }
+    let context_value = if context == NONE {
+        let copied = crate::modules::contextvars::call("copy_context", &[]);
+        if exc::pending() {
+            crate::heap::release_roots(mark);
+            return Some(NONE);
+        }
+        crate::heap::push_scoped_root(copied);
+        copied
+    } else {
+        context
+    };
+    let handle = value::instance_new(cache.handle_class);
+    crate::heap::push_scoped_root(handle);
+    let args_value = if args.is_empty() {
+        let cached = cache.empty_tuple;
+        if cached != NONE {
+            cached
+        } else {
+            const EMPTY_ARGS_KEY: &str = "asyncio._asyncio.empty_args_tuple";
+            let existing = match globals::registry_get(EMPTY_ARGS_KEY) {
+                Some(existing) if existing != NONE => existing,
+                _ => {
+                    let created = value::tuple_new(Vec::new());
+                    crate::heap::add_thread_root(created);
+                    globals::registry_set(EMPTY_ARGS_KEY, created);
+                    created
+                }
+            };
+            cache.empty_tuple = existing;
+            loop_fast_store(cache);
+            existing
+        }
+    } else {
+        let created = value::tuple_new(args.to_vec());
+        crate::heap::push_scoped_root(created);
+        created
+    };
+    value::instance_set_attrs_str(
+        handle,
+        &[
+            ("_context", context_value),
+            ("_loop", loop_obj),
+            ("_callback", callback),
+            ("_args", args_value),
+            ("_cancelled", FALSE),
+            ("_source_traceback", NONE),
+            ("_repr", NONE),
+        ],
+    );
+    let result = if ready_is_list {
+        crate::container::list_append(ready, handle)
+    } else if let Some(appended) =
+        crate::modules::collections::deque_try_call(ready, "append", 1, &handle)
+    {
+        appended
+    } else {
+        methods::call(ready, b"append".as_ptr(), 6, 1, &handle)
+    };
+    crate::heap::release_roots(mark);
+    if exc::pending() {
+        let _ = result;
+        Some(NONE)
+    } else {
+        let _ = result;
+        Some(handle)
+    }
+}
+
+fn append_ready_item(ready: i64, ready_is_list: bool, handle: i64) -> i64 {
+    if ready_is_list {
+        crate::container::list_append(ready, handle)
+    } else if let Some(appended) =
+        crate::modules::collections::deque_try_call(ready, "append", 1, &handle)
+    {
+        appended
+    } else {
+        methods::call(ready, b"append".as_ptr(), 6, 1, &handle)
+    }
+}
+
+/// Schedules an exact Task's no-argument `__step` callback, reusing one cached
+/// `Handle` per Task on stock non-debug loops. Returns `None` when the loop or
+/// task needs the generic python `call_soon` path.
+pub(crate) fn schedule_cached_task_step(
+    loop_obj: i64,
+    task: i64,
+    callback: i64,
+    context: i64,
+) -> Option<i64> {
+    if !task::is_exact_task(task) {
+        return None;
+    }
+    let mut cache = loop_fast_load();
+    let state = value::as_instance(loop_obj)?;
+    let class = state.class;
+    let (call_soon_ok, get_debug_ok) = loop_class_capabilities(&mut cache, class);
+    if !(call_soon_ok && get_debug_ok) {
+        loop_fast_store(cache);
+        return None;
+    }
+    let mut out = [None, None, None];
+    value::instance_get_attrs(loop_obj, &["_closed", "_debug", "_ready"], &mut out);
+    if out[0] != Some(FALSE) || out[1] != Some(FALSE) {
+        loop_fast_store(cache);
+        return None;
+    }
+    let Some(ready) = out[2].filter(|&item| item != NONE) else {
+        loop_fast_store(cache);
+        return None;
+    };
+    let ready_is_list = value::as_list(ready).is_some() && value::as_instance(ready).is_none();
+    let ready_is_deque = !ready_is_list
+        && crate::modules::collections::deque_instance(ready)
+        && crate::modules::collections::deque_plain_method(ready, "append");
+    if !ready_is_list && !ready_is_deque {
+        loop_fast_store(cache);
+        return None;
+    }
+    let cached = value::instance_attr(task, task::TASK_STEP_HANDLE).unwrap_or(NONE);
+    if cached != NONE {
+        loop_fast_store(cache);
+        let mark = crate::heap::root_values(&[loop_obj, task, ready, cached]);
+        let _ = append_ready_item(ready, ready_is_list, cached);
+        crate::heap::release_roots(mark);
+        if exc::pending() {
+            return Some(NONE);
+        }
+        return Some(cached);
+    }
+    if cache.handle_class == NONE {
+        if let Some(class) = globals::lookup("asyncio.events", "Handle") {
+            if class != NONE && value::as_class(class).is_some() {
+                cache.handle_class = class;
+                crate::heap::add_thread_root(class);
+            }
+        }
+    }
+    if cache.handle_class == NONE {
+        loop_fast_store(cache);
+        return None;
+    }
+    loop_fast_store(cache);
+    let mark = crate::heap::root_values(&[loop_obj, task, callback, context, ready]);
+    let context_value = if context == NONE {
+        let copied = crate::modules::contextvars::call("copy_context", &[]);
+        if exc::pending() {
+            crate::heap::release_roots(mark);
+            return Some(NONE);
+        }
+        crate::heap::push_scoped_root(copied);
+        copied
+    } else {
+        context
+    };
+    let args_value = if cache.empty_tuple != NONE {
+        cache.empty_tuple
+    } else {
+        const EMPTY_ARGS_KEY: &str = "asyncio._asyncio.empty_args_tuple";
+        let existing = match globals::registry_get(EMPTY_ARGS_KEY) {
+            Some(existing) if existing != NONE => existing,
+            _ => {
+                let created = value::tuple_new(Vec::new());
+                crate::heap::add_thread_root(created);
+                globals::registry_set(EMPTY_ARGS_KEY, created);
+                created
+            }
+        };
+        cache.empty_tuple = existing;
+        loop_fast_store(cache);
+        existing
+    };
+    let handle = value::instance_new(cache.handle_class);
+    crate::heap::push_scoped_root(handle);
+    value::instance_set_attrs_str(
+        handle,
+        &[
+            ("_context", context_value),
+            ("_loop", loop_obj),
+            ("_callback", callback),
+            ("_args", args_value),
+            ("_cancelled", FALSE),
+            ("_source_traceback", NONE),
+            ("_repr", NONE),
+        ],
+    );
+    value::instance_setattr_str(task, task::TASK_STEP_HANDLE, handle);
+    let _ = append_ready_item(ready, ready_is_list, handle);
+    crate::heap::release_roots(mark);
+    if exc::pending() {
+        return Some(NONE);
+    }
+    Some(handle)
+}
+
+/// Schedules a Task's `__wakeup` callback for a completed Future on stock
+/// non-debug loops, reusing one cached `Handle` per Task. The handle's `_args`
+/// tuple is refreshed for the resolved Future.
+pub(crate) fn schedule_cached_wakeup_handle(
+    loop_obj: i64,
+    task: i64,
+    callback: i64,
+    future_value: i64,
+    context: i64,
+) -> Option<i64> {
+    if !task::is_exact_task(task) {
+        return None;
+    }
+    let mut cache = loop_fast_load();
+    let state = value::as_instance(loop_obj)?;
+    let class = state.class;
+    let (call_soon_ok, get_debug_ok) = loop_class_capabilities(&mut cache, class);
+    if !(call_soon_ok && get_debug_ok) {
+        loop_fast_store(cache);
+        return None;
+    }
+    let mut out = [None, None, None];
+    value::instance_get_attrs(loop_obj, &["_closed", "_debug", "_ready"], &mut out);
+    if out[0] != Some(FALSE) || out[1] != Some(FALSE) {
+        loop_fast_store(cache);
+        return None;
+    }
+    let Some(ready) = out[2].filter(|&item| item != NONE) else {
+        loop_fast_store(cache);
+        return None;
+    };
+    let ready_is_list = value::as_list(ready).is_some() && value::as_instance(ready).is_none();
+    let ready_is_deque = !ready_is_list
+        && crate::modules::collections::deque_instance(ready)
+        && crate::modules::collections::deque_plain_method(ready, "append");
+    if !ready_is_list && !ready_is_deque {
+        loop_fast_store(cache);
+        return None;
+    }
+    let cached = value::instance_attr(task, task::TASK_WAKEUP_HANDLE)
+        .unwrap_or(NONE);
+    if cached != NONE {
+        loop_fast_store(cache);
+        let mark = crate::heap::root_values(&[loop_obj, task, ready, cached, future_value]);
+        if exc::pending() {
+            crate::heap::release_roots(mark);
+            return Some(NONE);
+        }
+        let args = value::tuple_new(vec![future_value]);
+        if args == NONE || exc::pending() {
+            crate::heap::release_roots(mark);
+            return Some(NONE);
+        }
+        crate::heap::push_scoped_root(args);
+        value::instance_setattr_str(cached, "_args", args);
+        let _ = append_ready_item(ready, ready_is_list, cached);
+        crate::heap::release_roots(mark);
+        if exc::pending() {
+            return Some(NONE);
+        }
+        return Some(cached);
+    }
+    if cache.handle_class == NONE {
+        if let Some(class) = globals::lookup("asyncio.events", "Handle") {
+            if class != NONE && value::as_class(class).is_some() {
+                cache.handle_class = class;
+                crate::heap::add_thread_root(class);
+            }
+        }
+    }
+    if cache.handle_class == NONE {
+        loop_fast_store(cache);
+        return None;
+    }
+    loop_fast_store(cache);
+    let mark =
+        crate::heap::root_values(&[loop_obj, task, callback, future_value, context, ready]);
+    let context_value = if context == NONE {
+        let copied = crate::modules::contextvars::call("copy_context", &[]);
+        if exc::pending() {
+            crate::heap::release_roots(mark);
+            return Some(NONE);
+        }
+        crate::heap::push_scoped_root(copied);
+        copied
+    } else {
+        context
+    };
+    let args = value::tuple_new(vec![future_value]);
+    if args == NONE || exc::pending() {
+        crate::heap::release_roots(mark);
+        return Some(NONE);
+    }
+    crate::heap::push_scoped_root(args);
+    let handle = value::instance_new(cache.handle_class);
+    if handle == NONE || exc::pending() {
+        crate::heap::release_roots(mark);
+        return Some(NONE);
+    }
+    crate::heap::push_scoped_root(handle);
+    value::instance_set_attrs_str(
+        handle,
+        &[
+            ("_context", context_value),
+            ("_loop", loop_obj),
+            ("_callback", callback),
+            ("_args", args),
+            ("_cancelled", FALSE),
+            ("_source_traceback", NONE),
+            ("_repr", NONE),
+        ],
+    );
+    value::instance_setattr_str(task, task::TASK_WAKEUP_HANDLE, handle);
+    let _ = append_ready_item(ready, ready_is_list, handle);
+    crate::heap::release_roots(mark);
+    if exc::pending() {
+        return Some(NONE);
+    }
+    Some(handle)
+}
+
+fn call_soon_via_python(loop_obj: i64, callback: i64, args: &[i64], context: i64) -> i64 {
+    let mark = crate::heap::root_values(&[loop_obj, callback, context]);
+    crate::heap::root_values(args);
+    let key = context_keyword_value();
+    let pairs = [key, context];
+    let result = if args.is_empty() {
+        let argv = [callback];
+        methods::call_kw(
+            loop_obj,
+            b"call_soon".as_ptr(),
+            9,
+            1,
+            argv.as_ptr(),
+            1,
+            pairs.as_ptr(),
+        )
+    } else if args.len() == 1 {
+        let argv = [callback, args[0]];
+        methods::call_kw(
+            loop_obj,
+            b"call_soon".as_ptr(),
+            9,
+            2,
+            argv.as_ptr(),
+            1,
+            pairs.as_ptr(),
+        )
+    } else {
+        let mut argv = Vec::with_capacity(args.len() + 1);
+        argv.push(callback);
+        argv.extend_from_slice(args);
+        methods::call_kw(
+            loop_obj,
+            b"call_soon".as_ptr(),
+            9,
+            argv.len(),
+            argv.as_ptr(),
+            1,
+            pairs.as_ptr(),
+        )
+    };
+    crate::heap::release_roots(mark);
+    result
+}
+
+fn schedule_soon_args(loop_obj: i64, callback: i64, args: &[i64], context: i64) -> i64 {
+    if let Some(result) = fast_schedule_handle(loop_obj, callback, args, context) {
+        return result;
+    }
+    call_soon_via_python(loop_obj, callback, args, context)
+}
+
+/// `loop.call_soon(callback, arg, context=context)` through the stock-loop
+/// fast path, falling back to Python.
+pub(crate) fn schedule_soon(loop_obj: i64, callback: i64, arg: i64, context: i64) -> i64 {
+    let args = [arg];
+    schedule_soon_args(loop_obj, callback, &args, context)
+}
+
+/// `loop.call_soon(callback, context=context)` (no positional argument).
+pub(crate) fn schedule_soon_empty(loop_obj: i64, callback: i64, context: i64) -> i64 {
+    schedule_soon_args(loop_obj, callback, &[], context)
+}
+
+/// Fast `loop.get_debug()` for stock loops; direct `_debug` read when the
+/// loop's resolved `get_debug` is `BaseEventLoop.get_debug`.
+pub(crate) fn loop_get_debug(loop_obj: i64) -> i64 {
+    let mut cache = loop_fast_load();
+    if let Some(state) = value::as_instance(loop_obj) {
+        let class = state.class;
+        let (_, get_debug_ok) = loop_class_capabilities(&mut cache, class);
+        loop_fast_store(cache);
+        if get_debug_ok {
+            let mut out = [None];
+            value::instance_get_attrs(loop_obj, &["_debug"], &mut out);
+            if let Some(debug) = out[0] {
+                return debug;
+            }
+        }
+    }
+    methods::call(loop_obj, b"get_debug".as_ptr(), 9, 0, std::ptr::null())
 }
 
 /// Cooperative scheduler state.
@@ -89,15 +684,56 @@ fn missing_attribute(function: &str) -> i64 {
 struct Driver {
     roots: i64,
     ready: VecDeque<i64>,
-    timers: Vec<(Instant, i64)>,
-    joins: Vec<(i64, Vec<i64>)>,
-    /// `loop.call_later` callbacks waiting for their deadline:
-    /// `(deadline, callback, extra arguments)`.
-    calls: Vec<(Instant, i64, Vec<i64>)>,
+    timers: BinaryHeap<Reverse<(Instant, u64, i64)>>,
+    /// Active timer sequence per task; stale heap entries are discarded lazily.
+    timer_tokens: HashMap<i64, u64>,
+    live_timers: usize,
+    joins: HashMap<usize, JoinRecord>,
+    join_by_caller: HashMap<i64, usize>,
+    join_by_dependency: HashMap<i64, Vec<(usize, usize)>>,
+    next_join_id: usize,
+    /// `loop.call_later` callbacks waiting for their deadline.
+    calls: BinaryHeap<Reverse<ScheduledCall>>,
     /// Callbacks whose deadline passed. Drained by the loop driver *outside*
     /// the thread-local borrow, because a callback may re-enter an asyncio API
     /// (`task.cancel()` wakes the scheduler).
     due_calls: Vec<(i64, Vec<i64>)>,
+    next_seq: u64,
+}
+
+struct JoinRecord {
+    caller: i64,
+    dependencies: Vec<i64>,
+    remaining: usize,
+}
+
+struct ScheduledCall {
+    when: Instant,
+    seq: u64,
+    callback: i64,
+    args: Vec<i64>,
+}
+
+impl PartialEq for ScheduledCall {
+    fn eq(&self, other: &Self) -> bool {
+        self.when == other.when && self.seq == other.seq
+    }
+}
+
+impl Eq for ScheduledCall {}
+
+impl PartialOrd for ScheduledCall {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScheduledCall {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.when
+            .cmp(&other.when)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
 }
 
 impl Driver {
@@ -109,10 +745,16 @@ impl Driver {
         Driver {
             roots,
             ready: VecDeque::new(),
-            timers: Vec::new(),
-            joins: Vec::new(),
-            calls: Vec::new(),
+            timers: BinaryHeap::new(),
+            timer_tokens: HashMap::new(),
+            live_timers: 0,
+            joins: HashMap::new(),
+            join_by_caller: HashMap::new(),
+            join_by_dependency: HashMap::new(),
+            next_join_id: 0,
+            calls: BinaryHeap::new(),
             due_calls: Vec::new(),
+            next_seq: 0,
         }
     }
 
@@ -121,6 +763,11 @@ impl Driver {
             items.push(task);
         }
         crate::heap::write_barrier_edge(self.roots, task);
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
     }
 
     fn push_ready(&mut self, task: i64) {
@@ -138,7 +785,17 @@ impl Driver {
         }
         fiber::set_scheduled(task, true);
         self.root(task);
-        self.timers.push((when, task));
+        let seq = self.next_seq();
+        if self.timer_tokens.insert(task, seq).is_none() {
+            self.live_timers += 1;
+        }
+        self.timers.push(Reverse((when, seq, task)));
+    }
+
+    fn cancel_timer(&mut self, task: i64) {
+        if self.timer_tokens.remove(&task).is_some() {
+            self.live_timers = self.live_timers.saturating_sub(1);
+        }
     }
 
     /// Queues a `loop.call_later` callback. Both the callback and its extra
@@ -149,17 +806,96 @@ impl Driver {
         for &argument in args {
             self.root(argument);
         }
-        self.calls.push((when, callback, args.to_vec()));
+        let seq = self.next_seq();
+        self.calls.push(Reverse(ScheduledCall {
+            when,
+            seq,
+            callback,
+            args: args.to_vec(),
+        }));
     }
 
-    /// Forces `task` onto the ready queue, removing a stale timer/ready entry
-    /// first. Used by `Task.cancel()` to interrupt a sleep.
+    fn add_join(&mut self, caller: i64, dependencies: Vec<i64>) {
+        if let Some(existing) = self.join_by_caller.get(&caller).copied() {
+            self.remove_join(existing);
+        }
+        let id = self.next_join_id;
+        self.next_join_id += 1;
+        let remaining = dependencies.len();
+        for &dependency in &dependencies {
+            let list = self.join_by_dependency.entry(dependency).or_default();
+            match list.iter_mut().find(|(existing, _)| *existing == id) {
+                Some((_, count)) => *count += 1,
+                None => list.push((id, 1)),
+            }
+        }
+        self.join_by_caller.insert(caller, id);
+        self.joins.insert(
+            id,
+            JoinRecord {
+                caller,
+                dependencies,
+                remaining,
+            },
+        );
+    }
+
+    fn remove_join(&mut self, id: usize) -> Option<JoinRecord> {
+        let join = self.joins.remove(&id)?;
+        if self.join_by_caller.get(&join.caller) == Some(&id) {
+            self.join_by_caller.remove(&join.caller);
+        }
+        for dependency in &join.dependencies {
+            let mut empty = false;
+            if let Some(list) = self.join_by_dependency.get_mut(dependency) {
+                if let Some(position) = list.iter().position(|&(existing, _)| existing == id) {
+                    list.remove(position);
+                }
+                empty = list.is_empty();
+            }
+            if empty {
+                self.join_by_dependency.remove(dependency);
+            }
+        }
+        Some(join)
+    }
+
+    /// Forces `task` onto the ready queue, cancelling stale timer/ready/join
+    /// entries first. Used by `Task.cancel()` to interrupt a sleep.
     fn wake(&mut self, task: i64) {
-        self.timers.retain(|&(_, queued)| queued != task);
+        self.cancel_timer(task);
         self.ready.retain(|&queued| queued != task);
-        self.joins.retain(|(caller, _)| *caller != task);
+        if let Some(id) = self.join_by_caller.get(&task).copied() {
+            self.remove_join(id);
+        }
         fiber::set_scheduled(task, false);
         self.push_ready(task);
+    }
+
+    /// Discards stale/done timer entries at the heap top and returns the next
+    /// live deadline.
+    fn peek_live_timer(&mut self) -> Option<Instant> {
+        if self.live_timers == 0 {
+            self.timers.clear();
+            return None;
+        }
+        loop {
+            let (when, seq, task) = match self.timers.peek() {
+                Some(Reverse(entry)) => *entry,
+                None => return None,
+            };
+            if self.timer_tokens.get(&task) != Some(&seq) {
+                self.timers.pop();
+                continue;
+            }
+            if fiber::is_done(task) {
+                self.timers.pop();
+                self.timer_tokens.remove(&task);
+                self.live_timers = self.live_timers.saturating_sub(1);
+                continue;
+            }
+            return Some(when);
+        }
     }
 
     /// Pops the next runnable task, parking until the earliest timer when the
@@ -175,11 +911,7 @@ impl Driver {
                 }
                 return Some(task);
             }
-            // Timers of finished tasks must not keep the loop sleeping, and
-            // a finished join waiter can never consume a wakeup.
-            self.timers.retain(|&(_, task)| !fiber::is_done(task));
-            self.joins.retain(|(caller, _)| !fiber::is_done(*caller));
-            if self.timers.is_empty() && self.calls.is_empty() {
+            if self.peek_live_timer().is_none() && self.calls.is_empty() {
                 return None;
             }
             self.wait_for_timer();
@@ -230,7 +962,7 @@ impl Driver {
                     // must not be treated as an unscheduled coroutine.
                     fiber::set_scheduled(task, true);
                     self.root(task);
-                    self.joins.push((task, pending));
+                    self.add_join(task, pending);
                 }
                 crate::heap::release_roots(token);
             }
@@ -242,26 +974,38 @@ impl Driver {
 
     /// Records a finished task and wakes every join that was waiting for it.
     fn complete(&mut self, task: i64) {
+        self.cancel_timer(task);
+        if let Some(id) = self.join_by_caller.get(&task).copied() {
+            self.remove_join(id);
+        }
         let failed = fiber::has_error(task);
-        let mut index = 0;
-        while index < self.joins.len() {
-            let wake = {
-                let (_, dependencies) = &self.joins[index];
-                if !dependencies.contains(&task) {
-                    false
-                } else if failed {
-                    // Abort the gather as soon as one of its tasks fails.
-                    true
-                } else {
-                    dependencies.iter().all(|&item| fiber::is_done(item))
+        let ids = self
+            .join_by_dependency
+            .remove(&task)
+            .unwrap_or_default();
+        for (id, count) in ids {
+            let (caller, wake) = match self.joins.get_mut(&id) {
+                Some(join) => {
+                    let wake = if failed {
+                        // Abort the gather as soon as one of its tasks fails.
+                        true
+                    } else {
+                        join.remaining = join.remaining.saturating_sub(count);
+                        join.remaining == 0
+                    };
+                    (join.caller, wake)
                 }
+                None => continue,
             };
+            if fiber::is_done(caller) {
+                self.remove_join(id);
+                continue;
+            }
             if wake {
-                let (caller, _) = self.joins.swap_remove(index);
-                fiber::set_scheduled(caller, false);
-                self.push_ready(caller);
-            } else {
-                index += 1;
+                if let Some(join) = self.remove_join(id) {
+                    fiber::set_scheduled(join.caller, false);
+                    self.push_ready(join.caller);
+                }
             }
         }
     }
@@ -284,24 +1028,26 @@ impl Driver {
     /// Moves every callback whose deadline already passed to `due_calls`.
     fn expire_calls(&mut self) {
         let now = Instant::now();
-        let mut due = Vec::new();
-        self.calls.retain(|(when, callback, args)| {
-            if *when <= now {
-                due.push((*callback, args.clone()));
-                false
-            } else {
-                true
+        loop {
+            let due = match self.calls.peek() {
+                Some(Reverse(call)) => call.when <= now,
+                None => false,
+            };
+            if !due {
+                break;
             }
-        });
-        self.due_calls.extend(due);
+            if let Some(Reverse(call)) = self.calls.pop() {
+                self.due_calls.push((call.callback, call.args));
+            }
+        }
     }
 
     /// Sleeps until the earliest timer (or `call_later` deadline), parking the
     /// thread for the collector, then moves every due timer back to the ready
     /// queue and every due callback to `due_calls` for the caller to invoke.
     fn wait_for_timer(&mut self) {
-        let next_timer = self.timers.iter().map(|&(when, _)| when).min();
-        let next_call = self.calls.iter().map(|&(when, _, _)| when).min();
+        let next_timer = self.peek_live_timer();
+        let next_call = self.calls.peek().map(|Reverse(call)| call.when);
         let Some(when) = next_timer.into_iter().chain(next_call).min() else {
             return;
         };
@@ -310,17 +1056,20 @@ impl Driver {
             fiber::blocking_sleep(when - now);
         }
         let now = Instant::now();
-        let mut due = Vec::new();
-        self.timers.retain(|&(when, task)| {
-            if when <= now {
-                due.push(task);
-                false
-            } else {
-                true
+        loop {
+            let due = match self.peek_live_timer() {
+                Some(timer_when) if timer_when <= now => true,
+                Some(_) => false,
+                None => break,
+            };
+            if !due {
+                break;
             }
-        });
-        for task in due {
-            self.ready.push_back(task);
+            if let Some(Reverse((_, _, task))) = self.timers.pop() {
+                self.timer_tokens.remove(&task);
+                self.live_timers = self.live_timers.saturating_sub(1);
+                self.ready.push_back(task);
+            }
         }
         self.expire_calls();
     }
@@ -406,6 +1155,8 @@ fn loop_running() -> bool {
 /// freed; the persistent root itself is cleared by the heap reset.
 pub(crate) fn reset() {
     LOOP.with(|cell| *cell.borrow_mut() = None);
+    LOOP_FAST.with(|cell| cell.set(LOOP_FAST_EMPTY));
+    CONTEXT_KEYWORD_CACHE.with(|cell| cell.set((u64::MAX, NONE)));
     task::reset();
 }
 
@@ -675,10 +1426,8 @@ fn ensure_tasks(obj: i64) -> i64 {
     }
     let token = crate::heap::root_values(&[obj]);
     let tasks = value::list_new(Vec::new());
-    // `instance_setattr` allocates the attribute name; keep the fresh list
-    // reachable across that allocation.
     let list_token = crate::heap::root_values(&[tasks]);
-    value::instance_setattr(obj, TASK_GROUP_TASKS.to_string(), tasks);
+    value::instance_setattr_str(obj, TASK_GROUP_TASKS, tasks);
     crate::heap::release_roots(list_token);
     crate::heap::release_roots(token);
     tasks
@@ -896,6 +1645,318 @@ fn sleep(args: &[i64]) -> i64 {
     }
 }
 
+const HYDRO_SLEEP_FN_KEY: &str = "asyncio._asyncio.fn._hydro_sleep";
+
+thread_local! {
+    static HYDRO_SLEEP_CLASS_CACHE: Cell<(u64, i64)> = const { Cell::new((u64::MAX, NONE)) };
+    static SLEEP_RESULT_CALLBACK_CACHE: Cell<(u64, i64)> = const { Cell::new((u64::MAX, NONE)) };
+}
+
+fn hydro_sleep_class() -> Option<i64> {
+    let generation = crate::heap::generation();
+    let (cached_generation, cached) = HYDRO_SLEEP_CLASS_CACHE.with(Cell::get);
+    if cached_generation == generation && cached != NONE {
+        return Some(cached);
+    }
+    let class = globals::lookup("asyncio.tasks", "_HydroSleepAwaitable")?;
+    if class == NONE || value::as_class(class).is_none() {
+        return None;
+    }
+    crate::heap::add_thread_root(class);
+    HYDRO_SLEEP_CLASS_CACHE.with(|cell| cell.set((generation, class)));
+    Some(class)
+}
+
+/// Whether `obj` is an exact `asyncio.tasks._HydroSleepAwaitable` instance.
+pub(crate) fn is_hydro_sleep_awaitable(obj: i64) -> bool {
+    let Some(state) = value::as_instance(obj) else {
+        return false;
+    };
+    hydro_sleep_class().is_some_and(|class| state.class == class)
+}
+
+/// Whether `obj` is a `_HydroSleepAwaitable` instance or subclass instance.
+pub(crate) fn is_hydro_sleep_awaitable_subclass(obj: i64) -> bool {
+    let Some(state) = value::as_instance(obj) else {
+        return false;
+    };
+    let Some(class) = hydro_sleep_class() else {
+        return false;
+    };
+    value::is_subclass_of(state.class, class)
+}
+
+fn hydro_sleep_function() -> i64 {
+    if let Some(cached) = globals::registry_get(HYDRO_SLEEP_FN_KEY) {
+        return cached;
+    }
+    let function = value::native_function_new("asyncio.tasks", "sleep", usize::MAX);
+    value::function_set_signature(
+        function,
+        vec![
+            value::ParamMeta {
+                name: "delay".to_string(),
+                kind: hydro_ir::ParamKind::Positional,
+                default: None,
+            },
+            value::ParamMeta {
+                name: "result".to_string(),
+                kind: hydro_ir::ParamKind::Positional,
+                default: Some(NONE),
+            },
+        ],
+    );
+    value::function_set_full_entry(function, hydro_sleep_new_entry as *const () as usize);
+    crate::heap::add_thread_root(function);
+    globals::registry_set(HYDRO_SLEEP_FN_KEY, function);
+    function
+}
+
+extern "C" fn hydro_sleep_new_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[delay, result]`.
+    let (delay, result) = unsafe { (*argv, *argv.add(1)) };
+    hydro_sleep_new(delay, result)
+}
+
+fn hydro_sleep_new(delay: i64, result: i64) -> i64 {
+    let mark = crate::heap::root_values(&[delay, result]);
+    let Some(class) = hydro_sleep_class() else {
+        crate::heap::release_roots(mark);
+        return exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            "module 'asyncio.tasks' has no attribute '_HydroSleepAwaitable'",
+        );
+    };
+    let obj = value::instance_new(class);
+    if obj == NONE || exc::pending() {
+        crate::heap::release_roots(mark);
+        return if exc::pending() { NONE } else { obj };
+    }
+    crate::heap::push_scoped_root(obj);
+    value::instance_set_attrs_str(obj, &[("delay", delay), ("result", result)]);
+    let outcome = if exc::pending() { NONE } else { obj };
+    crate::heap::release_roots(mark);
+    outcome
+}
+
+fn sleep_result_callback() -> i64 {
+    let generation = crate::heap::generation();
+    let (cached_generation, cached) = SLEEP_RESULT_CALLBACK_CACHE.with(Cell::get);
+    if cached_generation == generation && cached != NONE {
+        return cached;
+    }
+    let Some(callback) = globals::lookup("asyncio.futures", "_set_result_unless_cancelled") else {
+        return NONE;
+    };
+    if callback == NONE || value::as_function(callback).is_none() {
+        return NONE;
+    }
+    crate::heap::add_thread_root(callback);
+    SLEEP_RESULT_CALLBACK_CACHE.with(|cell| cell.set((generation, callback)));
+    callback
+}
+
+fn sleep_running_loop() -> i64 {
+    let task = task::running_task_state();
+    if task != NONE && value::as_instance(task).is_some() {
+        let (task_loop, _) = future::future_loop_and_blocking(task);
+        if task_loop != NONE {
+            return task_loop;
+        }
+    }
+    task::running_loop_state()
+}
+
+fn set_sleep_state(obj: i64, state: i64) {
+    value::instance_setattr_str(obj, "_state", crate::ops::int_result(state));
+}
+
+/// Cancels a sleep timer without clobbering an already pending exception.
+fn cancel_sleep_timer(timer: i64) {
+    if timer == NONE {
+        return;
+    }
+    let pending = if exc::pending() {
+        let previous = exc::take_pending_value();
+        Some((previous, crate::heap::root_values(&[previous])))
+    } else {
+        None
+    };
+    let _ = methods::call(
+        timer,
+        b"cancel".as_ptr(),
+        6,
+        0,
+        std::ptr::null(),
+    );
+    if let Some((previous, token)) = pending {
+        if exc::pending() {
+            exc::clear();
+        }
+        exc::restore_pending_value(previous);
+        crate::heap::release_roots(token);
+    }
+}
+
+fn await_hydro_sleep_inner(obj: i64) -> i64 {
+    let mut attrs = [None; 5];
+    value::instance_get_attrs(
+        obj,
+        &["delay", "result", "_state", "_future", "_timer"],
+        &mut attrs,
+    );
+    let delay = attrs[0].unwrap_or(NONE);
+    let result_value = attrs[1].unwrap_or(NONE);
+    let state = attrs[2].and_then(value::as_integer).unwrap_or(0);
+    let future_value = attrs[3].unwrap_or(NONE);
+    let timer_value = attrs[4].unwrap_or(NONE);
+    match state {
+        0 => {
+            let seconds = match crate::modules::number(delay) {
+                Ok(seconds) => seconds,
+                Err(err) => {
+                    set_sleep_state(obj, 2);
+                    return err;
+                }
+            };
+            if seconds <= 0.0 {
+                let _ = fiber::await_yield(NONE);
+                if exc::pending() {
+                    set_sleep_state(obj, 2);
+                    return NONE;
+                }
+                set_sleep_state(obj, 2);
+                return result_value;
+            }
+            if seconds.is_nan() {
+                set_sleep_state(obj, 2);
+                return exc::raise_with_message(VALUE_ERROR, "Invalid delay: NaN (not a number)");
+            }
+            if !seconds.is_finite() {
+                set_sleep_state(obj, 2);
+                return exc::raise_with_message(OVERFLOW_ERROR, "sleep length is too large");
+            }
+            let loop_value = sleep_running_loop();
+            if loop_value == NONE {
+                set_sleep_state(obj, 2);
+                return exc::raise_with_message(RUNTIME_ERROR, "no running event loop");
+            }
+            let setup_mark = crate::heap::root_values(&[loop_value]);
+            let class = future::future_class();
+            if class == NONE || exc::pending() {
+                set_sleep_state(obj, 2);
+                crate::heap::release_roots(setup_mark);
+                return if exc::pending() {
+                    NONE
+                } else {
+                    exc::raise_with_message(RUNTIME_ERROR, "could not create Future")
+                };
+            }
+            crate::heap::push_scoped_root(class);
+            let fut = value::instance_new(class);
+            if fut == NONE || exc::pending() {
+                set_sleep_state(obj, 2);
+                crate::heap::release_roots(setup_mark);
+                return if exc::pending() {
+                    NONE
+                } else {
+                    exc::raise_with_message(RUNTIME_ERROR, "could not create Future")
+                };
+            }
+            crate::heap::push_scoped_root(fut);
+            let _ = future::future_init_internal(fut, loop_value);
+            if exc::pending() {
+                set_sleep_state(obj, 2);
+                crate::heap::release_roots(setup_mark);
+                return NONE;
+            }
+            let callback = sleep_result_callback();
+            if callback == NONE {
+                set_sleep_state(obj, 2);
+                crate::heap::release_roots(setup_mark);
+                return exc::raise_with_message(
+                    ATTRIBUTE_ERROR,
+                    "module 'asyncio.futures' has no attribute '_set_result_unless_cancelled'",
+                );
+            }
+            let args = [delay, callback, fut, result_value];
+            let timer = methods::call(loop_value, b"call_later".as_ptr(), 10, 4, args.as_ptr());
+            if exc::pending() {
+                set_sleep_state(obj, 2);
+                crate::heap::release_roots(setup_mark);
+                return NONE;
+            }
+            crate::heap::push_scoped_root(timer);
+            value::instance_set_attrs_str(
+                obj,
+                &[
+                    ("_future", fut),
+                    ("_timer", timer),
+                    ("_state", crate::ops::int_result(1)),
+                ],
+            );
+            future::future_blocking_set(fut, TRUE);
+            if exc::pending() {
+                set_sleep_state(obj, 2);
+                crate::heap::release_roots(setup_mark);
+                return NONE;
+            }
+            crate::heap::release_roots(setup_mark);
+            let _ = fiber::await_yield(fut);
+            if exc::pending() {
+                cancel_sleep_timer(timer);
+                set_sleep_state(obj, 2);
+                return NONE;
+            }
+            let outcome = future::future_get_result_internal(fut);
+            if exc::pending() {
+                cancel_sleep_timer(timer);
+                set_sleep_state(obj, 2);
+                return NONE;
+            }
+            let outcome_token = crate::heap::root_values(&[outcome]);
+            cancel_sleep_timer(timer);
+            set_sleep_state(obj, 2);
+            let failed = exc::pending();
+            crate::heap::release_roots(outcome_token);
+            if failed {
+                return NONE;
+            }
+            outcome
+        }
+        1 => {
+            set_sleep_state(obj, 2);
+            let outcome = if future_value != NONE {
+                future::future_get_result_internal(future_value)
+            } else {
+                result_value
+            };
+            if exc::pending() {
+                cancel_sleep_timer(timer_value);
+                return NONE;
+            }
+            let outcome_token = crate::heap::root_values(&[outcome]);
+            cancel_sleep_timer(timer_value);
+            let failed = exc::pending();
+            crate::heap::release_roots(outcome_token);
+            if failed {
+                return NONE;
+            }
+            outcome
+        }
+        _ => exc::raise_with_message(RUNTIME_ERROR, "cannot reuse already awaited coroutine"),
+    }
+}
+
+/// Natively awaits a `_HydroSleepAwaitable` without entering its Python
+/// `__await__`/`send` protocol.
+pub(crate) fn await_hydro_sleep(obj: i64) -> i64 {
+    let start = crate::heap::root_values(&[obj]);
+    let outcome = await_hydro_sleep_inner(obj);
+    crate::heap::release_roots(start);
+    outcome
+}
+
 /// Drives `tasks` to completion (or until one fails) outside a fiber.
 ///
 /// Used by `asyncio.gather` outside a fiber and by `hydro_await` when a
@@ -1043,7 +2104,7 @@ fn resolved_awaitable_new(result: i64) -> i64 {
     let token = crate::heap::root_values(&[class, result]);
     let instance = value::instance_new(class);
     let instance_token = crate::heap::root_values(std::slice::from_ref(&instance));
-    value::instance_setattr(instance, RESOLVED_AWAITABLE_RESULT.to_string(), result);
+    value::instance_setattr_str(instance, RESOLVED_AWAITABLE_RESULT, result);
     crate::heap::release_roots(instance_token);
     crate::heap::release_roots(token);
     instance
@@ -1310,7 +2371,7 @@ fn timeout(args: &[i64]) -> i64 {
     let roots = crate::heap::root_values(&[class, when]);
     let instance = value::instance_new(class);
     let inner = crate::heap::root_values(&[instance]);
-    value::instance_setattr(instance, TIMEOUT_WHEN.to_string(), when);
+    value::instance_setattr_str(instance, TIMEOUT_WHEN, when);
     crate::heap::release_roots(inner);
     crate::heap::release_roots(roots);
     instance
@@ -1368,7 +2429,7 @@ extern "C" fn timeout_reschedule_entry(argv: *const i64) -> i64 {
         }
     };
     let roots = crate::heap::root_values(&[instance, when]);
-    value::instance_setattr(instance, TIMEOUT_WHEN.to_string(), when);
+    value::instance_setattr_str(instance, TIMEOUT_WHEN, when);
     crate::heap::release_roots(roots);
     NONE
 }
@@ -1557,8 +2618,10 @@ fn new_event_loop() -> i64 {
     let roots = crate::heap::root_values(&[class]);
     let instance = value::instance_new(class);
     let instance_roots = crate::heap::root_values(&[instance]);
-    value::instance_setattr(instance, LOOP_CLOSED.to_string(), FALSE);
-    value::instance_setattr(instance, LOOP_EXCEPTION_HANDLER.to_string(), NONE);
+    value::instance_set_attrs_str(
+        instance,
+        &[(LOOP_CLOSED, FALSE), (LOOP_EXCEPTION_HANDLER, NONE)],
+    );
     crate::heap::release_roots(instance_roots);
     crate::heap::release_roots(roots);
     instance
@@ -1602,8 +2665,10 @@ fn ensure_running_loop_instance() -> i64 {
     let roots = crate::heap::root_values(&[class]);
     let instance = value::instance_new(class);
     let instance_roots = crate::heap::root_values(&[instance]);
-    value::instance_setattr(instance, LOOP_CLOSED.to_string(), FALSE);
-    value::instance_setattr(instance, LOOP_EXCEPTION_HANDLER.to_string(), NONE);
+    value::instance_set_attrs_str(
+        instance,
+        &[(LOOP_CLOSED, FALSE), (LOOP_EXCEPTION_HANDLER, NONE)],
+    );
     globals::registry_set(RUNNING_LOOP_KEY, instance);
     crate::heap::release_roots(instance_roots);
     crate::heap::release_roots(roots);
@@ -1785,7 +2850,7 @@ fn loop_close(instance: i64) -> i64 {
     }
     if !loop_closed(instance) {
         with_loop(|state| state.reset_work());
-        value::instance_setattr(instance, LOOP_CLOSED.to_string(), TRUE);
+        value::instance_setattr_str(instance, LOOP_CLOSED, TRUE);
     }
     NONE
 }
@@ -1836,7 +2901,7 @@ extern "C" fn loop_is_running_entry(argv: *const i64) -> i64 {
 extern "C" fn loop_set_exception_handler_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self, handler]`.
     let (instance, handler) = unsafe { (*argv, *argv.add(1)) };
-    value::instance_setattr(instance, LOOP_EXCEPTION_HANDLER.to_string(), handler);
+    value::instance_setattr_str(instance, LOOP_EXCEPTION_HANDLER, handler);
     NONE
 }
 
@@ -2088,6 +3153,9 @@ fn accelerator_value(name: &str) -> Option<i64> {
 /// `AttributeError` the legacy arm raised.
 fn constant_module(module: &str, name: &str) -> Option<i64> {
     if module == "_asyncio" {
+        if name == "_hydro_sleep" {
+            return Some(hydro_sleep_function());
+        }
         return future::module_value(name).or_else(|| task::module_value(name));
     }
     if module == "asyncio.events" && name == "_event_loop_policy" {
@@ -2116,6 +3184,15 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
 /// every other name falls through to the central spec.
 fn getattr_module(module: &str, name: &str) -> Option<i64> {
     if module == "_asyncio" {
+        if name == "_hydro_sleep" {
+            return Some(hydro_sleep_function());
+        }
+        if name == "_HydroLock" {
+            return Some(sync::lock_class());
+        }
+        if name == "_HydroEvent" {
+            return Some(sync::event_class());
+        }
         if let Some(value) = future::module_value(name).or_else(|| task::module_value(name)) {
             return Some(value);
         }

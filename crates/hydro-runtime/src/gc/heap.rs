@@ -2273,6 +2273,7 @@ unsafe fn push_white_children(addr: usize, addresses: &AddressSet, out: &mut Vec
             push(state.format_spec);
         }
         ObjDataRef::MemIo(_) => {}
+        ObjDataRef::Complex(_) => {}
         _ => {}
     }
 }
@@ -5920,7 +5921,8 @@ unsafe fn trace(addr: usize) {
                 | ObjDataRef::StdStream(_)
                 | ObjDataRef::BigInt(_)
                 | ObjDataRef::Code(_)
-                | ObjDataRef::MemIo(_) => {}
+                | ObjDataRef::MemIo(_)
+                | ObjDataRef::Complex(_) => {}
                 // A string accumulator is traced with its own kind above,
                 // where the graph lock protects its materialised edge.
                 ObjDataRef::StrBuilder(_) => {}

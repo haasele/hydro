@@ -4,6 +4,8 @@
 //! them like any other instance attribute), matching CPython 3.14.9's
 //! `Modules/_asynciomodule.c` and `Lib/asyncio/futures.py` semantics.
 
+use std::cell::Cell;
+
 use crate::container;
 use crate::core::globals;
 use crate::core::methods;
@@ -28,6 +30,7 @@ pub(crate) const FUT_CANCELLED_EXC: &str = "\0aio_cancelled_exc";
 pub(crate) const FUT_LOG_TB: &str = "\0aio_log_tb";
 pub(crate) const FUT_BLOCKING: &str = "\0aio_blocking";
 pub(crate) const FUT_AWAITED_BY: &str = "\0aio_awaited_by";
+pub(crate) const FUT_TASK_WAITER: &str = "\0aio_task_waiter";
 
 /// Hidden state of a `FutureIter`: the future it is iterating, or `NONE` once
 /// the iterator has been cleared/closed.
@@ -40,6 +43,24 @@ pub(crate) const FUTURE_FINISHED: i64 = 2;
 
 const FUTURE_KEY: &str = "asyncio._asyncio.Future";
 const FUTURE_ITER_KEY: &str = "asyncio._asyncio.FutureIter";
+
+thread_local! {
+    static FUTURE_CLASS_CACHE: Cell<(u64, i64)> = const { Cell::new((u64::MAX, NONE)) };
+}
+
+fn cached_future_class() -> Option<i64> {
+    let generation = heap::generation();
+    let (cached_generation, cached) = FUTURE_CLASS_CACHE.with(Cell::get);
+    if cached_generation == generation && cached != NONE {
+        return Some(cached);
+    }
+    let class = globals::registry_get(FUTURE_KEY)?;
+    if class == NONE {
+        return None;
+    }
+    FUTURE_CLASS_CACHE.with(|cell| cell.set((generation, class)));
+    Some(class)
+}
 const INVALID_STATE_ERROR_KEY: &str = "asyncio._asyncio.InvalidStateError.class";
 
 /// Keeps scoped GC roots reachable until the enclosing function returns.
@@ -316,13 +337,35 @@ pub(crate) fn future_alive(obj: i64) -> bool {
     value::instance_attr(obj, FUT_LOOP).is_some_and(|loop_value| loop_value != NONE)
 }
 
-pub(crate) fn future_state(obj: i64) -> i64 {
-    if !future_alive(obj) {
-        return -1;
+/// Reads `FUT_LOOP` and `FUT_STATE` under one attribute-table lock.
+///
+/// Returns `(loop_value, state)`; a future without a live loop reports state
+/// `-1`, matching [`future_state`].
+pub(crate) fn future_state_and_loop(obj: i64) -> (i64, i64) {
+    let mut out = [None, None];
+    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_STATE], &mut out);
+    let loop_value = out[0].unwrap_or(NONE);
+    if loop_value == NONE {
+        return (NONE, -1);
     }
-    value::instance_attr(obj, FUT_STATE)
+    let state = out[1]
         .and_then(value::as_integer)
-        .unwrap_or(FUTURE_PENDING)
+        .unwrap_or(FUTURE_PENDING);
+    (loop_value, state)
+}
+
+/// Reads `FUT_LOOP` and `FUT_BLOCKING` under one lock; the boolean reports
+/// `future_blocking_get(obj) == TRUE`.
+pub(crate) fn future_loop_and_blocking(obj: i64) -> (i64, bool) {
+    let mut out = [None, None];
+    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_BLOCKING], &mut out);
+    let loop_value = out[0].unwrap_or(NONE);
+    let alive = out[0].is_some_and(|item| item != NONE);
+    (loop_value, alive && out[1] == Some(TRUE))
+}
+
+pub(crate) fn future_state(obj: i64) -> i64 {
+    future_state_and_loop(obj).1
 }
 
 pub(crate) fn future_result_value(obj: i64) -> i64 {
@@ -344,14 +387,14 @@ pub(crate) fn future_cancel_message(obj: i64) -> i64 {
 pub(crate) fn future_cancelled_exc_take(obj: i64) -> i64 {
     let stored = value::instance_attr(obj, FUT_CANCELLED_EXC).unwrap_or(NONE);
     if stored != NONE {
-        value::instance_setattr(obj, FUT_CANCELLED_EXC.to_string(), NONE);
+        value::instance_setattr_str(obj, FUT_CANCELLED_EXC, NONE);
     }
     stored
 }
 
 /// Setter backing `_cancel_message` (stores any value verbatim).
 pub(crate) fn future_set_cancel_message(obj: i64, value: i64) -> i64 {
-    value::instance_setattr(obj, FUT_CANCEL_MSG.to_string(), value);
+    value::instance_setattr_str(obj, FUT_CANCEL_MSG, value);
     NONE
 }
 
@@ -363,7 +406,7 @@ pub(crate) fn future_init_internal(obj: i64, loop_arg: i64) -> i64 {
     // name allocation and a lock, and more than eight make the table build a
     // name index per object). A repeated `__init__` removes whatever the
     // earlier life left behind first.
-    if value::instance_attr(obj, FUT_STATE).is_some() {
+    if value::instance_has_reserved_attrs(obj) {
         for name in [
             FUT_RESULT,
             FUT_EXCEPTION,
@@ -375,13 +418,11 @@ pub(crate) fn future_init_internal(obj: i64, loop_arg: i64) -> i64 {
             FUT_LOG_TB,
             FUT_BLOCKING,
             FUT_AWAITED_BY,
+            FUT_TASK_WAITER,
         ] {
             value::instance_remove_attr(obj, name);
         }
     }
-    value::instance_setattr(obj, FUT_STATE.to_string(), tagged_int(FUTURE_PENDING));
-    value::instance_setattr(obj, FUT_LOOP.to_string(), NONE);
-
     let loop_value = if loop_arg == NONE {
         let resolved = super::task::get_event_loop_internal();
         if exc::pending() {
@@ -392,9 +433,15 @@ pub(crate) fn future_init_internal(obj: i64, loop_arg: i64) -> i64 {
         loop_arg
     };
     heap::push_scoped_root(loop_value);
-    value::instance_setattr(obj, FUT_LOOP.to_string(), loop_value);
+    value::instance_set_attrs_str(
+        obj,
+        &[
+            (FUT_STATE, tagged_int(FUTURE_PENDING)),
+            (FUT_LOOP, loop_value),
+        ],
+    );
 
-    let debug = methods::call(loop_value, b"get_debug".as_ptr(), 9, 0, std::ptr::null());
+    let debug = super::loop_get_debug(loop_value);
     if exc::pending() {
         return NONE;
     }
@@ -429,20 +476,71 @@ pub(crate) fn future_init_internal(obj: i64, loop_arg: i64) -> i64 {
             exc::clear();
         } else {
             heap::push_scoped_root(captured);
-            value::instance_setattr(obj, FUT_SOURCE_TB.to_string(), captured);
+            value::instance_setattr_str(obj, FUT_SOURCE_TB, captured);
         }
     }
     NONE
 }
 
+/// Resets a private waiter Future back to pending for reuse by another
+/// internal wait. The Future is not exposed to Python code (`Lock` keeps it
+/// only in its waiter queue); all public fields return their pending defaults.
+pub(crate) fn future_reset_pending_for_reuse(obj: i64, loop_value: i64) -> bool {
+    if !is_exact_future(obj) {
+        return false;
+    }
+    value::instance_set_attrs_str(
+        obj,
+        &[
+            (FUT_STATE, tagged_int(FUTURE_PENDING)),
+            (FUT_LOOP, loop_value),
+            (FUT_RESULT, NONE),
+            (FUT_EXCEPTION, NONE),
+            (FUT_CALLBACKS, NONE),
+            (FUT_AWAITED_BY, NONE),
+            (FUT_TASK_WAITER, NONE),
+            (FUT_LOG_TB, FALSE),
+            (FUT_BLOCKING, FALSE),
+        ],
+    );
+    !exc::pending()
+}
+
+/// Attaches an exact Task as the Future's wakeup waiter without allocating a
+/// callback-list entry. Returns `TRUE` on success; `FALSE` keeps the generic
+/// callback path (existing callbacks, multiple waiters or a settled Future).
+pub(crate) fn future_add_task_waiter_internal(obj: i64, task: i64) -> i64 {
+    let _roots = RootGuard::new(&[obj, task]);
+    let mut out = [None, None, None, None];
+    value::instance_get_attrs(
+        obj,
+        &[FUT_LOOP, FUT_STATE, FUT_CALLBACKS, FUT_TASK_WAITER],
+        &mut out,
+    );
+    if out[0].unwrap_or(NONE) == NONE {
+        return exc::raise_with_message(RUNTIME_ERROR, "uninitialized Future object");
+    }
+    let state = out[1].and_then(value::as_integer).unwrap_or(FUTURE_PENDING);
+    if state != FUTURE_PENDING
+        || out[2].unwrap_or(NONE) != NONE
+        || out[3].unwrap_or(NONE) != NONE
+    {
+        return FALSE;
+    }
+    value::instance_setattr_str(obj, FUT_TASK_WAITER, task);
+    TRUE
+}
+
 pub(crate) fn future_finalize_internal(obj: i64) -> i64 {
-    if !future_alive(obj) || value::instance_attr(obj, FUT_LOG_TB) != Some(TRUE) {
+    let mut out = [None, None, None];
+    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_LOG_TB, FUT_EXCEPTION], &mut out);
+    let loop_value = out[0].unwrap_or(NONE);
+    if loop_value == NONE || out[1] != Some(TRUE) {
         return NONE;
     }
-    value::instance_setattr(obj, FUT_LOG_TB.to_string(), FALSE);
-    let exception = value::instance_attr(obj, FUT_EXCEPTION).unwrap_or(NONE);
-    let loop_value = value::instance_attr(obj, FUT_LOOP).unwrap_or(NONE);
-    if exception == NONE || loop_value == NONE {
+    value::instance_setattr_str(obj, FUT_LOG_TB, FALSE);
+    let exception = out[2].unwrap_or(NONE);
+    if exception == NONE {
         return NONE;
     }
 
@@ -507,21 +605,23 @@ pub(crate) fn future_finalize_internal(obj: i64) -> i64 {
 pub(crate) fn future_make_cancelled_error_internal(obj: i64) -> i64 {
     let stored = value::instance_attr(obj, FUT_CANCELLED_EXC).unwrap_or(NONE);
     if stored != NONE {
-        value::instance_setattr(obj, FUT_CANCELLED_EXC.to_string(), NONE);
+        value::instance_setattr_str(obj, FUT_CANCELLED_EXC, NONE);
         return stored;
     }
     let _roots = RootGuard::new(&[obj]);
     future_make_cancelled_error(obj)
 }
 
-pub(crate) fn future_cancel_internal(obj: i64, msg: i64) -> i64 {
+fn future_cancel_pending(obj: i64, msg: i64) -> i64 {
     let _roots = RootGuard::new(&[obj, msg]);
-    value::instance_setattr(obj, FUT_LOG_TB.to_string(), FALSE);
-    if future_state(obj) != FUTURE_PENDING {
-        return FALSE;
-    }
-    value::instance_setattr(obj, FUT_STATE.to_string(), tagged_int(FUTURE_CANCELLED));
-    value::instance_setattr(obj, FUT_CANCEL_MSG.to_string(), msg);
+    value::instance_set_attrs_str(
+        obj,
+        &[
+            (FUT_LOG_TB, FALSE),
+            (FUT_STATE, tagged_int(FUTURE_CANCELLED)),
+            (FUT_CANCEL_MSG, msg),
+        ],
+    );
     future_schedule_callbacks_internal(obj);
     if exc::pending() {
         return NONE;
@@ -529,13 +629,23 @@ pub(crate) fn future_cancel_internal(obj: i64, msg: i64) -> i64 {
     TRUE
 }
 
-pub(crate) fn future_set_result_internal(obj: i64, result: i64) -> i64 {
+pub(crate) fn future_cancel_internal(obj: i64, msg: i64) -> i64 {
     if future_state(obj) != FUTURE_PENDING {
-        return raise_invalid_state("invalid state");
+        value::instance_setattr_str(obj, FUT_LOG_TB, FALSE);
+        return FALSE;
     }
+    future_cancel_pending(obj, msg)
+}
+
+fn future_set_result_pending(obj: i64, result: i64) -> i64 {
     let _roots = RootGuard::new(&[obj, result]);
-    value::instance_setattr(obj, FUT_RESULT.to_string(), result);
-    value::instance_setattr(obj, FUT_STATE.to_string(), tagged_int(FUTURE_FINISHED));
+    value::instance_set_attrs_str(
+        obj,
+        &[
+            (FUT_RESULT, result),
+            (FUT_STATE, tagged_int(FUTURE_FINISHED)),
+        ],
+    );
     future_schedule_callbacks_internal(obj);
     if exc::pending() {
         return NONE;
@@ -543,10 +653,21 @@ pub(crate) fn future_set_result_internal(obj: i64, result: i64) -> i64 {
     NONE
 }
 
+pub(crate) fn future_set_result_internal(obj: i64, result: i64) -> i64 {
+    if future_state(obj) != FUTURE_PENDING {
+        return raise_invalid_state("invalid state");
+    }
+    future_set_result_pending(obj, result)
+}
+
 pub(crate) fn future_set_exception_internal(obj: i64, exception: i64) -> i64 {
     if future_state(obj) != FUTURE_PENDING {
         return raise_invalid_state("invalid state");
     }
+    future_set_exception_pending(obj, exception)
+}
+
+fn future_set_exception_pending(obj: i64, exception: i64) -> i64 {
     let _roots = RootGuard::new(&[obj, exception]);
     let mut exception_value;
     if exc::is_exception_class(exception) {
@@ -599,22 +720,36 @@ pub(crate) fn future_set_exception_internal(obj: i64, exception: i64) -> i64 {
     if traceback != NONE {
         heap::push_scoped_root(traceback);
     }
-    value::instance_setattr(obj, FUT_EXCEPTION.to_string(), exception_value);
-    value::instance_setattr(obj, FUT_EXCEPTION_TB.to_string(), traceback);
-    value::instance_setattr(obj, FUT_STATE.to_string(), tagged_int(FUTURE_FINISHED));
+    value::instance_set_attrs_str(
+        obj,
+        &[
+            (FUT_EXCEPTION, exception_value),
+            (FUT_EXCEPTION_TB, traceback),
+            (FUT_STATE, tagged_int(FUTURE_FINISHED)),
+        ],
+    );
     future_schedule_callbacks_internal(obj);
     if exc::pending() {
         return NONE;
     }
-    value::instance_setattr(obj, FUT_LOG_TB.to_string(), TRUE);
+    value::instance_setattr_str(obj, FUT_LOG_TB, TRUE);
     NONE
 }
 
 pub(crate) fn future_get_result_internal(obj: i64) -> i64 {
-    if !future_alive(obj) {
+    let mut out = [None, None, None, None, None];
+    value::instance_get_attrs(
+        obj,
+        &[FUT_LOOP, FUT_STATE, FUT_RESULT, FUT_EXCEPTION, FUT_EXCEPTION_TB],
+        &mut out,
+    );
+    let loop_value = out[0].unwrap_or(NONE);
+    if loop_value == NONE {
         return raise_invalid_state("Future object is not initialized.");
     }
-    let state = future_state(obj);
+    let state = out[1]
+        .and_then(value::as_integer)
+        .unwrap_or(FUTURE_PENDING);
     if state == FUTURE_CANCELLED {
         let error = future_make_cancelled_error_internal(obj);
         if exc::pending() {
@@ -626,26 +761,31 @@ pub(crate) fn future_get_result_internal(obj: i64) -> i64 {
     if state != FUTURE_FINISHED {
         return raise_invalid_state("Result is not set.");
     }
-    value::instance_setattr(obj, FUT_LOG_TB.to_string(), FALSE);
-    let exception = value::instance_attr(obj, FUT_EXCEPTION).unwrap_or(NONE);
+    value::instance_setattr_str(obj, FUT_LOG_TB, FALSE);
+    let exception = out[3].unwrap_or(NONE);
     if exception != NONE {
-        let traceback = value::instance_attr(obj, FUT_EXCEPTION_TB).unwrap_or(NONE);
+        let traceback = out[4].unwrap_or(NONE);
         if value::exception_data(exception).is_some() {
             exc::set_exception_traceback(exception, traceback);
         }
-        value::instance_setattr(obj, FUT_EXCEPTION_TB.to_string(), NONE);
+        value::instance_setattr_str(obj, FUT_EXCEPTION_TB, NONE);
         let _roots = RootGuard::new(&[exception]);
         heap::push_scoped_root(exception);
         return exc::raise_value(exception);
     }
-    value::instance_attr(obj, FUT_RESULT).unwrap_or(NONE)
+    out[2].unwrap_or(NONE)
 }
 
 pub(crate) fn future_get_exception_internal(obj: i64) -> i64 {
-    if !future_alive(obj) {
+    let mut out = [None, None, None];
+    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_STATE, FUT_EXCEPTION], &mut out);
+    let loop_value = out[0].unwrap_or(NONE);
+    if loop_value == NONE {
         return raise_invalid_state("Future object is not initialized.");
     }
-    let state = future_state(obj);
+    let state = out[1]
+        .and_then(value::as_integer)
+        .unwrap_or(FUTURE_PENDING);
     if state == FUTURE_CANCELLED {
         let error = future_make_cancelled_error_internal(obj);
         if exc::pending() {
@@ -657,9 +797,9 @@ pub(crate) fn future_get_exception_internal(obj: i64) -> i64 {
     if state != FUTURE_FINISHED {
         return raise_invalid_state("Exception is not set.");
     }
-    let exception = value::instance_attr(obj, FUT_EXCEPTION).unwrap_or(NONE);
+    let exception = out[2].unwrap_or(NONE);
     if exception != NONE {
-        value::instance_setattr(obj, FUT_LOG_TB.to_string(), FALSE);
+        value::instance_setattr_str(obj, FUT_LOG_TB, FALSE);
         return exception;
     }
     NONE
@@ -667,9 +807,15 @@ pub(crate) fn future_get_exception_internal(obj: i64) -> i64 {
 
 pub(crate) fn future_add_done_callback_internal(obj: i64, fn_val: i64, context: i64) -> i64 {
     let _roots = RootGuard::new(&[obj, fn_val, context]);
-    if !future_alive(obj) {
+    let mut out = [None, None, None];
+    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_STATE, FUT_CALLBACKS], &mut out);
+    let loop_value = out[0].unwrap_or(NONE);
+    if loop_value == NONE {
         return exc::raise_with_message(RUNTIME_ERROR, "uninitialized Future object");
     }
+    let state = out[1]
+        .and_then(value::as_integer)
+        .unwrap_or(FUTURE_PENDING);
     let context_value = if context == NONE {
         let copied = crate::modules::contextvars::call("copy_context", &[]);
         if exc::pending() {
@@ -681,51 +827,68 @@ pub(crate) fn future_add_done_callback_internal(obj: i64, fn_val: i64, context: 
         context
     };
 
-    if future_state(obj) != FUTURE_PENDING {
-        let loop_value = future_loop_value(obj);
+    if state != FUTURE_PENDING {
         let _ = call_soon_with_context(loop_value, fn_val, obj, context_value);
         return NONE;
     }
 
-    let entry = value::tuple_new(vec![fn_val, context_value]);
-    heap::push_scoped_root(entry);
-    let callbacks = value::instance_attr(obj, FUT_CALLBACKS).unwrap_or(NONE);
+    let callbacks = out[2].unwrap_or(NONE);
     if callbacks == NONE {
-        let list = value::list_new(vec![entry]);
+        let list = value::list_new(vec![fn_val, context_value]);
         heap::push_scoped_root(list);
-        value::instance_setattr(obj, FUT_CALLBACKS.to_string(), list);
+        value::instance_setattr_str(obj, FUT_CALLBACKS, list);
         NONE
     } else {
-        let _ = container::list_append(callbacks, entry);
+        let _ = container::list_append(callbacks, fn_val);
+        if exc::pending() {
+            return NONE;
+        }
+        let _ = container::list_append(callbacks, context_value);
         NONE
     }
 }
 
 pub(crate) fn future_remove_done_callback_internal(obj: i64, fn_val: i64) -> i64 {
     let _roots = RootGuard::new(&[obj, fn_val]);
-    if !future_alive(obj) {
+    let mut out = [None, None, None];
+    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_CALLBACKS, FUT_TASK_WAITER], &mut out);
+    if !out[0].is_some_and(|item| item != NONE) {
         return exc::raise_with_message(RUNTIME_ERROR, "uninitialized Future object");
     }
-    let callbacks = value::instance_attr(obj, FUT_CALLBACKS).unwrap_or(NONE);
+    let mut removed: i64 = 0;
+    let task_waiter = out[2].unwrap_or(NONE);
+    if task_waiter != NONE {
+        if let Some(receiver) = super::task::wakeup_callback_task(fn_val) {
+            if crate::core::ops::identical(receiver, task_waiter) {
+                value::instance_setattr_str(obj, FUT_TASK_WAITER, NONE);
+                removed = 1;
+            }
+        }
+    }
+    let callbacks = out[1].unwrap_or(NONE);
     if callbacks == NONE {
-        return tagged_int(0);
+        return tagged_int(removed);
     }
     heap::push_scoped_root(callbacks);
-    let Some(items) = value::as_list(callbacks).map(|slice| slice.to_vec()) else {
-        return tagged_int(0);
+    let Some(items) = value::as_list(callbacks) else {
+        return tagged_int(removed);
     };
-
+    let pair_count = items.len() / 2;
     let mut kept: Vec<i64> = Vec::with_capacity(items.len());
-    let mut removed: i64 = 0;
-    for item in items {
-        let Some(tuple) = value::as_tuple(item) else {
-            kept.push(item);
-            continue;
+    // Copy the list only before an equality hook can re-enter and mutate it.
+    let mut snapshot: Option<Vec<i64>> = None;
+    let mut index = 0;
+    while index < pair_count {
+        let (callback, context) = match &snapshot {
+            Some(owned) => (owned[index * 2], owned[index * 2 + 1]),
+            None => (items[index * 2], items[index * 2 + 1]),
         };
-        let callback = tuple.first().copied().unwrap_or(NONE);
         let equal = if callback == fn_val {
             true
         } else {
+            if snapshot.is_none() {
+                snapshot = Some(items.to_vec());
+            }
             let equality = container::equals(callback, fn_val);
             if exc::pending() {
                 return NONE;
@@ -735,18 +898,20 @@ pub(crate) fn future_remove_done_callback_internal(obj: i64, fn_val: i64) -> i64
         if equal {
             removed += 1;
         } else {
-            kept.push(item);
+            kept.push(callback);
+            kept.push(context);
         }
+        index += 1;
     }
     if removed == 0 {
         return tagged_int(0);
     }
     if kept.is_empty() {
-        value::instance_setattr(obj, FUT_CALLBACKS.to_string(), NONE);
+        value::instance_setattr_str(obj, FUT_CALLBACKS, NONE);
     } else {
         let list = value::list_new(kept);
         heap::push_scoped_root(list);
-        value::instance_setattr(obj, FUT_CALLBACKS.to_string(), list);
+        value::instance_setattr_str(obj, FUT_CALLBACKS, list);
     }
     tagged_int(removed)
 }
@@ -755,25 +920,39 @@ pub(crate) fn future_schedule_callbacks_internal(obj: i64) -> i64 {
     let _roots = RootGuard::new(&[obj]);
     super::task::task_unregister_if_task(obj);
 
-    let callbacks = value::instance_attr(obj, FUT_CALLBACKS).unwrap_or(NONE);
+    let mut out = [None, None, None];
+    value::instance_get_attrs(
+        obj,
+        &[FUT_CALLBACKS, FUT_LOOP, FUT_TASK_WAITER],
+        &mut out,
+    );
+    let callbacks = out[0].unwrap_or(NONE);
+    let task_waiter = out[2].unwrap_or(NONE);
+    let loop_value = out[1].unwrap_or(NONE);
+    if task_waiter != NONE {
+        value::instance_setattr_str(obj, FUT_TASK_WAITER, NONE);
+        let _ = super::task::schedule_task_wakeup(loop_value, task_waiter, obj);
+        if exc::pending() {
+            return NONE;
+        }
+    }
     if callbacks == NONE {
         return NONE;
     }
     heap::push_scoped_root(callbacks);
-    let items = value::as_list(callbacks)
-        .map(|slice| slice.to_vec())
-        .unwrap_or_default();
-    value::instance_setattr(obj, FUT_CALLBACKS.to_string(), NONE);
-    let loop_value = value::instance_attr(obj, FUT_LOOP).unwrap_or(NONE);
-    for item in items {
-        let Some(tuple) = value::as_tuple(item) else {
-            continue;
-        };
-        let callback = tuple.first().copied().unwrap_or(NONE);
-        let context = tuple.get(1).copied().unwrap_or(NONE);
-        let _ = call_soon_with_context(loop_value, callback, obj, context);
-        if exc::pending() {
-            return NONE;
+    value::instance_setattr_str(obj, FUT_CALLBACKS, NONE);
+    if let Some(items) = value::as_list(callbacks) {
+        let mut index = 0;
+        while index + 1 < items.len() {
+            let callback = items[index];
+            let context = items[index + 1];
+            if super::task::try_schedule_cached_wakeup(loop_value, callback, obj, context).is_none() {
+                let _ = super::schedule_soon(loop_value, callback, obj, context);
+            }
+            if exc::pending() {
+                return NONE;
+            }
+            index += 2;
         }
     }
     NONE
@@ -786,7 +965,7 @@ pub(crate) fn future_awaited_by_add_internal(fut: i64, waiter: i64) -> i64 {
     }
     let current = value::instance_attr(fut, FUT_AWAITED_BY).unwrap_or(NONE);
     if current == NONE {
-        value::instance_setattr(fut, FUT_AWAITED_BY.to_string(), waiter);
+        value::instance_setattr_str(fut, FUT_AWAITED_BY, waiter);
         return NONE;
     }
     if value::is_plain_set(current) {
@@ -798,7 +977,7 @@ pub(crate) fn future_awaited_by_add_internal(fut: i64, waiter: i64) -> i64 {
         return NONE;
     }
     heap::push_scoped_root(set);
-    value::instance_setattr(fut, FUT_AWAITED_BY.to_string(), set);
+    value::instance_setattr_str(fut, FUT_AWAITED_BY, set);
     NONE
 }
 
@@ -812,7 +991,7 @@ pub(crate) fn future_awaited_by_discard_internal(fut: i64, waiter: i64) -> i64 {
         return NONE;
     }
     if current == waiter {
-        value::instance_setattr(fut, FUT_AWAITED_BY.to_string(), NONE);
+        value::instance_setattr_str(fut, FUT_AWAITED_BY, NONE);
         return NONE;
     }
     if value::is_plain_set(current) {
@@ -843,7 +1022,7 @@ pub(crate) fn future_awaited_by_get(obj: i64) -> i64 {
 }
 
 pub(crate) fn future_blocking_get(obj: i64) -> i64 {
-    if future_alive(obj) && value::instance_attr(obj, FUT_BLOCKING) == Some(TRUE) {
+    if future_loop_and_blocking(obj).1 {
         TRUE
     } else {
         FALSE
@@ -859,19 +1038,17 @@ pub(crate) fn future_blocking_set(obj: i64, value: i64) -> i64 {
     if exc::pending() {
         return NONE;
     }
-    value::instance_setattr(
-        obj,
-        FUT_BLOCKING.to_string(),
-        if is_true { TRUE } else { FALSE },
-    );
+    value::instance_setattr_str(obj, FUT_BLOCKING, if is_true { TRUE } else { FALSE });
     NONE
 }
 
 pub(crate) fn future_log_traceback_get(obj: i64) -> i64 {
-    if !ensure_alive_runtime(obj) {
-        return NONE;
+    let mut out = [None, None];
+    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_LOG_TB], &mut out);
+    if !out[0].is_some_and(|item| item != NONE) {
+        return exc::raise_with_message(RUNTIME_ERROR, "Future object is not initialized.");
     }
-    if value::instance_attr(obj, FUT_LOG_TB) == Some(TRUE) {
+    if out[1] == Some(TRUE) {
         TRUE
     } else {
         FALSE
@@ -887,32 +1064,20 @@ pub(crate) fn future_log_traceback_set(obj: i64, value: i64) -> i64 {
     if is_true {
         return exc::raise_with_message(VALUE_ERROR, "_log_traceback can only be set to False");
     }
-    value::instance_setattr(obj, FUT_LOG_TB.to_string(), FALSE);
+    value::instance_setattr_str(obj, FUT_LOG_TB, FALSE);
     NONE
 }
 
 pub(crate) fn future_get_loop_internal(obj: i64) -> i64 {
-    if !future_alive(obj) {
+    let (loop_value, _) = future_state_and_loop(obj);
+    if loop_value == NONE {
         return exc::raise_with_message(RUNTIME_ERROR, "Future object is not initialized.");
     }
-    future_loop_value(obj)
+    loop_value
 }
 
 fn call_soon_with_context(loop_value: i64, callback: i64, arg: i64, context: i64) -> i64 {
-    let _roots = RootGuard::new(&[loop_value, callback, arg, context]);
-    let key = value::str_alloc("context".to_string());
-    heap::push_scoped_root(key);
-    let argv = [callback, arg];
-    let pairs = [key, context];
-    methods::call_kw(
-        loop_value,
-        b"call_soon".as_ptr(),
-        9,
-        2,
-        argv.as_ptr(),
-        1,
-        pairs.as_ptr(),
-    )
+    super::schedule_soon(loop_value, callback, arg, context)
 }
 
 // -------------------------------------------------------------------------
@@ -920,7 +1085,7 @@ fn call_soon_with_context(loop_value: i64, callback: i64, arg: i64, context: i64
 // -------------------------------------------------------------------------
 
 pub(crate) fn future_class() -> i64 {
-    if let Some(cached) = globals::registry_get(FUTURE_KEY) {
+    if let Some(cached) = cached_future_class() {
         return cached;
     }
     let _roots = RootGuard::new(&[]);
@@ -1091,6 +1256,7 @@ pub(crate) fn future_class() -> i64 {
     let class = value::class_new_full("Future".to_string(), NONE, methods, attrs);
     if class != NONE && !exc::pending() {
         globals::registry_set(FUTURE_KEY, class);
+        FUTURE_CLASS_CACHE.with(|cell| cell.set((heap::generation(), class)));
     }
     class
 }
@@ -1110,16 +1276,23 @@ extern "C" fn future_init_entry(argv: *const i64) -> i64 {
 extern "C" fn future_cancel_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self, msg]`.
     let (obj, msg) = unsafe { (*argv, *argv.add(1)) };
-    if !ensure_alive_runtime(obj) {
+    let (loop_value, state) = future_state_and_loop(obj);
+    if loop_value == NONE {
+        let _ = ensure_alive_runtime(obj);
         return NONE;
     }
-    future_cancel_internal(obj, msg)
+    if state != FUTURE_PENDING {
+        value::instance_setattr_str(obj, FUT_LOG_TB, FALSE);
+        return FALSE;
+    }
+    future_cancel_pending(obj, msg)
 }
 
 extern "C" fn future_cancelled_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     let obj = unsafe { *argv };
-    if future_alive(obj) && future_state(obj) == FUTURE_CANCELLED {
+    let (loop_value, state) = future_state_and_loop(obj);
+    if loop_value != NONE && state == FUTURE_CANCELLED {
         TRUE
     } else {
         FALSE
@@ -1129,7 +1302,8 @@ extern "C" fn future_cancelled_entry(argv: *const i64) -> i64 {
 extern "C" fn future_done_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     let obj = unsafe { *argv };
-    if !future_alive(obj) || future_state(obj) == FUTURE_PENDING {
+    let (loop_value, state) = future_state_and_loop(obj);
+    if loop_value == NONE || state == FUTURE_PENDING {
         FALSE
     } else {
         TRUE
@@ -1149,19 +1323,29 @@ extern "C" fn future_exception_entry(argv: *const i64) -> i64 {
 extern "C" fn future_set_result_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self, result]`.
     let (obj, result) = unsafe { (*argv, *argv.add(1)) };
-    if !ensure_alive_runtime(obj) {
+    let (loop_value, state) = future_state_and_loop(obj);
+    if loop_value == NONE {
+        let _ = ensure_alive_runtime(obj);
         return NONE;
     }
-    future_set_result_internal(obj, result)
+    if state != FUTURE_PENDING {
+        return raise_invalid_state("invalid state");
+    }
+    future_set_result_pending(obj, result)
 }
 
 extern "C" fn future_set_exception_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self, exception]`.
     let (obj, exception) = unsafe { (*argv, *argv.add(1)) };
-    if !ensure_alive_runtime(obj) {
+    let (loop_value, state) = future_state_and_loop(obj);
+    if loop_value == NONE {
+        let _ = ensure_alive_runtime(obj);
         return NONE;
     }
-    future_set_exception_internal(obj, exception)
+    if state != FUTURE_PENDING {
+        return raise_invalid_state("invalid state");
+    }
+    future_set_exception_pending(obj, exception)
 }
 
 extern "C" fn future_add_done_callback_entry(argv: *const i64) -> i64 {
@@ -1235,10 +1419,11 @@ extern "C" fn future_repr_entry(argv: *const i64) -> i64 {
 extern "C" fn future_state_get_entry(argv: *const i64) -> i64 {
     // SAFETY: the property binder passes `[self]`.
     let obj = unsafe { *argv };
-    if !ensure_alive_runtime(obj) {
-        return NONE;
+    let (loop_value, state) = future_state_and_loop(obj);
+    if loop_value == NONE {
+        return exc::raise_with_message(RUNTIME_ERROR, "Future object is not initialized.");
     }
-    let label = match future_state(obj) {
+    let label = match state {
         FUTURE_CANCELLED => "CANCELLED",
         FUTURE_FINISHED => "FINISHED",
         _ => "PENDING",
@@ -1249,37 +1434,40 @@ extern "C" fn future_state_get_entry(argv: *const i64) -> i64 {
 extern "C" fn future_result_get_entry(argv: *const i64) -> i64 {
     // SAFETY: the property binder passes `[self]`.
     let obj = unsafe { *argv };
-    if !ensure_alive_runtime(obj) {
-        return NONE;
+    let mut out = [None, None];
+    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_RESULT], &mut out);
+    if !out[0].is_some_and(|item| item != NONE) {
+        return exc::raise_with_message(RUNTIME_ERROR, "Future object is not initialized.");
     }
-    value::instance_attr(obj, FUT_RESULT).unwrap_or(NONE)
+    out[1].unwrap_or(NONE)
 }
 
 extern "C" fn future_exception_get_entry(argv: *const i64) -> i64 {
     // SAFETY: the property binder passes `[self]`.
     let obj = unsafe { *argv };
-    if !ensure_alive_runtime(obj) {
-        return NONE;
+    let mut out = [None, None];
+    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_EXCEPTION], &mut out);
+    if !out[0].is_some_and(|item| item != NONE) {
+        return exc::raise_with_message(RUNTIME_ERROR, "Future object is not initialized.");
     }
-    value::instance_attr(obj, FUT_EXCEPTION).unwrap_or(NONE)
+    out[1].unwrap_or(NONE)
 }
 
 extern "C" fn future_loop_get_entry(argv: *const i64) -> i64 {
     // SAFETY: the property binder passes `[self]`.
     let obj = unsafe { *argv };
-    if !future_alive(obj) {
-        return NONE;
-    }
     value::instance_attr(obj, FUT_LOOP).unwrap_or(NONE)
 }
 
 extern "C" fn future_callbacks_get_entry(argv: *const i64) -> i64 {
     // SAFETY: the property binder passes `[self]`.
     let obj = unsafe { *argv };
-    if !ensure_alive_runtime(obj) {
-        return NONE;
+    let mut out = [None, None];
+    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_CALLBACKS], &mut out);
+    if !out[0].is_some_and(|item| item != NONE) {
+        return exc::raise_with_message(RUNTIME_ERROR, "Future object is not initialized.");
     }
-    let callbacks = value::instance_attr(obj, FUT_CALLBACKS).unwrap_or(NONE);
+    let callbacks = out[1].unwrap_or(NONE);
     if callbacks == NONE {
         return NONE;
     }
@@ -1287,7 +1475,15 @@ extern "C" fn future_callbacks_get_entry(argv: *const i64) -> i64 {
     let Some(items) = value::as_list(callbacks) else {
         return NONE;
     };
-    value::list_new(items.to_vec())
+    let mut tuples = Vec::with_capacity(items.len() / 2);
+    let mut index = 0;
+    while index + 1 < items.len() {
+        let tuple = value::tuple_new(vec![items[index], items[index + 1]]);
+        heap::push_scoped_root(tuple);
+        tuples.push(tuple);
+        index += 2;
+    }
+    value::list_new(tuples)
 }
 
 extern "C" fn future_log_traceback_get_entry(argv: *const i64) -> i64 {
@@ -1304,10 +1500,12 @@ extern "C" fn future_log_traceback_set_entry(argv: *const i64) -> i64 {
 extern "C" fn future_source_traceback_get_entry(argv: *const i64) -> i64 {
     // SAFETY: the property binder passes `[self]`.
     let obj = unsafe { *argv };
-    if !future_alive(obj) {
+    let mut out = [None, None];
+    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_SOURCE_TB], &mut out);
+    if !out[0].is_some_and(|item| item != NONE) {
         return NONE;
     }
-    value::instance_attr(obj, FUT_SOURCE_TB).unwrap_or(NONE)
+    out[1].unwrap_or(NONE)
 }
 
 extern "C" fn future_cancel_message_get_entry(argv: *const i64) -> i64 {
@@ -1404,7 +1602,7 @@ fn future_iter_new(fut: i64) -> i64 {
     heap::push_scoped_root(class);
     let iterator = value::instance_new(class);
     heap::push_scoped_root(iterator);
-    value::instance_setattr(iterator, FUTURE_ITER_FUTURE.to_string(), fut);
+    value::instance_setattr_str(iterator, FUTURE_ITER_FUTURE, fut);
     iterator
 }
 
@@ -1421,7 +1619,7 @@ fn future_iter_step(iterator: i64) -> i64 {
     let state = future_state(future);
     if state == FUTURE_PENDING {
         if future_blocking_get(future) != TRUE {
-            value::instance_setattr(future, FUT_BLOCKING.to_string(), TRUE);
+            value::instance_setattr_str(future, FUT_BLOCKING, TRUE);
             return future;
         }
         return exc::raise_with_message(RUNTIME_ERROR, "await wasn't used with future");
@@ -1451,7 +1649,7 @@ extern "C" fn future_iter_send_entry(argv: *const i64) -> i64 {
 extern "C" fn future_iter_close_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     let iterator = unsafe { *argv };
-    value::instance_setattr(iterator, FUTURE_ITER_FUTURE.to_string(), NONE);
+    value::instance_setattr_str(iterator, FUTURE_ITER_FUTURE, NONE);
     NONE
 }
 
@@ -1566,7 +1764,7 @@ fn future_iter_throw(iterator: i64, args: i64) -> i64 {
         );
     }
 
-    value::instance_setattr(iterator, FUTURE_ITER_FUTURE.to_string(), NONE);
+    value::instance_setattr_str(iterator, FUTURE_ITER_FUTURE, NONE);
     exc::raise_value(exception_value)
 }
 
@@ -1623,6 +1821,9 @@ pub(crate) fn is_future_instance(obj: i64) -> bool {
     let Some(class) = value::instance_class_value(obj) else {
         return false;
     };
+    if let Some(future) = cached_future_class() {
+        return value::is_subclass_of(class, future);
+    }
     let _roots = RootGuard::new(&[obj, class]);
     let future = future_class();
     value::is_subclass_of(class, future)
@@ -1632,6 +1833,9 @@ pub(crate) fn is_exact_future(obj: i64) -> bool {
     let Some(class) = value::instance_class_value(obj) else {
         return false;
     };
+    if let Some(future) = cached_future_class() {
+        return class == future;
+    }
     let _roots = RootGuard::new(&[obj, class]);
     class == future_class()
 }
@@ -1639,6 +1843,9 @@ pub(crate) fn is_exact_future(obj: i64) -> bool {
 pub(crate) fn future_class_is(class: i64) -> bool {
     if value::as_class(class).is_none() {
         return false;
+    }
+    if let Some(future) = cached_future_class() {
+        return value::is_subclass_of(class, future);
     }
     let _roots = RootGuard::new(&[class]);
     let future = future_class();

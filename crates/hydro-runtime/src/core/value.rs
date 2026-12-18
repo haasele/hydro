@@ -198,6 +198,15 @@ pub(crate) const KIND_LRU_CACHE: u32 = 52;
 /// `io.BytesIO`/`io.StringIO` native buffer state; holds only native bytes or
 /// text and the cursor, with no Hydro GC edges.
 pub(crate) const KIND_MEMIO: u32 = 53;
+/// Native `complex` value; holds two `f64` components and no Hydro children.
+pub(crate) const KIND_COMPLEX: u32 = 54;
+
+/// Payload of a native `complex` value ([`KIND_COMPLEX`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ComplexData {
+    pub(crate) real: f64,
+    pub(crate) imag: f64,
+}
 
 /// Function flag: created by `async def`, a call produces a coroutine.
 pub(crate) const FUNCTION_FLAG_ASYNC: u32 = 1;
@@ -5945,7 +5954,9 @@ pub(crate) struct NamespaceState {
 
 /// Attribute table of a class instance.
 ///
-/// Names are owned strings, so only the values are GC edges. The table has its
+/// Names are shared through a bounded thread-local interner ([`AttrName`]), so
+/// only the values are GC edges and setting a common attribute name on many
+/// instances does not allocate a fresh string for each one. The table has its
 /// own mutex: [`Attributes::set`] and the collector's trace both hold it,
 /// which serialises an insertion with the marker's black transition without
 /// blocking user code (no user call runs under the lock).
@@ -5957,11 +5968,7 @@ pub(crate) struct NamespaceState {
 /// CPython exposes instead of a snapshot. Reserved `\0`-prefixed names (native
 /// payloads) never enter the mapping.
 pub(crate) struct Attributes {
-    entries: Mutex<Vec<(String, i64)>>,
-    /// Name → position in `entries`. Only inspected while the entries lock is
-    /// held; `index_valid` records whether it reflects the current vector.
-    index: Mutex<NameMap<usize>>,
-    index_valid: AtomicBool,
+    table: Mutex<AttrTable>,
     /// Set once any entry has ever been inserted. Only ever flips false→true,
     /// so `get` can skip both table locks when the table is still empty. A
     /// stale `true` merely takes the ordinary locked path.
@@ -5979,20 +5986,16 @@ pub(crate) struct Attributes {
     reserved_mask: AtomicU64,
     /// Live instance mapping (`0` when `__dict__` was never materialised).
     live: AtomicI64,
-}
-
-/// Global epoch of visible attribute state. Bumped whenever a lookup can
-/// observe a different value, so callers can memoise results.
-static INSTANCE_ATTR_EPOCH: AtomicU64 = AtomicU64::new(1);
-
-/// Invalidates memoised attribute lookups.
-fn bump_instance_attr_epoch() {
-    INSTANCE_ATTR_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    /// Per-instance mutation version; bumped whenever this table's visible
+    /// attribute state changes. Memoised attribute lookups key on this instead
+    /// of a process-global epoch, so unrelated instances' writes keep their
+    /// cache entries valid.
+    version: AtomicU64,
 }
 
 /// Attribute tables up to this size are searched linearly, avoiding the name
 /// index and its hashing for the common small-instance case.
-const SMALL_ATTR_SCAN: usize = 8;
+const SMALL_ATTR_SCAN: usize = 16;
 
 /// Reserved attribute-table key holding the live instance mapping as a GC
 /// edge. Python never observes it as an attribute: visible lookup reads the
@@ -6041,76 +6044,237 @@ fn reserved_name_bit(name: &str) -> u64 {
     1u64 << ((hash >> 32) & 63)
 }
 
+/// Attribute name stored in an attribute table entry.
+///
+/// The string itself is shared through a bounded thread-local interner, so
+/// inserting a common attribute name on many instances allocates the name once
+/// per thread rather than once per instance. The inherent `clone` returning an
+/// owned `String` exists for cold collector-facing call sites (`lock_attrs`
+/// copies names for `dir()`/test snapshots) that predate the shared entries.
+pub(crate) struct AttrName(Arc<str>);
+
+impl AttrName {
+    #[inline]
+    fn new(name: &str) -> AttrName {
+        AttrName(intern_attr_name(name))
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[inline]
+    fn shared(&self) -> Arc<str> {
+        Arc::clone(&self.0)
+    }
+
+    #[inline]
+    #[allow(clippy::should_implement_trait)]
+    pub(crate) fn clone(&self) -> String {
+        self.0.to_string()
+    }
+}
+
+impl Deref for AttrName {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Upper bound on the per-thread attribute-name interner. When the cache fills
+/// it drops its references (names still held by attribute tables stay alive)
+/// so arbitrary user attribute names never leak without bound.
+const ATTR_NAME_CACHE_LIMIT: usize = 2048;
+
+type AttrNameCache = HashSet<Arc<str>, std::hash::BuildHasherDefault<NameHasher>>;
+
+thread_local! {
+    static ATTR_NAMES: RefCell<AttrNameCache> = RefCell::new(HashSet::default());
+}
+
+/// Interns `name` through `cache`, the calling thread's bounded interner.
+fn intern_attr_name_in(cache: &mut AttrNameCache, name: &str) -> Arc<str> {
+    if let Some(existing) = cache.get(name) {
+        return Arc::clone(existing);
+    }
+    let interned: Arc<str> = Arc::from(name);
+    if cache.len() >= ATTR_NAME_CACHE_LIMIT {
+        cache.clear();
+    }
+    cache.insert(Arc::clone(&interned));
+    interned
+}
+
+/// Interns an attribute name in the calling thread's bounded cache.
+fn intern_attr_name(name: &str) -> Arc<str> {
+    ATTR_NAMES.with(|cache| intern_attr_name_in(&mut cache.borrow_mut(), name))
+}
+
+/// Attribute entries protected by one lock: the insertion-ordered `(name,
+/// value)` list and its optional name index.
+///
+/// Keeping the index under the entries mutex removes the second lock from
+/// every attribute read and write, and keeps the collector's lock order
+/// single-lock. The index is only used above [`SMALL_ATTR_SCAN`] entries.
+struct AttrTable {
+    entries: Vec<(AttrName, i64)>,
+    index: HashMap<Arc<str>, usize, std::hash::BuildHasherDefault<NameHasher>>,
+    index_valid: bool,
+}
+
+impl AttrTable {
+    fn new() -> AttrTable {
+        AttrTable {
+            entries: Vec::new(),
+            index: HashMap::with_hasher(std::hash::BuildHasherDefault::<NameHasher>::default()),
+            index_valid: true,
+        }
+    }
+
+    /// Rebuilds the name index for `entries`. The caller holds the table lock.
+    fn rebuild_index(&mut self) {
+        self.index.clear();
+        self.index.reserve(self.entries.len());
+        for (position, (name, _)) in self.entries.iter().enumerate() {
+            self.index.entry(name.shared()).or_insert(position);
+        }
+        self.index_valid = true;
+    }
+
+    /// Finds `name` without allocating. Large tables with a stale index fall
+    /// back to a linear scan rather than rebuilding under a read.
+    #[inline]
+    fn lookup_shared(&self, name: &str) -> Option<usize> {
+        if self.entries.len() <= SMALL_ATTR_SCAN || !self.index_valid {
+            return self
+                .entries
+                .iter()
+                .position(|(key, _)| key.as_str() == name);
+        }
+        self.index
+            .get(name)
+            .copied()
+            .filter(|&position| position < self.entries.len())
+    }
+
+    /// Finds the value stored under `name` without allocating.
+    #[inline]
+    fn lookup_value_shared(&self, name: &str) -> Option<i64> {
+        if self.entries.len() <= SMALL_ATTR_SCAN || !self.index_valid {
+            return self
+                .entries
+                .iter()
+                .find_map(|(key, value)| (key.as_str() == name).then_some(*value));
+        }
+        self.index
+            .get(name)
+            .copied()
+            .and_then(|position| self.entries.get(position))
+            .map(|(_, value)| *value)
+    }
+
+    /// Finds `name`, rebuilding the index when a large table needs it. Used
+    /// only by insertion paths, which are already permitted to grow the table.
+    fn lookup_mutable(&mut self, name: &str) -> Option<usize> {
+        if self.entries.len() <= SMALL_ATTR_SCAN {
+            return self
+                .entries
+                .iter()
+                .position(|(key, _)| key.as_str() == name);
+        }
+        if !self.index_valid {
+            self.rebuild_index();
+        }
+        self.index
+            .get(name)
+            .copied()
+            .filter(|&position| position < self.entries.len())
+    }
+}
+
+/// Guard returned by the instance/overlay attribute-table locks.
+///
+/// The collector and cold reflection paths iterate the entries; `clone` keeps
+/// the pre-sharing `Vec<(String, i64)>` snapshot shape for callers that want
+/// owned names.
+pub(crate) struct AttributesGuard<'a> {
+    guard: MutexGuard<'a, AttrTable>,
+}
+
+impl AttributesGuard<'_> {
+    #[inline]
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, (AttrName, i64)> {
+        self.guard.entries.iter()
+    }
+
+    #[inline]
+    #[allow(clippy::should_implement_trait)]
+    pub(crate) fn clone(&self) -> Vec<(String, i64)> {
+        self.iter()
+            .map(|(name, value)| (name.as_str().to_string(), *value))
+            .collect()
+    }
+}
+
 impl Attributes {
+    #[inline]
     fn new() -> Attributes {
         Attributes {
-            entries: Mutex::new(Vec::new()),
-            index: Mutex::new(NameMap::default()),
-            index_valid: AtomicBool::new(true),
+            table: Mutex::new(AttrTable::new()),
             has_entries: AtomicBool::new(false),
             has_reserved: AtomicBool::new(false),
             reserved_mask: AtomicU64::new(0),
             live: AtomicI64::new(0),
+            version: AtomicU64::new(1),
         }
     }
 
     /// Current version of the visible attribute state.
+    #[inline]
     pub(crate) fn generation(&self) -> u64 {
-        INSTANCE_ATTR_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+        self.version.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Invalidates memoised attribute lookups for this instance.
+    #[inline]
+    fn bump_generation(&self) {
+        self.version
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// Locks the table, ignoring poisoning: a panic in user code must not make
     /// the instance unusable.
-    fn lock(&self) -> MutexGuard<'_, Vec<(String, i64)>> {
-        self.entries
+    #[inline]
+    fn lock(&self) -> MutexGuard<'_, AttrTable> {
+        self.table
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Locks the name index.
-    fn lock_index(&self) -> MutexGuard<'_, NameMap<usize>> {
-        self.index
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Returns the name index for `entries`, rebuilding it when a mutation
-    /// invalidated it. The caller must hold the entries lock; the lock order
-    /// is always entries first, then index.
-    fn ensure_index(&self, entries: &[(String, i64)]) -> MutexGuard<'_, NameMap<usize>> {
-        let mut index = self.lock_index();
-        if !self.index_valid.load(std::sync::atomic::Ordering::Acquire) {
-            index.clear();
-            index.reserve(entries.len());
-            for (position, (name, _)) in entries.iter().enumerate() {
-                index.entry(name.clone()).or_insert(position);
-            }
-            self.index_valid
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
-        index
-    }
-
-    /// Marks the index stale after an in-place change to the entries vector.
-    /// The caller must hold the entries lock.
-    fn invalidate_index(&self) {
-        self.index_valid
-            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// The live mapping backing `obj.__dict__`, if one was materialised.
+    #[inline]
     pub(crate) fn live_dict(&self) -> Option<i64> {
         let mapping = self.live.load(std::sync::atomic::Ordering::Acquire);
         (mapping != 0).then_some(mapping)
     }
 
     /// Copies the non-reserved entries of a locked table.
-    fn visible_pairs(entries: &[(String, i64)]) -> Vec<(String, i64)> {
+    fn visible_pairs(entries: &[(AttrName, i64)]) -> Vec<(String, i64)> {
         entries
             .iter()
-            .filter(|(name, _)| !name.starts_with('\u{0}'))
-            .cloned()
+            .filter(|(name, _)| !name.as_str().starts_with('\u{0}'))
+            .map(|(name, value)| (name.as_str().to_string(), *value))
             .collect()
+    }
+
+    /// Whether this table has ever stored a reserved (NUL-prefixed) entry.
+    #[inline]
+    pub(crate) fn may_have_reserved_attrs(&self) -> bool {
+        self.has_reserved.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The value stored under `name` in a live mapping, if any.
@@ -6151,35 +6315,131 @@ impl Attributes {
                 return Attributes::live_lookup(mapping, name);
             }
         }
-        let entries = self.lock();
+        let table = self.lock();
         // `__dict__` may have been materialised while we waited for the lock;
         // the visible entries then live in the mapping, not the table.
         if !reserved {
-            if let Some(mapping) = self.live_dict() {
-                drop(entries);
+            let mapping = self.live.load(std::sync::atomic::Ordering::Acquire);
+            if mapping != 0 {
+                drop(table);
                 return Attributes::live_lookup(mapping, name);
             }
         }
-        // Most instances carry only a handful of attributes (namedtuple
-        // payloads and instance state), and a locked linear scan beats taking
-        // the name-index lock and hashing the key.
-        if entries.len() <= SMALL_ATTR_SCAN {
-            return entries
-                .iter()
-                .find(|(key, _)| key.as_str() == name)
-                .map(|(_, value)| *value);
-        }
-        let index = self.ensure_index(entries.as_slice());
-        index
-            .get(name)
-            .copied()
-            .and_then(|position| entries.get(position))
+        table
+            .lookup_shared(name)
+            .and_then(|position| table.entries.get(position))
             .map(|(_, value)| *value)
     }
 
+    /// Batch counterpart of [`Self::get`] taking the table lock once.
+    ///
+    /// Scans without allocating so it is safe for the collector-facing
+    /// insertion-barrier ordering: no lock is held across GC allocation.
+    fn get_attrs(&self, names: &[&str], out: &mut [Option<i64>]) {
+        // Every slot of `out` is written (including misses) so callers do not
+        // need a separate initialising pass.
+        if !self.has_entries.load(std::sync::atomic::Ordering::Acquire) {
+            let live = self.live.load(std::sync::atomic::Ordering::Acquire);
+            if live == 0 || names.iter().all(|name| name.starts_with('\u{0}')) {
+                out.fill(None);
+                return;
+            }
+            for (slot, &name) in out.iter_mut().zip(names.iter()) {
+                *slot = if name.starts_with('\u{0}') {
+                    None
+                } else {
+                    Attributes::live_lookup(live, name)
+                };
+            }
+            return;
+        }
+        let all_reserved = names.iter().copied().all(|name| name.starts_with('\u{0}'));
+        if all_reserved {
+            if !self.has_reserved.load(std::sync::atomic::Ordering::Acquire) {
+                out.fill(None);
+                return;
+            }
+            let mask = self
+                .reserved_mask
+                .load(std::sync::atomic::Ordering::Acquire);
+            if names
+                .iter()
+                .copied()
+                .all(|name| mask & reserved_name_bit(name) == 0)
+            {
+                out.fill(None);
+                return;
+            }
+        }
+        let table = self.lock();
+        let live = self.live.load(std::sync::atomic::Ordering::Acquire);
+        let mut flags_loaded = false;
+        let mut has_reserved = false;
+        let mut mask = 0u64;
+        for (slot, &name) in out.iter_mut().zip(names.iter()) {
+            if name.starts_with('\u{0}') {
+                if !flags_loaded {
+                    flags_loaded = true;
+                    has_reserved = self.has_reserved.load(std::sync::atomic::Ordering::Acquire);
+                    if has_reserved {
+                        mask = self
+                            .reserved_mask
+                            .load(std::sync::atomic::Ordering::Acquire);
+                    }
+                }
+                *slot = if has_reserved && mask & reserved_name_bit(name) != 0 {
+                    table.lookup_value_shared(name)
+                } else {
+                    None
+                };
+            } else if live != 0 {
+                *slot = Attributes::live_lookup(live, name);
+            } else {
+                *slot = table.lookup_value_shared(name);
+            }
+        }
+    }
+
+    /// Inserts one pair into a locked table without publishing the atomic
+    /// flags; the caller already owns those publications.
+    fn insert_pair_locked(table: &mut AttrTable, owner: i64, name: &str, value: i64) {
+        if table.entries.len() <= SMALL_ATTR_SCAN {
+            if let Some((_, existing)) = table
+                .entries
+                .iter_mut()
+                .find(|(key, _)| key.as_str() == name)
+            {
+                *existing = value;
+            } else {
+                table.entries.push((AttrName::new(name), value));
+                table.index_valid = false;
+            }
+        } else {
+            match table.lookup_mutable(name) {
+                Some(position) => table.entries[position].1 = value,
+                None => {
+                    let position = table.entries.len();
+                    let attr_name = AttrName::new(name);
+                    let key = attr_name.shared();
+                    table.entries.push((attr_name, value));
+                    table.index.insert(key, position);
+                }
+            }
+        }
+        crate::heap::write_barrier_edge(owner, value);
+    }
+
     /// Stores `name` in a locked table, keeping the first insertion position.
-    fn set_entry(&self, entries: &mut Vec<(String, i64)>, owner: i64, name: &str, value: i64) {
-        if name.starts_with('\u{0}') {
+    /// The insertion barrier is published while the table is still locked.
+    fn insert_entry(
+        &self,
+        table: &mut AttrTable,
+        owner: i64,
+        name: &str,
+        value: i64,
+        reserved: bool,
+    ) {
+        if reserved {
             // The mask is published before `has_reserved`, so a reader that
             // sees the flag also sees the bit.
             self.reserved_mask
@@ -6189,26 +6449,53 @@ impl Attributes {
         }
         self.has_entries
             .store(true, std::sync::atomic::Ordering::Release);
-        if entries.len() <= SMALL_ATTR_SCAN {
-            if let Some((_, existing)) = entries.iter_mut().find(|(key, _)| key.as_str() == name) {
-                *existing = value;
-            } else {
-                entries.push((name.to_string(), value));
-                self.invalidate_index();
-            }
-        } else {
-            let mut index = self.ensure_index(entries.as_slice());
-            match index.get(name).copied() {
-                Some(position) => entries[position].1 = value,
-                None => {
-                    let position = entries.len();
-                    entries.push((name.to_string(), value));
-                    index.insert(name.to_string(), position);
+        Attributes::insert_pair_locked(table, owner, name, value);
+    }
+
+    /// Inserts a batch into a locked table. The reserved flags and
+    /// `has_entries` were published by the caller once, before any entry
+    /// became visible; names are interned only for new entries.
+    fn insert_batch_locked(table: &mut AttrTable, owner: i64, pairs: &[(&str, i64)]) {
+        ATTR_NAMES.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let mut small_index_invalidated = false;
+            for &(name, value) in pairs {
+                if table.entries.len() <= SMALL_ATTR_SCAN {
+                    if let Some((_, existing)) = table
+                        .entries
+                        .iter_mut()
+                        .find(|(key, _)| key.as_str() == name)
+                    {
+                        *existing = value;
+                    } else {
+                        let attr_name = AttrName(intern_attr_name_in(&mut cache, name));
+                        table.entries.push((attr_name, value));
+                        if !small_index_invalidated {
+                            table.index_valid = false;
+                            small_index_invalidated = true;
+                        }
+                    }
+                } else {
+                    match table.lookup_mutable(name) {
+                        Some(position) => table.entries[position].1 = value,
+                        None => {
+                            let position = table.entries.len();
+                            let attr_name = AttrName(intern_attr_name_in(&mut cache, name));
+                            let key = attr_name.shared();
+                            table.entries.push((attr_name, value));
+                            table.index.insert(key, position);
+                        }
+                    }
                 }
+                crate::heap::write_barrier_edge(owner, value);
             }
-        }
-        bump_instance_attr_epoch();
-        crate::heap::write_barrier_edge(owner, value);
+        });
+    }
+
+    /// Stores `name` and bumps this instance's attribute version.
+    fn set_entry(&self, table: &mut AttrTable, owner: i64, name: &str, value: i64, reserved: bool) {
+        self.insert_entry(table, owner, name, value, reserved);
+        self.bump_generation();
     }
 
     /// Sets `name` to `value`, keeping the first insertion position. The
@@ -6222,16 +6509,16 @@ impl Attributes {
     /// entry must actually be inserted.
     pub(crate) fn set_str(&self, owner: i64, name: &str, value: i64) {
         if name.starts_with('\u{0}') {
-            let mut entries = self.lock();
-            self.set_entry(&mut entries, owner, name, value);
+            let mut table = self.lock();
+            self.set_entry(&mut table, owner, name, value, true);
             return;
         }
         loop {
             let mapping = self.live.load(std::sync::atomic::Ordering::Acquire);
             if mapping == 0 {
-                let mut entries = self.lock();
+                let mut table = self.lock();
                 if self.live.load(std::sync::atomic::Ordering::Acquire) == 0 {
-                    self.set_entry(&mut entries, owner, name, value);
+                    self.set_entry(&mut table, owner, name, value, false);
                     return;
                 }
                 continue;
@@ -6242,17 +6529,65 @@ impl Attributes {
             let roots = crate::heap::root_values(&[owner, mapping, value]);
             let key = str_alloc(name.to_string());
             let _ = crate::heap::root_values(&[key]);
-            let entries = self.lock();
+            let table = self.lock();
             if self.live.load(std::sync::atomic::Ordering::Acquire) != mapping {
                 // `__dict__` was replaced while the key was allocated.
-                drop(entries);
+                drop(table);
                 crate::heap::release_roots(roots);
                 continue;
             }
             crate::container::dict_set(mapping, key, value);
-            drop(entries);
+            self.bump_generation();
+            drop(table);
             crate::heap::release_roots(roots);
             return;
+        }
+    }
+
+    /// Sets every `(name, value)` pair with one table lock when no live
+    /// `__dict__` mapping exists, falling back to per-pair [`Self::set_str`]
+    /// otherwise. Preserves first-insertion order and overwrite semantics.
+    pub(crate) fn set_attrs_str(&self, owner: i64, pairs: &[(&str, i64)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        loop {
+            if self.live.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                for &(name, value) in pairs {
+                    self.set_str(owner, name, value);
+                }
+                return;
+            }
+            let mut table = self.lock();
+            if self.live.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                let mut any_reserved = false;
+                let mut reserved_bits = 0u64;
+                for &(name, _) in pairs {
+                    if name.starts_with('\u{0}') {
+                        any_reserved = true;
+                        reserved_bits |= reserved_name_bit(name);
+                    }
+                }
+                if any_reserved {
+                    // The mask is published before `has_reserved`, so a reader
+                    // that sees the flag also sees the bit.
+                    self.reserved_mask
+                        .fetch_or(reserved_bits, std::sync::atomic::Ordering::AcqRel);
+                    self.has_reserved
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                self.has_entries
+                    .store(true, std::sync::atomic::Ordering::Release);
+                if table.entries.is_empty() {
+                    // Fresh instance batch: one allocation sized for every pair.
+                    table.entries.reserve(pairs.len());
+                }
+                Attributes::insert_batch_locked(&mut table, owner, pairs);
+                self.bump_generation();
+                return;
+            }
+            // A live mapping was installed while waiting for the lock; retry
+            // through the per-pair path so visible writes reach the mapping.
         }
     }
 
@@ -6265,12 +6600,16 @@ impl Attributes {
     pub(crate) fn snapshot(&self) -> Vec<(String, i64)> {
         loop {
             let Some(mapping) = self.live_dict() else {
-                let entries = self.lock();
+                let table = self.lock();
                 // A concurrent `__dict__` access may have just migrated the
                 // visible entries into a mapping; retry instead of returning
                 // the now-hidden part of the table.
                 if self.live_dict().is_none() {
-                    return entries.clone();
+                    return table
+                        .entries
+                        .iter()
+                        .map(|(name, value)| (name.as_str().to_string(), *value))
+                        .collect();
                 }
                 continue;
             };
@@ -6283,9 +6622,10 @@ impl Attributes {
             };
             let hidden: Vec<(String, i64)> = self
                 .lock()
+                .entries
                 .iter()
-                .filter(|(name, _)| name.starts_with('\u{0}'))
-                .cloned()
+                .filter(|(name, _)| name.as_str().starts_with('\u{0}'))
+                .map(|(name, value)| (name.as_str().to_string(), *value))
                 .collect();
             return hidden.into_iter().chain(visible).collect();
         }
@@ -6296,22 +6636,22 @@ impl Attributes {
     /// the value was already marked when the edge was published.
     pub(crate) fn remove(&self, name: &str) -> Option<i64> {
         if name.starts_with('\u{0}') {
-            let mut entries = self.lock();
-            let position = *self.ensure_index(entries.as_slice()).get(name)?;
-            let removed = entries.remove(position).1;
-            self.invalidate_index();
-            bump_instance_attr_epoch();
+            let mut table = self.lock();
+            let position = table.lookup_shared(name)?;
+            let removed = table.entries.remove(position).1;
+            table.index_valid = false;
+            self.bump_generation();
             return Some(removed);
         }
         loop {
             let mapping = self.live.load(std::sync::atomic::Ordering::Acquire);
             if mapping == 0 {
-                let mut entries = self.lock();
+                let mut table = self.lock();
                 if self.live.load(std::sync::atomic::Ordering::Acquire) == 0 {
-                    let position = *self.ensure_index(entries.as_slice()).get(name)?;
-                    let removed = entries.remove(position).1;
-                    self.invalidate_index();
-                    bump_instance_attr_epoch();
+                    let position = table.lookup_shared(name)?;
+                    let removed = table.entries.remove(position).1;
+                    table.index_valid = false;
+                    self.bump_generation();
                     return Some(removed);
                 }
                 continue;
@@ -6326,17 +6666,17 @@ impl Attributes {
                 dict.remove(key).map(|(_, value)| value)
             };
             // Keep the reflection cache from resurrecting the removed name.
-            let mut entries = self.lock();
+            let mut table = self.lock();
             if self.live.load(std::sync::atomic::Ordering::Acquire) == mapping {
-                if let Some(position) = self.ensure_index(entries.as_slice()).get(name).copied() {
-                    entries.remove(position);
-                    self.invalidate_index();
+                if let Some(position) = table.lookup_shared(name) {
+                    table.entries.remove(position);
+                    table.index_valid = false;
                 }
             }
             if removed.is_some() {
-                bump_instance_attr_epoch();
+                self.bump_generation();
             }
-            drop(entries);
+            drop(table);
             return removed;
         }
     }
@@ -6353,8 +6693,8 @@ impl Attributes {
         }
         loop {
             let snapshot = {
-                let entries = self.lock();
-                Attributes::visible_pairs(entries.as_slice())
+                let table = self.lock();
+                Attributes::visible_pairs(&table.entries)
             };
             let owner_root = crate::heap::root_values(&[owner]);
             let mapping = dict_new(Vec::new());
@@ -6366,28 +6706,30 @@ impl Attributes {
                 crate::container::dict_set(mapping, key, *value);
                 crate::heap::release_roots(pair_root);
             }
-            let mut entries = self.lock();
+            let mut table = self.lock();
             if let Some(existing) = self.live_dict() {
-                drop(entries);
+                drop(table);
                 crate::heap::release_roots(mapping_root);
                 crate::heap::release_roots(owner_root);
                 return Some(existing);
             }
-            let current = Attributes::visible_pairs(entries.as_slice());
+            let current = Attributes::visible_pairs(&table.entries);
             if current != snapshot {
-                drop(entries);
+                drop(table);
                 crate::heap::release_roots(mapping_root);
                 crate::heap::release_roots(owner_root);
                 continue;
             }
-            entries.retain(|(name, _)| name.starts_with('\u{0}'));
-            entries.push((LIVE_DICT_KEY.to_string(), mapping));
-            self.invalidate_index();
+            table
+                .entries
+                .retain(|(name, _)| name.as_str().starts_with('\u{0}'));
+            table.entries.push((AttrName::new(LIVE_DICT_KEY), mapping));
+            table.index_valid = false;
             crate::heap::write_barrier_edge(owner, mapping);
             self.live
                 .store(mapping, std::sync::atomic::Ordering::Release);
-            bump_instance_attr_epoch();
-            drop(entries);
+            self.bump_generation();
+            drop(table);
             crate::heap::release_roots(mapping_root);
             crate::heap::release_roots(owner_root);
             return Some(mapping);
@@ -6401,19 +6743,21 @@ impl Attributes {
     pub(crate) fn adopt_live_dict(&self, owner: i64, mapping: i64) {
         let roots = crate::heap::root_values(&[owner, mapping]);
         {
-            let mut entries = self.lock();
+            let mut table = self.lock();
             if self.live.load(std::sync::atomic::Ordering::Acquire) == mapping {
-                drop(entries);
+                drop(table);
                 crate::heap::release_roots(roots);
                 return;
             }
-            entries.retain(|(name, _)| name.starts_with('\u{0}'));
-            entries.push((LIVE_DICT_KEY.to_string(), mapping));
-            self.invalidate_index();
+            table
+                .entries
+                .retain(|(name, _)| name.as_str().starts_with('\u{0}'));
+            table.entries.push((AttrName::new(LIVE_DICT_KEY), mapping));
+            table.index_valid = false;
             crate::heap::write_barrier_edge(owner, mapping);
             self.live
                 .store(mapping, std::sync::atomic::Ordering::Release);
-            bump_instance_attr_epoch();
+            self.bump_generation();
         }
         crate::heap::release_roots(roots);
     }
@@ -6425,10 +6769,13 @@ impl Attributes {
     /// `instance_dict` call materialises a fresh empty mapping, like CPython's
     /// managed dict being re-created on demand after the deletion.
     fn delete_live_dict(&self) {
-        let mut entries = self.lock();
-        entries.retain(|(name, _)| name.starts_with('\u{0}'));
+        let mut table = self.lock();
+        table
+            .entries
+            .retain(|(name, _)| name.as_str().starts_with('\u{0}'));
+        table.index_valid = false;
         self.live.store(0, std::sync::atomic::Ordering::Release);
-        bump_instance_attr_epoch();
+        self.bump_generation();
     }
 
     /// Refreshes the entries mirror from the live mapping so reflection
@@ -6440,22 +6787,25 @@ impl Attributes {
         let Some(mapping) = self.live_dict() else {
             return;
         };
-        let visible: Vec<(String, i64)> = match dict_data(mapping) {
+        let visible: Vec<(AttrName, i64)> = match dict_data(mapping) {
             Some(dict) => dict
                 .live_entries()
-                .filter_map(|(key, value)| as_str(key).map(|name| (name.to_string(), value)))
+                .filter_map(|(key, value)| as_str(key).map(|name| (AttrName::new(name), value)))
                 .collect(),
             None => return,
         };
-        let mut entries = self.lock();
+        let live_name = AttrName::new(LIVE_DICT_KEY);
+        let mut table = self.lock();
         if self.live.load(std::sync::atomic::Ordering::Acquire) != mapping {
             return;
         }
-        entries.retain(|(name, _)| name.starts_with('\u{0}'));
-        entries.push((LIVE_DICT_KEY.to_string(), mapping));
-        entries.extend(visible);
-        self.invalidate_index();
-        bump_instance_attr_epoch();
+        table
+            .entries
+            .retain(|(name, _)| name.as_str().starts_with('\u{0}'));
+        table.entries.push((live_name, mapping));
+        table.entries.extend(visible);
+        table.index_valid = false;
+        self.bump_generation();
     }
 }
 
@@ -6506,6 +6856,11 @@ pub(crate) struct ClassState {
     /// slots-only class (a `__slots__` declaration without `"__dict__"`),
     /// which rejects attributes outside `slots`.
     pub(crate) has_dict: bool,
+    /// Marker bits of this class's own frozen attributes.
+    pub(crate) own_markers: u32,
+    /// Marker bits of this class and every ancestor in `mro` (matching the
+    /// frozen own-attribute probes `class_carries_marker` used to perform).
+    pub(crate) marker_bits: u32,
 }
 
 impl ClassState {
@@ -6522,8 +6877,10 @@ impl ClassState {
 
     /// Locks the post-creation overlay for the collector; the guard must stay
     /// alive until the marker turns the class black.
-    pub(crate) fn lock_overlay(&self) -> MutexGuard<'_, Vec<(String, i64)>> {
-        self.overlay.lock()
+    pub(crate) fn lock_overlay(&self) -> AttributesGuard<'_> {
+        AttributesGuard {
+            guard: self.overlay.lock(),
+        }
     }
 
     /// Locks the deleted-name list, ignoring poisoning.
@@ -6558,9 +6915,11 @@ impl InstanceState {
     /// The visible mirror is refreshed first so reflection sees direct
     /// `obj.__dict__` mutations; the mapping itself is already a traced edge,
     /// so GC correctness does not depend on the mirror.
-    pub(crate) fn lock_attrs(&self) -> MutexGuard<'_, Vec<(String, i64)>> {
+    pub(crate) fn lock_attrs(&self) -> AttributesGuard<'_> {
         self.attrs.sync_live_mirror();
-        self.attrs.lock()
+        AttributesGuard {
+            guard: self.attrs.lock(),
+        }
     }
 }
 
@@ -6826,8 +7185,10 @@ pub(crate) struct ExcInstanceState {
 impl ExcInstanceState {
     /// Locks the attribute table for the collector: the guard must stay alive
     /// until the marker turns the instance black.
-    pub(crate) fn lock_attrs(&self) -> MutexGuard<'_, Vec<(String, i64)>> {
-        self.attrs.lock()
+    pub(crate) fn lock_attrs(&self) -> AttributesGuard<'_> {
+        AttributesGuard {
+            guard: self.attrs.lock(),
+        }
     }
 }
 
@@ -6928,8 +7289,10 @@ impl DescriptorState {
 
     /// Locks the attribute table for the collector, which must keep the guard
     /// until the marker turns the descriptor black.
-    pub(crate) fn lock_attrs(&self) -> MutexGuard<'_, Vec<(String, i64)>> {
-        self.attrs.lock()
+    pub(crate) fn lock_attrs(&self) -> AttributesGuard<'_> {
+        AttributesGuard {
+            guard: self.attrs.lock(),
+        }
     }
 }
 
@@ -7156,6 +7519,8 @@ impl From<String> for StrData {
 pub(crate) enum ObjData {
     Str(StrData),
     Float(f64),
+    /// Native complex number ([`KIND_COMPLEX`]); no Hydro children.
+    Complex(ComplexData),
     Exception(ExcData),
     /// Text accumulator for a proved `s += ...` loop ([`KIND_STR_BUILDER`]).
     StrBuilder(StrBuilderState),
@@ -7578,6 +7943,7 @@ pub(crate) struct CodeState {
 pub(crate) enum ObjDataRef<'a> {
     Str(&'a StrData),
     Float(f64),
+    Complex(&'a ComplexData),
     Exception(&'a ExcData),
     StrBuilder(&'a StrBuilderState),
     Template(&'a crate::core::template::TemplateState),
@@ -7648,6 +8014,7 @@ pub(crate) enum ObjDataRef<'a> {
 pub(crate) enum ObjDataMut<'a> {
     Str(&'a mut StrData),
     Float(&'a mut f64),
+    Complex(&'a mut ComplexData),
     Exception(&'a mut ExcData),
     StrBuilder(&'a mut StrBuilderState),
     Template(&'a mut crate::core::template::TemplateState),
@@ -7804,6 +8171,7 @@ impl HydroObj {
                 KIND_MEMIO => {
                     ObjDataRef::MemIo(&*(payload as *const crate::modules::io::MemIoState))
                 }
+                KIND_COMPLEX => ObjDataRef::Complex(&*(payload as *const ComplexData)),
                 KIND_PATTERN => {
                     ObjDataRef::Pattern(&*(payload as *const crate::modules::re::PatternState))
                 }
@@ -7909,6 +8277,7 @@ impl HydroObj {
                 KIND_MEMIO => {
                     ObjDataMut::MemIo(&mut *(payload as *mut crate::modules::io::MemIoState))
                 }
+                KIND_COMPLEX => ObjDataMut::Complex(&mut *(payload as *mut ComplexData)),
                 KIND_PATTERN => {
                     ObjDataMut::Pattern(&mut *(payload as *mut crate::modules::re::PatternState))
                 }
@@ -8028,6 +8397,7 @@ macro_rules! for_each_payload_type {
             SemLock,
             crate::modules::multiprocessing::semlock::SemLockState
         );
+        $m!(KIND_COMPLEX, Complex, ComplexData);
     };
 }
 
@@ -8162,6 +8532,7 @@ pub(crate) unsafe fn write_payload(kind: u32, data: ObjData, dst: *mut u8) {
         KIND_FRAME, Frame, FrameState,
         KIND_CODE, Code, CodeState,
         KIND_SEMLOCK, SemLock, crate::modules::multiprocessing::semlock::SemLockState,
+        KIND_COMPLEX, Complex, ComplexData,
     }
 }
 
@@ -8427,22 +8798,57 @@ pub(crate) unsafe fn as_obj(v: i64) -> Option<&'static HydroObj> {
     Some(&*(addr as *const HydroObj))
 }
 
+/// Borrows the payload of a native `complex` value ([`KIND_COMPLEX`]).
+///
+/// Only the plain native payload matches; a complex subclass instance carries
+/// the native value as its scalar payload and is unwrapped by its callers.
+#[inline]
+pub(crate) fn as_complex(v: i64) -> Option<&'static ComplexData> {
+    if !is_heap(v) {
+        return None;
+    }
+    // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
+    let obj = unsafe { as_obj(v) }?;
+    if obj.kind != KIND_COMPLEX {
+        return None;
+    }
+    // SAFETY: the allocator always writes a `ComplexData` payload for `KIND_COMPLEX`.
+    Some(unsafe { &*(obj.data as *const ComplexData) })
+}
+
+#[inline]
 pub(crate) fn as_float(v: i64) -> Option<f64> {
     if !is_heap(v) {
         return None;
     }
-    if let Some(payload) = scalar_payload(v) {
-        return as_float(payload);
+    // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
+    let obj = unsafe { as_obj(v) }?;
+    if obj.kind == KIND_FLOAT {
+        // SAFETY: the allocator always writes an `f64` payload for `KIND_FLOAT`.
+        return Some(unsafe { *(obj.data as *const f64) });
+    }
+    if obj.kind == KIND_INSTANCE {
+        if let Some(payload) = scalar_payload(v) {
+            return as_float(payload);
+        }
+    }
+    None
+}
+
+/// The `f64` payload of an exact heap `KIND_FLOAT` value, excluding scalar
+/// subclass instances (which must dispatch their overridden dunders).
+#[inline]
+pub(crate) fn as_plain_float(v: i64) -> Option<f64> {
+    if !is_heap(v) {
+        return None;
     }
     // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
     if obj.kind != KIND_FLOAT {
         return None;
     }
-    match obj.data_ref() {
-        ObjDataRef::Float(f) => Some(f),
-        _ => None,
-    }
+    // SAFETY: the allocator always writes an `f64` payload for `KIND_FLOAT`.
+    Some(unsafe { *(obj.data as *const f64) })
 }
 
 pub(crate) fn as_str(v: i64) -> Option<&'static str> {
@@ -8805,6 +9211,7 @@ pub(crate) fn as_dict_view(v: i64) -> Option<&'static DictViewState> {
 /// super)`), in which case its instances keep the created proxy in a reserved
 /// attribute; they behave like the proxy they wrap, while `type(x)` and
 /// `isinstance(x, mysuper)` keep the subclass identity.
+#[inline]
 pub(crate) fn as_super(v: i64) -> Option<&'static SuperState> {
     if !is_heap(v) {
         return None;
@@ -8812,7 +9219,11 @@ pub(crate) fn as_super(v: i64) -> Option<&'static SuperState> {
     // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
     if obj.kind == KIND_INSTANCE {
-        if !class_carries_marker(instance_class_value(v)?, SUPER_CLASS_MARKER) {
+        let class = match obj.data_ref() {
+            ObjDataRef::Instance(state) => state.class,
+            _ => return None,
+        };
+        if !class_has_marker(class, CLASS_MARKER_SUPER) {
             return None;
         }
         let payload = instance_attr(v, SUPER_PAYLOAD_ATTR)?;
@@ -8828,6 +9239,7 @@ pub(crate) fn as_super(v: i64) -> Option<&'static SuperState> {
 }
 
 /// Borrows the payload of a user-defined exception instance.
+#[inline]
 pub(crate) fn as_exc_instance(v: i64) -> Option<&'static ExcInstanceState> {
     if !is_heap(v) {
         return None;
@@ -9336,6 +9748,7 @@ pub(crate) fn namedtuple_values(instance: i64) -> Option<Vec<i64>> {
     )
 }
 
+#[inline]
 pub(crate) fn as_instance(v: i64) -> Option<&'static InstanceState> {
     if !is_heap(v) {
         return None;
@@ -9361,11 +9774,51 @@ pub(crate) fn instance_class_value(v: i64) -> Option<i64> {
 }
 
 /// The mutable attribute table of an instance-like value.
+#[inline]
 pub(crate) fn instance_attributes(v: i64) -> Option<&'static Attributes> {
     if let Some(state) = as_instance(v) {
         return Some(&state.attrs);
     }
     as_exc_instance(v).map(|state| &state.attrs)
+}
+
+/// Whether the instance attribute table may hold a NUL-prefixed
+/// ("reserved") hidden entry. False for every non-instance value.
+#[inline]
+pub(crate) fn instance_has_reserved_attrs(obj: i64) -> bool {
+    instance_attributes(obj).is_some_and(|attrs| attrs.may_have_reserved_attrs())
+}
+
+/// Reads several instance attributes under one table lock.
+///
+/// `out[i]` receives `instance_attr(obj, names[i])` for every slot present in
+/// both slices; remaining `out` slots are `None`. Non-instances read as all
+/// `None`. The lookup never allocates while the table lock is held.
+#[inline]
+pub(crate) fn instance_get_attrs(obj: i64, names: &[&str], out: &mut [Option<i64>]) {
+    let count = names.len().min(out.len());
+    let Some(attrs) = instance_attributes(obj) else {
+        out.fill(None);
+        return;
+    };
+    if count == 0 {
+        out.fill(None);
+        return;
+    }
+    if count < out.len() {
+        out[count..].fill(None);
+    }
+    attrs.get_attrs(&names[..count], &mut out[..count]);
+}
+
+/// Sets several instance attributes with one table lock when the instance has
+/// no live `__dict__` mapping, preserving `set_str` insertion order and
+/// overwrite semantics. A live mapping falls back to per-pair `set_str`.
+#[inline]
+pub(crate) fn instance_set_attrs_str(obj: i64, pairs: &[(&str, i64)]) {
+    if let Some(attrs) = instance_attributes(obj) {
+        attrs.set_attrs_str(obj, pairs);
+    }
 }
 
 /// Visible attribute pairs (`obj.__dict__` view) of an instance-like value.
@@ -9375,8 +9828,8 @@ pub(crate) fn instance_attributes(v: i64) -> Option<&'static Attributes> {
 /// without re-entering the Python-level descriptor machinery.
 pub(crate) fn instance_visible_pairs(v: i64) -> Option<Vec<(String, i64)>> {
     let attrs = instance_attributes(v)?;
-    let entries = attrs.lock();
-    Some(Attributes::visible_pairs(&entries))
+    let table = attrs.lock();
+    Some(Attributes::visible_pairs(&table.entries))
 }
 
 /// Borrows the payload of a PEP 750 `Template` value.
@@ -9663,6 +10116,70 @@ pub(crate) fn bump_class_epoch() {
     CLASS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
+const HASH_IDENTITY_CACHE_SLOTS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct HashIdentitySlot {
+    epoch: u64,
+    class: i64,
+    identity: bool,
+}
+
+const EMPTY_HASH_IDENTITY_SLOT: HashIdentitySlot = HashIdentitySlot {
+    epoch: 0,
+    class: 0,
+    identity: false,
+};
+
+thread_local! {
+    static HASH_IDENTITY_CACHE: RefCell<[HashIdentitySlot; HASH_IDENTITY_CACHE_SLOTS]> =
+        const { RefCell::new([EMPTY_HASH_IDENTITY_SLOT; HASH_IDENTITY_CACHE_SLOTS]) };
+}
+
+#[inline]
+fn hash_identity_slot(class: i64) -> usize {
+    let mixed = (class as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((mixed >> 58) as usize) & (HASH_IDENTITY_CACHE_SLOTS - 1)
+}
+
+fn compute_class_hash_is_identity(class: i64) -> bool {
+    matches!(
+        class_lookup(class, "__hash__"),
+        Some(ClassEntry::Method(_, function))
+            if function_native_name(function) == Some("__object_hash__")
+    )
+}
+
+/// Whether `class` resolves `__hash__` to the default `object.__hash__`
+/// identity slot rather than a user override or `__hash__ = None`.
+///
+/// Memoised per thread on `(class, class_epoch)`: runtime class changes and
+/// every collection bump the epoch, so stale answers (including a reused class
+/// address) are never observed.
+pub(crate) fn class_hash_is_identity(class: i64) -> bool {
+    let epoch = CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let index = hash_identity_slot(class);
+    let cached = HASH_IDENTITY_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let slot = &cache[index];
+        (slot.epoch == epoch && slot.class == class).then_some(slot.identity)
+    });
+    if let Some(identity) = cached {
+        return identity;
+    }
+    let identity = compute_class_hash_is_identity(class);
+    if CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch {
+        HASH_IDENTITY_CACHE.with(|cache| {
+            cache.borrow_mut()[index] = HashIdentitySlot {
+                epoch,
+                class,
+                identity,
+            };
+        });
+    }
+    identity
+}
+
 const LOOKUP_CACHE_SLOTS: usize = 4096;
 
 struct LookupSlot {
@@ -9855,7 +10372,7 @@ pub(crate) fn class_set_metaclass(class: i64, metaclass: i64) -> bool {
     };
     state
         .overlay
-        .set(class, ASSIGNED_METACLASS_ATTR.to_string(), metaclass);
+        .set_str(class, ASSIGNED_METACLASS_ATTR, metaclass);
     bump_class_epoch();
     true
 }
@@ -9932,11 +10449,16 @@ pub(crate) fn exception_with_data(v: i64, data: ExcData) -> i64 {
 /// Whether instances of `class` have a `__dict__` (true unless the class or an
 /// ancestor declares `__slots__` without `"__dict__"`).
 pub(crate) fn class_has_dict(class: i64) -> bool {
-    class_mro(class).iter().any(|&current| {
-        as_class(current)
-            .map(|state| state.has_dict)
-            .unwrap_or(true)
-    })
+    let class = builtin_type_class(class).unwrap_or(class);
+    let Some(state) = as_class(class) else {
+        return false;
+    };
+    state.has_dict
+        || state.mro.iter().any(|&ancestor| {
+            as_class(ancestor)
+                .map(|state| state.has_dict)
+                .unwrap_or(true)
+        })
 }
 
 /// Whether `class` (or an ancestor) allows attribute `name` on an instance.
@@ -9951,7 +10473,7 @@ pub(crate) fn class_allows_attr(class: i64, name: &str) -> bool {
     if state.has_dict {
         return true;
     }
-    for &ancestor in class_mro(class).iter() {
+    for ancestor in std::iter::once(class).chain(state.mro.iter().copied()) {
         let Some(current) = as_class(ancestor) else {
             continue;
         };
@@ -10372,6 +10894,7 @@ pub(crate) fn instance_delete_dict(instance: i64) -> bool {
     true
 }
 
+#[inline]
 pub(crate) fn instance_attr(instance: i64, name: &str) -> Option<i64> {
     instance_attributes(instance)?.get(name)
 }
@@ -10382,6 +10905,7 @@ pub(crate) fn instance_setattr(instance: i64, name: String, value: i64) {
 }
 
 /// [`instance_setattr`] taking a borrowed attribute name.
+#[inline]
 pub(crate) fn instance_setattr_str(instance: i64, name: &str, value: i64) {
     if let Some(attrs) = instance_attributes(instance) {
         attrs.set_str(instance, name, value);
@@ -10395,7 +10919,7 @@ pub(crate) fn instance_remove_attr(instance: i64, name: &str) -> Option<i64> {
 
 /// Installs the native scalar payload of a builtin-subclass instance.
 pub(crate) fn instance_set_scalar_payload(instance: i64, payload: i64) {
-    instance_setattr(instance, SCALAR_PAYLOAD_ATTR.to_string(), payload);
+    instance_setattr_str(instance, SCALAR_PAYLOAD_ATTR, payload);
 }
 
 /// Installs the native container payload of a builtin-container subclass
@@ -10406,7 +10930,7 @@ pub(crate) fn instance_set_scalar_payload(instance: i64, payload: i64) {
 /// comparison and `tuple.__new__` see as that tuple while `type(x)`,
 /// `isinstance` and attribute lookup stay `T`.
 pub(crate) fn instance_set_container_payload(instance: i64, payload: i64) {
-    instance_setattr(instance, CONTAINER_PAYLOAD_ATTR.to_string(), payload);
+    instance_setattr_str(instance, CONTAINER_PAYLOAD_ATTR, payload);
 }
 
 /// Native container payload of a builtin-container subclass instance.
@@ -10455,7 +10979,7 @@ pub(crate) fn native_scalar_base(class: i64) -> Option<(&'static str, i64)> {
         let Some(state) = as_class(ancestor) else {
             continue;
         };
-        if state.attr(SCALAR_CLASS_MARKER).is_none() {
+        if state.own_markers & CLASS_MARKER_SCALAR == 0 {
             continue;
         }
         return match state.name.as_str() {
@@ -10632,9 +11156,11 @@ pub(crate) fn set_data(v: i64) -> Option<&'static SetData> {
 
 /// Whether `class` is the native `frozenset` class or derives from it.
 fn class_is_frozen_set(class: i64) -> bool {
-    class_mro(class).iter().any(|&ancestor| {
-        as_class(ancestor).is_some_and(|state| state.attr(FROZENSET_CLASS_MARKER).is_some())
-    })
+    if let Some(state) = as_class(class) {
+        return state.marker_bits & CLASS_MARKER_FROZENSET != 0;
+    }
+    let class = builtin_type_class(class).unwrap_or(class);
+    class_has_marker(class, CLASS_MARKER_FROZENSET)
 }
 
 /// Whether `v` is a frozen set: the native `frozenset` itself or a subclass
@@ -10644,14 +11170,16 @@ fn class_is_frozen_set(class: i64) -> bool {
 /// container payload is the ordinary set holding the elements. The class
 /// distinguishes it from `set`, so both share one traced payload shape while
 /// only the frozen form is hashable and immutable.
+#[inline]
 pub(crate) fn is_frozen_set(v: i64) -> bool {
     as_instance(v).is_some_and(|state| class_is_frozen_set(state.class))
 }
 
 /// Whether `v` is the native `frozenset` itself, excluding subclasses.
+#[inline]
 pub(crate) fn is_exact_frozenset(v: i64) -> bool {
     as_instance(v).is_some_and(|state| {
-        as_class(state.class).is_some_and(|class| class.attr(FROZENSET_CLASS_MARKER).is_some())
+        as_class(state.class).is_some_and(|class| class.own_markers & CLASS_MARKER_FROZENSET != 0)
     })
 }
 
@@ -11588,8 +12116,15 @@ pub(crate) fn str_from_ptr(ptr: *const u8, len: usize) -> i64 {
     str_from_bytes(bytes)
 }
 
+#[inline(always)]
 pub(crate) fn float_new(f: f64) -> i64 {
     alloc_typed(KIND_FLOAT, f)
+}
+
+/// Allocates a native `complex` value from its two components.
+#[inline(always)]
+pub(crate) fn complex_value_new(real: f64, imag: f64) -> i64 {
+    alloc_typed(KIND_COMPLEX, ComplexData { real, imag })
 }
 
 /// Interned literal objects, shared by every evaluation of an equal literal.
@@ -12651,6 +13186,7 @@ pub(crate) fn annotations_descriptor_new() -> i64 {
 /// in a reserved attribute and answers the descriptor protocol through it, so
 /// `p.fget`, `p.getter(...)`, `__set_name__`, `__doc__` and class-body use all
 /// keep working while `type(p)` is the subclass.
+#[inline]
 pub(crate) fn as_descriptor(v: i64) -> Option<&'static DescriptorState> {
     if !is_heap(v) {
         return None;
@@ -12658,7 +13194,11 @@ pub(crate) fn as_descriptor(v: i64) -> Option<&'static DescriptorState> {
     // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
     if obj.kind == KIND_INSTANCE {
-        if !class_carries_marker(instance_class_value(v)?, PROPERTY_CLASS_MARKER) {
+        let class = match obj.data_ref() {
+            ObjDataRef::Instance(state) => state.class,
+            _ => return None,
+        };
+        if !class_has_marker(class, CLASS_MARKER_PROPERTY) {
             return None;
         }
         let payload = instance_attr(v, PROPERTY_PAYLOAD_ATTR)?;
@@ -14091,8 +14631,7 @@ fn prepare_class_namespace(
 /// metaclass — a plain class (`class Meta(int)`), or a non-class object
 /// (`metaclass=BadMeta()`) — is called directly instead.
 fn is_type_metaclass(class: i64) -> bool {
-    is_native_type_class_exact(class)
-        || class_mro(class).into_iter().any(is_native_type_class_exact)
+    is_native_type_class_exact(class) || class_mro_iter(class, is_native_type_class_exact)
 }
 
 /// Whether `class` is exactly the cached native `type` class (CPython's
@@ -14162,6 +14701,15 @@ fn set_class_mro(class: i64, mro: Vec<i64>) {
     }
     if let ObjDataMut::Class(state) = obj.data_mut() {
         state.mro = mro;
+        // The cached marker bits cover the linearization's ancestors; a
+        // metaclass-supplied MRO may replace those ancestors entirely.
+        state.marker_bits = state.own_markers
+            | state.mro.iter().copied().fold(0u32, |bits, ancestor| {
+                if ancestor == class {
+                    return bits;
+                }
+                bits | as_class(ancestor).map_or(0, |ancestor| class_attr_markers(&ancestor.attrs))
+            });
         bump_class_epoch();
     }
 }
@@ -14171,11 +14719,13 @@ fn set_class_mro(class: i64, mro: Vec<i64>) {
 /// This runs after the linearization is final, because a metaclass `mro()`
 /// override may change which bases the class inherits from.
 fn register_framework_class(class: i64) {
-    if class_mro(class)
-        .iter()
-        .skip(1)
-        .any(|&base| class_method(base, "__unittest_case__").is_some())
-    {
+    let linearized = builtin_type_class(class).unwrap_or(class);
+    if as_class(linearized).is_some_and(|state| {
+        state
+            .mro
+            .iter()
+            .any(|&base| class_method(base, "__unittest_case__").is_some())
+    }) {
         crate::modules::unittest::register(class);
     }
     if as_class(class).is_some() {
@@ -14381,6 +14931,10 @@ fn allocate_class(
     has_dict: bool,
     definition_order: Vec<String>,
 ) -> i64 {
+    let own_markers = class_attr_markers(&attrs);
+    let marker_bits = mro.iter().copied().fold(own_markers, |bits, ancestor| {
+        bits | as_class(ancestor).map_or(0, |state| class_attr_markers(&state.attrs))
+    });
     let mut method_positions = NameMap::with_capacity_and_hasher(methods.len(), Default::default());
     for (position, (name, _, _)) in methods.iter().enumerate() {
         method_positions.entry(name.clone()).or_insert(position);
@@ -14407,6 +14961,8 @@ fn allocate_class(
             has_deleted: AtomicBool::new(false),
             slots,
             has_dict,
+            own_markers,
+            marker_bits,
         }),
     );
     // Native class builders keep the fresh class in Rust locals while they
@@ -17754,6 +18310,7 @@ pub(crate) fn type_name(v: i64) -> &'static str {
         return match unsafe { as_obj(v) }.map(|o| o.data_ref()) {
             Some(ObjDataRef::Str(_)) => "str",
             Some(ObjDataRef::Float(_)) => "float",
+            Some(ObjDataRef::Complex(_)) => "complex",
             Some(ObjDataRef::BigInt(_)) => "int",
             Some(ObjDataRef::Exception(e)) => e.name,
             Some(ObjDataRef::List(_)) => "list",
@@ -18159,6 +18716,39 @@ const ENUMERATE_INDEX_ATTR: &str = "\u{0}hydro_enumerate_index";
 const PROPERTY_CLASS_MARKER: &str = "\u{0}hydro_native_property";
 const SUPER_CLASS_MARKER: &str = "\u{0}hydro_native_super";
 
+// Frozen-class-attribute marker bits cached on [`ClassState`]. Probes that
+// previously hashed into `state.attr_positions` on every method call now test
+// these bits with one field load.
+const CLASS_MARKER_SCALAR: u32 = 1 << 0;
+const CLASS_MARKER_FROZENSET: u32 = 1 << 1;
+const CLASS_MARKER_PROPERTY: u32 = 1 << 2;
+const CLASS_MARKER_SUPER: u32 = 1 << 3;
+const CLASS_MARKER_NATIVE_DICT: u32 = 1 << 4;
+const CLASS_MARKER_DICT_METHODS: u32 = 1 << 5;
+
+/// Marker bits carried by a class's own frozen attribute names.
+fn class_attr_markers(attrs: &[(String, i64)]) -> u32 {
+    let mut bits = 0u32;
+    for (name, _) in attrs {
+        bits |= match name.as_str() {
+            SCALAR_CLASS_MARKER => CLASS_MARKER_SCALAR,
+            FROZENSET_CLASS_MARKER => CLASS_MARKER_FROZENSET,
+            PROPERTY_CLASS_MARKER => CLASS_MARKER_PROPERTY,
+            SUPER_CLASS_MARKER => CLASS_MARKER_SUPER,
+            NATIVE_DICT_MARKER => CLASS_MARKER_NATIVE_DICT,
+            DICT_METHODS_MARKER => CLASS_MARKER_DICT_METHODS,
+            _ => 0,
+        };
+    }
+    bits
+}
+
+/// Whether `class` or an ancestor in its linearization carries `markers`.
+#[inline]
+fn class_has_marker(class: i64, markers: u32) -> bool {
+    as_class(class).is_some_and(|state| state.marker_bits & markers != 0)
+}
+
 /// The native `dict` class, as `type({})` reports it.
 pub(crate) fn dict_class() -> i64 {
     native_class("dict")
@@ -18166,21 +18756,13 @@ pub(crate) fn dict_class() -> i64 {
 
 /// Whether `v` is the native `dict` class.
 pub(crate) fn is_native_dict_class(v: i64) -> bool {
-    as_class(v).is_some_and(|state| state.attr(NATIVE_DICT_MARKER).is_some())
+    as_class(v).is_some_and(|state| state.own_markers & CLASS_MARKER_NATIVE_DICT != 0)
 }
 
 /// Whether `class` is the native `dict` class or derives from it.
+#[inline]
 pub(crate) fn is_native_dict_subclass(class: i64) -> bool {
-    if is_native_dict_class(class) {
-        return true;
-    }
-    let Some(state) = as_class(class) else {
-        return false;
-    };
-    state
-        .mro
-        .iter()
-        .any(|&ancestor| is_native_dict_class(ancestor))
+    class_has_marker(class, CLASS_MARKER_NATIVE_DICT)
 }
 
 /// The private class whose values stand in for the unbound native `dict`
@@ -18209,7 +18791,7 @@ fn dict_methods_native_class() -> i64 {
 /// Whether `v` is the receiver the unbound native `dict` methods bind to.
 pub(crate) fn is_dict_method_receiver(v: i64) -> bool {
     as_class(v).is_some_and(|state| {
-        state.name == DICT_METHODS_CLASS_NAME && state.attr(DICT_METHODS_MARKER).is_some()
+        state.name == DICT_METHODS_CLASS_NAME && state.own_markers & CLASS_MARKER_DICT_METHODS != 0
     })
 }
 
@@ -18247,7 +18829,7 @@ pub(crate) fn native_dict_data(instance: i64, create: bool) -> Option<i64> {
     }
     let data = dict_new(Vec::new());
     let roots = crate::heap::root_values(std::slice::from_ref(&data));
-    instance_setattr(instance, NATIVE_DICT_DATA_ATTR.to_string(), data);
+    instance_setattr_str(instance, NATIVE_DICT_DATA_ATTR, data);
     crate::heap::release_roots(roots);
     Some(data)
 }
@@ -18420,7 +19002,7 @@ fn scalar_native_class(name: &str) -> i64 {
     } else {
         native_function_new("builtins", "__scalar_new__", usize::MAX)
     };
-    let methods = vec![
+    let mut methods = vec![
         (
             "__format__".to_string(),
             native_function_new("builtins", "__scalar_format__", usize::MAX),
@@ -18445,6 +19027,21 @@ fn scalar_native_class(name: &str) -> i64 {
             MethodKind::Normal,
         ),
     ];
+    if name == "complex" {
+        // The native `complex` class carries its own protocol surface; a
+        // same-named generic slot (`__hash__`) is replaced so mixed-in bases
+        // see the complex hash.
+        for (method_name, function, kind) in crate::core::builtins::complex_class_methods() {
+            if let Some(slot) = methods
+                .iter_mut()
+                .find(|(existing, _, _)| existing.as_str() == method_name.as_str())
+            {
+                *slot = (method_name, function, kind);
+            } else {
+                methods.push((method_name, function, kind));
+            }
+        }
+    }
     class_new_multi(
         name.to_string(),
         vec![object_class()],
@@ -18556,35 +19153,19 @@ fn container_native_class(name: &str) -> i64 {
 // `builtins` spellings must all resolve to one class object per heap
 // generation.
 
-/// Whether `class` or one of its ancestors carries the own class attribute
-/// `marker`.
-///
-/// Used to recognise the native-class subclass instances that unwrap a
-/// builtin payload, without paying an attribute-table lock on every ordinary
-/// instance.
 /// Whether instances of `class` are native `super`/`property`/`TaskGroup`
 /// receivers (class-level markers); such instances stay off the plain fast
-/// paths. Callers cache the answer per class epoch.
+/// paths. Callers cache the answer per class epoch. The frozen-attribute
+/// markers are cached on [`ClassState`]; the `TaskGroup` marker keeps its
+/// runtime `class_lookup` so dynamically assigned/deleted class attributes
+/// stay exact.
+#[inline]
 pub(crate) fn class_marks_native_receiver(class: i64) -> bool {
-    class_carries_marker(class, SUPER_CLASS_MARKER)
-        || class_carries_marker(class, PROPERTY_CLASS_MARKER)
+    class_has_marker(class, CLASS_MARKER_SUPER | CLASS_MARKER_PROPERTY)
         || matches!(
             class_lookup(class, crate::modules::asyncio::TASK_GROUP_MARKER),
             Some(ClassEntry::Attr(marker)) if marker == TRUE
         )
-}
-
-fn class_carries_marker(class: i64, marker: &str) -> bool {
-    let Some(state) = as_class(class) else {
-        return false;
-    };
-    if state.attr(marker).is_some() {
-        return true;
-    }
-    state
-        .mro
-        .iter()
-        .any(|&ancestor| as_class(ancestor).is_some_and(|state| state.attr(marker).is_some()))
 }
 
 /// Python-visible class operand of a native constructor slot: a class value or
@@ -18632,7 +19213,7 @@ fn default_param(name: &str, default: i64) -> ParamMeta {
 /// `property` subclass instance payload and its installation helper.
 fn set_property_payload(instance: i64, payload: i64) {
     let roots = crate::heap::root_values(&[instance, payload]);
-    instance_setattr(instance, PROPERTY_PAYLOAD_ATTR.to_string(), payload);
+    instance_setattr_str(instance, PROPERTY_PAYLOAD_ATTR, payload);
     crate::heap::release_roots(roots);
 }
 
@@ -18645,8 +19226,13 @@ fn enumerate_state(instance: i64) -> Option<(i64, i64)> {
 
 fn set_enumerate_state(instance: i64, source: i64, index: i64) {
     let roots = crate::heap::root_values(&[instance, source, index]);
-    instance_setattr(instance, ENUMERATE_SOURCE_ATTR.to_string(), source);
-    instance_setattr(instance, ENUMERATE_INDEX_ATTR.to_string(), index);
+    instance_set_attrs_str(
+        instance,
+        &[
+            (ENUMERATE_SOURCE_ATTR, source),
+            (ENUMERATE_INDEX_ATTR, index),
+        ],
+    );
     crate::heap::release_roots(roots);
 }
 
@@ -18692,7 +19278,7 @@ extern "C" fn property_new_entry(argv: *const i64) -> i64 {
             ),
         );
     };
-    if class != native && !class_mro(class).contains(&native) {
+    if class != native && !class_mro_iter(class, |ancestor| ancestor == native) {
         return crate::exc::raise_with_message(
             crate::exc::TYPE_ERROR,
             &format!(
@@ -18811,7 +19397,7 @@ extern "C" fn super_init_entry(argv: *const i64) -> i64 {
                     .unwrap_or_else(|| type_class(object))
             }
         };
-        if as_class(start).is_none() || !class_mro(start).contains(&class) {
+        if as_class(start).is_none() || !class_mro_iter(start, |ancestor| ancestor == class) {
             return crate::exc::raise_with_message(
                 crate::exc::TYPE_ERROR,
                 "super(type, obj): obj must be an instance or subtype of type",
@@ -18820,7 +19406,7 @@ extern "C" fn super_init_entry(argv: *const i64) -> i64 {
         super_new(class, object)
     };
     let roots = crate::heap::root_values(&[this, proxy]);
-    instance_setattr(this, SUPER_PAYLOAD_ATTR.to_string(), proxy);
+    instance_setattr_str(this, SUPER_PAYLOAD_ATTR, proxy);
     crate::heap::release_roots(roots);
     NONE
 }
@@ -19805,6 +20391,8 @@ pub(crate) fn truthy(v: i64) -> bool {
         // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
         return match unsafe { as_obj(v) }.map(|o| o.data_ref()) {
             Some(ObjDataRef::Str(s)) => !s.is_empty(),
+            // Complex numbers are truthy, including `0+0j`.
+            Some(ObjDataRef::Complex(_)) => true,
             // Internal accumulator: truthy exactly when its text is.
             Some(ObjDataRef::StrBuilder(state)) => match state {
                 StrBuilderState::Building(text) => !text.is_empty(),
@@ -20397,6 +20985,9 @@ pub(crate) fn to_string(v: i64) -> String {
         if let Some(obj) = unsafe { as_obj(v) } {
             return match obj.data_ref() {
                 ObjDataRef::Str(s) => s.text().clone(),
+                ObjDataRef::Complex(data) => {
+                    crate::core::builtins::complex_repr_text(data.real, data.imag)
+                }
                 // Internal accumulator: renders the text it will finish as.
                 ObjDataRef::StrBuilder(state) => match state {
                     StrBuilderState::Building(text) => text.clone(),
@@ -20790,6 +21381,9 @@ fn repr_depth(v: i64) -> String {
         if data.object.is_none() && as_exc_instance(v).is_none() {
             return crate::exc::exception_repr(data);
         }
+    }
+    if let Some(data) = as_complex(v) {
+        return crate::core::builtins::complex_repr_text(data.real, data.imag);
     }
     if let Some(s) = as_str(v) {
         return quote_str(s);

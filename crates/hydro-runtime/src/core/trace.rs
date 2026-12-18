@@ -277,6 +277,7 @@ pub(crate) fn set_coroutine_origin_depth(argument: i64) -> i64 {
 /// Returns `None` (the `cr_origin` value) when tracking is disabled; otherwise
 /// the innermost `depth` activations, most recent first, as CPython's
 /// `cr_origin` tuple.
+#[inline]
 pub(crate) fn capture_coroutine_origin() -> Option<Vec<OriginFrame>> {
     let depth = ORIGIN_DEPTH.with(Cell::get);
     if depth <= 0 {
@@ -412,6 +413,7 @@ pub(crate) fn call_event_for(data: Option<Arc<FrameData>>) {
 /// Checking the thread-local hook slots before touching the activation chain
 /// keeps the no-hook hot path free of frame materialisation and string
 /// decoding.
+#[inline]
 pub(crate) fn hooks_active() -> bool {
     HOOKS_ACTIVE.with(Cell::get) && !in_hook()
 }
@@ -430,7 +432,10 @@ pub(crate) fn call_event() {
 /// Only the frame's local trace function runs; a frame whose `f_trace` is
 /// `None` (the call callback returned `None`) receives no line events.
 pub(crate) fn line_event() {
-    if in_hook() || gettrace() == NONE {
+    // The no-hook case exits on the single `HOOKS_ACTIVE` load; `line` events
+    // only exist for the trace hook, so check that slot before touching the
+    // activation chain.
+    if !hooks_active() || gettrace() == NONE {
         return;
     }
     let Some(data) = exc::top_frame() else {
