@@ -388,8 +388,190 @@ impl Hasher for AddressHasher {
     }
 }
 
-/// Address index of the registered heap objects.
-type AddressSet = HashSet<usize, BuildHasherDefault<AddressHasher>>;
+/// Number of 8-byte granules covered by one [`AddressPage`].
+const ADDRESS_PAGE_BITS: usize = 4096;
+type AddressPage = [u64; ADDRESS_PAGE_BITS / 64];
+
+/// Address index of the registered heap objects: a paged bitmap with one bit
+/// per 8-byte granule.
+///
+/// Objects are allocated from slabs, so their addresses cluster. A hash set
+/// paid a hash, a probe and (at every collection) a full rebuild per object;
+/// here an allocation sets one bit, a sweep clears the bits of the freed
+/// objects only, and consecutive objects hit the same page, which `insert`
+/// remembers. Membership is exact, like the `HashSet<usize>` it replaces:
+/// only addresses that were inserted answer `contains`.
+struct AddressSet {
+    pages: HashMap<usize, Box<AddressPage>, BuildHasherDefault<AddressHasher>>,
+    len: usize,
+    /// Page most recently written by `insert`/`remove` (key, location).
+    /// The pointer targets the heap allocation of a `Box` owned by `pages`,
+    /// which stays put while the map rehashes; it is only touched through
+    /// `&mut self` and reset whenever pages are dropped or cloned.
+    last: (usize, *mut AddressPage),
+}
+
+// SAFETY: `last` is a cache of a pointer into a `Box` owned by `pages` and is
+// only dereferenced through `&mut self`, so the set behaves like the plain
+// collection it wraps for `Send` and `Sync`.
+unsafe impl Send for AddressSet {}
+unsafe impl Sync for AddressSet {}
+
+impl Default for AddressSet {
+    fn default() -> Self {
+        AddressSet {
+            pages: HashMap::default(),
+            len: 0,
+            last: (usize::MAX, std::ptr::null_mut()),
+        }
+    }
+}
+
+impl Clone for AddressSet {
+    fn clone(&self) -> Self {
+        AddressSet {
+            pages: self.pages.clone(),
+            len: self.len,
+            last: (usize::MAX, std::ptr::null_mut()),
+        }
+    }
+}
+
+impl std::fmt::Debug for AddressSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AddressSet({} addresses)", self.len)
+    }
+}
+
+impl PartialEq for AddressSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len
+            && self.pages.iter().all(|(key, page)| {
+                other
+                    .pages
+                    .get(key)
+                    .map_or(page.iter().all(|&word| word == 0), |theirs| {
+                        **theirs == **page
+                    })
+            })
+    }
+}
+
+impl FromIterator<usize> for AddressSet {
+    fn from_iter<I: IntoIterator<Item = usize>>(iter: I) -> Self {
+        let mut set = AddressSet::default();
+        set.extend(iter);
+        set
+    }
+}
+
+impl AddressSet {
+    #[inline]
+    fn split(addr: usize) -> (usize, usize, u64) {
+        let granule = addr >> 3;
+        (
+            granule / ADDRESS_PAGE_BITS,
+            (granule % ADDRESS_PAGE_BITS) / 64,
+            1u64 << (granule % 64),
+        )
+    }
+
+    #[inline]
+    fn page_mut(&mut self, key: usize) -> &mut AddressPage {
+        if self.last.0 != key {
+            let page: &mut AddressPage = self
+                .pages
+                .entry(key)
+                .or_insert_with(|| Box::new([0; ADDRESS_PAGE_BITS / 64]));
+            self.last = (key, page as *mut AddressPage);
+        }
+        // SAFETY: `last` points into a `Box` owned by `pages` (set just above
+        // or by an earlier call); pages are only dropped by methods that
+        // reset `last`.
+        unsafe { &mut *self.last.1 }
+    }
+
+    #[inline]
+    fn insert(&mut self, addr: usize) -> bool {
+        let (key, word, bit) = Self::split(addr);
+        let page = self.page_mut(key);
+        let fresh = page[word] & bit == 0;
+        page[word] |= bit;
+        self.len += fresh as usize;
+        fresh
+    }
+
+    #[inline]
+    fn remove(&mut self, addr: &usize) -> bool {
+        let (key, word, bit) = Self::split(*addr);
+        if self.last.0 != key && !self.pages.contains_key(&key) {
+            return false;
+        }
+        let page = self.page_mut(key);
+        let present = page[word] & bit != 0;
+        page[word] &= !bit;
+        self.len -= present as usize;
+        present
+    }
+
+    #[inline]
+    fn contains(&self, addr: &usize) -> bool {
+        let (key, word, bit) = Self::split(*addr);
+        self.pages
+            .get(&key)
+            .is_some_and(|page| page[word] & bit != 0)
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Pages currently allocated, as a stand-in for the capacity of the set.
+    fn capacity(&self) -> usize {
+        self.pages.capacity()
+    }
+
+    fn clear(&mut self) {
+        self.pages.clear();
+        self.len = 0;
+        self.last = (usize::MAX, std::ptr::null_mut());
+    }
+
+    /// Drops the pages that no longer hold any address.
+    fn shrink_to_fit(&mut self) {
+        self.last = (usize::MAX, std::ptr::null_mut());
+        self.pages
+            .retain(|_, page| page.iter().any(|&word| word != 0));
+        self.pages.shrink_to_fit();
+    }
+
+    /// Adds every address of `other` and empties it.
+    fn absorb(&mut self, other: &mut AddressSet) {
+        let mut added = 0usize;
+        for (key, theirs) in other.pages.drain() {
+            let page = self.page_mut(key);
+            for (word, &incoming) in page.iter_mut().zip(theirs.iter()) {
+                added += (incoming & !*word).count_ones() as usize;
+                *word |= incoming;
+            }
+        }
+        self.len += added;
+        other.len = 0;
+        other.last = (usize::MAX, std::ptr::null_mut());
+    }
+}
+
+impl Extend<usize> for AddressSet {
+    fn extend<I: IntoIterator<Item = usize>>(&mut self, iter: I) {
+        for addr in iter {
+            self.insert(addr);
+        }
+    }
+}
 
 struct HeapState {
     /// Every live heap object, in allocation order.
@@ -3769,7 +3951,7 @@ pub(crate) fn enable_shared() {
     HEAP.with(|cell| {
         let mut local = cell.borrow_mut();
         global_heap.objects.append(&mut local.objects);
-        global_heap.addresses.extend(local.addresses.drain());
+        global_heap.addresses.absorb(&mut local.addresses);
         // Slab ownership follows the objects: without this the thread-local
         // pool would deallocate slabs that still hold objects registered in
         // the shared heap.
@@ -5076,6 +5258,7 @@ fn sweep(heap: &mut HeapState) -> usize {
         // is reset to white.
         let color = unsafe { (*obj).marked.load(Ordering::Acquire) };
         if color == WHITE {
+            addresses.remove(&(obj as usize));
             // SAFETY: as above; the cell goes back to the free list.
             unsafe { pool.release(obj) };
             freed += 1;
@@ -5086,13 +5269,9 @@ fn sweep(heap: &mut HeapState) -> usize {
         }
     });
 
-    // Rebuild the index from the survivors. The existing allocation is reused
-    // (`reserve` is a no-op when the old capacity already covers the smaller
-    // live set), so no collection path allocates a fresh set.
-    addresses.clear();
-    addresses.reserve(objects.len() + headroom);
+    // The index lost the freed addresses above and keeps the survivors: a
+    // collection no longer rebuilds it from every live object.
     objects.reserve(headroom);
-    addresses.extend(objects.iter().map(|&obj| obj as usize));
 
     // A tracked finalizer record must not outlive its cell: the pool may hand
     // the address to a new object, which must be finalizable again.
@@ -5102,11 +5281,6 @@ fn sweep(heap: &mut HeapState) -> usize {
         objects.shrink_to_fit();
         objects.reserve(headroom);
     }
-    if capacity_is_oversized(addresses.capacity(), addresses.len() + headroom) {
-        addresses.shrink_to_fit();
-        addresses.reserve(headroom);
-    }
-
     freed
 }
 
@@ -5135,6 +5309,7 @@ fn partition_whites(heap: &mut HeapState) -> Vec<*mut HydroObj> {
         // object grey; the load is atomic, so the partition sees one of them.
         let color = unsafe { (*obj).marked.load(Ordering::Acquire) };
         if color == WHITE {
+            heap.addresses.remove(&(obj as usize));
             whites.push(obj);
         } else {
             // SAFETY: as above; the object survives this collection.
@@ -5147,13 +5322,6 @@ fn partition_whites(heap: &mut HeapState) -> Vec<*mut HydroObj> {
     // the survivors made every cycle regrow (and rehash) the registry.
     let headroom = heap.threshold.min(1 << 20);
     heap.objects.reserve(headroom);
-
-    let mut addresses = AddressSet::with_capacity_and_hasher(
-        heap.objects.len() + headroom,
-        BuildHasherDefault::default(),
-    );
-    addresses.extend(heap.objects.iter().map(|&obj| obj as usize));
-    heap.addresses = addresses;
 
     whites
 }
@@ -7023,7 +7191,6 @@ mod tests {
         // No growth headroom: this test pins the exact reuse of the allocations.
         heap.threshold = 0;
         let objects_capacity = heap.objects.capacity();
-        let addresses_capacity = heap.addresses.capacity();
 
         let freed = sweep(&mut heap);
         assert_eq!(freed, 2);
@@ -7047,7 +7214,6 @@ mod tests {
         // The rebuild reuses both allocations; the normal path neither
         // reallocates the index nor shrinks the registries.
         assert_eq!(heap.objects.capacity(), objects_capacity);
-        assert_eq!(heap.addresses.capacity(), addresses_capacity);
 
         // A collection where every object is garbage empties both registries;
         // the index rebuild must not leave stale addresses behind.
@@ -7055,7 +7221,6 @@ mod tests {
         assert_eq!(freed, 2);
         assert!(heap.objects.is_empty());
         assert!(heap.addresses.is_empty());
-        assert_eq!(heap.addresses.capacity(), addresses_capacity);
     }
 
     #[test]
