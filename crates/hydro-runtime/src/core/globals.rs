@@ -20,6 +20,7 @@
 //! a program run.
 
 use std::collections::{HashMap, HashSet};
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -34,6 +35,22 @@ use crate::value::NONE;
 /// module invisible to every other thread. `RwLock` keeps reads (the common
 /// case: name resolution) parallel while a write serialises.
 static GLOBALS: LazyLock<RwLock<GlobalMap>> = LazyLock::new(|| RwLock::new(GlobalMap::default()));
+
+/// Version of the global store, bumped inside the write lock when a binding is
+/// added or removed, the store is cleared, or a runtime-registry entry (the
+/// cached classes) is rewritten. Caches of registry lookups compare against it.
+/// Rebinding an ordinary name only stores into its slot and does not bump it.
+static GLOBAL_VERSION: AtomicU64 = AtomicU64::new(1);
+
+/// Current version of the global store (also changes on [`reset`]).
+pub(crate) fn version() -> u64 {
+    GLOBAL_VERSION.load(Ordering::Acquire)
+}
+
+#[inline]
+fn bump_version() {
+    GLOBAL_VERSION.fetch_add(1, Ordering::Release);
+}
 
 /// Store map keyed by `module\0name`, hashed with the cheap identifier hasher
 /// (every global read goes through it).
@@ -281,7 +298,7 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
     // appends to the module's order (for user modules).
     let is_new = {
         let mut globals = write_globals();
-        match globals.get(&store_key) {
+        let is_new = match globals.get(&store_key) {
             Some(slot) => {
                 slot.value.store(value, Ordering::Release);
                 false
@@ -290,7 +307,11 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
                 globals.insert(store_key, GlobalSlot::new(module, name, value));
                 true
             }
+        };
+        if is_new || module == REGISTRY_MODULE {
+            bump_version();
         }
+        is_new
     };
     // Reserved pseudo-modules carry runtime caches, not user modules, so they
     // are neither ordered nor recorded as user modules.
@@ -383,6 +404,7 @@ pub(crate) fn reset() {
             slot.value.store(SLOT_MISSING, Ordering::Release);
         }
         globals.clear();
+        bump_version();
     }
     write_order().clear();
     HAS_ATTRIBUTE_OVERRIDES.store(false, Ordering::Release);
@@ -444,7 +466,28 @@ pub(crate) fn attribute_override(module: &str, name: &str) -> Option<i64> {
     if !HAS_ATTRIBUTE_OVERRIDES.load(Ordering::Acquire) {
         return None;
     }
-    try_get(MODULE_ATTR_MODULE, &key(module, name))
+    // The override's name in the reserved pseudo-module is `module\0name`;
+    // build it on the stack so an override read does not allocate.
+    let total = module
+        .len()
+        .checked_add(1)
+        .and_then(|length| length.checked_add(name.len()))?;
+    if total <= 256 {
+        let mut buffer = MaybeUninit::<[u8; 256]>::uninit();
+        // SAFETY: the writer fills exactly `total` bytes (module, NUL, name)
+        // before reading that initialized prefix as UTF-8.
+        unsafe {
+            let dst = buffer.as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(module.as_ptr(), dst, module.len());
+            *dst.add(module.len()) = 0;
+            std::ptr::copy_nonoverlapping(name.as_ptr(), dst.add(module.len() + 1), name.len());
+            let bytes = std::slice::from_raw_parts(dst, total);
+            let override_name = std::str::from_utf8_unchecked(bytes);
+            try_get(MODULE_ATTR_MODULE, override_name)
+        }
+    } else {
+        try_get(MODULE_ATTR_MODULE, &key(module, name))
+    }
 }
 
 /// `module.name = value`: records the override, keeping `value` rooted for as
@@ -493,6 +536,7 @@ pub(crate) fn remove(module: &str, name: &str) -> bool {
     let removed = match write_globals().remove(&store_key) {
         Some(slot) => {
             slot.value.store(SLOT_MISSING, Ordering::Release);
+            bump_version();
             true
         }
         None => false,
@@ -508,7 +552,7 @@ pub(crate) fn remove(module: &str, name: &str) -> bool {
 
 /// Drops `name` from the cached `globals()` view of `module`, if present.
 fn remove_from_view(module: &str, name: &str) {
-    let Some(dict) = registry_get(&view_key(module)) else {
+    let Some(dict) = registry_get_view(module) else {
         return;
     };
     let present = crate::value::as_dict(dict)
@@ -603,6 +647,30 @@ fn view_key(module: &str) -> String {
     format!("globals.view:{module}")
 }
 
+/// Reads the cached `globals()` dict for `module` without allocating its
+/// registry key on a miss.
+fn registry_get_view(module: &str) -> Option<i64> {
+    const PREFIX: &str = "globals.view:";
+    let Some(total) = PREFIX.len().checked_add(module.len()) else {
+        return registry_get(&view_key(module));
+    };
+    if total <= 256 {
+        let mut buffer = MaybeUninit::<[u8; 256]>::uninit();
+        // SAFETY: the writer fills exactly `total` bytes (prefix + module)
+        // before reading that initialized prefix as UTF-8.
+        unsafe {
+            let dst = buffer.as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(PREFIX.as_ptr(), dst, PREFIX.len());
+            std::ptr::copy_nonoverlapping(module.as_ptr(), dst.add(PREFIX.len()), module.len());
+            let bytes = std::slice::from_raw_parts(dst, total);
+            let key_name = std::str::from_utf8_unchecked(bytes);
+            registry_get(key_name)
+        }
+    } else {
+        registry_get(&view_key(module))
+    }
+}
+
 /// The live `globals()` mapping of `module`, created on first use.
 ///
 /// One `dict` is cached per module (CPython exposes a stable module
@@ -612,7 +680,7 @@ fn view_key(module: &str) -> String {
 /// into the store: `g = globals(); g["x"] = v` is therefore visible to later
 /// static reads and `getattr(module, "x")`.
 pub(crate) fn view(module: &str) -> i64 {
-    if let Some(cached) = registry_get(&view_key(module)) {
+    if let Some(cached) = registry_get_view(module) {
         sync_view(module, cached);
         return cached;
     }
@@ -630,6 +698,7 @@ pub(crate) fn view(module: &str) -> i64 {
             std::collections::hash_map::Entry::Occupied(entry) => entry.get().get().unwrap_or(dict),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(GlobalSlot::new(REGISTRY_MODULE, &view_key(module), dict));
+                bump_version();
                 dict
             }
         }
@@ -663,6 +732,7 @@ fn sync_view(module: &str, dict: i64) {
     for (name, value) in pending {
         set(module, &name, value);
     }
+    bump_version();
 }
 
 /// Reads `module.name` from the store, falling back to the cached
@@ -671,7 +741,7 @@ pub(crate) fn lookup(module: &str, name: &str) -> Option<i64> {
     if let Some(value) = try_get(module, name) {
         return Some(value);
     }
-    let cached = registry_get(&view_key(module))?;
+    let cached = registry_get_view(module)?;
     crate::value::as_dict(cached)?
         .iter()
         .find_map(|(key, value)| (crate::value::as_str(*key) == Some(name)).then_some(*value))
@@ -680,7 +750,7 @@ pub(crate) fn lookup(module: &str, name: &str) -> Option<i64> {
 /// Names currently held by the cached `globals()` view of `module` (empty
 /// when no view was materialised yet).
 pub(crate) fn view_names(module: &str) -> Vec<String> {
-    let Some(dict) = registry_get(&view_key(module)) else {
+    let Some(dict) = registry_get_view(module) else {
         return Vec::new();
     };
     let Some(entries) = crate::value::as_dict(dict) else {
@@ -698,7 +768,7 @@ pub(crate) fn view_names(module: &str) -> Vec<String> {
 /// `module.name = value` stores the binding in the side store first; this keeps
 /// a live `globals()` mapping in step without waiting for the next call.
 pub(crate) fn set_in_view(module: &str, name: &str, value: i64) {
-    let Some(dict) = registry_get(&view_key(module)) else {
+    let Some(dict) = registry_get_view(module) else {
         return;
     };
     let key = crate::value::str_alloc(name.to_string());

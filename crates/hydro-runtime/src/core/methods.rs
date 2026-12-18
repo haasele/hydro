@@ -107,6 +107,19 @@ fn fast_bytes_method(
     }
 }
 
+/// Reconstruction pair for `complex.__reduce__` / `complex.__reduce_ex__`:
+/// `(complex, (real, imag))`.
+fn complex_reduce_value(real: f64, imag: f64) -> i64 {
+    let args = value::tuple_new(vec![value::float_new(real), value::float_new(imag)]);
+    let args_roots = crate::heap::root_values(std::slice::from_ref(&args));
+    let class = builtins::complex_class();
+    let result_roots = crate::heap::root_values(&[class, args]);
+    let result = value::tuple_new(vec![class, args]);
+    crate::heap::release_roots(result_roots);
+    crate::heap::release_roots(args_roots);
+    result
+}
+
 pub(crate) fn call(
     obj: i64,
     name: *const u8,
@@ -129,7 +142,9 @@ pub(crate) fn call(
             }
         }
     }
-    if let Some(method) = decode_name_borrowed(name, name_len) {
+    let decoded = decode_name_borrowed(name, name_len);
+    let is_instance = value::as_instance(obj).is_some();
+    if let Some(method) = decoded {
         if let Some(result) = file_try_call(obj, method, argc, argv) {
             return result;
         }
@@ -139,7 +154,13 @@ pub(crate) fn call(
         if let Some(result) = asyncgen_try_call(obj, method, argc, argv) {
             return result;
         }
-        if let Some(result) = crate::modules::collections::deque_try_call(obj, method, argc, argv) {
+        if is_instance {
+            if let Some(result) =
+                crate::modules::collections::deque_try_call(obj, method, argc, argv)
+            {
+                return result;
+            }
+        } else if let Some(result) = fast_bytes_method(obj, name, name_len, argc, argv) {
             return result;
         }
         if let Some(result) = crate::modules::io::memio_try_call(obj, method, argc, argv) {
@@ -148,18 +169,20 @@ pub(crate) fn call(
         if let Some(result) = fast_bytes_method(obj, name, name_len, argc, argv) {
             return result;
         }
-    } else if let Some(result) = fast_bytes_method(obj, name, name_len, argc, argv) {
-        return result;
     }
-    if value::as_instance(obj).is_some() {
-        if let Some(result) = plain_instance_method_call(obj, name, name_len, argc, argv) {
-            return result;
+    let raw_name_ptr = name as usize;
+    if is_instance {
+        if let Some(method) = decoded {
+            if let Some(result) = plain_instance_method_call(obj, method, raw_name_ptr, argc, argv)
+            {
+                return result;
+            }
         }
     }
-    let Some(method) = decode_name(name, name_len) else {
+    let Some(method) = decoded else {
         return attribute_error(obj, "");
     };
-    if let Some(result) = fast_str_method(obj, &method, argc, argv) {
+    if let Some(result) = fast_str_method(obj, method, argc, argv) {
         return result;
     }
     // Fast path for zero-argument `str` predicates. `str` is final, so the
@@ -171,7 +194,7 @@ pub(crate) fn call(
     // point loops; `str_zero_arg_predicate` mirrors `str_method` exactly.
     if argc == 0 {
         if let Some(text) = value::as_str(obj) {
-            if let Some(result) = str_zero_arg_predicate(text, &method) {
+            if let Some(result) = str_zero_arg_predicate(text, method) {
                 return result;
             }
         }
@@ -188,7 +211,7 @@ pub(crate) fn call(
     // `co_positions()`, `replace(**changes)`); the attribute read returns the
     // bound method and this dispatch runs it.
     if value::as_code(obj).is_some() {
-        return code_method(obj, &method, argc, argv);
+        return code_method(obj, method, argc, argv);
     }
     if method == "__repr__" {
         if let Some(function) = value::as_function(obj) {
@@ -213,15 +236,15 @@ pub(crate) fn call(
     // for a method named `fget` on the property class.
     if let Some(state) = value::as_descriptor(obj) {
         if state.kind == value::DescriptorKind::Property {
-            match method.as_str() {
+            match method {
                 "fget" | "fset" | "fdel" => {
-                    let function = match method.as_str() {
+                    let function = match method {
                         "fget" => state.fget(),
                         "fset" => state.fset(),
                         _ => state.fdel(),
                     };
                     if function == NONE {
-                        return attribute_error(obj, &method);
+                        return attribute_error(obj, method);
                     }
                     return builtins::call(function, argc, argv);
                 }
@@ -235,7 +258,7 @@ pub(crate) fn call(
                             .copied()
                             .unwrap_or(NONE)
                     };
-                    return match method.as_str() {
+                    return match method {
                         "getter" => property_copy_value(obj, new_value, NONE, NONE),
                         "setter" => property_copy_value(obj, NONE, new_value, NONE),
                         _ => property_copy_value(obj, NONE, NONE, new_value),
@@ -249,17 +272,17 @@ pub(crate) fn call(
     // the bound method there, so extension-defined methods keep their exact
     // CPython call conventions.
     if value::as_ext_object(obj).is_some() {
-        return modules::extension::ext_object_method(obj, &method, argc, argv);
+        return modules::extension::ext_object_method(obj, method, argc, argv);
     }
     // An exception raised by a C extension keeps the original instance, so its
     // methods (`exc.errors()`, `exc.error_count()`, ...) dispatch there.
     if let Some(extension) = value::exception_ext_object(obj) {
         if value::as_ext_object(extension).is_some() {
-            return modules::extension::ext_object_method(extension, &method, argc, argv);
+            return modules::extension::ext_object_method(extension, method, argc, argv);
         }
     }
     // Template values expose only `Interpolation.convert()`.
-    if let Some(result) = crate::core::template::call_method(obj, &method, argc, argv) {
+    if let Some(result) = crate::core::template::call_method(obj, method, argc, argv) {
         return result;
     }
     // A namespace member used as `obj.method()` is a plain value stored in
@@ -268,29 +291,29 @@ pub(crate) fn call(
     // `code.InteractiveConsole(...)` must reach the stored class even though
     // it is not a zero-argument native function.
     if let Some(pairs) = value::as_namespace(obj) {
-        if let Some((_, function)) = pairs.iter().find(|(name, _)| name == &method) {
+        if let Some((_, function)) = pairs.iter().find(|(name, _)| name.as_str() == method) {
             return builtins::call(*function, argc, argv);
         }
     }
     if let Some(module) = value::as_module(obj) {
-        let function = modules::module_attr(module, &method);
+        let function = modules::module_attr(module, method);
         if exc::pending() {
             return NONE;
         }
         return builtins::call(function, argc, argv);
     }
     if method == "$super_init" {
-        let args = if argc == 0 {
-            Vec::new()
+        let args: &[i64] = if argc == 0 {
+            &[]
         } else if argv.is_null() {
             return type_error(
                 "super().__init__() received arguments without an argument buffer".to_string(),
             );
         } else {
             // SAFETY: the ABI requires `argv..argv+argc` to be readable.
-            unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
+            unsafe { std::slice::from_raw_parts(argv, argc) }
         };
-        return super_init(obj, &args, &[]);
+        return super_init(obj, args, &[]);
     }
     // `self.$super_new([class])` materialises a `super` proxy for the runtime
     // (zero-argument `super()` cannot name its class without frame context).
@@ -308,7 +331,7 @@ pub(crate) fn call(
         unsafe { std::slice::from_raw_parts(argv, argc) }
     };
     if !malformed_buffer {
-        if let Some(result) = crate::exc::exception_method_call(obj, &method, exception_args) {
+        if let Some(result) = crate::exc::exception_method_call(obj, method, exception_args) {
             return result;
         }
     }
@@ -316,7 +339,7 @@ pub(crate) fn call(
     // while collecting the arguments, so they skip the generic copy below
     // (one allocation instead of two).
     if value::instance_class_value(obj).is_some() {
-        return instance_method(obj, &method, argc, argv);
+        return instance_method(obj, method, raw_name_ptr, argc, argv);
     }
     // `Class.method(...)` resolves through the class namespace; the binding
     // kind decides whether the class or no receiver is prepended.
@@ -324,20 +347,20 @@ pub(crate) fn call(
         // The unbound native `dict` mapping methods are bound to a private
         // marker class; the mapping operand is the first argument.
         if value::is_dict_method_receiver(obj) {
-            let Some(args) = copy_args(argc, argv) else {
+            let Some(args) = args_slice(argc, argv) else {
                 return type_error(format!(
                     "{}() received {argc} argument(s) without an argument buffer",
                     method
                 ));
             };
-            let roots = crate::heap::root_values(&args);
-            let result = dict_native_method(&method, &args, &[]);
+            let roots = crate::heap::root_values(args);
+            let result = dict_native_method(method, args, &[]);
             crate::heap::release_roots(roots);
             return result;
         }
-        return class_member_method(obj, &method, argc, argv);
+        return class_member_method(obj, method, raw_name_ptr, argc, argv);
     }
-    let Some(args) = copy_args(argc, argv) else {
+    let Some(args) = args_slice(argc, argv) else {
         return type_error(format!(
             "{}.{}() received {} argument(s) without an argument buffer",
             value::type_name(obj),
@@ -350,9 +373,7 @@ pub(crate) fn call(
     // the value's own protocol dispatcher below; this runs before the
     // type-specific class dispatchers, which do not implement the object
     // protocol.
-    if matches!(method.as_str(), "__str__" | "__format__")
-        && value::builtin_type_class(obj).is_some()
-    {
+    if matches!(method, "__str__" | "__format__") && value::builtin_type_class(obj).is_some() {
         let Some((&receiver, rest)) = args.split_first() else {
             return type_error(format!("descriptor '{method}' needs an argument"));
         };
@@ -372,11 +393,11 @@ pub(crate) fn call(
     // `__str__`, `__repr__` and `__format__`: the protocol slots every value
     // type exposes. A builtin type spelling reaches the unbound-method branch
     // far below instead (it forwards the explicit receiver recursively).
-    if matches!(method.as_str(), "__str__" | "__repr__" | "__format__")
+    if matches!(method, "__str__" | "__repr__" | "__format__")
         && value::builtin_type_class(obj).is_none()
         && value::as_super(obj).is_none()
     {
-        match method.as_str() {
+        match method {
             "__str__" | "__repr__" => {
                 if !args.is_empty() {
                     return type_error(format!("expected 0 arguments, got {}", args.len()));
@@ -435,7 +456,7 @@ pub(crate) fn call(
         }
         return builtins::call_builtin(hydro_ir::Builtin::Dir, 1, &obj as *const i64);
     }
-    if obj == NONE && matches!(method.as_str(), "__eq__" | "__ne__") {
+    if obj == NONE && matches!(method, "__eq__" | "__ne__") {
         if args.len() != 1 {
             return type_error(format!("expected 1 argument, got {}", args.len()));
         }
@@ -452,142 +473,218 @@ pub(crate) fn call(
     }
     // argparse group/subparsers handles are namespaces with native methods.
     if crate::modules::argparse::is_handle(obj) {
-        return crate::modules::argparse::handle_method(obj, &method, &args);
+        return crate::modules::argparse::handle_method(obj, method, args);
     }
     // Generators expose `send`, `throw` and `close`; async generators expose
     // the `__aiter__`/`__anext__`/`asend`/`athrow`/`aclose` protocol; tasks
     // (coroutine fibers) expose `cancel` and the result probes.
     if let Some(kind) = value::as_fiber(obj).map(|fiber| fiber.kind) {
         return match kind {
-            crate::fiber::FiberKind::Generator => generator_method(obj, &method, &args),
-            crate::fiber::FiberKind::AsyncGenerator => async_generator_method(obj, &method, &args),
-            crate::fiber::FiberKind::Coroutine => coroutine_method(obj, &method, &args),
+            crate::fiber::FiberKind::Generator => generator_method(obj, method, args),
+            crate::fiber::FiberKind::AsyncGenerator => async_generator_method(obj, method, args),
+            crate::fiber::FiberKind::Coroutine => coroutine_method(obj, method, args),
         };
     }
     if value::as_iter(obj).is_some() {
-        return iter_method(obj, &method, &args);
+        return iter_method(obj, method, args);
+    }
+    if let Some(data) = value::as_complex(obj) {
+        // Copy the components before any allocation; the heap borrow must not
+        // be held across a possible collection.
+        let real = data.real;
+        let imag = data.imag;
+        match method {
+            "conjugate" => {
+                if !args.is_empty() {
+                    return type_error(format!(
+                        "complex.conjugate() takes no arguments ({} given)",
+                        args.len()
+                    ));
+                }
+                return builtins::build_complex(real, -imag);
+            }
+            "__complex__" => {
+                if !args.is_empty() {
+                    return type_error(format!(
+                        "complex.__complex__() takes no arguments ({} given)",
+                        args.len()
+                    ));
+                }
+                return obj;
+            }
+            "__abs__" => {
+                if !args.is_empty() {
+                    return type_error(format!("expected 0 arguments, got {}", args.len()));
+                }
+                return builtins::abs(obj);
+            }
+            "__hash__" => {
+                if !args.is_empty() {
+                    return type_error(format!("expected 0 arguments, got {}", args.len()));
+                }
+                return builtins::hash(obj);
+            }
+            "__getnewargs__" => {
+                if !args.is_empty() {
+                    return type_error(format!(
+                        "complex.__getnewargs__() takes no arguments ({} given)",
+                        args.len()
+                    ));
+                }
+                return value::tuple_new(vec![value::float_new(real), value::float_new(imag)]);
+            }
+            "__eq__" | "__ne__" => {
+                if args.len() != 1 {
+                    return type_error(format!("expected 1 argument, got {}", args.len()));
+                }
+                let equal = match builtins::complex_components(args[0]) {
+                    Some((other_real, other_imag)) => real == other_real && imag == other_imag,
+                    None => return value::NOT_IMPLEMENTED,
+                };
+                return value::bool_value(if method == "__eq__" { equal } else { !equal });
+            }
+            "__reduce__" => {
+                if !args.is_empty() {
+                    return type_error(format!(
+                        "object.__reduce__() takes no arguments ({} given)",
+                        args.len()
+                    ));
+                }
+                return complex_reduce_value(real, imag);
+            }
+            "__reduce_ex__" => {
+                if args.len() > 1 {
+                    return type_error(format!(
+                        "object.__reduce_ex__() takes exactly one argument ({} given)",
+                        args.len()
+                    ));
+                }
+                return complex_reduce_value(real, imag);
+            }
+            _ => {}
+        }
     }
     if value::as_float(obj).is_some() {
-        return float_method(obj, &method, &args);
+        return float_method(obj, method, args);
     }
     if let Some(s) = value::as_str(obj) {
         // Copy the receiver before any allocation: a reference into a heap
         // object must not be read after an allocation that may collect.
-        return str_method(obj, s.to_string(), &method, &args);
+        return str_method(obj, s.to_string(), method, args);
     }
     // Checked before `as_bytes`, which also accepts a `bytearray`.
     if value::as_bytearray(obj).is_some() {
         if method == "fromhex" {
-            return bytes_fromhex_on_instance(obj, &args);
+            return bytes_fromhex_on_instance(obj, args);
         }
-        return bytearray_method(obj, &method, &args);
+        return bytearray_method(obj, method, args);
     }
     if value::as_memoryview(obj).is_some() {
-        return memoryview_method(obj, &method, &args);
+        return memoryview_method(obj, method, args);
     }
     if value::as_dict_view(obj).is_some() {
-        return dict_view_method(obj, &method, &args);
+        return dict_view_method(obj, method, args);
     }
     if value::as_super(obj).is_some() {
-        return super_method(obj, &method, &args);
+        return super_method(obj, method, args);
     }
     if value::as_descriptor(obj).is_some() {
-        return descriptor_value_method(obj, &method, &args);
+        return descriptor_value_method(obj, method, args);
     }
     if let Some(bytes) = value::as_bytes(obj) {
         // Same rule as for strings: mutable bytearrays use a private copy,
         // while immutable bytes are processed in place.
         if method == "fromhex" {
-            return bytes_fromhex_on_instance(obj, &args);
+            return bytes_fromhex_on_instance(obj, args);
         }
         let snapshot = value::as_bytearray(obj).map(|_| bytes.to_vec());
-        return bytes_method(obj, snapshot.as_deref().unwrap_or(bytes), &method, &args);
+        return bytes_method(obj, snapshot.as_deref().unwrap_or(bytes), method, args);
     }
     if value::range_bounds(obj).is_some() {
-        return range_method(obj, &method, &args);
+        return range_method(obj, method, args);
     }
     if value::as_list(obj).is_some() {
-        return list_method(obj, &method, &args);
+        return list_method(obj, method, args);
     }
     if value::dict_data(obj).is_some() {
-        return dict_method(obj, &method, &args);
+        return dict_method(obj, method, args);
     }
     if value::as_tuple(obj).is_some() {
-        return tuple_method(obj, &method, &args);
+        return tuple_method(obj, method, args);
     }
     if value::set_data(obj).is_some() {
-        return set_method(obj, &method, &args);
+        return set_method(obj, method, args);
     }
     if value::as_lock(obj).is_some() {
-        return lock_method(obj, &method, &args);
+        return lock_method(obj, method, args);
     }
     if value::as_thread(obj).is_some() {
-        return thread_method(obj, &method, &args);
+        return thread_method(obj, method, args);
     }
     if value::as_event(obj).is_some() {
-        return event_method(obj, &method, &args);
+        return event_method(obj, method, args);
     }
     if value::as_queue(obj).is_some() {
-        return queue_method(obj, &method, &args);
+        return queue_method(obj, method, args);
     }
     if value::as_process(obj).is_some() {
-        return process_method(obj, &method, &args);
+        return process_method(obj, method, args);
     }
     if value::as_mp_queue(obj).is_some() {
-        return mp_queue_method(obj, &method, &args);
+        return mp_queue_method(obj, method, args);
     }
     if value::as_pool(obj).is_some() {
-        return pool_method(obj, &method, &args);
+        return pool_method(obj, method, args);
     }
     if value::as_csv_writer(obj).is_some() {
-        return crate::csv::writer_method(obj, &method, &args);
+        return crate::csv::writer_method(obj, method, args);
     }
     if value::as_file(obj).is_some() {
-        return file_method(obj, &method, &args);
+        return file_method(obj, method, args);
     }
     if value::as_std_stream(obj).is_some() {
-        return std_stream_method(obj, &method, &args);
+        return std_stream_method(obj, method, args);
     }
     if value::as_random(obj).is_some() {
-        return modules::random_method(obj, &method, &args);
+        return modules::random_method(obj, method, args);
     }
     if value::as_path(obj).is_some() {
-        return path_method(obj, &method, &args);
+        return path_method(obj, method, args);
     }
     if value::as_arg_parser(obj).is_some() {
-        return crate::modules::argparse::method(obj, &method, &args);
+        return crate::modules::argparse::method(obj, method, args);
     }
     if value::as_defaultdict(obj).is_some() {
-        return crate::modules::collections::method(obj, &method, &args);
+        return crate::modules::collections::method(obj, method, args);
     }
     if value::as_pattern(obj).is_some() {
-        return crate::modules::re::pattern_method(obj, &method, &args);
+        return crate::modules::re::pattern_method(obj, method, args);
     }
     if value::as_match(obj).is_some() {
-        return crate::modules::re::match_method(obj, &method, &args);
+        return crate::modules::re::match_method(obj, method, args);
     }
     if value::as_socket(obj).is_some() {
-        return crate::modules::socket::method(obj, &method, &args);
+        return crate::modules::socket::method(obj, method, args);
     }
     if value::as_semlock(obj).is_some() {
-        return crate::modules::multiprocessing::semlock::semlock_method(obj, &method, &args);
+        return crate::modules::multiprocessing::semlock::semlock_method(obj, method, args);
     }
     // Class-protocol slots of a builtin type spelling reached through a
     // method call (`int.mro()`, `type(42).mro()`), which does not read the
     // attribute first. This runs before the type-specific dispatchers: they
     // claim every method name, including the class protocol's.
     if let Some(native) = value::builtin_type_class(obj) {
-        match method.as_str() {
+        match method {
             "mro" => {
                 // `type.mro()` is bound through a class receiver (0 args) and
                 // `type.mro(Cls)` is the unbound spelling (1 argument: the
                 // class to describe). Both appear; CPython rejects anything
                 // else.
-                if let Some(err) = check_arity("type", &method, args.len(), 0, 1) {
+                if let Some(err) = check_arity("type", method, args.len(), 0, 1) {
                     return err;
                 }
                 let target = match args.first() {
-                    Some(&operand) => match type_class_operand(operand, &method) {
+                    Some(&operand) => match type_class_operand(operand, method) {
                         Some(class) => class,
                         None => return NONE,
                     },
@@ -615,14 +712,14 @@ pub(crate) fn call(
     // key)` and `dict.update(mapping, **kw)` arrive here with the type value as
     // the receiver instead of through the attribute read in [`getattr`].
     if is_builtin_dict_type(obj) {
-        if let Some(function) = value::native_dict_method(&method) {
+        if let Some(function) = value::native_dict_method(method) {
             if method == "fromkeys" {
                 let bound = value::partial_new(function, vec![value::dict_class()]);
                 return builtins::call(bound, argc, argv);
             }
             return builtins::call(function, argc, argv);
         }
-        return attribute_error(obj, &method);
+        return attribute_error(obj, method);
     }
     // `int.__new__(cls, ...)` and the same slot on the other native scalar
     // type spellings. The class argument is explicit, so the whole argument
@@ -646,13 +743,13 @@ pub(crate) fn call(
                         ));
                     }
                 }
-                let roots = crate::heap::root_values(&args);
+                let roots = crate::heap::root_values(args);
                 let result = builtins::scalar_new_from_args(args.len(), args.as_ptr());
                 crate::heap::release_roots(roots);
                 return result;
             }
             if name == "bytearray" {
-                let roots = crate::heap::root_values(&args);
+                let roots = crate::heap::root_values(args);
                 let result = builtins::bytearray_new_from_args(args.len(), args.as_ptr());
                 crate::heap::release_roots(roots);
                 return result;
@@ -672,11 +769,11 @@ pub(crate) fn call(
     // so `int.from_bytes(...)`/`bytes.fromhex(...)` arrive here with the type
     // value as the receiver.
     if is_builtin_int_type(obj) {
-        return int_class_method(obj, &method, &args, &[]);
+        return int_class_method(obj, method, args, &[]);
     }
     if is_builtin_bool_type(obj)
         && matches!(
-            method.as_str(),
+            method,
             "from_bytes"
                 | "to_bytes"
                 | "bit_length"
@@ -686,27 +783,26 @@ pub(crate) fn call(
                 | "__sizeof__"
         )
     {
-        return int_class_method(obj, &method, &args, &[]);
+        return int_class_method(obj, method, args, &[]);
     }
     if is_builtin_bytes_type(obj) {
-        return bytes_class_method(obj, &method, &args, &[]);
+        return bytes_class_method(obj, method, args, &[]);
     }
     if is_builtin_float_type(obj) {
-        return float_class_method(obj, &method, &args, &[]);
+        return float_class_method(obj, method, args, &[]);
     }
     // A subclass of a native builtin reached through its class object
     // (`ByteArraySubclass.fromhex(...)`) dispatches the native descriptor with
     // the subclass as the class operand.
     if let Some(_class) = value::as_class(obj) {
         if let Some(base) = native_class_base_name(obj) {
-            if builtin_type_method_names(base).is_some_and(|names| names.contains(&method.as_str()))
-            {
+            if builtin_type_method_names(base).is_some_and(|names| names.contains(&method)) {
                 return match base {
-                    "int" => int_class_method(obj, &method, &args, &[]),
-                    "bytes" => bytes_class_method(obj, &method, &args, &[]),
+                    "int" => int_class_method(obj, method, args, &[]),
+                    "bytes" => bytes_class_method(obj, method, args, &[]),
                     "bytearray" => {
                         if method == "fromhex" {
-                            let result = bytes_class_method(obj, &method, &args, &[]);
+                            let result = bytes_class_method(obj, method, args, &[]);
                             if exc::pending() {
                                 return result;
                             }
@@ -718,9 +814,9 @@ pub(crate) fn call(
                                 None => result,
                             };
                         }
-                        attribute_error(obj, &method)
+                        attribute_error(obj, method)
                     }
-                    _ => attribute_error(obj, &method),
+                    _ => attribute_error(obj, method),
                 };
             }
         }
@@ -728,7 +824,7 @@ pub(crate) fn call(
     // `type` is the metaclass builtin: metaclasses and typing stubs reach
     // `type.__new__`/`type.__subclasscheck__` through the same value.
     if is_builtin_type_type(obj) {
-        return type_class_method(obj, &method, &args, &[]);
+        return type_class_method(obj, method, args, &[]);
     }
     // Unbound methods of builtin type spellings: `str.islower("ABC")`,
     // `list.append(items, 1)`. The first argument is the receiver, exactly
@@ -736,18 +832,16 @@ pub(crate) fn call(
     // here (see `builtin_type_method_names`), so a typo still reports the
     // ordinary `AttributeError` at the attribute read.
     if let Some(type_name) = value::builtin_type_class(obj).and_then(value::class_display_name) {
-        if builtin_type_method_names(type_name)
-            .is_some_and(|methods| methods.contains(&method.as_str()))
-        {
+        if builtin_type_method_names(type_name).is_some_and(|methods| methods.contains(&method)) {
             // `str.maketrans`/`bytes.maketrans` are static methods: every
             // argument is a table operand, so none of them is the unbound
             // receiver.
             if method == "maketrans" {
-                let roots = crate::heap::root_values(&args);
+                let roots = crate::heap::root_values(args);
                 let result = match type_name {
-                    "str" => str_maketrans(&args),
-                    "bytes" | "bytearray" => bytes_maketrans(&args),
-                    _ => attribute_error(obj, &method),
+                    "str" => str_maketrans(args),
+                    "bytes" | "bytearray" => bytes_maketrans(args),
+                    _ => attribute_error(obj, method),
                 };
                 crate::heap::release_roots(roots);
                 return result;
@@ -755,7 +849,7 @@ pub(crate) fn call(
             // `bytearray.fromhex(...)` is a classmethod on the mutable type;
             // its result stays a bytearray.
             if type_name == "bytearray" && method == "fromhex" {
-                let result = bytes_class_method(obj, &method, &args, &[]);
+                let result = bytes_class_method(obj, method, args, &[]);
                 if exc::pending() {
                     return result;
                 }
@@ -777,7 +871,7 @@ pub(crate) fn call(
                     return value::str_alloc(text);
                 }
             }
-            if matches!(method.as_str(), "__str__" | "__repr__" | "__format__") {
+            if matches!(method, "__str__" | "__repr__" | "__format__") {
                 return call(
                     receiver,
                     method.as_ptr(),
@@ -786,19 +880,19 @@ pub(crate) fn call(
                     rest.as_ptr(),
                 );
             }
-            let roots = crate::heap::root_values(&args);
+            let roots = crate::heap::root_values(args);
             // CPython's unbound slot is the native descriptor: `list.append`
             // always runs list's implementation, even when the receiver is a
             // subclass that overrides `append`. Forwarding through `call`
             // would re-enter the override (`super().append` recursion).
             let result = match type_name {
                 "list" | "tuple" | "set" | "frozenset" => {
-                    container_method(type_name, receiver, &method, rest)
+                    container_method(type_name, receiver, method, rest)
                 }
-                "dict" => dict_method(receiver, &method, rest),
+                "dict" => dict_method(receiver, method, rest),
                 "str" => {
                     let text = value::as_str(receiver).unwrap_or_default().to_string();
-                    str_method(receiver, text, &method, rest)
+                    str_method(receiver, text, method, rest)
                 }
                 "bytes" => {
                     let Some(bytes) = value::as_bytes(receiver) else {
@@ -808,12 +902,7 @@ pub(crate) fn call(
                         ));
                     };
                     let snapshot = value::as_bytearray(receiver).map(|_| bytes.to_vec());
-                    bytes_method(
-                        receiver,
-                        snapshot.as_deref().unwrap_or(bytes),
-                        &method,
-                        rest,
-                    )
+                    bytes_method(receiver, snapshot.as_deref().unwrap_or(bytes), method, rest)
                 }
                 "bytearray" => {
                     if value::as_bytearray(receiver).is_none() {
@@ -822,10 +911,10 @@ pub(crate) fn call(
                             value::type_name_of(receiver)
                         ));
                     }
-                    bytearray_method(receiver, &method, rest)
+                    bytearray_method(receiver, method, rest)
                 }
-                "range" => range_method(receiver, &method, rest),
-                "memoryview" => memoryview_method(receiver, &method, rest),
+                "range" => range_method(receiver, method, rest),
+                "memoryview" => memoryview_method(receiver, method, rest),
                 _ => call(
                     receiver,
                     method.as_ptr(),
@@ -839,14 +928,14 @@ pub(crate) fn call(
         }
     }
     if is_integer_value(obj) {
-        return int_method(obj, &method, &args, &[]);
+        return int_method(obj, method, args, &[]);
     }
     // Reified frames expose `clear()`; every other name is an ordinary
     // attribute error. A non-frame receiver never reaches this branch.
     if value::as_frame(obj).is_some() {
-        return match method.as_str() {
-            "clear" => exc::frame_clear(obj).unwrap_or_else(|| attribute_error(obj, &method)),
-            _ => attribute_error(obj, &method),
+        return match method {
+            "clear" => exc::frame_clear(obj).unwrap_or_else(|| attribute_error(obj, method)),
+            _ => attribute_error(obj, method),
         };
     }
     // Generic attribute call on a callable value: CPython evaluates
@@ -858,7 +947,7 @@ pub(crate) fn call(
         // `operator.attrgetter`/`itemgetter`/`methodcaller` values carry
         // their bound selector arguments in the function body, so their
         // reduction is not the generic class/state form.
-        if matches!(method.as_str(), "__reduce__" | "__reduce_ex__") {
+        if matches!(method, "__reduce__" | "__reduce_ex__") {
             if let Some(result) = getter_reduce(obj) {
                 return result;
             }
@@ -867,12 +956,12 @@ pub(crate) fn call(
         if exc::pending() {
             return NONE;
         }
-        let roots = crate::heap::root_values(&args);
+        let roots = crate::heap::root_values(args);
         let result = crate::builtins::call(callee, args.len(), args.as_ptr());
         crate::heap::release_roots(roots);
         return result;
     }
-    attribute_error(obj, &method)
+    attribute_error(obj, method)
 }
 
 thread_local! {
@@ -1310,9 +1399,10 @@ fn super_bound_value(kind: MethodKind, function: i64, receiver: i64, owner: i64)
 /// precise root range for the duration of the call.
 fn call_bound_generated(function: i64, bound: Option<i64>, args: &[i64]) -> i64 {
     const STACK_ARGS: usize = 32;
-    let signature = value::function_signature(function);
+    let func = value::as_function(function);
+    let signature = func.map(|func| func.signature.as_slice()).unwrap_or(&[]);
     let plain_positional = !signature.is_empty()
-        && value::as_function(function).is_some_and(|func| {
+        && func.is_some_and(|func| {
             matches!(&func.body, value::FunctionBody::Wrapper { captures, .. } if captures.is_empty())
         })
         && signature
@@ -1409,17 +1499,19 @@ fn call_bound_entry(
         MethodKind::Classmethod => Some(owner),
         MethodKind::Staticmethod => None,
     };
+    let func = value::as_function(function);
+    let signature = func.map(|func| func.signature.as_slice()).unwrap_or(&[]);
+    let full_entry = func.map(|func| func.full_entry).unwrap_or(0);
     if debug_super() {
         eprintln!(
             "call_bound_entry method={method} args={} bound={} sig={} full={}",
             args.len(),
             bound.is_some(),
-            value::function_signature(function).len(),
-            value::function_full_entry(function)
+            signature.len(),
+            full_entry
         );
     }
-    if !value::function_signature(function).is_empty() && value::function_full_entry(function) != 0
-    {
+    if !signature.is_empty() && full_entry != 0 {
         // Record the class whose namespace owns this method so a
         // zero-argument `super()` inside its body starts after it. The entry
         // is trusted only when it really is this function's defining class;
@@ -1441,9 +1533,7 @@ fn call_bound_entry(
             function,
             method,
             args,
-            &KeywordArgs {
-                items: keywords.to_vec(),
-            },
+            keywords,
         );
     }
     // A bound method carries its own keyword handling: forward the named
@@ -1494,6 +1584,22 @@ fn call_bound_entry(
             "{method}() got an unexpected keyword argument '{name}'"
         ));
     }
+    if keywords.is_empty() {
+        const STACK_ARGS: usize = 16;
+        let prefix = usize::from(bound.is_some());
+        let total = prefix + args.len();
+        if total <= STACK_ARGS {
+            let mut buffer = [NONE; STACK_ARGS];
+            if let Some(receiver) = bound {
+                buffer[0] = receiver;
+            }
+            buffer[prefix..total].copy_from_slice(args);
+            let scope = crate::gc::roots::scope_push(buffer.as_ptr(), total);
+            let result = builtins::call(function, total, buffer.as_ptr());
+            crate::gc::roots::scope_pop(scope);
+            return result;
+        }
+    }
     let mut call_args = Vec::with_capacity(args.len() + 1);
     call_args.extend(bound);
     call_args.extend_from_slice(args);
@@ -1536,7 +1642,13 @@ pub(crate) fn class_has_custom_new(class: i64) -> bool {
     value::class_has_custom_new(class)
 }
 
-fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64 {
+fn instance_method(
+    obj: i64,
+    method: &str,
+    raw_name_ptr: usize,
+    argc: usize,
+    argv: *const i64,
+) -> i64 {
     if crate::modules::asyncio::is_task_group(obj) {
         return crate::modules::asyncio::task_group_method(obj, method, argc, argv);
     }
@@ -1548,6 +1660,12 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
             argc
         ));
     }
+    let args: &[i64] = if argc == 0 {
+        &[]
+    } else {
+        // SAFETY: checked above; caller contract.
+        unsafe { std::slice::from_raw_parts(argv, argc) }
+    };
     let Some(class) = value::instance_class_value(obj) else {
         return attribute_error(obj, method);
     };
@@ -1563,7 +1681,7 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
     {
         warn_throw_signature("throw");
     }
-    let entry = value::class_lookup(class, method);
+    let (entry, defining, class_is_plain) = method_plan_with_plain(class, method, raw_name_ptr);
     // A class whose namespace stores `__hash__ = None` (explicitly, or the
     // implicit slot class creation installs when `__eq__` is defined) is
     // unhashable; `hash(instance)` dispatches through this call path.
@@ -1607,13 +1725,13 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
         }
         if !is_data_descriptor(entry) {
             if let Some(attribute) =
-                instance_attr_for_instance(obj, class, method, method.as_ptr() as usize)
+                instance_attr_for_instance(obj, method, raw_name_ptr, class_is_plain)
             {
                 return builtins::call(attribute, argc, argv);
             }
         }
     } else if let Some(attribute) =
-        instance_attr_for_instance(obj, class, method, method.as_ptr() as usize)
+        instance_attr_for_instance(obj, method, raw_name_ptr, class_is_plain)
     {
         return builtins::call(attribute, argc, argv);
     }
@@ -1629,26 +1747,14 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
         if inherited
             && builtin_type_method_names(type_name).is_some_and(|names| names.contains(&method))
         {
-            let args = if argc == 0 {
-                Vec::new()
-            } else {
-                // SAFETY: checked above; caller contract.
-                unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
-            };
-            return container_method(type_name, obj, method, &args);
+            return container_method(type_name, obj, method, args);
         }
     }
     let Some(entry) = entry else {
         // A pure-path subclass instance inherits the path method surface even
         // though its class declares no methods of its own (`PackagePath`).
         if value::as_instance(obj).is_some() && value::as_path(obj).is_some() {
-            let args = if argc == 0 {
-                Vec::new()
-            } else {
-                // SAFETY: checked above; caller contract.
-                unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
-            };
-            return path_method(obj, method, &args);
+            return path_method(obj, method, args);
         }
         // CPython compiles `obj.name(args)` as an attribute read followed by
         // a call, so a name that only the class's `__getattr__` answers still
@@ -1674,29 +1780,23 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
         // method surface (`class L(list): pass; L().append(1)`).
         if let Some(name) = native_builtin_base_name(obj) {
             if builtin_type_method_names(name).is_some_and(|names| names.contains(&method)) {
-                let args = if argc == 0 {
-                    Vec::new()
-                } else {
-                    // SAFETY: caller contract.
-                    unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
-                };
                 return match name {
-                    "list" => list_method(obj, method, &args),
-                    "dict" => dict_method(obj, method, &args),
-                    "tuple" => tuple_method(obj, method, &args),
-                    "set" | "frozenset" => set_method(obj, method, &args),
+                    "list" => list_method(obj, method, args),
+                    "dict" => dict_method(obj, method, args),
+                    "tuple" => tuple_method(obj, method, args),
+                    "set" | "frozenset" => set_method(obj, method, args),
                     "str" => {
                         let text = value::as_str(obj).unwrap_or_default().to_string();
-                        str_method(obj, text, method, &args)
+                        str_method(obj, text, method, args)
                     }
                     "bytes" => {
                         let bytes = value::as_bytes(obj).unwrap_or_default();
                         let snapshot = value::as_bytearray(obj).map(|_| bytes.to_vec());
-                        bytes_method(obj, snapshot.as_deref().unwrap_or(bytes), method, &args)
+                        bytes_method(obj, snapshot.as_deref().unwrap_or(bytes), method, args)
                     }
-                    "bytearray" => bytearray_method(obj, method, &args),
-                    "range" => range_method(obj, method, &args),
-                    "memoryview" => memoryview_method(obj, method, &args),
+                    "bytearray" => bytearray_method(obj, method, args),
+                    "range" => range_method(obj, method, args),
+                    "memoryview" => memoryview_method(obj, method, args),
                     _ => attribute_error(obj, method),
                 };
             }
@@ -1705,67 +1805,52 @@ fn instance_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> i64
         // the wrapped container's method surface the same way. The native
         // methods operate on the payload stored in the instance, so dispatch
         // on the instance itself rather than on an unwrapped value.
-        let args = if argc == 0 {
-            Vec::new()
-        } else {
-            // SAFETY: checked above; caller contract.
-            unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
-        };
         // `bytearray` must be checked before `bytes`, which also accepts a
         // bytearray receiver.
         if value::as_bytearray(obj).is_some() {
-            return bytearray_method(obj, method, &args);
+            return bytearray_method(obj, method, args);
         }
         if let Some(bytes) = value::as_bytes(obj) {
-            return bytes_method(obj, bytes, method, &args);
+            return bytes_method(obj, bytes, method, args);
         }
         if value::as_memoryview(obj).is_some() {
-            return memoryview_method(obj, method, &args);
+            return memoryview_method(obj, method, args);
         }
         if value::as_list(obj).is_some() {
-            return list_method(obj, method, &args);
+            return list_method(obj, method, args);
         }
         if value::dict_data(obj).is_some() {
-            return dict_method(obj, method, &args);
+            return dict_method(obj, method, args);
         }
         if value::as_tuple(obj).is_some() {
-            return tuple_method(obj, method, &args);
+            return tuple_method(obj, method, args);
         }
         if value::set_data(obj).is_some() {
-            return set_method(obj, method, &args);
+            return set_method(obj, method, args);
         }
         return attribute_error(obj, method);
     };
-    // Generated Python methods take a fast keyword-free positional path that
-    // avoids copying the arguments and re-resolving the bound entry.
+    // Generated Python methods take a fast keyword-free path that avoids
+    // copying the arguments and re-resolving the bound entry. The positional
+    // case goes straight through the wrapper; a keyword-only/vararg signature
+    // binds its slots directly through the shared binder.
     if let value::ClassEntry::Method(kind, function) = entry {
         if !value::function_signature(function).is_empty()
             && value::function_full_entry(function) != 0
-            && generated_wrapper_positional(function)
         {
-            let defining = value::function_defining_class(function, class, method);
             let _defining_guard = defining.map(DefiningClassGuard::enter);
-            let bound = match kind {
-                hydro_ir::MethodKind::Normal | hydro_ir::MethodKind::Property => Some(obj),
-                hydro_ir::MethodKind::Classmethod => Some(class),
-                hydro_ir::MethodKind::Staticmethod => None,
-            };
-            let args = if argc == 0 {
-                &[][..]
-            } else {
-                // SAFETY: checked above; caller contract.
-                unsafe { std::slice::from_raw_parts(argv, argc) }
-            };
-            return call_bound_generated(function, bound, args);
+            if generated_wrapper_positional(function) {
+                let bound = match kind {
+                    hydro_ir::MethodKind::Normal | hydro_ir::MethodKind::Property => Some(obj),
+                    hydro_ir::MethodKind::Classmethod => Some(class),
+                    hydro_ir::MethodKind::Staticmethod => None,
+                };
+                return call_bound_generated(function, bound, args);
+            }
+            return call_user_method_kw(obj, class, kind, function, method, args, &[]);
         }
     }
-    let args = if argc == 0 {
-        Vec::new()
-    } else {
-        // SAFETY: checked above; caller contract.
-        unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
-    };
-    call_bound_entry(obj, class, entry, method, &args, &[])
+    call_bound_entry(obj, class, entry, method, args, &[])
 }
 
 /// Whether a function value stored as a plain class attribute behaves as a
@@ -2115,10 +2200,21 @@ fn call_receiver_callable(
             target,
             method,
             args,
-            &KeywordArgs { items: Vec::new() },
+            &[],
         );
     }
-    let mut call_args = Vec::with_capacity(args.len() + 1);
+    const STACK_ARGS: usize = 16;
+    let total = args.len() + 1;
+    if total <= STACK_ARGS {
+        let mut buffer = [NONE; STACK_ARGS];
+        buffer[0] = receiver;
+        buffer[1..total].copy_from_slice(args);
+        let scope = crate::gc::roots::scope_push(buffer.as_ptr(), total);
+        let result = builtins::call(target, total, buffer.as_ptr());
+        crate::gc::roots::scope_pop(scope);
+        return result;
+    }
+    let mut call_args = Vec::with_capacity(total);
     call_args.push(receiver);
     call_args.extend_from_slice(args);
     builtins::call(target, call_args.len(), call_args.as_ptr())
@@ -2458,22 +2554,28 @@ fn call_descriptor(
 ) -> i64 {
     if !value::function_signature(function).is_empty() && value::function_full_entry(function) != 0
     {
-        return call_user_method_kw(
-            receiver,
-            class,
-            kind,
-            function,
-            name,
-            args,
-            &KeywordArgs { items: Vec::new() },
-        );
+        return call_user_method_kw(receiver, class, kind, function, name, args, &[]);
     }
     let bound = match kind {
         MethodKind::Normal | MethodKind::Property => Some(receiver),
         MethodKind::Classmethod => Some(class),
         MethodKind::Staticmethod => None,
     };
-    let mut call_args = Vec::with_capacity(args.len() + 1);
+    const STACK_ARGS: usize = 16;
+    let prefix = usize::from(bound.is_some());
+    let total = prefix + args.len();
+    if total <= STACK_ARGS {
+        let mut buffer = [NONE; STACK_ARGS];
+        if let Some(receiver) = bound {
+            buffer[0] = receiver;
+        }
+        buffer[prefix..total].copy_from_slice(args);
+        let scope = crate::gc::roots::scope_push(buffer.as_ptr(), total);
+        let result = builtins::call(function, total, buffer.as_ptr());
+        crate::gc::roots::scope_pop(scope);
+        return result;
+    }
+    let mut call_args = Vec::with_capacity(total);
     call_args.extend(bound);
     call_args.extend_from_slice(args);
     builtins::call(function, call_args.len(), call_args.as_ptr())
@@ -2674,7 +2776,13 @@ fn call_with_keywords(target: i64, args: &[i64], keywords: &[(String, i64)]) -> 
 /// attributes of instances, not callables on the class, so they report an
 /// `AttributeError` here. A name missing from the class namespace is resolved
 /// on the metaclass, where the class itself is the receiver.
-fn class_member_method(class: i64, method: &str, argc: usize, argv: *const i64) -> i64 {
+fn class_member_method(
+    class: i64,
+    method: &str,
+    raw_name_ptr: usize,
+    argc: usize,
+    argv: *const i64,
+) -> i64 {
     // `type(it).__anext__(it)` / `type(gen).__next__(gen)`: the fiber type
     // classes expose unbound protocol methods, and a call through the class
     // forwards to the receiver's own dispatcher.
@@ -2684,7 +2792,9 @@ fn class_member_method(class: i64, method: &str, argc: usize, argv: *const i64) 
         // The class stores the protocol methods unbound, so the explicit
         // receiver is the first argument; calling the function value directly
         // runs the same entry point an attribute read would return.
-        if let Some(value::ClassEntry::Method(_, function)) = value::class_lookup(class, method) {
+        if let Some(value::ClassEntry::Method(_, function)) =
+            method_plan(class, method, raw_name_ptr).0
+        {
             return builtins::call(function, argc, argv);
         }
         return attribute_error(class, method);
@@ -2713,43 +2823,45 @@ fn class_member_method(class: i64, method: &str, argc: usize, argv: *const i64) 
     // The default allocator is `object.__new__`, whether it is reached through
     // the class's own MRO (once `object`'s protocol slots are visible to
     // `class_lookup`) or inherited implicitly by a class without bases.
-    let default_new =
-        value::class_lookup_owner(class, "__new__").is_none_or(value::is_object_class);
-    if method == "__new__" && default_new && !metaclass_defines_new(class) {
-        // `Cls.__new__(Cls)` allocates without running `__init__` when the
-        // class (and its metaclass) define no custom `__new__`. The first
-        // argument is the class to allocate, so `Base.__new__(Sub)` creates a
-        // `Sub` instance (CPython's `object.__new__` contract).
-        let target = if argc > 0 && !argv.is_null() {
-            // SAFETY: the caller guarantees `argc` initialized values at
-            // `argv` (checked before dispatch).
-            let candidate = unsafe { *argv };
-            if value::as_class(candidate).is_none() {
-                return type_error("__new__(): first argument must be a type".to_string());
+    if method == "__new__" {
+        let default_new =
+            value::class_lookup_owner(class, "__new__").is_none_or(value::is_object_class);
+        if default_new && !metaclass_defines_new(class) {
+            // `Cls.__new__(Cls)` allocates without running `__init__` when the
+            // class (and its metaclass) define no custom `__new__`. The first
+            // argument is the class to allocate, so `Base.__new__(Sub)` creates a
+            // `Sub` instance (CPython's `object.__new__` contract).
+            let target = if argc > 0 && !argv.is_null() {
+                // SAFETY: the caller guarantees `argc` initialized values at
+                // `argv` (checked before dispatch).
+                let candidate = unsafe { *argv };
+                if value::as_class(candidate).is_none() {
+                    return type_error("__new__(): first argument must be a type".to_string());
+                }
+                candidate
+            } else {
+                class
+            };
+            // `object.__new__` accepts extra arguments only for a class whose
+            // `__init__` consumes them; a bare class reports CPython's
+            // "takes no arguments" (and a custom allocator on the target rejects
+            // them itself).
+            if argc > 1 {
+                if value::class_has_custom_new(target) {
+                    return type_error(
+                        "object.__new__() takes exactly one argument (the type to instantiate)"
+                            .to_string(),
+                    );
+                }
+                if !value::class_has_custom_init(target) {
+                    return type_error(format!(
+                        "{}() takes no arguments",
+                        value::class_display_name(target).unwrap_or("object")
+                    ));
+                }
             }
-            candidate
-        } else {
-            class
-        };
-        // `object.__new__` accepts extra arguments only for a class whose
-        // `__init__` consumes them; a bare class reports CPython's
-        // "takes no arguments" (and a custom allocator on the target rejects
-        // them itself).
-        if argc > 1 {
-            if value::class_has_custom_new(target) {
-                return type_error(
-                    "object.__new__() takes exactly one argument (the type to instantiate)"
-                        .to_string(),
-                );
-            }
-            if !value::class_has_custom_init(target) {
-                return type_error(format!(
-                    "{}() takes no arguments",
-                    value::class_display_name(target).unwrap_or("object")
-                ));
-            }
+            return value::instance_new(target);
         }
-        return value::instance_new(target);
     }
     if argc > 0 && (argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>()) {
         return type_error(format!(
@@ -2759,12 +2871,19 @@ fn class_member_method(class: i64, method: &str, argc: usize, argv: *const i64) 
             argc
         ));
     }
-    let (entry, via_metaclass) = match value::class_lookup(class, method) {
-        Some(entry) => (entry, false),
+    let args: &[i64] = if argc == 0 {
+        &[]
+    } else {
+        // SAFETY: argument buffer validated above.
+        unsafe { std::slice::from_raw_parts(argv, argc) }
+    };
+    let (class_entry, class_defining) = method_plan(class, method, raw_name_ptr);
+    let (entry, via_metaclass, defining) = match class_entry {
+        Some(entry) => (entry, false, class_defining),
         None => {
             let metaclass = lookup_metaclass(class);
-            match value::class_lookup(metaclass, method) {
-                Some(entry) => (entry, true),
+            match method_plan(metaclass, method, raw_name_ptr).0 {
+                Some(entry) => (entry, true, None),
                 None => {
                     // A class deriving from a native container inherits the
                     // container's class-level descriptors even though they are
@@ -2774,18 +2893,12 @@ fn class_member_method(class: i64, method: &str, argc: usize, argv: *const i64) 
                         if builtin_type_method_names(base)
                             .is_some_and(|names| names.contains(&method))
                         {
-                            let args = if argc == 0 {
-                                Vec::new()
-                            } else {
-                                // SAFETY: argument buffer validated above.
-                                unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
-                            };
-                            let roots = crate::heap::root_values(&args);
+                            let roots = crate::heap::root_values(args);
                             let result = match base {
-                                "int" | "bool" => int_class_method(class, method, &args, &[]),
-                                "bytes" => bytes_class_method(class, method, &args, &[]),
+                                "int" | "bool" => int_class_method(class, method, args, &[]),
+                                "bytes" => bytes_class_method(class, method, args, &[]),
                                 "bytearray" if method == "fromhex" => {
-                                    let result = bytes_class_method(class, method, &args, &[]);
+                                    let result = bytes_class_method(class, method, args, &[]);
                                     if exc::pending() {
                                         result
                                     } else {
@@ -2820,13 +2933,7 @@ fn class_member_method(class: i64, method: &str, argc: usize, argv: *const i64) 
             return attribute_error(class, method);
         }
         let metaclass = lookup_metaclass(class);
-        let args = if argc == 0 {
-            Vec::new()
-        } else {
-            // SAFETY: argument buffer validated above.
-            unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
-        };
-        return call_bound_entry(class, metaclass, entry, method, &args, &[]);
+        return call_bound_entry(class, metaclass, entry, method, args, &[]);
     }
     let (kind, function) = match entry {
         // A `classmethod(...)`/`staticmethod(...)` (or other descriptor)
@@ -2869,29 +2976,42 @@ fn class_member_method(class: i64, method: &str, argc: usize, argv: *const i64) 
         && !value::function_signature(function).is_empty()
         && value::function_full_entry(function) != 0
     {
-        let args = if argc == 0 {
-            Vec::new()
-        } else {
-            // SAFETY: checked above; caller contract.
-            unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec()
-        };
         // `super()` in the classmethod body continues after the class that
         // defines it, even when the method is reached through a subclass.
-        let defining = value::function_defining_class(function, class, method);
         let _defining_guard = defining.map(DefiningClassGuard::enter);
-        return call_user_method(class, class, kind, function, method, &args, &[]);
+        return call_user_method_kw(class, class, kind, function, method, args, &[]);
     }
-    let defining = value::function_defining_class(function, class, method);
+    let defining = if !value::function_signature(function).is_empty()
+        && value::function_full_entry(function) != 0
+    {
+        defining
+    } else {
+        value::function_defining_class(function, class, method)
+    };
     let _defining_guard = defining.map(DefiningClassGuard::enter);
     let receiver = (kind == MethodKind::Classmethod).then_some(class);
-    let mut call_args = Vec::with_capacity(argc + 1);
-    call_args.extend(receiver);
-    if argc > 0 {
-        // SAFETY: ABI contract: `argv` points at `argc` readable values; length checked above.
-        let args = unsafe { std::slice::from_raw_parts(argv, argc) };
-        call_args.extend_from_slice(args);
+    const STACK_ARGS: usize = 16;
+    let total = usize::from(receiver.is_some()) + args.len();
+    if total <= STACK_ARGS {
+        let mut buffer = [NONE; STACK_ARGS];
+        if let Some(receiver) = receiver {
+            buffer[0] = receiver;
+            buffer[1..total].copy_from_slice(args);
+        } else {
+            buffer[..total].copy_from_slice(args);
+        }
+        let scope = crate::gc::roots::scope_push(buffer.as_ptr(), total);
+        let result = builtins::call(function, total, buffer.as_ptr());
+        crate::gc::roots::scope_pop(scope);
+        return result;
     }
-    builtins::call(function, call_args.len(), call_args.as_ptr())
+    let mut call_args = Vec::with_capacity(total);
+    call_args.extend(receiver);
+    call_args.extend_from_slice(args);
+    let roots = crate::heap::root_values(&call_args);
+    let result = builtins::call(function, call_args.len(), call_args.as_ptr());
+    crate::heap::release_roots(roots);
+    result
 }
 
 /// Calls a slot defined on a class's metaclass, binding the class as receiver.
@@ -3014,10 +3134,44 @@ pub(crate) fn call_user_method(
     args: &[i64],
     keywords: &[(String, i64)],
 ) -> i64 {
-    let keywords = KeywordArgs {
-        items: keywords.to_vec(),
-    };
-    call_user_method_kw(instance, class, kind, function, method, args, &keywords)
+    call_user_method_kw(instance, class, kind, function, method, args, keywords)
+}
+
+#[inline]
+fn class_receiver_name(class: i64) -> &'static str {
+    value::class_display_name(class).unwrap_or("object")
+}
+
+const CALL_SLOTS: usize = 16;
+const CALL_INPUT_ROOTS: usize = 32;
+
+/// Keyword-name/value view for the shared method binder: owned slices (from
+/// [`KeywordArgs`]) or borrowed ABI names rooted by the caller.
+trait KeywordArgsView {
+    fn keyword_count(&self) -> usize;
+    fn keyword_name(&self, index: usize) -> &str;
+    fn keyword_value(&self, index: usize) -> i64;
+    #[inline]
+    fn no_keywords(&self) -> bool {
+        self.keyword_count() == 0
+    }
+}
+
+impl KeywordArgsView for [(String, i64)] {
+    #[inline]
+    fn keyword_count(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn keyword_name(&self, index: usize) -> &str {
+        self[index].0.as_str()
+    }
+
+    #[inline]
+    fn keyword_value(&self, index: usize) -> i64 {
+        self[index].1
+    }
 }
 
 fn call_user_method_kw(
@@ -3027,12 +3181,23 @@ fn call_user_method_kw(
     function: i64,
     method: &str,
     args: &[i64],
-    keywords: &KeywordArgs,
+    keywords: &[(String, i64)],
 ) -> i64 {
-    let signature = value::function_signature(function);
-    let assigned_kwdefaults = value::function_kwdefaults_slot(function);
-    let entry = value::function_full_entry(function);
-    let receiver_name = value::class_display_name(class).unwrap_or("object");
+    call_user_method_impl(instance, class, kind, function, method, args, keywords)
+}
+
+fn call_user_method_impl<K: KeywordArgsView + ?Sized>(
+    instance: i64,
+    class: i64,
+    kind: MethodKind,
+    function: i64,
+    method: &str,
+    args: &[i64],
+    keywords: &K,
+) -> i64 {
+    let func = value::as_function(function);
+    let signature = func.map(|f| f.signature.as_slice()).unwrap_or(&[]);
+    let entry = func.map(|f| f.full_entry).unwrap_or(0);
     // A signature starts with its hidden prefix followed by the explicit
     // parameters: a generated closure stores its captured values there, and a
     // runtime-compiled function stores its tagged body id, globals and
@@ -3045,16 +3210,128 @@ fn call_user_method_kw(
         .iter()
         .take_while(|param| param.name.starts_with('\u{0}'))
         .count();
-    let capture_values: Vec<i64> = match value::as_function(function).map(|function| &function.body)
+    let is_native = func.is_some_and(|f| matches!(f.body, value::FunctionBody::Native { .. }));
+    let plain_wrapper = func.is_some_and(|f| {
+        matches!(&f.body, value::FunctionBody::Wrapper { captures, .. } if captures.is_empty())
+            && f.flags & (value::FUNCTION_FLAG_GENERATOR | value::FUNCTION_FLAG_ASYNC) == 0
+    });
+    if keywords.no_keywords()
+        && hidden == 0
+        && entry != 0
+        && signature.len() <= CALL_SLOTS
+        && (plain_wrapper || is_native)
+        && signature
+            .iter()
+            .all(|param| !matches!(param.kind, ParamKind::VarArg | ParamKind::KwArg))
     {
-        Some(value::FunctionBody::Wrapper { captures, .. }) if hidden >= captures.len() => {
-            captures.clone()
+        let mut slots = [None; CALL_SLOTS];
+        let receiver = match kind {
+            MethodKind::Normal | MethodKind::Property => Some(instance),
+            MethodKind::Classmethod => Some(class),
+            MethodKind::Staticmethod => None,
+        };
+        if let Some(receiver) = receiver {
+            if hidden < signature.len() {
+                slots[hidden] = Some(receiver);
+            }
         }
-        _ => Vec::new(),
+        let receiver_count = usize::from(kind != MethodKind::Staticmethod);
+        let mut next_positional = 0usize;
+        for (index, param) in signature.iter().enumerate().skip(receiver_count) {
+            if param.kind.is_positional() && next_positional < args.len() {
+                slots[index] = Some(args[next_positional]);
+                next_positional += 1;
+            }
+        }
+        if next_positional < args.len() {
+            if is_native {
+                return type_error(format!(
+                    "{}.{}() takes at most {} positional argument(s) ({} given)",
+                    class_receiver_name(class),
+                    method,
+                    signature
+                        .len()
+                        .saturating_sub(usize::from(kind != MethodKind::Staticmethod)),
+                    args.len()
+                ));
+            }
+            let positional = signature
+                .iter()
+                .skip(hidden)
+                .filter(|param| param.kind.is_positional())
+                .count();
+            let defaults = signature
+                .iter()
+                .skip(hidden)
+                .filter(|param| param.kind.is_positional() && param.default.is_some())
+                .count();
+            let receiver_given = usize::from(kind != MethodKind::Staticmethod);
+            return type_error(crate::builtins::too_many_positional_message(
+                &format!("{}.{}", class_receiver_name(class), method),
+                positional,
+                defaults,
+                args.len() + receiver_given,
+                0,
+            ));
+        }
+        let assigned_kwdefaults = if signature
+            .iter()
+            .any(|param| param.kind == ParamKind::KwOnly && !param.name.starts_with('\0'))
+        {
+            value::function_kwdefaults_slot(function)
+        } else {
+            None
+        };
+        for (index, param) in signature.iter().enumerate() {
+            if slots[index].is_some() {
+                continue;
+            }
+            match value::default_for_param(assigned_kwdefaults, param) {
+                Some(default) => slots[index] = Some(default),
+                None => {
+                    return type_error(format!(
+                        "{}.{}() missing required argument '{}'",
+                        class_receiver_name(class),
+                        method,
+                        param.name
+                    ))
+                }
+            }
+        }
+        let total = signature.len();
+        let mut full = [NONE; CALL_SLOTS];
+        for (index, slot) in slots[..total].iter().enumerate() {
+            full[index] = slot.unwrap_or(NONE);
+        }
+        let scope = crate::gc::roots::scope_push(full.as_ptr(), total);
+        let result = crate::builtins::call_full_entry(entry, &full[..total]);
+        crate::gc::roots::scope_pop(scope);
+        return result;
+    }
+    let assigned_kwdefaults = if signature
+        .iter()
+        .any(|param| param.kind == ParamKind::KwOnly && !param.name.starts_with('\0'))
+    {
+        value::function_kwdefaults_slot(function)
+    } else {
+        None
     };
-    let mut slots: Vec<Option<i64>> = vec![None; signature.len()];
-    for (index, capture) in capture_values.into_iter().enumerate() {
-        slots[index] = Some(capture);
+    let mut stack_slots = [None; CALL_SLOTS];
+    let mut heap_slots: Vec<Option<i64>> = Vec::new();
+    let slots: &mut [Option<i64>] = if signature.len() <= CALL_SLOTS {
+        &mut stack_slots[..signature.len()]
+    } else {
+        heap_slots.resize(signature.len(), None);
+        &mut heap_slots[..signature.len()]
+    };
+    if let Some(func) = func {
+        if let value::FunctionBody::Wrapper { captures, .. } = &func.body {
+            if hidden >= captures.len() {
+                for (index, capture) in captures.iter().enumerate() {
+                    slots[index] = Some(*capture);
+                }
+            }
+        }
     }
     let receiver = match kind {
         MethodKind::Normal | MethodKind::Property => Some(instance),
@@ -3097,7 +3374,10 @@ fn call_user_method_kw(
     };
 
     let mut next_positional = 0usize;
-    let mut vararg_items: Vec<i64> = receiver_vararg.into_iter().collect();
+    let mut vararg_items: Vec<i64> = Vec::new();
+    if let Some(receiver_vararg) = receiver_vararg {
+        vararg_items.push(receiver_vararg);
+    }
     for (index, param) in signature.iter().enumerate().skip(positional_start) {
         match param.kind {
             // Positional-only parameters bind exactly like positional ones;
@@ -3121,11 +3401,13 @@ fn call_user_method_kw(
         // receiver and excluding the keyword-only parameters. A native
         // full-entry method keeps the C-level `at most N positional
         // argument(s)` wording its callers expect.
-        let native = value::as_function(function)
-            .is_some_and(|func| matches!(func.body, value::FunctionBody::Native { .. }));
+        let native =
+            func.is_some_and(|func| matches!(func.body, value::FunctionBody::Native { .. }));
         if native {
             return type_error(format!(
-                "{receiver_name}.{method}() takes at most {} positional argument(s) ({} given)",
+                "{}.{}() takes at most {} positional argument(s) ({} given)",
+                class_receiver_name(class),
+                method,
                 signature.len().saturating_sub(receiver_count),
                 args.len()
             ));
@@ -3144,18 +3426,19 @@ fn call_user_method_kw(
             })
             .count();
         let receiver_given = usize::from(kind != MethodKind::Staticmethod);
-        let kwonly_given = keywords
-            .items
-            .iter()
-            .filter(|(name, _)| {
-                signature
-                    .iter()
-                    .skip(hidden)
-                    .any(|param| param.kind == ParamKind::KwOnly && param.name == *name)
-            })
-            .count();
+        let mut kwonly_given = 0usize;
+        for keyword in 0..keywords.keyword_count() {
+            let name = keywords.keyword_name(keyword);
+            if signature
+                .iter()
+                .skip(hidden)
+                .any(|param| param.kind == ParamKind::KwOnly && param.name.as_str() == name)
+            {
+                kwonly_given += 1;
+            }
+        }
         return type_error(crate::builtins::too_many_positional_message(
-            &format!("{receiver_name}.{method}"),
+            &format!("{}.{}", class_receiver_name(class), method),
             positional,
             defaults,
             args.len() + receiver_given,
@@ -3173,10 +3456,12 @@ fn call_user_method_kw(
         .iter()
         .skip(receiver_count)
         .any(|param| param.kind == ParamKind::KwArg);
-    for (name, argument) in &keywords.items {
+    for keyword in 0..keywords.keyword_count() {
+        let name = keywords.keyword_name(keyword);
+        let argument = keywords.keyword_value(keyword);
         let mut matched = false;
         for (index, param) in signature.iter().enumerate().skip(receiver_count) {
-            if param.name != *name {
+            if param.name.as_str() != name {
                 continue;
             }
             // A positional-only parameter never accepts a keyword: CPython
@@ -3186,7 +3471,7 @@ fn call_user_method_kw(
                 if has_kwargs {
                     break;
                 }
-                positional_only_keywords.push(name.clone());
+                positional_only_keywords.push(name.to_string());
                 matched = true;
                 break;
             }
@@ -3195,18 +3480,20 @@ fn call_user_method_kw(
             }
             if slots[index].is_some() {
                 return type_error(format!(
-                    "{receiver_name}.{method}() got multiple values for argument '{name}'"
+                    "{}.{}() got multiple values for argument '{name}'",
+                    class_receiver_name(class),
+                    method
                 ));
             }
-            slots[index] = Some(*argument);
+            slots[index] = Some(argument);
             matched = true;
             break;
         }
         if !matched {
             if has_kwargs {
-                extra_keywords.push((name.clone(), *argument));
+                extra_keywords.push((name.to_string(), argument));
             } else if unexpected.is_none() {
-                unexpected = Some(name.clone());
+                unexpected = Some(name.to_string());
             }
         }
     }
@@ -3222,13 +3509,17 @@ fn call_user_method_kw(
             .map(|param| param.name.as_str())
             .collect();
         return type_error(format!(
-            "{receiver_name}.{method}() got some positional-only arguments passed as keyword arguments: '{}'",
+            "{}.{}() got some positional-only arguments passed as keyword arguments: '{}'",
+            class_receiver_name(class),
+            method,
             conflicts.join(", ")
         ));
     }
     if let Some(name) = unexpected {
         return type_error(format!(
-            "{receiver_name}.{method}() got an unexpected keyword argument '{name}'"
+            "{}.{}() got an unexpected keyword argument '{name}'",
+            class_receiver_name(class),
+            method
         ));
     }
 
@@ -3236,11 +3527,32 @@ fn call_user_method_kw(
     // tuple, kwargs dict and defaults allocate; root them (and the native
     // keyword/value vectors) until the callee has copied the argument vector
     // into its own frame.
-    let bind_mark = crate::heap::root_values(&[]);
-    let mut input_roots: Vec<i64> = slots.iter().flatten().copied().collect();
-    input_roots.extend_from_slice(&vararg_items);
-    input_roots.extend(extra_keywords.iter().map(|(_, item)| *item));
-    crate::heap::root_values(&input_roots);
+    let root_count = slots.iter().flatten().count() + vararg_items.len() + extra_keywords.len();
+    let mut root_stack = [NONE; CALL_INPUT_ROOTS];
+    let mut root_heap: Vec<i64> = Vec::new();
+    let root_slice: &[i64] = if root_count <= CALL_INPUT_ROOTS {
+        let mut at = 0;
+        for value in slots.iter().flatten().copied() {
+            root_stack[at] = value;
+            at += 1;
+        }
+        for &value in &vararg_items {
+            root_stack[at] = value;
+            at += 1;
+        }
+        for (_, value) in &extra_keywords {
+            root_stack[at] = *value;
+            at += 1;
+        }
+        &root_stack[..at]
+    } else {
+        root_heap.reserve(root_count);
+        root_heap.extend(slots.iter().flatten().copied());
+        root_heap.extend_from_slice(&vararg_items);
+        root_heap.extend(extra_keywords.iter().map(|(_, item)| *item));
+        &root_heap
+    };
+    let bind_mark = crate::heap::root_values(root_slice);
     let bound = (|| -> i64 {
         let vararg_index = signature
             .iter()
@@ -3249,8 +3561,8 @@ fn call_user_method_kw(
             // Generated Python methods bind `*args` as a tuple (CPython
             // semantics); native full-entry methods keep the historical list
             // representation their C-style entries read.
-            let native = value::as_function(function)
-                .is_some_and(|func| matches!(&func.body, value::FunctionBody::Native { .. }));
+            let native =
+                func.is_some_and(|func| matches!(&func.body, value::FunctionBody::Native { .. }));
             let vararg_value = if native {
                 value::list_new(vararg_items)
             } else {
@@ -3293,20 +3605,33 @@ fn call_user_method_kw(
                 }
                 None => {
                     return type_error(format!(
-                        "{receiver_name}.{method}() missing required argument '{}'",
+                        "{}.{}() missing required argument '{}'",
+                        class_receiver_name(class),
+                        method,
                         param.name
                     ))
                 }
             }
         }
 
-        let full: Vec<i64> = slots.into_iter().map(|slot| slot.unwrap_or(NONE)).collect();
-        if let Some(func) = value::as_function(function) {
+        let mut full_stack = [NONE; CALL_SLOTS];
+        let mut full_heap: Vec<i64> = Vec::new();
+        let full: &[i64] = if signature.len() <= CALL_SLOTS {
+            for (index, slot) in slots.iter().enumerate() {
+                full_stack[index] = slot.unwrap_or(NONE);
+            }
+            &full_stack[..signature.len()]
+        } else {
+            full_heap.reserve(signature.len());
+            full_heap.extend(slots.iter().map(|slot| slot.unwrap_or(NONE)));
+            &full_heap
+        };
+        if let Some(func) = func {
             if let value::FunctionBody::Host { token, captures } = &func.body {
-                return crate::host::call_slots(*token, captures, &full, func.flags, &func.name);
+                return crate::host::call_slots(*token, captures, full, func.flags, &func.name);
             }
         }
-        if let Some(func) = value::as_function(function) {
+        if let Some(func) = func {
             if func.flags & (value::FUNCTION_FLAG_GENERATOR | value::FUNCTION_FLAG_ASYNC) != 0 {
                 if signature.iter().all(|param| param.kind.is_positional()) {
                     return builtins::call(function, full.len(), full.as_ptr());
@@ -3316,16 +3641,17 @@ fn call_user_method_kw(
                 // create the suspended fiber from the fully bound vector, exactly
                 // like the shared binder's keyword path.
                 if entry != 0 {
-                    let roots = crate::heap::root_values(&full);
+                    let owned = full.to_vec();
+                    let roots = crate::heap::root_values(&owned);
                     let name = func.name.clone();
                     let created = if func.flags & value::FUNCTION_FLAG_ASYNC != 0 {
                         if func.flags & value::FUNCTION_FLAG_GENERATOR != 0 {
-                            value::fiber_async_generator_new(entry, name, full)
+                            value::fiber_async_generator_new(entry, name, owned)
                         } else {
-                            value::fiber_coroutine_new(entry, name, full)
+                            value::fiber_coroutine_new(entry, name, owned)
                         }
                     } else {
-                        value::fiber_generator_new(entry, name, full)
+                        value::fiber_generator_new(entry, name, owned)
                     };
                     crate::heap::release_roots(roots);
                     return match created {
@@ -3350,11 +3676,13 @@ fn call_user_method_kw(
                     };
                 }
                 return type_error(format!(
-                    "{receiver_name}.{method}() cannot bind keywords for a generator"
+                    "{}.{}() cannot bind keywords for a generator",
+                    class_receiver_name(class),
+                    method
                 ));
             }
         }
-        crate::core::builtins::call_full_entry(entry, &full)
+        crate::core::builtins::call_full_entry(entry, full)
     })();
     crate::heap::release_roots(bind_mark);
     bound
@@ -3497,9 +3825,10 @@ pub(crate) fn call_kw(
     if kwargc == 0 {
         return call(obj, name, name_len, argc, argv);
     }
-    let Some(method) = decode_name(name, name_len) else {
+    let Some(method) = decode_name_borrowed(name, name_len) else {
         return attribute_error(obj, "");
     };
+    let raw_name_ptr = name as usize;
     let Some(mut args) = copy_args(argc, argv) else {
         return type_error(format!(
             "{}.{}() received {} argument(s) without an argument buffer",
@@ -3513,29 +3842,29 @@ pub(crate) fn call_kw(
         Err(err) => return err,
     };
     if value::as_code(obj).is_some() {
-        return code_method_kw(obj, &method, &args, &keywords.items);
+        return code_method_kw(obj, method, &args, &keywords.items);
     }
     // Unbound native `dict` mapping methods (see `value::dict_native_class`).
     if value::is_dict_method_receiver(obj) {
         let roots = crate::heap::root_values(&args);
-        let result = dict_native_method(&method, &args, &keywords.items);
+        let result = dict_native_method(method, &args, &keywords.items);
         crate::heap::release_roots(roots);
         return result;
     }
     if value::as_ext_object(obj).is_some() {
-        return modules::extension::ext_object_method_kw(obj, &method, argc, argv, kwargc, kw_argv);
+        return modules::extension::ext_object_method_kw(obj, method, argc, argv, kwargc, kw_argv);
     }
     // An exception raised by a C extension keeps the original instance, so its
     // methods dispatch there, exactly like the positional path.
     if let Some(extension) = value::exception_ext_object(obj) {
         if value::as_ext_object(extension).is_some() {
             return modules::extension::ext_object_method_kw(
-                extension, &method, argc, argv, kwargc, kw_argv,
+                extension, method, argc, argv, kwargc, kw_argv,
             );
         }
     }
     if let Some(pairs) = value::as_namespace(obj) {
-        if let Some((_, function)) = pairs.iter().find(|(name, _)| name == &method) {
+        if let Some((_, function)) = pairs.iter().find(|(name, _)| name.as_str() == method) {
             return builtins::call_kw(*function, argc, argv, kwargc, kw_argv);
         }
     }
@@ -3546,7 +3875,7 @@ pub(crate) fn call_kw(
         // spec tables, so it would report a spurious missing attribute for
         // every pure module (`unittest.mock.patch(target=...)`).
         if module.path().is_some() || hydro_ir::stdlib::module(module.name()).is_none() {
-            let function = modules::module_attr(module, &method);
+            let function = modules::module_attr(module, method);
             if exc::pending() {
                 return NONE;
             }
@@ -3580,28 +3909,28 @@ pub(crate) fn call_kw(
         } else if value::as_class(state.object).is_some() {
             state.object
         } else {
-            return attribute_error(obj, &method);
+            return attribute_error(obj, method);
         };
-        let Some(entry) = value::class_lookup_after(owner, state.class, &method) else {
-            return attribute_error(obj, &method);
+        let Some(entry) = value::class_lookup_after(owner, state.class, method) else {
+            return attribute_error(obj, method);
         };
-        return call_bound_entry(state.object, owner, entry, &method, &args, &keywords.items);
+        return call_bound_entry(state.object, owner, entry, method, &args, &keywords.items);
     }
     if crate::modules::argparse::is_handle(obj) {
-        return crate::modules::argparse::handle_method_kw(obj, &method, &mut args, &keywords);
+        return crate::modules::argparse::handle_method_kw(obj, method, &mut args, &keywords);
     }
-    if value::as_list(obj).is_some() && !user_class_overrides(obj, &method) {
-        let (params, min_args): (&[&str], usize) = match method.as_str() {
+    if value::as_list(obj).is_some() && !user_class_overrides(obj, method) {
+        let (params, min_args): (&[&str], usize) = match method {
             "sort" => (&["key", "reverse"], 0),
-            _ => return keywords.reject("list", &method),
+            _ => return keywords.reject("list", method),
         };
-        if let Err(err) = keywords.bind("list", &method, params, min_args, &mut args) {
+        if let Err(err) = keywords.bind("list", method, params, min_args, &mut args) {
             return err;
         }
-        return list_method(obj, &method, args.as_slice());
+        return list_method(obj, method, args.as_slice());
     }
     if value::dict_data(obj).is_some() {
-        match method.as_str() {
+        match method {
             // `d.update([source], **kwargs)`: keywords are entries layered on
             // top of the positional source, with later keys winning.
             "update" => {
@@ -3628,39 +3957,39 @@ pub(crate) fn call_kw(
                 }
                 return NONE;
             }
-            _ => return keywords.reject("dict", &method),
+            _ => return keywords.reject("dict", method),
         }
     }
     if value::as_lock(obj).is_some() {
-        match method.as_str() {
+        match method {
             "acquire" => {
                 if let Err(err) =
-                    keywords.bind("lock", &method, &["blocking", "timeout"], 0, &mut args)
+                    keywords.bind("lock", method, &["blocking", "timeout"], 0, &mut args)
                 {
                     return err;
                 }
-                return lock_method(obj, &method, args.as_slice());
+                return lock_method(obj, method, args.as_slice());
             }
-            _ => return keywords.reject("lock", &method),
+            _ => return keywords.reject("lock", method),
         }
     }
     // `Event.wait(timeout=None)` (and the same protocol on `Condition`, which
     // shares the native event value). Every other event method takes no
     // arguments.
     if value::as_event(obj).is_some() {
-        match method.as_str() {
+        match method {
             "wait" => {
-                if let Err(err) = keywords.bind("Event", &method, &["timeout"], 0, &mut args) {
+                if let Err(err) = keywords.bind("Event", method, &["timeout"], 0, &mut args) {
                     return err;
                 }
-                return event_method(obj, &method, args.as_slice());
+                return event_method(obj, method, args.as_slice());
             }
-            _ => return keywords.reject("Event", &method),
+            _ => return keywords.reject("Event", method),
         }
     }
     if let Some(s) = value::as_str(obj) {
-        if !user_class_overrides(obj, &method) {
-            return str_method_kw(obj, s.to_string(), &method, &mut args, &keywords);
+        if !user_class_overrides(obj, method) {
+            return str_method_kw(obj, s.to_string(), method, &mut args, &keywords);
         }
     }
     // `hex` binds its optional `sep`/`bytes_per_sep` keywords; the other
@@ -3674,13 +4003,13 @@ pub(crate) fn call_kw(
             if method == "hex" {
                 return hex_keyword_call("bytearray", &data, &args, &keywords.items);
             }
-            return bytes_method_kw(obj, &data, "bytearray", &method, &mut args, &keywords);
+            return bytes_method_kw(obj, &data, "bytearray", method, &mut args, &keywords);
         }
         if let Some(bytes) = value::as_bytes(obj) {
             if method == "hex" {
                 return hex_keyword_call("bytes", bytes, &args, &keywords.items);
             }
-            return bytes_method_kw(obj, bytes, "bytes", &method, &mut args, &keywords);
+            return bytes_method_kw(obj, bytes, "bytes", method, &mut args, &keywords);
         }
     }
     if let Some(view) = value::as_memoryview(obj) {
@@ -3719,13 +4048,13 @@ pub(crate) fn call_kw(
                 Err(message) => container::memoryview_error(message),
             };
         }
-        return keywords.reject("memoryview", &method);
+        return keywords.reject("memoryview", method);
     }
     if value::as_pattern(obj).is_some() {
         // `Pattern.match(string, pos=0, endpos=...)`, `sub(repl, string,
         // count=...)` and friends bind their trailing positional parameters by
         // name; the positional dispatcher then sees the full slot vector.
-        let params: &[&str] = match method.as_str() {
+        let params: &[&str] = match method {
             "search" | "match" | "fullmatch" | "findall" | "finditer" => {
                 &["string", "pos", "endpos"]
             }
@@ -3734,41 +4063,38 @@ pub(crate) fn call_kw(
             _ => &[],
         };
         if params.is_empty() {
-            return keywords.reject("Pattern", &method);
+            return keywords.reject("Pattern", method);
         }
-        let min = match method.as_str() {
+        let min = match method {
             "sub" | "subn" => 2,
             _ => 1,
         };
-        if let Err(err) = keywords.bind("Pattern", &method, params, min, &mut args) {
+        if let Err(err) = keywords.bind("Pattern", method, params, min, &mut args) {
             return err;
         }
-        return crate::modules::re::pattern_method(obj, &method, args.as_slice());
+        return crate::modules::re::pattern_method(obj, method, args.as_slice());
     }
     if value::as_path(obj).is_some() {
-        return path_method_kw(obj, &method, &mut args, &keywords);
+        return path_method_kw(obj, method, &mut args, &keywords);
     }
     if value::as_arg_parser(obj).is_some() {
-        return crate::modules::argparse::method_kw(obj, &method, &mut args, &keywords);
+        return crate::modules::argparse::method_kw(obj, method, &mut args, &keywords);
     }
     if value::as_class(obj).is_some() {
         // Subclasses of native scalar/bytes types inherit their classmethods
         // (`myint.from_bytes(..., signed=...)`), which bind keywords here just
         // like the builtin type spelling below.
         if let Some(base) = native_class_base_name(obj) {
-            if builtin_type_method_names(base).is_some_and(|names| names.contains(&method.as_str()))
-            {
+            if builtin_type_method_names(base).is_some_and(|names| names.contains(&method)) {
                 match base {
-                    "int" | "bool" => {
-                        return int_class_method(obj, &method, &args, &keywords.items)
-                    }
-                    "bytes" => return bytes_class_method(obj, &method, &args, &keywords.items),
-                    "float" => return float_class_method(obj, &method, &args, &keywords.items),
+                    "int" | "bool" => return int_class_method(obj, method, &args, &keywords.items),
+                    "bytes" => return bytes_class_method(obj, method, &args, &keywords.items),
+                    "float" => return float_class_method(obj, method, &args, &keywords.items),
                     _ => {}
                 }
             }
         }
-        match value::class_lookup(obj, &method) {
+        match value::class_lookup(obj, method) {
             Some(value::ClassEntry::Method(kind, function))
                 if matches!(kind, MethodKind::Classmethod | MethodKind::Staticmethod) =>
             {
@@ -3804,12 +4130,12 @@ pub(crate) fn call_kw(
                         obj,
                         kind,
                         function,
-                        &method,
+                        method,
                         &args,
                         &keywords.items,
                     );
                 }
-                return keywords.reject("class", &method);
+                return keywords.reject("class", method);
             }
             // A dynamically built class stores `staticmethod(...)` and
             // `classmethod(...)` results as descriptor attributes. Resolve
@@ -3838,13 +4164,13 @@ pub(crate) fn call_kw(
                 // class_name=..., module=...)` this way, and a classmethod of
                 // the metaclass (`Meta.cm(x=1)`) binds its owner.
                 let metaclass = lookup_metaclass(obj);
-                if let Some(entry) = value::class_lookup(metaclass, &method) {
+                if let Some(entry) = value::class_lookup(metaclass, method) {
                     if !matches!(&entry, value::ClassEntry::Method(MethodKind::Property, _)) {
                         return call_bound_entry(
                             obj,
                             metaclass,
                             entry,
-                            &method,
+                            method,
                             &args,
                             &keywords.items,
                         );
@@ -3855,7 +4181,7 @@ pub(crate) fn call_kw(
                 // classmethod `__prepare__`, which ignores the class-header
                 // keywords). `Meta.__prepare__(name, bases, **kwds)` must
                 // still resolve and bind those keywords through the callable.
-                let bound = getattr_named(obj, &method);
+                let bound = getattr_named(obj, method);
                 if exc::pending() {
                     if exc::pending_tag() == i64::from(ATTRIBUTE_ERROR) {
                         exc::clear();
@@ -3876,37 +4202,37 @@ pub(crate) fn call_kw(
                 }
             }
         }
-        return keywords.reject("class", &method);
+        return keywords.reject("class", method);
     }
     // `random.Random` generators are a dedicated value kind (not class
     // instances), so their keyword calls are bound by the module dispatcher.
     if value::as_random(obj).is_some() {
-        return crate::modules::random_method_kw(obj, &method, &args, &keywords.items);
+        return crate::modules::random_method_kw(obj, method, &args, &keywords.items);
     }
     // `socket.makefile(mode="r", buffering=None, *, encoding=None,
     // errors=None, newline=None)`: the only socket method whose parameters
     // CPython exposes by name (ftplib and http.client pass `encoding=`).
     if value::as_socket(obj).is_some() {
-        match method.as_str() {
+        match method {
             "makefile" => {
                 if let Err(err) = keywords.bind(
                     "socket",
-                    &method,
+                    method,
                     &["mode", "buffering", "encoding", "errors", "newline"],
                     0,
                     &mut args,
                 ) {
                     return err;
                 }
-                return crate::modules::socket::method(obj, &method, &args);
+                return crate::modules::socket::method(obj, method, &args);
             }
-            _ => return keywords.reject("socket", &method),
+            _ => return keywords.reject("socket", method),
         }
     }
     if value::as_semlock(obj).is_some() {
         return crate::modules::multiprocessing::semlock::semlock_method_kw(
             obj,
-            &method,
+            method,
             &args,
             &keywords.items,
         );
@@ -3917,9 +4243,11 @@ pub(crate) fn call_kw(
         // keyword-only slots and **kwargs) before falling back to the native
         // class tables.
         if let Some(state) = value::as_instance(obj) {
-            if let Some(value::ClassEntry::Method(kind, function)) =
-                value::class_lookup(state.class, &method)
-            {
+            let class_entry = match get_plan(state.class, method, raw_name_ptr) {
+                GetPlan::Missing => None,
+                GetPlan::DataDescriptor(entry) | GetPlan::NonData(entry) => Some(entry),
+            };
+            if let Some(value::ClassEntry::Method(kind, function)) = class_entry {
                 // Native methods such as `ExitStack.callback` forward the
                 // call-site keywords to the callable they register; their
                 // spec declares dynamic keyword support, so dispatch them
@@ -3984,16 +4312,16 @@ pub(crate) fn call_kw(
                         state.class,
                         kind,
                         function,
-                        &method,
+                        method,
                         &args,
-                        &keywords,
+                        &keywords.items,
                     );
                 }
             }
             // Descriptor attributes (a dynamically stored `staticmethod(...)`
             // or a property object) resolve through `__get__` before the
             // keyword call, matching the attribute-read path.
-            if let Some(value::ClassEntry::Attr(item)) = value::class_lookup(state.class, &method) {
+            if let Some(value::ClassEntry::Attr(item)) = class_entry {
                 if let Some(resolved) = descriptor_get(item, obj, state.class) {
                     return builtins::call_kw(resolved, argc, argv, kwargc, kw_argv);
                 }
@@ -4045,9 +4373,9 @@ pub(crate) fn call_kw(
                             state.class,
                             MethodKind::Normal,
                             item,
-                            &method,
+                            method,
                             &args,
-                            &keywords,
+                            &keywords.items,
                         );
                     }
                     let mut call_args = Vec::with_capacity(args.len() + 1);
@@ -4087,8 +4415,8 @@ pub(crate) fn call_kw(
         // resolves through the class's `__getattr__`, exactly like the
         // positional path; the value it returns receives the keywords.
         if let Some(class) = value::instance_class_value(obj) {
-            if value::class_lookup(class, &method).is_none()
-                && value::instance_attr(obj, &method).is_none()
+            if value::class_lookup(class, method).is_none()
+                && value::instance_attr(obj, method).is_none()
                 && instance_attribute_hook(class, "__getattr__").is_some()
             {
                 let callable = getattr(obj, method.as_ptr(), method.len());
@@ -4100,39 +4428,39 @@ pub(crate) fn call_kw(
         }
         // Native class methods with declared parameter names bind keywords;
         // generated user methods have no names in this ABI.
-        if let Some((params, min_args)) = native_instance_params(obj, &method) {
+        if let Some((params, min_args)) = native_instance_params(obj, method) {
             let receiver = value::instance_class_name(obj).unwrap_or("instance");
-            if let Err(err) = keywords.bind(receiver, &method, params, min_args, &mut args) {
+            if let Err(err) = keywords.bind(receiver, method, params, min_args, &mut args) {
                 return err;
             }
-            return instance_method(obj, &method, args.len(), args.as_ptr());
+            return instance_method(obj, method, raw_name_ptr, args.len(), args.as_ptr());
         }
         // `random.Random` methods bind the fixed names (`sample(pop, k=3)`,
         // `randrange(start, stop, step=2)`, `choices(..., k=5)`); the module
         // dispatcher owns those signatures.
         if value::as_random(obj).is_some() {
-            return crate::modules::random_method_kw(obj, &method, &args, &keywords.items);
+            return crate::modules::random_method_kw(obj, method, &args, &keywords.items);
         }
         // Function values carry no parameter names in this ABI, so user
         // methods only support positional arguments.
-        return keywords.reject(&value::type_name_of(obj), &method);
+        return keywords.reject(&value::type_name_of(obj), method);
     }
     // `dict` reaches here as the builtin type value for a keyword call such as
     // `dict.update(mapping, **kw)`; the mapping operand is the first argument.
     if is_builtin_dict_type(obj) {
-        if let Some(function) = value::native_dict_method(&method) {
+        if let Some(function) = value::native_dict_method(method) {
             return builtins::call_kw(function, argc, argv, kwargc, kw_argv);
         }
-        return attribute_error(obj, &method);
+        return attribute_error(obj, method);
     }
     // `int.from_bytes` binds `byteorder` and the keyword-only `signed`;
     // `to_bytes`/`bit_length` do the same for integer receivers.
     if is_builtin_int_type(obj) {
-        return int_class_method(obj, &method, &args, &keywords.items);
+        return int_class_method(obj, method, &args, &keywords.items);
     }
     if is_builtin_bool_type(obj)
         && matches!(
-            method.as_str(),
+            method,
             "from_bytes"
                 | "to_bytes"
                 | "bit_length"
@@ -4142,25 +4470,25 @@ pub(crate) fn call_kw(
                 | "__sizeof__"
         )
     {
-        return int_class_method(obj, &method, &args, &keywords.items);
+        return int_class_method(obj, method, &args, &keywords.items);
     }
     if is_builtin_bytes_type(obj) {
-        return bytes_class_method(obj, &method, &args, &keywords.items);
+        return bytes_class_method(obj, method, &args, &keywords.items);
     }
     if is_builtin_bytearray_type(obj) {
         if method == "__init__" {
             return bytearray_init_keywords(&args, &keywords.items);
         }
-        return keywords.reject("bytearray", &method);
+        return keywords.reject("bytearray", method);
     }
     if is_builtin_float_type(obj) {
-        return float_class_method(obj, &method, &args, &keywords.items);
+        return float_class_method(obj, method, &args, &keywords.items);
     }
     if is_builtin_type_type(obj) {
-        return type_class_method(obj, &method, &args, &keywords.items);
+        return type_class_method(obj, method, &args, &keywords.items);
     }
     if is_integer_value(obj) {
-        return int_method(obj, &method, &args, &keywords.items);
+        return int_method(obj, method, &args, &keywords.items);
     }
     // Native thread objects expose `join(timeout=...)`; bind the keyword to
     // the same positional slot the positional ABI uses.
@@ -4190,9 +4518,9 @@ pub(crate) fn call_kw(
             ) {
                 return err;
             }
-            return std_stream_method(obj, &method, &args);
+            return std_stream_method(obj, method, &args);
         }
-        return keywords.reject("TextIOWrapper", &method);
+        return keywords.reject("TextIOWrapper", method);
     }
     // `lock.acquire(blocking=True, timeout=-1)`: bind the two named slots.
     if value::as_lock(obj).is_some() {
@@ -4204,22 +4532,22 @@ pub(crate) fn call_kw(
             }
             return lock_method(obj, "acquire", &args);
         }
-        return keywords.reject("lock", &method);
+        return keywords.reject("lock", method);
     }
     // `queue.Queue.put(item, block=True, timeout=None)` and
     // `get(block=True, timeout=None)` bind their named slots.
     if value::as_queue(obj).is_some() {
-        let (params, min_args): (&[&str], usize) = match method.as_str() {
+        let (params, min_args): (&[&str], usize) = match method {
             "put" => (&["item", "block", "timeout"], 1),
             "put_nowait" => (&["item"], 1),
             "get" => (&["block", "timeout"], 0),
             "get_nowait" | "qsize" | "empty" | "full" => (&[], 0),
-            _ => return keywords.reject("Queue", &method),
+            _ => return keywords.reject("Queue", method),
         };
-        if let Err(err) = keywords.bind("Queue", &method, params, min_args, &mut args) {
+        if let Err(err) = keywords.bind("Queue", method, params, min_args, &mut args) {
             return err;
         }
-        return queue_method(obj, &method, &args);
+        return queue_method(obj, method, &args);
     }
     // A callable value can carry attributes (`unittest.mock.patch.object`);
     // CPython evaluates `f.name(...)` as `getattr(f, "name")(...)`, so the
@@ -4233,7 +4561,7 @@ pub(crate) fn call_kw(
     }
     // Native objects whose methods take no keyword parameters (and every
     // other receiver kind) reject the keywords explicitly.
-    keywords.reject(value::type_name(obj), &method)
+    keywords.reject(value::type_name(obj), method)
 }
 
 /// `obj.name(args..., *star, name=value..., **star_map)`.
@@ -4264,7 +4592,7 @@ pub(crate) fn method_star_kw(
     {
         return type_error("method call has too many arguments".to_string());
     }
-    let Some(method) = decode_name(name_ptr, name_len) else {
+    let Some(method) = decode_name_borrowed(name_ptr, name_len) else {
         return attribute_error(receiver, "");
     };
     // SAFETY: ABI contract: `argv`/`kw_argv` point at readable buffers whose
@@ -5203,7 +5531,58 @@ pub(crate) fn metaclass_class_repr(class: i64) -> Option<i64> {
 
 const PLAIN_CLASS_SLOTS: usize = 1024;
 const NAME_PLAN_SLOTS: usize = 1024;
+const METHOD_PLAN_SLOTS: usize = 1024;
 const INSTANCE_ATTR_SLOTS: usize = 2048;
+
+/// Attribute names up to this length live inline in a cache slot, so
+/// replacing a slot never allocates for the common identifiers.
+const INLINE_NAME: usize = 24;
+
+struct CachedName {
+    len: u8,
+    bytes: [u8; INLINE_NAME],
+    long: Option<Box<str>>,
+}
+
+impl CachedName {
+    #[inline]
+    fn empty() -> Self {
+        Self {
+            len: 0,
+            bytes: [0; INLINE_NAME],
+            long: None,
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        match &self.long {
+            Some(long) => long,
+            None => {
+                // SAFETY: `bytes[..len]` was copied from a `&str`'s UTF-8 bytes.
+                unsafe { std::str::from_utf8_unchecked(&self.bytes[..usize::from(self.len)]) }
+            }
+        }
+    }
+
+    #[inline]
+    fn matches(&self, name: &str) -> bool {
+        self.as_str() == name
+    }
+
+    #[inline]
+    fn set(&mut self, name: &str) {
+        let bytes = name.as_bytes();
+        if bytes.len() <= INLINE_NAME {
+            self.bytes[..bytes.len()].copy_from_slice(bytes);
+            self.len = bytes.len() as u8;
+            self.long = None;
+        } else {
+            self.long = Some(Box::from(name));
+            self.len = 0;
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum GetPlan {
@@ -5227,17 +5606,28 @@ struct PlainClassSlot {
     plain: bool,
 }
 
-struct GetPlanSlot {
+/// Shared class-attribute and method-resolution cache entry for
+/// `(class, epoch, attr)`. The plain-class answer, the get plan, and the
+/// generated-method defining class are all derived from the same class lookup,
+/// so attribute reads and method calls share one TLS probe and one lookup on
+/// a miss. Fields are filled on demand (`*_known`) to avoid computing the
+/// defining class for plain attribute reads.
+struct AttrPlanSlot {
     epoch: u64,
     class: i64,
-    name: Box<str>,
+    name: CachedName,
     plan: GetPlan,
+    plan_known: bool,
+    plain: bool,
+    plain_known: bool,
+    defining: Option<i64>,
+    defining_known: bool,
 }
 
 struct SetPlanSlot {
     epoch: u64,
     class: i64,
-    name: Box<str>,
+    name: CachedName,
     plan: SetPlan,
 }
 
@@ -5245,7 +5635,7 @@ struct InstanceAttrSlot {
     epoch: u64,
     instance: i64,
     generation: u64,
-    name: Box<str>,
+    name: CachedName,
     present: bool,
     has_value: bool,
     value: i64,
@@ -5253,7 +5643,7 @@ struct InstanceAttrSlot {
 
 thread_local! {
     static PLAIN_CLASSES: RefCell<Vec<PlainClassSlot>> = const { RefCell::new(Vec::new()) };
-    static GET_PLANS: RefCell<Vec<GetPlanSlot>> = const { RefCell::new(Vec::new()) };
+    static ATTR_PLANS: RefCell<Vec<AttrPlanSlot>> = const { RefCell::new(Vec::new()) };
     static SET_PLANS: RefCell<Vec<SetPlanSlot>> = const { RefCell::new(Vec::new()) };
     static INSTANCE_ATTRS: RefCell<Vec<InstanceAttrSlot>> = const { RefCell::new(Vec::new()) };
 }
@@ -5305,20 +5695,21 @@ fn plain_class(class: i64) -> bool {
 }
 
 fn plain_class_uncached(class: i64) -> bool {
-    if value::as_class(class).is_none() {
+    let Some(state) = value::as_class(class) else {
         return false;
-    }
-    if value::is_cached_type_class(class) || value::builtin_type_class(class).is_some() {
+    };
+    if value::is_cached_type_class(class) {
         return false;
     }
     if value::class_lookup(class, "__hydro_threading_local__").is_some() {
         return false;
     }
-    for &ancestor in value::class_mro(class).iter() {
+    let mro = state.mro.as_slice();
+    for &ancestor in mro {
         if value::is_object_class(ancestor) {
             continue;
         }
-        if value::is_cached_type_class(ancestor) || value::builtin_type_class(ancestor).is_some() {
+        if value::is_cached_type_class(ancestor) {
             return false;
         }
     }
@@ -5329,32 +5720,64 @@ fn plain_class_uncached(class: i64) -> bool {
     if value::class_marks_native_receiver(class) {
         return false;
     }
-    !plain_hook_defined(class, "__getattribute__")
-        && !plain_hook_defined(class, "__getattr__")
-        && !plain_hook_defined(class, "__setattr__")
-        && !plain_hook_defined(class, "__delattr__")
+    !plain_hooks_defined(class, mro)
 }
 
 /// Side-effect-free counterpart of [`instance_attribute_hook`] for plain
 /// classes: walks the explicit linearization without falling back to
 /// `object`'s cached protocol slots, so probing hooks never materialises
-/// `object`. The first ancestor that owns `name` decides.
-fn plain_hook_defined(class: i64, name: &str) -> bool {
-    for &ancestor in value::class_mro(class).iter() {
+/// `object`. The first ancestor that owns a name decides it.
+fn plain_hooks_defined(class: i64, mro: &[i64]) -> bool {
+    const HOOKS: [&str; 4] = [
+        "__getattribute__",
+        "__getattr__",
+        "__setattr__",
+        "__delattr__",
+    ];
+    let mut decided = 0u8;
+    for ancestor in std::iter::once(class).chain(mro.iter().copied()) {
         if value::is_object_class(ancestor) {
             continue;
         }
-        match value::class_own_lookup(ancestor, name) {
-            Some(value::ClassEntry::Method(
-                MethodKind::Normal | MethodKind::Classmethod | MethodKind::Staticmethod,
-                _,
-            )) => return true,
-            Some(value::ClassEntry::Attr(item)) => {
-                return value::as_function(item).is_some()
-                    || value::as_ext_function(item).is_some();
+        for (bit, name) in HOOKS.iter().enumerate() {
+            let mask = 1u8 << bit;
+            if decided & mask != 0 {
+                continue;
             }
-            Some(_) => return false,
-            None => {}
+            match value::class_own_lookup(ancestor, name) {
+                Some(value::ClassEntry::Method(
+                    MethodKind::Normal | MethodKind::Classmethod | MethodKind::Staticmethod,
+                    _,
+                )) => return true,
+                Some(value::ClassEntry::Attr(item)) => {
+                    decided |= mask;
+                    if value::as_function(item).is_some() || value::as_ext_function(item).is_some()
+                    {
+                        return true;
+                    }
+                }
+                Some(_) => decided |= mask,
+                None => {}
+            }
+        }
+        if decided == 0x0f {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether an instance carries a reserved native payload (scalar, container
+/// or path). A table that never stored one answers all three probes with a
+/// single atomic load instead of locking/scanning for each.
+#[inline]
+fn plain_instance_has_special_payload(obj: i64) -> bool {
+    if value::instance_has_reserved_attrs(obj) {
+        if value::scalar_payload(obj).is_some() || value::container_payload(obj).is_some() {
+            return true;
+        }
+        if value::as_path(obj).is_some() {
+            return true;
         }
     }
     false
@@ -5369,65 +5792,274 @@ fn plain_instance_class_of(obj: i64) -> Option<i64> {
     if !plain_class(class) {
         return None;
     }
-    if value::scalar_payload(obj).is_some() || value::container_payload(obj).is_some() {
-        return None;
-    }
-    // Instances of native-class subclasses carry a reserved payload or class
-    // marker that getattr/call/instance_method dispatch before the generic
-    // instance branch; keep them off the plain-instance fast paths.
-    // Only the instance-level `Path` payload still needs a per-object check.
-    if value::as_path(obj).is_some() {
+    if plain_instance_has_special_payload(obj) {
         return None;
     }
     Some(class)
 }
 
-/// Cached get plan for `(class, epoch, attr)`. The name bytes are validated even
-/// though the index comes from the raw pointer, so pointer reuse cannot alias.
-fn get_plan(class: i64, attr: &str, raw_name_ptr: usize) -> GetPlan {
-    let epoch = value::class_epoch();
-    let index = inline_slot_index(raw_name_ptr, class as u64, NAME_PLAN_SLOTS);
-    let hit = GET_PLANS.with(|cache| {
-        let cache = cache.borrow();
-        let slot = cache.get(index)?;
-        (slot.epoch == epoch && slot.class == class && &*slot.name == attr).then_some(slot.plan)
-    });
-    if let Some(plan) = hit {
-        return plan;
-    }
-    let plan = match value::class_lookup(class, attr) {
+#[inline]
+fn plan_for_class(class: i64, attr: &str) -> GetPlan {
+    match value::class_lookup(class, attr) {
         None => GetPlan::Missing,
         Some(entry) if is_data_descriptor(&entry) => GetPlan::DataDescriptor(entry),
         Some(entry) => GetPlan::NonData(entry),
+    }
+}
+
+#[inline]
+fn entry_for_plan(plan: GetPlan) -> Option<value::ClassEntry> {
+    match plan {
+        GetPlan::Missing => None,
+        GetPlan::DataDescriptor(entry) | GetPlan::NonData(entry) => Some(entry),
+    }
+}
+
+/// The class whose namespace owns a generated method resolved by `plan`, for
+/// zero-argument `super()`.
+fn method_defining_for_plan(class: i64, attr: &str, plan: GetPlan) -> Option<i64> {
+    match entry_for_plan(plan)? {
+        // Property descriptors are never called as methods; skip the lookup.
+        value::ClassEntry::Method(MethodKind::Property, _) => None,
+        value::ClassEntry::Method(_, function) => match value::as_function(function) {
+            Some(func) if !func.signature.is_empty() && func.full_entry != 0 => {
+                value::function_defining_class(function, class, attr)
+            }
+            _ => None,
+        },
+        value::ClassEntry::Attr(_) => None,
+    }
+}
+
+/// Cached class-attribute/method plan for `(class, epoch, attr)`. The name
+/// bytes are validated even though the index comes from the raw pointer, so
+/// pointer reuse cannot alias; class mutations and collections bump the class
+/// epoch. `want_defining` additionally resolves the generated method's defining
+/// class, and `want_plain` resolves the plain-class classification; both are
+/// filled on demand and shared by attribute reads and method calls.
+#[inline]
+fn attr_plan(
+    class: i64,
+    attr: &str,
+    raw_name_ptr: usize,
+    want_defining: bool,
+    want_plain: bool,
+    gate_plain: bool,
+) -> (GetPlan, Option<i64>, bool) {
+    let epoch = value::class_epoch();
+    let index = inline_slot_index(raw_name_ptr, class as u64, NAME_PLAN_SLOTS);
+    let hit = ATTR_PLANS.with(|cache| {
+        let cache = cache.borrow();
+        let slot = cache.get(index)?;
+        if slot.epoch == epoch && slot.class == class && slot.name.matches(attr) {
+            Some((
+                slot.plan,
+                slot.plan_known,
+                slot.plain,
+                slot.plain_known,
+                slot.defining,
+                slot.defining_known,
+            ))
+        } else {
+            None
+        }
+    });
+    if let Some((
+        mut plan,
+        mut plan_known,
+        mut plain,
+        mut plain_known,
+        mut defining,
+        mut defining_known,
+    )) = hit
+    {
+        if gate_plain && want_plain && plain_known && !plain {
+            // Callers that gate on a plain class never use a plan for a
+            // non-plain class, so keep it unresolved and return early.
+            return (
+                if plan_known { plan } else { GetPlan::Missing },
+                defining,
+                false,
+            );
+        }
+        if plan_known && (!want_plain || plain_known) && (!want_defining || defining_known) {
+            return (plan, defining, plain);
+        }
+        if want_plain && !plain_known {
+            plain = plain_class(class);
+            plain_known = true;
+            if gate_plain && !plain {
+                if value::class_epoch() == epoch {
+                    ATTR_PLANS.with(|cache| {
+                        let mut cache = cache.borrow_mut();
+                        if let Some(slot) = cache.get_mut(index) {
+                            if slot.epoch == epoch && slot.class == class && slot.name.matches(attr)
+                            {
+                                slot.plain = false;
+                                slot.plain_known = true;
+                            }
+                        }
+                    });
+                }
+                return (
+                    if plan_known { plan } else { GetPlan::Missing },
+                    defining,
+                    false,
+                );
+            }
+        }
+        if !plan_known {
+            plan = plan_for_class(class, attr);
+            plan_known = true;
+        }
+        if want_defining && !defining_known {
+            defining = method_defining_for_plan(class, attr, plan);
+            defining_known = true;
+        }
+        if value::class_epoch() == epoch {
+            ATTR_PLANS.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if let Some(slot) = cache.get_mut(index) {
+                    if slot.epoch == epoch && slot.class == class && slot.name.matches(attr) {
+                        slot.plan = plan;
+                        slot.plan_known = plan_known;
+                        slot.plain = plain;
+                        slot.plain_known = plain_known;
+                        slot.defining = defining;
+                        slot.defining_known = defining_known;
+                    }
+                }
+            });
+        }
+        return (plan, defining, plain);
+    }
+    // Miss: plain-gated callers check the plain-class classification first so
+    // a non-plain receiver skips the class lookup entirely.
+    let plain = if want_plain {
+        plain_class(class)
+    } else {
+        false
+    };
+    if gate_plain && want_plain && !plain {
+        if value::class_epoch() == epoch {
+            ATTR_PLANS.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.is_empty() {
+                    cache.extend((0..NAME_PLAN_SLOTS).map(|_| AttrPlanSlot {
+                        epoch: 0,
+                        class: 0,
+                        name: CachedName::empty(),
+                        plan: GetPlan::Missing,
+                        plan_known: false,
+                        plain: false,
+                        plain_known: false,
+                        defining: None,
+                        defining_known: false,
+                    }));
+                }
+                let slot = &mut cache[index];
+                slot.epoch = epoch;
+                slot.class = class;
+                if !slot.name.matches(attr) {
+                    slot.name.set(attr);
+                }
+                slot.plan_known = false;
+                slot.plain = false;
+                slot.plain_known = true;
+                slot.defining_known = false;
+            });
+        }
+        return (GetPlan::Missing, None, false);
+    }
+    let plan = plan_for_class(class, attr);
+    let defining = if want_defining {
+        method_defining_for_plan(class, attr, plan)
+    } else {
+        None
     };
     if value::class_epoch() == epoch {
-        GET_PLANS.with(|cache| {
+        ATTR_PLANS.with(|cache| {
             let mut cache = cache.borrow_mut();
             if cache.is_empty() {
-                cache.extend((0..NAME_PLAN_SLOTS).map(|_| GetPlanSlot {
+                cache.extend((0..NAME_PLAN_SLOTS).map(|_| AttrPlanSlot {
                     epoch: 0,
                     class: 0,
-                    name: Box::from(""),
+                    name: CachedName::empty(),
                     plan: GetPlan::Missing,
+                    plan_known: false,
+                    plain: false,
+                    plain_known: false,
+                    defining: None,
+                    defining_known: false,
                 }));
             }
             let slot = &mut cache[index];
             slot.epoch = epoch;
             slot.class = class;
-            if &*slot.name != attr {
-                slot.name = Box::from(attr);
+            if !slot.name.matches(attr) {
+                slot.name.set(attr);
             }
             slot.plan = plan;
+            slot.plan_known = true;
+            slot.plain = plain;
+            slot.plain_known = want_plain;
+            slot.defining = defining;
+            slot.defining_known = want_defining;
         });
     }
-    plan
+    (plan, defining, plain)
+}
+
+/// Cached get plan for `(class, epoch, attr)`. The name bytes are validated even
+/// though the index comes from the raw pointer, so pointer reuse cannot alias.
+#[inline]
+fn get_plan(class: i64, attr: &str, raw_name_ptr: usize) -> GetPlan {
+    attr_plan(class, attr, raw_name_ptr, false, false, false).0
+}
+
+#[inline]
+fn get_plan_plain(class: i64, attr: &str, raw_name_ptr: usize) -> (GetPlan, bool) {
+    let (plan, _, plain) = attr_plan(class, attr, raw_name_ptr, false, true, true);
+    (plan, plain)
 }
 
 fn class_entry_for_plain(class: i64, attr: &str, raw_name_ptr: usize) -> Option<value::ClassEntry> {
-    match get_plan(class, attr, raw_name_ptr) {
-        GetPlan::Missing => None,
-        GetPlan::DataDescriptor(entry) | GetPlan::NonData(entry) => Some(entry),
-    }
+    entry_for_plan(get_plan(class, attr, raw_name_ptr))
+}
+
+/// Cached method-dispatch plan for `(class, epoch, attr)`: the resolved class
+/// entry plus, for generated methods, the class whose namespace owns the
+/// function (which a zero-argument `super()` inside the body starts after).
+/// Keyed by the raw name pointer bits and validated by name content so pointer
+/// reuse cannot alias; class mutations and collections bump the class epoch.
+#[inline]
+fn method_plan(
+    class: i64,
+    attr: &str,
+    raw_name_ptr: usize,
+) -> (Option<value::ClassEntry>, Option<i64>) {
+    let (plan, defining, _) = attr_plan(class, attr, raw_name_ptr, true, false, false);
+    (entry_for_plan(plan), defining)
+}
+
+#[inline]
+fn method_plan_plain(
+    class: i64,
+    attr: &str,
+    raw_name_ptr: usize,
+) -> (Option<value::ClassEntry>, Option<i64>, bool) {
+    let (plan, defining, plain) = attr_plan(class, attr, raw_name_ptr, true, true, true);
+    (entry_for_plan(plan), defining, plain)
+}
+
+#[inline]
+fn method_plan_with_plain(
+    class: i64,
+    attr: &str,
+    raw_name_ptr: usize,
+) -> (Option<value::ClassEntry>, Option<i64>, bool) {
+    let (plan, defining, plain) = attr_plan(class, attr, raw_name_ptr, true, true, false);
+    (entry_for_plan(plan), defining, plain)
 }
 
 fn compute_set_plan(class: i64, attr: &str) -> SetPlan {
@@ -5459,7 +6091,7 @@ fn set_plan(class: i64, attr: &str, raw_name_ptr: usize) -> SetPlan {
     let hit = SET_PLANS.with(|cache| {
         let cache = cache.borrow();
         let slot = cache.get(index)?;
-        (slot.epoch == epoch && slot.class == class && &*slot.name == attr).then_some(slot.plan)
+        (slot.epoch == epoch && slot.class == class && slot.name.matches(attr)).then_some(slot.plan)
     });
     if let Some(plan) = hit {
         return plan;
@@ -5472,15 +6104,15 @@ fn set_plan(class: i64, attr: &str, raw_name_ptr: usize) -> SetPlan {
                 cache.extend((0..NAME_PLAN_SLOTS).map(|_| SetPlanSlot {
                     epoch: 0,
                     class: 0,
-                    name: Box::from(""),
+                    name: CachedName::empty(),
                     plan: SetPlan::Slow,
                 }));
             }
             let slot = &mut cache[index];
             slot.epoch = epoch;
             slot.class = class;
-            if &*slot.name != attr {
-                slot.name = Box::from(attr);
+            if !slot.name.matches(attr) {
+                slot.name.set(attr);
             }
             slot.plan = plan;
         });
@@ -5504,7 +6136,7 @@ fn instance_attr_cache_store(
                 epoch: 0,
                 instance: 0,
                 generation: 0,
-                name: Box::from(""),
+                name: CachedName::empty(),
                 present: false,
                 has_value: false,
                 value: NONE,
@@ -5514,8 +6146,8 @@ fn instance_attr_cache_store(
         slot.epoch = epoch;
         slot.instance = obj;
         slot.generation = generation;
-        if &*slot.name != attr {
-            slot.name = Box::from(attr);
+        if !slot.name.matches(attr) {
+            slot.name.set(attr);
         }
         slot.present = true;
         match result {
@@ -5551,7 +6183,7 @@ fn instance_attr_fast(obj: i64, attr: &str, raw_name_ptr: usize) -> Option<i64> 
             && slot.epoch == epoch
             && slot.instance == obj
             && slot.generation == generation
-            && &*slot.name == attr
+            && slot.name.matches(attr)
         {
             Some(if slot.has_value {
                 Some(slot.value)
@@ -5577,12 +6209,11 @@ fn instance_attr_fast(obj: i64, attr: &str, raw_name_ptr: usize) -> Option<i64> 
 
 fn instance_attr_for_instance(
     obj: i64,
-    class: i64,
     attr: &str,
     raw_name_ptr: usize,
+    class_is_plain: bool,
 ) -> Option<i64> {
-    let plain = plain_instance_class_of(obj) == Some(class);
-    if plain {
+    if class_is_plain && !plain_instance_has_special_payload(obj) {
         instance_attr_fast(obj, attr, raw_name_ptr)
     } else {
         value::instance_attr(obj, attr)
@@ -5609,9 +6240,12 @@ fn plain_instance_getattr(obj: i64, attr: &str, raw_name_ptr: usize) -> Option<i
     if matches!(attr, "__class__" | "__dict__" | "__flags__") {
         return None;
     }
-    let class = plain_instance_class_of(obj)?;
+    let class = value::as_instance(obj)?.class;
+    let (plan, plain) = get_plan_plain(class, attr, raw_name_ptr);
+    if !plain || plain_instance_has_special_payload(obj) {
+        return None;
+    }
     seed_object_class_for_generation();
-    let plan = get_plan(class, attr, raw_name_ptr);
     if let GetPlan::DataDescriptor(entry) = plan {
         if let Some(result) = data_descriptor_get(obj, class, &entry) {
             return Some(result);
@@ -5676,27 +6310,26 @@ fn plain_instance_setattr(
 
 fn plain_instance_method_call(
     obj: i64,
-    name: *const u8,
-    name_len: usize,
+    attr: &str,
+    raw_name_ptr: usize,
     argc: usize,
     argv: *const i64,
 ) -> Option<i64> {
-    let attr = decode_name_borrowed(name, name_len)?;
     if attr == "throw" {
         return None;
     }
-    let class = plain_instance_class_of(obj)?;
-    let raw_name_ptr = name as usize;
-    let entry = class_entry_for_plain(class, attr, raw_name_ptr)?;
-    let (kind, function) = match entry {
+    let class = value::as_instance(obj)?.class;
+    let (entry, defining, plain) = method_plan_plain(class, attr, raw_name_ptr);
+    if !plain || plain_instance_has_special_payload(obj) {
+        return None;
+    }
+    let (kind, function) = match entry? {
         value::ClassEntry::Method(MethodKind::Property, _) => return None,
         value::ClassEntry::Method(kind, function) => (kind, function),
         value::ClassEntry::Attr(_) => return None,
     };
-    if value::function_signature(function).is_empty()
-        || value::function_full_entry(function) == 0
-        || !generated_wrapper_positional(function)
-    {
+    let func = value::as_function(function)?;
+    if func.signature.is_empty() || func.full_entry == 0 {
         return None;
     }
     if argc > 0 && (argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>()) {
@@ -5710,13 +6343,7 @@ fn plain_instance_method_call(
     if let Some(attribute) = instance_attr_fast(obj, attr, raw_name_ptr) {
         return Some(builtins::call(attribute, argc, argv));
     }
-    let defining = value::function_defining_class(function, class, attr);
     let _defining_guard = defining.map(DefiningClassGuard::enter);
-    let bound = match kind {
-        MethodKind::Normal | MethodKind::Property => Some(obj),
-        MethodKind::Classmethod => Some(class),
-        MethodKind::Staticmethod => None,
-    };
     let args = if argc == 0 {
         &[][..]
     } else {
@@ -5724,7 +6351,23 @@ fn plain_instance_method_call(
         // buffer holds `argc` readable values.
         unsafe { std::slice::from_raw_parts(argv, argc) }
     };
-    Some(call_bound_generated(function, bound, args))
+    if generated_wrapper_positional(function) {
+        let bound = match kind {
+            MethodKind::Normal | MethodKind::Property => Some(obj),
+            MethodKind::Classmethod => Some(class),
+            MethodKind::Staticmethod => None,
+        };
+        return Some(call_bound_generated(function, bound, args));
+    }
+    Some(call_user_method_kw(
+        obj,
+        class,
+        kind,
+        function,
+        attr,
+        args,
+        &[],
+    ))
 }
 
 /// Dispatches `obj.<name>` for data attributes of native objects, class
@@ -5789,6 +6432,19 @@ pub(crate) fn getattr(obj: i64, name: *const u8, name_len: usize) -> i64 {
     let Some(attr) = decode_name_borrowed(name, name_len) else {
         return attribute_error(obj, "");
     };
+    if let Some(data) = value::as_complex(obj) {
+        match attr {
+            "real" => {
+                let real = data.real;
+                return value::float_new(real);
+            }
+            "imag" => {
+                let imag = data.imag;
+                return value::float_new(imag);
+            }
+            _ => {}
+        }
+    }
     if let Some(result) = plain_instance_getattr(obj, attr, name as usize) {
         return result;
     }
@@ -7245,6 +7901,25 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             return attribute;
         }
         return attribute_error(obj, attr);
+    }
+    // Native complex values expose their components, their numeric method
+    // surface and the pickling protocol. `__class__` was resolved above;
+    // `__doc__`, `__repr__`, `__str__` and `__format__` keep their generic
+    // object handling below.
+    if value::as_complex(obj).is_some() {
+        match attr {
+            "real" | "imag" => {
+                if let Some(data) = value::as_complex(obj) {
+                    let component = if attr == "real" { data.real } else { data.imag };
+                    return value::float_new(component);
+                }
+            }
+            "conjugate" | "__complex__" | "__abs__" | "__eq__" | "__ne__" | "__hash__"
+            | "__getnewargs__" | "__reduce__" | "__reduce_ex__" => {
+                return value::bound_method_new(obj, attr.to_string());
+            }
+            _ => {}
+        }
     }
     // Builtin scalar receivers expose their type-level method surface as
     // bound methods: `''.join`, `b''.join`, `(1).bit_length`, ...
@@ -8777,18 +9452,20 @@ pub(crate) fn hasattr(obj: i64, name: *const u8, name_len: usize) -> i64 {
     // class-level entry and no instance attribute of that name cannot have
     // it, so answer directly. Dunder names keep the full path (they carry
     // many special cases).
-    if let Some(attr) = decode_name(name, name_len) {
+    if let Some(attr) = decode_name_borrowed(name, name_len) {
         if !attr.starts_with("__")
             && value::as_instance(obj).is_some()
             && value::as_exc_instance(obj).is_none()
         {
             if let Some(class) = value::instance_class_value(obj) {
-                if value::container_payload(obj).is_none()
-                    && value::scalar_payload(obj).is_none()
+                let payload_probe = !value::instance_has_reserved_attrs(obj)
+                    || (value::container_payload(obj).is_none()
+                        && value::scalar_payload(obj).is_none());
+                if payload_probe
                     && instance_attribute_hook(class, "__getattribute__").is_none()
                     && instance_attribute_hook(class, "__getattr__").is_none()
-                    && value::class_lookup(class, &attr).is_none()
-                    && value::instance_attr(obj, &attr).is_none()
+                    && value::class_lookup(class, attr).is_none()
+                    && value::instance_attr(obj, attr).is_none()
                     && native_builtin_base_name(obj).is_none()
                     && value::class_lookup(class, "__hydro_threading_local__").is_none()
                 {
@@ -8903,6 +9580,14 @@ fn setattr_slow(obj: i64, attr: &str, new_value: i64) -> i64 {
 
 /// The default `obj.name = value` assignment (see [`setattr`]).
 fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
+    // `real`/`imag` are read-only getset slots on native complex values and
+    // on `complex` subclass instances; other subclass attributes still land
+    // in the instance dictionary.
+    if (value::as_complex(obj).is_some() || builtins::is_complex_instance(obj))
+        && matches!(attr, "real" | "imag")
+    {
+        return exc::raise_with_message(ATTRIBUTE_ERROR, "readonly attribute");
+    }
     if value::as_semlock(obj).is_some() {
         return crate::modules::multiprocessing::semlock::semlock_setattr(obj, attr, new_value);
     }
@@ -9262,7 +9947,7 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
             }
             return instance_setattr_missing(obj, class, attr);
         }
-        value::instance_setattr(obj, attr.to_string(), new_value);
+        value::instance_setattr_str(obj, attr, new_value);
         return NONE;
     }
     if value::as_class(obj).is_some() {
@@ -9590,23 +10275,29 @@ fn rebind_instance_class(obj: i64, class: i64) -> bool {
 /// A class-defined `__delattr__` runs first for class instances;
 /// `object.__delattr__(...)` is the default deletion below.
 pub(crate) fn delete_attr(obj: i64, name: *const u8, name_len: usize) -> i64 {
-    let Some(attr) = decode_name(name, name_len) else {
+    let Some(attr) = decode_name_borrowed(name, name_len) else {
         return attribute_error(obj, "");
     };
     if let Some(class) = value::instance_class_value(obj) {
         if let Some(entry) = instance_attribute_hook(class, "__delattr__") {
-            let name_value = value::str_alloc(attr);
+            let name_value = value::str_alloc(attr.to_string());
             let roots = crate::heap::root_values(&[name_value]);
             let result = call_bound_entry(obj, class, entry, "__delattr__", &[name_value], &[]);
             crate::heap::release_roots(roots);
             return result;
         }
     }
-    delete_attr_named(obj, &attr)
+    delete_attr_named(obj, attr)
 }
 
 /// The default `del obj.name` deletion (see [`delete_attr`]).
 fn delete_attr_named(obj: i64, attr: &str) -> i64 {
+    // The complex components are read-only getset slots, matching assignment.
+    if (value::as_complex(obj).is_some() || builtins::is_complex_instance(obj))
+        && matches!(attr, "real" | "imag")
+    {
+        return exc::raise_with_message(ATTRIBUTE_ERROR, "readonly attribute");
+    }
     // A thread object keeps a dynamic attribute table (`Thread.__dict__`).
     if let Some(thread) = value::as_thread(obj) {
         if thread.del_attr(attr) {
@@ -10171,17 +10862,23 @@ fn decode_name(ptr: *const u8, len: usize) -> Option<String> {
     decode_name_borrowed(ptr, len).map(str::to_owned)
 }
 
-/// Copies the argument vector, rejecting `argc > 0` with a `NULL` buffer
+/// Borrows the argument vector, rejecting `argc > 0` with a `NULL` buffer
 /// instead of dereferencing it.
-fn copy_args(argc: usize, argv: *const i64) -> Option<Vec<i64>> {
+fn args_slice<'a>(argc: usize, argv: *const i64) -> Option<&'a [i64]> {
     if argc == 0 {
-        return Some(Vec::new());
+        return Some(&[]);
     }
     if argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>() {
         return None;
     }
     // SAFETY: the ABI contract requires `argc` readable tagged values.
-    Some(unsafe { std::slice::from_raw_parts(argv, argc) }.to_vec())
+    Some(unsafe { std::slice::from_raw_parts(argv, argc) })
+}
+
+/// Copies the argument vector, rejecting `argc > 0` with a `NULL` buffer
+/// instead of dereferencing it.
+fn copy_args(argc: usize, argv: *const i64) -> Option<Vec<i64>> {
+    args_slice(argc, argv).map(|args| args.to_vec())
 }
 
 fn type_error(message: String) -> i64 {

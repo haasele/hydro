@@ -32,6 +32,16 @@ initial state of the first runnable core.
   129-138 ns/line write, 44-49 ns/line iteration, 20-26 ns/line `readlines`,
   1.9-2.1 ms `read` (one 3.3 ms collection pause); CPython 3.14.9: 120 ns/line
   write, 93 ns/line iteration, 49 ns/line `readlines`, 1.6 ms `read`).
+  Re-verified after merging `origin/main` (P35, 2026-12-18; release AOT,
+  `taskset -c 2`, five runs): write 129.9-240.4 ns/line (median 131.8),
+  iteration 52.3-97.0 ns/line (median 53.7), `readlines` 48.0-65.5 ns/line
+  (median 48.4), `read` 2.42-2.81 ms (median 2.71); CPython 3.14.9 on the same
+  host: 112.9-138.8 ns/line write (median 114.3), 77.2-82.5 iteration (median
+  78.2), 44.9-45.2 readlines (median 45.2), 1.48-1.57 ms read (median 1.52).
+  Under `HYDRO_GC_THRESHOLD=50`: write 375 ns/line, iteration 132 ns/line,
+  `readlines` 52 ns/line, `read` 2.43 ms; under `HYDRO_GC_STRESS=1`: write
+  12.5 us/line, iteration 4.3 us/line, `readlines` 536 us/line, `read`
+  9.1 ms (correctness mode).
 
 ### Tests
 - `tests/modules/textio_fast.py` differentially covers mode/attribute/close
@@ -40,7 +50,117 @@ initial state of the first runnable core.
   mixed `r+`/`w+`/`a+` read/write, text/binary mix-ups, descriptor-backed
   streams, subclassing, files larger than the buffer and GC churn against
   CPython 3.14.9, including under `HYDRO_GC_THRESHOLD=50` and
-  `HYDRO_GC_STRESS=1`; existing io/file tests pass unchanged.
+  `HYDRO_GC_STRESS=1`; existing io/file tests pass unchanged. P35 re-verification
+  after merging `origin/main` matched CPython 3.14.9 under JIT and AOT with
+  default GC, `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
+
+## Unreleased (P27 cheap raise/catch)
+
+### Performance
+- Exception raises now keep tracebacks as compact `(Arc<FrameData>, line)` or
+  synthetic-site records: no traceback object, no per-entry frame object and no
+  attribute-table writes on the common raise/catch path. `traceback` objects,
+  frame objects, `tb_next` chains and `__traceback__` attributes materialise
+  lazily only when observed, while preserving traceback text, line numbers,
+  chaining, `ExceptionGroup`/`except*`, generator `throw()`, `warnings`,
+  `__del__` and pickling.
+- Built-in exception constructors keep a single-string or no-argument payload
+  lazy: `args`, `str()`/`msg` and `arg_reprs` are rendered on observation,
+  avoiding `String` and `repr()` allocations on `raise ValueError("x")`.
+  `ExcData` was compacted (thin `Arc<String>` shared locations, inline
+  one-argument storage, boxed rare argument/keyword/repr lists) so every
+  raise allocates one smaller object.
+- GC exception mirrors are skipped entirely in local-heap mode and written
+  once per pending/handler transition only in shared mode; `pending()` derives
+  from the single pending-value cell (no second flag write on raise/clear), and
+  trace/exception hooks and class-tag lookup take inlined no-hook fast paths.
+- `benchmarks/hydro/exc_raise.py` release AOT results on `taskset -c 2`
+  (ns/op; before from the pre-change baseline, after from the final build):
+
+  | Case | Before AOT | After AOT | Before JIT | After JIT |
+  |---|---:|---:|---:|---:|
+  | `raise_catch` (1M) | 3098 | **285** | 2948 | 340 |
+  | `raise_class` | 2202 | 138 | 2253 | 153 |
+  | `raise_reraise` | 4503 | 344 | 3648 | 420 |
+  | `nested_finally` | 5982 | 310 | 5172 | 370 |
+  | `except_tuple` | 4723 | 344 | 3253 | 396 |
+  | `except_as_unused` | 4601 | 273 | 3160 | 318 |
+  | `except_as_used` | 6029 | 481 | 5711 | 553 |
+  | `raise_deep1` | 8211 | 672 | 8308 | 717 |
+  | `raise_deep3` | 9928 | 1107 | 15721 | 1152 |
+  | `stop_iteration` | 1245 | 308 | 3662 | 323 |
+  | `key_error` | 2112 | 309 | 4202 | 356 |
+  | `no_exception` | 9 | 4 | 22 | 5 |
+
+  CPython 3.14.9 reference for `raise_catch`: 245 ns/op. The acceptance
+  program (`raise_catch`, release AOT build) is 285 ns/op, under the 300 ns/op
+  bound (five-repeat median 288 ns/op).
+- After merging `origin/main` (P32, 2026-12-18; release AOT/JIT on `taskset
+  -c 2`, five-run medians, ns/op): `raise_catch` AOT **251** (247-252), JIT
+  294 (293-298); `raise_class` 101/127; `raise_reraise` 300/365;
+  `nested_finally` 272/340; `except_tuple` 306/354; `except_as_unused`
+  241/283; `except_as_used` 436/519; `raise_deep1` 617/668; `raise_deep3`
+  1010/1059; `stop_iteration` 269/291; `key_error` 250/304; `no_exception`
+  4/5. CPython 3.14.9 on the same host: `raise_catch` 90 ns/op.
+  `tests/modules/exc_fast.py` re-verified against CPython 3.14.9 under JIT,
+  AOT, `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
+- Added `tests/modules/exc_fast.py` covering basic raise/class raise, bare and
+  explicit re-raise, nested `finally`, tuple matching, unused/used `except as`,
+  1- and 3-frame propagation, `StopIteration` from `next()`, `KeyError` from
+  `d[k]`, no-exception `try/except`, `sys.exc_info()`/`sys.exception()` and
+  lazy `__traceback__` identity/chains, `traceback.format_exc()`/
+  `format_exception`/`format_tb`/`extract_tb`, explicit/implicit/`from None`
+  chaining, `ExceptionGroup`/`BaseExceptionGroup` derive/split/subgroup and
+  `except*`, `with` suppression, generator `throw()`, `warnings`, exception in
+  `__del__`, pickling and `add_note()`. It matches CPython 3.14.9 byte-for-byte
+  under JIT, AOT, `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
+
+## Unreleased (P30 fast complex)
+
+### Performance
+- `complex` values now use a compact native `KIND_COMPLEX` GC payload
+  holding `(real: f64, imag: f64)`; class checks, `real`/`imag`,
+  `conjugate`, repr/str and `__format__` read it directly instead of going
+  through an instance attribute table. Binary operators and comparisons on
+  complex values (and complex with int/float) take direct native fast paths
+  that allocate one result; plain float arithmetic and comparisons are also
+  handled without generic protocol dispatch. Complex subclasses keep the
+  scalar payload mechanism, and equality/hash interop, division and power
+  errors, construction, pickling/copy and `cmath` behavior are unchanged.
+- Release AOT binary, `taskset -c 2`: Mandelbrot 90x60 before 98.6 ms
+  median locally (Pybench baseline 160 ms; CPython 3.14.9 8.3 ms), after
+  24.4 ms median (five runs: 23.6, 24.2, 24.4, 24.9, 28.3 ms). The
+  `z*z+c` chain (reset every 1,024 iterations) went from 842.9 ns to
+  90.8 ns per iteration; a steady `zz = zz * zz + c` loop runs 52.2 ns per
+  iteration (51.6-53.2 ns over five runs). Individual operations after:
+  `z*z` 7.8 ns, `z+c` 7.0 ns, `abs` 4.2 ns, `z.real` 5.7 ns,
+  `conjugate` 25.1 ns, `complex(a, b)` 11.4 ns, `1j*x` 9.4 ns,
+  `cmath.sqrt` 13.2 ns, `z**2` 8.2 ns, `==` 4.3 ns, `hash` 13.8 ns.
+- `tests/modules/complex_fast.py` differentially covers construction and
+  parsing, repr/str/format, attributes, arithmetic and ordering errors,
+  power/division-by-zero semantics, equality/hash interop, subclasses,
+  `numbers.Complex` registration, pickling/copy/deepcopy and `cmath`
+  against CPython 3.14.9; it passes JIT/AOT under default GC,
+  `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
+
+## Unreleased (P26 asyncio core overhead)
+### Performance
+- Native asyncio core fast paths cut event-loop overhead across the
+  Pybench asyncio scenarios. Before (Pybench, JIT) / after (release AOT
+  binary, pinned core, `taskset -c 3`, median of two runs):
+  `gather` 10k tasks 1000 ms / 341 ms; `Lock` 100x200 3500 ms / 112 ms;
+  `sleep(0)` 100k 2350 ms / 414 ms; `Event` ping-pong 10k 507 ms / 237 ms;
+  timers 2000 423 ms / 126 ms.
+- Task steps and Future wakeups reuse per-Task cached `Handle` objects on
+  stock non-debug loops; exact `Future`s awaited by a Task store the waiter
+  directly instead of allocating callback lists, and the native `Lock`
+  uncontended acquire/release path reuses completed futures without rescanning
+  waiters. `Context.run` avoids per-callback string/Vec allocations and
+  persistent-root mutex traffic, and native class methods with positional
+  signatures bind through the stack fast path. `tests/modules/asyncio_fast.py`
+  covers the five scenarios plus fairness, cancellation and event FIFO order;
+  it matches CPython 3.14.9 output under default GC, `HYDRO_GC_THRESHOLD=50`
+  and `HYDRO_GC_STRESS=1`.
 
 ## Unreleased (P24 lru_cache and async generators)
 

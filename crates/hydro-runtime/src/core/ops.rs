@@ -161,11 +161,47 @@ fn to_f64(n: Num) -> f64 {
     }
 }
 
+/// Numeric view of a plain native value for complex coercion. Mirrors
+/// `builtins::numeric_f64` without the subclass payload probes.
+#[inline]
+fn native_real_f64(v: i64) -> Option<f64> {
+    if let Some(f) = value::as_float(v) {
+        return Some(f);
+    }
+    if let Some(i) = value::as_integer(v) {
+        return Some(i as f64);
+    }
+    value::as_bigint(v).and_then(value::bigint_to_f64)
+}
+
+/// `(real, imag)` pair for native complex operands paired with a plain native
+/// numeric value, or `None` when an instance (subclass or user class) is
+/// involved or the operands are not complex-compatible.
+#[inline(always)]
+fn native_complex_operands(a: i64, b: i64) -> Option<((f64, f64), (f64, f64))> {
+    match (value::as_complex(a), value::as_complex(b)) {
+        (Some(left), Some(right)) => Some(((left.real, left.imag), (right.real, right.imag))),
+        (Some(left), None) => {
+            if value::as_instance(b).is_some() {
+                return None;
+            }
+            native_real_f64(b).map(|real| ((left.real, left.imag), (real, 0.0)))
+        }
+        (None, Some(right)) => {
+            if value::as_instance(a).is_some() {
+                return None;
+            }
+            native_real_f64(a).map(|real| ((real, 0.0), (right.real, right.imag)))
+        }
+        (None, None) => None,
+    }
+}
+
 /// `(real, imag)` pair for a complex arithmetic operand pair, or `None` when
 /// neither operand is a complex value and the ordinary numeric path applies.
 fn complex_operands(a: i64, b: i64) -> Option<((f64, f64), (f64, f64))> {
-    if value::as_instance(a).is_none() && value::as_instance(b).is_none() {
-        return None;
+    if let Some(pair) = native_complex_operands(a, b) {
+        return Some(pair);
     }
     if !builtins::is_complex_instance(a) && !builtins::is_complex_instance(b) {
         return None;
@@ -176,14 +212,13 @@ fn complex_operands(a: i64, b: i64) -> Option<((f64, f64), (f64, f64))> {
     ))
 }
 
-/// `a / b` for complex operands, using CPython's `_Py_c_quot` (Smith's
+/// `a / b` for complex components, using CPython's `_Py_c_quot` (Smith's
 /// algorithm), which avoids the intermediate overflow of `br² + bi²`.
-fn complex_divide(a: i64, b: i64) -> Option<i64> {
-    let ((ar, ai), (br, bi)) = complex_operands(a, b)?;
+fn complex_divide_components(ar: f64, ai: f64, br: f64, bi: f64) -> i64 {
     if br == 0.0 && bi == 0.0 {
-        return Some(zero_div("complex division by zero"));
+        return zero_div("division by zero");
     }
-    let result = if br.abs() >= bi.abs() {
+    if br.abs() >= bi.abs() {
         let ratio = bi / br;
         let denom = br + bi * ratio;
         builtins::build_complex((ar + ai * ratio) / denom, (ai - ar * ratio) / denom)
@@ -191,8 +226,13 @@ fn complex_divide(a: i64, b: i64) -> Option<i64> {
         let ratio = br / bi;
         let denom = bi + br * ratio;
         builtins::build_complex((ar * ratio + ai) / denom, (ai * ratio - ar) / denom)
-    };
-    Some(result)
+    }
+}
+
+/// `a / b` for complex operands.
+fn complex_divide(a: i64, b: i64) -> Option<i64> {
+    let ((ar, ai), (br, bi)) = complex_operands(a, b)?;
+    Some(complex_divide_components(ar, ai, br, bi))
 }
 
 /// `a ** b` when either operand is complex. Mirrors CPython: an exponent with
@@ -200,6 +240,15 @@ fn complex_divide(a: i64, b: i64) -> Option<i64> {
 /// squaring path; everything else is `exp(log(a) * b)` in polar form.
 fn complex_pow(a: i64, b: i64) -> Option<i64> {
     let ((base_real, base_imag), (exp_real, exp_imag)) = complex_operands(a, b)?;
+    Some(complex_pow_components(
+        base_real, base_imag, exp_real, exp_imag,
+    ))
+}
+
+/// `a ** b` for complex components. Mirrors CPython: an exponent with no
+/// imaginary part and a moderate integral value takes the exact repeated
+/// squaring path; everything else is `exp(log(a) * b)` in polar form.
+fn complex_pow_components(base_real: f64, base_imag: f64, exp_real: f64, exp_imag: f64) -> i64 {
     if exp_imag == 0.0 && exp_real == exp_real.trunc() && exp_real.abs() <= 100.0 {
         let negative = exp_real < 0.0;
         let mut exponent = exp_real.abs() as u64;
@@ -225,33 +274,27 @@ fn complex_pow(a: i64, b: i64) -> Option<i64> {
         if negative {
             let denominator = result_real * result_real + result_imag * result_imag;
             if denominator == 0.0 {
-                return Some(zero_div("0.0 to a negative or complex power"));
+                return zero_div("zero to a negative or complex power");
             }
-            return Some(builtins::build_complex(
-                result_real / denominator,
-                -result_imag / denominator,
-            ));
+            return builtins::build_complex(result_real / denominator, -result_imag / denominator);
         }
-        return Some(builtins::build_complex(result_real, result_imag));
+        return builtins::build_complex(result_real, result_imag);
     }
     let modulus = base_real.hypot(base_imag);
     if modulus == 0.0 {
         if exp_real == 0.0 && exp_imag == 0.0 {
-            return Some(builtins::build_complex(1.0, 0.0));
+            return builtins::build_complex(1.0, 0.0);
         }
         if exp_real < 0.0 || exp_imag != 0.0 {
-            return Some(zero_div("0.0 to a negative or complex power"));
+            return zero_div("zero to a negative or complex power");
         }
-        return Some(builtins::build_complex(0.0, 0.0));
+        return builtins::build_complex(0.0, 0.0);
     }
     let log_modulus = modulus.ln();
     let angle = base_imag.atan2(base_real);
     let magnitude = (log_modulus * exp_real - angle * exp_imag).exp();
     let phase = log_modulus * exp_imag + angle * exp_real;
-    Some(builtins::build_complex(
-        magnitude * phase.cos(),
-        magnitude * phase.sin(),
-    ))
+    builtins::build_complex(magnitude * phase.cos(), magnitude * phase.sin())
 }
 
 // -------------------------------------------------------------------------
@@ -556,6 +599,62 @@ pub(crate) fn binop(op: u32, a: i64, b: i64) -> i64 {
         if let (Some(left), Some(right)) = (value::plain_str_view(a), value::plain_str_view(b)) {
             return concat_plain_strs(left, right);
         }
+    }
+    // Plain float arithmetic and comparisons dominate numeric loops (including
+    // complex Mandelbrot iteration). Handle non-instance `KIND_FLOAT` pairs
+    // here, after the int path; scalar float subclass instances are
+    // `KIND_INSTANCE` and fall through to their overridden dunders.
+    if matches!(
+        op,
+        OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_EQ | OP_NE | OP_LT | OP_LE | OP_GT | OP_GE
+    ) {
+        if let (Some(x), Some(y)) = (value::as_plain_float(a), value::as_plain_float(b)) {
+            match op {
+                OP_ADD => return value::float_new(x + y),
+                OP_SUB => return value::float_new(x - y),
+                OP_MUL => return value::float_new(x * y),
+                OP_DIV => {
+                    return if y == 0.0 {
+                        zero_div("division by zero")
+                    } else {
+                        value::float_new(x / y)
+                    };
+                }
+                _ => return ordered_result(op, x.partial_cmp(&y)),
+            }
+        }
+    }
+    // Native complex arithmetic usually pairs plain complex/scalar operands.
+    // Resolve it before the format/path/union/set protocol prelude; any
+    // `KIND_INSTANCE` operand (a complex subclass or user class) falls through
+    // so its overridden dunders keep precedence.
+    if matches!(op, OP_ADD | OP_SUB | OP_MUL | OP_DIV | OP_POW) {
+        if let Some(((ar, ai), (br, bi))) = native_complex_operands(a, b) {
+            return match op {
+                OP_ADD => builtins::build_complex(ar + br, ai + bi),
+                OP_SUB => builtins::build_complex(ar - br, ai - bi),
+                OP_MUL => builtins::build_complex(ar * br - ai * bi, ar * bi + ai * br),
+                OP_DIV => complex_divide_components(ar, ai, br, bi),
+                OP_POW => complex_pow_components(ar, ai, br, bi),
+                _ => unreachable!(),
+            };
+        }
+    }
+    // Native complex equality across plain complex/scalar operands; instances
+    // fall through to the protocol so subclass `__eq__` overrides win.
+    if matches!(op, OP_EQ | OP_NE)
+        && value::as_instance(a).is_none()
+        && value::as_instance(b).is_none()
+        && (value::as_complex(a).is_some() || value::as_complex(b).is_some())
+    {
+        let equal = match (
+            builtins::complex_components(a),
+            builtins::complex_components(b),
+        ) {
+            (Some((ar, ai)), Some((br, bi))) => ar == br && ai == bi,
+            _ => false,
+        };
+        return value::bool_value(if op == OP_EQ { equal } else { !equal });
     }
     // `str == str` / `str != str` is the hottest comparison in character-wise
     // loops. Resolving it here skips the format/path/union/set dispatch below;
@@ -1241,6 +1340,17 @@ pub(crate) fn instance_dunder_binop(a: i64, b: i64, op: &str, reflected: &str) -
 }
 
 /// Calls a normal user instance method with already-evaluated arguments.
+fn call_native_class_method(function: i64, args: &[i64]) -> i64 {
+    if value::as_function(function)
+        .is_some_and(|f| matches!(f.body, value::FunctionBody::Native { .. }))
+    {
+        let Some(_recursion) = crate::fiber::enter_python_call() else {
+            return crate::fiber::recursion_error();
+        };
+    }
+    builtins::call(function, args.len(), args.as_ptr())
+}
+
 pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> Option<i64> {
     // Builtin-payload subclasses (`class S(str)`, `class L(list)`, user
     // exception subclasses) carry their class on the object just like a plain
@@ -1269,7 +1379,7 @@ pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> O
                     &[],
                 ))
             } else {
-                Some(builtins::call(function, args.len(), args.as_ptr()))
+                Some(call_native_class_method(function, args))
             }
         }
         // A runtime class assignment (`C.__lt__ = fn`, which is how
@@ -1308,7 +1418,7 @@ pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> O
                         &[],
                     ))
                 } else {
-                    Some(builtins::call(entry, args.len(), args.as_ptr()))
+                    Some(call_native_class_method(entry, args))
                 }
             } else {
                 None
@@ -1479,12 +1589,14 @@ pub(crate) fn sub(a: i64, b: i64) -> i64 {
             return int_result(result);
         }
     }
-    if let Some(result) = instance_dunder_binop(a, b, "__sub__", "__rsub__") {
-        return if result == value::NOT_IMPLEMENTED && !exc::pending() {
-            arithmetic_type_error("-", a, b)
-        } else {
-            result
-        };
+    if value::as_instance(a).is_some() || value::as_instance(b).is_some() {
+        if let Some(result) = instance_dunder_binop(a, b, "__sub__", "__rsub__") {
+            return if result == value::NOT_IMPLEMENTED && !exc::pending() {
+                arithmetic_type_error("-", a, b)
+            } else {
+                result
+            };
+        }
     }
     if let Some(((ar, ai), (br, bi))) = complex_operands(a, b) {
         return builtins::build_complex(ar - br, ai - bi);
@@ -2690,6 +2802,21 @@ fn compare(op: u32, a: i64, b: i64) -> i64 {
     }
     if let Some(result) = instance_comparison_raw(op, a, b) {
         return result;
+    }
+    // Complex equality is value-based across complex, int and float values;
+    // a complex subclass override already had its chance above. Ordering stays
+    // unsupported and falls through to the generic TypeError.
+    if matches!(op, OP_EQ | OP_NE)
+        && (builtins::is_complex_instance(a) || builtins::is_complex_instance(b))
+    {
+        let equal = match (
+            builtins::complex_components(a),
+            builtins::complex_components(b),
+        ) {
+            (Some((ar, ai)), Some((br, bi))) => ar == br && ai == bi,
+            _ => false,
+        };
+        return value::bool_value(if op == OP_EQ { equal } else { !equal });
     }
     // String equality is a hot-loop operation (`levenshtein`-style inner
     // loops, tokenizers). Both operands are already known not to be a

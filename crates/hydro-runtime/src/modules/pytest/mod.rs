@@ -312,7 +312,7 @@ fn raises_exit(args: &[i64]) -> i64 {
             return exc::raise_with_message(RUNTIME_ERROR, "pytest.raises: match must be a str");
         };
         let message = value::exception_data(exc_value)
-            .map(|data| data.msg.clone())
+            .map(exc::exception_message)
             .unwrap_or_default();
         let matched = regex::Regex::new(pattern_text)
             .map(|regex| regex.is_match(&message))
@@ -2109,8 +2109,14 @@ fn classify(name: &str, _value: i64) -> TestResult {
 
 fn pending_text() -> (u32, String) {
     match value::exception_data(exc::pending_value()) {
-        Some(data) if data.msg.is_empty() => (data.tag, data.name.to_string()),
-        Some(data) => (data.tag, format!("{}: {}", data.name, data.msg)),
+        Some(data) => {
+            let message = exc::exception_message(data);
+            if message.is_empty() {
+                (data.tag, data.name.to_string())
+            } else {
+                (data.tag, format!("{}: {}", data.name, message))
+            }
+        }
         None => (0, "exception".to_string()),
     }
 }

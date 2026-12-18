@@ -5495,7 +5495,7 @@ fn subtest_exit(args: &[i64]) -> i64 {
     if tag == Some(SKIPPED) {
         exc::clear();
         let why = value::exception_data(error)
-            .map(|data| data.msg.clone())
+            .map(exc::exception_message)
             .unwrap_or_default();
         result_add_skip(result, instance, &why);
         restore_subtest(instance);
@@ -6259,7 +6259,7 @@ fn report_fixture_exception(result: i64, error: i64, description: String, info: 
     let is_skip = value::exception_data(error).map(|data| data.tag) == Some(SKIPPED);
     if is_skip {
         let why = value::exception_data(error)
-            .map(|data| data.msg.clone())
+            .map(exc::exception_message)
             .unwrap_or_default();
         call_method(result, "addSkip", &[holder, value::str_alloc(why)]);
     } else {
@@ -6667,8 +6667,14 @@ fn error_text(error: i64) -> String {
         return text;
     }
     match value::exception_data(error) {
-        Some(data) if data.msg.is_empty() => data.name.to_string(),
-        Some(data) => format!("{}: {}", data.name, data.msg),
+        Some(data) => {
+            let message = exc::exception_message(data);
+            if message.is_empty() {
+                data.name.to_string()
+            } else {
+                format!("{}: {}", data.name, message)
+            }
+        }
         None => value::repr(error),
     }
 }
@@ -6677,7 +6683,7 @@ fn record_test_error(result: i64, instance: i64, error: i64, expecting: bool) {
     let tag = value::exception_data(error).map(|data| data.tag);
     if tag == Some(SKIPPED) {
         let why = value::exception_data(error)
-            .map(|data| data.msg.clone())
+            .map(exc::exception_message)
             .unwrap_or_default();
         result_add_skip(result, instance, &why);
         return;

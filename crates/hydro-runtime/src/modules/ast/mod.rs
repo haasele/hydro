@@ -1104,7 +1104,10 @@ fn build_registry(generation: u64) -> Registry {
         let fields_tuple = value::tuple_new(names);
         heap::release_roots(name_roots);
         heap::add_thread_root(fields_tuple);
-        let mut class_attributes = vec![("_fields".to_string(), fields_tuple)];
+        let mut class_attributes = vec![
+            ("_fields".to_string(), fields_tuple),
+            ("__match_args__".to_string(), fields_tuple),
+        ];
         if matches!(spec.name, "keyword" | "arg" | "alias" | "comprehension") {
             class_attributes.push(("_attributes".to_string(), position_attributes));
         }
@@ -1134,7 +1137,10 @@ fn build_registry(generation: u64) -> Registry {
             (*name).to_string(),
             base,
             Vec::new(),
-            vec![("_fields".to_string(), empty_fields)],
+            vec![
+                ("_fields".to_string(), empty_fields),
+                ("__match_args__".to_string(), empty_fields),
+            ],
         );
         heap::add_thread_root(class);
         operators.insert(*name, class);
@@ -4433,6 +4439,9 @@ impl ExprParser {
     fn parse_primary(&mut self) -> Result<i64, String> {
         let start = self.span_start();
         let mut value = self.parse_atom()?;
+        // Give the leading atom its own span before postfix operators
+        // (calls, subscripts, attributes) extend the outer node's span.
+        self.apply_span_here(value, start);
         loop {
             self.skip_ws();
             match self.peek() {
