@@ -18,13 +18,14 @@
 //! same list/dict requires a user lock.
 
 use std::alloc::Layout;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use num_bigint::{BigInt, Sign};
@@ -2387,18 +2388,18 @@ impl FileEncoding {
     }
 
     /// BOM bytes this codec writes for a concrete resolved encoding.
-    fn bom_bytes(self, resolved: FileEncoding) -> Vec<u8> {
+    fn bom_bytes(self, resolved: FileEncoding) -> &'static [u8] {
         match self {
             FileEncoding::Utf16 => match resolved {
-                FileEncoding::Utf16Be => vec![0xFE, 0xFF],
-                _ => vec![0xFF, 0xFE],
+                FileEncoding::Utf16Be => &[0xFE, 0xFF],
+                _ => &[0xFF, 0xFE],
             },
             FileEncoding::Utf32 => match resolved {
-                FileEncoding::Utf32Be => vec![0x00, 0x00, 0xFE, 0xFF],
-                _ => vec![0xFF, 0xFE, 0x00, 0x00],
+                FileEncoding::Utf32Be => &[0x00, 0x00, 0xFE, 0xFF],
+                _ => &[0xFF, 0xFE, 0x00, 0x00],
             },
-            FileEncoding::Utf8Sig => vec![0xEF, 0xBB, 0xBF],
-            _ => Vec::new(),
+            FileEncoding::Utf8Sig => &[0xEF, 0xBB, 0xBF],
+            _ => &[],
         }
     }
 
@@ -2658,6 +2659,18 @@ fn push_code(out: &mut String, code: u32) {
     str_push_code(out, code);
 }
 
+fn push_ascii_encoded(out: &mut Vec<u8>, resolved: FileEncoding, text: &str) {
+    for b in text.bytes() {
+        match resolved {
+            FileEncoding::Utf16Le => out.extend_from_slice(&u16::from(b).to_le_bytes()),
+            FileEncoding::Utf16Be => out.extend_from_slice(&u16::from(b).to_be_bytes()),
+            FileEncoding::Utf32Le => out.extend_from_slice(&u32::from(b).to_le_bytes()),
+            FileEncoding::Utf32Be => out.extend_from_slice(&u32::from(b).to_be_bytes()),
+            _ => out.push(b),
+        }
+    }
+}
+
 /// Encodes `text` with the requested error handler.
 pub(crate) fn encode_file_text_errored(
     text: &str,
@@ -2665,39 +2678,41 @@ pub(crate) fn encode_file_text_errored(
     errors: &str,
 ) -> Result<Vec<u8>, FileError> {
     let resolved = encoding.native();
-    let codes: Vec<u32> = str_codes(text).collect();
     let mut out = Vec::with_capacity(text.len());
-    let mut position = 0usize;
-    let encode_ascii_text = |s: &str, resolved: FileEncoding| -> Vec<u8> {
-        let mut bytes = Vec::new();
-        for b in s.bytes() {
-            match resolved {
-                FileEncoding::Utf16Le => bytes.extend_from_slice(&u16::from(b).to_le_bytes()),
-                FileEncoding::Utf16Be => bytes.extend_from_slice(&u16::from(b).to_be_bytes()),
-                FileEncoding::Utf32Le => bytes.extend_from_slice(&u32::from(b).to_le_bytes()),
-                FileEncoding::Utf32Be => bytes.extend_from_slice(&u32::from(b).to_be_bytes()),
-                _ => bytes.push(b),
-            }
-        }
-        bytes
-    };
-    while position < codes.len() {
-        let code = codes[position];
-        let direct: Option<Vec<u8>> = match resolved {
+    for (position, code) in str_codes(text).enumerate() {
+        match resolved {
             FileEncoding::Utf8 | FileEncoding::Utf8Sig => {
-                if is_surrogate_code(code) {
+                if let Some(character) = if is_surrogate_code(code) {
                     None
                 } else {
-                    Some(char::from_u32(code).unwrap().to_string().into_bytes())
+                    char::from_u32(code)
+                } {
+                    let mut buffer = [0u8; 4];
+                    out.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+                    continue;
                 }
             }
-            FileEncoding::Ascii => (code <= 0x7f).then_some(vec![code as u8]),
-            FileEncoding::Latin1 => (code <= 0xff).then_some(vec![code as u8]),
-            FileEncoding::Iso8859_15 => iso8859_15_byte(code).map(|b| vec![b]),
+            FileEncoding::Ascii => {
+                if code <= 0x7f {
+                    out.push(code as u8);
+                    continue;
+                }
+            }
+            FileEncoding::Latin1 => {
+                if code <= 0xff {
+                    out.push(code as u8);
+                    continue;
+                }
+            }
+            FileEncoding::Iso8859_15 => {
+                if let Some(byte) = iso8859_15_byte(code) {
+                    out.push(byte);
+                    continue;
+                }
+            }
             FileEncoding::Utf16Le | FileEncoding::Utf16Be => {
                 if code <= 0x10FFFF && !is_surrogate_code(code) {
                     let little = resolved == FileEncoding::Utf16Le;
-                    let mut bytes = Vec::new();
                     if code < 0x10000 {
                         let unit = code as u16;
                         let pair = if little {
@@ -2705,7 +2720,7 @@ pub(crate) fn encode_file_text_errored(
                         } else {
                             unit.to_be_bytes()
                         };
-                        bytes.extend_from_slice(&pair);
+                        out.extend_from_slice(&pair);
                     } else {
                         let value = code - 0x10000;
                         let high = 0xD800 + (value >> 10) as u16;
@@ -2716,12 +2731,10 @@ pub(crate) fn encode_file_text_errored(
                             } else {
                                 unit.to_be_bytes()
                             };
-                            bytes.extend_from_slice(&pair);
+                            out.extend_from_slice(&pair);
                         }
                     }
-                    Some(bytes)
-                } else {
-                    None
+                    continue;
                 }
             }
             FileEncoding::Utf32Le | FileEncoding::Utf32Be => {
@@ -2731,17 +2744,11 @@ pub(crate) fn encode_file_text_errored(
                     } else {
                         code.to_be_bytes()
                     };
-                    Some(bytes.to_vec())
-                } else {
-                    None
+                    out.extend_from_slice(&bytes);
+                    continue;
                 }
             }
             FileEncoding::Utf16 | FileEncoding::Utf32 => unreachable!(),
-        };
-        if let Some(bytes) = direct {
-            out.extend_from_slice(&bytes);
-            position += 1;
-            continue;
         }
         let action = error_action(errors)?;
         match action {
@@ -2751,19 +2758,19 @@ pub(crate) fn encode_file_text_errored(
                 )))
             }
             ErrorAction::Ignore => {}
-            ErrorAction::Replace => out.extend_from_slice(&encode_ascii_text("?", resolved)),
+            ErrorAction::Replace => push_ascii_encoded(&mut out, resolved, "?"),
             ErrorAction::BackslashReplace => {
-                out.extend_from_slice(&encode_ascii_text(&encode_escaped_code(code), resolved))
+                push_ascii_encoded(&mut out, resolved, &encode_escaped_code(code))
             }
             ErrorAction::NameReplace => {
                 let escape = match crate::modules::unicodedata::char_name(code) {
                     Some(name) => format!("\\N{{{name}}}"),
                     None => encode_escaped_code(code),
                 };
-                out.extend_from_slice(&encode_ascii_text(&escape, resolved));
+                push_ascii_encoded(&mut out, resolved, &escape);
             }
             ErrorAction::XmlCharrefReplace => {
-                out.extend_from_slice(&encode_ascii_text(&format!("&#{code};"), resolved))
+                push_ascii_encoded(&mut out, resolved, &format!("&#{code};"))
             }
             ErrorAction::SurrogateEscape => {
                 if matches!(
@@ -2783,7 +2790,6 @@ pub(crate) fn encode_file_text_errored(
                 }
             }
         }
-        position += 1;
     }
     Ok(out)
 }
@@ -3171,13 +3177,50 @@ impl std::os::unix::io::AsRawFd for InterruptibleReader {
 /// the `std::fs::File` is closed when the object is dropped, and `close()`
 /// drops it explicitly (idempotent).
 enum FileBody {
-    Read(Vec<char>),
+    Read(ReadText),
     ReadBytes(Vec<u8>),
     ReadLazy(LazyReadText),
     Write(std::fs::File),
     ReadWrite(std::fs::File),
     Pipe(std::io::BufReader<InterruptibleReader>),
     Raw(InterruptibleReader),
+}
+
+/// A fully decoded text snapshot. `text` holds the newline-translated content
+/// once; `char_len` and `ascii` avoid rescanning it for every cursor update.
+struct ReadText {
+    text: String,
+    char_len: usize,
+    ascii: bool,
+}
+
+impl ReadText {
+    fn new_mapped(text: String, ascii_hint: Option<bool>) -> ReadText {
+        let ascii = ascii_hint.unwrap_or_else(|| text.is_ascii());
+        let char_len = if ascii {
+            text.len()
+        } else {
+            text.chars().count()
+        };
+        ReadText {
+            text,
+            char_len,
+            ascii,
+        }
+    }
+
+    fn byte_at_char(&self, character: usize) -> usize {
+        if self.ascii {
+            character.min(self.text.len())
+        } else if character >= self.char_len {
+            self.text.len()
+        } else {
+            self.text
+                .char_indices()
+                .nth(character)
+                .map_or(self.text.len(), |(byte, _)| byte)
+        }
+    }
 }
 
 struct LazyReadText {
@@ -3213,6 +3256,21 @@ struct FileInner {
     bom_skip: usize,
     append: bool,
     append_end: usize,
+    /// Byte offset in a [`ReadText`] snapshot corresponding to `cursor`.
+    text_byte: usize,
+    /// Decoded read-ahead for seekable text `ReadWrite` streams.
+    decoded: String,
+    decoded_pos: usize,
+    decoded_eof: bool,
+    decoded_ascii: bool,
+    /// Packed `(byte_end << 3) | mask_bits` newline-mask events for `decoded`.
+    decoded_events: Vec<u64>,
+    decoded_event_idx: usize,
+    /// Whether text read-ahead has moved the descriptor past `cursor`.
+    text_read_dirty: bool,
+    /// Cached write-buffer threshold for the plain ASCII text fast path, or 0
+    /// when the stream does not satisfy its invariants.
+    write_fast_cap: usize,
 }
 
 impl FileInner {
@@ -3240,8 +3298,48 @@ impl FileInner {
             bom_skip: 0,
             append: false,
             append_end: cursor,
+            text_byte: 0,
+            decoded: String::new(),
+            decoded_pos: 0,
+            decoded_eof: false,
+            decoded_ascii: true,
+            decoded_events: Vec::new(),
+            decoded_event_idx: 0,
+            text_read_dirty: false,
+            write_fast_cap: 0,
         }
     }
+}
+
+/// Threshold for the single-lock plain ASCII text write path, or 0 when the
+/// stream needs the full newline/encoding/read-state machinery.
+fn write_fast_cap(
+    binary: bool,
+    writable: bool,
+    encoding: FileEncoding,
+    newline: NewlineMode,
+    inner: &FileInner,
+) -> usize {
+    if binary
+        || !writable
+        || !inner.seekable
+        || inner.append
+        || !matches!(
+            newline,
+            NewlineMode::Universal | NewlineMode::Untranslated | NewlineMode::Lf
+        )
+        || encoding.writes_bom()
+        || !matches!(inner.resolved, FileEncoding::Utf8 | FileEncoding::Ascii)
+        || !matches!(inner.body.as_ref(), Some(FileBody::Write(_)))
+        || inner.text_read_dirty
+        || !inner.read_buf.is_empty()
+        || !inner.decoded.is_empty()
+        || inner.decoded_eof
+        || inner.buffer_mode == BufferMode::LineBuffered
+    {
+        return 0;
+    }
+    buffer_capacity(inner.buffer_mode).unwrap_or(0)
 }
 
 /// How `file.name` should present a file's origin: bytes paths stay bytes,
@@ -3264,6 +3362,8 @@ pub(crate) struct FileState {
     errors: String,
     class: AtomicU8,
     newline_mask: AtomicU8,
+    encoding_display: Mutex<Option<String>>,
+    plus: bool,
 }
 
 /// Universal-newline translation (`newline=None`) plus the kinds seen.
@@ -3290,35 +3390,56 @@ fn translate_universal_newlines(text: &str) -> (String, u8) {
     (out, mask)
 }
 
+fn untranslated_newline_mask(text: &str) -> u8 {
+    let mut mask = 0u8;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+                mask |= 4;
+            } else {
+                mask |= 2;
+            }
+        } else if ch == '\n' {
+            mask |= 1;
+        }
+    }
+    mask
+}
+
 fn translate_read_newlines(text: &str, mode: NewlineMode) -> (String, u8) {
     match mode {
         NewlineMode::Universal => translate_universal_newlines(text),
-        NewlineMode::Untranslated => {
-            let mut mask = 0u8;
-            let mut chars = text.chars().peekable();
-            while let Some(ch) = chars.next() {
-                if ch == '\r' {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                        mask |= 4;
-                    } else {
-                        mask |= 2;
-                    }
-                } else if ch == '\n' {
-                    mask |= 1;
-                }
-            }
-            (text.to_string(), mask)
-        }
+        NewlineMode::Untranslated => (text.to_string(), untranslated_newline_mask(text)),
         _ => (text.to_string(), 0),
     }
 }
 
-fn translate_write_newlines(text: &str, mode: NewlineMode) -> String {
+/// Owned newline translation that preserves the mask when no CRLF folding
+/// rewrite is needed.
+fn translate_read_newlines_owned(text: String, mode: NewlineMode) -> (String, u8) {
     match mode {
-        NewlineMode::Cr => text.replace('\n', "\r"),
-        NewlineMode::CrLf => text.replace('\n', "\r\n"),
-        _ => text.to_string(),
+        NewlineMode::Universal => {
+            if !text.contains('\r') {
+                let mask = if text.contains('\n') { 1 } else { 0 };
+                return (text, mask);
+            }
+            translate_universal_newlines(&text)
+        }
+        NewlineMode::Untranslated => {
+            let mask = untranslated_newline_mask(&text);
+            (text, mask)
+        }
+        _ => (text, 0),
+    }
+}
+
+fn translate_write_newlines<'a>(text: &'a str, mode: NewlineMode) -> Cow<'a, str> {
+    match mode {
+        NewlineMode::Cr if text.contains('\n') => Cow::Owned(text.replace('\n', "\r")),
+        NewlineMode::CrLf if text.contains('\n') => Cow::Owned(text.replace('\n', "\r\n")),
+        _ => Cow::Borrowed(text),
     }
 }
 
@@ -3384,14 +3505,21 @@ fn decode_text_pipeline(
     max_chars: Option<usize>,
     eof: bool,
     base: usize,
+    mut event_log: Option<&mut Vec<u64>>,
 ) -> Result<DOut, FileError> {
+    macro_rules! record_event {
+        ($pos:expr, $bits:expr) => {
+            if let Some(log) = event_log.as_mut() {
+                (**log).push((($pos as u64) << 3) | ($bits as u64));
+            }
+        };
+    }
     let mut out = String::new();
     let mut out_count = 0usize;
     let mut committed = 0usize;
     let mut pos = 0usize;
     let mut mask = 0u8;
     let mut peeked: Option<DecodeToken> = None;
-    let mut prev_cr_untranslated = false;
     let mut crlf_prev_cr = false;
     loop {
         if max_chars.is_some_and(|m| out_count >= m) {
@@ -3434,7 +3562,6 @@ fn decode_text_pipeline(
                 out_count += replacement.chars().count();
                 committed = end;
                 pos = end;
-                prev_cr_untranslated = false;
                 crlf_prev_cr = false;
                 continue;
             }
@@ -3461,6 +3588,7 @@ fn decode_text_pipeline(
                                     push_code(&mut out, 0x0A);
                                     out_count += 1;
                                     mask |= 4;
+                                    record_event!(out.len(), 4);
                                     committed = *e2;
                                     pos = *e2;
                                     if line {
@@ -3471,13 +3599,14 @@ fn decode_text_pipeline(
                                             status: DStatus::Done,
                                         });
                                     }
-                                    prev_cr_untranslated = false;
+                                    crlf_prev_cr = false;
                                     continue;
                                 }
                                 _ => {
                                     push_code(&mut out, 0x0A);
                                     out_count += 1;
                                     mask |= 2;
+                                    record_event!(out.len(), 2);
                                     committed = end;
                                     pos = end;
                                     if matches!(
@@ -3494,7 +3623,7 @@ fn decode_text_pipeline(
                                             status: DStatus::Done,
                                         });
                                     }
-                                    prev_cr_untranslated = false;
+                                    crlf_prev_cr = false;
                                     continue;
                                 }
                             }
@@ -3503,6 +3632,7 @@ fn decode_text_pipeline(
                             if code == 0x0A {
                                 push_code(&mut out, 0x0A);
                                 mask |= 1;
+                                record_event!(out.len(), 1);
                                 committed = end;
                                 return Ok(DOut {
                                     text: out,
@@ -3529,6 +3659,7 @@ fn decode_text_pipeline(
                         out_count += 1;
                         if code == 0x0A {
                             mask |= 1;
+                            record_event!(out.len(), 1);
                         }
                         committed = end;
                         pos = end;
@@ -3543,37 +3674,42 @@ fn decode_text_pipeline(
                     }
                     NewlineMode::Untranslated => {
                         if code == 0x0D {
-                            if line {
-                                if max_chars.is_some_and(|m| out_count + 1 >= m) {
-                                    push_code(&mut out, 0x0D);
-                                    mask |= 2;
-                                    committed = end;
+                            if max_chars.is_some_and(|m| out_count + 1 >= m) {
+                                push_code(&mut out, 0x0D);
+                                mask |= 2;
+                                record_event!(out.len(), 2);
+                                committed = end;
+                                return Ok(DOut {
+                                    text: out,
+                                    consumed: committed,
+                                    mask,
+                                    status: DStatus::Done,
+                                });
+                            }
+                            let next = decode_next(bytes, end, encoding, eof);
+                            match &next {
+                                DecodeToken::End | DecodeToken::Incomplete if !eof => {
                                     return Ok(DOut {
                                         text: out,
                                         consumed: committed,
                                         mask,
-                                        status: DStatus::Done,
+                                        status: DStatus::NeedMore,
                                     });
                                 }
-                                let next = decode_next(bytes, end, encoding, eof);
-                                match &next {
-                                    DecodeToken::End | DecodeToken::Incomplete if !eof => {
-                                        return Ok(DOut {
-                                            text: out,
-                                            consumed: committed,
-                                            mask,
-                                            status: DStatus::NeedMore,
-                                        });
-                                    }
-                                    DecodeToken::Char {
-                                        code: 0x0A,
-                                        end: e2,
-                                        ..
-                                    } => {
-                                        push_code(&mut out, 0x0D);
-                                        push_code(&mut out, 0x0A);
-                                        mask |= 4;
-                                        committed = *e2;
+                                DecodeToken::Char {
+                                    code: 0x0A,
+                                    end: e2,
+                                    ..
+                                } => {
+                                    push_code(&mut out, 0x0D);
+                                    push_code(&mut out, 0x0A);
+                                    out_count += 2;
+                                    mask |= 4;
+                                    record_event!(out.len(), 4);
+                                    committed = *e2;
+                                    pos = *e2;
+                                    crlf_prev_cr = false;
+                                    if line {
                                         return Ok(DOut {
                                             text: out,
                                             consumed: committed,
@@ -3581,10 +3717,7 @@ fn decode_text_pipeline(
                                             status: DStatus::Done,
                                         });
                                     }
-                                    _ => {
-                                        push_code(&mut out, 0x0D);
-                                        mask |= 2;
-                                        committed = end;
+                                    if max_chars.is_some_and(|m| out_count >= m) {
                                         return Ok(DOut {
                                             text: out,
                                             consumed: committed,
@@ -3592,35 +3725,50 @@ fn decode_text_pipeline(
                                             status: DStatus::Done,
                                         });
                                     }
+                                    continue;
+                                }
+                                _ => {
+                                    push_code(&mut out, 0x0D);
+                                    out_count += 1;
+                                    mask |= 2;
+                                    record_event!(out.len(), 2);
+                                    committed = end;
+                                    pos = end;
+                                    crlf_prev_cr = false;
+                                    if matches!(
+                                        &next,
+                                        DecodeToken::Char { .. } | DecodeToken::Error { .. }
+                                    ) {
+                                        peeked = Some(next);
+                                    }
+                                    if line {
+                                        return Ok(DOut {
+                                            text: out,
+                                            consumed: committed,
+                                            mask,
+                                            status: DStatus::Done,
+                                        });
+                                    }
+                                    if max_chars.is_some_and(|m| out_count >= m) {
+                                        return Ok(DOut {
+                                            text: out,
+                                            consumed: committed,
+                                            mask,
+                                            status: DStatus::Done,
+                                        });
+                                    }
+                                    continue;
                                 }
                             }
-                            push_code(&mut out, 0x0D);
-                            out_count += 1;
-                            committed = end;
-                            pos = end;
-                            prev_cr_untranslated = true;
-                            if max_chars.is_some_and(|m| out_count >= m) {
-                                return Ok(DOut {
-                                    text: out,
-                                    consumed: committed,
-                                    mask,
-                                    status: DStatus::Done,
-                                });
-                            }
-                            continue;
                         }
                         if code == 0x0A {
                             push_code(&mut out, 0x0A);
                             out_count += 1;
-                            if prev_cr_untranslated {
-                                mask &= !2;
-                                mask |= 4;
-                            } else {
-                                mask |= 1;
-                            }
-                            prev_cr_untranslated = false;
+                            mask |= 1;
+                            record_event!(out.len(), 1);
                             committed = end;
                             pos = end;
+                            crlf_prev_cr = false;
                             if line {
                                 return Ok(DOut {
                                     text: out,
@@ -3639,7 +3787,7 @@ fn decode_text_pipeline(
                             }
                             continue;
                         }
-                        prev_cr_untranslated = false;
+                        crlf_prev_cr = false;
                         push_code(&mut out, code);
                         out_count += 1;
                         committed = end;
@@ -3684,6 +3832,27 @@ fn decode_text_pipeline(
                     NewlineMode::CrLf => {
                         let is_cr = code == 0x0D;
                         let is_lf = code == 0x0A;
+                        if is_cr && !eof && !max_chars.is_some_and(|m| out_count + 1 >= m) {
+                            let next = decode_next(bytes, end, encoding, eof);
+                            match &next {
+                                DecodeToken::End | DecodeToken::Incomplete => {
+                                    return Ok(DOut {
+                                        text: out,
+                                        consumed: committed,
+                                        mask,
+                                        status: DStatus::NeedMore,
+                                    });
+                                }
+                                _ => {
+                                    if matches!(
+                                        &next,
+                                        DecodeToken::Char { .. } | DecodeToken::Error { .. }
+                                    ) {
+                                        peeked = Some(next);
+                                    }
+                                }
+                            }
+                        }
                         push_code(&mut out, code);
                         out_count += 1;
                         committed = end;
@@ -3705,53 +3874,78 @@ fn decode_text_pipeline(
     }
 }
 
-fn find_line_end(chars: &[char], newline: NewlineMode) -> usize {
+/// Length of the LF-terminated line at the head of `bytes` (including the
+/// newline), or `bytes.len()` when none is present.
+///
+/// Word-at-a-time zero-byte scan for the common LF/universal snapshot path;
+/// returns the same value as `find_line_end_bytes(bytes, Lf).0`.
+#[inline(always)]
+fn find_lf_end(bytes: &[u8]) -> usize {
+    const LF_WORD: u64 = u64::from_le_bytes([b'\n'; 8]);
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    let mut index = 0usize;
+    while index + 8 <= len {
+        // SAFETY: `index + 8 <= len`, and `read_unaligned` accepts any
+        // alignment.
+        let word = u64::from_le(unsafe { (ptr.add(index) as *const u64).read_unaligned() });
+        let x = word ^ LF_WORD;
+        let mask = x.wrapping_sub(ONES) & !x & HIGHS;
+        if mask != 0 {
+            return index + ((mask.trailing_zeros() >> 3) as usize) + 1;
+        }
+        index += 8;
+    }
+    while index < len {
+        // SAFETY: `index < len`.
+        if unsafe { *bytes.get_unchecked(index) } == b'\n' {
+            return index + 1;
+        }
+        index += 1;
+    }
+    len
+}
+
+fn find_line_end_bytes(bytes: &[u8], newline: NewlineMode) -> (usize, bool) {
     match newline {
-        NewlineMode::Universal => chars
-            .iter()
-            .position(|&c| c == '\n')
-            .map_or(chars.len(), |i| i + 1),
-        NewlineMode::Lf => chars
-            .iter()
-            .position(|&c| c == '\n')
-            .map_or(chars.len(), |i| i + 1),
-        NewlineMode::Cr => chars
-            .iter()
-            .position(|&c| c == '\r')
-            .map_or(chars.len(), |i| i + 1),
+        NewlineMode::Universal | NewlineMode::Lf => match bytes.iter().position(|&b| b == b'\n') {
+            Some(index) => (index + 1, true),
+            None => (bytes.len(), false),
+        },
+        NewlineMode::Cr => match bytes.iter().position(|&b| b == b'\r') {
+            Some(index) => (index + 1, true),
+            None => (bytes.len(), false),
+        },
         NewlineMode::Untranslated => {
-            let mut i = 0;
-            while i < chars.len() {
-                if chars[i] == '\n' {
-                    return i + 1;
+            for (index, &byte) in bytes.iter().enumerate() {
+                if byte == b'\n' {
+                    return (index + 1, true);
                 }
-                if chars[i] == '\r' {
-                    if i + 1 < chars.len() && chars[i + 1] == '\n' {
-                        return i + 2;
+                if byte == b'\r' {
+                    if index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
+                        return (index + 2, true);
                     }
-                    return i + 1;
+                    return (index + 1, true);
                 }
-                i += 1;
             }
-            chars.len()
+            (bytes.len(), false)
         }
         NewlineMode::CrLf => {
-            let mut i = 0;
-            while i < chars.len() {
-                if chars[i] == '\n' && i > 0 && chars[i - 1] == '\r' {
-                    return i + 1;
+            for index in 0..bytes.len() {
+                if bytes[index] == b'\n' && index > 0 && bytes[index - 1] == b'\r' {
+                    return (index + 1, true);
                 }
-                i += 1;
             }
-            chars.len()
+            (bytes.len(), false)
         }
     }
 }
-
 impl FileState {
     #[allow(clippy::too_many_arguments)]
     fn make(
-        inner: FileInner,
+        mut inner: FileInner,
         path: String,
         mode: char,
         binary: bool,
@@ -3760,6 +3954,8 @@ impl FileState {
         writable: bool,
         class: FileClass,
     ) -> FileState {
+        inner.write_fast_cap = write_fast_cap(binary, writable, encoding, config.newline, &inner);
+        let plus = writable && matches!(inner.body.as_ref(), Some(FileBody::ReadWrite(_)));
         FileState {
             inner: live_inner(inner),
             path,
@@ -3772,6 +3968,8 @@ impl FileState {
             newline_mask: AtomicU8::new(0),
             path_display: Mutex::new(None),
             writable,
+            encoding_display: Mutex::new(None),
+            plus,
         }
     }
 
@@ -3780,10 +3978,11 @@ impl FileState {
     }
 
     fn new_read_with_encoding(path: String, content: String, encoding: FileEncoding) -> FileState {
-        let (content, newline_mask) = translate_universal_newlines(&content);
+        let (content, newline_mask) =
+            translate_read_newlines_owned(content, NewlineMode::Universal);
         let config = FileConfig::unbuffered();
         let mut inner = FileInner::new(
-            Some(FileBody::Read(content.chars().collect())),
+            Some(FileBody::Read(ReadText::new_mapped(content, None))),
             0,
             encoding,
             0,
@@ -4146,6 +4345,25 @@ impl FileState {
         self.binary
     }
 
+    /// Whether this stream was opened with `+` (both reading and writing).
+    pub(crate) fn plus_mode(&self) -> bool {
+        self.plus
+    }
+
+    pub(crate) fn encoding_display(&self) -> Option<String> {
+        self.encoding_display
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_encoding_display(&self, display: Option<String>) {
+        *self
+            .encoding_display
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = display;
+    }
+
     pub(crate) fn newlines_report(&self) -> i64 {
         let cursor = self.lock().cursor;
         if cursor == 0 {
@@ -4265,6 +4483,8 @@ impl FileState {
         inner.write_buf.clear();
         inner.read_buf.clear();
         inner.read_pos = 0;
+        reset_decoded(&mut inner);
+        inner.text_read_dirty = false;
         inner.body = None;
         inner.descriptor = None;
     }
@@ -4421,63 +4641,51 @@ impl FileState {
         let mut inner = self.lock();
         let binary = self.binary;
         let newline = self.newline;
-        let errors = self.errors.clone();
         let resolved = inner.resolved;
-        let FileInner { body, cursor, .. } = &mut *inner;
-        match body.as_mut() {
-            None => return Err(FileError::Closed),
-            Some(FileBody::Pipe(reader)) => {
-                let bytes = pipe_read(reader, limit, false)?;
-                return pipe_text(&bytes, resolved);
+        if inner.body.is_none() {
+            return Err(FileError::Closed);
+        }
+        if matches!(inner.body.as_ref(), Some(FileBody::Read(_))) {
+            let FileInner {
+                body,
+                cursor,
+                text_byte,
+                ..
+            } = &mut *inner;
+            let Some(FileBody::Read(body)) = body.as_mut() else {
+                unreachable!()
+            };
+            let start = *cursor;
+            if start >= body.char_len {
+                return Ok(String::new());
             }
-            Some(FileBody::Raw(reader)) => {
-                let bytes = raw_read(reader, limit)?;
-                return pipe_text(&bytes, resolved);
+            let max = limit_to_usize(limit);
+            let end_char = match max {
+                Some(limit) => start.saturating_add(limit).min(body.char_len),
+                None => body.char_len,
+            };
+            let start_byte = *text_byte;
+            if body.ascii {
+                let end_byte = end_char;
+                let text = body.text[start_byte..end_byte].to_string();
+                *cursor = end_char;
+                *text_byte = end_byte;
+                return Ok(text);
             }
-            Some(FileBody::ReadWrite(_)) => {
-                if binary {
-                    return Err(FileError::Value(
-                        "cannot read binary file as text".to_string(),
-                    ));
-                }
-            }
-            Some(FileBody::ReadBytes(_)) => {
+            let (end_byte, taken) = scan_chars_to(&body.text, start_byte, Some(end_char - start));
+            let text = body.text[start_byte..end_byte].to_string();
+            *cursor = start.saturating_add(taken);
+            *text_byte = end_byte;
+            return Ok(text);
+        }
+        if matches!(inner.body.as_ref(), Some(FileBody::ReadWrite(_))) {
+            if binary {
                 return Err(FileError::Value(
                     "cannot read binary file as text".to_string(),
                 ));
             }
-            Some(FileBody::ReadLazy(lazy)) => {
-                let max = limit_to_usize(limit);
-                if max == Some(0) {
-                    return Ok(String::new());
-                }
-                let start = *cursor;
-                let raw = lazy.bytes.clone();
-                let skip = lazy.bom.min(raw.len());
-                let encoding = lazy.encoding;
-                let lazy_newline = lazy.newline;
-                let lazy_errors = lazy.errors.clone();
-                let (text, consumed, mask, _) = decode_from_char_cursor(
-                    &raw[skip..],
-                    encoding,
-                    &lazy_errors,
-                    lazy_newline,
-                    start,
-                    max,
-                    false,
-                    &errors,
-                )?;
-                let _ = consumed;
-                *cursor = start.saturating_add(text.chars().count());
-                self.apply_mask(mask);
-                return Ok(text);
-            }
-            Some(_) => {}
-        }
-        let is_read_write = matches!(inner.body.as_ref(), Some(FileBody::ReadWrite(_)));
-        if is_read_write {
+            let max = limit_to_usize(limit);
             if !inner.seekable {
-                let max = limit_to_usize(limit);
                 if max == Some(0) {
                     return Ok(String::new());
                 }
@@ -4487,7 +4695,7 @@ impl FileState {
                     };
                     raw_read(file, limit)?
                 };
-                let text = decode_file_text_errored(&bytes, inner.resolved, &errors)?;
+                let text = decode_file_text_errored(&bytes, resolved, &self.errors)?;
                 let (text, mask) = translate_read_newlines(&text, newline);
                 let taken: String = match max {
                     Some(max) => text.chars().take(max).collect(),
@@ -4500,41 +4708,63 @@ impl FileState {
             if !inner.write_buf.is_empty() {
                 flush_write_buffer(&mut inner)?;
             }
+            if max == Some(0) {
+                return Ok(String::new());
+            }
+            inner.text_read_dirty = true;
+            let (text, mask) = read_decoded_text(&mut inner, resolved, newline, &self.errors, max)?;
+            self.apply_mask(mask);
+            return Ok(text);
+        }
+        if matches!(inner.body.as_ref(), Some(FileBody::ReadBytes(_))) {
+            return Err(FileError::Value(
+                "cannot read binary file as text".to_string(),
+            ));
+        }
+        if matches!(inner.body.as_ref(), Some(FileBody::ReadLazy(_))) {
             let max = limit_to_usize(limit);
             if max == Some(0) {
                 return Ok(String::new());
             }
-            let (text, mask) =
-                read_write_text_buffered(&mut inner, resolved, newline, &errors, max, false)?;
+            let start = inner.cursor;
+            let (text, mask) = {
+                let Some(FileBody::ReadLazy(lazy)) = inner.body.as_ref() else {
+                    unreachable!()
+                };
+                let skip = lazy.bom.min(lazy.bytes.len());
+                let (text, _consumed, mask, _) = decode_from_char_cursor(
+                    &lazy.bytes[skip..],
+                    lazy.encoding,
+                    &lazy.errors,
+                    lazy.newline,
+                    start,
+                    max,
+                    false,
+                    "",
+                )?;
+                (text, mask)
+            };
+            inner.cursor = start.saturating_add(text.chars().count());
             self.apply_mask(mask);
             return Ok(text);
         }
-        let FileInner { body, cursor, .. } = &mut *inner;
-        let chars = match body.as_mut() {
-            Some(FileBody::Read(chars)) => chars,
-            Some(FileBody::ReadBytes(_)) => {
-                return Err(FileError::Value(
-                    "cannot read binary file as text".to_string(),
-                ))
-            }
-            Some(FileBody::Write(_)) => {
-                return Err(FileError::Os("file not open for reading".to_string()))
-            }
-            _ => return Err(FileError::Closed),
-        };
-        let start = *cursor;
-        if start >= chars.len() {
-            return Ok(String::new());
+        if matches!(inner.body.as_ref(), Some(FileBody::Write(_))) {
+            return Err(FileError::Os("file not open for reading".to_string()));
         }
-        let end = match limit {
-            Some(n) if n >= 0 => start
-                .saturating_add(usize::try_from(n).unwrap_or(usize::MAX))
-                .min(chars.len()),
-            _ => chars.len(),
-        };
-        let text: String = chars[start..end].iter().copied().collect();
-        *cursor = end;
-        Ok(text)
+        // The remaining ReadWrite/Pipe/Raw bodies are handled above; this is
+        // only reachable if the body is closed between checks (impossible
+        // under the lock).
+        match inner.body.as_mut() {
+            Some(FileBody::Pipe(reader)) => {
+                let bytes = pipe_read(reader, limit, false)?;
+                pipe_text(&bytes, resolved)
+            }
+            Some(FileBody::Raw(reader)) => {
+                let bytes = raw_read(reader, limit)?;
+                pipe_text(&bytes, resolved)
+            }
+            _ => Err(FileError::Closed),
+        }
     }
 
     pub(crate) fn read_bytes(&self, limit: Option<i64>) -> Result<Vec<u8>, FileError> {
@@ -4712,75 +4942,143 @@ impl FileState {
 
     pub(crate) fn readline(&self, limit: Option<i64>) -> Result<Option<String>, FileError> {
         let mut inner = self.lock();
+        self.readline_locked(&mut inner, limit)
+    }
+
+    /// Reads one line like [`Self::readline`], returning a tagged Hydro string
+    /// (or bytes for a binary stream) directly.
+    ///
+    /// Snapshot text files copy the line straight into a fresh string object
+    /// with its already-known metadata, avoiding an intermediate `String`.
+    pub(crate) fn readline_value(&self, limit: Option<i64>) -> Result<Option<i64>, FileError> {
+        let mut inner = self.lock();
+        if self.binary {
+            return match self.readline_bytes_locked(&mut inner, limit)? {
+                Some(bytes) => Ok(Some(bytes_new(bytes))),
+                None => Ok(None),
+            };
+        }
+        let newline = self.newline;
+        if matches!(inner.body.as_ref(), Some(FileBody::Read(_))) {
+            let FileInner {
+                body,
+                cursor,
+                text_byte,
+                ..
+            } = &mut *inner;
+            let Some(FileBody::Read(body)) = body.as_mut() else {
+                unreachable!()
+            };
+            let start = *cursor;
+            if start >= body.char_len {
+                return Ok(None);
+            }
+            let max = limit_to_usize(limit);
+            if max == Some(0) {
+                return Ok(Some(str_alloc_slice_meta("", true, 0)));
+            }
+            let start_byte = *text_byte;
+            let bytes = body.text.as_bytes();
+            let rest = &bytes[start_byte..];
+            let line_rel = match newline {
+                NewlineMode::Universal | NewlineMode::Lf => find_lf_end(rest),
+                _ => find_line_end_bytes(rest, newline).0,
+            };
+            if body.ascii {
+                let mut end_byte = start_byte + line_rel;
+                let mut chars = line_rel;
+                if let Some(max) = max {
+                    if max < chars {
+                        chars = max;
+                        end_byte = start_byte + chars;
+                    }
+                }
+                let value = str_alloc_ascii_bytes(&bytes[start_byte..end_byte]);
+                *cursor = start.saturating_add(chars);
+                *text_byte = end_byte;
+                return Ok(Some(value));
+            }
+            let line_chars = count_chars_bytes(&bytes[start_byte..start_byte + line_rel]);
+            let (end_byte, chars) = match max {
+                Some(max) if max < line_chars => scan_chars_to(&body.text, start_byte, Some(max)),
+                _ => (start_byte + line_rel, line_chars),
+            };
+            let value = str_alloc_slice_meta(&body.text[start_byte..end_byte], false, chars);
+            *cursor = start.saturating_add(chars);
+            *text_byte = end_byte;
+            return Ok(Some(value));
+        }
+        match self.readline_locked(&mut inner, limit)? {
+            Some(line) => Ok(Some(str_alloc(line))),
+            None => Ok(None),
+        }
+    }
+
+    fn readline_locked(
+        &self,
+        inner: &mut FileInner,
+        limit: Option<i64>,
+    ) -> Result<Option<String>, FileError> {
         let binary = self.binary;
         let newline = self.newline;
-        let errors = self.errors.clone();
         let resolved = inner.resolved;
-        let FileInner { body, cursor, .. } = &mut *inner;
-        match body.as_mut() {
-            None => return Err(FileError::Closed),
-            Some(FileBody::Pipe(reader)) => {
-                let bytes = pipe_read(reader, limit, true)?;
-                if bytes.is_empty() {
-                    return Ok(None);
-                }
-                return Ok(Some(pipe_text(&bytes, resolved)?));
+        if inner.body.is_none() {
+            return Err(FileError::Closed);
+        }
+        if matches!(inner.body.as_ref(), Some(FileBody::Read(_))) {
+            let FileInner {
+                body,
+                cursor,
+                text_byte,
+                ..
+            } = &mut *inner;
+            let Some(FileBody::Read(body)) = body.as_mut() else {
+                unreachable!()
+            };
+            let start = *cursor;
+            if start >= body.char_len {
+                return Ok(None);
             }
-            Some(FileBody::Raw(reader)) => {
-                let bytes = raw_read_line(reader, limit)?;
-                if bytes.is_empty() {
-                    return Ok(None);
-                }
-                return Ok(Some(pipe_text(&bytes, resolved)?));
+            let max = limit_to_usize(limit);
+            if max == Some(0) {
+                return Ok(Some(String::new()));
             }
-            Some(FileBody::ReadWrite(_)) => {
-                if binary {
-                    return Err(FileError::Value(
-                        "cannot read binary file as text".to_string(),
-                    ));
+            let start_byte = *text_byte;
+            let bytes = body.text.as_bytes();
+            let (line_rel, _) = find_line_end_bytes(&bytes[start_byte..], newline);
+            if body.ascii {
+                let mut end_byte = start_byte + line_rel;
+                let mut chars = line_rel;
+                if let Some(max) = max {
+                    if max < chars {
+                        chars = max;
+                        end_byte = start_byte + chars;
+                    }
                 }
-            }
-            Some(FileBody::ReadBytes(_)) => {
-                return Err(FileError::Value(
-                    "cannot read binary file as text".to_string(),
-                ))
-            }
-            Some(FileBody::ReadLazy(lazy)) => {
-                let max = limit_to_usize(limit);
-                if max == Some(0) {
-                    return Ok(Some(String::new()));
-                }
-                let start = *cursor;
-                let raw = lazy.bytes.clone();
-                let skip = lazy.bom.min(raw.len());
-                let encoding = lazy.encoding;
-                let lazy_newline = lazy.newline;
-                let lazy_errors = lazy.errors.clone();
-                let (text, _consumed, mask, at_end) = decode_from_char_cursor(
-                    &raw[skip..],
-                    encoding,
-                    &lazy_errors,
-                    lazy_newline,
-                    start,
-                    max,
-                    true,
-                    &errors,
-                )?;
-                let _ = at_end;
-                if text.is_empty() && max != Some(0) {
-                    return Ok(None);
-                }
-                *cursor = start.saturating_add(text.chars().count());
-                self.apply_mask(mask);
+                let text = body.text[start_byte..end_byte].to_string();
+                *cursor = start.saturating_add(chars);
+                *text_byte = end_byte;
                 return Ok(Some(text));
             }
-            Some(_) => {}
+            let line_chars = count_chars_bytes(&bytes[start_byte..start_byte + line_rel]);
+            let (end_byte, chars) = match max {
+                Some(max) if max < line_chars => scan_chars_to(&body.text, start_byte, Some(max)),
+                _ => (start_byte + line_rel, line_chars),
+            };
+            let text = body.text[start_byte..end_byte].to_string();
+            *cursor = start.saturating_add(chars);
+            *text_byte = end_byte;
+            return Ok(Some(text));
         }
-        let is_read_write = matches!(inner.body.as_ref(), Some(FileBody::ReadWrite(_)));
-        if is_read_write {
+        if matches!(inner.body.as_ref(), Some(FileBody::ReadWrite(_))) {
+            if binary {
+                return Err(FileError::Value(
+                    "cannot read binary file as text".to_string(),
+                ));
+            }
             let max = limit_to_usize(limit);
             if inner.seekable && !inner.write_buf.is_empty() {
-                flush_write_buffer(&mut inner)?;
+                flush_write_buffer(inner)?;
             }
             if max == Some(0) {
                 return Ok(Some(String::new()));
@@ -4795,7 +5093,7 @@ impl FileState {
                 if bytes.is_empty() {
                     return Ok(None);
                 }
-                let text = decode_file_text_errored(&bytes, inner.resolved, &errors)?;
+                let text = decode_file_text_errored(&bytes, resolved, &self.errors)?;
                 let (text, mask) = translate_read_newlines(&text, newline);
                 let taken: String = match max {
                     Some(max) => text.chars().take(max).collect(),
@@ -4805,48 +5103,78 @@ impl FileState {
                 self.apply_mask(mask);
                 return Ok(Some(taken));
             }
-            let (text, mask) =
-                read_write_text_buffered(&mut inner, resolved, newline, &errors, max, true)?;
+            inner.text_read_dirty = true;
+            let (line, mask) = read_decoded_line(inner, resolved, newline, &self.errors, max)?;
             self.apply_mask(mask);
+            return Ok(line);
+        }
+        if matches!(inner.body.as_ref(), Some(FileBody::ReadBytes(_))) {
+            return Err(FileError::Value(
+                "cannot read binary file as text".to_string(),
+            ));
+        }
+        if matches!(inner.body.as_ref(), Some(FileBody::ReadLazy(_))) {
+            let max = limit_to_usize(limit);
+            if max == Some(0) {
+                return Ok(Some(String::new()));
+            }
+            let start = inner.cursor;
+            let (text, mask) = {
+                let Some(FileBody::ReadLazy(lazy)) = inner.body.as_ref() else {
+                    unreachable!()
+                };
+                let skip = lazy.bom.min(lazy.bytes.len());
+                let (text, _consumed, mask, _) = decode_from_char_cursor(
+                    &lazy.bytes[skip..],
+                    lazy.encoding,
+                    &lazy.errors,
+                    lazy.newline,
+                    start,
+                    max,
+                    true,
+                    "",
+                )?;
+                (text, mask)
+            };
             if text.is_empty() && max != Some(0) {
                 return Ok(None);
             }
+            inner.cursor = start.saturating_add(text.chars().count());
+            self.apply_mask(mask);
             return Ok(Some(text));
         }
-        let FileInner { body, cursor, .. } = &mut *inner;
-        let chars = match body.as_mut() {
-            Some(FileBody::Read(chars)) => chars,
-            Some(FileBody::ReadBytes(_)) => {
-                return Err(FileError::Value(
-                    "cannot read binary file as text".to_string(),
-                ))
+        if matches!(inner.body.as_ref(), Some(FileBody::Write(_))) {
+            return Err(FileError::Os("file not open for reading".to_string()));
+        }
+        match inner.body.as_mut() {
+            Some(FileBody::Pipe(reader)) => {
+                let bytes = pipe_read(reader, limit, true)?;
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(pipe_text(&bytes, resolved)?))
             }
-            Some(FileBody::Write(_)) => {
-                return Err(FileError::Os("file not open for reading".to_string()))
+            Some(FileBody::Raw(reader)) => {
+                let bytes = raw_read_line(reader, limit)?;
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(pipe_text(&bytes, resolved)?))
             }
-            _ => return Err(FileError::Closed),
-        };
-        let start = *cursor;
-        if start >= chars.len() {
-            return Ok(None);
+            _ => Err(FileError::Closed),
         }
-        let max = limit_to_usize(limit);
-        if max == Some(0) {
-            return Ok(Some(String::new()));
-        }
-        let slice = &chars[start..];
-        let mut end_len = find_line_end(slice, newline);
-        if let Some(max) = max {
-            end_len = end_len.min(max);
-        }
-        let end = start + end_len;
-        let text: String = chars[start..end].iter().copied().collect();
-        *cursor = end;
-        Ok(Some(text))
     }
 
     pub(crate) fn readline_bytes(&self, limit: Option<i64>) -> Result<Option<Vec<u8>>, FileError> {
         let mut inner = self.lock();
+        self.readline_bytes_locked(&mut inner, limit)
+    }
+
+    fn readline_bytes_locked(
+        &self,
+        inner: &mut FileInner,
+        limit: Option<i64>,
+    ) -> Result<Option<Vec<u8>>, FileError> {
         let binary = self.binary;
         let FileInner { body, cursor, .. } = &mut *inner;
         match body.as_mut() {
@@ -4897,7 +5225,7 @@ impl FileState {
             }
         }
         if inner.seekable && !inner.write_buf.is_empty() {
-            flush_write_buffer(&mut inner)?;
+            flush_write_buffer(inner)?;
         }
         let max = limit_to_usize(limit);
         if max == Some(0) {
@@ -4917,7 +5245,7 @@ impl FileState {
             return Ok(Some(data));
         }
         if buffer_capacity(inner.buffer_mode).is_some() {
-            binary_readline_buffered(&mut inner, limit)
+            binary_readline_buffered(inner, limit)
         } else {
             let data = {
                 let Some(FileBody::ReadWrite(file)) = inner.body.as_mut() else {
@@ -4935,11 +5263,208 @@ impl FileState {
     }
 
     pub(crate) fn readlines(&self) -> Result<Vec<String>, FileError> {
-        let mut lines = Vec::new();
-        while let Some(line) = self.readline(None)? {
-            lines.push(line);
+        let mut inner = self.lock();
+        if matches!(inner.body.as_ref(), Some(FileBody::Read(_))) {
+            let newline = self.newline;
+            let FileInner {
+                body,
+                cursor,
+                text_byte,
+                ..
+            } = &mut *inner;
+            let Some(FileBody::Read(body)) = body.as_mut() else {
+                unreachable!()
+            };
+            let mut lines = Vec::new();
+            loop {
+                let start = *cursor;
+                if start >= body.char_len {
+                    return Ok(lines);
+                }
+                let start_byte = *text_byte;
+                let bytes = body.text.as_bytes();
+                let (line_rel, _) = find_line_end_bytes(&bytes[start_byte..], newline);
+                let end_byte = start_byte + line_rel;
+                let chars = if body.ascii {
+                    line_rel
+                } else {
+                    count_chars_bytes(&bytes[start_byte..end_byte])
+                };
+                lines.push(body.text[start_byte..end_byte].to_string());
+                *cursor = start.saturating_add(chars);
+                *text_byte = end_byte;
+            }
         }
-        Ok(lines)
+        let mut lines = Vec::new();
+        loop {
+            match self.readline_locked(&mut inner, None) {
+                Ok(Some(line)) => lines.push(line),
+                Ok(None) => return Ok(lines),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Reads all remaining lines like [`Self::readlines`], returning a fresh
+    /// Hydro list of string (or bytes) objects.
+    ///
+    /// Snapshot text files allocate each line directly into the list without
+    /// building an intermediate `Vec<String>`.
+    pub(crate) fn readlines_value(&self) -> Result<i64, FileError> {
+        let mut inner = self.lock();
+        let marker = crate::heap::root_values(&[]);
+        let mut items = Vec::new();
+        // All lines of the snapshot live in the returned list, so an inline
+        // allocation batch can defer collection checks until the next ordinary
+        // allocation instead of repeatedly scanning a growing live list.
+        let defer = matches!(
+            inner.body.as_ref(),
+            Some(FileBody::Read(body))
+                if body.ascii && matches!(self.newline, NewlineMode::Universal | NewlineMode::Lf)
+        ) && crate::heap::can_defer_collection();
+        let result = self.collect_readlines_value(&mut inner, &mut items, defer);
+        match result {
+            Ok(()) => {
+                let list = if defer {
+                    crate::heap::allocate_typed_deferred(KIND_LIST, items)
+                } else {
+                    list_new(items)
+                };
+                crate::heap::release_roots(marker);
+                Ok(list)
+            }
+            Err(error) => {
+                crate::heap::release_roots(marker);
+                Err(error)
+            }
+        }
+    }
+
+    fn collect_readlines_value(
+        &self,
+        inner: &mut FileInner,
+        items: &mut Vec<i64>,
+        defer: bool,
+    ) -> Result<(), FileError> {
+        if self.binary {
+            loop {
+                match self.readline_bytes_locked(inner, None) {
+                    Ok(Some(bytes)) => {
+                        let item = bytes_new(bytes);
+                        crate::heap::push_scoped_root(item);
+                        items.push(item);
+                    }
+                    Ok(None) => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        if matches!(inner.body.as_ref(), Some(FileBody::Read(_))) {
+            let newline = self.newline;
+            let FileInner {
+                body,
+                cursor,
+                text_byte,
+                ..
+            } = &mut *inner;
+            let Some(FileBody::Read(body)) = body.as_mut() else {
+                unreachable!()
+            };
+            let ascii = body.ascii;
+            let char_len = body.char_len;
+            let text = body.text.as_str();
+            let bytes = text.as_bytes();
+            let fast_lf = matches!(newline, NewlineMode::Universal | NewlineMode::Lf);
+            // Capacity hint only: reserve proportional to the remaining text
+            // size (average line ~26 bytes) to avoid repeated RawVec growth;
+            // very short lines grow past the hint and are harmless.
+            let remaining = &bytes[*text_byte..];
+            let estimated_lines = if remaining.is_empty() {
+                0
+            } else {
+                (remaining.len() / 24).clamp(1, 1 << 20)
+            };
+            items.reserve(estimated_lines);
+            let mut rooted_items = 0usize;
+            if ascii && fast_lf {
+                // Common ASCII text with LF line endings: slice each line
+                // straight out of the snapshot bytes into an inline string.
+                let mut start_byte = *text_byte;
+                let mut next_cursor = *cursor;
+                let len = bytes.len();
+                while start_byte < len {
+                    let line_rel = find_lf_end(&bytes[start_byte..]);
+                    let end_byte = start_byte + line_rel;
+                    let line = &bytes[start_byte..end_byte];
+                    let item = if defer && line.len() <= INLINE_STR_CAP {
+                        crate::heap::allocate_str_inline_deferred(line, true, line.len())
+                    } else {
+                        str_alloc_ascii_bytes(line)
+                    };
+                    items.push(item);
+                    if items.len() - rooted_items >= crate::heap::SCOPED_ROOT_BATCH {
+                        crate::heap::push_scoped_roots(&items[rooted_items..]);
+                        rooted_items = items.len();
+                    }
+                    next_cursor = next_cursor.saturating_add(line_rel);
+                    start_byte = end_byte;
+                }
+                *cursor = next_cursor;
+                *text_byte = start_byte;
+                if rooted_items < items.len() {
+                    crate::heap::push_scoped_roots(&items[rooted_items..]);
+                }
+                return Ok(());
+            }
+            loop {
+                let start = *cursor;
+                if start >= char_len {
+                    if rooted_items < items.len() {
+                        crate::heap::push_scoped_roots(&items[rooted_items..]);
+                    }
+                    return Ok(());
+                }
+                let start_byte = *text_byte;
+                let rest = &bytes[start_byte..];
+                let line_rel = if fast_lf {
+                    find_lf_end(rest)
+                } else {
+                    find_line_end_bytes(rest, newline).0
+                };
+                let end_byte = start_byte + line_rel;
+                let chars = if ascii {
+                    line_rel
+                } else {
+                    count_chars_bytes(&bytes[start_byte..end_byte])
+                };
+                let item = if ascii {
+                    str_alloc_ascii_bytes(&bytes[start_byte..end_byte])
+                } else {
+                    str_alloc_slice_meta(&text[start_byte..end_byte], false, chars)
+                };
+                items.push(item);
+                // Each fresh string is covered by the recent-object ring until
+                // this batch is parked in the scoped roots (the batch size is
+                // at most RECENT_ROOTS, so nothing can fall out of the ring).
+                if items.len() - rooted_items >= crate::heap::SCOPED_ROOT_BATCH {
+                    crate::heap::push_scoped_roots(&items[rooted_items..]);
+                    rooted_items = items.len();
+                }
+                *cursor = start.saturating_add(chars);
+                *text_byte = end_byte;
+            }
+        }
+        loop {
+            match self.readline_locked(inner, None) {
+                Ok(Some(line)) => {
+                    let item = str_alloc(line);
+                    crate::heap::push_scoped_root(item);
+                    items.push(item);
+                }
+                Ok(None) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     pub(crate) fn readlines_bytes(&self) -> Result<Vec<Vec<u8>>, FileError> {
@@ -4951,6 +5476,25 @@ impl FileState {
     }
 
     pub(crate) fn write(&self, text: &str) -> Result<usize, FileError> {
+        let ascii = text.is_ascii();
+        let char_len = if ascii {
+            text.len()
+        } else {
+            text.chars().count()
+        };
+        self.write_plain(text, ascii, char_len)
+    }
+
+    /// Writes `text` using caller-computed `ASCII`/code-point metadata.
+    ///
+    /// Semantics match [`Self::write`] exactly; the metadata lets the hot
+    /// UTF-8/ASCII path skip rescanning the text.
+    pub(crate) fn write_plain(
+        &self,
+        text: &str,
+        ascii: bool,
+        char_len: usize,
+    ) -> Result<usize, FileError> {
         if !self.writable {
             if self.lock().body.is_none() {
                 return Err(FileError::Closed);
@@ -4958,6 +5502,21 @@ impl FileState {
             return Err(FileError::Os("file not open for writing".to_string()));
         }
         let mut inner = self.lock();
+        if ascii && inner.write_fast_cap != 0 {
+            match inner.body.as_ref() {
+                Some(FileBody::Write(_)) => {
+                    let count = text.len();
+                    inner.cursor = inner.cursor.saturating_add(count);
+                    inner.write_buf.extend_from_slice(text.as_bytes());
+                    if inner.write_buf.len() >= inner.write_fast_cap {
+                        flush_write_buffer(&mut inner)?;
+                    }
+                    return Ok(count);
+                }
+                None => return Err(FileError::Closed),
+                _ => {}
+            }
+        }
         if inner.body.is_none() {
             return Err(FileError::Closed);
         }
@@ -4972,23 +5531,100 @@ impl FileState {
                 "cannot write text to binary file".to_string(),
             ));
         }
-        prepare_write_state(&mut inner)?;
-        let translated = translate_write_newlines(text, self.newline);
+        let plain_newlines = matches!(
+            self.newline,
+            NewlineMode::Universal | NewlineMode::Untranslated | NewlineMode::Lf
+        );
+        // Common buffered, seekable, non-append ASCII write: the read-ahead
+        // state is already empty so `prepare_write_state` is a no-op, no BOM
+        // is involved and no newline translation or encoding is needed.
+        let fast_cap = if ascii
+            && plain_newlines
+            && matches!(inner.resolved, FileEncoding::Utf8 | FileEncoding::Ascii)
+            && !self.encoding.writes_bom()
+            && inner.seekable
+            && !inner.append
+            && !inner.text_read_dirty
+            && inner.read_buf.is_empty()
+            && inner.decoded.is_empty()
+            && !inner.decoded_eof
+        {
+            buffer_capacity(inner.buffer_mode)
+        } else {
+            None
+        };
+        if let Some(cap) = fast_cap {
+            let count = text.len();
+            let line_flush = inner.buffer_mode == BufferMode::LineBuffered && text.contains('\n');
+            inner.cursor = inner.cursor.saturating_add(count);
+            inner.write_buf.extend_from_slice(text.as_bytes());
+            if line_flush || inner.write_buf.len() >= cap {
+                flush_write_buffer(&mut inner)?;
+            }
+            return Ok(count);
+        }
+        self.prepare_write_state(&mut inner)?;
         let resolved = inner.resolved;
+        let mut fast_bytes = false;
+        let mut fast_count = 0usize;
+        if plain_newlines {
+            if matches!(resolved, FileEncoding::Utf8 | FileEncoding::Utf8Sig) {
+                if ascii {
+                    fast_bytes = true;
+                    fast_count = text.len();
+                } else {
+                    let surrogate = text.chars().any(|character| {
+                        (SURROGATE_STORAGE_BASE..SURROGATE_STORAGE_BASE + SURROGATE_STORAGE_LEN)
+                            .contains(&(character as u32))
+                    });
+                    if !surrogate {
+                        fast_bytes = true;
+                        fast_count = char_len;
+                    }
+                }
+            } else if resolved == FileEncoding::Ascii && ascii {
+                fast_bytes = true;
+                fast_count = text.len();
+            }
+        }
+        if fast_bytes {
+            let include_bom = self.encoding.writes_bom()
+                && inner.bom == 0
+                && inner.cursor == 0
+                && inner.file_len == 0
+                && inner.write_buf.is_empty();
+            let bom: &[u8] = if include_bom {
+                self.encoding.bom_bytes(resolved)
+            } else {
+                &[]
+            };
+            if include_bom {
+                inner.bom = bom.len();
+            }
+            if inner.append {
+                inner.append_end = inner.append_end.saturating_add(fast_count);
+                inner.cursor = inner.append_end;
+            } else {
+                inner.cursor = inner.cursor.saturating_add(fast_count);
+            }
+            let line_flush = inner.buffer_mode == BufferMode::LineBuffered && text.contains('\n');
+            write_text_payload(&mut inner, bom, text.as_bytes(), line_flush)?;
+            return Ok(fast_count);
+        }
+        let translated = translate_write_newlines(text, self.newline);
         let encoded = encode_file_text_errored(&translated, resolved, &self.errors)?;
         let include_bom = self.encoding.writes_bom()
             && inner.bom == 0
             && inner.cursor == 0
             && inner.file_len == 0
             && inner.write_buf.is_empty();
-        let mut payload = Vec::with_capacity(encoded.len() + 4);
+        let bom: &[u8] = if include_bom {
+            self.encoding.bom_bytes(resolved)
+        } else {
+            &[]
+        };
         if include_bom {
-            payload.extend_from_slice(&self.encoding.bom_bytes(resolved));
-        }
-        let bom_len = payload.len();
-        payload.extend_from_slice(&encoded);
-        if include_bom {
-            inner.bom = bom_len;
+            inner.bom = bom.len();
         }
         let count = text.chars().count();
         if inner.append {
@@ -4998,7 +5634,7 @@ impl FileState {
             inner.cursor = inner.cursor.saturating_add(count);
         }
         let line_flush = inner.buffer_mode == BufferMode::LineBuffered && translated.contains('\n');
-        write_file_payload(&mut inner, &payload, line_flush)?;
+        write_text_payload(&mut inner, bom, &encoded, line_flush)?;
         Ok(count)
     }
 
@@ -5024,7 +5660,7 @@ impl FileState {
                 "cannot write bytes to text file".to_string(),
             ));
         }
-        prepare_write_state(&mut inner)?;
+        self.prepare_write_state(&mut inner)?;
         let count = data.len();
         if inner.append {
             inner.append_end = inner.append_end.saturating_add(count);
@@ -5074,15 +5710,23 @@ impl FileState {
         }
         // Drop any read-ahead and put the descriptor back at the logical
         // cursor before resizing.
+        let dirty_text = !self.binary && inner.text_read_dirty && !inner.append;
         let unread = inner.read_buf.len().saturating_sub(inner.read_pos);
         let mut back_pos = inner.raw_pos.saturating_sub(unread as u64);
         if inner.read_buf.is_empty() {
             back_pos = inner.raw_pos;
         }
+        let mut must_seek = unread > 0 || !inner.write_buf.is_empty();
+        if dirty_text {
+            back_pos = text_cursor_byte_offset(&mut inner, self.newline, &self.errors)?;
+            must_seek = true;
+        }
         inner.read_buf.clear();
         inner.read_pos = 0;
         inner.read_eof = false;
-        if unread > 0 || !inner.write_buf.is_empty() {
+        reset_decoded(&mut inner);
+        inner.text_read_dirty = false;
+        if must_seek {
             if let Some(FileBody::Write(file)) | Some(FileBody::ReadWrite(file)) =
                 inner.body.as_mut()
             {
@@ -5125,94 +5769,255 @@ impl FileState {
         if is_live && !inner.write_buf.is_empty() {
             flush_write_buffer(&mut inner)?;
         }
-        let (len, text_content) = match inner.body.as_mut() {
-            Some(FileBody::Read(chars)) => (chars.len(), None),
-            Some(FileBody::ReadBytes(bytes)) => (bytes.len(), None),
-            Some(FileBody::ReadLazy(lazy)) => {
-                let skip = lazy.bom.min(lazy.bytes.len());
-                let text =
-                    decode_file_text_errored(&lazy.bytes[skip..], lazy.encoding, &lazy.errors)?;
-                let (text, _) = translate_read_newlines(&text, lazy.newline);
-                (text.chars().count(), None)
+        if !matches!(whence, 0..=2) {
+            return Err(FileError::Value(
+                "seek() whence must be 0, 1 or 2".to_string(),
+            ));
+        }
+        if self.binary {
+            let len = match inner.body.as_ref() {
+                Some(FileBody::Read(text)) => text.char_len,
+                Some(FileBody::ReadBytes(bytes)) => bytes.len(),
+                Some(FileBody::ReadLazy(lazy)) => {
+                    let skip = lazy.bom.min(lazy.bytes.len());
+                    let text =
+                        decode_file_text_errored(&lazy.bytes[skip..], lazy.encoding, &lazy.errors)?;
+                    let (text, _) = translate_read_newlines(&text, lazy.newline);
+                    text.chars().count()
+                }
+                Some(FileBody::Write(_)) | Some(FileBody::ReadWrite(_)) => inner.file_len as usize,
+                _ => return Err(FileError::Closed),
+            };
+            let base = match whence {
+                0 => 0,
+                1 => i64::try_from(inner.cursor).unwrap_or(i64::MAX),
+                _ => i64::try_from(len).unwrap_or(i64::MAX),
+            };
+            let target = base
+                .checked_add(offset)
+                .ok_or_else(|| FileError::Value("seek() offset is out of range".to_string()))?;
+            if target < 0 {
+                return Err(FileError::Os("invalid argument".to_string()));
             }
-            Some(FileBody::Write(_)) => (inner.file_len as usize, None),
-            Some(FileBody::ReadWrite(file)) => {
-                if self.binary {
-                    (inner.file_len as usize, None)
-                } else if whence == 0 && offset == 0 {
-                    (0, None)
-                } else {
-                    let bytes = read_whole_file_for_seek(file)?;
-                    let skip = inner.bom.min(bytes.len());
-                    (0, Some((bytes, skip)))
+            let target = usize::try_from(target).unwrap_or(usize::MAX);
+            inner.read_buf.clear();
+            inner.read_pos = 0;
+            inner.read_eof = false;
+            reset_decoded(&mut inner);
+            inner.text_read_dirty = false;
+            if matches!(inner.body.as_ref(), Some(FileBody::ReadWrite(_))) {
+                let byte_target = u64::try_from(target).unwrap_or(u64::MAX);
+                let Some(FileBody::ReadWrite(file)) = inner.body.as_mut() else {
+                    unreachable!()
+                };
+                use std::io::Seek as _;
+                file.seek(std::io::SeekFrom::Start(byte_target))
+                    .map_err(|error| FileError::Os(error.to_string()))?;
+                inner.raw_pos = byte_target;
+                inner.bom_skip = 0;
+            } else if matches!(inner.body.as_ref(), Some(FileBody::Write(_))) {
+                let byte_target = u64::try_from(target).unwrap_or(u64::MAX);
+                let Some(FileBody::Write(file)) = inner.body.as_mut() else {
+                    unreachable!()
+                };
+                use std::io::Seek as _;
+                file.seek(std::io::SeekFrom::Start(byte_target))
+                    .map_err(|error| FileError::Os(error.to_string()))?;
+                inner.raw_pos = byte_target;
+            }
+            inner.cursor = target;
+            let text_byte = match inner.body.as_ref() {
+                Some(FileBody::Read(text)) => Some(text.byte_at_char(target)),
+                _ => None,
+            };
+            if let Some(byte) = text_byte {
+                inner.text_byte = byte;
+            }
+            return Ok(());
+        }
+        let resolved = inner.resolved;
+        let newline = self.newline;
+        let bom = inner.bom;
+        let Some(mut body) = inner.body.take() else {
+            return Err(FileError::Closed);
+        };
+        let result = (|| -> Result<(), FileError> {
+            match &mut body {
+                FileBody::Read(text) => {
+                    let base = match whence {
+                        0 => 0,
+                        1 => i64::try_from(inner.cursor).unwrap_or(i64::MAX),
+                        _ => i64::try_from(text.char_len).unwrap_or(i64::MAX),
+                    };
+                    let target = base.checked_add(offset).ok_or_else(|| {
+                        FileError::Value("seek() offset is out of range".to_string())
+                    })?;
+                    if target < 0 {
+                        return Err(FileError::Os("invalid argument".to_string()));
+                    }
+                    let target = usize::try_from(target).unwrap_or(usize::MAX);
+                    inner.cursor = target;
+                    inner.text_byte = text.byte_at_char(target);
+                    Ok(())
+                }
+                FileBody::ReadBytes(bytes) => {
+                    let len = bytes.len();
+                    let base = match whence {
+                        0 => 0,
+                        1 => i64::try_from(inner.cursor).unwrap_or(i64::MAX),
+                        _ => i64::try_from(len).unwrap_or(i64::MAX),
+                    };
+                    let target = base.checked_add(offset).ok_or_else(|| {
+                        FileError::Value("seek() offset is out of range".to_string())
+                    })?;
+                    if target < 0 {
+                        return Err(FileError::Os("invalid argument".to_string()));
+                    }
+                    inner.cursor = usize::try_from(target).unwrap_or(usize::MAX);
+                    Ok(())
+                }
+                FileBody::ReadLazy(lazy) => {
+                    let skip = lazy.bom.min(lazy.bytes.len());
+                    let text =
+                        decode_file_text_errored(&lazy.bytes[skip..], lazy.encoding, &lazy.errors)?;
+                    let (text, _) = translate_read_newlines(&text, lazy.newline);
+                    let char_len = text.chars().count();
+                    let base = match whence {
+                        0 => 0,
+                        1 => i64::try_from(inner.cursor).unwrap_or(i64::MAX),
+                        _ => i64::try_from(char_len).unwrap_or(i64::MAX),
+                    };
+                    let target = base.checked_add(offset).ok_or_else(|| {
+                        FileError::Value("seek() offset is out of range".to_string())
+                    })?;
+                    if target < 0 {
+                        return Err(FileError::Os("invalid argument".to_string()));
+                    }
+                    let target = usize::try_from(target).unwrap_or(usize::MAX);
+                    inner.read_buf.clear();
+                    inner.read_pos = 0;
+                    inner.read_eof = false;
+                    reset_decoded(&mut inner);
+                    inner.text_read_dirty = false;
+                    inner.cursor = target;
+                    Ok(())
+                }
+                FileBody::Write(file) => {
+                    let (target, byte_target) = plan_write_text_seek(
+                        &self.path,
+                        whence,
+                        offset,
+                        inner.cursor,
+                        inner.file_len,
+                        bom,
+                        resolved,
+                        newline,
+                        &self.errors,
+                    )?;
+                    use std::io::Seek as _;
+                    file.seek(std::io::SeekFrom::Start(byte_target))
+                        .map_err(|error| FileError::Os(error.to_string()))?;
+                    inner.raw_pos = byte_target;
+                    inner.cursor = target;
+                    Ok(())
+                }
+                FileBody::ReadWrite(file) => {
+                    let original = inner.raw_pos;
+                    let plan = plan_read_write_text_seek(
+                        file,
+                        whence,
+                        offset,
+                        inner.cursor,
+                        bom,
+                        resolved,
+                        newline,
+                        &self.errors,
+                    );
+                    let (target, byte_target) = match plan {
+                        Ok(plan) => plan,
+                        Err(error) => {
+                            use std::io::Seek as _;
+                            let _ = file.seek(std::io::SeekFrom::Start(original));
+                            return Err(error);
+                        }
+                    };
+                    use std::io::Seek as _;
+                    file.seek(std::io::SeekFrom::Start(byte_target))
+                        .map_err(|error| FileError::Os(error.to_string()))?;
+                    inner.read_buf.clear();
+                    inner.read_pos = 0;
+                    inner.read_eof = false;
+                    reset_decoded(&mut inner);
+                    inner.text_read_dirty = false;
+                    inner.raw_pos = byte_target;
+                    inner.bom_skip = 0;
+                    inner.cursor = target;
+                    Ok(())
+                }
+                FileBody::Pipe(_) | FileBody::Raw(_) => {
+                    Err(FileError::Os("Illegal seek (os error 29)".to_string()))
                 }
             }
-            _ => return Err(FileError::Closed),
-        };
-        let char_len = if let Some((bytes, skip)) = &text_content {
-            let (text, _) =
-                decode_read_whole(&bytes[*skip..], inner.resolved, self.newline, &self.errors)?;
-            text.chars().count()
-        } else {
-            len
-        };
-        let base = match whence {
-            0 => 0,
-            1 => i64::try_from(inner.cursor).unwrap_or(i64::MAX),
-            2 => i64::try_from(char_len).unwrap_or(i64::MAX),
-            _ => {
-                return Err(FileError::Value(
-                    "seek() whence must be 0, 1 or 2".to_string(),
-                ))
+        })();
+        inner.body = Some(body);
+        result
+    }
+
+    fn prepare_write_state(&self, inner: &mut FileInner) -> Result<(), FileError> {
+        if !self.binary && inner.seekable && inner.text_read_dirty {
+            if !inner.write_buf.is_empty() {
+                flush_write_buffer(inner)?;
             }
-        };
-        let target = base
-            .checked_add(offset)
-            .ok_or_else(|| FileError::Value("seek() offset is out of range".to_string()))?;
-        if target < 0 {
-            return Err(FileError::Os("invalid argument".to_string()));
+            if !inner.append {
+                let byte_target = text_cursor_byte_offset(inner, self.newline, &self.errors)?;
+                inner.read_buf.clear();
+                inner.read_pos = 0;
+                inner.read_eof = false;
+                reset_decoded(inner);
+                inner.text_read_dirty = false;
+                let FileInner {
+                    body,
+                    raw_pos,
+                    bom_skip,
+                    ..
+                } = inner;
+                if let Some(FileBody::ReadWrite(file)) = body.as_mut() {
+                    use std::io::Seek as _;
+                    file.seek(std::io::SeekFrom::Start(byte_target))
+                        .map_err(|error| FileError::Os(error.to_string()))?;
+                    *raw_pos = byte_target;
+                }
+                *bom_skip = 0;
+                return Ok(());
+            }
+            inner.read_buf.clear();
+            inner.read_pos = 0;
+            inner.read_eof = false;
+            reset_decoded(inner);
+            inner.text_read_dirty = false;
+            return Ok(());
         }
-        let target = usize::try_from(target).unwrap_or(usize::MAX);
+        if inner.read_buf.is_empty() {
+            if inner.decoded_eof || !inner.decoded.is_empty() {
+                reset_decoded(inner);
+            }
+            return Ok(());
+        }
+        let unread = inner.read_buf.len().saturating_sub(inner.read_pos);
+        if inner.seekable && unread > 0 && !inner.append {
+            let target = inner.raw_pos.saturating_sub(unread as u64);
+            let FileInner { body, raw_pos, .. } = inner;
+            if let Some(FileBody::ReadWrite(file)) = body.as_mut() {
+                use std::io::Seek as _;
+                file.seek(std::io::SeekFrom::Start(target))
+                    .map_err(|error| FileError::Os(error.to_string()))?;
+                *raw_pos = target;
+            }
+        }
         inner.read_buf.clear();
         inner.read_pos = 0;
         inner.read_eof = false;
-        if matches!(inner.body.as_ref(), Some(FileBody::ReadWrite(_))) {
-            let byte_target = if self.binary {
-                u64::try_from(target).unwrap_or(u64::MAX)
-            } else if target == 0 {
-                inner.bom as u64
-            } else if let Some((bytes, skip)) = text_content {
-                let needed = target.min(char_len);
-                let offset = text_prefix_bytes(
-                    &bytes[skip..],
-                    inner.resolved,
-                    self.newline,
-                    &self.errors,
-                    needed,
-                )?;
-                (skip + offset) as u64
-            } else {
-                u64::try_from(target).unwrap_or(u64::MAX)
-            };
-            let Some(FileBody::ReadWrite(file)) = inner.body.as_mut() else {
-                unreachable!()
-            };
-            use std::io::Seek as _;
-            file.seek(std::io::SeekFrom::Start(byte_target))
-                .map_err(|error| FileError::Os(error.to_string()))?;
-            inner.raw_pos = byte_target;
-            inner.bom_skip = 0;
-        } else if matches!(inner.body.as_ref(), Some(FileBody::Write(_))) {
-            let byte_target = u64::try_from(target).unwrap_or(u64::MAX);
-            let Some(FileBody::Write(file)) = inner.body.as_mut() else {
-                unreachable!()
-            };
-            use std::io::Seek as _;
-            file.seek(std::io::SeekFrom::Start(byte_target))
-                .map_err(|error| FileError::Os(error.to_string()))?;
-            inner.raw_pos = byte_target;
-        }
-        inner.cursor = target;
+        reset_decoded(inner);
         Ok(())
     }
 }
@@ -5363,25 +6168,89 @@ fn write_direct(inner: &mut FileInner, data: &[u8]) -> Result<(), FileError> {
     Ok(())
 }
 
-fn prepare_write_state(inner: &mut FileInner) -> Result<(), FileError> {
-    let unread = inner.read_buf.len().saturating_sub(inner.read_pos);
-    if inner.read_buf.is_empty() {
-        return Ok(());
+fn clear_decoded_buffer(inner: &mut FileInner) {
+    inner.decoded.clear();
+    inner.decoded_pos = 0;
+    inner.decoded_ascii = true;
+    inner.decoded_events.clear();
+    inner.decoded_event_idx = 0;
+}
+
+fn reset_decoded(inner: &mut FileInner) {
+    clear_decoded_buffer(inner);
+    inner.decoded_eof = false;
+}
+
+fn scan_chars_to(text: &str, start_byte: usize, max_chars: Option<usize>) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let limit = max_chars.unwrap_or(usize::MAX);
+    let mut index = start_byte;
+    let mut chars = 0usize;
+    while index < len && chars < limit {
+        let byte = bytes[index];
+        let step = if byte < 0x80 {
+            1
+        } else if byte < 0xE0 {
+            2
+        } else if byte < 0xF0 {
+            3
+        } else {
+            4
+        };
+        index += step;
+        chars += 1;
     }
-    if inner.seekable && unread > 0 && !inner.append {
-        let target = inner.raw_pos.saturating_sub(unread as u64);
-        let FileInner { body, raw_pos, .. } = inner;
-        if let Some(FileBody::ReadWrite(file)) = body.as_mut() {
-            use std::io::Seek as _;
-            file.seek(std::io::SeekFrom::Start(target))
-                .map_err(|error| FileError::Os(error.to_string()))?;
-            *raw_pos = target;
+    (index, chars)
+}
+
+fn count_chars_bytes(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|byte| (**byte & 0xC0) != 0x80).count()
+}
+
+fn text_cursor_byte_offset(
+    inner: &mut FileInner,
+    newline: NewlineMode,
+    errors: &str,
+) -> Result<u64, FileError> {
+    let cursor = inner.cursor;
+    if cursor == 0 {
+        return Ok(inner.bom as u64);
+    }
+    let bom = inner.bom;
+    let resolved = inner.resolved;
+    let FileInner { body, .. } = inner;
+    let Some(FileBody::ReadWrite(file)) = body.as_mut() else {
+        return Ok(u64::try_from(cursor).unwrap_or(u64::MAX));
+    };
+    let bytes = read_whole_file_for_seek(file)?;
+    let skip = bom.min(bytes.len());
+    let offset = text_prefix_bytes(&bytes[skip..], resolved, newline, errors, cursor)?;
+    Ok((skip + offset) as u64)
+}
+
+fn write_text_payload(
+    inner: &mut FileInner,
+    bom: &[u8],
+    data: &[u8],
+    line_flush: bool,
+) -> Result<(), FileError> {
+    if inner.seekable {
+        if let Some(cap) = buffer_capacity(inner.buffer_mode) {
+            if !bom.is_empty() {
+                inner.write_buf.extend_from_slice(bom);
+            }
+            inner.write_buf.extend_from_slice(data);
+            if line_flush || inner.write_buf.len() >= cap {
+                flush_write_buffer(inner)?;
+            }
+            return Ok(());
         }
     }
-    inner.read_buf.clear();
-    inner.read_pos = 0;
-    inner.read_eof = false;
-    Ok(())
+    if !bom.is_empty() {
+        write_direct(inner, bom)?;
+    }
+    write_direct(inner, data)
 }
 
 fn write_file_payload(
@@ -5567,86 +6436,232 @@ fn binary_readline_buffered(
     Ok(if data.is_empty() { None } else { Some(data) })
 }
 
-fn read_write_text_buffered(
+fn ensure_decoded(
     inner: &mut FileInner,
     resolved: FileEncoding,
     newline: NewlineMode,
     errors: &str,
-    max: Option<usize>,
-    line: bool,
-) -> Result<(String, u8), FileError> {
+) -> Result<(), FileError> {
     let cap = buffer_capacity(inner.buffer_mode).unwrap_or(FILE_DEFAULT_BUFFER_SIZE);
-    if max == Some(0) {
-        return Ok((String::new(), 0));
-    }
-    let mut out = String::new();
-    let mut mask = 0u8;
     loop {
-        if max.is_some_and(|m| out.chars().count() >= m) {
-            break;
+        if inner.decoded_pos < inner.decoded.len() {
+            return Ok(());
+        }
+        if !inner.decoded.is_empty() {
+            clear_decoded_buffer(inner);
+        }
+        if inner.decoded_eof {
+            return Ok(());
         }
         if inner.read_pos >= inner.read_buf.len() {
             inner.read_buf.clear();
             inner.read_pos = 0;
             if inner.read_eof {
-                break;
+                inner.decoded_eof = true;
+                return Ok(());
             }
             fill_read_buffer(inner, cap)?;
             if inner.read_buf.is_empty() {
                 if inner.read_eof {
-                    break;
+                    inner.decoded_eof = true;
+                    return Ok(());
                 }
                 continue;
             }
-            continue;
         }
         let eof = inner.read_eof;
-        let remaining = max.map(|m| m.saturating_sub(out.chars().count()));
         let base = inner.read_pos;
-        let d = decode_text_pipeline(
-            &inner.read_buf[inner.read_pos..],
-            resolved,
-            errors,
-            newline,
-            line,
-            remaining,
-            eof,
-            base,
-        )?;
-        let chars = d.text.chars().count();
-        out.push_str(&d.text);
-        mask |= d.mask;
-        inner.read_pos += d.consumed;
+        let mut events: Vec<u64> = Vec::new();
+        let (text, consumed, _status) = {
+            let d = decode_text_pipeline(
+                &inner.read_buf[inner.read_pos..],
+                resolved,
+                errors,
+                newline,
+                false,
+                None,
+                eof,
+                base,
+                Some(&mut events),
+            )?;
+            (d.text, d.consumed, d.status)
+        };
+        if !text.is_empty() {
+            let offset = inner.decoded.len();
+            inner.decoded_ascii = text.is_ascii();
+            inner.decoded.push_str(&text);
+            if !events.is_empty() {
+                let shift = (offset as u64) << 3;
+                inner
+                    .decoded_events
+                    .extend(events.into_iter().map(|event| event + shift));
+            }
+        }
+        inner.read_pos += consumed;
+        if inner.read_pos >= inner.read_buf.len() {
+            inner.read_buf.clear();
+            inner.read_pos = 0;
+            if inner.read_eof {
+                inner.decoded_eof = true;
+            }
+        }
+        if !inner.decoded.is_empty() {
+            return Ok(());
+        }
+        if inner.decoded_eof {
+            return Ok(());
+        }
+        if inner.read_pos > 0 {
+            let remaining = inner.read_buf.len() - inner.read_pos;
+            if remaining == 0 {
+                inner.read_buf.clear();
+                inner.read_pos = 0;
+            } else {
+                inner.read_buf.copy_within(inner.read_pos.., 0);
+                inner.read_buf.truncate(remaining);
+                inner.read_pos = 0;
+            }
+        }
+        if inner.read_eof {
+            if consumed == 0 {
+                inner.decoded_eof = true;
+                return Ok(());
+            }
+            continue;
+        }
+        fill_read_buffer(inner, cap)?;
+    }
+}
+
+/// Consumes newline events up to `end_byte`, returning the newline kind mask.
+fn consume_decoded_events(inner: &mut FileInner, end_byte: usize) -> u8 {
+    let mut mask = 0u8;
+    while inner.decoded_event_idx < inner.decoded_events.len() {
+        let event = inner.decoded_events[inner.decoded_event_idx];
+        let position = (event >> 3) as usize;
+        if position > end_byte {
+            break;
+        }
+        mask |= (event & 7) as u8;
+        inner.decoded_event_idx += 1;
+    }
+    mask
+}
+
+fn read_decoded_text(
+    inner: &mut FileInner,
+    resolved: FileEncoding,
+    newline: NewlineMode,
+    errors: &str,
+    max: Option<usize>,
+) -> Result<(String, u8), FileError> {
+    if max == Some(0) {
+        return Ok((String::new(), 0));
+    }
+    let mut out = String::new();
+    let mut mask = 0u8;
+    let mut remaining = max;
+    loop {
+        ensure_decoded(inner, resolved, newline, errors)?;
+        if inner.decoded_pos >= inner.decoded.len() {
+            break;
+        }
+        let start = inner.decoded_pos;
+        let len = inner.decoded.len();
+        let (end, chars) = if inner.decoded_ascii {
+            match remaining {
+                Some(limit) => {
+                    let end = start.saturating_add(limit).min(len);
+                    (end, end - start)
+                }
+                None => (len, len - start),
+            }
+        } else {
+            match remaining {
+                Some(limit) => scan_chars_to(&inner.decoded, start, Some(limit)),
+                None => {
+                    let chars = count_chars_bytes(&inner.decoded.as_bytes()[start..]);
+                    (len, chars)
+                }
+            }
+        };
+        if end > start {
+            out.push_str(&inner.decoded[start..end]);
+        }
+        inner.decoded_pos = end;
         inner.cursor = inner.cursor.saturating_add(chars);
-        match d.status {
-            DStatus::Done => {
-                if inner.read_eof && inner.read_pos >= inner.read_buf.len() {
-                    break;
-                }
-                if line && chars > 0 {
-                    break;
-                }
-                if max.is_some_and(|m| out.chars().count() >= m) {
-                    break;
-                }
-                break;
-            }
-            DStatus::NeedMore => {
-                if inner.read_eof {
-                    break;
-                }
-                if inner.read_pos >= inner.read_buf.len() {
-                    inner.read_buf.clear();
-                    inner.read_pos = 0;
-                }
-                fill_read_buffer(inner, cap)?;
-                if inner.read_buf.len() == inner.read_pos && inner.read_eof {
-                    break;
-                }
-            }
+        if let Some(rem) = remaining.as_mut() {
+            *rem = rem.saturating_sub(chars);
+        }
+        mask |= consume_decoded_events(inner, end);
+        if remaining == Some(0) || end == start {
+            break;
         }
     }
     Ok((out, mask))
+}
+
+fn read_decoded_line(
+    inner: &mut FileInner,
+    resolved: FileEncoding,
+    newline: NewlineMode,
+    errors: &str,
+    max: Option<usize>,
+) -> Result<(Option<String>, u8), FileError> {
+    if max == Some(0) {
+        return Ok((Some(String::new()), 0));
+    }
+    let mut out = String::new();
+    let mut out_chars = 0usize;
+    let mut mask = 0u8;
+    loop {
+        ensure_decoded(inner, resolved, newline, errors)?;
+        if inner.decoded_pos >= inner.decoded.len() {
+            if inner.decoded_eof {
+                return Ok((if out.is_empty() { None } else { Some(out) }, mask));
+            }
+            continue;
+        }
+        let start = inner.decoded_pos;
+        let len = inner.decoded.len();
+        let allowed = max.map(|limit| limit.saturating_sub(out_chars));
+        if allowed == Some(0) {
+            return Ok((Some(out), mask));
+        }
+        let ascii = inner.decoded_ascii;
+        let (line_rel, terminated) =
+            find_line_end_bytes(&inner.decoded.as_bytes()[start..], newline);
+        let line_end = start + line_rel;
+        let (end_byte, chars_taken) = if ascii {
+            match allowed {
+                Some(allowed) if allowed < line_rel => (start + allowed, allowed),
+                _ => (line_end, line_rel),
+            }
+        } else {
+            let line_chars = count_chars_bytes(&inner.decoded.as_bytes()[start..line_end]);
+            match allowed {
+                Some(allowed) if allowed < line_chars => {
+                    scan_chars_to(&inner.decoded, start, Some(allowed))
+                }
+                _ => (line_end, line_chars),
+            }
+        };
+        let line_consumed = terminated && end_byte == line_end;
+        let reached_limit = allowed.is_some_and(|allowed| chars_taken >= allowed);
+        if end_byte > start {
+            out.push_str(&inner.decoded[start..end_byte]);
+        }
+        out_chars += chars_taken;
+        inner.decoded_pos = end_byte;
+        inner.cursor = inner.cursor.saturating_add(chars_taken);
+        mask |= consume_decoded_events(inner, end_byte);
+        if line_consumed || reached_limit {
+            return Ok((Some(out), mask));
+        }
+        if inner.decoded_pos >= len && inner.decoded_eof {
+            return Ok((Some(out), mask));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5663,8 +6678,17 @@ fn decode_from_char_cursor(
     let mut consumed_prefix = 0usize;
     let mut prefix_mask = 0u8;
     if cursor > 0 {
-        let prefix =
-            decode_text_pipeline(raw, encoding, errors, newline, false, Some(cursor), true, 0)?;
+        let prefix = decode_text_pipeline(
+            raw,
+            encoding,
+            errors,
+            newline,
+            false,
+            Some(cursor),
+            true,
+            0,
+            None,
+        )?;
         consumed_prefix = prefix.consumed;
         prefix_mask = prefix.mask;
         if prefix.text.chars().count() < cursor {
@@ -5680,6 +6704,7 @@ fn decode_from_char_cursor(
         max,
         true,
         consumed_prefix,
+        None,
     )?;
     let at_end = consumed_prefix + rest.consumed >= raw.len();
     Ok((
@@ -5688,16 +6713,6 @@ fn decode_from_char_cursor(
         prefix_mask | rest.mask,
         at_end,
     ))
-}
-
-fn decode_read_whole(
-    raw: &[u8],
-    encoding: FileEncoding,
-    newline: NewlineMode,
-    errors: &str,
-) -> Result<(String, u8), FileError> {
-    let out = decode_text_pipeline(raw, encoding, errors, newline, false, None, true, 0)?;
-    Ok((out.text, out.mask))
 }
 
 fn text_prefix_bytes(
@@ -5719,8 +6734,132 @@ fn text_prefix_bytes(
         Some(needed_chars),
         true,
         0,
+        None,
     )?;
     Ok(out.consumed)
+}
+
+fn text_byte_target(
+    raw: &[u8],
+    skip: usize,
+    resolved: FileEncoding,
+    newline: NewlineMode,
+    errors: &str,
+    target: usize,
+    char_len: usize,
+) -> Result<u64, FileError> {
+    let needed = target.min(char_len);
+    let offset = text_prefix_bytes(&raw[skip..], resolved, newline, errors, needed)?;
+    let mut byte = skip.saturating_add(offset);
+    if target > char_len {
+        byte = byte.saturating_add(target - char_len);
+    }
+    Ok(u64::try_from(byte).unwrap_or(u64::MAX))
+}
+
+fn text_snapshot_from_disk(
+    path: &str,
+    resolved: FileEncoding,
+    newline: NewlineMode,
+    errors: &str,
+    bom: usize,
+) -> Result<Option<(Vec<u8>, usize, usize)>, FileError> {
+    if path.starts_with('<') {
+        return Ok(None);
+    }
+    use std::io::Read as _;
+    let Ok(mut probe) = std::fs::File::open(path) else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    probe
+        .read_to_end(&mut bytes)
+        .map_err(|error| FileError::Os(error.to_string()))?;
+    let skip = bom.min(bytes.len());
+    let text = decode_file_text_errored(&bytes[skip..], resolved, errors)?;
+    let (translated, _) = translate_read_newlines(&text, newline);
+    Ok(Some((bytes, skip, translated.chars().count())))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_write_text_seek(
+    path: &str,
+    whence: i64,
+    offset: i64,
+    cursor: usize,
+    file_len: u64,
+    bom: usize,
+    resolved: FileEncoding,
+    newline: NewlineMode,
+    errors: &str,
+) -> Result<(usize, u64), FileError> {
+    let snapshot = text_snapshot_from_disk(path, resolved, newline, errors, bom)?;
+    let char_len = match &snapshot {
+        Some((_, _, chars)) => *chars,
+        None => usize::try_from(file_len).unwrap_or(usize::MAX),
+    };
+    let base = match whence {
+        0 => 0,
+        1 => i64::try_from(cursor).unwrap_or(i64::MAX),
+        _ => i64::try_from(char_len).unwrap_or(i64::MAX),
+    };
+    let target = base
+        .checked_add(offset)
+        .ok_or_else(|| FileError::Value("seek() offset is out of range".to_string()))?;
+    if target < 0 {
+        return Err(FileError::Os("invalid argument".to_string()));
+    }
+    let target = usize::try_from(target).unwrap_or(usize::MAX);
+    let byte_target = if target == 0 {
+        bom as u64
+    } else if let Some((bytes, skip, chars)) = snapshot {
+        text_byte_target(&bytes, skip, resolved, newline, errors, target, chars)?
+    } else {
+        u64::try_from(target).unwrap_or(u64::MAX)
+    };
+    Ok((target, byte_target))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_read_write_text_seek(
+    file: &mut std::fs::File,
+    whence: i64,
+    offset: i64,
+    cursor: usize,
+    bom: usize,
+    resolved: FileEncoding,
+    newline: NewlineMode,
+    errors: &str,
+) -> Result<(usize, u64), FileError> {
+    let (char_len, content) = if whence == 0 && offset == 0 {
+        (0usize, None)
+    } else {
+        let bytes = read_whole_file_for_seek(file)?;
+        let skip = bom.min(bytes.len());
+        let text = decode_file_text_errored(&bytes[skip..], resolved, errors)?;
+        let (translated, _) = translate_read_newlines(&text, newline);
+        (translated.chars().count(), Some((bytes, skip)))
+    };
+    let base = match whence {
+        0 => 0,
+        1 => i64::try_from(cursor).unwrap_or(i64::MAX),
+        _ => i64::try_from(char_len).unwrap_or(i64::MAX),
+    };
+    let target = base
+        .checked_add(offset)
+        .ok_or_else(|| FileError::Value("seek() offset is out of range".to_string()))?;
+    if target < 0 {
+        return Err(FileError::Os("invalid argument".to_string()));
+    }
+    let target = usize::try_from(target).unwrap_or(usize::MAX);
+    let byte_target = if target == 0 {
+        bom as u64
+    } else if let Some((bytes, skip)) = &content {
+        text_byte_target(bytes, *skip, resolved, newline, errors, target, char_len)?
+    } else {
+        u64::try_from(target).unwrap_or(u64::MAX)
+    };
+    Ok((target, byte_target))
 }
 
 fn read_whole_file_for_seek(file: &mut std::fs::File) -> Result<Vec<u8>, FileError> {
@@ -7040,21 +8179,210 @@ pub(crate) enum StrBuilderState {
     Materialized(i64),
 }
 
+const INLINE_STR_CAP: usize = 28;
+const HEAP_STR_TAG: u8 = u8::MAX;
+
+/// Inline bytes or an owned buffer for a string payload.
+///
+/// The inline variant only initialises its written prefix; the remaining
+/// bytes stay uninitialised (`MaybeUninit`), so constructing an inline string
+/// copies exactly its length instead of zeroing the full inline storage.
+#[repr(C)]
+union StrStorage {
+    inline: std::mem::MaybeUninit<[u8; INLINE_STR_CAP]>,
+    heap: std::mem::ManuallyDrop<String>,
+}
+
 /// Stored payload of a Python `str`.
 ///
 /// Hydro keeps exactly one `char` per code point (lone surrogates are mirrored
 /// into the Private Use Area, see the representation note below), so a char
 /// index is a char-index lookup. ASCII strings — the overwhelmingly common
 /// case — have `byte index == char index`, so `len`, `s[i]`, slicing step 1
-/// and iteration are constant time without any extra table. Non-ASCII strings
-/// cache their character count eagerly and build a char→byte offset table on
-/// the first random access, so repeated indexing and slicing are amortised
-/// O(1) instead of rescanning the text per access.
+/// and iteration are constant time without any extra table. Strings up to
+/// [`INLINE_STR_CAP`] UTF-8 bytes live inline in this payload, avoiding a
+/// separate heap buffer; longer strings keep an owned `String`. Non-ASCII
+/// strings cache their character count eagerly and build a char→byte offset
+/// table on the first random access, so repeated indexing and slicing are
+/// amortised O(1) instead of rescanning the text per access.
+#[repr(C)]
 pub(crate) struct StrData {
-    text: String,
+    storage: StrStorage,
     char_len: usize,
+    /// Lazily built char→byte offsets (null until the first random access).
+    /// A thin pointer plus `offsets_len` keeps the payload in the 64-byte
+    /// size class; the slice length comes from the actual table.
+    offsets: AtomicPtr<u32>,
+    offsets_len: AtomicU64,
     ascii: bool,
-    offsets: OnceLock<Box<[u32]>>,
+    /// Inline byte length (`0..=INLINE_STR_CAP`), or [`HEAP_STR_TAG`] for the
+    /// owned `String` variant.
+    len_tag: u8,
+}
+
+/// Fast-view fields installed into a fresh string object's header.
+pub(crate) struct StrFastFields {
+    pub(crate) ptr: *mut u8,
+    pub(crate) len: usize,
+    pub(crate) aux: usize,
+    pub(crate) flags: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<StrData>() <= 64);
+
+/// Initialises a `StrData` payload block in place from a single byte slice.
+///
+/// # Safety
+///
+/// `dst` must be uninitialised, aligned storage for a `StrData` of at least
+/// `size_of::<StrData>()` bytes; `bytes.len()` must be at most
+/// [`INLINE_STR_CAP`]. Only the written prefix of the inline storage is ever
+/// read, and the caller must eventually drop the payload through
+/// [`drop_payload`](crate::value::drop_payload).
+#[inline(always)]
+pub(crate) unsafe fn str_init_inline(
+    dst: *mut u8,
+    bytes: &[u8],
+    ascii: bool,
+    char_len: usize,
+) -> StrFastFields {
+    debug_assert!(bytes.len() <= INLINE_STR_CAP);
+    let data = dst as *mut StrData;
+    // SAFETY: `dst` is an uninitialised payload block; every field is written
+    // exactly once and the union's inline bytes start at the payload base.
+    unsafe {
+        let inline = ptr::addr_of_mut!((*data).storage) as *mut u8;
+        ptr::copy_nonoverlapping(bytes.as_ptr(), inline, bytes.len());
+        init_str_meta(
+            data,
+            inline,
+            bytes.len(),
+            ascii,
+            char_len,
+            bytes.len() as u8,
+        )
+    }
+}
+
+/// Initialises a `StrData` payload block in place from two byte slices.
+///
+/// # Safety
+///
+/// As [`str_init_inline`], with `first.len() + second.len() <=
+/// INLINE_STR_CAP`.
+#[inline(always)]
+pub(crate) unsafe fn str_init_inline_parts(
+    dst: *mut u8,
+    first: &[u8],
+    second: &[u8],
+    ascii: bool,
+    char_len: usize,
+) -> StrFastFields {
+    let total = first.len() + second.len();
+    debug_assert!(total <= INLINE_STR_CAP);
+    let data = dst as *mut StrData;
+    // SAFETY: as `str_init_inline`; both slices are copied into the inline
+    // prefix without initialising the tail.
+    unsafe {
+        let inline = ptr::addr_of_mut!((*data).storage) as *mut u8;
+        ptr::copy_nonoverlapping(first.as_ptr(), inline, first.len());
+        ptr::copy_nonoverlapping(second.as_ptr(), inline.add(first.len()), second.len());
+        init_str_meta(data, inline, total, ascii, char_len, total as u8)
+    }
+}
+
+/// Initialises a `StrData` payload block in place with an owned `String`.
+///
+/// # Safety
+///
+/// `dst` must be uninitialised, aligned storage for a `StrData`. The caller
+/// must eventually drop the payload through
+/// [`drop_payload`](crate::value::drop_payload).
+#[inline(always)]
+pub(crate) unsafe fn str_init_heap(
+    dst: *mut u8,
+    text: String,
+    ascii: bool,
+    char_len: usize,
+) -> StrFastFields {
+    let fast_ptr = text.as_ptr() as *mut u8;
+    let fast_len = text.len();
+    let data = dst as *mut StrData;
+    // SAFETY: `dst` is uninitialised storage; the `String` field is moved
+    // directly into the heap variant and every remaining field is written.
+    unsafe {
+        ptr::write(
+            ptr::addr_of_mut!((*data).storage.heap),
+            std::mem::ManuallyDrop::new(text),
+        );
+        init_str_meta(data, fast_ptr, fast_len, ascii, char_len, HEAP_STR_TAG)
+    }
+}
+
+/// Writes the metadata fields of an in-place `StrData` initialisation.
+///
+/// # Safety
+///
+/// `data` must point to uninitialised (or partially initialised) storage for
+/// a `StrData`; the storage variant and inline prefix must already be written.
+#[inline(always)]
+unsafe fn init_str_meta(
+    data: *mut StrData,
+    fast_ptr: *mut u8,
+    fast_len: usize,
+    ascii: bool,
+    char_len: usize,
+    len_tag: u8,
+) -> StrFastFields {
+    // SAFETY: every metadata field is written exactly once into uninitialised
+    // storage; no field is read here.
+    unsafe {
+        ptr::write(ptr::addr_of_mut!((*data).char_len), char_len);
+        ptr::write(
+            ptr::addr_of_mut!((*data).offsets),
+            AtomicPtr::new(ptr::null_mut()),
+        );
+        ptr::write(ptr::addr_of_mut!((*data).offsets_len), AtomicU64::new(0));
+        ptr::write(ptr::addr_of_mut!((*data).ascii), ascii);
+        ptr::write(ptr::addr_of_mut!((*data).len_tag), len_tag);
+    }
+    StrFastFields {
+        ptr: fast_ptr,
+        len: fast_len,
+        aux: char_len,
+        flags: u8::from(ascii),
+    }
+}
+
+impl Drop for StrData {
+    fn drop(&mut self) {
+        if self.len_tag == HEAP_STR_TAG {
+            // SAFETY: only heap-tagged payloads initialise the owned variant.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.storage.heap) };
+        }
+        let offsets = *self.offsets.get_mut();
+        if !offsets.is_null() {
+            let len = *self.offsets_len.get_mut() as usize;
+            // SAFETY: the pointer came from `Box::into_raw` of a `[u32]` slice
+            // whose length was recorded in `offsets_len`.
+            unsafe {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    offsets, len,
+                )));
+            }
+        }
+    }
+}
+
+fn inline_storage(bytes: &[u8]) -> StrStorage {
+    debug_assert!(bytes.len() <= INLINE_STR_CAP);
+    let mut inline = std::mem::MaybeUninit::<[u8; INLINE_STR_CAP]>::uninit();
+    // SAFETY: `bytes.len() <= INLINE_STR_CAP`; only the copied prefix is ever
+    // exposed by `StrData::as_str`.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), inline.as_mut_ptr() as *mut u8, bytes.len());
+    }
+    StrStorage { inline }
 }
 
 impl StrData {
@@ -7065,20 +8393,53 @@ impl StrData {
         } else {
             text.chars().count()
         };
-        StrData {
-            text,
-            char_len,
-            ascii,
-            offsets: OnceLock::new(),
+        StrData::from_string_meta(text, ascii, char_len)
+    }
+
+    fn from_string_meta(text: String, ascii: bool, char_len: usize) -> StrData {
+        if text.len() <= INLINE_STR_CAP {
+            let len_tag = text.len() as u8;
+            let storage = inline_storage(text.as_bytes());
+            drop(text);
+            StrData {
+                storage,
+                char_len,
+                offsets: AtomicPtr::new(ptr::null_mut()),
+                offsets_len: AtomicU64::new(0),
+                ascii,
+                len_tag,
+            }
+        } else {
+            StrData {
+                storage: StrStorage {
+                    heap: std::mem::ManuallyDrop::new(text),
+                },
+                char_len,
+                offsets: AtomicPtr::new(ptr::null_mut()),
+                offsets_len: AtomicU64::new(0),
+                ascii,
+                len_tag: HEAP_STR_TAG,
+            }
         }
     }
 
     pub(crate) fn as_str(&self) -> &str {
-        &self.text
-    }
-
-    pub(crate) fn text(&self) -> &String {
-        &self.text
+        if self.len_tag == HEAP_STR_TAG {
+            // SAFETY: the tag says the owned `String` variant is active;
+            // `ManuallyDrop<String>` has the layout and validity of `String`.
+            unsafe {
+                let heap = ptr::addr_of!(self.storage.heap) as *const String;
+                return (&*heap).as_str();
+            }
+        }
+        let len = self.len_tag as usize;
+        // SAFETY: inline bytes `0..len` were copied from validated UTF-8 (or
+        // ASCII bytes) and only that prefix is exposed.
+        unsafe {
+            let inline = &self.storage.inline;
+            let ptr = inline.as_ptr() as *const u8;
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len))
+        }
     }
 
     pub(crate) fn char_len(&self) -> usize {
@@ -7090,7 +8451,7 @@ impl StrData {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.text.is_empty()
+        self.as_str().is_empty()
     }
 
     /// Byte offset of every character plus a trailing `text.len()` sentinel.
@@ -7099,17 +8460,49 @@ impl StrData {
     /// string falls back to a scanning path instead of caching a truncated
     /// table. Built once per string.
     fn byte_offsets(&self) -> Option<&[u32]> {
-        if self.text.len() > u32::MAX as usize {
+        let text = self.as_str();
+        if text.len() > u32::MAX as usize {
             return None;
         }
-        Some(self.offsets.get_or_init(|| {
-            let mut offsets = Vec::with_capacity(self.char_len + 1);
-            for (offset, _) in self.text.char_indices() {
-                offsets.push(offset as u32);
+        let existing = self.offsets.load(std::sync::atomic::Ordering::Acquire);
+        if !existing.is_null() {
+            let len = self.offsets_len.load(std::sync::atomic::Ordering::Relaxed) as usize;
+            // SAFETY: `existing` came from `Box::into_raw` of a `[u32]` slice
+            // with this exact length and lives until `StrData::drop`.
+            return Some(unsafe { std::slice::from_raw_parts(existing, len) });
+        }
+        let mut offsets = Vec::with_capacity(self.char_len + 1);
+        for (offset, _) in text.char_indices() {
+            offsets.push(offset as u32);
+        }
+        offsets.push(text.len() as u32);
+        let boxed = offsets.into_boxed_slice();
+        let len = boxed.len();
+        if len > u32::MAX as usize {
+            return None;
+        }
+        self.offsets_len
+            .store(len as u64, std::sync::atomic::Ordering::Relaxed);
+        let raw = Box::into_raw(boxed) as *mut u32;
+        match self.offsets.compare_exchange(
+            ptr::null_mut(),
+            raw,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            // SAFETY: the table we built won the race and stays owned by this
+            // `StrData`; its boxed slice has length `len`.
+            Ok(_) => Some(unsafe { std::slice::from_raw_parts(raw, len) }),
+            Err(existing) => {
+                // SAFETY: the table we built lost the race; release our copy.
+                unsafe {
+                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(raw, len)));
+                }
+                // SAFETY: `existing` is the winner's boxed slice with the same
+                // length, owned by this `StrData` until drop.
+                Some(unsafe { std::slice::from_raw_parts(existing, len) })
             }
-            offsets.push(self.text.len() as u32);
-            offsets.into_boxed_slice()
-        }))
+        }
     }
 
     /// The character at char index `index`, or `None` past the end.
@@ -7117,13 +8510,14 @@ impl StrData {
         if index >= self.char_len {
             return None;
         }
+        let text = self.as_str();
         if self.ascii {
-            let byte = *self.text.as_bytes().get(index)?;
+            let byte = *text.as_bytes().get(index)?;
             return Some(byte as char);
         }
         let offsets = self.byte_offsets()?;
         let start = *offsets.get(index)? as usize;
-        self.text[start..].chars().next()
+        text[start..].chars().next()
     }
 
     /// Byte range of char slice `start..stop` (step 1), or `None` when the
@@ -7712,8 +9106,9 @@ impl HydroObj {
             KIND_STR => {
                 // SAFETY: the allocator wrote a `StrData` payload for this kind.
                 let text = unsafe { &*(self.data as *const StrData) };
-                self.fast_ptr = text.text.as_ptr() as *mut u8;
-                self.fast_len = text.text.len();
+                let text_str = text.as_str();
+                self.fast_ptr = text_str.as_ptr() as *mut u8;
+                self.fast_len = text_str.len();
                 self.fast_aux = text.char_len;
                 self.fast_flags = u8::from(text.ascii);
             }
@@ -8476,18 +9871,40 @@ pub(crate) fn as_str_data(v: i64) -> Option<&'static StrData> {
 /// native string comparison uses this check to stay authoritative only for
 /// plain strings; an instance keeps the `__eq__`/`__lt__` dispatch.
 pub(crate) fn plain_str_data(v: i64) -> Option<&'static StrData> {
-    if !is_heap(v) {
-        return None;
-    }
     // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
     if obj.kind != KIND_STR {
         return None;
     }
-    match obj.data_ref() {
-        ObjDataRef::Str(s) => Some(s),
-        _ => None,
+    // SAFETY: the allocator installed a `StrData` payload for this kind.
+    Some(unsafe { &*(obj.data as *const StrData) })
+}
+
+/// Borrowed plain-string bytes and cached metadata read from the object's
+/// fast-view header fields, avoiding payload indirection on hot paths.
+#[derive(Clone, Copy)]
+pub(crate) struct PlainStrView {
+    pub(crate) bytes: &'static [u8],
+    pub(crate) ascii: bool,
+    pub(crate) char_len: usize,
+}
+
+/// Fast literal view of a plain `str`; excludes subclass instances.
+#[inline]
+pub(crate) fn plain_str_view(v: i64) -> Option<PlainStrView> {
+    // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
+    let obj = unsafe { as_obj(v) }?;
+    if obj.kind != KIND_STR {
+        return None;
     }
+    // SAFETY: `fast_ptr`/`fast_len` describe the immutable UTF-8 bytes of
+    // this `KIND_STR` object for its whole lifetime.
+    let bytes = unsafe { std::slice::from_raw_parts(obj.fast_ptr, obj.fast_len) };
+    Some(PlainStrView {
+        bytes,
+        ascii: obj.fast_flags & 1 != 0,
+        char_len: obj.fast_aux,
+    })
 }
 
 /// Number of Python code points in a string value, in constant time.
@@ -11459,9 +12876,13 @@ pub(crate) fn exception_clone(v: i64) -> Option<ExcData> {
 ///
 /// Audit note: an `&str`/payload borrow/`&mut` reference into *another* heap
 /// object is a plain pointer, not a tagged root, so it must not be read
-/// after an allocation that may collect. All current call sites finish
-/// reading their inputs before calling an allocator and only retain owned
+/// after a collection that may free its owner. Generic allocations finish
+/// reading their inputs before calling an allocator and retain only owned
 /// Rust data (e.g. the `String`/`Vec` handed to this function) afterwards.
+/// The in-place string fast path copies borrowed input bytes into the fresh
+/// payload after the shared heap's policy-driven collection, so callers pass
+/// bytes backed either by owned Rust memory or by a value that stays rooted
+/// for the duration of the call (the receiver/arguments of the native call).
 fn alloc(kind: u32, data: ObjData) -> i64 {
     crate::heap::allocate(kind, data)
 }
@@ -11474,7 +12895,81 @@ fn alloc_typed<T>(kind: u32, value: T) -> i64 {
 }
 
 pub(crate) fn str_alloc(s: String) -> i64 {
-    alloc_typed(KIND_STR, StrData::new(s))
+    let ascii = s.is_ascii();
+    let char_len = if ascii { s.len() } else { s.chars().count() };
+    if s.len() <= INLINE_STR_CAP {
+        // `s` is Rust-owned, so its bytes stay valid even if the allocator
+        // triggers a collection before writing the payload.
+        crate::heap::allocate_str_inline(s.as_bytes(), ascii, char_len)
+    } else {
+        crate::heap::allocate_str_heap(s, ascii, char_len)
+    }
+}
+
+/// Allocates a string from bytes already known to be ASCII.
+///
+/// The caller guarantees every byte is `< 0x80`; inline storage copies the
+/// bytes into the GC payload and long strings allocate one buffer.
+#[inline]
+pub(crate) fn str_alloc_ascii_bytes(bytes: &[u8]) -> i64 {
+    if bytes.len() <= INLINE_STR_CAP {
+        crate::heap::allocate_str_inline(bytes, true, bytes.len())
+    } else {
+        // SAFETY: the caller contract guarantees ASCII, which is valid UTF-8.
+        let text = unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned();
+        crate::heap::allocate_str_heap(text, true, bytes.len())
+    }
+}
+
+/// Allocates a string with caller-supplied `ASCII` and code-point metadata.
+#[inline]
+pub(crate) fn str_alloc_slice_meta(text: &str, ascii: bool, char_len: usize) -> i64 {
+    if text.len() <= INLINE_STR_CAP {
+        crate::heap::allocate_str_inline(text.as_bytes(), ascii, char_len)
+    } else {
+        crate::heap::allocate_str_heap(text.to_owned(), ascii, char_len)
+    }
+}
+
+/// Copies `text` into a fresh string object, computing metadata once.
+#[inline]
+pub(crate) fn str_alloc_slice(text: &str) -> i64 {
+    let ascii = text.is_ascii();
+    let char_len = if ascii {
+        text.len()
+    } else {
+        text.chars().count()
+    };
+    str_alloc_slice_meta(text, ascii, char_len)
+}
+
+/// Concatenates `left` and `right` into a fresh string object using supplied
+/// metadata; the caller has already checked the length against `isize::MAX`.
+#[inline]
+pub(crate) fn str_alloc_concat(left: &str, right: &str, ascii: bool, char_len: usize) -> i64 {
+    str_alloc_concat_bytes(left.as_bytes(), right.as_bytes(), ascii, char_len)
+}
+
+/// Concatenates two valid UTF-8 byte slices into a fresh string object.
+#[inline]
+pub(crate) fn str_alloc_concat_bytes(
+    left: &[u8],
+    right: &[u8],
+    ascii: bool,
+    char_len: usize,
+) -> i64 {
+    let total = left.len() + right.len();
+    if total <= INLINE_STR_CAP {
+        crate::heap::allocate_str_inline_parts(left, right, ascii, char_len)
+    } else {
+        let mut bytes = Vec::with_capacity(total);
+        bytes.extend_from_slice(left);
+        bytes.extend_from_slice(right);
+        // SAFETY: both operands are Hydro `str` payloads and therefore valid
+        // UTF-8; concatenation preserves UTF-8 validity.
+        let text = unsafe { String::from_utf8_unchecked(bytes) };
+        crate::heap::allocate_str_heap(text, ascii, char_len)
+    }
 }
 
 /// Allocates a PEP 750 `Template` value. Both vectors hold tagged values:
@@ -17152,12 +18647,60 @@ pub(crate) fn file_new_read_encoded_configured(
 ) -> i64 {
     let head = &content[..content.len().min(4)];
     let (resolved, bom) = encoding.detect(head);
-    let body = &content[bom.min(content.len())..];
-    match decode_file_text_errored(body, resolved, &config.errors) {
+    let source_ascii = content.is_ascii() && bom == 0;
+    let decoded: Result<String, Vec<u8>> = match resolved {
+        FileEncoding::Utf8 | FileEncoding::Utf8Sig => {
+            let utf8 = if source_ascii {
+                // ASCII bytes are valid UTF-8, so adopt the buffer without a
+                // second validation pass.
+                Ok(unsafe { String::from_utf8_unchecked(content) })
+            } else {
+                String::from_utf8(content)
+            };
+            match utf8 {
+                Ok(mut text) => {
+                    if bom > 0 && bom <= text.len() {
+                        text.drain(..bom);
+                    }
+                    Ok(text)
+                }
+                Err(error) => {
+                    let bytes = error.into_bytes();
+                    let skip = bom.min(bytes.len());
+                    match decode_file_text_errored(&bytes[skip..], resolved, &config.errors) {
+                        Ok(text) => Ok(text),
+                        Err(_) => Err(bytes),
+                    }
+                }
+            }
+        }
+        FileEncoding::Ascii => {
+            let skip = bom.min(content.len());
+            if content[skip..].is_ascii() {
+                Ok(String::from_utf8(content).unwrap())
+            } else {
+                match decode_file_text_errored(&content[skip..], resolved, &config.errors) {
+                    Ok(text) => Ok(text),
+                    Err(_) => Err(content),
+                }
+            }
+        }
+        _ => {
+            let skip = bom.min(content.len());
+            match decode_file_text_errored(&content[skip..], resolved, &config.errors) {
+                Ok(text) => Ok(text),
+                Err(_) => Err(content),
+            }
+        }
+    };
+    match decoded {
         Ok(text) => {
-            let (translated, mask) = translate_read_newlines(&text, config.newline);
+            let (translated, mask) = translate_read_newlines_owned(text, config.newline);
             let mut inner = FileInner::new(
-                Some(FileBody::Read(translated.chars().collect())),
+                Some(FileBody::Read(ReadText::new_mapped(
+                    translated,
+                    source_ascii.then_some(true),
+                ))),
                 0,
                 resolved,
                 bom,
@@ -17180,7 +18723,7 @@ pub(crate) fn file_new_read_encoded_configured(
                 .store(mask, std::sync::atomic::Ordering::Release);
             alloc(KIND_FILE, ObjData::File(state))
         }
-        Err(_) => alloc(
+        Err(content) => alloc(
             KIND_FILE,
             ObjData::File(FileState::new_read_lazy(
                 path, content, encoding, resolved, bom, &config,
@@ -17440,7 +18983,13 @@ pub(crate) fn file_new_read_write_encoded_configured(
 /// Updates the shared buffering mode of an existing file stream.
 pub(crate) fn file_configure_buffer(file: i64, mode: BufferMode) {
     if let Some(state) = as_file(file) {
-        state.lock().buffer_mode = mode;
+        let binary = state.binary;
+        let writable = state.writable;
+        let encoding = state.encoding;
+        let newline = state.newline;
+        let mut inner = state.lock();
+        inner.buffer_mode = mode;
+        inner.write_fast_cap = write_fast_cap(binary, writable, encoding, newline, &inner);
     }
 }
 
@@ -17449,6 +18998,13 @@ pub(crate) fn file_configure_buffer(file: i64, mode: BufferMode) {
 pub(crate) fn file_set_path_display(file: i64, display: PathDisplay) {
     if let Some(state) = as_file(file) {
         state.set_path_display(display);
+    }
+}
+
+/// Sets the explicitly supplied encoding name reported by `file.encoding`.
+pub(crate) fn file_set_encoding_display(file: i64, display: Option<String>) {
+    if let Some(state) = as_file(file) {
+        state.set_encoding_display(display);
     }
 }
 
@@ -17471,6 +19027,8 @@ pub(crate) fn file_binary_view(source: i64) -> Option<i64> {
         newline_mask: AtomicU8::new(file.newline_mask.load(std::sync::atomic::Ordering::Acquire)),
         path_display: Mutex::new(file.path_display_value()),
         writable: file.writable,
+        encoding_display: Mutex::new(file.encoding_display()),
+        plus: file.plus_mode(),
     };
     Some(alloc(KIND_FILE, ObjData::File(wrapped)))
 }
@@ -17489,6 +19047,8 @@ pub(crate) fn file_wrap(source: i64, class: FileClass) -> Option<i64> {
         newline_mask: AtomicU8::new(file.newline_mask.load(std::sync::atomic::Ordering::Acquire)),
         path_display: Mutex::new(file.path_display_value()),
         writable: file.writable,
+        encoding_display: Mutex::new(file.encoding_display()),
+        plus: file.plus_mode(),
     };
     Some(alloc(KIND_FILE, ObjData::File(wrapped)))
 }
@@ -20395,7 +21955,7 @@ pub(crate) fn to_string(v: i64) -> String {
         // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
         if let Some(obj) = unsafe { as_obj(v) } {
             return match obj.data_ref() {
-                ObjDataRef::Str(s) => s.text().clone(),
+                ObjDataRef::Str(s) => s.as_str().to_string(),
                 // Internal accumulator: renders the text it will finish as.
                 ObjDataRef::StrBuilder(state) => match state {
                     StrBuilderState::Building(text) => text.clone(),

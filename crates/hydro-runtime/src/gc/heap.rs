@@ -2880,6 +2880,15 @@ struct ScopedRoots {
 /// Size of the per-thread ring of recently created native objects.
 const RECENT_ROOTS: usize = 256;
 
+/// Batch size used when parking freshly allocated values in the scoped roots.
+/// It must not exceed [`RECENT_ROOTS`] so every value in an unflushed batch is
+/// still remembered by [`note_recent`].
+pub(crate) const SCOPED_ROOT_BATCH: usize = 32;
+const _: () = assert!(
+    SCOPED_ROOT_BATCH <= RECENT_ROOTS,
+    "scoped-root batch must fit in the recent-object ring"
+);
+
 thread_local! {
     /// Registration of the calling thread; `None` outside the runtime (and in
     /// local-heap mode before `hydro_runtime_init` registered the main thread).
@@ -3269,7 +3278,7 @@ pub(crate) fn root_values(values: &[i64]) -> usize {
 /// exists; a collection between two allocations would free the earlier ones.
 /// The last [`RECENT_ROOTS`] objects stay rooted, which covers every such
 /// builder without a marker per site. A no-op outside the runtime.
-#[inline(never)]
+#[inline(always)]
 pub(crate) fn note_recent(value: i64) {
     SCOPED_ROOTS.with(|state| {
         let mut state = state.borrow_mut();
@@ -3292,11 +3301,28 @@ pub(crate) fn note_recent(value: i64) {
 /// until the enclosing [`root_values`] marker is released (a temporary in a
 /// native helper). The permanent vector is never touched, so nested cache
 /// roots are safe. A no-op outside the runtime.
+#[inline(always)]
 pub(crate) fn push_scoped_root(value: i64) {
     SCOPED_ROOTS.with(|state| {
         let mut state = state.borrow_mut();
         if state.active {
             state.roots.push(value);
+        }
+    });
+}
+
+/// Pushes every value in `values` onto the calling thread's scoped
+/// out-of-stack roots in one TLS borrow.
+///
+/// Only callers whose values are all protected by the recent-object ring until
+/// they are parked here may leave a batch larger than 1 unrooted; see
+/// [`SCOPED_ROOT_BATCH`].
+#[inline(always)]
+pub(crate) fn push_scoped_roots(values: &[i64]) {
+    SCOPED_ROOTS.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.active {
+            state.roots.extend_from_slice(values);
         }
     });
 }
@@ -3746,6 +3772,87 @@ pub(crate) fn allocate_typed<T>(kind: u32, value: T) -> i64 {
     allocate_via(move |pool| pool.allocate_typed(kind, value))
 }
 
+/// Allocates a `KIND_STR` object holding an inline string.
+///
+/// `bytes.len()` must be at most the inline string capacity; the pool copies
+/// exactly the written bytes into an in-place `StrData` payload and installs
+/// the fast-view fields directly.
+#[inline]
+pub(crate) fn allocate_str_inline(bytes: &[u8], ascii: bool, char_len: usize) -> i64 {
+    allocate_via(move |pool| unsafe { pool.allocate_str_inline(bytes, ascii, char_len) })
+}
+
+/// Whether a native batch operation may defer collection checks to the next
+/// allocation: local heap, not in stress mode. Shared heaps keep the checks
+/// so concurrent marking still stops mutators at allocation safepoints.
+#[inline]
+pub(crate) fn can_defer_collection() -> bool {
+    if shared() {
+        return false;
+    }
+    HEAP.with(|cell| !cell.borrow().stress)
+}
+
+/// Local-heap allocation that registers the object but skips the collection
+/// check. Used only when the caller roots every produced value and the whole
+/// batch belongs to the returned result, so deferring the collection to the
+/// next ordinary allocation cannot delay reclamation of garbage created here.
+#[inline]
+fn allocate_deferred_local<T>(kind: u32, value: T) -> i64 {
+    HEAP.with(|cell| {
+        let mut heap = cell.borrow_mut();
+        let raw = heap.pool.allocate_typed(kind, value);
+        let (tagged, pending) = finish_registration(&mut heap, raw);
+        if let Some(addr) = pending {
+            push_work(addr);
+        }
+        drop(heap);
+        note_recent(tagged);
+        tagged
+    })
+}
+
+pub(crate) fn allocate_typed_deferred<T>(kind: u32, value: T) -> i64 {
+    allocate_deferred_local(kind, value)
+}
+
+/// Deferred inline-string allocation matching [`allocate_str_inline`], with
+/// the same root/registration contract as [`allocate_typed_deferred`].
+#[inline]
+pub(crate) fn allocate_str_inline_deferred(bytes: &[u8], ascii: bool, char_len: usize) -> i64 {
+    HEAP.with(|cell| {
+        let mut heap = cell.borrow_mut();
+        let raw = unsafe { heap.pool.allocate_str_inline(bytes, ascii, char_len) };
+        let (tagged, pending) = finish_registration(&mut heap, raw);
+        if let Some(addr) = pending {
+            push_work(addr);
+        }
+        drop(heap);
+        note_recent(tagged);
+        tagged
+    })
+}
+
+/// Allocates a `KIND_STR` object holding the concatenation of two inline
+/// slices (`first.len() + second.len()` within the inline capacity).
+#[inline]
+pub(crate) fn allocate_str_inline_parts(
+    first: &[u8],
+    second: &[u8],
+    ascii: bool,
+    char_len: usize,
+) -> i64 {
+    allocate_via(move |pool| unsafe {
+        pool.allocate_str_inline_parts(first, second, ascii, char_len)
+    })
+}
+
+/// Allocates a `KIND_STR` object whose payload owns `text`.
+#[inline]
+pub(crate) fn allocate_str_heap(text: String, ascii: bool, char_len: usize) -> i64 {
+    allocate_via(move |pool| pool.allocate_str_heap(text, ascii, char_len))
+}
+
 /// Shared body of [`allocate`] and [`allocate_typed`]; `make` creates the
 /// object in the pool once the heap is locked (or borrowed).
 #[inline(always)]
@@ -3846,6 +3953,16 @@ fn register_box_locked_via<F: FnOnce(&mut alloc::ObjectPool) -> *mut HydroObj>(
     make: F,
 ) -> (i64, Option<usize>) {
     let raw = make(&mut heap.pool);
+    finish_registration(heap, raw)
+}
+
+/// Completes registration of an object `make` already created in `heap.pool`.
+///
+/// The object is appended to `objects` and inserted into `addresses` before
+/// the tagged handle is returned; the `MARKING` transition happens under the
+/// same heap lock, matching [`register_box_locked`] exactly.
+#[inline(always)]
+fn finish_registration(heap: &mut HeapState, raw: *mut HydroObj) -> (i64, Option<usize>) {
     let addr = raw as usize;
     debug_assert_eq!(
         addr & TAG_MASK as usize,

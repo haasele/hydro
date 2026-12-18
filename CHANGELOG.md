@@ -6,6 +6,42 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (P28 fast text-file line I/O)
+
+### Performance
+- Text `open()` streams now use a compact native `FileState` payload with a
+  user-space encode buffer: `write` appends ASCII text to the buffer and
+  flushes at the configured buffer size (or on `flush`/`close`/`seek`/`tell`/
+  `fileno`/before reads) instead of issuing a syscall per line. The cached
+  fast-path threshold skips per-call newline/encoding/read-state checks, and
+  file-method dispatch, inline-string layout, empty-spec `int` f-string
+  formatting and plain `str + str` concatenation (reading the object's
+  fast-view header) avoid attribute-table, payload-indirection and temporary
+  layout overhead.
+- Text snapshots decode once; `read()` reads the file once, while iteration/
+  `readline`/`readlines` split lines from the decoded text using byte-exact
+  chunk boundaries and the same `encoding`/`errors`/`newline` behavior
+  (including CRLF pairs split across the read-ahead boundary and
+  `errors="replace"`). `readlines()` allocates each line directly into the
+  returned list in one lock; local non-stress collections are deferred for
+  inline line batches whose values all belong to that list. Text `tell()`/
+  `seek()` keep Hydro's character-unit cookies (binary streams count bytes).
+- Release benchmark (`benchmarks/hydro/textio_fast.py`, 80,000 lines,
+  `taskset -c 2`, default GC; before: 6846-6998 ns/line write, 376-392 ns/line
+  iteration, 277-281 ns/line `readlines`, 9.3-9.9 ms `read`; after 10 runs:
+  129-138 ns/line write, 44-49 ns/line iteration, 20-26 ns/line `readlines`,
+  1.9-2.1 ms `read` (one 3.3 ms collection pause); CPython 3.14.9: 120 ns/line
+  write, 93 ns/line iteration, 49 ns/line `readlines`, 1.6 ms `read`).
+
+### Tests
+- `tests/modules/textio_fast.py` differentially covers mode/attribute/close
+  behavior, reading styles and limits, universal/CRLF/newline modes, encoding
+  and error handlers over invalid UTF-8, buffering and line buffering,
+  mixed `r+`/`w+`/`a+` read/write, text/binary mix-ups, descriptor-backed
+  streams, subclassing, files larger than the buffer and GC churn against
+  CPython 3.14.9, including under `HYDRO_GC_THRESHOLD=50` and
+  `HYDRO_GC_STRESS=1`; existing io/file tests pass unchanged.
+
 ## Unreleased (P24 lru_cache and async generators)
 
 ### Performance

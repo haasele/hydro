@@ -5748,7 +5748,9 @@ fn io_open_fd(args: &[i64]) -> i64 {
             return raised;
         }
     };
-    open_fd_file(fd, owned, &parsed.mode, file_encoding, config)
+    let opened = open_fd_file(fd, owned, &parsed.mode, file_encoding, config);
+    value::file_set_encoding_display(opened, parsed.encoding.clone());
+    opened
 }
 
 #[cfg(not(unix))]
@@ -5890,6 +5892,9 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
                 let unbuffered = config.buffer == value::BufferMode::Unbuffered;
                 use std::io::Read as _;
                 let mut content = Vec::new();
+                if let Ok(metadata) = file.metadata() {
+                    content.reserve(usize::try_from(metadata.len()).unwrap_or(0));
+                }
                 if let Err(error) = file.read_to_end(&mut content) {
                     return os_failure(&path, &error);
                 }
@@ -5979,6 +5984,7 @@ pub(crate) fn io_open(args: &[i64]) -> i64 {
             }
         }
     };
+    value::file_set_encoding_display(opened, parsed.encoding.clone());
     // An unbuffered binary stream is the raw `io.FileIO`, exactly like
     // `io.open(fd, 'wb', 0)` for a descriptor.
     if mode_binary && unbuffered {

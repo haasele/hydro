@@ -117,7 +117,22 @@ pub(crate) fn call(
     let Some(_recursion) = crate::fiber::enter_python_call() else {
         return crate::fiber::recursion_error();
     };
+    // Hot file-method calls match the raw method bytes directly and skip
+    // decoding the name; every other receiver or file method falls through
+    // to the shared dispatch below.
+    if let Some(file) = value::as_file(obj) {
+        if !name.is_null() && name_len != 0 && name_len <= isize::MAX as usize {
+            // SAFETY: ABI contract: `name..name+name_len` is readable; length checked above.
+            let raw = unsafe { std::slice::from_raw_parts(name, name_len) };
+            if let Some(result) = file_hot_call(file, obj, raw, argc, argv) {
+                return result;
+            }
+        }
+    }
     if let Some(method) = decode_name_borrowed(name, name_len) {
+        if let Some(result) = file_try_call(obj, method, argc, argv) {
+            return result;
+        }
         if method == HIDDEN_ANEXT_AWAIT {
             return hydro_anext_await(obj);
         }
@@ -5735,6 +5750,9 @@ fn plain_instance_method_call(
 /// user code ahead of the call, so evaluating arguments after the lookup is
 /// observably identical to evaluating them before the method call.
 pub(crate) fn plain_method_receiver(obj: i64, name: &str) -> bool {
+    if let Some(file) = value::as_file(obj) {
+        return file_plain_method_bytes(file, name.as_bytes());
+    }
     if value::is_plain_builtin(obj) {
         let receiver_type = value::type_name(obj);
         return builtin_type_method_names(receiver_type)
@@ -10043,13 +10061,26 @@ fn file_attr(obj: i64, attr: &str) -> i64 {
         // `TextIOWrapper.buffer`: the binary stream underneath a text file.
         // Binary streams have no `.buffer` of their own.
         "buffer" if !binary => value::file_binary_view(obj).unwrap_or(NONE),
-        "mode" => value::str_alloc(format!("{mode}{}", if binary { "b" } else { "" })),
+        "mode" => {
+            let mut text = String::with_capacity(4);
+            text.push(mode);
+            if binary {
+                text.push('b');
+            }
+            if file.plus_mode() {
+                text.push('+');
+            }
+            value::str_alloc(text)
+        }
         "closed" => value::bool_value(closed),
         "encoding" => {
             if binary {
                 NONE
             } else {
-                value::str_alloc("UTF-8".to_string())
+                let display = file
+                    .encoding_display()
+                    .unwrap_or_else(|| "UTF-8".to_string());
+                value::str_alloc(display)
             }
         }
         _ => attribute_error(obj, attr),
@@ -10117,13 +10148,21 @@ fn process_attr(obj: i64, attr: &str) -> i64 {
 /// Borrowed method-name decoder with the same `NULL`, empty, length and UTF-8
 /// rejection as [`decode_name`]. Callers must not keep the returned
 /// string past the lifetime of the input buffer.
-fn decode_name_borrowed<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
+#[inline]
+pub(crate) fn decode_name_borrowed<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
     if ptr.is_null() || len == 0 || len > isize::MAX as usize {
         return None;
     }
     // SAFETY: ABI contract: `ptr..ptr+len` is readable; length checked above.
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    std::str::from_utf8(bytes).ok()
+    // Method names are almost always short ASCII; avoid the UTF-8 validator
+    // call on that path and fall back for non-ASCII bytes.
+    if bytes.is_ascii() {
+        // SAFETY: ASCII bytes are valid UTF-8.
+        Some(unsafe { std::str::from_utf8_unchecked(bytes) })
+    } else {
+        std::str::from_utf8(bytes).ok()
+    }
 }
 
 /// Decodes the method name. `None` covers `NULL`, empty and non-UTF-8 names,
@@ -18935,6 +18974,147 @@ fn std_stream_is_tty(fd: i32) -> bool {
     }
 }
 
+/// File-receiver arm of [`plain_method_receiver`] over raw method-name bytes:
+/// every accepted name is ASCII, so non-UTF-8 bytes cannot match and need no
+/// separate validation.
+#[inline]
+pub(crate) fn file_plain_method_bytes(file: &value::FileState, name: &[u8]) -> bool {
+    match name {
+        b"write" | b"readline" | b"readlines" => true,
+        b"closed" => false,
+        b"readall" | b"readinto" | b"read1" => file.binary(),
+        b"close" | b"read" | b"writelines" | b"flush" | b"tell" | b"seek" | b"truncate"
+        | b"fileno" | b"isatty" | b"readable" | b"writable" | b"seekable" | b"__enter__"
+        | b"__exit__" => true,
+        _ => false,
+    }
+}
+
+fn file_method_name(method: &str) -> bool {
+    matches!(
+        method,
+        "close"
+            | "closed"
+            | "read"
+            | "readline"
+            | "readlines"
+            | "readall"
+            | "readinto"
+            | "read1"
+            | "write"
+            | "writelines"
+            | "flush"
+            | "tell"
+            | "seek"
+            | "truncate"
+            | "fileno"
+            | "isatty"
+            | "readable"
+            | "writable"
+            | "seekable"
+            | "__enter__"
+            | "__exit__"
+    )
+}
+
+/// Hot dispatch for native file objects: avoids the method-name allocation,
+/// argument-vector copy and receiver-kind cascade. Non-file receivers, names
+/// that are not file methods, and an invalid `argv` for `argc > 0` fall
+/// through to the generic path.
+fn file_try_call(obj: i64, method: &str, argc: usize, argv: *const i64) -> Option<i64> {
+    let file = value::as_file(obj)?;
+    if let Some(result) = file_hot_call(file, obj, method.as_bytes(), argc, argv) {
+        return Some(result);
+    }
+    if !file_method_name(method) {
+        return None;
+    }
+    let args: &[i64] = if argc == 0 {
+        &[]
+    } else {
+        if argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>() {
+            return None;
+        }
+        // SAFETY: checked above; caller contract.
+        unsafe { std::slice::from_raw_parts(argv, argc) }
+    };
+    Some(file_method(obj, method, args))
+}
+
+/// Direct dispatch for the three file methods on the hot write/read paths.
+/// Any other method or arity returns `None` so [`file_try_call`] /
+/// [`file_method`] keep their exact checks and diagnostics.
+#[inline]
+fn file_hot_call(
+    file: &value::FileState,
+    obj: i64,
+    method: &[u8],
+    argc: usize,
+    argv: *const i64,
+) -> Option<i64> {
+    if matches!(method, b"write") {
+        if argc != 1 || argv.is_null() {
+            return None;
+        }
+        // SAFETY: `argc == 1` and the caller guarantees `argv` is readable.
+        let arg = unsafe { *argv };
+        return Some(file_write_call(file, obj, arg));
+    }
+    if argc != 0 {
+        return None;
+    }
+    match method {
+        b"readline" => Some(file_readline_call(file)),
+        b"readlines" => Some(file_readlines_call(file)),
+        _ => None,
+    }
+}
+
+fn file_write_call(file: &value::FileState, obj: i64, arg: i64) -> i64 {
+    if file.binary() {
+        // Reuse the generic binary-write path for its exact error handling.
+        return file_method(obj, "write", &[arg]);
+    }
+    if let Some(plain) = value::plain_str_data(arg) {
+        return match file.write_plain(plain.as_str(), plain.is_ascii(), plain.char_len()) {
+            Ok(count) => ops::int_result(i64::try_from(count).unwrap_or(value::MAX_INT)),
+            Err(error) => value::raise_file_error(error),
+        };
+    }
+    let Some(text) = value::as_str(arg) else {
+        return type_error(format!(
+            "write() argument 1 must be str, not {}",
+            value::type_name(arg)
+        ));
+    };
+    match file.write(text) {
+        Ok(count) => ops::int_result(i64::try_from(count).unwrap_or(value::MAX_INT)),
+        Err(error) => value::raise_file_error(error),
+    }
+}
+
+fn file_readline_call(file: &value::FileState) -> i64 {
+    match file.readline_value(None) {
+        Ok(Some(value)) => value,
+        // `readline` returns ""/b"" at end of file, unlike iteration.
+        Ok(None) => {
+            if file.binary() {
+                value::bytes_from_slice(b"")
+            } else {
+                value::str_from_bytes(b"")
+            }
+        }
+        Err(error) => value::raise_file_error(error),
+    }
+}
+
+fn file_readlines_call(file: &value::FileState) -> i64 {
+    match file.readlines_value() {
+        Ok(lines) => lines,
+        Err(error) => value::raise_file_error(error),
+    }
+}
+
 fn file_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     let Some(file) = value::as_file(obj) else {
         return attribute_error(obj, method);
@@ -19050,58 +19230,35 @@ fn file_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("file", method, args.len(), 0, 1) {
                 return err;
             }
+            if args.first().copied() == Some(NONE) {
+                return type_error(
+                    "'NoneType' object cannot be interpreted as an integer".to_string(),
+                );
+            }
             let limit = match file_count(method, args.first().copied()) {
                 Ok(limit) => limit,
                 Err(err) => return err,
             };
-            if file.binary() {
-                match file.readline_bytes(limit) {
-                    // `readline` returns b"" at end of file, unlike iteration.
-                    Ok(line) => value::bytes_new(line.unwrap_or_default()),
-                    Err(error) => value::raise_file_error(error),
+            match file.readline_value(limit) {
+                Ok(Some(value)) => value,
+                // `readline` returns ""/b"" at end of file, unlike iteration.
+                Ok(None) => {
+                    if file.binary() {
+                        value::bytes_from_slice(b"")
+                    } else {
+                        value::str_from_bytes(b"")
+                    }
                 }
-            } else {
-                match file.readline(limit) {
-                    // `readline` returns "" at end of file, unlike iteration.
-                    Ok(line) => value::str_alloc(line.unwrap_or_default()),
-                    Err(error) => value::raise_file_error(error),
-                }
+                Err(error) => value::raise_file_error(error),
             }
         }
         "readlines" => {
             if let Some(err) = check_arity("file", method, args.len(), 0, 0) {
                 return err;
             }
-            // Build the result incrementally: the list must be reachable
-            // before the per-line values are allocated.
-            if file.binary() {
-                let lines = match file.readlines_bytes() {
-                    Ok(lines) => lines,
-                    Err(error) => return value::raise_file_error(error),
-                };
-                let result = value::list_new(Vec::new());
-                for line in lines {
-                    let item = value::bytes_new(line);
-                    container::list_append(result, item);
-                    if exc::pending() {
-                        return NONE;
-                    }
-                }
-                result
-            } else {
-                let lines = match file.readlines() {
-                    Ok(lines) => lines,
-                    Err(error) => return value::raise_file_error(error),
-                };
-                let result = value::list_new(Vec::new());
-                for line in lines {
-                    let item = value::str_alloc(line);
-                    container::list_append(result, item);
-                    if exc::pending() {
-                        return NONE;
-                    }
-                }
-                result
+            match file.readlines_value() {
+                Ok(lines) => lines,
+                Err(error) => value::raise_file_error(error),
             }
         }
         "write" => {
@@ -19133,13 +19290,26 @@ fn file_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                     Err(error) => value::raise_file_error(error),
                 }
             } else {
-                let text = match str_arg(method, 1, args[0]) {
-                    Ok(text) => text,
-                    Err(err) => return err,
-                };
-                match file.write(&text) {
-                    Ok(count) => ops::int_result(i64::try_from(count).unwrap_or(value::MAX_INT)),
-                    Err(error) => value::raise_file_error(error),
+                if let Some(plain) = value::plain_str_data(args[0]) {
+                    match file.write_plain(plain.as_str(), plain.is_ascii(), plain.char_len()) {
+                        Ok(count) => {
+                            ops::int_result(i64::try_from(count).unwrap_or(value::MAX_INT))
+                        }
+                        Err(error) => value::raise_file_error(error),
+                    }
+                } else {
+                    let Some(text) = value::as_str(args[0]) else {
+                        return type_error(format!(
+                            "write() argument 1 must be str, not {}",
+                            value::type_name(args[0])
+                        ));
+                    };
+                    match file.write(text) {
+                        Ok(count) => {
+                            ops::int_result(i64::try_from(count).unwrap_or(value::MAX_INT))
+                        }
+                        Err(error) => value::raise_file_error(error),
+                    }
                 }
             }
         }
@@ -19238,7 +19408,12 @@ fn file_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                 },
             };
             match file.seek(offset, whence) {
-                Ok(()) => NONE,
+                Ok(()) => match file.tell() {
+                    Ok(position) => {
+                        ops::int_result(i64::try_from(position).unwrap_or(value::MAX_INT))
+                    }
+                    Err(error) => value::raise_file_error(error),
+                },
                 Err(error) => value::raise_file_error(error),
             }
         }

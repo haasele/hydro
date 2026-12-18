@@ -2124,29 +2124,35 @@ pub extern "C" fn hydro_all(iterable: i64) -> i64 {
     builtins::all(iterable)
 }
 
-/// Copies the static format spec passed by generated code. A missing buffer
-/// is treated as the empty spec.
-fn format_spec(ptr: *const c_uchar, len: usize) -> String {
-    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
-        return String::new();
-    }
-    // SAFETY: ABI contract: `ptr..ptr+len` is readable; length checked above.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
 /// Formats one f-string field: `value` with the static `spec` and a
 /// conversion flag (`0` none, `1` `!s`, `2` `!r`, `3` `!a`).
 ///
 /// Invalid specs raise `ValueError`; wrong operand types raise `TypeError`.
 #[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI contract: caller passes a readable byte slot.
 pub extern "C" fn hydro_format_value(
     value: i64,
     spec: *const c_uchar,
     spec_len: usize,
     conversion: u8,
 ) -> i64 {
-    let spec = format_spec(spec, spec_len);
+    if conversion == 0 && (spec.is_null() || spec_len == 0) && value::is_int(value) {
+        return format::int_value(value >> 3);
+    }
+    // Copy the static format spec passed by generated code only when needed.
+    // A missing/oversized buffer is treated as the empty spec, and valid UTF-8
+    // is borrowed instead of copied.
+    let spec: std::borrow::Cow<'_, str> =
+        if spec.is_null() || spec_len == 0 || spec_len > isize::MAX as usize {
+            std::borrow::Cow::Borrowed("")
+        } else {
+            // SAFETY: ABI contract: `spec..spec+spec_len` is readable; length checked above.
+            let bytes = unsafe { std::slice::from_raw_parts(spec, spec_len) };
+            match std::str::from_utf8(bytes) {
+                Ok(text) => std::borrow::Cow::Borrowed(text),
+                Err(_) => std::borrow::Cow::Owned(String::from_utf8_lossy(bytes).into_owned()),
+            }
+        };
     match format::format_value(value, &spec, conversion) {
         Ok(text) => value::str_alloc(text),
         Err(error) => exc::raise_with_message(error.tag, &error.message),
@@ -2516,9 +2522,14 @@ pub extern "C" fn hydro_plain_method_receiver(
     if name.is_null() || name_len > (1 << 20) {
         return 0;
     }
-    // SAFETY: the ABI contract requires `name..name+name_len` to be readable.
-    let bytes = unsafe { std::slice::from_raw_parts(name, name_len) };
-    let Ok(text) = std::str::from_utf8(bytes) else {
+    // File receivers only accept ASCII method names, so raw bytes match
+    // directly (non-UTF-8 bytes cannot match and yield 0 below).
+    if let Some(file) = value::as_file(value) {
+        // SAFETY: the ABI contract requires `name..name+name_len` to be readable.
+        let bytes = unsafe { std::slice::from_raw_parts(name, name_len) };
+        return i32::from(methods::file_plain_method_bytes(file, bytes));
+    }
+    let Some(text) = methods::decode_name_borrowed(name, name_len) else {
         return 0;
     };
     i32::from(methods::plain_method_receiver(value, text))
