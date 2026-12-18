@@ -1488,6 +1488,51 @@ pub extern "C" fn hydro_global_delete(
     crate::core::globals::delete_value(&module, &name)
 }
 
+/// The read-site cache of [`hydro_global_get`]: the bound value, or `None`
+/// when the slow path must resolve (and cache) the name.
+fn global_get_cached(
+    module_ptr: *const c_uchar,
+    module_len: usize,
+    name_ptr: *const c_uchar,
+    name_len: usize,
+) -> Option<i64> {
+    // Read-site cache: a function that reads a module global (a function,
+    // class or constant) resolves the slot once per site and afterwards loads
+    // it directly, as CPython's `LOAD_GLOBAL` does with its dict-entry cache.
+    // The text is compared on every hit, so a recycled name buffer cannot
+    // return another binding.
+    if !module_ptr.is_null() && !name_ptr.is_null() && module_len > 0 && name_len > 0 {
+        // SAFETY: ABI contract: both buffers are readable for their length.
+        let (module_bytes, name_bytes) = unsafe {
+            (
+                std::slice::from_raw_parts(module_ptr, module_len),
+                std::slice::from_raw_parts(name_ptr, name_len),
+            )
+        };
+        let index = ((name_ptr as usize >> 3) ^ (name_len << 5)) & (GLOBAL_SITES - 1);
+        let cached = GLOBAL_SITE_CACHE.with(|cache| cache[index].get());
+        if let Some(slot) = cached {
+            if slot.is_for(module_bytes, name_bytes) {
+                if let Some(value) = slot.get() {
+                    return Some(value);
+                }
+            }
+        }
+        if let (Ok(module), Ok(name)) = (
+            std::str::from_utf8(module_bytes),
+            std::str::from_utf8(name_bytes),
+        ) {
+            if let Some(slot) = crate::core::globals::slot(module, name) {
+                if let Some(value) = slot.get() {
+                    GLOBAL_SITE_CACHE.with(|cache| cache[index].set(Some(slot)));
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Number of slots in the per-thread global read-site cache.
 const GLOBAL_SITES: usize = 256;
 
@@ -1510,39 +1555,8 @@ pub extern "C" fn hydro_global_get(
     name_ptr: *const c_uchar,
     name_len: usize,
 ) -> i64 {
-    // Read-site cache: a function that reads a module global (a function,
-    // class or constant) resolves the slot once per site and afterwards loads
-    // it directly, as CPython's `LOAD_GLOBAL` does with its dict-entry cache.
-    // The text is compared on every hit, so a recycled name buffer cannot
-    // return another binding.
-    if !module_ptr.is_null() && !name_ptr.is_null() && module_len > 0 && name_len > 0 {
-        // SAFETY: ABI contract: both buffers are readable for their length.
-        let (module_bytes, name_bytes) = unsafe {
-            (
-                std::slice::from_raw_parts(module_ptr, module_len),
-                std::slice::from_raw_parts(name_ptr, name_len),
-            )
-        };
-        let index = ((name_ptr as usize >> 3) ^ (name_len << 5)) & (GLOBAL_SITES - 1);
-        let cached = GLOBAL_SITE_CACHE.with(|cache| cache[index].get());
-        if let Some(slot) = cached {
-            if slot.is_for(module_bytes, name_bytes) {
-                if let Some(value) = slot.get() {
-                    return value;
-                }
-            }
-        }
-        if let (Ok(module), Ok(name)) = (
-            std::str::from_utf8(module_bytes),
-            std::str::from_utf8(name_bytes),
-        ) {
-            if let Some(slot) = crate::core::globals::slot(module, name) {
-                if let Some(value) = slot.get() {
-                    GLOBAL_SITE_CACHE.with(|cache| cache[index].set(Some(slot)));
-                    return value;
-                }
-            }
-        }
+    if let Some(value) = global_get_cached(module_ptr, module_len, name_ptr, name_len) {
+        return value;
     }
     let (Some(module), Some(name)) = (
         required_name_ref(module_ptr, module_len),
