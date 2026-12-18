@@ -5051,8 +5051,78 @@ static DEQUE_CLASS_PTR: AtomicI64 = AtomicI64::new(0);
 static DEQUE_VALID_EPOCH: AtomicU64 = AtomicU64::new(u64::MAX);
 static DEQUE_VALID_MASK: AtomicU64 = AtomicU64::new(0);
 
+/// Per-thread cache of an exact deque instance's hidden state handle. The
+/// cache entry is invalidated by the heap generation, the class epoch (which
+/// also advances on every collection, so a freed address cannot alias a new
+/// object), and the instance's attribute version (reserved attributes are
+/// stored in the same table, so `setattr`/`delattr` still bump it).
+#[derive(Clone, Copy)]
+struct DequeStateCache {
+    valid: bool,
+    generation: u64,
+    class_epoch: u64,
+    attr_version: u64,
+    obj: i64,
+    present: bool,
+    handle: i64,
+}
+
+const DEQUE_STATE_CACHE_EMPTY: DequeStateCache = DequeStateCache {
+    valid: false,
+    generation: u64::MAX,
+    class_epoch: u64::MAX,
+    attr_version: u64::MAX,
+    obj: 0,
+    present: false,
+    handle: NONE,
+};
+
+thread_local! {
+    static DEQUE_STATE_CACHE: std::cell::Cell<DequeStateCache> =
+        const { std::cell::Cell::new(DEQUE_STATE_CACHE_EMPTY) };
+}
+
+fn deque_state_handle_exact(attrs: &value::Attributes, obj: i64) -> Option<i64> {
+    let generation = heap::generation();
+    let epoch = value::class_epoch();
+    let version = attrs.generation();
+    let cached = DEQUE_STATE_CACHE.with(std::cell::Cell::get);
+    if cached.valid
+        && cached.obj == obj
+        && cached.generation == generation
+        && cached.class_epoch == epoch
+        && cached.attr_version == version
+    {
+        return cached.present.then_some(cached.handle);
+    }
+    let handle = attrs.get(DEQUE_STATE_ATTR);
+    if value::class_epoch() == epoch
+        && heap::generation() == generation
+        && attrs.generation() == version
+    {
+        DEQUE_STATE_CACHE.with(|cell| {
+            cell.set(DequeStateCache {
+                valid: true,
+                generation,
+                class_epoch: epoch,
+                attr_version: version,
+                obj,
+                present: handle.is_some(),
+                handle: handle.unwrap_or(NONE),
+            })
+        });
+    }
+    handle
+}
+
 fn deque_state_handle(obj: i64) -> Option<i64> {
-    value::instance_attr(obj, DEQUE_STATE_ATTR)
+    let Some(instance) = value::as_instance(obj) else {
+        return value::instance_attr(obj, DEQUE_STATE_ATTR);
+    };
+    if deque_cached_class() == Some(instance.class) {
+        return deque_state_handle_exact(&instance.attrs, obj);
+    }
+    instance.attrs.get(DEQUE_STATE_ATTR)
 }
 
 fn deque_state_items(handle: i64) -> Vec<i64> {
@@ -5114,10 +5184,29 @@ fn deque_create_state(obj: i64, incoming: &[i64]) -> Option<i64> {
 }
 
 fn deque_ensure_state(obj: i64) -> Option<i64> {
-    if !deque_instance(obj) {
+    let Some(instance) = value::as_instance(obj) else {
+        // Preserve the instance-attribute path for non-ordinary instance-like
+        // values (for example an exception instance that still subclasses a
+        // deque class).
+        if !deque_instance(obj) {
+            return None;
+        }
+        if let Some(state) = value::instance_attr(obj, DEQUE_STATE_ATTR) {
+            return Some(state);
+        }
+        return deque_create_state(obj, &[]);
+    };
+    let class = deque_cached_class()?;
+    if instance.class == class {
+        if let Some(state) = deque_state_handle_exact(&instance.attrs, obj) {
+            return Some(state);
+        }
+        return deque_create_state(obj, &[]);
+    }
+    if !value::is_subclass_of(instance.class, class) {
         return None;
     }
-    if let Some(state) = value::instance_attr(obj, DEQUE_STATE_ATTR) {
+    if let Some(state) = instance.attrs.get(DEQUE_STATE_ATTR) {
         return Some(state);
     }
     deque_create_state(obj, &[])
@@ -6920,6 +7009,7 @@ pub(crate) fn clear_deque_cache() {
     DEQUE_CLASS_GEN.store(u64::MAX, AtomicOrdering::Release);
     DEQUE_VALID_MASK.store(0, AtomicOrdering::Relaxed);
     DEQUE_VALID_EPOCH.store(u64::MAX, AtomicOrdering::Release);
+    DEQUE_STATE_CACHE.with(|cell| cell.set(DEQUE_STATE_CACHE_EMPTY));
 }
 
 /// Whether `obj` is a deque instance (exact class or subclass). Exact-class
@@ -6978,14 +7068,19 @@ pub(crate) fn deque_try_call(
     if argc > 0 && argv.is_null() {
         return None;
     }
-    let mut call_args = Vec::with_capacity(argc + 1);
-    call_args.push(obj);
+    // Every deque operation accepted above takes at most three arguments
+    // besides `self`, so the call buffer fits on the stack without allocating.
+    let mut call_args = [NONE; 4];
+    call_args[0] = obj;
     if argc > 0 {
+        if argc >= call_args.len() {
+            return None;
+        }
         // SAFETY: argc and argv come from the method binder's argv buffer.
         let rest = unsafe { std::slice::from_raw_parts(argv, argc) };
-        call_args.extend_from_slice(rest);
+        call_args[1..=argc].copy_from_slice(rest);
     }
-    Some(deque_call(op, &call_args))
+    Some(deque_call(op, &call_args[..argc + 1]))
 }
 
 /// Identity-stable `collections.deque` class.

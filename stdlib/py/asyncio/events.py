@@ -30,6 +30,21 @@ import warnings
 
 from . import format_helpers
 
+try:
+    import _contextvars as _cv
+    _run_context0 = _cv._hydro_run_context0
+    _run_context1 = _cv._hydro_run_context1
+    _run_context_args = _cv._hydro_run_context_args
+except AttributeError:
+    def _run_context0(context, callback):
+        return context.run(callback)
+
+    def _run_context1(context, callback, arg):
+        return context.run(callback, arg)
+
+    def _run_context_args(context, callback, args):
+        return context.run(callback, *args)
+
 
 class Handle:
     """Object returned by callback registration methods."""
@@ -92,11 +107,21 @@ class Handle:
 
     def _run(self):
         try:
-            self._context.run(self._callback, *self._args)
+            context = self._context
+            callback = self._callback
+            args = self._args
+            argc = len(args)
+            if argc == 0:
+                _run_context0(context, callback)
+            elif argc == 1:
+                _run_context1(context, callback, args[0])
+            else:
+                _run_context_args(context, callback, args)
         except (SystemExit, KeyboardInterrupt):
             raise
         except BaseException as exc:
             self._run_exception(exc)
+        context = callback = args = None
         self = None  # Needed to break cycles when an exception occurs.
 
     def _run_exception(self, exc):

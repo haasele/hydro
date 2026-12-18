@@ -4102,17 +4102,15 @@ fn quoted_parameter_names(names: &[&str]) -> String {
 }
 
 /// CPython's `missing_arguments` message (`positional` or `keyword-only`),
-/// listing every missing name in signature order.
-fn missing_arguments_message(function: &str, kind: &str, names: &[&str]) -> Option<String> {
-    if names.is_empty() {
-        return None;
-    }
-    Some(format!(
+/// listing every missing name in signature order. The caller only invokes it
+/// for a non-empty `names` list, so successful binds never render a name.
+fn missing_arguments_message(function: &str, kind: &str, names: &[&str]) -> String {
+    format!(
         "{function}() missing {} required {kind} argument{}: {}",
         names.len(),
         if names.len() == 1 { "" } else { "s" },
         quoted_parameter_names(names)
-    ))
+    )
 }
 
 /// CPython's `too_many_positional` message.
@@ -4258,6 +4256,51 @@ pub(crate) fn call_kw(
                             complete = false;
                             break;
                         }
+                    }
+                }
+                // Native functions with a full signature and trampoline
+                // (`asyncio.sleep(delay, result=None)`, native methods with
+                // optional trailing parameters) bind omitted trailing
+                // positional defaults directly from the signature slots. A
+                // missing required parameter or any non-positional kind falls
+                // through to the generic binder so its error wording and
+                // keyword-only/`**kwargs` semantics stay exact.
+                if matches!(&func.body, FunctionBody::Native { .. })
+                    && signature.iter().all(|param| {
+                        !param.name.starts_with('\0')
+                            && matches!(param.kind, ParamKind::Positional | ParamKind::PosOnly)
+                    })
+                    && argc <= signature.len()
+                    && signature
+                        .iter()
+                        .filter(|param| param.default.is_none())
+                        .count()
+                        <= argc
+                {
+                    // SAFETY: caller contract; `argc` values are readable (checked
+                    // non-null above when `argc > 0`).
+                    let args: &[i64] = if argc == 0 {
+                        &[]
+                    } else {
+                        unsafe { std::slice::from_raw_parts(argv, argc) }
+                    };
+                    let mut slots = [NONE; FAST_SLOTS];
+                    let mut complete = true;
+                    for (index, param) in signature.iter().enumerate() {
+                        if index < argc {
+                            slots[index] = args[index];
+                        } else {
+                            match param.default {
+                                Some(default) => slots[index] = default,
+                                None => {
+                                    complete = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if complete {
+                        return call_full_entry(entry, &slots[..signature.len()]);
                     }
                 }
             }
@@ -5934,9 +5977,11 @@ pub(crate) fn call_kw(
         .filter(|(index, _)| slots[*index].is_none())
         .map(|(_, param)| param.name.as_str())
         .collect();
-    if let Some(message) = missing_arguments_message(&display(), "positional", &missing_positional)
-    {
-        return exc::raise_with_message(TYPE_ERROR, &message);
+    if !missing_positional.is_empty() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &missing_arguments_message(&display(), "positional", &missing_positional),
+        );
     }
     let missing_keyword_only: Vec<&str> = signature
         .iter()
@@ -5948,10 +5993,11 @@ pub(crate) fn call_kw(
         .filter(|(index, _)| slots[*index].is_none())
         .map(|(_, param)| param.name.as_str())
         .collect();
-    if let Some(message) =
-        missing_arguments_message(&display(), "keyword-only", &missing_keyword_only)
-    {
-        return exc::raise_with_message(TYPE_ERROR, &message);
+    if !missing_keyword_only.is_empty() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &missing_arguments_message(&display(), "keyword-only", &missing_keyword_only),
+        );
     }
 
     // Every value bound into `slots` (and the native keyword keyword/value

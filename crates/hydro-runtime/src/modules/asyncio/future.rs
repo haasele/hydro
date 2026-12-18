@@ -24,6 +24,12 @@ pub(crate) const FUT_EXCEPTION: &str = "\0aio_exception";
 pub(crate) const FUT_EXCEPTION_TB: &str = "\0aio_exception_tb";
 pub(crate) const FUT_LOOP: &str = "\0aio_loop";
 pub(crate) const FUT_CALLBACKS: &str = "\0aio_callbacks";
+/// Fast single-callback storage: one pending `(fn, context)` pair kept in two
+/// hidden attributes avoids allocating a callback list for the common case.
+/// When a second callback is added the pair is promoted into `FUT_CALLBACKS`
+/// and these attributes are removed.
+pub(crate) const FUT_CALLBACK_FN: &str = "\0aio_callback_fn";
+pub(crate) const FUT_CALLBACK_CTX: &str = "\0aio_callback_ctx";
 pub(crate) const FUT_SOURCE_TB: &str = "\0aio_source_tb";
 pub(crate) const FUT_CANCEL_MSG: &str = "\0aio_cancel_msg";
 pub(crate) const FUT_CANCELLED_EXC: &str = "\0aio_cancelled_exc";
@@ -79,6 +85,64 @@ impl RootGuard {
 impl Drop for RootGuard {
     fn drop(&mut self) {
         heap::release_roots(self.mark);
+    }
+}
+
+/// Registers a stack-resident root array with the active precise root set.
+///
+/// The caller keeps the array alive and unmodified-or-replaced with other
+/// valid tagged values while the guard is live; [`Drop`] pops the range in
+/// LIFO order. Unlike [`RootGuard`], this pushes one `(base, count)` range
+/// instead of copying every value into the thread-local scoped-root vector.
+pub(crate) struct StackRootGuard {
+    token: usize,
+    base: *const i64,
+    len: usize,
+}
+
+impl StackRootGuard {
+    #[inline]
+    pub(crate) fn push(values: &[i64]) -> StackRootGuard {
+        StackRootGuard {
+            token: crate::gc::roots::scope_push(values.as_ptr(), values.len()),
+            base: values.as_ptr(),
+            len: values.len(),
+        }
+    }
+
+    /// Replaces one rooted slot through the registered pointer. Used for
+    /// stack arrays that are filled incrementally after `push` (the raw write
+    /// keeps the compiler's unused-assignment analysis honest).
+    #[inline]
+    pub(crate) fn put(&self, index: usize, value: i64) {
+        assert!(index < self.len, "rooted slot index out of range");
+        // SAFETY: `push` registered a live array of `len` slots owned by the
+        // caller for the lifetime of this guard.
+        unsafe {
+            (self.base.cast_mut()).add(index).write(value);
+        }
+    }
+}
+
+impl Drop for StackRootGuard {
+    #[inline]
+    fn drop(&mut self) {
+        // The rooted values live in the caller's stack array and are updated
+        // through that array after `push`; observe the final contents so the
+        // compiler's unused-write analysis knows they are consumed by the
+        // collector's pointer walk.
+        if self.len != 0 && !self.base.is_null() {
+            // SAFETY: the caller keeps the array alive until this guard drops.
+            std::hint::black_box(unsafe { std::slice::from_raw_parts(self.base, self.len) });
+        }
+        crate::gc::roots::scope_pop(self.token);
+    }
+}
+
+fn clear_single_callback_attrs(obj: i64) {
+    if value::instance_attr(obj, FUT_CALLBACK_FN).is_some() {
+        let _ = value::instance_remove_attr(obj, FUT_CALLBACK_FN);
+        let _ = value::instance_remove_attr(obj, FUT_CALLBACK_CTX);
     }
 }
 
@@ -321,7 +385,8 @@ fn future_make_cancelled_error(obj: i64) -> i64 {
         return NONE;
     }
     let message = future_cancel_message(obj);
-    let _roots = RootGuard::new(&[class, message]);
+    let root_buf = [class, message];
+    let _roots = StackRootGuard::push(&root_buf);
     if message == NONE {
         crate::builtins::call(class, 0, std::ptr::null())
     } else {
@@ -399,7 +464,8 @@ pub(crate) fn future_set_cancel_message(obj: i64, value: i64) -> i64 {
 }
 
 pub(crate) fn future_init_internal(obj: i64, loop_arg: i64) -> i64 {
-    let _roots = RootGuard::new(&[obj, loop_arg]);
+    let root_buf = [obj, loop_arg, NONE, NONE];
+    let _roots = StackRootGuard::push(&root_buf);
     // Only the loop and the state are stored eagerly. Every other hidden
     // attribute reads as its default (`None`/`False`) while absent, so a fresh
     // future carries two attributes instead of twelve (each store costs a
@@ -412,6 +478,8 @@ pub(crate) fn future_init_internal(obj: i64, loop_arg: i64) -> i64 {
             FUT_EXCEPTION,
             FUT_EXCEPTION_TB,
             FUT_CALLBACKS,
+            FUT_CALLBACK_FN,
+            FUT_CALLBACK_CTX,
             FUT_SOURCE_TB,
             FUT_CANCEL_MSG,
             FUT_CANCELLED_EXC,
@@ -432,7 +500,7 @@ pub(crate) fn future_init_internal(obj: i64, loop_arg: i64) -> i64 {
     } else {
         loop_arg
     };
-    heap::push_scoped_root(loop_value);
+    _roots.put(1, loop_value);
     value::instance_set_attrs_str(
         obj,
         &[
@@ -470,12 +538,12 @@ pub(crate) fn future_init_internal(obj: i64, loop_arg: i64) -> i64 {
         }
     };
     if let Some(extract) = extract {
-        heap::push_scoped_root(extract);
+        _roots.put(2, extract);
         let captured = crate::builtins::call(extract, 0, std::ptr::null());
         if exc::pending() {
             exc::clear();
         } else {
-            heap::push_scoped_root(captured);
+            _roots.put(3, captured);
             value::instance_setattr_str(obj, FUT_SOURCE_TB, captured);
         }
     }
@@ -489,6 +557,7 @@ pub(crate) fn future_reset_pending_for_reuse(obj: i64, loop_value: i64) -> bool 
     if !is_exact_future(obj) {
         return false;
     }
+    clear_single_callback_attrs(obj);
     value::instance_set_attrs_str(
         obj,
         &[
@@ -510,11 +579,18 @@ pub(crate) fn future_reset_pending_for_reuse(obj: i64, loop_value: i64) -> bool 
 /// callback-list entry. Returns `TRUE` on success; `FALSE` keeps the generic
 /// callback path (existing callbacks, multiple waiters or a settled Future).
 pub(crate) fn future_add_task_waiter_internal(obj: i64, task: i64) -> i64 {
-    let _roots = RootGuard::new(&[obj, task]);
-    let mut out = [None, None, None, None];
+    let root_buf = [obj, task];
+    let _roots = StackRootGuard::push(&root_buf);
+    let mut out = [None, None, None, None, None];
     value::instance_get_attrs(
         obj,
-        &[FUT_LOOP, FUT_STATE, FUT_CALLBACKS, FUT_TASK_WAITER],
+        &[
+            FUT_LOOP,
+            FUT_STATE,
+            FUT_CALLBACKS,
+            FUT_TASK_WAITER,
+            FUT_CALLBACK_FN,
+        ],
         &mut out,
     );
     if out[0].unwrap_or(NONE) == NONE {
@@ -524,6 +600,7 @@ pub(crate) fn future_add_task_waiter_internal(obj: i64, task: i64) -> i64 {
     if state != FUTURE_PENDING
         || out[2].unwrap_or(NONE) != NONE
         || out[3].unwrap_or(NONE) != NONE
+        || out[4].unwrap_or(NONE) != NONE
     {
         return FALSE;
     }
@@ -608,12 +685,14 @@ pub(crate) fn future_make_cancelled_error_internal(obj: i64) -> i64 {
         value::instance_setattr_str(obj, FUT_CANCELLED_EXC, NONE);
         return stored;
     }
-    let _roots = RootGuard::new(&[obj]);
+    let root_buf = [obj];
+    let _roots = StackRootGuard::push(&root_buf);
     future_make_cancelled_error(obj)
 }
 
 fn future_cancel_pending(obj: i64, msg: i64) -> i64 {
-    let _roots = RootGuard::new(&[obj, msg]);
+    let root_buf = [obj, msg];
+    let _roots = StackRootGuard::push(&root_buf);
     value::instance_set_attrs_str(
         obj,
         &[
@@ -638,7 +717,8 @@ pub(crate) fn future_cancel_internal(obj: i64, msg: i64) -> i64 {
 }
 
 fn future_set_result_pending(obj: i64, result: i64) -> i64 {
-    let _roots = RootGuard::new(&[obj, result]);
+    let root_buf = [obj, result];
+    let _roots = StackRootGuard::push(&root_buf);
     value::instance_set_attrs_str(
         obj,
         &[
@@ -668,24 +748,25 @@ pub(crate) fn future_set_exception_internal(obj: i64, exception: i64) -> i64 {
 }
 
 fn future_set_exception_pending(obj: i64, exception: i64) -> i64 {
-    let _roots = RootGuard::new(&[obj, exception]);
+    let root_buf = [obj, exception, NONE, NONE, NONE];
+    let _roots = StackRootGuard::push(&root_buf);
     let mut exception_value;
     if exc::is_exception_class(exception) {
         exception_value = crate::builtins::call(exception, 0, std::ptr::null());
         if exc::pending() {
             return NONE;
         }
-        heap::push_scoped_root(exception_value);
+        _roots.put(2, exception_value);
         if future_state(obj) != FUTURE_PENDING {
             return raise_invalid_state("invalid state");
         }
     } else {
         exception_value = exception;
+        _roots.put(2, exception_value);
     }
     if value::exception_data(exception_value).is_none() {
         return exc::raise_with_message(TYPE_ERROR, "invalid exception object");
     }
-    heap::push_scoped_root(exception_value);
 
     let stop_class = exc::exception_class(STOP_ITERATION);
     if exc::pending() {
@@ -700,7 +781,7 @@ fn future_set_exception_pending(obj: i64, exception: i64) -> i64 {
             "StopIteration interacts badly with generators and cannot be raised into a Future";
         let original = exception_value;
         let runtime_error = exc::exception_value(RUNTIME_ERROR, MESSAGE, vec![MESSAGE.to_string()]);
-        heap::push_scoped_root(runtime_error);
+        _roots.put(3, runtime_error);
         let _ = exc::exception_setattr(runtime_error, "__cause__", original);
         if exc::pending() {
             return NONE;
@@ -710,15 +791,15 @@ fn future_set_exception_pending(obj: i64, exception: i64) -> i64 {
             return NONE;
         }
         exception_value = runtime_error;
+        _roots.put(2, exception_value);
     }
-    heap::push_scoped_root(exception_value);
 
     let traceback = exc::exception_attr(exception_value, "__traceback__").unwrap_or(NONE);
     if exc::pending() {
         return NONE;
     }
     if traceback != NONE {
-        heap::push_scoped_root(traceback);
+        _roots.put(4, traceback);
     }
     value::instance_set_attrs_str(
         obj,
@@ -755,7 +836,8 @@ pub(crate) fn future_get_result_internal(obj: i64) -> i64 {
         if exc::pending() {
             return NONE;
         }
-        let _roots = RootGuard::new(&[obj, error]);
+        let root_buf = [obj, error];
+        let _roots = StackRootGuard::push(&root_buf);
         return exc::raise_value(error);
     }
     if state != FUTURE_FINISHED {
@@ -769,8 +851,8 @@ pub(crate) fn future_get_result_internal(obj: i64) -> i64 {
             exc::set_exception_traceback(exception, traceback);
         }
         value::instance_setattr_str(obj, FUT_EXCEPTION_TB, NONE);
-        let _roots = RootGuard::new(&[exception]);
-        heap::push_scoped_root(exception);
+        let root_buf = [exception];
+        let _roots = StackRootGuard::push(&root_buf);
         return exc::raise_value(exception);
     }
     out[2].unwrap_or(NONE)
@@ -791,7 +873,8 @@ pub(crate) fn future_get_exception_internal(obj: i64) -> i64 {
         if exc::pending() {
             return NONE;
         }
-        let _roots = RootGuard::new(&[obj, error]);
+        let root_buf = [obj, error];
+        let _roots = StackRootGuard::push(&root_buf);
         return exc::raise_value(error);
     }
     if state != FUTURE_FINISHED {
@@ -806,9 +889,14 @@ pub(crate) fn future_get_exception_internal(obj: i64) -> i64 {
 }
 
 pub(crate) fn future_add_done_callback_internal(obj: i64, fn_val: i64, context: i64) -> i64 {
-    let _roots = RootGuard::new(&[obj, fn_val, context]);
-    let mut out = [None, None, None];
-    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_STATE, FUT_CALLBACKS], &mut out);
+    let root_buf = [obj, fn_val, context, NONE];
+    let _roots = StackRootGuard::push(&root_buf);
+    let mut out = [None, None, None, None, None];
+    value::instance_get_attrs(
+        obj,
+        &[FUT_LOOP, FUT_STATE, FUT_CALLBACKS, FUT_CALLBACK_FN, FUT_CALLBACK_CTX],
+        &mut out,
+    );
     let loop_value = out[0].unwrap_or(NONE);
     if loop_value == NONE {
         return exc::raise_with_message(RUNTIME_ERROR, "uninitialized Future object");
@@ -817,11 +905,11 @@ pub(crate) fn future_add_done_callback_internal(obj: i64, fn_val: i64, context: 
         .and_then(value::as_integer)
         .unwrap_or(FUTURE_PENDING);
     let context_value = if context == NONE {
-        let copied = crate::modules::contextvars::call("copy_context", &[]);
+        let copied = crate::modules::contextvars::copy_context_internal();
         if exc::pending() {
             return NONE;
         }
-        heap::push_scoped_root(copied);
+        _roots.put(2, copied);
         copied
     } else {
         context
@@ -833,25 +921,48 @@ pub(crate) fn future_add_done_callback_internal(obj: i64, fn_val: i64, context: 
     }
 
     let callbacks = out[2].unwrap_or(NONE);
-    if callbacks == NONE {
-        let list = value::list_new(vec![fn_val, context_value]);
-        heap::push_scoped_root(list);
-        value::instance_setattr_str(obj, FUT_CALLBACKS, list);
-        NONE
-    } else {
+    if callbacks != NONE {
         let _ = container::list_append(callbacks, fn_val);
         if exc::pending() {
             return NONE;
         }
         let _ = container::list_append(callbacks, context_value);
+        return NONE;
+    }
+    if let Some(old_fn) = out[3] {
+        let old_ctx = out[4].unwrap_or(NONE);
+        let list = value::list_new(vec![old_fn, old_ctx, fn_val, context_value]);
+        _roots.put(3, list);
+        value::instance_setattr_str(obj, FUT_CALLBACKS, list);
+        clear_single_callback_attrs(obj);
+        NONE
+    } else {
+        value::instance_set_attrs_str(
+            obj,
+            &[
+                (FUT_CALLBACK_FN, fn_val),
+                (FUT_CALLBACK_CTX, context_value),
+            ],
+        );
         NONE
     }
 }
 
 pub(crate) fn future_remove_done_callback_internal(obj: i64, fn_val: i64) -> i64 {
-    let _roots = RootGuard::new(&[obj, fn_val]);
-    let mut out = [None, None, None];
-    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_CALLBACKS, FUT_TASK_WAITER], &mut out);
+    let root_buf = [obj, fn_val, NONE, NONE, NONE];
+    let _roots = StackRootGuard::push(&root_buf);
+    let mut out = [None, None, None, None, None];
+    value::instance_get_attrs(
+        obj,
+        &[
+            FUT_LOOP,
+            FUT_CALLBACKS,
+            FUT_TASK_WAITER,
+            FUT_CALLBACK_FN,
+            FUT_CALLBACK_CTX,
+        ],
+        &mut out,
+    );
     if !out[0].is_some_and(|item| item != NONE) {
         return exc::raise_with_message(RUNTIME_ERROR, "uninitialized Future object");
     }
@@ -866,10 +977,40 @@ pub(crate) fn future_remove_done_callback_internal(obj: i64, fn_val: i64) -> i64
         }
     }
     let callbacks = out[1].unwrap_or(NONE);
+    _roots.put(2, callbacks);
     if callbacks == NONE {
+        let Some(single_fn) = out[3] else {
+            return tagged_int(removed);
+        };
+        let single_ctx = out[4].unwrap_or(NONE);
+        _roots.put(3, single_fn);
+        _roots.put(4, single_ctx);
+        if single_fn == fn_val {
+            removed += 1;
+            clear_single_callback_attrs(obj);
+            return tagged_int(removed);
+        }
+        let equality = container::equals(single_fn, fn_val);
+        if exc::pending() {
+            return NONE;
+        }
+        if equality {
+            removed += 1;
+            // Mirror the list path: the snapshot decision overwrites any
+            // re-entrant mutation the equality hook performed.
+            value::instance_setattr_str(obj, FUT_CALLBACKS, NONE);
+            clear_single_callback_attrs(obj);
+            return tagged_int(removed);
+        }
+        if removed == 0 {
+            return tagged_int(0);
+        }
+        let list = value::list_new(vec![single_fn, single_ctx]);
+        _roots.put(2, list);
+        value::instance_setattr_str(obj, FUT_CALLBACKS, list);
+        clear_single_callback_attrs(obj);
         return tagged_int(removed);
     }
-    heap::push_scoped_root(callbacks);
     let Some(items) = value::as_list(callbacks) else {
         return tagged_int(removed);
     };
@@ -910,25 +1051,44 @@ pub(crate) fn future_remove_done_callback_internal(obj: i64, fn_val: i64) -> i64
         value::instance_setattr_str(obj, FUT_CALLBACKS, NONE);
     } else {
         let list = value::list_new(kept);
-        heap::push_scoped_root(list);
+        _roots.put(2, list);
         value::instance_setattr_str(obj, FUT_CALLBACKS, list);
     }
     tagged_int(removed)
 }
 
 pub(crate) fn future_schedule_callbacks_internal(obj: i64) -> i64 {
-    let _roots = RootGuard::new(&[obj]);
+    let root_buf = [obj, NONE, NONE, NONE, NONE, NONE];
+    let _roots = StackRootGuard::push(&root_buf);
     super::task::task_unregister_if_task(obj);
 
-    let mut out = [None, None, None];
+    let mut out = [None, None, None, None, None, None];
     value::instance_get_attrs(
         obj,
-        &[FUT_CALLBACKS, FUT_LOOP, FUT_TASK_WAITER],
+        &[
+            FUT_CALLBACKS,
+            FUT_LOOP,
+            FUT_TASK_WAITER,
+            FUT_CALLBACK_FN,
+            FUT_CALLBACK_CTX,
+            FUT_STATE,
+        ],
         &mut out,
     );
     let callbacks = out[0].unwrap_or(NONE);
     let task_waiter = out[2].unwrap_or(NONE);
     let loop_value = out[1].unwrap_or(NONE);
+    let single_fn = out[3];
+    let single_ctx = out[4].unwrap_or(NONE);
+    let exact_done_task = out[5]
+        .and_then(value::as_integer)
+        .is_some_and(|state| state != FUTURE_PENDING)
+        && super::task::is_exact_task(obj);
+    _roots.put(1, loop_value);
+    _roots.put(2, task_waiter);
+    _roots.put(3, single_fn.unwrap_or(NONE));
+    _roots.put(4, single_ctx);
+    _roots.put(5, callbacks);
     if task_waiter != NONE {
         value::instance_setattr_str(obj, FUT_TASK_WAITER, NONE);
         let _ = super::task::schedule_task_wakeup(loop_value, task_waiter, obj);
@@ -936,30 +1096,61 @@ pub(crate) fn future_schedule_callbacks_internal(obj: i64) -> i64 {
             return NONE;
         }
     }
-    if callbacks == NONE {
-        return NONE;
-    }
-    heap::push_scoped_root(callbacks);
-    value::instance_setattr_str(obj, FUT_CALLBACKS, NONE);
-    if let Some(items) = value::as_list(callbacks) {
-        let mut index = 0;
-        while index + 1 < items.len() {
-            let callback = items[index];
-            let context = items[index + 1];
-            if super::task::try_schedule_cached_wakeup(loop_value, callback, obj, context).is_none() {
-                let _ = super::schedule_soon(loop_value, callback, obj, context);
+    if callbacks != NONE {
+        value::instance_setattr_str(obj, FUT_CALLBACKS, NONE);
+        let mut step_handle_reused = false;
+        if let Some(items) = value::as_list(callbacks) {
+            let mut index = 0;
+            while index + 1 < items.len() {
+                let callback = items[index];
+                let context = items[index + 1];
+                if super::task::try_schedule_cached_wakeup(loop_value, callback, obj, context)
+                    .is_none()
+                {
+                    let mut scheduled = None;
+                    if exact_done_task && !step_handle_reused {
+                        if let Some(handle) = super::task::try_reuse_step_handle_for_done_callback(
+                            loop_value, obj, callback, context,
+                        ) {
+                            step_handle_reused = true;
+                            scheduled = Some(handle);
+                        }
+                    }
+                    if scheduled.is_none() {
+                        let _ = super::schedule_soon(loop_value, callback, obj, context);
+                    }
+                }
+                if exc::pending() {
+                    return NONE;
+                }
+                index += 2;
             }
-            if exc::pending() {
-                return NONE;
+        }
+    } else if let Some(callback) = single_fn {
+        clear_single_callback_attrs(obj);
+        if super::task::try_schedule_cached_wakeup(loop_value, callback, obj, single_ctx).is_none() {
+            let mut scheduled = None;
+            if exact_done_task {
+                if let Some(handle) = super::task::try_reuse_step_handle_for_done_callback(
+                    loop_value, obj, callback, single_ctx,
+                ) {
+                    scheduled = Some(handle);
+                }
             }
-            index += 2;
+            if scheduled.is_none() {
+                let _ = super::schedule_soon(loop_value, callback, obj, single_ctx);
+            }
+        }
+        if exc::pending() {
+            return NONE;
         }
     }
     NONE
 }
 
 pub(crate) fn future_awaited_by_add_internal(fut: i64, waiter: i64) -> i64 {
-    let _roots = RootGuard::new(&[fut, waiter]);
+    let root_buf = [fut, waiter, NONE];
+    let _roots = StackRootGuard::push(&root_buf);
     if !is_future_instance(fut) || !is_future_instance(waiter) {
         return NONE;
     }
@@ -976,13 +1167,14 @@ pub(crate) fn future_awaited_by_add_internal(fut: i64, waiter: i64) -> i64 {
     if exc::pending() {
         return NONE;
     }
-    heap::push_scoped_root(set);
+    _roots.put(2, set);
     value::instance_setattr_str(fut, FUT_AWAITED_BY, set);
     NONE
 }
 
 pub(crate) fn future_awaited_by_discard_internal(fut: i64, waiter: i64) -> i64 {
-    let _roots = RootGuard::new(&[fut, waiter]);
+    let root_buf = [fut, waiter];
+    let _roots = StackRootGuard::push(&root_buf);
     if !is_future_instance(fut) || !is_future_instance(waiter) {
         return NONE;
     }
@@ -1013,7 +1205,8 @@ pub(crate) fn future_awaited_by_get(obj: i64) -> i64 {
     if current == NONE {
         return NONE;
     }
-    let _roots = RootGuard::new(&[obj, current]);
+    let root_buf = [obj, current];
+    let _roots = StackRootGuard::push(&root_buf);
     if value::is_plain_set(current) {
         value::frozenset_from_set(current)
     } else {
@@ -1030,7 +1223,8 @@ pub(crate) fn future_blocking_get(obj: i64) -> i64 {
 }
 
 pub(crate) fn future_blocking_set(obj: i64, value: i64) -> i64 {
-    let _roots = RootGuard::new(&[obj, value]);
+    let root_buf = [obj, value];
+    let _roots = StackRootGuard::push(&root_buf);
     if !ensure_alive_runtime(obj) {
         return NONE;
     }
@@ -1056,7 +1250,8 @@ pub(crate) fn future_log_traceback_get(obj: i64) -> i64 {
 }
 
 pub(crate) fn future_log_traceback_set(obj: i64, value: i64) -> i64 {
-    let _roots = RootGuard::new(&[obj, value]);
+    let root_buf = [obj, value];
+    let _roots = StackRootGuard::push(&root_buf);
     let is_true = value::truthy(value);
     if exc::pending() {
         return NONE;
@@ -1462,28 +1657,44 @@ extern "C" fn future_loop_get_entry(argv: *const i64) -> i64 {
 extern "C" fn future_callbacks_get_entry(argv: *const i64) -> i64 {
     // SAFETY: the property binder passes `[self]`.
     let obj = unsafe { *argv };
-    let mut out = [None, None];
-    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_CALLBACKS], &mut out);
+    let mut out = [None, None, None, None];
+    value::instance_get_attrs(
+        obj,
+        &[FUT_LOOP, FUT_CALLBACKS, FUT_CALLBACK_FN, FUT_CALLBACK_CTX],
+        &mut out,
+    );
     if !out[0].is_some_and(|item| item != NONE) {
         return exc::raise_with_message(RUNTIME_ERROR, "Future object is not initialized.");
     }
     let callbacks = out[1].unwrap_or(NONE);
     if callbacks == NONE {
-        return NONE;
+        let Some(single_fn) = out[2] else {
+            return NONE;
+        };
+        let single_ctx = out[3].unwrap_or(NONE);
+        let root_buf = [obj, single_fn, single_ctx, NONE];
+        let _roots = StackRootGuard::push(&root_buf);
+        let tuple = value::tuple_new(vec![single_fn, single_ctx]);
+        _roots.put(3, tuple);
+        return value::list_new(vec![tuple]);
     }
-    let _roots = RootGuard::new(&[obj, callbacks]);
+    let root_buf = [obj, callbacks];
+    let _roots = StackRootGuard::push(&root_buf);
     let Some(items) = value::as_list(callbacks) else {
         return NONE;
     };
     let mut tuples = Vec::with_capacity(items.len() / 2);
     let mut index = 0;
+    let tuple_mark = heap::root_values(&[]);
     while index + 1 < items.len() {
         let tuple = value::tuple_new(vec![items[index], items[index + 1]]);
         heap::push_scoped_root(tuple);
         tuples.push(tuple);
         index += 2;
     }
-    value::list_new(tuples)
+    let result = value::list_new(tuples);
+    heap::release_roots(tuple_mark);
+    result
 }
 
 extern "C" fn future_log_traceback_get_entry(argv: *const i64) -> i64 {

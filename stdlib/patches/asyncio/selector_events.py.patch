@@ -1,0 +1,115 @@
+--- a/asyncio/selector_events.py
++++ b/asyncio/selector_events.py
+@@ -107,6 +107,32 @@
+             self._selector.close()
+             self._selector = None
+ 
++    def _refresh_fast_poll(self):
++        """Recompute the empty-selector fast-path flag.
++
++        Called when selector registrations, self-pipe wakeup state or the
++        overridden ``_process_events`` sentinel change. The per-turn loop only
++        reads ``self._hydro_fast_poll``.
++        """
++        if (self._debug or self._selector is None or
++                getattr(self, '_hydro_process_events_overridden', False)):
++            self._hydro_fast_poll = False
++            return
++        fd_to_key = getattr(self._selector, '_fd_to_key', None)
++        if fd_to_key is None:
++            self._hydro_fast_poll = False
++            return
++        if not fd_to_key:
++            self._hydro_fast_poll = base_events._process_events_is_noop(self)
++            return
++        self._hydro_fast_poll = bool(
++            len(fd_to_key) == 1 and
++            getattr(self, '_hydro_selfpipe_fd', None) in fd_to_key and
++            not getattr(self, '_hydro_wakeup_pending', False) and
++            not getattr(self, '_signal_handlers', None) and
++            base_events._process_events_is_noop(self)
++        )
++
+     def _close_self_pipe(self):
+         self._remove_reader(self._ssock.fileno())
+         self._ssock.close()
+@@ -114,6 +140,9 @@
+         self._csock.close()
+         self._csock = None
+         self._internal_fds -= 1
++        self._hydro_selfpipe_fd = None
++        self._hydro_wakeup_pending = False
++        self._hydro_fast_poll = False
+ 
+     def _make_self_pipe(self):
+         # A self-socket, really. :-)
+@@ -121,12 +150,18 @@
+         self._ssock.setblocking(False)
+         self._csock.setblocking(False)
+         self._internal_fds += 1
++        self._hydro_selfpipe_fd = self._ssock.fileno()
++        self._hydro_wakeup_pending = False
+         self._add_reader(self._ssock.fileno(), self._read_from_self)
+ 
+     def _process_self_data(self, data):
+         pass
+ 
+     def _read_from_self(self):
++        # Cleared before draining: a concurrent writer recording a wakeup
++        # after this point leaves the flag set for the next loop iteration.
++        self._hydro_wakeup_pending = False
++        self._hydro_fast_poll = False
+         while True:
+             try:
+                 data = self._ssock.recv(4096)
+@@ -137,6 +172,7 @@
+                 continue
+             except BlockingIOError:
+                 break
++        self._refresh_fast_poll()
+ 
+     def _write_to_self(self):
+         # This may be called from a different thread, possibly after
+@@ -148,8 +184,10 @@
+         if csock is None:
+             return
+ 
++        self._hydro_fast_poll = False
+         try:
+             csock.send(b'\0')
++            self._hydro_wakeup_pending = True
+         except OSError:
+             if self._debug:
+                 logger.debug("Fail to write a null byte into the "
+@@ -288,6 +326,7 @@
+                                   (handle, writer))
+             if reader is not None:
+                 reader.cancel()
++        self._refresh_fast_poll()
+         return handle
+ 
+     def _remove_reader(self, fd):
+@@ -303,6 +342,7 @@
+         else:
+             self._selector.modify(fd, mask, (None, writer))
+ 
++        self._refresh_fast_poll()
+         if reader is not None:
+             reader.cancel()
+             return True
+@@ -322,6 +362,7 @@
+                                   (reader, handle))
+             if writer is not None:
+                 writer.cancel()
++        self._refresh_fast_poll()
+         return handle
+ 
+     def _remove_writer(self, fd):
+@@ -339,6 +380,7 @@
+         else:
+             self._selector.modify(fd, mask, (reader, None))
+ 
++        self._refresh_fast_poll()
+         if writer is not None:
+             writer.cancel()
+             return True

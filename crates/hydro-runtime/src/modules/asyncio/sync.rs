@@ -106,15 +106,14 @@ pub(crate) fn lock_class() -> i64 {
         ),
     ];
     let values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
-    let roots = heap::root_values(&values);
+    let _roots = super::future::StackRootGuard::push(&values);
     let class = value::class_new_full("Lock".to_string(), NONE, methods, Vec::new());
     if class != NONE && !exc::pending() {
-        let class_roots = heap::root_values(std::slice::from_ref(&class));
+        let class_buf = [class];
+        let _class_roots = super::future::StackRootGuard::push(&class_buf);
         globals::registry_set(LOCK_KEY, class);
         LOCK_CLASS_CACHE.with(|cell| cell.set((heap::generation(), class)));
-        heap::release_roots(class_roots);
     }
-    heap::release_roots(roots);
     class
 }
 
@@ -162,15 +161,14 @@ pub(crate) fn event_class() -> i64 {
         ),
     ];
     let values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
-    let roots = heap::root_values(&values);
+    let _roots = super::future::StackRootGuard::push(&values);
     let class = value::class_new_full("Event".to_string(), NONE, methods, Vec::new());
     if class != NONE && !exc::pending() {
-        let class_roots = heap::root_values(std::slice::from_ref(&class));
+        let class_buf = [class];
+        let _class_roots = super::future::StackRootGuard::push(&class_buf);
         globals::registry_set(EVENT_KEY, class);
         EVENT_CLASS_CACHE.with(|cell| cell.set((heap::generation(), class)));
-        heap::release_roots(class_roots);
     }
-    heap::release_roots(roots);
     class
 }
 
@@ -228,19 +226,20 @@ fn current_loop() -> i64 {
 /// exception on failure.
 fn pending_future_new(loop_value: i64) -> i64 {
     let class = super::future::future_class();
-    let roots = heap::root_values(&[class, loop_value]);
+    let root_buf = [class, loop_value, NONE];
+    let _roots = super::future::StackRootGuard::push(&root_buf);
     let future = value::instance_new(class);
     if future == NONE {
-        heap::release_roots(roots);
         return NONE;
     }
-    let future_roots = heap::root_values(std::slice::from_ref(&future));
+    _roots.put(2, future);
     let init = super::future::future_init_internal(future, loop_value);
     let _ = init;
-    let result = if exc::pending() { NONE } else { future };
-    heap::release_roots(future_roots);
-    heap::release_roots(roots);
-    result
+    if exc::pending() {
+        NONE
+    } else {
+        future
+    }
 }
 
 fn pending_future(loop_value: i64, reuse: bool) -> i64 {
@@ -282,30 +281,24 @@ fn completed_future(owner: i64, key: &str, result: i64) -> i64 {
         }
     }
     let class = super::future::future_class();
-    let roots = heap::root_values(&[owner, class, loop_value, result]);
+    let root_buf = [owner, class, loop_value, result, NONE];
+    let _roots = super::future::StackRootGuard::push(&root_buf);
     let future = value::instance_new(class);
     if future == NONE {
-        heap::release_roots(roots);
         return NONE;
     }
-    let future_roots = heap::root_values(std::slice::from_ref(&future));
+    _roots.put(4, future);
     let init = super::future::future_init_internal(future, loop_value);
     let _ = init;
     if exc::pending() {
-        heap::release_roots(future_roots);
-        heap::release_roots(roots);
         return NONE;
     }
     let set = super::future::future_set_result_internal(future, result);
     let _ = set;
     if exc::pending() {
-        heap::release_roots(future_roots);
-        heap::release_roots(roots);
         return NONE;
     }
     value::instance_setattr_str(owner, key, future);
-    heap::release_roots(future_roots);
-    heap::release_roots(roots);
     future
 }
 
@@ -315,9 +308,9 @@ fn ensure_waiters(obj: i64, key: &str) -> i64 {
         return existing;
     }
     let list = value::list_new(Vec::new());
-    let token = heap::root_values(&[list]);
+    let list_buf = [list];
+    let _root = super::future::StackRootGuard::push(&list_buf);
     value::instance_setattr_str(obj, key, list);
-    heap::release_roots(token);
     list
 }
 
@@ -340,16 +333,13 @@ fn waiter_live(entry: i64) -> bool {
 /// Reports whether any live waiter remains in the lock waiter list. The empty
 /// fast path (uncontended locks) never allocates.
 fn lock_has_live_waiter(waiters: i64) -> bool {
-    let snapshot = match value::list_items_mut(waiters) {
-        Some(items) => {
-            if items.is_empty() {
-                return false;
-            }
-            items.as_slice().to_vec()
-        }
-        None => return false,
+    let Some(items) = value::list_items_mut(waiters) else {
+        return false;
     };
-    snapshot.iter().any(|&entry| waiter_live(entry))
+    if items.is_empty() {
+        return false;
+    }
+    items.iter().any(|&entry| waiter_live(entry))
 }
 
 /// Pops dead waiters from the front and returns the first live entry, or
@@ -365,9 +355,9 @@ fn pop_first_live_waiter(waiters: i64) -> i64 {
             }
             None => return NONE,
         };
-        let token = heap::root_values(std::slice::from_ref(&entry));
+        let entry_buf = [entry];
+        let _root = super::future::StackRootGuard::push(&entry_buf);
         let live = waiter_live(entry);
-        heap::release_roots(token);
         if live {
             return entry;
         }
@@ -376,7 +366,8 @@ fn pop_first_live_waiter(waiters: i64) -> i64 {
 
 fn lock_init_inner(obj: i64) -> i64 {
     let waiters = value::list_new(Vec::new());
-    let token = heap::root_values(&[waiters]);
+    let waiters_buf = [waiters];
+    let _root = super::future::StackRootGuard::push(&waiters_buf);
     value::instance_set_attrs_str(
         obj,
         &[
@@ -386,17 +377,15 @@ fn lock_init_inner(obj: i64) -> i64 {
             (LOCK_DONE_NONE, NONE),
         ],
     );
-    heap::release_roots(token);
     NONE
 }
 
 /// Returns an exact future resolving `result` when the lock is immediately
 /// available, or a pending future after queueing a FIFO waiter.
 fn lock_acquire_future(lock: i64, result: i64, reuse: bool) -> i64 {
-    let token = heap::root_values(&[lock, result]);
-    let out = lock_acquire_future_inner(lock, result, reuse);
-    heap::release_roots(token);
-    out
+    let root_buf = [lock, result];
+    let _roots = super::future::StackRootGuard::push(&root_buf);
+    lock_acquire_future_inner(lock, result, reuse)
 }
 
 fn lock_acquire_future_inner(lock: i64, result: i64, reuse: bool) -> i64 {
@@ -416,16 +405,15 @@ fn lock_acquire_future_inner(lock: i64, result: i64, reuse: bool) -> i64 {
     if future == NONE || exc::pending() {
         return NONE;
     }
-    let future_roots = heap::root_values(std::slice::from_ref(&future));
+    let future_buf = [future];
+    let _future_roots = super::future::StackRootGuard::push(&future_buf);
     let entry = value::tuple_new(vec![future, result]);
     if entry == NONE {
-        heap::release_roots(future_roots);
         return NONE;
     }
-    let entry_roots = heap::root_values(std::slice::from_ref(&entry));
+    let entry_buf = [entry];
+    let _entry_roots = super::future::StackRootGuard::push(&entry_buf);
     let _ = crate::container::list_append(waiters, entry);
-    heap::release_roots(entry_roots);
-    heap::release_roots(future_roots);
     future
 }
 
@@ -439,21 +427,20 @@ fn lock_release_inner(lock: i64) -> i64 {
     if picked == NONE {
         return NONE;
     }
-    let token = heap::root_values(std::slice::from_ref(&picked));
+    let picked_buf = [picked];
+    let _root = super::future::StackRootGuard::push(&picked_buf);
     let (future, result) = waiter_parts(picked);
     if future != NONE {
         value::instance_setattr_str(lock, LOCK_LOCKED, TRUE);
         let _ = super::future::future_set_result_internal(future, result);
     }
-    heap::release_roots(token);
     NONE
 }
 
 fn lock_release(lock: i64) -> i64 {
-    let token = heap::root_values(std::slice::from_ref(&lock));
-    let out = lock_release_inner(lock);
-    heap::release_roots(token);
-    out
+    let lock_buf = [lock];
+    let _root = super::future::StackRootGuard::push(&lock_buf);
+    lock_release_inner(lock)
 }
 
 extern "C" fn lock_init_entry(argv: *const i64) -> i64 {
@@ -462,23 +449,22 @@ extern "C" fn lock_init_entry(argv: *const i64) -> i64 {
     if value::as_instance(obj).is_none() {
         return NONE;
     }
-    let token = heap::root_values(std::slice::from_ref(&obj));
-    let out = lock_init_inner(obj);
-    heap::release_roots(token);
-    out
+    let obj_buf = [obj];
+    let _root = super::future::StackRootGuard::push(&obj_buf);
+    lock_init_inner(obj)
 }
 
 extern "C" fn lock_acquire_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`. `asyncio.create_task(lock.acquire())`
     // expects a coroutine, matching the pure-Python `async def acquire`.
     let lock = unsafe { *argv };
-    let token = heap::root_values(std::slice::from_ref(&lock));
+    let lock_buf = [lock];
+    let _root = super::future::StackRootGuard::push(&lock_buf);
     let coroutine = value::fiber_coroutine_new(
         lock_acquire_coro_entry as *const () as usize,
         "Lock.acquire".to_string(),
         vec![lock],
     );
-    heap::release_roots(token);
     match coroutine {
         Some(coroutine) => coroutine,
         None => exc::raise_with_message(RUNTIME_ERROR, "could not allocate coroutine"),
@@ -504,16 +490,14 @@ extern "C" fn lock_aenter_entry(argv: *const i64) -> i64 {
 extern "C" fn lock_aexit_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self, exc_type, exc, tb]`.
     let lock = unsafe { *argv };
-    let token = heap::root_values(std::slice::from_ref(&lock));
+    let lock_buf = [lock];
+    let _root = super::future::StackRootGuard::push(&lock_buf);
     let out = lock_release_inner(lock);
     let _ = out;
     if exc::pending() {
-        heap::release_roots(token);
         return NONE;
     }
-    let done = completed_future(lock, LOCK_DONE_NONE, NONE);
-    heap::release_roots(token);
-    done
+    completed_future(lock, LOCK_DONE_NONE, NONE)
 }
 
 extern "C" fn lock_release_entry(argv: *const i64) -> i64 {
@@ -547,7 +531,8 @@ extern "C" fn lock_repr_entry(argv: *const i64) -> i64 {
 
 fn event_init_inner(obj: i64) -> i64 {
     let waiters = value::list_new(Vec::new());
-    let token = heap::root_values(&[waiters]);
+    let waiters_buf = [waiters];
+    let _root = super::future::StackRootGuard::push(&waiters_buf);
     value::instance_set_attrs_str(
         obj,
         &[
@@ -556,7 +541,6 @@ fn event_init_inner(obj: i64) -> i64 {
             (EVENT_DONE_TRUE, NONE),
         ],
     );
-    heap::release_roots(token);
     NONE
 }
 
@@ -570,17 +554,16 @@ fn event_wait_inner(obj: i64) -> i64 {
     if future == NONE || exc::pending() {
         return NONE;
     }
-    let future_roots = heap::root_values(std::slice::from_ref(&future));
+    let future_buf = [future];
+    let _future_roots = super::future::StackRootGuard::push(&future_buf);
     let _ = crate::container::list_append(waiters, future);
-    heap::release_roots(future_roots);
     future
 }
 
 fn event_wait(obj: i64) -> i64 {
-    let token = heap::root_values(std::slice::from_ref(&obj));
-    let out = event_wait_inner(obj);
-    heap::release_roots(token);
-    out
+    let obj_buf = [obj];
+    let _root = super::future::StackRootGuard::push(&obj_buf);
+    event_wait_inner(obj)
 }
 
 fn event_set_inner(obj: i64) -> i64 {
@@ -592,13 +575,14 @@ fn event_set_inner(obj: i64) -> i64 {
     if old == NONE {
         return NONE;
     }
-    let old_roots = heap::root_values(std::slice::from_ref(&old));
+    let old_buf = [old];
+    let _old_root = super::future::StackRootGuard::push(&old_buf);
     let snapshot: Vec<i64> = value::as_list(old).map(|items| items.to_vec()).unwrap_or_default();
     if !snapshot.is_empty() {
         let empty = value::list_new(Vec::new());
-        let empty_roots = heap::root_values(std::slice::from_ref(&empty));
+        let empty_buf = [empty];
+        let _empty_root = super::future::StackRootGuard::push(&empty_buf);
         value::instance_setattr_str(obj, EVENT_WAITERS, empty);
-        heap::release_roots(empty_roots);
         for future in snapshot {
             if super::future::future_state(future) == super::future::FUTURE_PENDING {
                 let _ = super::future::future_set_result_internal(future, TRUE);
@@ -608,15 +592,13 @@ fn event_set_inner(obj: i64) -> i64 {
             }
         }
     }
-    heap::release_roots(old_roots);
     NONE
 }
 
 fn event_set(obj: i64) -> i64 {
-    let token = heap::root_values(std::slice::from_ref(&obj));
-    let out = event_set_inner(obj);
-    heap::release_roots(token);
-    out
+    let obj_buf = [obj];
+    let _root = super::future::StackRootGuard::push(&obj_buf);
+    event_set_inner(obj)
 }
 
 fn event_clear(obj: i64) -> i64 {
@@ -630,10 +612,9 @@ extern "C" fn event_init_entry(argv: *const i64) -> i64 {
     if value::as_instance(obj).is_none() {
         return NONE;
     }
-    let token = heap::root_values(std::slice::from_ref(&obj));
-    let out = event_init_inner(obj);
-    heap::release_roots(token);
-    out
+    let obj_buf = [obj];
+    let _root = super::future::StackRootGuard::push(&obj_buf);
+    event_init_inner(obj)
 }
 
 extern "C" fn event_wait_entry(argv: *const i64) -> i64 {

@@ -34,6 +34,33 @@ from . import timeouts
 # is not thread safe. See bpo-11866 for a longer explanation.
 _task_name_counter = itertools.count(1).__next__
 
+# Unbound native Future methods keep the gather hot path from allocating a
+# fresh bound-method object on every child inspection/completion. Exact native
+# Future/Task instances share these implementations; subclasses and the pure
+# Python fallback keep ordinary method dispatch.
+_FutureClass = futures.Future
+_future_done = futures.Future.done
+_future_cancelled = futures.Future.cancelled
+_future_exception = futures.Future.exception
+_future_result = futures.Future.result
+_future_add_done_callback = futures.Future.add_done_callback
+_future_make_cancelled_error = futures.Future._make_cancelled_error
+# Unbound native container methods avoid allocating a fresh bound-method
+# snapshot for every gather child/completion.
+_list_append = list.append
+_dict_get = dict.get
+try:
+    import _asyncio as _asyncio_probe
+    _native_future_class = _asyncio_probe.Future
+    _gather_schedule = _asyncio_probe._hydro_gather_schedule
+    _gather_collect = _asyncio_probe._hydro_gather_collect
+    _gather_state = _asyncio_probe._hydro_gather_state
+except (ImportError, AttributeError):
+    _native_future_class = None
+    _gather_schedule = None
+    _gather_collect = None
+    _gather_state = None
+
 
 def current_task(loop=None):
     """Return a currently executed task."""
@@ -387,13 +414,17 @@ else:
     Task = _CTask = _asyncio.Task
 
 
-def create_task(coro, **kwargs):
-    """Schedule the execution of a coroutine object in a spawn task.
-
-    Return a Task object.
-    """
+def _create_task_impl(coro, **kwargs):
+    """Pure-Python fallback used for custom loops/factories and keywords."""
     loop = events.get_running_loop()
     return loop.create_task(coro, **kwargs)
+
+
+try:
+    import _asyncio as _aio
+    create_task = _aio._hydro_create_task
+except (ImportError, AttributeError):
+    create_task = _create_task_impl
 
 
 # wait() and as_completed() similar to those in PEP 3148.
@@ -938,37 +969,53 @@ def gather(*coros_or_futures, return_exceptions=False):
     iscoroutine = coroutines.iscoroutine
     coroutine_types = coroutines._iscoroutine_typecache
     get_loop = futures._get_loop
+    list_append = _list_append
+    dict_get = _dict_get
     ensure = ensure_future
     add_awaited = futures.future_add_to_awaited_by
     discard_awaited = futures.future_discard_from_awaited_by
+    task_class = Task
+    future_class = _FutureClass
+    # All child-done callbacks are registered synchronously in the caller's
+    # unchanged context; share one snapshot instead of copying per child.
+    callback_context = contextvars.copy_context()
 
     def _done_callback(fut, cur_task=cur_task, children=children,
                        return_exceptions=return_exceptions,
-                       discard_awaited=discard_awaited):
+                       discard_awaited=discard_awaited,
+                       task_class=task_class, future_class=future_class):
         nonlocal nfinished
         nfinished += 1
 
         if cur_task is not None:
             discard_awaited(fut, cur_task)
 
-        if outer is None or outer.done():
-            if not fut.cancelled():
+        cls = fut.__class__
+        exact = cls is task_class or cls is future_class
+        if outer is None or _future_done(outer):
+            if exact:
+                if not _future_cancelled(fut):
+                    # Mark exception retrieved.
+                    _future_exception(fut)
+            elif not fut.cancelled():
                 # Mark exception retrieved.
                 fut.exception()
             return
 
         if not return_exceptions:
-            if fut.cancelled():
+            cancelled = (_future_cancelled(fut) if exact else fut.cancelled())
+            if cancelled:
                 # Check if 'fut' is cancelled first, as
                 # 'fut.exception()' will *raise* a CancelledError
                 # instead of returning it.
-                exc = fut._make_cancelled_error()
+                exc = (_future_make_cancelled_error(fut) if exact
+                       else fut._make_cancelled_error())
                 # gh-157213: children outliving gather() must lose the edge
                 _discard_awaited_by(children, cur_task)
                 outer.set_exception(exc)
                 return
             else:
-                exc = fut.exception()
+                exc = _future_exception(fut) if exact else fut.exception()
                 if exc is not None:
                     _discard_awaited_by(children, cur_task)
                     outer.set_exception(exc)
@@ -977,10 +1024,27 @@ def gather(*coros_or_futures, return_exceptions=False):
         if nfinished == nfuts:
             # All futures are done; create a list of results
             # and set it to the 'outer' future.
+            if not return_exceptions and _gather_collect is not None:
+                fast_results = _gather_collect(
+                    children, task_class, future_class)
+                if fast_results is not None:
+                    if outer._cancel_requested:
+                        exc = fut._make_cancelled_error()
+                        outer.set_exception(exc)
+                    else:
+                        outer.set_result(fast_results)
+                    return
             results = []
+            results_append = _list_append
 
             for fut in children:
-                if fut.cancelled():
+                cls = fut.__class__
+                exact = cls is task_class or cls is future_class
+                if exact:
+                    cancelled = _future_cancelled(fut)
+                else:
+                    cancelled = fut.cancelled()
+                if cancelled:
                     # Check if 'fut' is cancelled first, as 'fut.exception()'
                     # will *raise* a CancelledError instead of returning it.
                     # Also, since we're adding the exception return value
@@ -991,10 +1055,10 @@ def gather(*coros_or_futures, return_exceptions=False):
                         '' if fut._cancel_message is None else
                         fut._cancel_message)
                 else:
-                    res = fut.exception()
+                    res = (_future_exception(fut) if exact else fut.exception())
                     if res is None:
-                        res = fut.result()
-                results.append(res)
+                        res = _future_result(fut) if exact else fut.result()
+                results_append(results, res)
 
             if outer._cancel_requested:
                 # If gather is being cancelled we must propagate the
@@ -1005,18 +1069,24 @@ def gather(*coros_or_futures, return_exceptions=False):
             else:
                 outer.set_result(results)
 
+    if (loop is not None and _gather_schedule is not None and
+            _gather_state is not None):
+        state = _gather_state(children, cur_task, return_exceptions)
+        fast_nfuts = _gather_schedule(
+            coros_or_futures, children, loop, cur_task,
+            state._done, callback_context)
+        if fast_nfuts is not None:
+            nfuts = fast_nfuts
+            outer = _GatheringFuture(children, loop=loop)
+            state.outer = outer
+            state.nfuts = fast_nfuts
+            return outer
+
     for arg in coros_or_futures:
-        fut = arg_to_fut.get(arg)
+        fut = dict_get(arg_to_fut, arg)
         if fut is None:
             cls = arg.__class__
-            if (hasattr(cls, '_asyncio_future_blocking') and
-                    arg._asyncio_future_blocking is not None):
-                if loop is not None and loop is not get_loop(arg):
-                    raise ValueError('The future belongs to a different loop '
-                                     'than the one specified as the loop '
-                                     'argument')
-                fut = arg
-            elif type(arg) in coroutine_types or iscoroutine(arg):
+            if cls in coroutine_types or iscoroutine(arg):
                 if create_task is None:
                     create_task = events.get_event_loop().create_task
                 try:
@@ -1024,6 +1094,13 @@ def gather(*coros_or_futures, return_exceptions=False):
                 except RuntimeError:
                     arg.close()
                     raise
+            elif (hasattr(cls, '_asyncio_future_blocking') and
+                    arg._asyncio_future_blocking is not None):
+                if loop is not None and loop is not get_loop(arg):
+                    raise ValueError('The future belongs to a different loop '
+                                     'than the one specified as the loop '
+                                     'argument')
+                fut = arg
             else:
                 fut = ensure(arg, loop=loop)
             if loop is None:
@@ -1037,14 +1114,20 @@ def gather(*coros_or_futures, return_exceptions=False):
                 fut._log_destroy_pending = False
             nfuts += 1
             arg_to_fut[arg] = fut
-            if fut.done():
-                done_futs.append(fut)
+            fut_cls = fut.__class__
+            exact = fut_cls is task_class or fut_cls is future_class
+            done = _future_done(fut) if exact else fut.done()
+            if done:
+                list_append(done_futs, fut)
             else:
                 if cur_task is not None:
                     add_awaited(fut, cur_task)
-                fut.add_done_callback(_done_callback)
+                if exact and _native_future_class is not None:
+                    _future_add_done_callback(fut, _done_callback, callback_context)
+                else:
+                    fut.add_done_callback(_done_callback)
 
-        children.append(fut)
+        list_append(children, fut)
 
     outer = _GatheringFuture(children, loop=loop)
     # Run done callbacks after GatheringFuture created so any post-processing

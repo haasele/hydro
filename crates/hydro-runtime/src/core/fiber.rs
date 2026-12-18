@@ -44,8 +44,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::exc::{
-    self, ATTRIBUTE_ERROR, RECURSION_ERROR, RUNTIME_ERROR, STOP_ASYNC_ITERATION, STOP_ITERATION,
-    TYPE_ERROR, VALUE_ERROR,
+    self, ATTRIBUTE_ERROR, MEMORY_ERROR, RECURSION_ERROR, RUNTIME_ERROR, STOP_ASYNC_ITERATION,
+    STOP_ITERATION, TYPE_ERROR, VALUE_ERROR,
 };
 use crate::gc::roots::{self, SavedRoots};
 use crate::value::{self, NONE};
@@ -538,6 +538,16 @@ impl AlignedStack {
         if ptr == libc::MAP_FAILED {
             return None;
         }
+        // Keep each sparse 1 MiB stack on 4 KiB pages. Linux's default
+        // transparent-hugepage policy faults in a full 2 MiB huge page on the
+        // first stack touch, which makes every freshly mapped coroutine pay a
+        // ~60 us zero-fill and 2 MiB of RSS for a few KiB of live frames.
+        // Failure is harmless: an older kernel keeps its normal fault policy.
+        // SAFETY: `ptr`/`size` name the mapping just created; the advice only
+        // changes the backing page granularity.
+        unsafe {
+            libc::madvise(ptr, size, libc::MADV_NOHUGEPAGE);
+        }
         let ptr = ptr.cast::<u8>();
         LIVE_STACK_BYTES.fetch_add(size as u64, Ordering::Relaxed);
         LIVE_STACKS.fetch_add(1, Ordering::Relaxed);
@@ -793,10 +803,44 @@ impl FiberState {
         name: String,
         args: Vec<i64>,
     ) -> Option<Box<FiberState>> {
+        // On x86_64 the private stack and its initial contexts are created on
+        // the first resume: a coroutine object that is never awaited (or sits
+        // in a large gather batch before the loop runs it) then allocates no
+        // 1 MiB stack mapping at all. Other architectures keep their eager
+        // ucontext setup, where the boxed context owns internal pointers.
+        #[cfg(target_arch = "x86_64")]
+        let (stack, ctx, caller_ctx) = (
+            AlignedStack {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+            },
+            Context {
+                rsp: 0,
+                rbx: 0,
+                rbp: 0,
+                r12: 0,
+                r13: 0,
+                r14: 0,
+                r15: 0,
+            },
+            Context {
+                rsp: 0,
+                rbx: 0,
+                rbp: 0,
+                r12: 0,
+                r13: 0,
+                r14: 0,
+                r15: 0,
+            },
+        );
+        #[cfg(not(target_arch = "x86_64"))]
         let stack = AlignedStack::new(FIBER_STACK_SIZE)?;
+        #[cfg(not(target_arch = "x86_64"))]
         let (ctx, caller_ctx) = make_arch_contexts(&stack)?;
-        let stack_lo = stack.low();
-        let stack_hi = stack.high();
+        #[cfg(target_arch = "x86_64")]
+        let (stack_lo, stack_hi) = (0, 0);
+        #[cfg(not(target_arch = "x86_64"))]
+        let (stack_lo, stack_hi) = (stack.low(), stack.high());
         let state = Box::new(FiberState {
             kind,
             name,
@@ -850,7 +894,9 @@ impl FiberState {
         // values. The native caller stack is published per resume instead.
         let [(ctx_lo, ctx_hi), (caller_lo, caller_hi)] = context_root_ranges(&state);
         let fiber = Box::as_ref(&state) as *const FiberState;
-        crate::heap::register_fiber_range(fiber, FiberRootKind::Stack, stack_lo, stack_hi);
+        if stack_lo != 0 && stack_hi > stack_lo {
+            crate::heap::register_fiber_range(fiber, FiberRootKind::Stack, stack_lo, stack_hi);
+        }
         crate::heap::register_fiber_range(fiber, FiberRootKind::Registers, ctx_lo, ctx_hi);
         crate::heap::register_fiber_range(
             fiber,
@@ -859,6 +905,36 @@ impl FiberState {
             caller_hi,
         );
         Some(state)
+    }
+
+    /// Ensures the private stack and initial switch contexts exist. Called
+    /// before the first resume; the x86_64 fiber is stackless until then.
+    fn ensure_stack(&mut self) -> bool {
+        if !self.stack.is_released() {
+            return true;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let Some(stack) = AlignedStack::new(FIBER_STACK_SIZE) else {
+                return false;
+            };
+            let Some((ctx, caller_ctx)) = make_arch_contexts(&stack) else {
+                return false;
+            };
+            let (lo, hi) = (stack.low(), stack.high());
+            self.stack = stack;
+            self.ctx = ctx;
+            self.caller_ctx = caller_ctx;
+            // SAFETY: `self` is a `FiberState` payload allocated in a stable
+            // heap cell; registering a root range does not move it.
+            let fiber = self as *mut FiberState;
+            crate::heap::register_fiber_range(fiber, FiberRootKind::Stack, lo, hi);
+            true
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
     }
 
     /// GC token of the thread that last drove (or created) this fiber.
@@ -1580,6 +1656,17 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
         if reject_when_running(ptr) {
             // The exception is pending; the fiber keeps running.
             return false;
+        }
+        if !(*ptr).ensure_stack() {
+            exc::raise_with_message(MEMORY_ERROR, "cannot allocate a generator/coroutine stack");
+            let error = exc::pending_value();
+            let _ = exc::clear();
+            (*ptr).error = error;
+            (*ptr).started = true;
+            (*ptr).done = true;
+            (*ptr).finish_seq = next_finish_seq();
+            (*ptr).release_finished_storage();
+            return true;
         }
         // A resume is a Python call: the body runs on this thread's native
         // stack chain (on a fiber stack when the resumer is itself a fiber).

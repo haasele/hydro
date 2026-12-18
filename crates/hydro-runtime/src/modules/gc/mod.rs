@@ -531,9 +531,19 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
 
 /// Entry points consumed by the shared dispatcher through the generated
 /// registry (`crate::modules::registry`).
+fn getattr(name: &str) -> Option<i64> {
+    match name {
+        "_hydro_allocation_count" => {
+            Some(ops::int_result(heap::allocation_count().min(i64::MAX as u64) as i64))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
     constant: Some(|name| Some(constant(name))),
+    getattr: Some(getattr),
     ..ModuleDef::EMPTY
 };
 
