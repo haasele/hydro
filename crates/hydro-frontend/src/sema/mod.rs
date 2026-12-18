@@ -5705,8 +5705,17 @@ fn emit_function(function: &HFunction, inf: &mut Infer) -> IrFunction {
         inf.type_of(function.ret_ty)
     };
     let mut body = emit_stmts(&function.body, inf);
-    if function.class_method && function.line != 0 {
-        body.insert(0, IrStmt::new(StmtKind::Pass, function.line));
+    if !function.is_module && function.line != 0 {
+        if function.class_method {
+            body.insert(0, IrStmt::new(StmtKind::Pass, function.line));
+        } else if body.first().is_none_or(|stmt| stmt.line != function.line) {
+            // Carry the definition line (`co_firstlineno`) on a trailing
+            // marker so leading-statement indexes and optimized first-executable
+            // line tracking stay unchanged for ordinary functions. When the
+            // first emitted statement already carries the definition line
+            // (entry prologues and synthetic helpers) no extra marker is needed.
+            body.push(IrStmt::new(StmtKind::Pass, function.line));
+        }
     }
     IrFunction {
         name: function.name.clone(),

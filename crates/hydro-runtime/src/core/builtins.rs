@@ -2671,16 +2671,25 @@ fn call_builtin_traced(builtin: Builtin, callable: i64, argc: usize, argv: *cons
 /// Records the creating function's code object on a fresh generator or
 /// coroutine fiber, so `gen.gi_code` reports that function's code object
 /// (including flags such as `CO_ITERABLE_COROUTINE` that `types.coroutine`
-/// installs with `__code__` assignment).
+/// installs with `__code__` assignment), and captures the source file and
+/// definition line for the pre-start frame.
 ///
 /// The fiber is rooted across the allocation of the code object; the stored
 /// edge is traced by the collector from then on.
 pub(crate) fn attach_generator_code(function: i64, fiber: i64) {
+    let definition_line = value::function_definition_line(function);
     let roots = crate::heap::root_values(&[fiber]);
     let code = value::function_code_value(function);
     if code != NONE {
         crate::fiber::set_code(fiber, code);
     }
+    let (file, current_line) = crate::exc::current_source_location();
+    let first_line = if definition_line != 0 {
+        definition_line
+    } else {
+        current_line
+    };
+    crate::fiber::set_unstarted_location(fiber, file, first_line);
     crate::heap::release_roots(roots);
 }
 
@@ -2904,14 +2913,48 @@ fn generated_plain_entry(func: &value::FunctionObj, argc: usize) -> Option<usize
     Some(*entry)
 }
 
+/// RAII call scope for one executing Python function body. Pushes and
+/// releases the heap's scoped-root call scope directly so the hot generated
+/// wrapper path inlines the guard around the wrapper call.
+struct PythonCallScope {
+    mark: usize,
+    previous: i64,
+}
+
+impl PythonCallScope {
+    #[inline(always)]
+    fn enter(function: i64) -> Self {
+        let (mark, previous) = crate::heap::push_call_scope(function);
+        Self { mark, previous }
+    }
+}
+
+impl Drop for PythonCallScope {
+    #[inline(always)]
+    fn drop(&mut self) {
+        crate::heap::release_call_scope(self.mark, self.previous);
+    }
+}
+
+/// Fast path for the `_testcapi` vectorcall override registry. The common
+/// case has no override installed, so the relaxed counter load avoids calling
+/// the override lookup and taking its mutex.
+#[inline(always)]
+fn vectorcall_override_result_fast(function: i64) -> Option<i64> {
+    if !crate::modules::testcapi::vectorcall_overrides_active() {
+        return None;
+    }
+    crate::modules::testcapi::vectorcall_override_result(function)
+}
+
 /// Invokes a prepared plain generated wrapper entry after its function value
 /// and call shape were validated by the caller.
-#[inline]
+#[inline(always)]
 fn invoke_generated_plain_entry(function: i64, entry: usize, argc: usize, argv: *const i64) -> i64 {
-    if let Some(result) = crate::modules::testcapi::vectorcall_override_result(function) {
+    if let Some(result) = vectorcall_override_result_fast(function) {
         return result;
     }
-    let _call_scope = value::enter_call_scope_executable(function);
+    let _call_scope = PythonCallScope::enter(function);
     let Some(_recursion) = crate::fiber::enter_python_call() else {
         return crate::fiber::recursion_error();
     };
@@ -2924,27 +2967,38 @@ fn invoke_generated_plain_entry(function: i64, entry: usize, argc: usize, argv: 
     unsafe { wrapper(args) }
 }
 
+/// Same as [`invoke_generated_plain_entry_unguarded`] with the argument
+/// buffer chosen by the caller.
+#[inline(always)]
+fn invoke_generated_plain_entry_unguarded_argv(
+    function: i64,
+    entry: usize,
+    args: *const i64,
+) -> i64 {
+    if let Some(result) = vectorcall_override_result_fast(function) {
+        return result;
+    }
+    let _call_scope = PythonCallScope::enter(function);
+    // SAFETY: `entry` is a generated wrapper entry point with the uniform
+    // `(argv) -> i64` calling convention.
+    let wrapper: unsafe extern "C" fn(*const i64) -> i64 = unsafe { std::mem::transmute(entry) };
+    // SAFETY: the caller validated the argument buffer for the wrapper's
+    // fixed arity; the wrapper reads exactly that many arguments.
+    unsafe { wrapper(args) }
+}
+
 /// Same as [`invoke_generated_plain_entry`] without charging the recursion
 /// budget; the caller already holds a [`crate::fiber::enter_python_call`]
 /// guard.
-#[inline]
+#[inline(always)]
 fn invoke_generated_plain_entry_unguarded(
     function: i64,
     entry: usize,
     argc: usize,
     argv: *const i64,
 ) -> i64 {
-    if let Some(result) = crate::modules::testcapi::vectorcall_override_result(function) {
-        return result;
-    }
-    let _call_scope = value::enter_call_scope_executable(function);
-    // SAFETY: `entry` is a generated wrapper entry point with the uniform
-    // `(argv) -> i64` calling convention.
-    let wrapper: unsafe extern "C" fn(*const i64) -> i64 = unsafe { std::mem::transmute(entry) };
     let args = if argc == 0 { std::ptr::null() } else { argv };
-    // SAFETY: argc == arity and a non-null buffer for non-zero argc were
-    // checked above; the wrapper reads exactly that many arguments.
-    unsafe { wrapper(args) }
+    invoke_generated_plain_entry_unguarded_argv(function, entry, args)
 }
 
 /// Calls a generated wrapper using a prepared entry point, skipping the
@@ -2952,7 +3006,7 @@ fn invoke_generated_plain_entry_unguarded(
 /// must have validated that `entry` is the plain fixed-arity wrapper entry for
 /// `function` and `argc`; the testcapi vectorcall override, Python call scope,
 /// recursion guard and wrapper ABI are preserved.
-#[inline]
+#[inline(always)]
 pub(crate) fn call_generated_plain_entry(
     function: i64,
     entry: usize,
@@ -2968,7 +3022,7 @@ pub(crate) fn call_generated_plain_entry(
 /// Same as [`call_generated_plain_entry`] without charging the recursion
 /// budget; the caller already holds a [`crate::fiber::enter_python_call`]
 /// guard (for example `methods::call`'s method entry).
-#[inline]
+#[inline(always)]
 pub(crate) fn call_generated_plain_entry_unguarded(
     function: i64,
     entry: usize,
@@ -2979,6 +3033,17 @@ pub(crate) fn call_generated_plain_entry_unguarded(
         return call_generated_plain(function, argc, argv);
     }
     invoke_generated_plain_entry_unguarded(function, entry, argc, argv)
+}
+
+/// Same as [`call_generated_plain_entry_unguarded`] for callers that already
+/// validated a non-null argument buffer for the wrapper's fixed arity.
+#[inline(always)]
+pub(crate) fn call_generated_plain_entry_unguarded_argv(
+    function: i64,
+    entry: usize,
+    argv: *const i64,
+) -> i64 {
+    invoke_generated_plain_entry_unguarded_argv(function, entry, argv)
 }
 
 /// Calls a generated wrapper function value with plain fixed positional
@@ -3038,12 +3103,12 @@ fn call_function_value(
     }
     // Python bodies expose their effective `__qualname__` to nested
     // `def`/`class` statements created while they run.
-    if let Some(result) = crate::modules::testcapi::vectorcall_override_result(function) {
+    if let Some(result) = vectorcall_override_result_fast(function) {
         return result;
     }
     match &func.body {
         FunctionBody::Wrapper { entry, captures } => {
-            let _call_scope = value::enter_call_scope_executable(function);
+            let _call_scope = PythonCallScope::enter(function);
             // Every Python-body invocation charges the recursion budget. The
             // JIT method-call helper has its own guard, but plain calls
             // (`hydro_call`, descriptor getters, `builtins::call` from native
@@ -3326,7 +3391,7 @@ fn call_function_value(
             result
         }
         FunctionBody::Host { token, captures } => {
-            let _call_scope = value::enter_call_scope_executable(function);
+            let _call_scope = PythonCallScope::enter(function);
             // Interpreter functions run on the caller's native stack too, so
             // they charge the same recursion budget as generated wrappers.
             let Some(_recursion) = crate::fiber::enter_python_call() else {
@@ -3565,7 +3630,7 @@ fn call_function_value(
             locals,
             ..
         } => {
-            let _call_scope = value::enter_call_scope_executable(function);
+            let _call_scope = PythonCallScope::enter(function);
             exec_check_call(&func.name, check, *globals, *locals, argc, argv)
         }
     }
@@ -4282,7 +4347,7 @@ pub(crate) fn call_kw(
             "keyword arguments were passed without an argument buffer",
         );
     }
-    if let Some(result) = crate::modules::testcapi::vectorcall_override_result(function) {
+    if let Some(result) = vectorcall_override_result_fast(function) {
         return result;
     }
     if value::as_ext_object(function).is_some() {

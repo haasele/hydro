@@ -60,6 +60,8 @@ const HOOK_TRACE: u32 = 2;
 const HOOK_DEPTH_SHIFT: u32 = 2;
 const HOOK_FLAGS_MASK: u32 = HOOK_ANY | HOOK_TRACE;
 const HOOK_DEPTH_MAX: u32 = u32::MAX >> HOOK_DEPTH_SHIFT;
+/// Exact idle state with a trace hook installed (and no callback running).
+const HOOK_TRACE_IDLE: u32 = HOOK_ANY | HOOK_TRACE;
 
 /// Sentinel for "this thread registration owns no persistent root".
 ///
@@ -72,16 +74,22 @@ const NO_ROOT: usize = usize::MAX;
 pub(crate) fn reset() {
     // The heap is about to be freed, so the slots (and the objects they pin)
     // are gone with it; there is nothing to release here.
-    let had_trace = TRACE.with(|slot| {
+    let trace_installed = TRACE.with(|slot| {
         let previous = slot.get();
         slot.set(NONE);
         previous != NONE
     });
-    if had_trace {
-        crate::abi::adjust_trace_line_active(-1);
+    let profile_installed = PROFILE.with(|slot| {
+        let previous = slot.get();
+        slot.set(NONE);
+        previous != NONE
+    });
+    let installed =
+        (if trace_installed { 1i64 } else { 0 }) + (if profile_installed { 1i64 } else { 0 });
+    if installed != 0 {
+        crate::abi::adjust_trace_line_active(-installed);
     }
     TRACE_ROOT.with(|slot| slot.set(NO_ROOT));
-    PROFILE.with(|slot| slot.set(NONE));
     PROFILE_ROOT.with(|slot| slot.set(NO_ROOT));
     HOOK_STATE.with(|slot| slot.set(0));
     ORIGIN_DEPTH.with(|slot| slot.set(0));
@@ -214,18 +222,16 @@ fn install(slot: Slot, callback: i64) -> i64 {
         }
     }
     match slot {
-        Slot::Trace => {
-            TRACE.with(|cell| cell.set(callback));
-            crate::abi::adjust_trace_line_active(if previous == NONE && callback != NONE {
-                1
-            } else if previous != NONE && callback == NONE {
-                -1
-            } else {
-                0
-            });
-        }
+        Slot::Trace => TRACE.with(|cell| cell.set(callback)),
         Slot::Profile => PROFILE.with(|cell| cell.set(callback)),
     }
+    crate::abi::adjust_trace_line_active(if previous == NONE && callback != NONE {
+        1
+    } else if previous != NONE && callback == NONE {
+        -1
+    } else {
+        0
+    });
     let trace_installed = TRACE.with(Cell::get) != NONE;
     let any_installed = trace_installed || PROFILE.with(Cell::get) != NONE;
     let flags =
@@ -397,6 +403,14 @@ pub(crate) fn call_event_for(data: Option<Arc<FrameData>>) {
     if !hooks_active() {
         return;
     }
+    dispatch_call_event(data);
+}
+
+/// Dispatches a `call` event for an activation whose metadata is available,
+/// with the hook-state check already done by the caller.
+#[cold]
+#[inline(never)]
+fn dispatch_call_event(data: Option<Arc<FrameData>>) {
     let trace = gettrace();
     let profile = getprofile();
     if trace == NONE && profile == NONE {
@@ -442,17 +456,28 @@ pub(crate) fn call_event_for(data: Option<Arc<FrameData>>) {
 #[inline]
 pub(crate) fn hooks_active() -> bool {
     let state = HOOK_STATE.with(Cell::get);
-    (state & HOOK_ANY) != 0 && (state >> HOOK_DEPTH_SHIFT) == 0
+    state == HOOK_ANY || state == HOOK_TRACE_IDLE
 }
 
 /// Dispatches a `call` event for the innermost activation on this thread.
+///
+/// The inline shell only reads the global trace-active counter; with no hook
+/// installed on any thread the call returns after one relaxed atomic load.
 #[inline]
 pub(crate) fn call_event() {
+    if crate::abi::trace_line_active() {
+        call_event_slow();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn call_event_slow() {
     if !hooks_active() {
         return;
     }
     let data = exc::top_frame();
-    call_event_for(data);
+    dispatch_call_event(data);
 }
 
 /// Dispatches a `line` event for the innermost activation.
@@ -461,17 +486,20 @@ pub(crate) fn call_event() {
 /// `None` (the call callback returned `None`) receives no line events.
 #[inline]
 pub(crate) fn line_event() {
-    // `line` events only exist for the trace hook; with no trace hook this is
-    // one TLS load before returning, and the slow path stays out of line.
-    let state = HOOK_STATE.with(Cell::get);
-    if (state & HOOK_TRACE) == 0 || (state >> HOOK_DEPTH_SHIFT) != 0 {
-        return;
+    // The inline shell only reads the global trace-active counter; the exact
+    // per-thread hook-state check and dispatch stay out of line.
+    if crate::abi::trace_line_active() {
+        line_event_slow();
     }
-    line_event_slow();
 }
 
 #[inline(never)]
 fn line_event_slow() {
+    // `line` events only exist for the trace hook; with no trace hook (or a
+    // callback running) return before touching the activation chain.
+    if HOOK_STATE.with(Cell::get) != HOOK_TRACE_IDLE {
+        return;
+    }
     let Some(data) = exc::top_frame() else {
         return;
     };
@@ -505,16 +533,22 @@ fn line_event_slow() {
 /// `argument` is the yielded value for a generator suspension and `None`
 /// elsewhere: generated code reports the ABI return value before the epilogue
 /// pops the activation, but not as an argument of `hydro_frame_leave`.
-#[inline]
+///
+/// The inline shell only reads the global trace-active counter; with no hook
+/// installed on any thread the no-hook return path is one relaxed atomic load.
+#[inline(always)]
 pub(crate) fn return_event(argument: i64) {
+    if crate::abi::trace_line_active() {
+        return_event_slow(argument);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn return_event_slow(argument: i64) {
     if !hooks_active() {
         return;
     }
-    return_event_slow(argument);
-}
-
-#[inline(never)]
-fn return_event_slow(argument: i64) {
     let trace = gettrace();
     let profile = getprofile();
     if trace == NONE && profile == NONE {

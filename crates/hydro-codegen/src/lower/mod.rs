@@ -28,7 +28,9 @@ use crate::{CodegenError, CodegenOptions};
 /// The `None` immediate, see `ARCHITECTURE.md` §3.1.
 const NONE_TAG: i64 = 1;
 /// Sentinel returned by `hydro_yield` when a thrown/closed/cancelled
-/// generator left an exception pending. Not a valid tagged value.
+/// generator left an exception pending, and by an exception epilogue when a
+/// generated function unwinds with an exception in flight. Not a valid tagged
+/// value.
 const YIELD_ERROR_TAG: i64 = 2;
 const FALSE_TAG: i64 = 9;
 const TRUE_TAG: i64 = 17;
@@ -191,12 +193,15 @@ fn declare_data_symbol<M: Module>(module: &mut M, name: &str) -> Result<DataId, 
 /// a non-null pointer with length zero.
 struct StaticData {
     entries: HashMap<Vec<u8>, (DataId, usize)>,
+    /// Number of static frame metadata blobs declared so far.
+    frame_meta_count: usize,
 }
 
 impl StaticData {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            frame_meta_count: 0,
         }
     }
 
@@ -224,6 +229,62 @@ impl StaticData {
             .map_err(|e| module_error(&format!("cannot define byte constant {name}"), e))?;
         self.entries.insert(bytes.to_vec(), (id, len));
         Ok((id, len))
+    }
+
+    /// Materialise one function's static frame metadata blob.
+    ///
+    /// Layout (72 bytes, little-endian, 8-byte pointers):
+    /// `name_ptr@0`, `name_len@8`, `names_ptr@16`, `names_len@24`,
+    /// `module_ptr@32`, `module_len@40`, `slots@48`,
+    /// `params@56` (low 32 bits = positional argument count, high 32 bits =
+    /// definition line / `co_firstlineno`), `flags@64 (u32)`,
+    /// `first_line@68 (u32)` (first executable body line). The name, names and
+    /// module byte blobs stay shared through [`Self::intern`]; the relocation
+    /// slots point at them.
+    #[allow(clippy::too_many_arguments)]
+    fn frame_meta<M: Module>(
+        &mut self,
+        module: &mut M,
+        name: &[u8],
+        names: &[u8],
+        module_name: &[u8],
+        slots: usize,
+        params: usize,
+        flags: u32,
+        definition_line: u32,
+        first_exec_line: u32,
+    ) -> Result<DataId, CodegenError> {
+        let (name_id, name_len) = self.intern(module, name)?;
+        let (names_id, names_len) = self.intern(module, names)?;
+        let (module_id, module_len) = self.intern(module, module_name)?;
+        let name = format!("__hydro_frame_meta_{}", self.frame_meta_count);
+        self.frame_meta_count += 1;
+        let id = module
+            .declare_data(&name, Linkage::Local, false, false)
+            .map_err(|e| module_error(&format!("cannot declare frame metadata {name}"), e))?;
+        let mut contents = [0u8; 72];
+        contents[8..16].copy_from_slice(&(name_len as u64).to_le_bytes());
+        contents[24..32].copy_from_slice(&(names_len as u64).to_le_bytes());
+        contents[40..48].copy_from_slice(&(module_len as u64).to_le_bytes());
+        contents[48..56].copy_from_slice(&(slots as u64).to_le_bytes());
+        let params_word =
+            (params as u64 & 0xffff_ffff) | ((u64::from(definition_line) & 0xffff_ffff) << 32);
+        contents[56..64].copy_from_slice(&params_word.to_le_bytes());
+        contents[64..68].copy_from_slice(&flags.to_le_bytes());
+        contents[68..72].copy_from_slice(&first_exec_line.to_le_bytes());
+        let mut data = DataDescription::new();
+        data.define(contents.to_vec().into_boxed_slice());
+        data.set_align(8);
+        let name_gv = module.declare_data_in_data(name_id, &mut data);
+        data.write_data_addr(0, name_gv, 0);
+        let names_gv = module.declare_data_in_data(names_id, &mut data);
+        data.write_data_addr(16, names_gv, 0);
+        let module_gv = module.declare_data_in_data(module_id, &mut data);
+        data.write_data_addr(32, module_gv, 0);
+        module
+            .define_data(id, &data)
+            .map_err(|e| module_error(&format!("cannot define frame metadata {name}"), e))?;
+        Ok(id)
     }
 }
 
@@ -395,12 +456,11 @@ struct Runtime {
     next_value: FuncId,
     set_file: FuncId,
     set_line: FuncId,
-    frame_enter: FuncId,
-    /// Binds the frame created by `frame_enter` to its live locals, module
-    /// and code metadata for `sys._getframe`/`inspect.currentframe`.
-    frame_bind: FuncId,
+    /// Fused frame entry/exit helpers used by generated function prologues
+    /// and epilogues.
+    frame_enter_full: FuncId,
     safepoint: FuncId,
-    frame_leave: FuncId,
+    frame_leave_pop: FuncId,
     /// Precise shadow frame for locals/return/temporaries. The `_sp` variant
     /// also records the exact native stack extent of the generated frame so
     /// the conservative scan can skip its (possibly stale) spill slots.
@@ -933,19 +993,22 @@ impl Runtime {
             next_value: declare_runtime(module, "hydro_next", &[i64t, i64t, i64t], Some(i64t))?,
             set_file: declare_runtime(module, "hydro_set_file", &[ptr, ptr], None)?,
             set_line: declare_runtime(module, "hydro_set_line", &[i32t], None)?,
-            frame_enter: declare_runtime(module, "hydro_frame_enter", &[ptr, ptr], None)?,
-            // `frame_bind(base, slots, names, names_len, params, flags,
-            // module, module_len, first_line)`.
-            frame_bind: declare_runtime(
+            // Fused frame entry: `(meta, base, capacity, sp, stack_high) -> token`.
+            // Registers the caller-prefilled precise root frame, pushes the
+            // activation and binds its metadata; bit 63 of the token flags a
+            // recursion-limit error.
+            frame_enter_full: declare_runtime(
                 module,
-                "hydro_frame_bind",
-                &[ptr, ptr, ptr, ptr, ptr, i32t, ptr, ptr, i32t],
-                None,
+                "hydro_frame_enter_full",
+                &[ptr, ptr, ptr, ptr, ptr],
+                Some(ptr),
             )?,
             // Cooperative GC safepoint: no arguments, no result. AOT resolves
             // it by name; the JIT binds it in `backend::jit::register_runtime_symbols`.
             safepoint: declare_runtime(module, "hydro_safepoint", &[], None)?,
-            frame_leave: declare_runtime(module, "hydro_frame_leave", &[], None)?,
+            // Fused frame leave: `(token)`, masks the error bit and runs the
+            // activation leave before unregistering the precise root frame.
+            frame_leave_pop: declare_runtime(module, "hydro_frame_leave_pop", &[ptr], None)?,
             // Precise roots: `frame_push_sp(base, capacity, sp, stack_high)`
             // zero-fills the shadow frame and records the generated frame's
             // native stack extent, `frame_pop(token)` unregisters it, and
@@ -1245,25 +1308,308 @@ fn body_order(program: &Program, options: &CodegenOptions) -> Vec<usize> {
     order
 }
 
+fn is_module_body_name(name: &str) -> bool {
+    name == "<module>" || name.ends_with(".<module>")
+}
+
+/// First nonzero source line among a function body's statements.
+fn first_body_line(function: &Function) -> u32 {
+    function
+        .body
+        .iter()
+        .map(|stmt| stmt.line)
+        .find(|line| *line != 0)
+        .unwrap_or(0)
+}
+
+/// Definition line carried by a synthetic `Pass` marker.
+///
+/// Class methods keep their leading marker for existing callers; every other
+/// generated function receives a trailing marker instead, so the first real
+/// statement remains at `body[0]` while codegen still learns `co_firstlineno`
+/// for functions that have no `FunctionRef` statement.
+fn marker_definition_line(function: &Function) -> u32 {
+    let first = function
+        .body
+        .first()
+        .filter(|stmt| matches!(&stmt.kind, StmtKind::Pass) && stmt.line != 0)
+        .map(|stmt| stmt.line);
+    let last = function
+        .body
+        .last()
+        .filter(|stmt| matches!(&stmt.kind, StmtKind::Pass) && stmt.line != 0)
+        .map(|stmt| stmt.line);
+    match (first, last) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => 0,
+    }
+}
+
 /// Source line of the statement that creates each function value.
 ///
 /// The runtime records a function object's `__code__.co_firstlineno` from the
 /// source line published when `hydro_function_new` runs, which for a `def` or
 /// `lambda` is its definition line: the line of the [`StmtKind::Closure`] that
-/// builds the closure value, or of the [`StmtKind::ClassDef`] whose method
-/// table builds a method's value. A frame reports the same line as its code's
+/// builds the closure value, the [`StmtKind::ClassDef`] whose method table
+/// builds a method's value, or the [`ExprKind::FunctionRef`] that creates a
+/// module-level function value. A frame reports the same line as its code's
 /// `co_firstlineno` (`sys.setprofile` identities compare exactly that), not the
-/// first line of the lowered body. Functions with no definition statement —
-/// module bodies, deferred-import initializers and synthesized helpers — have
-/// no entry and keep their first statement line.
+/// first line of the lowered body. Module bodies, deferred-import initializers
+/// and synthesized helpers have no definition entry; module bodies use
+/// CPython's line 1 and the others keep their first nonzero statement line.
 fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
+    fn walk_unpack_target(target: &UnpackTarget, lines: &mut HashMap<FunctionId, u32>) {
+        match target {
+            UnpackTarget::Attr { object, .. } => walk_expr(object, lines),
+            UnpackTarget::Subscript { object, index } => {
+                walk_expr(object, lines);
+                walk_expr(index, lines);
+            }
+            UnpackTarget::Star(inner) => walk_unpack_target(inner, lines),
+            UnpackTarget::Nested(targets) => {
+                for target in targets {
+                    walk_unpack_target(target, lines);
+                }
+            }
+            UnpackTarget::Name(_) | UnpackTarget::Cell(_) | UnpackTarget::Global { .. } => {}
+        }
+    }
+
+    fn walk_comp_clause(clause: &CompClause, lines: &mut HashMap<FunctionId, u32>) {
+        if let CompTarget::Unpack(targets) = &clause.target {
+            for target in targets {
+                walk_unpack_target(target, lines);
+            }
+        }
+        walk_expr(&clause.iterable, lines);
+        for condition in &clause.conditions {
+            walk_expr(condition, lines);
+        }
+    }
+
+    fn walk_delete_target(target: &DeleteTarget, lines: &mut HashMap<FunctionId, u32>) {
+        match target {
+            DeleteTarget::Attr { object, .. } => walk_expr(object, lines),
+            DeleteTarget::Subscript { object, index } => {
+                walk_expr(object, lines);
+                walk_expr(index, lines);
+            }
+            DeleteTarget::Slice {
+                object,
+                start,
+                stop,
+                step,
+            } => {
+                walk_expr(object, lines);
+                walk_expr(start, lines);
+                walk_expr(stop, lines);
+                walk_expr(step, lines);
+            }
+            DeleteTarget::Name(_) | DeleteTarget::Cell(_) | DeleteTarget::Global { .. } => {}
+        }
+    }
+
+    fn walk_expr(expr: &Expr, lines: &mut HashMap<FunctionId, u32>) {
+        match &expr.kind {
+            ExprKind::FunctionRef(id) => {
+                if expr.line != 0 {
+                    lines.entry(*id).or_insert(expr.line);
+                }
+            }
+            ExprKind::CellSet { value, .. }
+            | ExprKind::NamedExpr { value, .. }
+            | ExprKind::GlobalSet { value, .. } => walk_expr(value, lines),
+            ExprKind::StrBuilderNew { init } => walk_expr(init, lines),
+            ExprKind::StrBuilderAppend { builder, value } => {
+                walk_expr(builder, lines);
+                walk_expr(value, lines);
+            }
+            ExprKind::StrBuilderFinish { builder } => walk_expr(builder, lines),
+            ExprKind::Bin { lhs, rhs, .. } | ExprKind::BoolOp { lhs, rhs, .. } => {
+                walk_expr(lhs, lines);
+                walk_expr(rhs, lines);
+            }
+            ExprKind::Un { operand, .. } => walk_expr(operand, lines),
+            ExprKind::IfExp { test, then, orelse } => {
+                walk_expr(test, lines);
+                walk_expr(then, lines);
+                walk_expr(orelse, lines);
+            }
+            ExprKind::List(items) | ExprKind::Tuple(items) | ExprKind::Set(items) => {
+                for item in items {
+                    walk_expr(item, lines);
+                }
+            }
+            ExprKind::Dict(items) => {
+                for (key, value) in items {
+                    walk_expr(key, lines);
+                    walk_expr(value, lines);
+                }
+            }
+            ExprKind::Subscript { object, index } => {
+                walk_expr(object, lines);
+                walk_expr(index, lines);
+            }
+            ExprKind::Slice {
+                object,
+                start,
+                stop,
+                step,
+            } => {
+                walk_expr(object, lines);
+                for bound in [start, stop, step].into_iter().flatten() {
+                    walk_expr(bound, lines);
+                }
+            }
+            ExprKind::ModuleCall { args, keywords, .. } => {
+                for arg in args {
+                    walk_expr(arg, lines);
+                }
+                for (_, value) in keywords {
+                    walk_expr(value, lines);
+                }
+            }
+            ExprKind::GetAttr { object, .. } => walk_expr(object, lines),
+            ExprKind::IndirectCall { callee, args, star } => {
+                walk_expr(callee, lines);
+                for arg in args {
+                    walk_expr(arg, lines);
+                }
+                if let Some(star) = star {
+                    walk_expr(star, lines);
+                }
+            }
+            ExprKind::ListComp { element, clauses } | ExprKind::SetComp { element, clauses } => {
+                walk_expr(element, lines);
+                for clause in clauses {
+                    walk_comp_clause(clause, lines);
+                }
+            }
+            ExprKind::DictComp {
+                key,
+                value,
+                clauses,
+            } => {
+                walk_expr(key, lines);
+                walk_expr(value, lines);
+                for clause in clauses {
+                    walk_comp_clause(clause, lines);
+                }
+            }
+            ExprKind::MethodCall {
+                object,
+                args,
+                star,
+                keywords,
+                double_star,
+                ..
+            } => {
+                walk_expr(object, lines);
+                for arg in args {
+                    walk_expr(arg, lines);
+                }
+                if let Some(star) = star {
+                    walk_expr(star, lines);
+                }
+                for (_, value) in keywords {
+                    walk_expr(value, lines);
+                }
+                if let Some(double_star) = double_star {
+                    walk_expr(double_star, lines);
+                }
+            }
+            ExprKind::Call { args, .. } => {
+                for arg in args {
+                    walk_expr(arg, lines);
+                }
+            }
+            ExprKind::CallKw {
+                callee,
+                args,
+                keywords,
+            } => {
+                walk_expr(callee, lines);
+                for arg in args {
+                    walk_expr(arg, lines);
+                }
+                for (_, value) in keywords {
+                    walk_expr(value, lines);
+                }
+            }
+            ExprKind::CallFull {
+                callee,
+                args,
+                star,
+                keywords,
+                double_star,
+            } => {
+                walk_expr(callee, lines);
+                for arg in args {
+                    walk_expr(arg, lines);
+                }
+                if let Some(star) = star {
+                    walk_expr(star, lines);
+                }
+                for (_, value) in keywords {
+                    walk_expr(value, lines);
+                }
+                if let Some(double_star) = double_star {
+                    walk_expr(double_star, lines);
+                }
+            }
+            ExprKind::ClassCall {
+                class,
+                args,
+                dynamic_kwargs,
+                ..
+            } => {
+                walk_expr(class, lines);
+                for arg in args {
+                    walk_expr(arg, lines);
+                }
+                if let Some(dynamic_kwargs) = dynamic_kwargs {
+                    walk_expr(dynamic_kwargs, lines);
+                }
+            }
+            ExprKind::DeferredCall { callee, args } => {
+                if let Some(callee) = callee {
+                    walk_expr(callee, lines);
+                }
+                for arg in args {
+                    walk_expr(arg, lines);
+                }
+            }
+            ExprKind::Await { value } | ExprKind::YieldFrom { value } => {
+                walk_expr(value, lines);
+            }
+            ExprKind::Yield { value: Some(value) } => walk_expr(value, lines),
+            ExprKind::Yield { value: None } => {}
+            ExprKind::Template { interpolations, .. } => {
+                for interpolation in interpolations {
+                    walk_expr(&interpolation.value, lines);
+                    if let Some(format_spec) = &interpolation.format_spec {
+                        walk_expr(format_spec, lines);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn walk(program: &Program, stmts: &[Stmt], lines: &mut HashMap<FunctionId, u32>) {
         for stmt in stmts {
             match &stmt.kind {
                 StmtKind::Closure { function, .. } => {
                     lines.entry(*function).or_insert(stmt.line);
                 }
-                StmtKind::ClassDef { methods, .. } => {
+                StmtKind::ClassDef {
+                    bases,
+                    metaclass,
+                    methods,
+                    attributes,
+                    ..
+                } => {
                     for method in methods {
                         let line = program
                             .functions
@@ -1274,26 +1620,121 @@ fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
                             .unwrap_or(stmt.line);
                         lines.entry(method.function).or_insert(line);
                     }
+                    for base in bases {
+                        walk_expr(base, lines);
+                    }
+                    if let Some(metaclass) = metaclass {
+                        walk_expr(metaclass, lines);
+                    }
+                    for attribute in attributes {
+                        walk_expr(&attribute.value, lines);
+                    }
                 }
+                StmtKind::Expr(expr) => walk_expr(expr, lines),
+                StmtKind::Assign { value, .. }
+                | StmtKind::CellAssign { value, .. }
+                | StmtKind::GlobalSet { value, .. }
+                | StmtKind::AugAssign { value, .. } => walk_expr(value, lines),
+                StmtKind::CellInit {
+                    value: Some(value), ..
+                } => walk_expr(value, lines),
+                StmtKind::CellInit { value: None, .. } => {}
                 StmtKind::If {
+                    cond,
                     then_body,
                     else_body,
-                    ..
                 } => {
+                    walk_expr(cond, lines);
                     walk(program, then_body, lines);
                     walk(program, else_body, lines);
                 }
                 StmtKind::While {
-                    body, else_body, ..
-                }
-                | StmtKind::ForRange {
-                    body, else_body, ..
-                }
-                | StmtKind::ForEach {
-                    body, else_body, ..
+                    cond,
+                    body,
+                    else_body,
                 } => {
+                    walk_expr(cond, lines);
                     walk(program, body, lines);
                     walk(program, else_body, lines);
+                }
+                StmtKind::ForRange {
+                    start,
+                    stop,
+                    step,
+                    body,
+                    else_body,
+                    ..
+                } => {
+                    walk_expr(start, lines);
+                    walk_expr(stop, lines);
+                    if let Some(step) = step {
+                        walk_expr(step, lines);
+                    }
+                    walk(program, body, lines);
+                    walk(program, else_body, lines);
+                }
+                StmtKind::ForEach {
+                    iterable,
+                    body,
+                    else_body,
+                    ..
+                } => {
+                    walk_expr(iterable, lines);
+                    walk(program, body, lines);
+                    walk(program, else_body, lines);
+                }
+                StmtKind::Unpack { targets, value } => {
+                    walk_expr(value, lines);
+                    for target in targets {
+                        walk_unpack_target(target, lines);
+                    }
+                }
+                StmtKind::SetSubscript {
+                    object,
+                    index,
+                    value,
+                } => {
+                    walk_expr(object, lines);
+                    walk_expr(index, lines);
+                    walk_expr(value, lines);
+                }
+                StmtKind::SetSlice {
+                    target,
+                    start,
+                    stop,
+                    step,
+                    value,
+                } => {
+                    walk_expr(target, lines);
+                    walk_expr(start, lines);
+                    walk_expr(stop, lines);
+                    walk_expr(step, lines);
+                    walk_expr(value, lines);
+                }
+                StmtKind::SetAttr { object, value, .. } => {
+                    walk_expr(object, lines);
+                    walk_expr(value, lines);
+                }
+                StmtKind::Return(Some(expr)) => walk_expr(expr, lines),
+                StmtKind::Yield { value: Some(value) } => walk_expr(value, lines),
+                StmtKind::Raise { msg, cause, .. } => {
+                    if let Some(msg) = msg {
+                        walk_expr(msg, lines);
+                    }
+                    if let Some(cause) = cause {
+                        walk_expr(cause, lines);
+                    }
+                }
+                StmtKind::Assert { test, msg } => {
+                    walk_expr(test, lines);
+                    if let Some(msg) = msg {
+                        walk_expr(msg, lines);
+                    }
+                }
+                StmtKind::Delete { targets } => {
+                    for target in targets {
+                        walk_delete_target(target, lines);
+                    }
                 }
                 StmtKind::Try {
                     body,
@@ -1309,6 +1750,9 @@ fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
                 } => {
                     walk(program, body, lines);
                     for handler in handlers {
+                        if let Some(exc_expr) = &handler.exc_expr {
+                            walk_expr(exc_expr, lines);
+                        }
                         walk(program, &handler.body, lines);
                     }
                     walk(program, else_body, lines);
@@ -1319,10 +1763,49 @@ fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
         }
     }
     let mut lines = HashMap::new();
+    // Module bodies own the module-level `def` statements, so inspect them
+    // first; dependency order keeps defining modules ahead of importers.
     for function in &program.functions {
-        walk(program, &function.body, &mut lines);
+        if is_module_body_name(&function.name) {
+            walk(program, &function.body, &mut lines);
+        }
+    }
+    for function in &program.functions {
+        if !is_module_body_name(&function.name) {
+            walk(program, &function.body, &mut lines);
+        }
     }
     lines
+}
+
+/// Encode the function kind as the runtime's `flags` word: bit0 marks an
+/// `async def`, bit1 a generator, bit2 a dynamic signature (`*args`,
+/// keyword-only or `**kwargs`) and bit3 a parameter default that only
+/// exists when the function value is created (a non-literal `default_expr`).
+/// The static frame metadata blob and the runtime function values share this
+/// encoding.
+fn function_flags_bits(function: &Function) -> u32 {
+    let dynamic_defaults = function.params.iter().any(|param| {
+        !matches!(param.kind, ParamKind::VarArg | ParamKind::KwArg) && param.default_expr.is_some()
+    });
+    u32::from(function.is_async)
+        | (u32::from(function.is_generator) << 1)
+        | (u32::from(function.has_dynamic_signature()) << 2)
+        | (u32::from(dynamic_defaults) << 3)
+}
+
+/// CPython `co_flags` published in the static frame metadata: optimized +
+/// newlocals, plus the generator and coroutine bits (an async generator
+/// carries both).
+fn frame_code_flags(function: &Function) -> u32 {
+    let mut flags = 0x3u32;
+    if function.is_generator {
+        flags |= 0x20;
+    }
+    if function.is_async {
+        flags |= 0x80;
+    }
+    flags
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1331,7 +1814,7 @@ fn lower_function<M: Module>(
     program: &Program,
     function: &Function,
     index: FunctionId,
-    first_line: u32,
+    definition_line: u32,
     symbols: &HashMap<FunctionId, FuncId>,
     wrappers: &HashMap<FunctionId, FuncId>,
     full_wrappers: &HashMap<FunctionId, FuncId>,
@@ -1350,6 +1833,64 @@ fn lower_function<M: Module>(
     );
     let ptr_ty = module.target_config().pointer_type();
 
+    let module_name = program.module_of(index);
+    let slots = function.locals.len();
+    let params = function.params[function.capture_count.min(function.params.len())..]
+        .iter()
+        .filter(|param| param.kind.is_positional())
+        .count();
+    let definition_line = if definition_line != 0 {
+        definition_line
+    } else if is_module_body_name(&function.name) {
+        // CPython reports `co_firstlineno == 1` for module bodies regardless
+        // of where the first executable statement sits.
+        1
+    } else {
+        let marker = marker_definition_line(function);
+        if marker != 0 {
+            marker
+        } else {
+            function
+                .body
+                .first()
+                .map(|stmt| stmt.line)
+                .filter(|line| *line != 0)
+                .unwrap_or_else(|| first_body_line(function))
+        }
+    };
+    let first_exec_line = if is_module_body_name(&function.name) {
+        definition_line
+    } else {
+        function
+            .body
+            .iter()
+            .find(|stmt| {
+                stmt.line != 0
+                    && !(stmt.line == definition_line
+                        && matches!(&stmt.kind, StmtKind::Pass | StmtKind::CellInit { .. }))
+            })
+            .map(|stmt| stmt.line)
+            .unwrap_or(definition_line)
+    };
+    let mut names = Vec::new();
+    for (position, local) in function.locals.iter().enumerate() {
+        if position != 0 {
+            names.push(0);
+        }
+        names.extend_from_slice(local.name.as_bytes());
+    }
+    let frame_meta = consts.frame_meta(
+        module,
+        function.name.as_bytes(),
+        &names,
+        module_name.as_bytes(),
+        slots,
+        params,
+        frame_code_flags(function),
+        definition_line,
+        first_exec_line,
+    )?;
+
     // Lower once into a throwaway context to measure the exact number of
     // temporary and scratch roots this function needs. The old layout reserved
     // several slots per HIR node; a two-line lambda got >100 shadow slots and
@@ -1367,12 +1908,14 @@ fn lower_function<M: Module>(
             program,
             function,
             program.module_of(index),
-            first_line,
             symbols,
             wrappers,
             full_wrappers,
             runtime,
             consts,
+            frame_meta,
+            first_exec_line,
+            definition_line,
             builder,
             ptr_ty,
             reserved,
@@ -1398,12 +1941,14 @@ fn lower_function<M: Module>(
             program,
             function,
             program.module_of(index),
-            first_line,
             symbols,
             wrappers,
             full_wrappers,
             runtime,
             consts,
+            frame_meta,
+            first_exec_line,
+            definition_line,
             builder,
             ptr_ty,
             exact,
@@ -1680,6 +2225,13 @@ fn define_wrapper<M: Module>(
                 "internal error: wrapper {index} target returned no value"
             ))
         })?;
+        // Runtime callers observe a pending exception, never the internal
+        // error sentinel returned by an unwinding generated callee.
+        let failed = builder
+            .ins()
+            .icmp_imm(IntCC::Equal, result, YIELD_ERROR_TAG);
+        let none = builder.ins().iconst(types::I64, NONE_TAG);
+        let result = builder.ins().select(failed, none, result);
         builder.def_var(ret_var, result);
         if let Some(roots) = &roots {
             wrapper_root(&mut builder, roots, function.params.len(), result)?;
@@ -1774,6 +2326,13 @@ fn define_full_wrapper<M: Module>(
                 "internal error: full wrapper {index} target returned no value"
             ))
         })?;
+        // Runtime callers observe a pending exception, never the internal
+        // error sentinel returned by an unwinding generated callee.
+        let failed = builder
+            .ins()
+            .icmp_imm(IntCC::Equal, result, YIELD_ERROR_TAG);
+        let none = builder.ins().iconst(types::I64, NONE_TAG);
+        let result = builder.ins().select(failed, none, result);
         wrapper_root(&mut builder, &roots, function.params.len(), result)?;
         wrapper_frame_pop(module, &mut builder, runtime, &roots);
         builder.ins().return_(&[result]);
@@ -2912,7 +3471,11 @@ struct Lower<'a, 'b, M: Module> {
     name: &'a str,
     /// Module globals key of this function (see `Program::module_of`).
     module_name: &'a str,
-    capture_count: usize,
+    /// First executable source line of this body; matches the frame metadata
+    /// `first_line` published by `hydro_frame_enter_full`.
+    first_line: u32,
+    /// Definition line (`co_firstlineno`) carried by the synthetic Pass marker.
+    definition_line: u32,
     is_async: bool,
     is_generator: bool,
     symbols: &'a HashMap<FunctionId, FuncId>,
@@ -2921,9 +3484,14 @@ struct Lower<'a, 'b, M: Module> {
     runtime: &'a Runtime,
     /// Program-wide read-only byte constants (names, module keys, literals).
     static_data: &'a mut StaticData,
+    /// Static frame metadata blob for this function's activation.
+    frame_meta: DataId,
     builder: FunctionBuilder<'b>,
     ptr_ty: ir::Type,
+    /// Normal-completion epilogue (returns `ret_var`).
     epilogue: Option<Block>,
+    /// Exceptional epilogue (returns [`YIELD_ERROR_TAG`]).
+    exc_epilogue: Option<Block>,
     ret_var: Variable,
     /// Per-function counter for loop safepoint polling. Generated loops call
     /// the runtime only every 64th iteration instead of on every backedge.
@@ -2955,12 +3523,18 @@ struct Lower<'a, 'b, M: Module> {
     needs_handler_unwind: bool,
     /// Explicit, 8-byte-aligned stack slot backing the precise shadow frame.
     root_slot: StackSlot,
-    /// Token returned by `hydro_gc_frame_push_sp`; valid until the epilogue.
+    /// Token returned by `hydro_frame_enter_full`; valid until the epilogue.
     root_token: Variable,
     /// Last line number reported to the runtime. Loops execute the same
     /// static statement repeatedly; comparing against this cache avoids a
-    /// TLS/runtime call per iteration.
+    /// TLS/runtime call per iteration. Starts at the function's first
+    /// executable line, which `hydro_frame_enter_full` already published, so
+    /// the first statement sync needs no runtime call when it is unchanged.
     line_cache: Variable,
+    /// Last line published as a trace `line` event. Starts at zero instead of
+    /// the frame's first line so the first statement still reports its line
+    /// event when a `sys.settrace` hook is active, matching CPython.
+    trace_line_cache: Variable,
     /// Source line of the statement currently being lowered; used to publish
     /// the line lazily before runtime calls that can raise or observe it.
     current_line: u32,
@@ -2980,9 +3554,6 @@ struct Lower<'a, 'b, M: Module> {
     scratch_budget: usize,
     scratch_next: usize,
     scratch_peak: usize,
-    /// Definition line published as the frame code's `co_firstlineno` (`0`
-    /// when the function has no definition statement in the IR).
-    first_line: u32,
     /// Local slots that have been assigned so far in the linear lowering
     /// order. CPython's `locals()` only reports bound names, so the
     /// materialiser skips slots that are still uninitialised. This is a
@@ -3020,12 +3591,14 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         program: &'a Program,
         function: &'a Function,
         module_name: &'a str,
-        first_line: u32,
         symbols: &'a HashMap<FunctionId, FuncId>,
         wrappers: &'a HashMap<FunctionId, FuncId>,
         full_wrappers: &'a HashMap<FunctionId, FuncId>,
         runtime: &'a Runtime,
         static_data: &'a mut StaticData,
+        frame_meta: DataId,
+        first_line: u32,
+        definition_line: u32,
         mut builder: FunctionBuilder<'b>,
         ptr_ty: ir::Type,
         layout: (usize, usize, usize),
@@ -3038,7 +3611,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let root_token = Variable::from_u32(locals as u32 + 4);
         let char_cache_var = Variable::from_u32(locals as u32 + 5);
         let trace_flag_var = Variable::from_u32(locals as u32 + 6);
-        let temp_var_base = locals as u32 + 7;
+        let trace_line_cache = Variable::from_u32(locals as u32 + 7);
+        let temp_var_base = locals as u32 + 8;
 
         let (capacity, temp_roots, scratch_roots) = layout;
         let capacity = capacity.max(1);
@@ -3065,7 +3639,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             body: &function.body,
             name: &function.name,
             module_name,
-            capture_count: function.capture_count,
+            first_line,
+            definition_line,
             is_async: function.is_async,
             is_generator: function.is_generator,
             symbols,
@@ -3073,9 +3648,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             full_wrappers,
             runtime,
             static_data,
+            frame_meta,
             builder,
             ptr_ty,
             epilogue: None,
+            exc_epilogue: None,
             ret_var,
             safepoint_counter,
             char_cache_var,
@@ -3092,6 +3669,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             root_slot,
             root_token,
             line_cache,
+            trace_line_cache,
             current_line: 0,
             root_capacity: capacity,
             temp_peak: 0,
@@ -3102,7 +3680,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             scratch_budget: scratch_roots,
             scratch_next: 0,
             scratch_peak: 0,
-            first_line,
             assigned_locals: std::collections::HashSet::new(),
             loops: Vec::new(),
             cleanups: Vec::new(),
@@ -3123,37 +3700,26 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
 
         let epilogue = self.builder.create_block();
         self.epilogue = Some(epilogue);
+        let exc_epilogue = self.builder.create_block();
+        self.exc_epilogue = Some(exc_epilogue);
 
-        // Register the precise shadow frame before any runtime call. The
-        // runtime zero-fills every slot with `None`, so the uninitialised
-        // stack memory is safe to scan from this point onwards. Parameter
-        // slots are then published through `define_var`.
-        let capacity = self
-            .builder
-            .ins()
-            .iconst(self.ptr_ty, self.root_capacity as i64);
-        let base = self
-            .builder
-            .ins()
-            .stack_addr(self.ptr_ty, self.root_slot, 0);
-        let (sp, stack_high) = self.native_frame_extent();
-        let token = self.call_rt_nosync(
-            self.runtime.gc_frame_push_sp,
-            &[base, capacity, sp, stack_high],
-        )?;
+        // Declare the prologue variables before any slot stores.
         self.builder.declare_var(self.root_token, self.ptr_ty);
-        self.builder.def_var(self.root_token, token);
-
         // All locals start out as None; parameters overwrite their slots.
         self.builder.declare_var(self.ret_var, types::I64);
         self.builder.declare_var(self.safepoint_counter, types::I64);
         self.builder.declare_var(self.line_cache, types::I64);
+        self.builder.declare_var(self.trace_line_cache, types::I64);
         self.builder.declare_var(self.char_cache_var, self.ptr_ty);
         self.builder.declare_var(self.trace_flag_var, self.ptr_ty);
         for index in 0..self.locals.len() {
             self.builder
                 .declare_var(Variable::from_u32(index as u32), types::I64);
         }
+        // Initialise every shadow-frame slot to tagged `None` before
+        // publishing parameters: the fused entry helper registers this
+        // already-initialised array without zero-filling it.
+        self.prefill_root_slots()?;
         let none = self.none();
         for index in 0..self.locals.len() {
             self.define_var_zeroed(Variable::from_u32(index as u32), none)?;
@@ -3164,7 +3730,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.define_var_zeroed(self.ret_var, none)?;
         let zero = self.builder.ins().iconst(types::I64, 0);
         self.builder.def_var(self.safepoint_counter, zero);
-        self.builder.def_var(self.line_cache, zero);
+        let first_line = self
+            .builder
+            .ins()
+            .iconst(types::I64, i64::from(self.first_line));
+        self.builder.def_var(self.line_cache, first_line);
+        self.builder.def_var(self.trace_line_cache, zero);
         let char_cache = self.data_addr(self.runtime.char_cache);
         self.builder.def_var(self.char_cache_var, char_cache);
         let trace_flag = self.data_addr(self.runtime.trace_line_active);
@@ -3199,22 +3770,71 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.call_void(id, &[]);
         }
 
-        self.emit_frame_enter()?;
-        // `frame_enter` enforces the recursion limit and reports a pending
-        // RecursionError; skip binding and the body on failure. The epilogue
-        // still runs `frame_leave` to pop the pushed activation and returns
-        // with the pending exception for the caller's check. `current_line` is
-        // still zero here, so this check adds no line publication.
-        self.emit_exc_check()?;
-        self.emit_frame_bind()?;
+        // Fused frame entry: register the prefilled precise shadow frame, push
+        // the activation and bind its static metadata in one helper call.
+        // The helper enforces the recursion limit and dispatches the trace
+        // `call` event with all locals and parameters already published.
+        let capacity = self
+            .builder
+            .ins()
+            .iconst(self.ptr_ty, self.root_capacity as i64);
+        let base = self
+            .builder
+            .ins()
+            .stack_addr(self.ptr_ty, self.root_slot, 0);
+        let (sp, stack_high) = self.native_frame_extent();
+        let meta = self.data_addr(self.frame_meta);
+        let token = self.call_rt_nosync(
+            self.runtime.frame_enter_full,
+            &[meta, base, capacity, sp, stack_high],
+        )?;
+        self.builder.def_var(self.root_token, token);
+
+        // The fused entry helper enforces the recursion limit. On failure it
+        // reports a pending RecursionError and sets bit 63 of the token; the
+        // activation is unbound, and the exception epilogue leaves it without
+        // recording a fake traceback entry and returns the error sentinel.
+        // `current_line` is still zero here, so this branch adds no line
+        // publication.
+        let token = self.builder.use_var(self.root_token);
+        let error_flag = self.builder.ins().band_imm(token, i64::MIN);
+        let failed = self.builder.ins().icmp_imm(IntCC::NotEqual, error_flag, 0);
+        let exceptional = self.builder.create_block();
+        let ready = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(failed, exceptional, &[], ready, &[]);
+        self.switch_to(exceptional);
+        self.emit_jump_exc_target(ExcTarget::Function)?;
+        self.switch_to(ready);
         // Every function (including the module body) polls once on entry so a
         // thread that just started running can park before touching the heap.
         self.emit_safepoint();
         // Profiling runs after the precise frame is registered and the entry
         // safepoint has been served, so the hook cannot perturb root ordering.
         self.emit_profile_hit()?;
+        // Synthetic `Pass` markers carry the definition line without
+        // executing: class methods have one at the front, other functions at
+        // the end. Strip them before lowering so they add no trace `line`
+        // event or stale current-line state.
         let body = self.body;
-        self.lower_stmts(body)?;
+        let mut start = 0;
+        let mut end = body.len();
+        if !is_module_body_name(self.name) {
+            while start < end
+                && matches!(&body[start].kind, StmtKind::Pass)
+                && body[start].line == self.definition_line
+            {
+                start += 1;
+            }
+            while end > start
+                && matches!(&body[end - 1].kind, StmtKind::Pass)
+                && body[end - 1].line == self.definition_line
+            {
+                end -= 1;
+            }
+        }
+        self.lower_stmts(&body[start..end])?;
         if !self.terminated {
             self.builder.ins().jump(epilogue, &[]);
         }
@@ -3224,12 +3844,16 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // ending a frame may materialise a locals snapshot, and the values it
         // copies must stay rooted during that allocation. The shadow frame is
         // unregistered afterwards, before the epilogue returns.
-        self.sync_line()?;
-        let id = self.runtime.frame_leave;
-        self.call_void(id, &[]);
         let token = self.builder.use_var(self.root_token);
-        self.call_void(self.runtime.gc_frame_pop, &[token]);
+        self.call_void(self.runtime.frame_leave_pop, &[token]);
         let result = self.builder.use_var(self.ret_var);
+        self.builder.ins().return_(&[result]);
+
+        self.builder.switch_to_block(exc_epilogue);
+        self.terminated = false;
+        let token = self.builder.use_var(self.root_token);
+        self.call_void(self.runtime.frame_leave_pop, &[token]);
+        let result = self.builder.ins().iconst(types::I64, YIELD_ERROR_TAG);
         self.builder.ins().return_(&[result]);
         self.terminated = true;
         Ok(())
@@ -3278,14 +3902,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// `default_expr`). A dynamic wrapper cannot embed such a default, so the
     /// runtime binder must bind it from the attached signature.
     fn function_flags(&mut self, function: &Function) -> Value {
-        let dynamic_defaults = function.params.iter().any(|param| {
-            !matches!(param.kind, ParamKind::VarArg | ParamKind::KwArg)
-                && param.default_expr.is_some()
-        });
-        let flags = u32::from(function.is_async)
-            | (u32::from(function.is_generator) << 1)
-            | (u32::from(function.has_dynamic_signature()) << 2)
-            | (u32::from(dynamic_defaults) << 3);
+        let flags = function_flags_bits(function);
         self.builder.ins().iconst(types::I32, i64::from(flags))
     }
 
@@ -3388,9 +4005,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     }
 
     /// Defines a tagged variable whose shadow slot is already initialised to
-    /// `None` by the runtime frame zero-fill. Used only by the prologue for
-    /// fresh locals and the return slot, where writing `None` again is
-    /// redundant; later definitions still mirror through [`Self::define_var`].
+    /// `None` by the prologue prefill. Used only by the prologue for fresh
+    /// locals and the return slot, where writing `None` again is redundant;
+    /// later definitions still mirror through [`Self::define_var`].
     fn define_var_zeroed(&mut self, var: Variable, value: Value) -> Result<(), CodegenError> {
         let index = var.as_u32() as usize;
         if index < self.locals.len() {
@@ -3441,6 +4058,26 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let none = self.none();
         for index in indices {
             self.write_root(index, none)?;
+        }
+        Ok(())
+    }
+
+    /// Initialise every shadow-frame slot to tagged `None` before parameter
+    /// publication and frame registration. The fused frame-entry helper no
+    /// longer zero-fills the slot array, so generated code owns this store.
+    fn prefill_root_slots(&mut self) -> Result<(), CodegenError> {
+        let none = self.none();
+        for index in 0..self.root_capacity {
+            let offset = index
+                .checked_mul(8)
+                .and_then(|offset| i32::try_from(offset).ok())
+                .ok_or_else(|| {
+                    CodegenError::new(format!(
+                        "function {}: GC root slot {index} offset out of range",
+                        self.name
+                    ))
+                })?;
+            self.builder.ins().stack_store(none, self.root_slot, offset);
         }
         Ok(())
     }
@@ -4359,7 +4996,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 if self.needs_handler_unwind {
                     self.emit_handler_unwind(self.handler_base)?;
                 }
-                let epilogue = self.epilogue.ok_or_else(|| {
+                let epilogue = self.exc_epilogue.ok_or_else(|| {
                     CodegenError::new(
                         "internal error: exception target before epilogue was created",
                     )
@@ -4474,7 +5111,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// Transfer control out of the current function, running every active
     /// `finally` on the way.
     fn emit_return(&mut self) -> Result<(), CodegenError> {
-        self.sync_line()?;
         if self.suppress_pending > 0 {
             self.clear_pending()?;
         }
@@ -4696,10 +5332,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     }
 
     /// Emits a runtime `hydro_set_line` call when `line` differs from the
-    /// last line published in this function (the line cache is a Cranelift
-    /// variable, so repeated statements on one line pay only a compare).
-    fn emit_set_line_cached(&mut self, line: u32) -> Result<(), CodegenError> {
-        let cached = self.builder.use_var(self.line_cache);
+    /// cached line in `cache` (the caches are Cranelift variables, so repeated
+    /// statements on one line pay only a compare).
+    fn emit_set_line_cached(&mut self, cache: Variable, line: u32) -> Result<(), CodegenError> {
+        let cached = self.builder.use_var(cache);
         let changed = self
             .builder
             .ins()
@@ -4712,6 +5348,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.call_void(self.runtime.set_line, &[value]);
         let line_value = self.builder.ins().iconst(types::I64, i64::from(line));
         self.builder.def_var(self.line_cache, line_value);
+        self.builder.def_var(self.trace_line_cache, line_value);
         self.jump(after);
         self.switch_to(after);
         Ok(())
@@ -4723,12 +5360,14 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         if self.terminated || self.current_line == 0 {
             return Ok(());
         }
-        self.emit_set_line_cached(self.current_line)
+        let cache = self.line_cache;
+        self.emit_set_line_cached(cache, self.current_line)
     }
 
-    /// Emits a line event only when a `sys.settrace` callback is installed
-    /// (checked inline against the exported global flag). With tracing off a
-    /// pure fast-path statement pays one load and branch, not a runtime call.
+    /// Emits the statement's line only when a `sys.settrace` or `sys.setprofile`
+    /// callback is installed (the exported global flag counts both). With hooks
+    /// off a pure fast-path statement pays one load and branch, not a runtime
+    /// call.
     fn emit_trace_line(&mut self, line: u32) -> Result<(), CodegenError> {
         if self.terminated {
             return Ok(());
@@ -4740,85 +5379,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let after = self.builder.create_block();
         self.builder.ins().brif(is_active, call, &[], after, &[]);
         self.switch_to(call);
-        self.emit_set_line_cached(line)?;
+        let cache = self.trace_line_cache;
+        self.emit_set_line_cached(cache, line)?;
         if !self.terminated {
             self.jump(after);
         }
         self.switch_to(after);
-        Ok(())
-    }
-
-    fn emit_frame_enter(&mut self) -> Result<(), CodegenError> {
-        let name = self.name;
-        let (ptr, len_value) = self.static_bytes(name.as_bytes())?;
-        // `frame_enter` pushes the activation and enforces the recursion
-        // limit; it is pure frame bookkeeping with no line semantics. The
-        // caller checks the pending exception before binding/body.
-        self.call_void(self.runtime.frame_enter, &[ptr, len_value]);
-        Ok(())
-    }
-
-    /// Publish the local names, module key and code metadata of this
-    /// activation so `sys._getframe` can observe live locals.
-    ///
-    /// The slot base is the same shadow frame registered by
-    /// `hydro_gc_frame_push_sp`; the names blob is a NUL-separated UTF-8 list in
-    /// local-slot order, stored as immutable module data so every activation
-    /// shares the same stable bytes. Both are only decoded if frame
-    /// introspection materialises the record.
-    fn emit_frame_bind(&mut self) -> Result<(), CodegenError> {
-        let mut names = Vec::new();
-        for (index, local) in self.locals.iter().enumerate() {
-            if index != 0 {
-                names.push(0);
-            }
-            names.extend_from_slice(local.name.as_bytes());
-        }
-        let (names_ptr, names_len) = self.static_bytes(&names)?;
-        let module_name = self.module_name;
-        let (module_ptr, module_len) = self.static_bytes(module_name.as_bytes())?;
-        let base = self
-            .builder
-            .ins()
-            .stack_addr(self.ptr_ty, self.root_slot, 0);
-        let slots = self
-            .builder
-            .ins()
-            .iconst(self.ptr_ty, self.locals.len() as i64);
-        let params = self.params[self.capture_count.min(self.params.len())..]
-            .iter()
-            .filter(|param| param.kind.is_positional())
-            .count();
-        let params = self.builder.ins().iconst(self.ptr_ty, params as i64);
-        // CPython's code flags: optimized + newlocals, plus the generator and
-        // coroutine bits (an async generator carries both).
-        let mut flags = 0x3u32;
-        if self.is_generator {
-            flags |= 0x20;
-        }
-        if self.is_async {
-            flags |= 0x80;
-        }
-        let flags = self.builder.ins().iconst(types::I32, flags as i64);
-        // CPython reports the `def` line as a frame code's `co_firstlineno`
-        // (`sys.setprofile` identities, traceback frames and
-        // `inspect.getsourcelines` all compare it), not the first body line.
-        // The runtime records exactly that line when the function value is
-        // created, so the frame publishes it too. Functions with no definition
-        // statement in the IR keep their first statement line.
-        let first_line = if self.first_line == 0 {
-            self.body.first().map(|stmt| stmt.line).unwrap_or(0)
-        } else {
-            self.first_line
-        };
-        let first_line = self.builder.ins().iconst(types::I32, first_line as i64);
-        self.call_void(
-            self.runtime.frame_bind,
-            &[
-                base, slots, names_ptr, names_len, params, flags, module_ptr, module_len,
-                first_line,
-            ],
-        );
         Ok(())
     }
 
@@ -5015,12 +5581,27 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 // and an arithmetic operator the checked tagged-int path
                 // applies, guarding heap `BigInt` operands and joining both
                 // outcomes as one tagged value; anything else keeps the
-                // dynamic operator.
-                let result = if target_ty == Some(Type::Int)
-                    && value_ty == Type::Int
-                    && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+                // dynamic operator. When either side is statically unknown
+                // (`Any` or an untyped local, for example `t += a.m()` in a
+                // method loop), both operands are still guarded for tagged
+                // ints; any heap/BigInt/other operand (or an overflow) falls
+                // back to the in-place runtime operator, which matches
+                // CPython's `__iadd__`/`__add__` protocol for exact ints.
+                let result = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+                    && matches!(target_ty, Some(Type::Int) | Some(Type::Any) | None)
+                    && matches!(value_ty, Type::Int | Type::Any)
                 {
-                    self.lower_int_arith(*op, lhs, rhs)?
+                    if target_ty == Some(Type::Int) && value_ty == Type::Int {
+                        // Both operands are statically `int`: exact tagged
+                        // values stay on the arithmetic binop fallback.
+                        self.lower_int_arith(*op, lhs, rhs)?
+                    } else {
+                        // At least one operand is statically unknown; guard
+                        // both tags and use the in-place runtime operator as
+                        // the slow path so a heap/BigInt/object operand keeps
+                        // CPython's `__i<op>__` protocol.
+                        self.lower_inplace_int_arith(*op, lhs, rhs)?
+                    }
                 } else {
                     self.lower_inplace_binop(*op, lhs, rhs)?
                 };
@@ -8894,6 +9475,34 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         lhs: Value,
         rhs: Value,
     ) -> Result<Value, CodegenError> {
+        let slow_id = self.runtime.binop;
+        self.lower_guarded_int_arith(op, lhs, rhs, slow_id)
+    }
+
+    /// Guarded tagged-int fast path for an in-place arithmetic operator on a
+    /// statically-`int` target with an `Any` right side. Both tagged operands
+    /// use the same overflow-checked fast path as [`Self::lower_int_arith`];
+    /// heap/BigInt/other operands and out-of-range results fall back to
+    /// `hydro_inplace_binop` so CPython's in-place protocol is preserved.
+    fn lower_inplace_int_arith(
+        &mut self,
+        op: BinOp,
+        lhs: Value,
+        rhs: Value,
+    ) -> Result<Value, CodegenError> {
+        let slow_id = self.runtime.inplace_binop;
+        self.lower_guarded_int_arith(op, lhs, rhs, slow_id)
+    }
+
+    /// Shared checked tagged-int arithmetic path with a configurable runtime
+    /// fallback (`hydro_binop` or `hydro_inplace_binop`).
+    fn lower_guarded_int_arith(
+        &mut self,
+        op: BinOp,
+        lhs: Value,
+        rhs: Value,
+        slow_id: FuncId,
+    ) -> Result<Value, CodegenError> {
         if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
             return Err(CodegenError::new(
                 "internal error: non-arithmetic operator on the int fast path",
@@ -8973,8 +9582,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // statically-`int` target.
         self.switch_to(slow_block);
         let code = self.builder.ins().iconst(types::I32, op.code() as i64);
-        let id = self.runtime.binop;
-        let slow_value = self.call_rt(id, &[code, lhs, rhs])?;
+        let slow_value = self.call_rt(slow_id, &[code, lhs, rhs])?;
         self.emit_exc_check()?;
         let slow_arg = [ir::BlockArg::from(slow_value)];
         self.builder.ins().jump(join, &slow_arg);
@@ -10135,9 +10743,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// a string as a docstring when it is the first statement, so anything
     /// else (including an undocumented body) yields `None`.
     fn function_docstring(function: &Function) -> Option<&str> {
-        // A class-body method carries a synthetic leading `Pass` marker whose
-        // line is its `def` line (for `co_firstlineno`); skip it along with the
-        // CellInit prologue.
+        // Every generated definition carries a synthetic leading `Pass`
+        // marker whose line is its `def` line (for `co_firstlineno`); skip it
+        // along with the CellInit prologue.
         let mut statements = function.body.iter().skip_while(|statement| {
             matches!(&statement.kind, StmtKind::CellInit { .. } | StmtKind::Pass)
         });
@@ -10499,7 +11107,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // the frame's local slots. Imported bindings live in the runtime global
         // table (they are not local variables), so `globals()` is the mapping
         // `__init__.py` files inspect (`__locals = locals(); __locals[name]`).
-        if self.name == "<module>" || self.name.ends_with(".<module>") {
+        if is_module_body_name(self.name) {
             let module = self.materialize_str(self.module_name)?;
             return self.lower_builtin_values(Builtin::Globals, &[module]);
         }
@@ -10934,6 +11542,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             })?;
             let reference = self.func_ref(target);
             let fast_call = self.fast_call_enter()?;
+            // The generated initializer can observe the caller's `f_lineno`
+            // while it runs; publish the call statement's line first.
+            self.sync_line()?;
             let call = self.builder.ins().call(reference, &values);
             self.fast_call_leave(fast_call)?;
             let _ = self
@@ -10982,6 +11593,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         })?;
         let reference = self.func_ref(target);
         let fast_call = self.fast_call_enter()?;
+        // The generated initializer can observe the caller's `f_lineno` while
+        // it runs; publish the call statement's line first.
+        self.sync_line()?;
         let call = self.builder.ins().call(reference, &values);
         self.fast_call_leave(fast_call)?;
         let _ = self
@@ -11058,7 +11672,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             let entry = self.pointer_to_i64(entry);
             let argc = self.builder.ins().iconst(self.ptr_ty, values.len() as i64);
             let argv = self.builder.ins().stack_addr(self.ptr_ty, argv_slot, 0);
-            let scope = self.open_scope(argv, values.len())?;
             let runtime_id = if is_async_generator {
                 self.runtime.async_generator_new
             } else if is_async {
@@ -11066,8 +11679,47 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             } else {
                 self.runtime.generator_new
             };
-            let result = self.call_rt(runtime_id, &[entry, argc, argv])?;
-            self.close_scope(scope);
+            // The fiber captures the current source location for its unstarted
+            // frame. Publish the caller's call line first, then temporarily
+            // switch to the target's definition line so `gi_frame`/`cr_frame`
+            // report `co_firstlineno` while suspended at creation. Restore the
+            // caller line before the pending-exception check so an error
+            // records the call site.
+            let call_line = self.current_line;
+            let marker_line = marker_definition_line(function);
+            let target_definition_line = if marker_line != 0 {
+                marker_line
+            } else {
+                function
+                    .body
+                    .first()
+                    .map(|stmt| stmt.line)
+                    .filter(|line| *line != 0)
+                    .unwrap_or_else(|| first_body_line(function))
+            };
+            let temporary_definition_line = call_line != 0
+                && target_definition_line != 0
+                && target_definition_line != call_line;
+            if temporary_definition_line {
+                self.sync_line()?;
+                let value = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(target_definition_line));
+                self.call_void(self.runtime.set_line, &[value]);
+            }
+            let scope = self.open_scope(argv, values.len())?;
+            let result = if temporary_definition_line {
+                let result = self.call_rt_nosync(runtime_id, &[entry, argc, argv])?;
+                self.close_scope(scope);
+                let value = self.builder.ins().iconst(types::I32, i64::from(call_line));
+                self.call_void(self.runtime.set_line, &[value]);
+                result
+            } else {
+                let result = self.call_rt(runtime_id, &[entry, argc, argv])?;
+                self.close_scope(scope);
+                result
+            };
             self.clear_stack_array(argv_slot, values.len())?;
             self.scratch_release(mark)?;
             self.emit_exc_check()?;
@@ -11083,6 +11735,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .ok_or_else(|| CodegenError::new(format!("call to undeclared function id {id}")))?;
         let reference = self.func_ref(target);
         let fast_call = self.fast_call_enter()?;
+        // The callee can observe or record the caller's `f_lineno` (tracebacks,
+        // introspection); publish the call statement's line first. The cache
+        // makes same-line loops pay only a compare and branch.
+        self.sync_line()?;
         let call = self.builder.ins().call(reference, &values);
         self.fast_call_leave(fast_call)?;
         let result = self
@@ -11092,7 +11748,26 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .copied()
             .ok_or_else(|| CodegenError::new("internal error: user call returned no value"))?;
         self.scratch_release(mark)?;
-        self.emit_exc_check()?;
+        // The callee returns [`YIELD_ERROR_TAG`] on an exception instead of
+        // making the caller poll the pending flag. Check the sentinel inline;
+        // only the exceptional branch publishes the call statement's line
+        // before `frame_leave` records the caller's traceback entry.
+        if !self.terminated {
+            let failed = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::Equal, result, YIELD_ERROR_TAG);
+            let exceptional = self.builder.create_block();
+            let continuation = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(failed, exceptional, &[], continuation, &[]);
+            self.switch_to(exceptional);
+            self.sync_line()?;
+            let target = self.exc_target;
+            self.emit_jump_exc_target(target)?;
+            self.switch_to(continuation);
+        }
         Ok(result)
     }
 
@@ -12559,11 +13234,11 @@ mod tests {
             1,
         ));
         let object = crate::compile_object(&program).expect("module call must lower");
-        assert!(runtime_call_sites(&object, "hydro_gc_frame_push_sp") > 0);
-        assert!(runtime_call_sites(&object, "hydro_gc_frame_pop") > 0);
-        // The activation publishes its locals and module for frame
-        // introspection.
-        assert!(runtime_call_sites(&object, "hydro_frame_bind") > 0);
+        // The prologue registers the precise root frame, pushes and binds the
+        // activation through the fused helper, and the epilogue relies on the
+        // fused leave helper to pop both.
+        assert!(runtime_call_sites(&object, "hydro_frame_enter_full") > 0);
+        assert!(runtime_call_sites(&object, "hydro_frame_leave_pop") > 0);
         // The module-call argument buffer must be a registered GC scope.
         assert!(runtime_call_sites(&object, "hydro_gc_scope_push") > 0);
         assert!(runtime_call_sites(&object, "hydro_gc_scope_pop") > 0);
