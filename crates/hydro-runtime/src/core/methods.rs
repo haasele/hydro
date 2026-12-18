@@ -2540,6 +2540,12 @@ thread_local! {
     static TYPE_CALL_CLASS: Cell<i64> = const { Cell::new(NONE) };
 }
 
+/// The class an explicit `type.__call__(cls, ...)` is currently constructing,
+/// or `NONE`. Construction fast paths step aside for that class.
+pub(crate) fn type_call_class() -> i64 {
+    TYPE_CALL_CLASS.with(|slot| slot.get())
+}
+
 /// Restores the previous `type.__call__` target when dropped.
 struct TypeCallBypass {
     previous: i64,

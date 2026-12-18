@@ -6911,6 +6911,191 @@ pub(crate) fn instance_alloc_from_slots(
     result
 }
 
+/// Cached construction plan of an ordinary user class: the compiled
+/// `__init__` to run on a fresh plain instance.
+///
+/// [`instantiate`] checks dozens of special cases (TypedDict, namedtuple
+/// placeholders, native factories by name, exception and scalar/container
+/// bases, a metaclass `__call__`, a custom `__new__`, ...) before it reaches
+/// the generic "allocate an instance, run `__init__`" tail. None of those
+/// depend on the arguments, so the answer for one class is valid until the
+/// class epoch changes (any class creation or mutation bumps it).
+#[derive(Clone, Copy)]
+struct InitPlan {
+    class: i64,
+    epoch: u64,
+    /// Whether `class` constructs through the plain tail.
+    plain: bool,
+    kind: MethodKind,
+    init: i64,
+    /// Class owning `__init__` (the `super()` start position), or `NONE`.
+    owner: i64,
+}
+
+const NO_PLAN: InitPlan = InitPlan {
+    class: 0,
+    epoch: 0,
+    plain: false,
+    kind: MethodKind::Normal,
+    init: NONE,
+    owner: NONE,
+};
+
+const INIT_PLAN_SLOTS: usize = 128;
+
+thread_local! {
+    static INIT_PLANS: [std::cell::Cell<InitPlan>; INIT_PLAN_SLOTS] =
+        const { [const { std::cell::Cell::new(NO_PLAN) }; INIT_PLAN_SLOTS] };
+}
+
+/// Names the generic path dispatches to native factories (by display name).
+fn is_special_native_class_name(name: &str) -> bool {
+    matches!(
+        name,
+        "complex"
+            | "slice"
+            | "SSLContext"
+            | "frozendict"
+            | "defaultdict"
+            | "CodecInfo"
+            | "PurePath"
+            | "PosixPath"
+            | "WindowsPath"
+            | "PurePosixPath"
+            | "PureWindowsPath"
+            | "socket"
+            | "date"
+            | "time"
+            | "datetime"
+            | "timedelta"
+            | "timezone"
+            | "tzinfo"
+            | "FileIO"
+            | "BufferedReader"
+            | "BufferedWriter"
+            | "BufferedRandom"
+            | "StringIO"
+            | "BytesIO"
+            | "TextIOWrapper"
+            | "IncrementalNewlineDecoder"
+            | "Pattern"
+            | "Match"
+            | "list"
+            | "tuple"
+            | "set"
+            | "frozenset"
+            | "dict"
+            | "bytearray"
+            | "bytes"
+            | "str"
+            | "int"
+            | "float"
+            | "bool"
+            | "type"
+    )
+}
+
+/// Decides whether `class` takes the plain construction tail of
+/// [`instantiate`]; every predicate mirrors a check the generic path makes
+/// before that tail, so a class that qualifies behaves identically.
+fn compute_init_plan(class: i64) -> Option<(MethodKind, i64, i64)> {
+    let state = value::as_class(class)?;
+    if value::is_object_class(class) || value::is_cached_type_class(class) {
+        return None;
+    }
+    if value::class_metaclass(class) != NONE {
+        return None;
+    }
+    // Every ancestor must be `object` or another user class (no native base,
+    // no inherited metaclass, no special factory name).
+    for &ancestor in state.mro.iter() {
+        if value::is_object_class(ancestor) {
+            continue;
+        }
+        if value::is_cached_type_class(ancestor) || value::class_metaclass(ancestor) != NONE {
+            return None;
+        }
+    }
+    let name = value::class_display_name(class)?;
+    if is_special_native_class_name(name) {
+        return None;
+    }
+    for &ancestor in state.mro.iter() {
+        if value::class_display_name(ancestor).is_some_and(is_special_native_class_name) {
+            return None;
+        }
+    }
+    if crate::modules::typing::is_typeddict_class(class)
+        || crate::modules::typing::is_namedtuple_placeholder_class(class)
+        || value::is_partial_class(class)
+        || value::is_semlock_class(class)
+        || value::class_has_native_base(class)
+        || value::is_subclass_of(class, value::native_type_class())
+        || exc::exception_tag_of_class(class).is_some()
+        || value::exception_tag_of_derived_class(class).is_some()
+        || value::class_has_custom_new(class)
+        || globals::registry_get("types.CellType") == Some(class)
+    {
+        return None;
+    }
+    // A plain `Method` `__init__` with a compiled body: descriptors, native
+    // initializers and `object.__init__` keep the generic path.
+    let value::ClassEntry::Method(kind, init) = value::class_lookup(class, "__init__")? else {
+        return None;
+    };
+    if kind != MethodKind::Normal
+        || value::is_object_init(init)
+        || value::function_signature(init).is_empty()
+        || value::function_full_entry(init) == 0
+    {
+        return None;
+    }
+    let owner = value::class_lookup_owner(class, "__init__").unwrap_or(NONE);
+    Some((kind, init, owner))
+}
+
+/// The cached [`InitPlan`] for `class` when it constructs through the plain
+/// tail, computing and caching it on first use per class epoch.
+fn init_plan(class: i64) -> Option<InitPlan> {
+    let epoch = value::class_epoch();
+    let index = (class as usize >> 4) & (INIT_PLAN_SLOTS - 1);
+    let cached = INIT_PLANS.with(|plans| plans[index].get());
+    if cached.class == class && cached.epoch == epoch {
+        return cached.plain.then_some(cached);
+    }
+    let plan = compute_init_plan(class);
+    // Class setup inside the lookups may have bumped the epoch: only cache an
+    // answer computed under the epoch that is still current.
+    if value::class_epoch() == epoch && !exc::pending() {
+        let entry = match plan {
+            Some((kind, init, owner)) => InitPlan {
+                class,
+                epoch,
+                plain: true,
+                kind,
+                init,
+                owner,
+            },
+            None => InitPlan {
+                class,
+                epoch,
+                plain: false,
+                ..NO_PLAN
+            },
+        };
+        INIT_PLANS.with(|plans| plans[index].set(entry));
+        return entry.plain.then_some(entry);
+    }
+    plan.map(|(kind, init, owner)| InitPlan {
+        class,
+        epoch,
+        plain: true,
+        kind,
+        init,
+        owner,
+    })
+}
+
 fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
     if argc > 0 && argv.is_null() {
         return exc::raise_with_message(
@@ -6927,6 +7112,28 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
         // SAFETY: checked above for NULL; caller contract.
         unsafe { std::slice::from_raw_parts(argv, argc) }
     };
+    // Ordinary user class with a compiled `__init__`: skip the special-case
+    // ladder below (see `InitPlan`).
+    if methods::type_call_class() != class {
+        if let Some(plan) = init_plan(class) {
+            let instance = value::instance_new(class);
+            let _defining_guard = if plan.owner == NONE {
+                None
+            } else {
+                Some(methods::DefiningClassGuard::enter(plan.owner))
+            };
+            let _ = methods::call_user_method(
+                instance,
+                class,
+                plan.kind,
+                plan.init,
+                "__init__",
+                args,
+                &[],
+            );
+            return if exc::pending() { NONE } else { instance };
+        }
+    }
     // A TypedDict is a runtime dict factory (`ConfigDict(title=None, ...)`
     // builds a dict; `typing_extensions` assigns `__call__ = dict` on
     // `_TypedDictMeta`), so it keeps its construction path ahead of the
