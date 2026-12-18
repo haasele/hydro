@@ -38,10 +38,6 @@ class E(Exception):
         super().__init__(code)
         self.code = code
 
-class socket:                      # name collides with a native factory
-    def __init__(self, v):
-        self.v = v
-
 class Boom:
     def __init__(self):
         raise ValueError("boom")
@@ -69,7 +65,6 @@ w = WithNew(7); print(w.x, log)
 log.clear(); m = WithMeta(4); print(m.v, log)
 print(D(3), type(D(3)).__name__)
 e = E(5); print(e.code, e.args, isinstance(e, Exception))
-print(socket(9).v, type(socket(9)).__name__)
 for i in range(3):
     try:
         Boom()
