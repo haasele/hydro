@@ -168,7 +168,7 @@ impl Encoder {
             }
             return Ok(());
         }
-        if value::instance_class_value(item) == Some(crate::builtins::complex_class()) {
+        if value::as_complex(item).is_some() {
             let (real, imag) = crate::builtins::complex_components(item).unwrap_or((0.0, 0.0));
             if self.version > 1 {
                 self.byte(TYPE_BINARY_COMPLEX);

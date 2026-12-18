@@ -354,6 +354,16 @@ fn ascii_escape(repr: &str) -> String {
 /// value is deterministic per process but implementation-defined and not
 /// reproducible against CPython.
 pub(crate) fn hash(v: i64) -> i64 {
+    // Native complex values hash by their components, so `complex(2, 0)` lands
+    // in the same bucket as `2` and `2.0`.
+    if let Some(data) = value::as_complex(v) {
+        let (real, imag) = (data.real, data.imag);
+        return ops::int_result(container::py_hash_complex(
+            real,
+            imag,
+            container::identity_hash(v),
+        ));
+    }
     // Numbers use CPython's documented hash algorithm so equal int/float/
     // Decimal/Fraction values share a hash.
     if let Some(result) = container::py_numeric_hash(v) {
@@ -1252,6 +1262,10 @@ pub(crate) fn to_float(v: i64) -> i64 {
 
 /// `abs(v)`.
 pub(crate) fn abs(v: i64) -> i64 {
+    if let Some(data) = value::as_complex(v) {
+        let (real, imag) = (data.real, data.imag);
+        return complex_modulus(real, imag);
+    }
     if let Some(n) = value::as_integer(v) {
         return match n.checked_abs() {
             Some(a) => ops::int_result(a),
@@ -4010,6 +4024,55 @@ pub(crate) fn call_kw(
                 return exc::raise_with_message(TYPE_ERROR, "keyword name must be str");
             };
             keywords.push((keyword.to_string(), pair[1]));
+        }
+        // `complex` is the canonical cached native scalar class B. Keyword
+        // construction must build the `KIND_COMPLEX` payload instead of a
+        // blank `KIND_INSTANCE` with no scalar payload (whose repr recurses).
+        // A subclass inheriting `complex.__new__` shares the same payload and
+        // then runs its own `__init__` when it defines one.
+        if complex_class() == class {
+            return complex_new_keyword(argc, argv, kwargc, kw_argv);
+        }
+        if let Some(("complex", native)) = value::native_scalar_base(class) {
+            if class != native && value::class_lookup_owner(class, "__new__") == Some(native) {
+                let payload = complex_new_keyword(argc, argv, kwargc, kw_argv);
+                if exc::pending() {
+                    return NONE;
+                }
+                let roots = crate::heap::root_values(std::slice::from_ref(&payload));
+                let instance = value::instance_new(class);
+                crate::heap::push_scoped_root(instance);
+                value::instance_set_scalar_payload(instance, payload);
+                let mut roots_source = Vec::with_capacity(1 + args.len() + keywords.len());
+                roots_source.push(instance);
+                roots_source.extend_from_slice(args);
+                roots_source.extend(keywords.iter().map(|(_, item)| *item));
+                crate::heap::root_values(&roots_source);
+                let init_slot = constructor_slot(class, "__init__", instance);
+                if exc::pending() {
+                    crate::heap::release_roots(roots);
+                    return NONE;
+                }
+                if let Some((kind, init)) = init_slot {
+                    let owner = value::class_lookup_owner(class, "__init__");
+                    if !value::is_object_init(init)
+                        && !owner.is_some_and(value::is_cached_type_class)
+                        && !value::function_signature(init).is_empty()
+                        && value::function_full_entry(init) != 0
+                    {
+                        let _defining_guard = owner.map(methods::DefiningClassGuard::enter);
+                        let _ = methods::call_user_method(
+                            instance, class, kind, init, "__init__", args, &keywords,
+                        );
+                        if exc::pending() {
+                            crate::heap::release_roots(roots);
+                            return NONE;
+                        }
+                    }
+                }
+                crate::heap::release_roots(roots);
+                return instance;
+            }
         }
         // A TypedDict is a runtime dict factory (`ConfigDict(title=None, ...)`
         // builds a dict; `typing_extensions` assigns `__call__ = dict` on
@@ -7298,7 +7361,7 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
         };
         return value::partial_new(target, bound.to_vec());
     }
-    if native_name == Some("complex") && cached_complex_class() == Some(class) {
+    if native_name == Some("complex") && complex_class() == class {
         let args: &[i64] = if argc == 0 {
             &[]
         } else {
@@ -12573,6 +12636,7 @@ fn named_type_check(value: i64, name: &str) -> Option<bool> {
                     .is_some_and(|payload| payload == value::TRUE || payload == value::FALSE)
         }
         "float" => value::as_float(value).is_some(),
+        "complex" => is_complex_instance(value),
         "str" => value::as_str(value).is_some(),
         // `bytearray` is bytes-like but not a `bytes` instance.
         "bytes" => value::as_bytearray(value).is_none() && value::as_bytes(value).is_some(),
@@ -12943,6 +13007,10 @@ fn cached_slice_class() -> Option<i64> {
 
 /// The cached `complex` class used by `type(complex value)` and
 /// `isinstance(x, complex)`.
+///
+/// The canonical class is the native scalar class `value::native_class`
+/// creates; registering it makes the module attribute, `type()` and `isinstance`
+/// all name the same object.
 pub(crate) fn complex_class() -> i64 {
     if let Some(class) = cached_complex_class() {
         return class;
@@ -12950,42 +13018,52 @@ pub(crate) fn complex_class() -> i64 {
     if let Some(class) = globals::registry_get("builtins.complex") {
         return class;
     }
-    let class = value::class_new(
-        "complex".to_string(),
-        NONE,
-        vec![
-            (
-                "__repr__".to_string(),
-                native_method(complex_repr_method, 1, "__repr__"),
-            ),
-            (
-                "conjugate".to_string(),
-                native_method(complex_conjugate, 1, "conjugate"),
-            ),
-            // `complex.__complex__()` is the identity conversion used by
-            // `complex(c)` and `operator.index`-free numeric protocols.
-            (
-                "__complex__".to_string(),
-                native_method(complex_complex_method, 1, "__complex__"),
-            ),
-            // `abs(c)` / `c.__abs__()`: the magnitude, a float.
-            (
-                "__abs__".to_string(),
-                native_method(complex_abs_method, 1, "__abs__"),
-            ),
-            (
-                "__eq__".to_string(),
-                native_method(complex_eq_method, 2, "__eq__"),
-            ),
-            // `pickle` reconstructs a complex value via `__getnewargs__`.
-            (
-                "__getnewargs__".to_string(),
-                native_method(complex_getnewargs_method, 1, "__getnewargs__"),
-            ),
-        ],
-    );
+    let class = value::native_class("complex");
     globals::registry_set("builtins.complex", class);
     class
+}
+
+/// Protocol methods carried by the native `complex` class.
+///
+/// `value::scalar_native_class("complex")` merges these into its generic
+/// scalar surface (replacing same-named entries such as `__hash__`).
+pub(crate) fn complex_class_methods() -> Vec<(String, i64, MethodKind)> {
+    vec![
+        (
+            "conjugate".to_string(),
+            native_method(complex_conjugate, 1, "conjugate"),
+            MethodKind::Normal,
+        ),
+        // `complex.__complex__()` is the identity conversion used by
+        // `complex(c)` and `operator.index`-free numeric protocols.
+        (
+            "__complex__".to_string(),
+            native_method(complex_complex_method, 1, "__complex__"),
+            MethodKind::Normal,
+        ),
+        // `abs(c)` / `c.__abs__()`: the magnitude, a float.
+        (
+            "__abs__".to_string(),
+            native_method(complex_abs_method, 1, "__abs__"),
+            MethodKind::Normal,
+        ),
+        (
+            "__eq__".to_string(),
+            native_method(complex_eq_method, 2, "__eq__"),
+            MethodKind::Normal,
+        ),
+        // `pickle` reconstructs a complex value via `__getnewargs__`.
+        (
+            "__getnewargs__".to_string(),
+            native_method(complex_getnewargs_method, 1, "__getnewargs__"),
+            MethodKind::Normal,
+        ),
+        (
+            "__hash__".to_string(),
+            native_method(complex_hash_method, 1, "__hash__"),
+            MethodKind::Normal,
+        ),
+    ]
 }
 
 /// The cached `slice` class.
@@ -13030,20 +13108,22 @@ pub(crate) fn slice_class() -> i64 {
     class
 }
 
+#[inline]
 pub(crate) fn is_complex_instance(v: i64) -> bool {
-    // Only class instances can be `complex` values or scalar subclasses.
-    let Some(instance) = value::as_instance(v) else {
-        return false;
-    };
+    if value::as_complex(v).is_some() {
+        return true;
+    }
     // A `complex` subclass instance carries the built complex value as its
     // scalar payload (`complex.__new__(Sub, 1, 2)`). Plain instances cannot
     // own a reserved payload, so skip the attribute probe entirely for them.
     if value::instance_has_reserved_attrs(v) {
         if let Some(payload) = value::scalar_payload(v) {
-            return is_complex_instance(payload);
+            if payload != v {
+                return is_complex_instance(payload);
+            }
         }
     }
-    cached_complex_class() == Some(instance.class)
+    false
 }
 
 pub(crate) fn is_slice_instance(v: i64) -> bool {
@@ -13086,33 +13166,28 @@ fn numeric_f64(v: i64) -> Option<f64> {
 }
 
 /// `(real, imag)` of a complex value or any numeric value.
+#[inline]
 pub(crate) fn complex_components(v: i64) -> Option<(f64, f64)> {
+    if let Some(data) = value::as_complex(v) {
+        return Some((data.real, data.imag));
+    }
     // Subclass instances store the complex value they wrap as payload.
-    let v = if value::instance_has_reserved_attrs(v) {
-        value::scalar_payload(v).unwrap_or(v)
-    } else {
-        v
-    };
-    if is_complex_instance(v) {
-        let mut out = [None; 2];
-        value::instance_get_attrs(v, &["real", "imag"], &mut out);
-        let real = out[0].and_then(value::as_float);
-        let imag = out[1].and_then(value::as_float);
-        return Some((real.unwrap_or(0.0), imag.unwrap_or(0.0)));
+    if value::instance_has_reserved_attrs(v) {
+        if let Some(payload) = value::scalar_payload(v) {
+            if payload != v {
+                if let Some(components) = complex_components(payload) {
+                    return Some(components);
+                }
+            }
+        }
     }
     numeric_f64(v).map(|real| (real, 0.0))
 }
 
-/// Allocates one complex value carrying `real`/`imag` attributes.
+/// Allocates one native complex value from its components.
+#[inline]
 pub(crate) fn build_complex(real: f64, imag: f64) -> i64 {
-    let class = complex_class();
-    let instance = value::instance_new(class);
-    let real_value = value::float_new(real);
-    let imag_value = value::float_new(imag);
-    let roots = crate::heap::root_values(&[instance, real_value, imag_value]);
-    value::instance_set_attrs_str(instance, &[("real", real_value), ("imag", imag_value)]);
-    crate::heap::release_roots(roots);
-    instance
+    value::complex_value_new(real, imag)
 }
 
 /// Parses the imaginary suffix of a complex literal.
@@ -13216,42 +13291,135 @@ pub(crate) fn complex_new(args: &[i64]) -> i64 {
                 None => exc::raise_with_message(
                     TYPE_ERROR,
                     &format!(
-                        "complex() first argument must be a string or a number, not '{}'",
+                        "complex() argument must be a string or a number, not {}",
                         value::type_name_of(*single)
                     ),
                 ),
             }
         }
         [real, imag] => {
-            let Some(real) = numeric_f64(*real) else {
-                if value::as_bigint(*real).is_some() {
-                    return exc::raise_with_message(
-                        OVERFLOW_ERROR,
-                        "int too large to convert to float",
-                    );
-                }
-                return complex_argument_error(*real, "real");
+            let real = match complex_numeric_argument(*real, "real") {
+                Ok(real) => real,
+                Err(result) => return result,
             };
-            let Some(imag) = numeric_f64(*imag) else {
-                if value::as_bigint(*imag).is_some() {
-                    return exc::raise_with_message(
-                        OVERFLOW_ERROR,
-                        "int too large to convert to float",
-                    );
-                }
-                return complex_argument_error(*imag, "imag");
+            let imag = match complex_numeric_argument(*imag, "imag") {
+                Ok(imag) => imag,
+                Err(result) => return result,
             };
             build_complex(real, imag)
         }
-        _ => exc::raise_with_message(TYPE_ERROR, "complex() takes at most 2 arguments"),
+        _ => exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("complex() takes at most 2 arguments ({} given)", args.len()),
+        ),
     }
+}
+
+/// Converts one positional or keyword component of a `complex` construction.
+fn complex_numeric_argument(v: i64, which: &str) -> Result<f64, i64> {
+    if let Some(number) = numeric_f64(v) {
+        return Ok(number);
+    }
+    if value::as_bigint(v).is_some() {
+        return Err(exc::raise_with_message(
+            OVERFLOW_ERROR,
+            "int too large to convert to float",
+        ));
+    }
+    Err(complex_argument_error(v, which))
+}
+
+/// `complex(real=..., imag=...)`: keyword construction through the module
+/// call ABI. Positional-only `complex(x)` keeps `complex_new`'s string parsing;
+/// keyword components are always numeric.
+pub(crate) fn complex_new_keyword(
+    argc: usize,
+    argv: *const i64,
+    kwargc: usize,
+    kw_argv: *const i64,
+) -> i64 {
+    if argc > 2 {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("complex() takes at most 2 arguments ({argc} given)"),
+        );
+    }
+    if kwargc > 2 {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!("complex() takes at most 2 keyword arguments ({kwargc} given)"),
+        );
+    }
+    let positional: &[i64] = if argc == 0 {
+        &[]
+    } else {
+        // SAFETY: ABI contract: caller passes argc readable values.
+        unsafe { std::slice::from_raw_parts(argv, argc) }
+    };
+    let words: &[i64] = if kwargc == 0 {
+        &[]
+    } else {
+        // SAFETY: ABI contract: caller passes kwargc name/value pairs.
+        unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) }
+    };
+    let mut real = positional.first().copied();
+    let mut imag = positional.get(1).copied();
+    let mut real_from_keyword = false;
+    for pair in words.as_chunks::<2>().0 {
+        let Some(name) = value::as_str(pair[0]) else {
+            return exc::raise_with_message(TYPE_ERROR, "keywords must be strings");
+        };
+        let position = match name {
+            "real" => 1,
+            "imag" => 2,
+            _ => {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!("complex() got an unexpected keyword argument '{name}'"),
+                );
+            }
+        };
+        let slot = if name == "real" { &mut real } else { &mut imag };
+        if slot.is_some() {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "argument for complex() given by name ('{name}') and position ({position})"
+                ),
+            );
+        }
+        *slot = Some(pair[1]);
+        if name == "real" {
+            real_from_keyword = true;
+        }
+    }
+    // A positional-only single argument parses strings; a keyword `real` does
+    // not, and neither does any component alongside keywords.
+    if positional.len() == 1 && kwargc == 0 && !real_from_keyword {
+        return complex_new(positional);
+    }
+    let real = match real {
+        Some(v) => match complex_numeric_argument(v, "real") {
+            Ok(real) => real,
+            Err(result) => return result,
+        },
+        None => 0.0,
+    };
+    let imag = match imag {
+        Some(v) => match complex_numeric_argument(v, "imag") {
+            Ok(imag) => imag,
+            Err(result) => return result,
+        },
+        None => 0.0,
+    };
+    build_complex(real, imag)
 }
 
 fn complex_argument_error(v: i64, which: &str) -> i64 {
     exc::raise_with_message(
         TYPE_ERROR,
         &format!(
-            "complex() {which} part must be a number, not '{}'",
+            "complex() argument '{which}' must be a real number, not {}",
             value::type_name_of(v)
         ),
     )
@@ -13268,28 +13436,18 @@ fn complex_part(v: f64) -> String {
     }
 }
 
-fn complex_repr_text(real: f64, imag: f64) -> String {
+pub(crate) fn complex_repr_text(real: f64, imag: f64) -> String {
     let imag_text = complex_part(imag.abs());
+    let imag_negative = imag.is_sign_negative() && !imag.is_nan();
     if real == 0.0 && !real.is_sign_negative() {
-        return format!(
-            "{}{}j",
-            if imag.is_sign_negative() { "-" } else { "" },
-            imag_text
-        );
+        return format!("{}{}j", if imag_negative { "-" } else { "" }, imag_text);
     }
     format!(
         "({}{}{}j)",
         complex_part(real),
-        if imag.is_sign_negative() { "-" } else { "+" },
+        if imag_negative { "-" } else { "+" },
         imag_text
     )
-}
-
-extern "C" fn complex_repr_method(argv: *const i64) -> i64 {
-    // SAFETY: bound method call passes `self` first.
-    let this = unsafe { *argv };
-    let (real, imag) = complex_components(this).unwrap_or((0.0, 0.0));
-    value::str_alloc(complex_repr_text(real, imag))
 }
 
 extern "C" fn complex_getnewargs_method(argv: *const i64) -> i64 {
@@ -13328,6 +13486,12 @@ fn complex_modulus(real: f64, imag: f64) -> i64 {
         return exc::raise_with_message(OVERFLOW_ERROR, "absolute value too large");
     }
     value::float_new(modulus)
+}
+
+extern "C" fn complex_hash_method(argv: *const i64) -> i64 {
+    // SAFETY: bound method call passes `self` first.
+    let this = unsafe { *argv };
+    hash(this)
 }
 
 extern "C" fn complex_eq_method(argv: *const i64) -> i64 {

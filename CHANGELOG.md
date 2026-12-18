@@ -6,6 +6,34 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (P30 fast complex)
+
+### Performance
+- `complex` values now use a compact native `KIND_COMPLEX` GC payload
+  holding `(real: f64, imag: f64)`; class checks, `real`/`imag`,
+  `conjugate`, repr/str and `__format__` read it directly instead of going
+  through an instance attribute table. Binary operators and comparisons on
+  complex values (and complex with int/float) take direct native fast paths
+  that allocate one result; plain float arithmetic and comparisons are also
+  handled without generic protocol dispatch. Complex subclasses keep the
+  scalar payload mechanism, and equality/hash interop, division and power
+  errors, construction, pickling/copy and `cmath` behavior are unchanged.
+- Release AOT binary, `taskset -c 2`: Mandelbrot 90x60 before 98.6 ms
+  median locally (Pybench baseline 160 ms; CPython 3.14.9 8.3 ms), after
+  24.4 ms median (five runs: 23.6, 24.2, 24.4, 24.9, 28.3 ms). The
+  `z*z+c` chain (reset every 1,024 iterations) went from 842.9 ns to
+  90.8 ns per iteration; a steady `zz = zz * zz + c` loop runs 52.2 ns per
+  iteration (51.6-53.2 ns over five runs). Individual operations after:
+  `z*z` 7.8 ns, `z+c` 7.0 ns, `abs` 4.2 ns, `z.real` 5.7 ns,
+  `conjugate` 25.1 ns, `complex(a, b)` 11.4 ns, `1j*x` 9.4 ns,
+  `cmath.sqrt` 13.2 ns, `z**2` 8.2 ns, `==` 4.3 ns, `hash` 13.8 ns.
+- `tests/modules/complex_fast.py` differentially covers construction and
+  parsing, repr/str/format, attributes, arithmetic and ordering errors,
+  power/division-by-zero semantics, equality/hash interop, subclasses,
+  `numbers.Complex` registration, pickling/copy/deepcopy and `cmath`
+  against CPython 3.14.9; it passes JIT/AOT under default GC,
+  `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
+
 ## Unreleased (P26 asyncio core overhead)
 ### Performance
 - Native asyncio core fast paths cut event-loop overhead across the

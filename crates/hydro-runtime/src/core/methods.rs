@@ -107,6 +107,19 @@ fn fast_bytes_method(
     }
 }
 
+/// Reconstruction pair for `complex.__reduce__` / `complex.__reduce_ex__`:
+/// `(complex, (real, imag))`.
+fn complex_reduce_value(real: f64, imag: f64) -> i64 {
+    let args = value::tuple_new(vec![value::float_new(real), value::float_new(imag)]);
+    let args_roots = crate::heap::root_values(std::slice::from_ref(&args));
+    let class = builtins::complex_class();
+    let result_roots = crate::heap::root_values(&[class, args]);
+    let result = value::tuple_new(vec![class, args]);
+    crate::heap::release_roots(result_roots);
+    crate::heap::release_roots(args_roots);
+    result
+}
+
 pub(crate) fn call(
     obj: i64,
     name: *const u8,
@@ -459,6 +472,82 @@ pub(crate) fn call(
     }
     if value::as_iter(obj).is_some() {
         return iter_method(obj, method, args);
+    }
+    if let Some(data) = value::as_complex(obj) {
+        // Copy the components before any allocation; the heap borrow must not
+        // be held across a possible collection.
+        let real = data.real;
+        let imag = data.imag;
+        match method {
+            "conjugate" => {
+                if !args.is_empty() {
+                    return type_error(format!(
+                        "complex.conjugate() takes no arguments ({} given)",
+                        args.len()
+                    ));
+                }
+                return builtins::build_complex(real, -imag);
+            }
+            "__complex__" => {
+                if !args.is_empty() {
+                    return type_error(format!(
+                        "complex.__complex__() takes no arguments ({} given)",
+                        args.len()
+                    ));
+                }
+                return obj;
+            }
+            "__abs__" => {
+                if !args.is_empty() {
+                    return type_error(format!("expected 0 arguments, got {}", args.len()));
+                }
+                return builtins::abs(obj);
+            }
+            "__hash__" => {
+                if !args.is_empty() {
+                    return type_error(format!("expected 0 arguments, got {}", args.len()));
+                }
+                return builtins::hash(obj);
+            }
+            "__getnewargs__" => {
+                if !args.is_empty() {
+                    return type_error(format!(
+                        "complex.__getnewargs__() takes no arguments ({} given)",
+                        args.len()
+                    ));
+                }
+                return value::tuple_new(vec![value::float_new(real), value::float_new(imag)]);
+            }
+            "__eq__" | "__ne__" => {
+                if args.len() != 1 {
+                    return type_error(format!("expected 1 argument, got {}", args.len()));
+                }
+                let equal = match builtins::complex_components(args[0]) {
+                    Some((other_real, other_imag)) => real == other_real && imag == other_imag,
+                    None => return value::NOT_IMPLEMENTED,
+                };
+                return value::bool_value(if method == "__eq__" { equal } else { !equal });
+            }
+            "__reduce__" => {
+                if !args.is_empty() {
+                    return type_error(format!(
+                        "object.__reduce__() takes no arguments ({} given)",
+                        args.len()
+                    ));
+                }
+                return complex_reduce_value(real, imag);
+            }
+            "__reduce_ex__" => {
+                if args.len() > 1 {
+                    return type_error(format!(
+                        "object.__reduce_ex__() takes exactly one argument ({} given)",
+                        args.len()
+                    ));
+                }
+                return complex_reduce_value(real, imag);
+            }
+            _ => {}
+        }
     }
     if value::as_float(obj).is_some() {
         return float_method(obj, method, args);
@@ -6325,6 +6414,19 @@ pub(crate) fn getattr(obj: i64, name: *const u8, name_len: usize) -> i64 {
     let Some(attr) = decode_name_borrowed(name, name_len) else {
         return attribute_error(obj, "");
     };
+    if let Some(data) = value::as_complex(obj) {
+        match attr {
+            "real" => {
+                let real = data.real;
+                return value::float_new(real);
+            }
+            "imag" => {
+                let imag = data.imag;
+                return value::float_new(imag);
+            }
+            _ => {}
+        }
+    }
     if let Some(result) = plain_instance_getattr(obj, attr, name as usize) {
         return result;
     }
@@ -7781,6 +7883,25 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             return attribute;
         }
         return attribute_error(obj, attr);
+    }
+    // Native complex values expose their components, their numeric method
+    // surface and the pickling protocol. `__class__` was resolved above;
+    // `__doc__`, `__repr__`, `__str__` and `__format__` keep their generic
+    // object handling below.
+    if value::as_complex(obj).is_some() {
+        match attr {
+            "real" | "imag" => {
+                if let Some(data) = value::as_complex(obj) {
+                    let component = if attr == "real" { data.real } else { data.imag };
+                    return value::float_new(component);
+                }
+            }
+            "conjugate" | "__complex__" | "__abs__" | "__eq__" | "__ne__" | "__hash__"
+            | "__getnewargs__" | "__reduce__" | "__reduce_ex__" => {
+                return value::bound_method_new(obj, attr.to_string());
+            }
+            _ => {}
+        }
     }
     // Builtin scalar receivers expose their type-level method surface as
     // bound methods: `''.join`, `b''.join`, `(1).bit_length`, ...
@@ -9441,6 +9562,14 @@ fn setattr_slow(obj: i64, attr: &str, new_value: i64) -> i64 {
 
 /// The default `obj.name = value` assignment (see [`setattr`]).
 fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
+    // `real`/`imag` are read-only getset slots on native complex values and
+    // on `complex` subclass instances; other subclass attributes still land
+    // in the instance dictionary.
+    if (value::as_complex(obj).is_some() || builtins::is_complex_instance(obj))
+        && matches!(attr, "real" | "imag")
+    {
+        return exc::raise_with_message(ATTRIBUTE_ERROR, "readonly attribute");
+    }
     if value::as_semlock(obj).is_some() {
         return crate::modules::multiprocessing::semlock::semlock_setattr(obj, attr, new_value);
     }
@@ -10145,6 +10274,12 @@ pub(crate) fn delete_attr(obj: i64, name: *const u8, name_len: usize) -> i64 {
 
 /// The default `del obj.name` deletion (see [`delete_attr`]).
 fn delete_attr_named(obj: i64, attr: &str) -> i64 {
+    // The complex components are read-only getset slots, matching assignment.
+    if (value::as_complex(obj).is_some() || builtins::is_complex_instance(obj))
+        && matches!(attr, "real" | "imag")
+    {
+        return exc::raise_with_message(ATTRIBUTE_ERROR, "readonly attribute");
+    }
     // A thread object keeps a dynamic attribute table (`Thread.__dict__`).
     if let Some(thread) = value::as_thread(obj) {
         if thread.del_attr(attr) {
