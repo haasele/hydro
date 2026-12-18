@@ -3108,6 +3108,7 @@ fn os_fdopen(args: &[i64]) -> i64 {
         if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
             return os_error_from_io("fdopen", std::io::Error::last_os_error(), None);
         }
+        let encoding_display = encoding_name.map(str::to_string);
         if let Some(encoding_name) = encoding_name {
             match value::FileEncoding::from_name(encoding_name) {
                 Some(found) => encoding = found,
@@ -3131,6 +3132,7 @@ fn os_fdopen(args: &[i64]) -> i64 {
             _ => value::file_new_fd_write(name, fd, mode.base, mode.binary, encoding),
         };
         value::file_set_path_display(opened, value::PathDisplay::Fd(fd));
+        value::file_set_encoding_display(opened, encoding_display);
         opened
     }
     #[cfg(not(unix))]

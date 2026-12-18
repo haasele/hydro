@@ -56,6 +56,80 @@ initial state of the first runnable core.
   `tests/modules/call_fast.py` and `tests/modules/exc_fast.py` were
   re-verified against CPython 3.14.9 under JIT, AOT, `HYDRO_GC_THRESHOLD=50`
   and `HYDRO_GC_STRESS=1`.
+- Re-verified after the second `origin/main` integration (P36, 2026-12-18,
+  now with P28; release AOT, `taskset -c 2`, three runs per case, ns/op):
+  function call 34.6-36.4 (median 36.2), method call `a.m()` 76.8-78.5
+  (77.4), property read 60.2-61.3 (61.0), `P(i, i)` construction
+  182.8-183.9 (182.9), lambda 62.2, closure 64.9, method with defaults
+  130.3 and keywords 282.1, property set 65.8, generator `send` 299.5,
+  `asyncio.sleep(0)` round trip 3041.1. Acceptance shapes hold: function
+  36.2 ns (<=40), method 77.4 ns (<=80), property 61.0 ns (<=80),
+  construction 182.9 ns (<=200); CPython 3.14.9 on the same host: function
+  26.8, method 23.3, property 22.2, construction 52.5 ns.
+  `tests/modules/call_fast.py` and `tests/modules/exc_fast.py` matched
+  CPython 3.14.9 under JIT and AOT with default GC,
+  `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
+
+## Unreleased (P28 fast text-file line I/O)
+
+### Performance
+- Text `open()` streams now use a compact native `FileState` payload with a
+  user-space encode buffer: `write` appends ASCII text to the buffer and
+  flushes at the configured buffer size (or on `flush`/`close`/`seek`/`tell`/
+  `fileno`/before reads) instead of issuing a syscall per line. The cached
+  fast-path threshold skips per-call newline/encoding/read-state checks, and
+  file-method dispatch, inline-string layout, empty-spec `int` f-string
+  formatting and plain `str + str` concatenation (reading the object's
+  fast-view header) avoid attribute-table, payload-indirection and temporary
+  layout overhead.
+- Text snapshots decode once; `read()` reads the file once, while iteration/
+  `readline`/`readlines` split lines from the decoded text using byte-exact
+  chunk boundaries and the same `encoding`/`errors`/`newline` behavior
+  (including CRLF pairs split across the read-ahead boundary and
+  `errors="replace"`). `readlines()` allocates each line directly into the
+  returned list in one lock; local non-stress collections are deferred for
+  inline line batches whose values all belong to that list. Text `tell()`/
+  `seek()` keep Hydro's character-unit cookies (binary streams count bytes).
+- Release benchmark (`benchmarks/hydro/textio_fast.py`, 80,000 lines,
+  `taskset -c 2`, default GC; before: 6846-6998 ns/line write, 376-392 ns/line
+  iteration, 277-281 ns/line `readlines`, 9.3-9.9 ms `read`; after 10 runs:
+  129-138 ns/line write, 44-49 ns/line iteration, 20-26 ns/line `readlines`,
+  1.9-2.1 ms `read` (one 3.3 ms collection pause); CPython 3.14.9: 120 ns/line
+  write, 93 ns/line iteration, 49 ns/line `readlines`, 1.6 ms `read`).
+  Re-verified after merging `origin/main` (P35, 2026-12-18; release AOT,
+  `taskset -c 2`, five runs): write 129.9-240.4 ns/line (median 131.8),
+  iteration 52.3-97.0 ns/line (median 53.7), `readlines` 48.0-65.5 ns/line
+  (median 48.4), `read` 2.42-2.81 ms (median 2.71); CPython 3.14.9 on the same
+  host: 112.9-138.8 ns/line write (median 114.3), 77.2-82.5 iteration (median
+  78.2), 44.9-45.2 readlines (median 45.2), 1.48-1.57 ms read (median 1.52).
+  Under `HYDRO_GC_THRESHOLD=50`: write 375 ns/line, iteration 132 ns/line,
+  `readlines` 52 ns/line, `read` 2.43 ms; under `HYDRO_GC_STRESS=1`: write
+  12.5 us/line, iteration 4.3 us/line, `readlines` 536 us/line, `read`
+  9.1 ms (correctness mode). P36 re-verification after integrating
+  `origin/main` (2026-12-18; release AOT, `taskset -c 2`, five runs): write
+  100.6-111.0 ns/line (median 105.3), iteration 48.7-53.2 ns/line (median
+  51.7), `readlines` 46.6-53.6 ns/line (median 47.3), `read` 2.60-2.73 ms
+  (median 2.65); CPython 3.14.9 on the same host: 107.3-119.4 ns/line write
+  (median 110.6), 67.9-75.0 iteration (median 71.8), 40.4-43.9 readlines
+  (median 42.2), 1.36-1.48 ms read (median 1.46). Under
+  `HYDRO_GC_THRESHOLD=50`: write 349 ns/line, iteration 133 ns/line,
+  `readlines` 58 ns/line, `read` 4.23 ms; under `HYDRO_GC_STRESS=1`: write
+  11.9 us/line, iteration 4.2 us/line, `readlines` 500 us/line, `read`
+  3.94 ms (correctness mode).
+
+### Tests
+- `tests/modules/textio_fast.py` differentially covers mode/attribute/close
+  behavior, reading styles and limits, universal/CRLF/newline modes, encoding
+  and error handlers over invalid UTF-8, buffering and line buffering,
+  mixed `r+`/`w+`/`a+` read/write, text/binary mix-ups, descriptor-backed
+  streams, subclassing, files larger than the buffer and GC churn against
+  CPython 3.14.9, including under `HYDRO_GC_THRESHOLD=50` and
+  `HYDRO_GC_STRESS=1`; existing io/file tests pass unchanged. P35 re-verification
+  after merging `origin/main` matched CPython 3.14.9 under JIT and AOT with
+  default GC, `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`; P36
+  re-verification after the second `origin/main` integration matched CPython
+  3.14.9 under JIT and AOT with default GC, `HYDRO_GC_THRESHOLD=50` and
+  `HYDRO_GC_STRESS=1`.
 
 ## Unreleased (P27 cheap raise/catch)
 
