@@ -146,7 +146,7 @@
 //! Stack words are read with inline assembly because they may be
 //! uninitialized; those invariants are documented where they occur.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -691,6 +691,7 @@ impl HeapState {
     /// geometrically (doubling) instead of firing after every fixed 64 MiB
     /// batch of live stacks, while abandoned generator stacks are still
     /// bounded relative to the live set.
+    #[inline]
     fn collection_due(&self) -> bool {
         let stack_base = self.last_collection_stack_bytes;
         let stack_growth = stack_base.max(FIBER_STACK_TRIGGER_BYTES);
@@ -1062,10 +1063,19 @@ fn mark_black(addr: usize) {
 /// (queues: by the item mutex).
 ///
 /// Takes no heap or registry lock.
+#[inline]
 pub(crate) fn write_barrier_edge(parent: i64, child: i64) {
     if !MARKING.load(Ordering::Acquire) {
         return;
     }
+    write_barrier_edge_slow(parent, child);
+}
+
+/// Cold half of [`write_barrier_edge`]: only reached while a concurrent mark
+/// is running, kept out of line so the common non-marking insertion path
+/// stays tiny.
+#[inline(never)]
+fn write_barrier_edge_slow(parent: i64, child: i64) {
     if parent & crate::value::TAG_MASK != crate::value::TAG_HEAP
         || child & crate::value::TAG_MASK != crate::value::TAG_HEAP
     {
@@ -2872,6 +2882,11 @@ static GC_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 struct ScopedRoots {
     active: bool,
     roots: Vec<i64>,
+    /// Innermost Python function body currently executing on this thread
+    /// (see [`push_call_scope`]), or `NONE` when none. The RAII call-scope
+    /// guard saves the previous value, so nesting is restored without a
+    /// separate stack vector.
+    scope: i64,
     /// Ring of the most recently created native objects ([`note_recent`]).
     recent: [i64; RECENT_ROOTS],
     recent_next: usize,
@@ -2889,10 +2904,11 @@ thread_local! {
     /// mutex); [`publish_scoped_roots`] mirrors them into the thread's
     /// registration before the thread parks, where the stop-the-world
     /// collector reads them.
-    static SCOPED_ROOTS: RefCell<ScopedRoots> = const {
-        RefCell::new(ScopedRoots {
+    static SCOPED_ROOTS: UnsafeCell<ScopedRoots> = const {
+        UnsafeCell::new(ScopedRoots {
             active: false,
             roots: Vec::new(),
+            scope: crate::value::NONE,
             recent: [!1; RECENT_ROOTS],
             recent_next: 0,
         })
@@ -2999,11 +3015,27 @@ fn current_gc() -> Option<Arc<ThreadGc>> {
     GC_SELF.with(|cell| cell.borrow().clone())
 }
 
+/// Runs `f` with this thread's scoped-root state.
+///
+/// # Safety
+///
+/// The scoped-root set belongs to the owning thread and every access goes
+/// through this helper, one at a time (mutator LIFO discipline; the collector
+/// reads published copies or a parked snapshot, never this cell while the
+/// mutator runs). No closure passed here re-enters `with_scoped_roots`.
+#[inline]
+fn with_scoped_roots<R>(f: impl FnOnce(&mut ScopedRoots) -> R) -> R {
+    SCOPED_ROOTS.with(|state| {
+        // SAFETY: see the helper contract; the cell is owned by this thread
+        // and access is strictly sequential.
+        f(unsafe { &mut *state.get() })
+    })
+}
+
 /// Mirrors the calling thread's fast-path scoped roots into its registration
 /// so a collector on another thread sees them while this thread is parked.
 fn publish_scoped_roots(gc: &ThreadGc) {
-    SCOPED_ROOTS.with(|state| {
-        let state = state.borrow();
+    with_scoped_roots(|state| {
         let mut published = gc
             .roots
             .lock()
@@ -3249,15 +3281,64 @@ thread_local! {
 ///
 /// The marker indexes the scoped vector only: it can never release a permanent
 /// root added with [`add_thread_root`], nor a persistent root.
+#[inline]
 pub(crate) fn root_values(values: &[i64]) -> usize {
-    SCOPED_ROOTS.with(|state| {
-        let mut state = state.borrow_mut();
+    with_scoped_roots(|state| {
         if !state.active {
             return 0;
         }
         let start = state.roots.len();
-        state.roots.extend_from_slice(values);
+        if !values.is_empty() {
+            state.roots.extend_from_slice(values);
+        }
         start
+    })
+}
+
+/// Marks `function` as executing for the duration of its body and roots it in
+/// the scoped root stack, returning `(mark, previous_scope)` for
+/// [`release_call_scope`].
+///
+/// The call scope and its root push share one TLS borrow. The scope stays
+/// visible to `executing_definition_scope` even outside runtime registration
+/// (when the scoped-root vector itself is inactive), matching the separate
+/// call-scope stack it replaces.
+#[inline]
+pub(crate) fn push_call_scope(function: i64) -> (usize, i64) {
+    with_scoped_roots(|state| {
+        let previous = state.scope;
+        state.scope = function;
+        let mark = if state.active {
+            let mark = state.roots.len();
+            state.roots.push(function);
+            mark
+        } else {
+            0
+        };
+        (mark, previous)
+    })
+}
+
+/// Leaves the innermost call scope and releases the rooted function value.
+///
+/// `mark` and `previous` must be the values returned by the matching
+/// [`push_call_scope`].
+#[inline]
+pub(crate) fn release_call_scope(mark: usize, previous: i64) {
+    with_scoped_roots(|state| {
+        state.scope = previous;
+        if state.active && mark < state.roots.len() {
+            state.roots.truncate(mark);
+        }
+    })
+}
+
+/// The innermost executing Python function value on this thread.
+#[inline]
+pub(crate) fn current_call_scope() -> Option<i64> {
+    with_scoped_roots(|state| {
+        let scope = state.scope;
+        (scope != crate::value::NONE).then_some(scope)
     })
 }
 
@@ -3269,10 +3350,9 @@ pub(crate) fn root_values(values: &[i64]) -> usize {
 /// exists; a collection between two allocations would free the earlier ones.
 /// The last [`RECENT_ROOTS`] objects stay rooted, which covers every such
 /// builder without a marker per site. A no-op outside the runtime.
-#[inline(never)]
+#[inline]
 pub(crate) fn note_recent(value: i64) {
-    SCOPED_ROOTS.with(|state| {
-        let mut state = state.borrow_mut();
+    with_scoped_roots(|state| {
         if state.active {
             let slot = state.recent_next;
             // Stored complemented: thread-local storage of a spawned thread
@@ -3292,9 +3372,9 @@ pub(crate) fn note_recent(value: i64) {
 /// until the enclosing [`root_values`] marker is released (a temporary in a
 /// native helper). The permanent vector is never touched, so nested cache
 /// roots are safe. A no-op outside the runtime.
+#[inline]
 pub(crate) fn push_scoped_root(value: i64) {
-    SCOPED_ROOTS.with(|state| {
-        let mut state = state.borrow_mut();
+    with_scoped_roots(|state| {
         if state.active {
             state.roots.push(value);
         }
@@ -3305,10 +3385,10 @@ pub(crate) fn push_scoped_root(value: i64) {
 ///
 /// Only the scoped vector is touched: permanent roots (and persistent slots)
 /// live elsewhere and cannot be truncated by a marker, however old.
+#[inline]
 pub(crate) fn release_roots(start: usize) {
-    SCOPED_ROOTS.with(|state| {
-        let mut state = state.borrow_mut();
-        if state.active && start <= state.roots.len() {
+    with_scoped_roots(|state| {
+        if state.active && start < state.roots.len() {
             state.roots.truncate(start);
         }
     });
@@ -3318,14 +3398,7 @@ pub(crate) fn release_roots(start: usize) {
 /// thread's registration.
 #[cfg(test)]
 pub(crate) fn scoped_root_count() -> usize {
-    SCOPED_ROOTS.with(|state| {
-        let state = state.borrow();
-        if state.active {
-            state.roots.len()
-        } else {
-            0
-        }
-    })
+    with_scoped_roots(|state| if state.active { state.roots.len() } else { 0 })
 }
 
 /// Test-only: number of permanent roots (`add_thread_root`) held by the
@@ -3343,10 +3416,7 @@ pub(crate) fn permanent_root_count() -> usize {
 /// Test-only: whether `value` is a scoped root of the calling thread.
 #[cfg(test)]
 pub(crate) fn scoped_root_contains(value: i64) -> bool {
-    SCOPED_ROOTS.with(|state| {
-        let state = state.borrow();
-        state.active && state.roots.contains(&value)
-    })
+    with_scoped_roots(|state| state.active && state.roots.contains(&value))
 }
 
 /// Test-only: whether `value` is a permanent root of the calling thread.
@@ -4061,10 +4131,10 @@ pub(crate) fn reset() {
     GC_REQUESTED.store(false, Ordering::SeqCst);
     PARKED.store(0, Ordering::SeqCst);
     GC_SELF.with(|cell| cell.borrow_mut().take());
-    SCOPED_ROOTS.with(|state| {
-        let mut state = state.borrow_mut();
+    with_scoped_roots(|state| {
         state.active = false;
         state.roots.clear();
+        state.scope = crate::value::NONE;
         state.recent = [!1; RECENT_ROOTS];
         state.recent_next = 0;
     });
@@ -4187,8 +4257,7 @@ fn snapshot_roots(registry: &HashMap<i64, Arc<ThreadGc>>) -> Option<Vec<RootSnap
         // and only cleared after it marked itself exited, so copying them
         // under the registry lock is safe.
         let roots = if id == self_id {
-            SCOPED_ROOTS.with(|state| {
-                let state = state.borrow();
+            with_scoped_roots(|state| {
                 if state.active {
                     let mut roots = state.roots.clone();
                     // Only a collection started by an allocation can interrupt
@@ -4874,10 +4943,10 @@ fn register_current_thread(id: i64, roots: Vec<i64>) {
         persistent: Mutex::new(Vec::new()),
     });
     GC_SELF.with(|cell| *cell.borrow_mut() = Some(gc.clone()));
-    SCOPED_ROOTS.with(|state| {
-        let mut state = state.borrow_mut();
+    with_scoped_roots(|state| {
         state.active = true;
         state.roots.clear();
+        state.scope = crate::value::NONE;
         state.recent = [!1; RECENT_ROOTS];
         state.recent_next = 0;
     });
@@ -4934,10 +5003,10 @@ pub(crate) fn leave_thread() {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
     }
-    SCOPED_ROOTS.with(|state| {
-        let mut state = state.borrow_mut();
+    with_scoped_roots(|state| {
         state.active = false;
         state.roots.clear();
+        state.scope = crate::value::NONE;
         state.recent = [!1; RECENT_ROOTS];
         state.recent_next = 0;
     });
@@ -4983,10 +5052,10 @@ pub(crate) fn thread_ids() -> Vec<i64> {
 pub(crate) fn after_fork_child() {
     THREAD_ID.with(|id| id.set(1));
     GC_SELF.with(|cell| cell.borrow_mut().take());
-    SCOPED_ROOTS.with(|state| {
-        let mut state = state.borrow_mut();
+    with_scoped_roots(|state| {
         state.active = false;
         state.roots.clear();
+        state.scope = crate::value::NONE;
         state.recent = [!1; RECENT_ROOTS];
         state.recent_next = 0;
     });
@@ -5127,8 +5196,7 @@ fn collect_state(heap: &mut HeapState, extra_root: Option<i64>) -> usize {
         // separate vector so a stale `release_roots` marker cannot reach the
         // permanent ones.
         if let Some(gc) = current_gc() {
-            SCOPED_ROOTS.with(|state| {
-                let state = state.borrow();
+            with_scoped_roots(|state| {
                 if state.active {
                     for &root in state.roots.iter() {
                         mark_word(root as usize, addresses);

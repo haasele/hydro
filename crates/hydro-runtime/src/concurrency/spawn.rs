@@ -77,6 +77,14 @@ pub(crate) fn lookup(name: &str) -> Option<(usize, usize)> {
     functions().get(name).copied()
 }
 
+/// Resolves a wrapper entry point back to its registered function name.
+pub(crate) fn name_for_entry(entry: usize) -> Option<String> {
+    functions()
+        .iter()
+        .find(|(_, (wrapper, _))| *wrapper == entry)
+        .map(|(name, _)| name.clone())
+}
+
 /// Every registered function as `(name, wrapper, arity)`, sorted by name.
 ///
 /// The snapshot lets the test runner enumerate generated functions without

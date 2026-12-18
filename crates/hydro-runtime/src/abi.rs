@@ -1107,15 +1107,12 @@ fn fiber_new(entry: *const c_uchar, argc: usize, argv: *const i64, kind: fiber::
     let Some(args) = copy_fiber_args(argc, argv) else {
         return exc::raise_with_message(exc::RUNTIME_ERROR, "fiber argument buffer is invalid");
     };
+    let name = crate::spawn::name_for_entry(entry as usize).unwrap_or_default();
     let created = match kind {
-        fiber::FiberKind::Generator => {
-            value::fiber_generator_new(entry as usize, String::new(), args)
-        }
-        fiber::FiberKind::Coroutine => {
-            value::fiber_coroutine_new(entry as usize, String::new(), args)
-        }
+        fiber::FiberKind::Generator => value::fiber_generator_new(entry as usize, name, args),
+        fiber::FiberKind::Coroutine => value::fiber_coroutine_new(entry as usize, name, args),
         fiber::FiberKind::AsyncGenerator => {
-            value::fiber_async_generator_new(entry as usize, String::new(), args)
+            value::fiber_async_generator_new(entry as usize, name, args)
         }
     };
     match created {
@@ -2518,10 +2515,7 @@ pub extern "C" fn hydro_plain_method_receiver(
     }
     // SAFETY: the ABI contract requires `name..name+name_len` to be readable.
     let bytes = unsafe { std::slice::from_raw_parts(name, name_len) };
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return 0;
-    };
-    i32::from(methods::plain_method_receiver(value, text))
+    i32::from(methods::plain_method_receiver_bytes(value, bytes))
 }
 
 /// `HydroTypeTag` values (`enum HydroTypeTag` in the header).

@@ -21,7 +21,8 @@ use std::alloc::Layout;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ops::{Deref, DerefMut};
+use std::hash::Hasher as _;
+use std::ops::{Deref, DerefMut, Index, IndexMut};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
@@ -220,6 +221,31 @@ pub(crate) const FUNCTION_FLAG_DYNAMIC_DEFAULTS: u32 = 8;
 /// wrapper has an empty signature vector that is still authoritative, so
 /// callers such as `inspect.signature` must not treat it as "no metadata".
 pub(crate) const FUNCTION_FLAG_HAS_SIGNATURE: u32 = 16;
+/// Function flag: the signature has at least one user-visible keyword-only
+/// parameter (hidden closure-capture slots do not count).
+pub(crate) const FUNCTION_FLAG_HAS_VISIBLE_KWONLY: u32 = 32;
+/// Function flag: at least one user-visible keyword-only parameter has no
+/// effective default under the current `__kwdefaults__` state.
+pub(crate) const FUNCTION_FLAG_REQUIRED_KWONLY: u32 = 64;
+/// Function flag: the signature consists entirely of positional parameters
+/// (an authoritative empty signature also qualifies). Captures and keyword-only
+/// slots disqualify it.
+pub(crate) const FUNCTION_FLAG_PLAIN_POSITIONAL: u32 = 128;
+/// Function flag: the signature fits the stack slot binder (at most 16
+/// parameters, all positional/positional-only or hidden capture slots).
+pub(crate) const FUNCTION_FLAG_SLOT_BINDABLE: u32 = 256;
+/// Function flag: the body carries captured values.
+pub(crate) const FUNCTION_FLAG_HAS_CAPTURES: u32 = 512;
+/// Function flag: the signature has a `*args` parameter.
+pub(crate) const FUNCTION_FLAG_HAS_VARARG: u32 = 1024;
+/// Function flag: the signature has a `**kwargs` parameter.
+pub(crate) const FUNCTION_FLAG_HAS_KWARG: u32 = 2048;
+/// Bit offset of the visible parameter count packed into `FunctionObj::flags`.
+/// Only meaningful together with [`FUNCTION_FLAG_SLOT_BINDABLE`] (counts fit
+/// in 8 bits) or as an upper bound for longer signatures.
+pub(crate) const FUNCTION_FLAG_VISIBLE_COUNT_SHIFT: u32 = 16;
+/// Mask of the packed visible parameter count in `FunctionObj::flags`.
+pub(crate) const FUNCTION_FLAG_VISIBLE_COUNT_MASK: u32 = 0xff << FUNCTION_FLAG_VISIBLE_COUNT_SHIFT;
 
 /// Largest integer representable in a tagged immediate (`2^60 - 1`).
 pub(crate) const MAX_INT: i64 = i64::MAX >> 3;
@@ -451,6 +477,9 @@ pub(crate) struct ParamMeta {
 /// the same lock the assignment path uses (the [`Attributes`] pattern).
 pub(crate) struct FunctionMetadata {
     state: Mutex<FunctionMetadataState>,
+    /// Mirrors `state.kwdefaults.is_some()` so callers can detect the common
+    /// "never assigned" case without locking the metadata mutex.
+    kwdefaults_present: AtomicBool,
 }
 
 /// Memoised answer for the class whose namespace owns a function under a given
@@ -540,7 +569,30 @@ impl FunctionMetadata {
                 type_params: None,
                 defining_class: None,
             }),
+            kwdefaults_present: AtomicBool::new(false),
         }
+    }
+
+    /// Stores the assigned `__kwdefaults__` slot (or clears it), keeping the
+    /// lock-free presence flag in sync. The caller holds the graph lock when
+    /// the signature is updated alongside the slot.
+    fn set_kwdefaults(&self, value: Option<i64>) {
+        let mut state = self.lock();
+        state.kwdefaults = value;
+        self.kwdefaults_present
+            .store(value.is_some(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// The assigned `__kwdefaults__` slot without locking when it was never
+    /// written (the common call-path case).
+    fn kwdefaults_fast(&self) -> Option<i64> {
+        if !self
+            .kwdefaults_present
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        self.lock().kwdefaults
     }
 
     /// Locks the metadata, ignoring poisoning: a panic in user code must not
@@ -651,27 +703,22 @@ fn qualify_scope(scope: &str) -> String {
     segments.join(".<locals>.")
 }
 
-thread_local! {
-    /// Python function values whose bodies are currently executing on this
-    /// thread. Nested `def`/`class` statements read the innermost entry to
-    /// qualify themselves against the function's *effective* qualname (which
-    /// applies the compiler's `global`-declared nested definition rule).
-    static CALL_SCOPES: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
-}
-
 /// RAII scope for one executing Python function body.
+///
+/// The executing function value is both the innermost lexical scope (read by
+/// nested `def`/`class` qualification) and a scoped GC root while its body
+/// runs. Both live in the heap's thread-local scoped-root state, so entering
+/// and leaving a call costs one TLS borrow instead of two separate
+/// thread-locals.
 pub(crate) struct CallScopeGuard {
-    mark: Option<usize>,
+    mark: usize,
+    previous: i64,
 }
 
 impl Drop for CallScopeGuard {
+    #[inline]
     fn drop(&mut self) {
-        CALL_SCOPES.with(|scopes| {
-            scopes.borrow_mut().pop();
-        });
-        if let Some(mark) = self.mark {
-            crate::heap::release_roots(mark);
-        }
+        crate::heap::release_call_scope(self.mark, self.previous);
     }
 }
 
@@ -688,14 +735,22 @@ pub(crate) fn enter_call_scope(function: i64) -> Option<CallScopeGuard> {
     if !executable {
         return None;
     }
-    let mark = crate::heap::root_values(std::slice::from_ref(&function));
-    CALL_SCOPES.with(|scopes| scopes.borrow_mut().push(function));
-    Some(CallScopeGuard { mark: Some(mark) })
+    Some(enter_call_scope_executable(function))
+}
+
+/// Pushes the call scope for a function value whose body is already known to
+/// be Python-level (wrapper, interpreter function or exec subset). Avoids the
+/// receiver/body re-check of [`enter_call_scope`] on hot call paths.
+#[inline]
+pub(crate) fn enter_call_scope_executable(function: i64) -> CallScopeGuard {
+    let (mark, previous) = crate::heap::push_call_scope(function);
+    CallScopeGuard { mark, previous }
 }
 
 /// The innermost executing Python function value on this thread.
+#[inline]
 fn current_call_scope() -> Option<i64> {
-    CALL_SCOPES.with(|scopes| scopes.borrow().last().copied())
+    crate::heap::current_call_scope()
 }
 
 /// The effective qualname of the Python function whose body is executing,
@@ -709,10 +764,11 @@ fn current_call_scope() -> Option<i64> {
 fn executing_definition_scope() -> Option<String> {
     // The live frame activation is the innermost truth: a direct IR
     // `Callee::Function` call runs a function body without installing a
-    // `CallScopeGuard`, so CALL_SCOPES may still name an outer function while
-    // the frame stack already holds the function whose nested `def`/`class`
-    // is being created. Prefer it, and only fall back to the value-based call
-    // scope when the frame has no usable (non-module, non-exec) name.
+    // `CallScopeGuard`, so the value-based call scope may still name an outer
+    // function while the frame stack already holds the function whose nested
+    // `def`/`class` is being created. Prefer it, and only fall back to the
+    // value-based call scope when the frame has no usable (non-module,
+    // non-exec) name.
     if let Some(frame_name) = crate::exc::current_definition_scope() {
         if let Some(current) = current_call_scope() {
             if as_function(current).is_some() {
@@ -786,8 +842,23 @@ fn function_is_module_global(function: i64, name: &str) -> bool {
 }
 
 /// Installs a class-qualified `__qualname__` on a method function unless the
-/// program already assigned one.
+/// program already assigned one, and propagates it through any stored
+/// `__wrapped__` chain.
+///
+/// `functools.wraps` copies the bare method name a class body captured before
+/// the class existed onto both the wrapper and its original function. CPython
+/// gives the original the class-qualified name at definition time; matching
+/// that means a slot is replaced only when it is unset or still equals the
+/// bare method name, never when the program assigned a distinct name.
 pub(crate) fn function_set_class_qualname(function: i64, qualname: String) {
+    function_set_class_qualname_inner(function, qualname, 0);
+}
+
+/// Depth bound on the `__wrapped__` walk: `functools.wraps` chains are short,
+/// and a program can create a cycle with `wrapper.__wrapped__ = wrapper`.
+const MAX_WRAPPED_QUALNAME_DEPTH: u32 = 32;
+
+fn function_set_class_qualname_inner(function: i64, qualname: String, depth: u32) {
     let Some(func) = as_function(function) else {
         return;
     };
@@ -800,10 +871,28 @@ pub(crate) fn function_set_class_qualname(function: i64, qualname: String) {
     ) {
         return;
     }
-    let mut state = func.metadata.lock();
-    if state.qualname.is_none() {
-        state.qualname = Some(qualname);
-        state.qualname_value = None;
+    let bare = qualname.rsplit('.').next().unwrap_or("").to_string();
+    {
+        let mut state = func.metadata.lock();
+        let replace = state
+            .qualname
+            .as_deref()
+            .is_none_or(|existing| existing == bare);
+        if replace {
+            state.qualname = Some(qualname.clone());
+            state.qualname_value = None;
+        }
+    }
+    if depth >= MAX_WRAPPED_QUALNAME_DEPTH {
+        return;
+    }
+    // The metadata lock is released before reading the attribute dictionary,
+    // which locks the same metadata state again.
+    match function_attribute(function, "__wrapped__") {
+        Some(wrapped) if as_function(wrapped).is_some() => {
+            function_set_class_qualname_inner(wrapped, qualname, depth + 1);
+        }
+        _ => {}
     }
 }
 
@@ -831,6 +920,80 @@ pub(crate) struct FunctionObj {
     /// `functools.partial` uses them to bind keyword arguments by name; derived
     /// callables (native functions, getters, partials) have none.
     pub(crate) params: Vec<String>,
+}
+
+/// Recomputes the derived call-shape flags and packed visible parameter count
+/// of `func` from its attached signature and current `__kwdefaults__` state.
+/// `assigned_kwdefaults` must be the function's current slot value (`None`
+/// when unassigned).
+pub(crate) fn refresh_call_shape_flags(func: &mut FunctionObj, assigned_kwdefaults: Option<i64>) {
+    const DERIVED: u32 = FUNCTION_FLAG_HAS_VISIBLE_KWONLY
+        | FUNCTION_FLAG_REQUIRED_KWONLY
+        | FUNCTION_FLAG_PLAIN_POSITIONAL
+        | FUNCTION_FLAG_SLOT_BINDABLE
+        | FUNCTION_FLAG_HAS_VARARG
+        | FUNCTION_FLAG_HAS_KWARG
+        | FUNCTION_FLAG_VISIBLE_COUNT_MASK;
+    let mut flags = func.flags & !DERIVED;
+    if func.flags & FUNCTION_FLAG_HAS_SIGNATURE != 0 || !func.signature.is_empty() {
+        let signature = &func.signature;
+        let mut visible_kwonly = false;
+        let mut required_kwonly = false;
+        let mut plain = true;
+        let mut slot_bindable = !signature.is_empty() && signature.len() <= 16;
+        let mut visible_count = 0usize;
+        for param in signature {
+            let hidden_capture = param.kind == ParamKind::KwOnly && param.name.starts_with('\0');
+            match param.kind {
+                ParamKind::Positional | ParamKind::PosOnly => {
+                    visible_count += 1;
+                }
+                ParamKind::KwOnly if hidden_capture => {
+                    plain = false;
+                }
+                ParamKind::KwOnly => {
+                    plain = false;
+                    slot_bindable = false;
+                    visible_count += 1;
+                    visible_kwonly = true;
+                    if default_for_param(assigned_kwdefaults, param).is_none() {
+                        required_kwonly = true;
+                    }
+                }
+                ParamKind::VarArg => {
+                    plain = false;
+                    slot_bindable = false;
+                    flags |= FUNCTION_FLAG_HAS_VARARG;
+                }
+                ParamKind::KwArg => {
+                    plain = false;
+                    slot_bindable = false;
+                    flags |= FUNCTION_FLAG_HAS_KWARG;
+                }
+            }
+        }
+        if plain {
+            flags |= FUNCTION_FLAG_PLAIN_POSITIONAL;
+        }
+        if slot_bindable {
+            flags |= FUNCTION_FLAG_SLOT_BINDABLE;
+        }
+        if visible_kwonly {
+            flags |= FUNCTION_FLAG_HAS_VISIBLE_KWONLY;
+        }
+        if required_kwonly {
+            flags |= FUNCTION_FLAG_REQUIRED_KWONLY;
+        }
+        flags |= ((visible_count.min(0xff) as u32) << FUNCTION_FLAG_VISIBLE_COUNT_SHIFT)
+            & FUNCTION_FLAG_VISIBLE_COUNT_MASK;
+    }
+    func.flags = flags;
+}
+
+/// Number of non-hidden parameters recorded in `FunctionObj::flags` (exact for
+/// stack-bindable signatures, saturated at 255 otherwise).
+pub(crate) fn function_visible_parameter_count(func: &FunctionObj) -> usize {
+    ((func.flags & FUNCTION_FLAG_VISIBLE_COUNT_MASK) >> FUNCTION_FLAG_VISIBLE_COUNT_SHIFT) as usize
 }
 
 /// Ownership state of a runtime lock, guarded by one mutex.
@@ -6081,28 +6244,532 @@ impl Deref for AttrName {
 /// so arbitrary user attribute names never leak without bound.
 const ATTR_NAME_CACHE_LIMIT: usize = 2048;
 
-type AttrNameCache = HashSet<Arc<str>, std::hash::BuildHasherDefault<NameHasher>>;
+/// Number of direct-mapped hot slots in front of the bounded interner set.
+/// A direct hit answers the common "same attribute name on many instances"
+/// insertion with one byte compare and no hash-set probe.
+const ATTR_NAME_DIRECT_SLOTS: usize = 64;
 
-thread_local! {
-    static ATTR_NAMES: RefCell<AttrNameCache> = RefCell::new(HashSet::default());
+type AttrNameSet = HashSet<Arc<str>, std::hash::BuildHasherDefault<NameHasher>>;
+
+/// Per-thread bounded attribute-name interner: a small direct-mapped hot cache
+/// in front of the full set. Both halves are bounded, so arbitrary user
+/// attribute names never leak without bound even on a long-lived thread.
+struct AttrNameCache {
+    direct: [Option<Arc<str>>; ATTR_NAME_DIRECT_SLOTS],
+    set: AttrNameSet,
 }
 
-/// Interns `name` through `cache`, the calling thread's bounded interner.
+impl AttrNameCache {
+    fn new() -> AttrNameCache {
+        AttrNameCache {
+            direct: std::array::from_fn(|_| None),
+            set: AttrNameSet::default(),
+        }
+    }
+}
+
+thread_local! {
+    static ATTR_NAMES: RefCell<AttrNameCache> = RefCell::new(AttrNameCache::new());
+}
+
+/// Hash used for the direct-mapped interner slot.
+///
+/// Short identifier bytes (the overwhelmingly common case for attribute
+/// names) use a cheap folded hash instead of the general byte-chunk hasher;
+/// the full set still performs collision-free equality checks, so this only
+/// affects cache displacement.
+#[inline]
+fn attr_name_slot(name: &str) -> usize {
+    let mask = ATTR_NAME_DIRECT_SLOTS - 1;
+    match name.as_bytes() {
+        [first] => usize::from(*first) & mask,
+        [first, second] => ((usize::from(*first) * 31) ^ usize::from(*second)) & mask,
+        [first, second, third] => {
+            ((usize::from(*first) * 31) ^ (usize::from(*second) * 17) ^ usize::from(*third)) & mask
+        }
+        _ => attr_name_slot_hashed(name) & mask,
+    }
+}
+
+#[inline]
+fn attr_name_slot_hashed(name: &str) -> usize {
+    let mut hasher = NameHasher::default();
+    hasher.write(name.as_bytes());
+    (hasher.finish() >> 32) as usize
+}
+
+/// Interns `name`, taking the cold allocation/set path only when the
+/// direct-mapped slot misses.
+#[inline]
 fn intern_attr_name_in(cache: &mut AttrNameCache, name: &str) -> Arc<str> {
-    if let Some(existing) = cache.get(name) {
-        return Arc::clone(existing);
+    let slot = attr_name_slot(name);
+    match &cache.direct[slot] {
+        Some(existing) if existing.as_ref() == name => return Arc::clone(existing),
+        _ => {}
+    }
+    intern_attr_name_slow(cache, name, slot)
+}
+
+#[inline(never)]
+fn intern_attr_name_slow(cache: &mut AttrNameCache, name: &str, slot: usize) -> Arc<str> {
+    if let Some(existing) = cache.set.get(name) {
+        let interned = Arc::clone(existing);
+        cache.direct[slot] = Some(Arc::clone(&interned));
+        return interned;
     }
     let interned: Arc<str> = Arc::from(name);
-    if cache.len() >= ATTR_NAME_CACHE_LIMIT {
-        cache.clear();
+    if cache.set.len() >= ATTR_NAME_CACHE_LIMIT {
+        cache.set.clear();
+        cache.direct = std::array::from_fn(|_| None);
     }
-    cache.insert(Arc::clone(&interned));
+    cache.set.insert(Arc::clone(&interned));
+    cache.direct[slot] = Some(Arc::clone(&interned));
     interned
 }
 
 /// Interns an attribute name in the calling thread's bounded cache.
+#[inline]
 fn intern_attr_name(name: &str) -> Arc<str> {
     ATTR_NAMES.with(|cache| intern_attr_name_in(&mut cache.borrow_mut(), name))
+}
+
+/// Attribute entries up to this count live inline in the table; the first
+/// spill moves them into the growable `Large` representation (which also owns
+/// the name index used above [`SMALL_ATTR_SCAN`]).
+const INLINE_ATTRS: usize = 2;
+
+/// Iterator over an attribute table's entries, hiding whether the small
+/// inline slots or the spilled vector is in use.
+enum AttrEntriesIter<'a> {
+    Inline(std::iter::Flatten<std::slice::Iter<'a, Option<(AttrName, i64)>>>),
+    Large(std::slice::Iter<'a, (AttrName, i64)>),
+}
+
+impl<'a> Iterator for AttrEntriesIter<'a> {
+    type Item = &'a (AttrName, i64);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            AttrEntriesIter::Inline(iter) => iter.next(),
+            AttrEntriesIter::Large(iter) => iter.next(),
+        }
+    }
+}
+
+/// Insertion-ordered attribute entries of one table.
+///
+/// The first [`INLINE_ATTRS`] entries live inline (no per-instance heap
+/// allocation); a larger table spills to a `Vec` and lazily owns the name
+/// index, so a small instance pays none of the vector/index storage while a
+/// large one behaves exactly like the old linear-scan-plus-index table.
+enum AttrEntriesStorage {
+    Inline {
+        items: [Option<(AttrName, i64)>; INLINE_ATTRS],
+        len: u8,
+    },
+    Large {
+        items: Vec<(AttrName, i64)>,
+        index: HashMap<Arc<str>, usize, std::hash::BuildHasherDefault<NameHasher>>,
+        index_valid: bool,
+    },
+}
+
+impl AttrEntriesStorage {
+    #[inline]
+    fn empty_inline() -> AttrEntriesStorage {
+        AttrEntriesStorage::Inline {
+            items: [None, None],
+            len: 0,
+        }
+    }
+}
+
+struct AttrEntries {
+    storage: AttrEntriesStorage,
+}
+
+impl AttrEntries {
+    #[inline]
+    fn new() -> AttrEntries {
+        AttrEntries {
+            storage: AttrEntriesStorage::empty_inline(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match &self.storage {
+            AttrEntriesStorage::Inline { len, .. } => usize::from(*len),
+            AttrEntriesStorage::Large { items, .. } => items.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match &self.storage {
+            AttrEntriesStorage::Inline { len, .. } => *len == 0,
+            AttrEntriesStorage::Large { items, .. } => items.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Option<&(AttrName, i64)> {
+        match &self.storage {
+            AttrEntriesStorage::Inline { items, len } => {
+                if index < usize::from(*len) {
+                    items.get(index).and_then(Option::as_ref)
+                } else {
+                    None
+                }
+            }
+            AttrEntriesStorage::Large { items, .. } => items.get(index),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, index: usize) -> Option<&mut (AttrName, i64)> {
+        match &mut self.storage {
+            AttrEntriesStorage::Inline { items, len } => {
+                if index < usize::from(*len) {
+                    items.get_mut(index).and_then(Option::as_mut)
+                } else {
+                    None
+                }
+            }
+            AttrEntriesStorage::Large { items, .. } => items.get_mut(index),
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> AttrEntriesIter<'_> {
+        match &self.storage {
+            AttrEntriesStorage::Inline { items, .. } => {
+                AttrEntriesIter::Inline(items.iter().flatten())
+            }
+            AttrEntriesStorage::Large { items, .. } => AttrEntriesIter::Large(items.iter()),
+        }
+    }
+
+    /// Moves an inline table into the spilled representation with room for
+    /// `capacity` entries. The caller holds the table lock.
+    fn spill_inline(storage: &mut AttrEntriesStorage, capacity: usize) {
+        match std::mem::replace(storage, AttrEntriesStorage::empty_inline()) {
+            AttrEntriesStorage::Inline { items, len } => {
+                let mut spilled = Vec::with_capacity(capacity.max(usize::from(len)));
+                for entry in items.into_iter().take(usize::from(len)).flatten() {
+                    spilled.push(entry);
+                }
+                *storage = AttrEntriesStorage::Large {
+                    items: spilled,
+                    index: HashMap::with_hasher(
+                        std::hash::BuildHasherDefault::<NameHasher>::default(),
+                    ),
+                    // Entries moved from the inline slots are not in the index;
+                    // the first insertion above SMALL_ATTR_SCAN rebuilds it.
+                    index_valid: false,
+                };
+            }
+            other => *storage = other,
+        }
+    }
+
+    /// Appends one entry, keeping the name index in step for a large table.
+    #[inline]
+    fn push(&mut self, entry: (AttrName, i64)) {
+        match &mut self.storage {
+            AttrEntriesStorage::Inline { items, len } => {
+                let position = usize::from(*len);
+                if position < INLINE_ATTRS {
+                    items[position] = Some(entry);
+                    *len += 1;
+                    return;
+                }
+            }
+            AttrEntriesStorage::Large {
+                items,
+                index,
+                index_valid,
+            } => {
+                let position = items.len();
+                if *index_valid {
+                    let key = entry.0.shared();
+                    items.push(entry);
+                    index.insert(key, position);
+                } else {
+                    items.push(entry);
+                }
+                return;
+            }
+        }
+        Self::spill_inline(&mut self.storage, 4);
+        if let AttrEntriesStorage::Large { items, .. } = &mut self.storage {
+            items.push(entry);
+        }
+    }
+
+    /// Reserves room for `additional` entries before a batched insert.
+    fn reserve(&mut self, additional: usize) {
+        let spill_capacity = match &mut self.storage {
+            AttrEntriesStorage::Inline { len, .. } => {
+                let total = usize::from(*len) + additional;
+                (total > INLINE_ATTRS).then_some(total.max(4))
+            }
+            AttrEntriesStorage::Large { items, .. } => {
+                items.reserve(additional);
+                return;
+            }
+        };
+        if let Some(capacity) = spill_capacity {
+            Self::spill_inline(&mut self.storage, capacity);
+        }
+    }
+
+    /// Removes and returns the entry at `index`, preserving insertion order.
+    fn remove(&mut self, index: usize) -> (AttrName, i64) {
+        match &mut self.storage {
+            AttrEntriesStorage::Inline { items, len } => {
+                let count = usize::from(*len);
+                assert!(index < count, "attribute index out of bounds");
+                let removed = items[index].take().expect("inline attribute slot filled");
+                for slot in index..count - 1 {
+                    items[slot] = items[slot + 1].take();
+                }
+                *len -= 1;
+                removed
+            }
+            AttrEntriesStorage::Large {
+                items, index_valid, ..
+            } => {
+                let removed = items.remove(index);
+                *index_valid = false;
+                removed
+            }
+        }
+    }
+
+    /// Retains only entries matching `predicate`, preserving order.
+    fn retain(&mut self, mut predicate: impl FnMut(&(AttrName, i64)) -> bool) {
+        match &mut self.storage {
+            AttrEntriesStorage::Inline { items, len } => {
+                let count = usize::from(*len);
+                let mut written = 0usize;
+                for read in 0..count {
+                    match items[read].take() {
+                        Some(entry) if predicate(&entry) => {
+                            items[written] = Some(entry);
+                            written += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                *len = written as u8;
+            }
+            AttrEntriesStorage::Large {
+                items, index_valid, ..
+            } => {
+                items.retain(|entry| predicate(entry));
+                *index_valid = false;
+            }
+        }
+    }
+
+    /// Appends every entry of `iter`, in order.
+    fn extend<I: IntoIterator<Item = (AttrName, i64)>>(&mut self, iter: I) {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        if lower > 0 {
+            self.reserve(lower);
+        }
+        for entry in iter {
+            self.push(entry);
+        }
+    }
+
+    /// Finds `name` without allocating. Large tables with a stale index fall
+    /// back to a linear scan rather than rebuilding under a read.
+    #[inline]
+    fn lookup_shared(&self, name: &str) -> Option<usize> {
+        match &self.storage {
+            AttrEntriesStorage::Inline { items, len } => {
+                let count = usize::from(*len);
+                if count == 0 {
+                    return None;
+                }
+                if let Some((key, _)) = items[0].as_ref() {
+                    if key.as_str() == name {
+                        return Some(0);
+                    }
+                }
+                if count > 1 {
+                    if let Some((key, _)) = items[1].as_ref() {
+                        if key.as_str() == name {
+                            return Some(1);
+                        }
+                    }
+                }
+                None
+            }
+            AttrEntriesStorage::Large {
+                items,
+                index,
+                index_valid,
+            } => {
+                if items.len() <= SMALL_ATTR_SCAN || !*index_valid {
+                    return items.iter().position(|(key, _)| key.as_str() == name);
+                }
+                index
+                    .get(name)
+                    .copied()
+                    .filter(|&position| position < items.len())
+            }
+        }
+    }
+
+    /// Finds the value stored under `name` without allocating.
+    #[inline]
+    fn lookup_value_shared(&self, name: &str) -> Option<i64> {
+        match &self.storage {
+            AttrEntriesStorage::Inline { items, len } => {
+                let count = usize::from(*len);
+                if count > 0 {
+                    if let Some((key, value)) = items[0].as_ref() {
+                        if key.as_str() == name {
+                            return Some(*value);
+                        }
+                    }
+                    if count > 1 {
+                        if let Some((key, value)) = items[1].as_ref() {
+                            if key.as_str() == name {
+                                return Some(*value);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            AttrEntriesStorage::Large {
+                items,
+                index,
+                index_valid,
+            } => {
+                if items.len() <= SMALL_ATTR_SCAN || !*index_valid {
+                    return items
+                        .iter()
+                        .find_map(|(key, value)| (key.as_str() == name).then_some(*value));
+                }
+                index
+                    .get(name)
+                    .copied()
+                    .and_then(|position| items.get(position))
+                    .map(|(_, value)| *value)
+            }
+        }
+    }
+
+    /// Marks a large table's name index stale after a removal or retain.
+    #[inline]
+    fn invalidate_index(&mut self) {
+        if let AttrEntriesStorage::Large { index_valid, .. } = &mut self.storage {
+            *index_valid = false;
+        }
+    }
+
+    /// Sets `name` to `value`, appending when the name is new while keeping
+    /// its first insertion position. The caller holds the table lock and has
+    /// already published the table flags; `intern` runs only for a new name.
+    #[inline]
+    fn set_value_locked<I: FnMut() -> AttrName>(&mut self, name: &str, value: i64, mut intern: I) {
+        match &mut self.storage {
+            AttrEntriesStorage::Inline { items, len } => {
+                let count = usize::from(*len);
+                if count > 0 {
+                    if let Some((key, stored)) = items[0].as_mut() {
+                        if key.as_str() == name {
+                            *stored = value;
+                            return;
+                        }
+                    }
+                    if count > 1 {
+                        if let Some((key, stored)) = items[1].as_mut() {
+                            if key.as_str() == name {
+                                *stored = value;
+                                return;
+                            }
+                        }
+                    }
+                }
+                if count < INLINE_ATTRS {
+                    items[count] = Some((intern(), value));
+                    *len = (count + 1) as u8;
+                    return;
+                }
+            }
+            AttrEntriesStorage::Large {
+                items,
+                index,
+                index_valid,
+            } => {
+                if items.len() <= SMALL_ATTR_SCAN {
+                    if let Some(position) = items.iter().position(|(key, _)| key.as_str() == name) {
+                        items[position].1 = value;
+                        return;
+                    }
+                    let attr_name = intern();
+                    let position = items.len();
+                    if *index_valid {
+                        index.insert(attr_name.shared(), position);
+                    }
+                    items.push((attr_name, value));
+                    return;
+                }
+                if !*index_valid {
+                    index.clear();
+                    index.reserve(items.len());
+                    for (position, (key, _)) in items.iter().enumerate() {
+                        index.entry(key.shared()).or_insert(position);
+                    }
+                    *index_valid = true;
+                }
+                if let Some(position) = index
+                    .get(name)
+                    .copied()
+                    .filter(|&position| position < items.len())
+                {
+                    items[position].1 = value;
+                } else {
+                    let attr_name = intern();
+                    let position = items.len();
+                    index.insert(attr_name.shared(), position);
+                    items.push((attr_name, value));
+                }
+                return;
+            }
+        }
+        // `count == INLINE_ATTRS`: the inline slots are full, so move them to
+        // the spilled vector and append the new entry.
+        let attr_name = intern();
+        Self::spill_inline(&mut self.storage, 4);
+        if let AttrEntriesStorage::Large { items, .. } = &mut self.storage {
+            items.push((attr_name, value));
+        }
+    }
+}
+
+impl Index<usize> for AttrEntries {
+    type Output = (AttrName, i64);
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("attribute index out of bounds")
+    }
+}
+
+impl IndexMut<usize> for AttrEntries {
+    #[inline]
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        self.get_mut(index).expect("attribute index out of bounds")
+    }
 }
 
 /// Attribute entries protected by one lock: the insertion-ordered `(name,
@@ -6112,78 +6779,28 @@ fn intern_attr_name(name: &str) -> Arc<str> {
 /// every attribute read and write, and keeps the collector's lock order
 /// single-lock. The index is only used above [`SMALL_ATTR_SCAN`] entries.
 struct AttrTable {
-    entries: Vec<(AttrName, i64)>,
-    index: HashMap<Arc<str>, usize, std::hash::BuildHasherDefault<NameHasher>>,
-    index_valid: bool,
+    entries: AttrEntries,
 }
 
 impl AttrTable {
+    #[inline]
     fn new() -> AttrTable {
         AttrTable {
-            entries: Vec::new(),
-            index: HashMap::with_hasher(std::hash::BuildHasherDefault::<NameHasher>::default()),
-            index_valid: true,
+            entries: AttrEntries::new(),
         }
-    }
-
-    /// Rebuilds the name index for `entries`. The caller holds the table lock.
-    fn rebuild_index(&mut self) {
-        self.index.clear();
-        self.index.reserve(self.entries.len());
-        for (position, (name, _)) in self.entries.iter().enumerate() {
-            self.index.entry(name.shared()).or_insert(position);
-        }
-        self.index_valid = true;
     }
 
     /// Finds `name` without allocating. Large tables with a stale index fall
     /// back to a linear scan rather than rebuilding under a read.
     #[inline]
     fn lookup_shared(&self, name: &str) -> Option<usize> {
-        if self.entries.len() <= SMALL_ATTR_SCAN || !self.index_valid {
-            return self
-                .entries
-                .iter()
-                .position(|(key, _)| key.as_str() == name);
-        }
-        self.index
-            .get(name)
-            .copied()
-            .filter(|&position| position < self.entries.len())
+        self.entries.lookup_shared(name)
     }
 
     /// Finds the value stored under `name` without allocating.
     #[inline]
     fn lookup_value_shared(&self, name: &str) -> Option<i64> {
-        if self.entries.len() <= SMALL_ATTR_SCAN || !self.index_valid {
-            return self
-                .entries
-                .iter()
-                .find_map(|(key, value)| (key.as_str() == name).then_some(*value));
-        }
-        self.index
-            .get(name)
-            .copied()
-            .and_then(|position| self.entries.get(position))
-            .map(|(_, value)| *value)
-    }
-
-    /// Finds `name`, rebuilding the index when a large table needs it. Used
-    /// only by insertion paths, which are already permitted to grow the table.
-    fn lookup_mutable(&mut self, name: &str) -> Option<usize> {
-        if self.entries.len() <= SMALL_ATTR_SCAN {
-            return self
-                .entries
-                .iter()
-                .position(|(key, _)| key.as_str() == name);
-        }
-        if !self.index_valid {
-            self.rebuild_index();
-        }
-        self.index
-            .get(name)
-            .copied()
-            .filter(|&position| position < self.entries.len())
+        self.entries.lookup_value_shared(name)
     }
 }
 
@@ -6198,7 +6815,7 @@ pub(crate) struct AttributesGuard<'a> {
 
 impl AttributesGuard<'_> {
     #[inline]
-    pub(crate) fn iter(&self) -> std::slice::Iter<'_, (AttrName, i64)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &(AttrName, i64)> + '_ {
         self.guard.entries.iter()
     }
 
@@ -6231,10 +6848,18 @@ impl Attributes {
     }
 
     /// Invalidates memoised attribute lookups for this instance.
+    ///
+    /// Every caller holds the table mutex, so no two writers race on the
+    /// counter; a relaxed load plus release store replaces the lock-prefixed
+    /// read-modify-write on the hot insertion path.
     #[inline]
     fn bump_generation(&self) {
+        let next = self
+            .version
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
         self.version
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            .store(next, std::sync::atomic::Ordering::Release);
     }
 
     /// Locks the table, ignoring poisoning: a panic in user code must not make
@@ -6254,7 +6879,7 @@ impl Attributes {
     }
 
     /// Copies the non-reserved entries of a locked table.
-    fn visible_pairs(entries: &[(AttrName, i64)]) -> Vec<(String, i64)> {
+    fn visible_pairs(entries: &AttrEntries) -> Vec<(String, i64)> {
         entries
             .iter()
             .filter(|(name, _)| !name.as_str().starts_with('\u{0}'))
@@ -6283,11 +6908,10 @@ impl Attributes {
     /// `__dict__` mutations.
     pub(crate) fn get(&self, name: &str) -> Option<i64> {
         // Fast path: a table that has never stored an entry (and never
-        // materialised `__dict__`) has nothing to find. This is the common case
-        // for a class overlay, which attribute lookup probes on every miss.
-        if !self.has_entries.load(std::sync::atomic::Ordering::Acquire)
-            && self.live.load(std::sync::atomic::Ordering::Acquire) == 0
-        {
+        // materialised `__dict__`) has nothing to find. `has_entries` is
+        // published before any entry or live mapping, so one load answers the
+        // common class-overlay/empty-instance miss.
+        if !self.has_entries.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
         let reserved = name.starts_with('\u{0}');
@@ -6308,18 +6932,17 @@ impl Attributes {
         }
         let table = self.lock();
         // `__dict__` may have been materialised while we waited for the lock;
-        // the visible entries then live in the mapping, not the table.
+        // the visible entries then live in the mapping, not the table. All
+        // `live` writers hold the table lock, so the load under the lock only
+        // needs relaxed ordering.
         if !reserved {
-            let mapping = self.live.load(std::sync::atomic::Ordering::Acquire);
+            let mapping = self.live.load(std::sync::atomic::Ordering::Relaxed);
             if mapping != 0 {
                 drop(table);
                 return Attributes::live_lookup(mapping, name);
             }
         }
-        table
-            .lookup_shared(name)
-            .and_then(|position| table.entries.get(position))
-            .map(|(_, value)| *value)
+        table.lookup_value_shared(name)
     }
 
     /// Batch counterpart of [`Self::get`] taking the table lock once.
@@ -6328,20 +6951,11 @@ impl Attributes {
     /// insertion-barrier ordering: no lock is held across GC allocation.
     fn get_attrs(&self, names: &[&str], out: &mut [Option<i64>]) {
         // Every slot of `out` is written (including misses) so callers do not
-        // need a separate initialising pass.
+        // need a separate initialising pass. `has_entries` is published before
+        // any reserved entry or live mapping, so an empty table has no matches
+        // of either kind.
         if !self.has_entries.load(std::sync::atomic::Ordering::Acquire) {
-            let live = self.live.load(std::sync::atomic::Ordering::Acquire);
-            if live == 0 || names.iter().all(|name| name.starts_with('\u{0}')) {
-                out.fill(None);
-                return;
-            }
-            for (slot, &name) in out.iter_mut().zip(names.iter()) {
-                *slot = if name.starts_with('\u{0}') {
-                    None
-                } else {
-                    Attributes::live_lookup(live, name)
-                };
-            }
+            out.fill(None);
             return;
         }
         let all_reserved = names.iter().copied().all(|name| name.starts_with('\u{0}'));
@@ -6363,7 +6977,8 @@ impl Attributes {
             }
         }
         let table = self.lock();
-        let live = self.live.load(std::sync::atomic::Ordering::Acquire);
+        // All `live` writers hold the table lock; relaxed is sufficient here.
+        let live = self.live.load(std::sync::atomic::Ordering::Relaxed);
         let mut flags_loaded = false;
         let mut has_reserved = false;
         let mut mask = 0u64;
@@ -6393,54 +7008,33 @@ impl Attributes {
 
     /// Inserts one pair into a locked table without publishing the atomic
     /// flags; the caller already owns those publications.
+    #[inline]
     fn insert_pair_locked(table: &mut AttrTable, owner: i64, name: &str, value: i64) {
-        if table.entries.len() <= SMALL_ATTR_SCAN {
-            if let Some((_, existing)) = table
-                .entries
-                .iter_mut()
-                .find(|(key, _)| key.as_str() == name)
-            {
-                *existing = value;
-            } else {
-                table.entries.push((AttrName::new(name), value));
-                table.index_valid = false;
-            }
-        } else {
-            match table.lookup_mutable(name) {
-                Some(position) => table.entries[position].1 = value,
-                None => {
-                    let position = table.entries.len();
-                    let attr_name = AttrName::new(name);
-                    let key = attr_name.shared();
-                    table.entries.push((attr_name, value));
-                    table.index.insert(key, position);
-                }
-            }
-        }
+        table
+            .entries
+            .set_value_locked(name, value, || AttrName::new(name));
         crate::heap::write_barrier_edge(owner, value);
     }
 
-    /// Stores `name` in a locked table, keeping the first insertion position.
-    /// The insertion barrier is published while the table is still locked.
-    fn insert_entry(
-        &self,
-        table: &mut AttrTable,
-        owner: i64,
-        name: &str,
-        value: i64,
-        reserved: bool,
-    ) {
-        if reserved {
-            // The mask is published before `has_reserved`, so a reader that
-            // sees the flag also sees the bit.
-            self.reserved_mask
-                .fetch_or(reserved_name_bit(name), std::sync::atomic::Ordering::AcqRel);
-            self.has_reserved
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
+    /// Stores one visible pair in a locked table: publishes `has_entries`,
+    /// performs the insertion (with its barrier) and bumps the generation.
+    #[inline]
+    fn set_plain_entry(&self, table: &mut AttrTable, owner: i64, name: &str, value: i64) {
         self.has_entries
             .store(true, std::sync::atomic::Ordering::Release);
         Attributes::insert_pair_locked(table, owner, name, value);
+        self.bump_generation();
+    }
+
+    /// Reserved (`\0`-prefixed) counterpart of [`Self::set_plain_entry`].
+    fn set_reserved_entry(&self, table: &mut AttrTable, owner: i64, name: &str, value: i64) {
+        // The mask is published before `has_reserved`, so a reader that sees
+        // the flag also sees the bit.
+        self.reserved_mask
+            .fetch_or(reserved_name_bit(name), std::sync::atomic::Ordering::AcqRel);
+        self.has_reserved
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.set_plain_entry(table, owner, name, value);
     }
 
     /// Inserts a batch into a locked table. The reserved flags and
@@ -6449,44 +7043,13 @@ impl Attributes {
     fn insert_batch_locked(table: &mut AttrTable, owner: i64, pairs: &[(&str, i64)]) {
         ATTR_NAMES.with(|cache| {
             let mut cache = cache.borrow_mut();
-            let mut small_index_invalidated = false;
             for &(name, value) in pairs {
-                if table.entries.len() <= SMALL_ATTR_SCAN {
-                    if let Some((_, existing)) = table
-                        .entries
-                        .iter_mut()
-                        .find(|(key, _)| key.as_str() == name)
-                    {
-                        *existing = value;
-                    } else {
-                        let attr_name = AttrName(intern_attr_name_in(&mut cache, name));
-                        table.entries.push((attr_name, value));
-                        if !small_index_invalidated {
-                            table.index_valid = false;
-                            small_index_invalidated = true;
-                        }
-                    }
-                } else {
-                    match table.lookup_mutable(name) {
-                        Some(position) => table.entries[position].1 = value,
-                        None => {
-                            let position = table.entries.len();
-                            let attr_name = AttrName(intern_attr_name_in(&mut cache, name));
-                            let key = attr_name.shared();
-                            table.entries.push((attr_name, value));
-                            table.index.insert(key, position);
-                        }
-                    }
-                }
+                table.entries.set_value_locked(name, value, || {
+                    AttrName(intern_attr_name_in(&mut cache, name))
+                });
                 crate::heap::write_barrier_edge(owner, value);
             }
         });
-    }
-
-    /// Stores `name` and bumps this instance's attribute version.
-    fn set_entry(&self, table: &mut AttrTable, owner: i64, name: &str, value: i64, reserved: bool) {
-        self.insert_entry(table, owner, name, value, reserved);
-        self.bump_generation();
     }
 
     /// Sets `name` to `value`, keeping the first insertion position. The
@@ -6498,30 +7061,53 @@ impl Attributes {
 
     /// [`Self::set`] taking a borrowed name, allocating the key only when an
     /// entry must actually be inserted.
+    #[inline]
     pub(crate) fn set_str(&self, owner: i64, name: &str, value: i64) {
         if name.starts_with('\u{0}') {
-            let mut table = self.lock();
-            self.set_entry(&mut table, owner, name, value, true);
+            self.set_reserved_str(owner, name, value);
             return;
         }
+        // Common case: no live `__dict__` mapping. Take the table lock and
+        // check `live` once under it; every `live` writer holds this lock, so
+        // the relaxed load observes the committed mapping without a second
+        // atomic load on the plain-instance insertion path.
+        let mut table = self.lock();
+        if self.live.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            self.set_plain_entry(&mut table, owner, name, value);
+            return;
+        }
+        drop(table);
+        self.set_live_str(owner, name, value);
+    }
+
+    /// Reserved attribute insertion, kept out of line so the plain-instance
+    /// fast path stays small.
+    #[inline(never)]
+    fn set_reserved_str(&self, owner: i64, name: &str, value: i64) {
+        let mut table = self.lock();
+        self.set_reserved_entry(&mut table, owner, name, value);
+    }
+
+    /// Inserts into a live `__dict__` mapping, allocating the Python key
+    /// outside the table lock (allocation can collect, and the collector takes
+    /// this lock while tracing the instance).
+    #[inline(never)]
+    fn set_live_str(&self, owner: i64, name: &str, value: i64) {
         loop {
             let mapping = self.live.load(std::sync::atomic::Ordering::Acquire);
             if mapping == 0 {
                 let mut table = self.lock();
-                if self.live.load(std::sync::atomic::Ordering::Acquire) == 0 {
-                    self.set_entry(&mut table, owner, name, value, false);
+                if self.live.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    self.set_plain_entry(&mut table, owner, name, value);
                     return;
                 }
                 continue;
             }
-            // A live mapping owns the attribute. Allocate its Python key
-            // outside the table lock: allocation can collect, and the
-            // collector takes this lock while tracing the instance.
             let roots = crate::heap::root_values(&[owner, mapping, value]);
             let key = str_alloc(name.to_string());
             let _ = crate::heap::root_values(&[key]);
             let table = self.lock();
-            if self.live.load(std::sync::atomic::Ordering::Acquire) != mapping {
+            if self.live.load(std::sync::atomic::Ordering::Relaxed) != mapping {
                 // `__dict__` was replaced while the key was allocated.
                 drop(table);
                 crate::heap::release_roots(roots);
@@ -6543,42 +7129,44 @@ impl Attributes {
             return;
         }
         loop {
-            if self.live.load(std::sync::atomic::Ordering::Acquire) != 0 {
-                for &(name, value) in pairs {
-                    self.set_str(owner, name, value);
-                }
-                return;
-            }
             let mut table = self.lock();
-            if self.live.load(std::sync::atomic::Ordering::Acquire) == 0 {
-                let mut any_reserved = false;
-                let mut reserved_bits = 0u64;
-                for &(name, _) in pairs {
-                    if name.starts_with('\u{0}') {
-                        any_reserved = true;
-                        reserved_bits |= reserved_name_bit(name);
+            if self.live.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                drop(table);
+                if self.live.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                    for &(name, value) in pairs {
+                        self.set_str(owner, name, value);
                     }
+                    return;
                 }
-                if any_reserved {
-                    // The mask is published before `has_reserved`, so a reader
-                    // that sees the flag also sees the bit.
-                    self.reserved_mask
-                        .fetch_or(reserved_bits, std::sync::atomic::Ordering::AcqRel);
-                    self.has_reserved
-                        .store(true, std::sync::atomic::Ordering::Release);
-                }
-                self.has_entries
-                    .store(true, std::sync::atomic::Ordering::Release);
-                if table.entries.is_empty() {
-                    // Fresh instance batch: one allocation sized for every pair.
-                    table.entries.reserve(pairs.len());
-                }
-                Attributes::insert_batch_locked(&mut table, owner, pairs);
-                self.bump_generation();
-                return;
+                // A live mapping was installed and then deleted while waiting
+                // for the lock; retry the batch path.
+                continue;
             }
-            // A live mapping was installed while waiting for the lock; retry
-            // through the per-pair path so visible writes reach the mapping.
+            let mut any_reserved = false;
+            let mut reserved_bits = 0u64;
+            for &(name, _) in pairs {
+                if name.starts_with('\u{0}') {
+                    any_reserved = true;
+                    reserved_bits |= reserved_name_bit(name);
+                }
+            }
+            if any_reserved {
+                // The mask is published before `has_reserved`, so a reader
+                // that sees the flag also sees the bit.
+                self.reserved_mask
+                    .fetch_or(reserved_bits, std::sync::atomic::Ordering::AcqRel);
+                self.has_reserved
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            self.has_entries
+                .store(true, std::sync::atomic::Ordering::Release);
+            if table.entries.is_empty() {
+                // Fresh instance batch: one allocation sized for every pair.
+                table.entries.reserve(pairs.len());
+            }
+            Attributes::insert_batch_locked(&mut table, owner, pairs);
+            self.bump_generation();
+            return;
         }
     }
 
@@ -6630,7 +7218,7 @@ impl Attributes {
             let mut table = self.lock();
             let position = table.lookup_shared(name)?;
             let removed = table.entries.remove(position).1;
-            table.index_valid = false;
+            table.entries.invalidate_index();
             self.bump_generation();
             return Some(removed);
         }
@@ -6641,7 +7229,7 @@ impl Attributes {
                 if self.live.load(std::sync::atomic::Ordering::Acquire) == 0 {
                     let position = table.lookup_shared(name)?;
                     let removed = table.entries.remove(position).1;
-                    table.index_valid = false;
+                    table.entries.invalidate_index();
                     self.bump_generation();
                     return Some(removed);
                 }
@@ -6661,7 +7249,7 @@ impl Attributes {
             if self.live.load(std::sync::atomic::Ordering::Acquire) == mapping {
                 if let Some(position) = table.lookup_shared(name) {
                     table.entries.remove(position);
-                    table.index_valid = false;
+                    table.entries.invalidate_index();
                 }
             }
             if removed.is_some() {
@@ -6715,8 +7303,10 @@ impl Attributes {
                 .entries
                 .retain(|(name, _)| name.as_str().starts_with('\u{0}'));
             table.entries.push((AttrName::new(LIVE_DICT_KEY), mapping));
-            table.index_valid = false;
+            table.entries.invalidate_index();
             crate::heap::write_barrier_edge(owner, mapping);
+            self.has_entries
+                .store(true, std::sync::atomic::Ordering::Release);
             self.live
                 .store(mapping, std::sync::atomic::Ordering::Release);
             self.bump_generation();
@@ -6744,8 +7334,10 @@ impl Attributes {
                 .entries
                 .retain(|(name, _)| name.as_str().starts_with('\u{0}'));
             table.entries.push((AttrName::new(LIVE_DICT_KEY), mapping));
-            table.index_valid = false;
+            table.entries.invalidate_index();
             crate::heap::write_barrier_edge(owner, mapping);
+            self.has_entries
+                .store(true, std::sync::atomic::Ordering::Release);
             self.live
                 .store(mapping, std::sync::atomic::Ordering::Release);
             self.bump_generation();
@@ -6764,7 +7356,7 @@ impl Attributes {
         table
             .entries
             .retain(|(name, _)| name.as_str().starts_with('\u{0}'));
-        table.index_valid = false;
+        table.entries.invalidate_index();
         self.live.store(0, std::sync::atomic::Ordering::Release);
         self.bump_generation();
     }
@@ -6795,7 +7387,7 @@ impl Attributes {
             .retain(|(name, _)| name.as_str().starts_with('\u{0}'));
         table.entries.push((live_name, mapping));
         table.entries.extend(visible);
-        table.index_valid = false;
+        table.entries.invalidate_index();
         self.bump_generation();
     }
 }
@@ -9724,10 +10316,30 @@ pub(crate) fn instance_class_value(v: i64) -> Option<i64> {
 /// The mutable attribute table of an instance-like value.
 #[inline]
 pub(crate) fn instance_attributes(v: i64) -> Option<&'static Attributes> {
-    if let Some(state) = as_instance(v) {
-        return Some(&state.attrs);
+    if !is_heap(v) {
+        return None;
     }
-    as_exc_instance(v).map(|state| &state.attrs)
+    // SAFETY: heap tag checked; object rooted (collector frees only
+    // unreachable objects).
+    let obj = unsafe { as_obj(v) }?;
+    match obj.kind {
+        KIND_INSTANCE => {
+            debug_assert!(!obj.data.is_null(), "heap object without a payload");
+            // SAFETY: the allocator writes an `InstanceState` payload for
+            // `KIND_INSTANCE`; the reference is tied to the header, which the
+            // collector keeps alive while the object is reachable.
+            let state = unsafe { &*(obj.data as *const InstanceState) };
+            Some(&state.attrs)
+        }
+        KIND_EXC_INSTANCE => {
+            debug_assert!(!obj.data.is_null(), "heap object without a payload");
+            // SAFETY: the allocator writes an `ExcInstanceState` payload for
+            // `KIND_EXC_INSTANCE`; see above.
+            let state = unsafe { &*(obj.data as *const ExcInstanceState) };
+            Some(&state.attrs)
+        }
+        _ => None,
+    }
 }
 
 /// Whether the instance attribute table may hold a NUL-prefixed
@@ -15077,6 +15689,7 @@ pub(crate) fn extension_module_value(name: String, path: String) -> i64 {
 }
 
 /// Allocates an instance of `class` with an empty attribute table.
+#[inline]
 pub(crate) fn instance_new(class: i64) -> i64 {
     alloc_typed(
         KIND_INSTANCE,
@@ -15609,6 +16222,11 @@ pub(crate) fn closure_new_with_flags(
     } else {
         FunctionMetadata::with_definition(&name)
     };
+    let flags = if captures.is_empty() {
+        flags
+    } else {
+        flags | FUNCTION_FLAG_HAS_CAPTURES
+    };
     alloc(
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {
@@ -15718,20 +16336,19 @@ pub(crate) fn hna_function_new(
             default: None,
         })
         .collect();
-    alloc(
-        KIND_FUNCTION,
-        ObjData::Function(FunctionObj {
-            body: FunctionBody::Hna { module, index },
-            arity: min_args,
-            name,
-            flags: 0,
-            full_entry: 0,
-            signature,
-            def_line: 0,
-            metadata: FunctionMetadata::default(),
-            params,
-        }),
-    )
+    let mut func = FunctionObj {
+        body: FunctionBody::Hna { module, index },
+        arity: min_args,
+        name,
+        flags: 0,
+        full_entry: 0,
+        signature,
+        def_line: 0,
+        metadata: FunctionMetadata::default(),
+        params,
+    };
+    refresh_call_shape_flags(&mut func, None);
+    alloc(KIND_FUNCTION, ObjData::Function(func))
 }
 
 /// A fresh builtin-function value that is *not* canonicalised in the registry.
@@ -15817,22 +16434,26 @@ pub(crate) fn host_function_new(
     // does.
     let def_line = crate::exc::source_line();
     let metadata = FunctionMetadata::with_definition(&name);
-    alloc(
-        KIND_FUNCTION,
-        ObjData::Function(FunctionObj {
-            body: FunctionBody::Host { token, captures },
-            arity,
-            name,
-            flags,
-            // Non-zero sentinel: keyword/omitted-default binding must route
-            // through the runtime binder for interpreter functions too.
-            full_entry: 1,
-            signature,
-            def_line,
-            metadata,
-            params: positional,
-        }),
-    )
+    let flags = if captures.is_empty() {
+        flags
+    } else {
+        flags | FUNCTION_FLAG_HAS_CAPTURES
+    };
+    let mut func = FunctionObj {
+        body: FunctionBody::Host { token, captures },
+        arity,
+        name,
+        flags,
+        // Non-zero sentinel: keyword/omitted-default binding must route
+        // through the runtime binder for interpreter functions too.
+        full_entry: 1,
+        signature,
+        def_line,
+        metadata,
+        params: positional,
+    };
+    refresh_call_shape_flags(&mut func, None);
+    alloc(KIND_FUNCTION, ObjData::Function(func))
 }
 
 /// Allocates a function value compiled by the runtime `exec` subset.
@@ -15863,26 +16484,25 @@ pub(crate) fn exec_function_new(
         .collect();
     let arity = params.len();
     let metadata = FunctionMetadata::with_definition(&name);
-    alloc(
-        KIND_FUNCTION,
-        ObjData::Function(FunctionObj {
-            body: FunctionBody::Exec {
-                check,
-                globals,
-                locals,
-            },
-            arity,
-            name,
-            flags: 0,
-            // No machine-code trampoline: keyword calls are rejected by the
-            // runtime binder before it consults the signature.
-            full_entry: 0,
-            signature,
-            def_line: 0,
-            metadata,
-            params,
-        }),
-    )
+    let mut func = FunctionObj {
+        body: FunctionBody::Exec {
+            check,
+            globals,
+            locals,
+        },
+        arity,
+        name,
+        flags: 0,
+        // No machine-code trampoline: keyword calls are rejected by the
+        // runtime binder before it consults the signature.
+        full_entry: 0,
+        signature,
+        def_line: 0,
+        metadata,
+        params,
+    };
+    refresh_call_shape_flags(&mut func, None);
+    alloc(KIND_FUNCTION, ObjData::Function(func))
 }
 
 /// Allocates an `operator.attrgetter` key function. `arity` is `1`: the
@@ -16065,6 +16685,8 @@ pub(crate) fn function_set_signature(function: i64, signature: Vec<ParamMeta>) {
                 .collect();
             func.signature = signature;
             func.flags |= FUNCTION_FLAG_HAS_SIGNATURE;
+            let assigned = func.metadata.kwdefaults_fast();
+            refresh_call_shape_flags(func, assigned);
         }
     }
 }
@@ -16408,7 +17030,7 @@ pub(crate) fn function_closure(function: i64) -> i64 {
 /// A written `None` reports `Some(NONE)` and makes every keyword-only
 /// parameter required, exactly like CPython's function object.
 pub(crate) fn function_kwdefaults_slot(function: i64) -> Option<i64> {
-    as_function(function).and_then(|func| func.metadata.lock().kwdefaults)
+    as_function(function).and_then(|func| func.metadata.kwdefaults_fast())
 }
 
 /// The default a call must use for `param`, honoring an assigned
@@ -16950,8 +17572,8 @@ pub(crate) fn function_set_kwdefaults(function: i64, defaults: i64) -> bool {
     let _graph = crate::heap::graph_lock();
     if defaults == NONE {
         function_clear_kwdefaults(function);
-        if let Some(func) = as_function(function) {
-            func.metadata.lock().kwdefaults = Some(NONE);
+        if let Some(func) = function_object_mut(function) {
+            func.metadata.set_kwdefaults(Some(NONE));
         }
         return true;
     }
@@ -16964,7 +17586,7 @@ pub(crate) fn function_set_kwdefaults(function: i64, defaults: i64) -> bool {
     // The call binder reads the assigned mapping through the slot
     // ([`function_kwdefaults_slot`]), so an explicitly written dictionary takes
     // precedence over the signature's literal defaults.
-    func.metadata.lock().kwdefaults = Some(defaults);
+    func.metadata.set_kwdefaults(Some(defaults));
     for param in &mut func.signature {
         // Hidden closure-capture slots are not Python keyword-only parameters;
         // writing `__kwdefaults__` must never make them required.
@@ -16978,6 +17600,7 @@ pub(crate) fn function_set_kwdefaults(function: i64, defaults: i64) -> bool {
             crate::heap::write_barrier_edge(function, default);
         }
     }
+    refresh_call_shape_flags(func, Some(defaults));
     true
 }
 
@@ -16985,11 +17608,13 @@ pub(crate) fn function_set_kwdefaults(function: i64, defaults: i64) -> bool {
 pub(crate) fn function_clear_kwdefaults(function: i64) {
     let _graph = crate::heap::graph_lock();
     if let Some(func) = function_object_mut(function) {
+        func.metadata.set_kwdefaults(None);
         for param in &mut func.signature {
             if param.kind == ParamKind::KwOnly && !param.name.starts_with('\0') {
                 param.default = None;
             }
         }
+        refresh_call_shape_flags(func, None);
     }
 }
 
@@ -17004,19 +17629,54 @@ pub(crate) fn function_freevar_count(function: i64) -> usize {
     }
 }
 
+/// Names of the free variables a function value closes over, in capture order
+/// (CPython's `co_freevars`).
+///
+/// Captures are encoded as leading hidden NUL-prefixed signature parameters
+/// (`\0capture:<name>`, or legacy `\0capture<index>` whose original name is
+/// unavailable). The returned vector always has one entry per capture so its
+/// length matches `function_freevar_count`, padding unknown names with empty
+/// strings.
+pub(crate) fn function_freevar_names(function: i64) -> Vec<String> {
+    let count = function_freevar_count(function);
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut names = Vec::with_capacity(count);
+    for param in function_signature(function) {
+        if !param.name.starts_with("\u{0}capture") {
+            continue;
+        }
+        names.push(
+            param
+                .name
+                .strip_prefix("\u{0}capture:")
+                .unwrap_or_default()
+                .to_string(),
+        );
+        if names.len() == count {
+            break;
+        }
+    }
+    while names.len() < count {
+        names.push(String::new());
+    }
+    names
+}
+
 thread_local! {
-    /// Free-variable count of materialised function code objects, keyed by the
+    /// Free-variable names of materialised function code objects, keyed by the
     /// code object's address and tagged with the heap generation that owns it.
-    static CODE_FREEVARS: RefCell<HashMap<usize, (u64, usize)>> =
+    static CODE_FREEVARS: RefCell<HashMap<usize, (u64, Vec<String>)>> =
         RefCell::new(HashMap::new());
 }
 
-/// Records the free-variable count of a materialised function code object.
-pub(crate) fn code_note_freevars(code: i64, count: usize) {
+/// Records the free-variable names of a materialised function code object.
+pub(crate) fn code_note_freevars(code: i64, names: Vec<String>) {
     let key = (code & !TAG_MASK) as usize;
     let generation = crate::heap::generation();
     CODE_FREEVARS.with(|map| {
-        map.borrow_mut().insert(key, (generation, count));
+        map.borrow_mut().insert(key, (generation, names));
     });
 }
 
@@ -17028,7 +17688,21 @@ pub(crate) fn code_freevars(code: i64) -> Option<usize> {
         map.borrow()
             .get(&key)
             .filter(|(owner, _)| *owner == generation)
-            .map(|(_, count)| *count)
+            .map(|(_, names)| names.len())
+    })
+}
+
+/// The recorded free-variable names of a code object (empty when unrecorded or
+/// stale for the current heap generation).
+pub(crate) fn code_freevar_names(code: i64) -> Vec<String> {
+    let key = (code & !TAG_MASK) as usize;
+    let generation = crate::heap::generation();
+    CODE_FREEVARS.with(|map| {
+        map.borrow()
+            .get(&key)
+            .filter(|(owner, _)| *owner == generation)
+            .map(|(_, names)| names.clone())
+            .unwrap_or_default()
     })
 }
 
@@ -17225,20 +17899,19 @@ pub(crate) fn function_from_code(code: i64, globals: i64, name: Option<String>) 
     });
     let inherited_builtins = explicit_builtins.or(builtins);
     let function_name = name.unwrap_or_else(|| state.name.clone());
-    let function = alloc(
-        KIND_FUNCTION,
-        ObjData::Function(FunctionObj {
-            body,
-            arity,
-            name: function_name,
-            flags,
-            full_entry,
-            signature,
-            def_line: 0,
-            metadata: FunctionMetadata::new(),
-            params,
-        }),
-    );
+    let mut func = FunctionObj {
+        body,
+        arity,
+        name: function_name,
+        flags,
+        full_entry,
+        signature,
+        def_line: 0,
+        metadata: FunctionMetadata::new(),
+        params,
+    };
+    refresh_call_shape_flags(&mut func, None);
+    let function = alloc(KIND_FUNCTION, ObjData::Function(func));
     crate::heap::add_global_root(globals);
     let key = (function & !TAG_MASK) as usize;
     let generation = crate::heap::generation();
@@ -17265,7 +17938,7 @@ pub(crate) fn function_code_value(function: i64) -> i64 {
         return code;
     }
     let code = code_new(function_code_state(function));
-    code_note_freevars(code, function_freevar_count(function));
+    code_note_freevars(code, function_freevar_names(function));
     crate::heap::add_thread_root(code);
     note_code_body(code, function, func);
     func.metadata.lock().code = Some(code);
@@ -17302,6 +17975,8 @@ pub(crate) fn function_set_code(function: i64, code: i64) -> bool {
         target.flags = snapshot.flags;
         target.signature = snapshot.signature;
         target.params = snapshot.params;
+        let assigned = target.metadata.kwdefaults_fast();
+        refresh_call_shape_flags(target, assigned);
     }
     crate::heap::add_thread_root(code);
     target.metadata.lock().code = Some(code);

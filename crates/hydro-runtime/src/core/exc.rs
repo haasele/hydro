@@ -1632,19 +1632,35 @@ impl FrameStack {
         }
     }
 
-    pub(crate) fn pop(&mut self) -> Option<Activation> {
+    /// Drops the innermost activation in place and returns whether one was
+    /// present. Avoids moving the whole record out just to drop it.
+    pub(crate) fn pop_drop(&mut self) -> bool {
         match &mut self.storage {
             FrameStorage::Inline { slots, len } => {
                 if *len == 0 {
-                    None
+                    false
                 } else {
                     *len -= 1;
                     // SAFETY: the slot at the decremented index was the last
-                    // initialised entry.
-                    Some(unsafe { slots[*len].assume_init_read() })
+                    // initialised entry; it is dropped exactly once.
+                    unsafe { slots[*len].assume_init_drop() };
+                    true
                 }
             }
-            FrameStorage::Heap(vec) => vec.pop(),
+            FrameStorage::Heap(vec) => {
+                let len = vec.len();
+                if len == 0 {
+                    return false;
+                }
+                // SAFETY: `len - 1` is an initialised element; dropping it in
+                // place and shortening the vector leaves every remaining slot
+                // valid.
+                unsafe {
+                    std::ptr::drop_in_place(vec.as_mut_ptr().add(len - 1));
+                    vec.set_len(len - 1);
+                }
+                true
+            }
         }
     }
 
@@ -1884,6 +1900,7 @@ fn lock_class_cache() -> MutexGuard<'static, HashMap<u32, i64>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[inline]
 fn with_frames<R>(f: impl FnOnce(&mut FrameStack) -> R) -> R {
     if let Some(ptr) = crate::fiber::current_ptr() {
         // SAFETY: a fiber's `saved_frames` lives in its boxed `FiberState` for
@@ -2052,7 +2069,9 @@ pub(crate) fn set_line(line: u32) {
                 if !Rc::ptr_eq(current_file, file) {
                     *current_file = file.clone();
                 }
-                *current_line = line;
+                if *current_line != line {
+                    *current_line = line;
+                }
             });
         } else {
             STATE.with(|s| {
@@ -2065,7 +2084,9 @@ pub(crate) fn set_line(line: u32) {
                 if !synthetic.is_empty() {
                     synthetic.clear();
                 }
-                *current_line = line;
+                if *current_line != line {
+                    *current_line = line;
+                }
             });
         }
         crate::core::trace::line_event();
@@ -2092,7 +2113,9 @@ pub(crate) fn set_line(line: u32) {
                 *current_file = activation.file.clone();
             }
         }
-        *current_line = line;
+        if *current_line != line {
+            *current_line = line;
+        }
     });
     // Generated code reports a new source line before executing it, which is
     // exactly when CPython raises a trace `line` event.
@@ -2111,12 +2134,35 @@ pub(crate) fn source_line() -> u32 {
 /// Pushes one activation. The record captures the current file and line; the
 /// caller link is reconstructed from the activation stack when (and only
 /// when) introspection materialises it, so `f_back` still follows the real
-/// call chain. No heap allocation happens here.
+/// call chain. The activation is always pushed before checking the configured
+/// recursion limit, so a frame that raises `RecursionError` still unwinds
+/// through `frame_leave`; the normal path allocates no heap objects.
+#[inline]
+#[allow(clippy::needless_borrow)]
 pub(crate) fn frame_enter_ptr(ptr: *const u8, len: usize) {
+    let limit = crate::modules::recursion_limit();
     if let Some(fiber) = crate::fiber::current_ptr() {
-        let (file, line) = STATE.with(|s| {
+        let (file, line, depth) = STATE.with(|s| {
             let state = s.borrow();
-            (state.file.clone(), state.line)
+            // Count the same activations `frame_depth` reports: the running
+            // fiber's chain (its resumer fibers included) and the thread's
+            // own stack. The new activation is not pushed yet, so add one.
+            let depth = if unsafe { (*fiber).running } {
+                let mut total = state.frames.len();
+                let mut node = fiber;
+                loop {
+                    total += unsafe { (&(*node).saved_frames).len() };
+                    let owner = unsafe { (*node).frame_owner };
+                    if owner.is_null() {
+                        break;
+                    }
+                    node = owner;
+                }
+                total
+            } else {
+                unsafe { (&(*fiber).saved_frames).len() }
+            };
+            (state.file.clone(), state.line, depth + 1)
         });
         // SAFETY: `fiber` names the running fiber owned by this thread; its
         // activation vector lives in the boxed state for the whole lifetime.
@@ -2138,10 +2184,14 @@ pub(crate) fn frame_enter_ptr(ptr: *const u8, len: usize) {
                 cached: None,
             });
         }
+        if depth > limit {
+            raise_with_message(RECURSION_ERROR, "maximum recursion depth exceeded");
+        }
         return;
     }
-    STATE.with(|s| {
+    let depth = STATE.with(|s| {
         let mut state = s.borrow_mut();
+        let depth = state.frames.len() + 1;
         let file = state.file.clone();
         let line = state.line;
         state.frames.push(Activation {
@@ -2160,7 +2210,11 @@ pub(crate) fn frame_enter_ptr(ptr: *const u8, len: usize) {
             first_line: 0,
             cached: None,
         });
+        depth
     });
+    if depth > limit {
+        raise_with_message(RECURSION_ERROR, "maximum recursion depth exceeded");
+    }
 }
 
 /// Binds the innermost activation to its live local slots and metadata.
@@ -2170,6 +2224,7 @@ pub(crate) fn frame_enter_ptr(ptr: *const u8, len: usize) {
 /// `hydro_gc_frame_push`. An invalid pointer or blob is ignored
 /// rather than dereferenced, and never panic: the frame then exposes its
 /// metadata but no live locals.
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn frame_bind(
     base: *mut i64,
@@ -2193,7 +2248,7 @@ pub(crate) fn frame_bind(
             return false;
         };
         activation.base = if slots == 0 { ptr::null_mut() } else { base };
-        activation.slots = if slots == 0 { 0 } else { slots };
+        activation.slots = slots;
         activation.names = names;
         activation.names_len = names_len;
         if !module.is_null() && module_len != 0 {
@@ -2234,17 +2289,45 @@ pub(crate) fn frame_bind(
     }
 }
 
+/// Restores the shared source location from the caller activation, writing
+/// only fields that actually changed.
+#[inline]
+fn sync_caller_location(
+    file: &mut Rc<String>,
+    line: &mut u32,
+    synthetic: &mut String,
+    caller: Option<(&Rc<String>, u32)>,
+) {
+    if !synthetic.is_empty() {
+        synthetic.clear();
+    }
+    match caller {
+        Some((caller_file, caller_line)) => {
+            if !Rc::ptr_eq(file, caller_file) {
+                *file = caller_file.clone();
+            }
+            if *line != caller_line {
+                *line = caller_line;
+            }
+        }
+        None => {
+            if *line != 0 {
+                *line = 0;
+            }
+        }
+    }
+}
+
 /// Pops the innermost call frame. A frame object may outlive it, so the live
 /// slot view is replaced by a rooted snapshot when any frame object (or a
 /// retained child record) still references the activation.
+#[inline]
 pub(crate) fn frame_leave() {
     // The activation is still on the chain: a return event reports this
-    // frame, including while an exception unwinds through it. With no trace
-    // or profile hook installed the whole event dispatch is a no-op, so skip
-    // the thread-local hook reads on this per-call path.
-    if crate::core::trace::hooks_active() {
-        crate::core::trace::return_event(NONE);
-    }
+    // frame, including while an exception unwinds through it. `return_event`
+    // is inline and its first check is the single thread-local hook load, so
+    // the no-hook path returns there without a second check here.
+    crate::core::trace::return_event(NONE);
     // While an exception unwinds, this is the only point that observes each
     // intermediate frame; prepend its traceback entry before the activation is
     // popped.
@@ -2253,35 +2336,52 @@ pub(crate) fn frame_leave() {
     }
     // Take the cached introspection record and pop the activation in place
     // (moving the whole record out of the vector just to drop it would copy
-    // every field on the hot return path), and read the caller's published
-    // location in the same thread-local access.
-    let popped = with_frames(|frames| {
-        let activation = frames.last_mut()?;
-        let cached = activation.cached.take();
-        let _ = frames.pop();
-        let caller = frames.last().map(|frame| (frame.file.clone(), frame.line));
-        Some((cached, caller))
-    });
-    let Some((cached, caller)) = popped else {
-        return;
+    // every field on the hot return path). Restore the caller's published
+    // location only when it actually differs, avoiding an unconditional
+    // `Rc` clone and state writes on the common return path.
+    let cached = if let Some(fiber) = crate::fiber::current_ptr() {
+        // SAFETY: `current_ptr` names the running fiber owned by this thread;
+        // its activation stack lives in the boxed state for the whole lifetime.
+        let frames = unsafe { &mut (*fiber).saved_frames };
+        let Some(top) = frames.last_mut() else {
+            return;
+        };
+        let cached = top.cached.take();
+        frames.pop_drop();
+        let caller = frames.last().map(|frame| (&frame.file, frame.line));
+        STATE.with(|s| {
+            let mut state = s.borrow_mut();
+            let State {
+                file,
+                line,
+                frame: synthetic,
+                ..
+            } = &mut *state;
+            sync_caller_location(file, line, synthetic, caller);
+        });
+        cached
+    } else {
+        let popped = STATE.with(|s| {
+            let mut state = s.borrow_mut();
+            let State {
+                frames,
+                file,
+                line,
+                frame: synthetic,
+                ..
+            } = &mut *state;
+            let top = frames.last_mut()?;
+            let cached = top.cached.take();
+            frames.pop_drop();
+            let caller = frames.last().map(|frame| (&frame.file, frame.line));
+            sync_caller_location(file, line, synthetic, caller);
+            Some(cached)
+        });
+        let Some(cached) = popped else {
+            return;
+        };
+        cached
     };
-    // Restore the caller's published location as the thread's active one.
-    // Generated code caches the last line it published, so an inline
-    // operation after a Python call assumes the source location was not
-    // changed by the callee (or by a runtime-compiled `exec`); leaving the
-    // callee's final line/file in the global state would otherwise
-    // misattribute a later raise in the caller.
-    STATE.with(|s| {
-        let mut state = s.borrow_mut();
-        state.frame.clear();
-        match caller {
-            Some((file, line)) => {
-                state.file = file;
-                state.line = line;
-            }
-            None => state.line = 0,
-        }
-    });
     // The common path never materialised the record: dropping the activation
     // is all that is left, and its slots are dead with the caller's storage.
     let Some(data) = cached else {
@@ -3621,9 +3721,11 @@ pub(crate) fn code_attr(code: i64, name: &str) -> Option<i64> {
         "co_nlocals" => Some(int(state.nlocals)),
         "co_flags" => Some(int(state.flags as usize)),
         "co_varnames" => Some(string_tuple(&state.varnames)),
-        "co_freevars" | "co_cellvars" | "co_names" | "co_consts" => {
-            Some(value::tuple_new(Vec::new()))
+        "co_freevars" => {
+            let names = value::code_freevar_names(code);
+            Some(string_tuple(&names))
         }
+        "co_cellvars" | "co_names" | "co_consts" => Some(value::tuple_new(Vec::new())),
         // Hydro keeps no bytecode, so it has no per-instruction line table:
         // `co_linetable` cannot encode positions and `co_lines()` has no
         // offsets to describe. Reporting the empty table, rather than invented

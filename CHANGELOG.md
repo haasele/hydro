@@ -6,6 +6,38 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (P29 cheaper calls)
+### Performance
+- The call path no longer pays class/signature lookup, binder allocation or
+  per-call scope/root bookkeeping on hot plain calls. Per-class/instance
+  inline caches hold validated method, property/data-descriptor and instance
+  attribute plans; direct generated method, property getter/setter and
+  constructor calls use stack argument buffers and prepared wrapper entries;
+  plain constructors invoke their exact positional initializer wrapper
+  without the generic binder or a full-wrapper root frame; recursion guards,
+  call scopes, frame stacks and GC root frames now use consolidated TLS
+  state and write-only-on-change caller locations. Exact CPython 3.14.9
+  binding errors, tracebacks/frames, `sys._getframe`, inspect signatures,
+  descriptors, `__getattribute__`/`__getattr__`, metaclass `super()` and
+  generator/coroutine frame metadata are preserved.
+  Before/after (`benchmarks/hydro/call_path.py`, release AOT, `taskset -c 2`,
+  best of 3): function call 47.6 / 31.4 ns (plain `f()` micro 29.2 ns),
+  method call `a.m()` 203.8 / 76.9 ns (72.8-76.9 across runs), property read
+  163.3 / 63.8 ns, `P(i, i)` construction 325.7 / 166.6 ns (161-167),
+  lambda 88.0 / 61.3, closure 121.9 / 67.3, method with defaults/keywords
+  185.1 / 130.2 and 592.5 / 288.6, property set 179.1 / 63.8,
+  generator `send` 382.1 / 311.8, `asyncio.sleep(0)` round trip 4213.5 /
+  3087.8 ns. Acceptance shapes: function 31.4 ns (<=40), method 76.9 ns
+  (<=80), property 63.8 ns (<=80), construction 166.6 ns (<=200).
+- `tests/modules/call_fast.py` differentially covers plain/lambda/closure
+  calls, defaults/keyword-only/positional-only/`*args`/`**kw` binding and
+  exact CPython error messages, classmethod/staticmethod/`super()`/metaclass
+  `__call__`, properties/descriptors/`__getattr__`/`__getattribute__`,
+  callable objects, `functools.partial`/`wraps`, generator/coroutine frames,
+  `sys._getframe`, inspect signatures and `traceback.format_exc()` output
+  against CPython 3.14.9; it also runs identically under
+  `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
+
 ## Unreleased (P26 asyncio core overhead)
 ### Performance
 - Native asyncio core fast paths cut event-loop overhead across the

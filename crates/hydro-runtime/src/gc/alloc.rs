@@ -43,7 +43,9 @@ use std::ptr;
 use std::sync::atomic::AtomicU8;
 
 use crate::gc::heap::WHITE;
-use crate::value::{drop_payload, payload_layout, write_payload, HydroObj, ObjData};
+use crate::value::{
+    drop_payload, payload_layout, write_payload, HydroObj, ObjData, KIND_LIST, KIND_STR,
+};
 
 /// Small payload size classes in bytes; index `i` is class id `i + 1`.
 ///
@@ -98,16 +100,32 @@ fn slab_objects_for(size: usize) -> usize {
 /// Selection is deterministic: the first class whose size covers the payload.
 /// Over-aligned payloads (> 16) use the exact system fallback so their
 /// alignment is never reduced by a slab.
+#[inline]
 fn class_for(layout: Layout) -> u8 {
-    if layout.size() > MAX_CLASS_SIZE || layout.align() > CLASS_ALIGN {
+    let size = layout.size();
+    if size > MAX_CLASS_SIZE || layout.align() > CLASS_ALIGN {
         return LARGE_CLASS;
     }
-    for (index, &size) in SIZE_CLASSES.iter().enumerate() {
-        if layout.size() <= size {
-            return (index + 1) as u8;
+    // The small-payload classes are by far the common case for headers and
+    // string/list/instance payloads; a range match folds the linear scan into
+    // a handful of comparisons.
+    match size {
+        0..=8 => 1,
+        9..=16 => 2,
+        17..=24 => 3,
+        25..=32 => 4,
+        33..=48 => 5,
+        49..=64 => 6,
+        65..=96 => 7,
+        97..=128 => 8,
+        _ => {
+            let first = SIZE_CLASSES[8..].iter().position(|&probe| size <= probe);
+            match first {
+                Some(offset) => (8 + offset + 1) as u8,
+                None => LARGE_CLASS,
+            }
         }
     }
-    LARGE_CLASS
 }
 
 /// Exact layout used by the large fallback (size 0 becomes 1).
@@ -162,6 +180,7 @@ impl ClassPool {
     }
 
     /// Hands out one uninitialised cell.
+    #[inline]
     fn take(&mut self) -> *mut u8 {
         let block = match self.free.pop() {
             Some(block) => {
@@ -477,7 +496,11 @@ impl ObjectPool {
                     fast_aux: 0,
                 },
             );
-            (*header).refresh_fast_fields();
+            // Only strings and lists advertise a codegen fast view; every
+            // other kind already has its fields zeroed by the literal above.
+            if matches!(kind, KIND_STR | KIND_LIST) {
+                (*header).refresh_fast_fields();
+            }
         }
         self.live += 1;
         header
@@ -575,6 +598,7 @@ impl ObjectPool {
     }
 
     /// Takes a payload block and accounts its live bytes.
+    #[inline]
     fn take_block(&mut self, layout: Layout) -> (*mut u8, u8) {
         let class = class_for(layout);
         let (block, bytes) = if class == LARGE_CLASS {

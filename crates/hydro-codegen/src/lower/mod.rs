@@ -16,7 +16,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_module::{DataId, FuncId, Linkage, Module, ModuleReloc};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, ModuleReloc};
 use hydro_ir::{
     BinOp, BoolOp, Builtin, Callee, CompClause, CompTarget, Const, DeleteTarget, ExcKind, Expr,
     ExprKind, Function, FunctionId, Handler, LocalId, LocalInfo, Param, ParamKind, Program, Stmt,
@@ -179,6 +179,67 @@ fn declare_data_symbol<M: Module>(module: &mut M, name: &str) -> Result<DataId, 
     module
         .declare_data(name, Linkage::Import, false, false)
         .map_err(|e| module_error(&format!("cannot declare runtime data symbol {name}"), e))
+}
+
+/// Module-local read-only byte constants materialised once per distinct
+/// string/byte payload.
+///
+/// Generated code previously stored every name, module key and literal into
+/// per-execution stack slots. Static data has the same read-only contract,
+/// keeps pointers stable for runtime inline caches, and costs no stores at
+/// run time. Empty payloads still define one zero byte so callers always pass
+/// a non-null pointer with length zero.
+struct StaticData {
+    entries: HashMap<Vec<u8>, (DataId, usize)>,
+}
+
+impl StaticData {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    fn intern<M: Module>(
+        &mut self,
+        module: &mut M,
+        bytes: &[u8],
+    ) -> Result<(DataId, usize), CodegenError> {
+        if let Some(&(id, len)) = self.entries.get(bytes) {
+            return Ok((id, len));
+        }
+        let len = bytes.len();
+        let name = format!("__hydro_bytes_{}", self.entries.len());
+        let id = module
+            .declare_data(&name, Linkage::Local, false, false)
+            .map_err(|e| module_error(&format!("cannot declare byte constant {name}"), e))?;
+        let mut data = DataDescription::new();
+        if bytes.is_empty() {
+            data.define(vec![0u8].into_boxed_slice());
+        } else {
+            data.define(bytes.to_vec().into_boxed_slice());
+        }
+        module
+            .define_data(id, &data)
+            .map_err(|e| module_error(&format!("cannot define byte constant {name}"), e))?;
+        self.entries.insert(bytes.to_vec(), (id, len));
+        Ok((id, len))
+    }
+}
+
+/// Materialise a read-only byte constant in a function context.
+fn static_bytes_extern<M: Module>(
+    module: &mut M,
+    consts: &mut StaticData,
+    builder: &mut FunctionBuilder,
+    ptr_ty: ir::Type,
+    bytes: &[u8],
+) -> Result<(Value, Value), CodegenError> {
+    let (id, len) = consts.intern(module, bytes)?;
+    let gv = module.declare_data_in_func(id, &mut *builder.func);
+    let ptr = builder.ins().symbol_value(ptr_ty, gv);
+    let len = builder.ins().iconst(ptr_ty, len as i64);
+    Ok((ptr, len))
 }
 
 /// Declared runtime entry points used by the generated code.
@@ -1039,6 +1100,7 @@ pub(crate) fn lower_program_with_cold<M: Module>(
     }
 
     let runtime = Runtime::declare(module, options.collect_profile)?;
+    let mut consts = StaticData::new();
     let ptr_ty = module.target_config().pointer_type();
 
     let mut symbols: HashMap<FunctionId, FuncId> = HashMap::new();
@@ -1095,6 +1157,7 @@ pub(crate) fn lower_program_with_cold<M: Module>(
     for (index, function) in program.functions.iter().enumerate() {
         define_wrapper(
             module,
+            &mut consts,
             index as FunctionId,
             function,
             &runtime,
@@ -1134,13 +1197,22 @@ pub(crate) fn lower_program_with_cold<M: Module>(
             &wrappers,
             &full_wrappers,
             &runtime,
+            &mut consts,
             cold_isa
                 .as_ref()
                 .filter(|_| cold_functions.contains(&function.name)),
         )?;
     }
 
-    build_hydro_main(module, program, hydro_main, &symbols, &wrappers, &runtime)?;
+    build_hydro_main(
+        module,
+        program,
+        hydro_main,
+        &symbols,
+        &wrappers,
+        &runtime,
+        &mut consts,
+    )?;
     build_c_main(module, c_main, hydro_main)?;
 
     Ok(hydro_main)
@@ -1264,6 +1336,7 @@ fn lower_function<M: Module>(
     wrappers: &HashMap<FunctionId, FuncId>,
     full_wrappers: &HashMap<FunctionId, FuncId>,
     runtime: &Runtime,
+    consts: &mut StaticData,
     cold_isa: Option<&OwnedTargetIsa>,
 ) -> Result<(), CodegenError> {
     let func_id = *symbols.get(&index).ok_or_else(|| {
@@ -1299,6 +1372,7 @@ fn lower_function<M: Module>(
             wrappers,
             full_wrappers,
             runtime,
+            consts,
             builder,
             ptr_ty,
             reserved,
@@ -1329,6 +1403,7 @@ fn lower_function<M: Module>(
             wrappers,
             full_wrappers,
             runtime,
+            consts,
             builder,
             ptr_ty,
             exact,
@@ -1505,6 +1580,7 @@ fn push_wrapper_arg(
 /// the `**kwargs` dict before the call.
 fn define_wrapper<M: Module>(
     module: &mut M,
+    consts: &mut StaticData,
     index: FunctionId,
     function: &Function,
     runtime: &Runtime,
@@ -1562,6 +1638,7 @@ fn define_wrapper<M: Module>(
                 .ok_or_else(|| CodegenError::new("wrapper missing GC root frame"))?;
             bind_dynamic_arguments(
                 module,
+                consts,
                 &mut builder,
                 ptr_ty,
                 function,
@@ -1741,6 +1818,7 @@ fn as_pointer_width(builder: &mut FunctionBuilder, ptr_ty: ir::Type, value: Valu
 /// Materialise an IR [`Const`] in a wrapper body.
 fn wrapper_const<M: Module>(
     module: &mut M,
+    consts: &mut StaticData,
     builder: &mut FunctionBuilder,
     ptr_ty: ir::Type,
     runtime: &Runtime,
@@ -1764,39 +1842,28 @@ fn wrapper_const<M: Module>(
             call_val_extern(module, builder, runtime.complex_new, &[real, imag])
         }
         Const::Str(text) => {
-            let (slot, len) = make_bytes_slot(builder, text.as_bytes())?;
-            let ptr = builder.ins().stack_addr(ptr_ty, slot, 0);
-            let len_value = builder.ins().iconst(types::I64, len as i64);
-            let len = as_pointer_width(builder, ptr_ty, len_value);
+            let (ptr, len) = static_bytes_extern(module, consts, builder, ptr_ty, text.as_bytes())?;
             call_val_extern(module, builder, runtime.const_str, &[ptr, len])
         }
         // A literal default is a valid decimal string, so the runtime parse
         // cannot raise here; it returns a tagged int or a heap `BigInt`
         // depending on the value's magnitude.
         Const::BigInt(text) => {
-            let (slot, len) = make_bytes_slot(builder, text.as_bytes())?;
-            let ptr = builder.ins().stack_addr(ptr_ty, slot, 0);
-            let len_value = builder.ins().iconst(types::I64, len as i64);
-            let len = as_pointer_width(builder, ptr_ty, len_value);
+            let (ptr, len) = static_bytes_extern(module, consts, builder, ptr_ty, text.as_bytes())?;
             call_val_extern(module, builder, runtime.bigint_from_str, &[ptr, len])
         }
         Const::Bytes(bytes) => {
-            let (slot, len) = make_bytes_slot(builder, bytes)?;
-            let ptr = builder.ins().stack_addr(ptr_ty, slot, 0);
-            let len_value = builder.ins().iconst(types::I64, len as i64);
-            let len = as_pointer_width(builder, ptr_ty, len_value);
+            let (ptr, len) = static_bytes_extern(module, consts, builder, ptr_ty, bytes)?;
             call_val_extern(module, builder, runtime.bytes_new, &[ptr, len])
         }
         Const::Global {
             module: module_name,
             name: global_name,
         } => {
-            let (module_slot, module_len) = make_bytes_slot(builder, module_name.as_bytes())?;
-            let (name_slot, name_len) = make_bytes_slot(builder, global_name.as_bytes())?;
-            let module_ptr = builder.ins().stack_addr(ptr_ty, module_slot, 0);
-            let module_len = builder.ins().iconst(ptr_ty, module_len as i64);
-            let name_ptr = builder.ins().stack_addr(ptr_ty, name_slot, 0);
-            let name_len = builder.ins().iconst(ptr_ty, name_len as i64);
+            let (module_ptr, module_len) =
+                static_bytes_extern(module, consts, builder, ptr_ty, module_name.as_bytes())?;
+            let (name_ptr, name_len) =
+                static_bytes_extern(module, consts, builder, ptr_ty, global_name.as_bytes())?;
             call_val_extern(
                 module,
                 builder,
@@ -1821,7 +1888,7 @@ fn wrapper_const<M: Module>(
             let len_ptr = as_pointer_width(builder, ptr_ty, len);
             let scope = call_val_extern(module, builder, runtime.gc_scope_push, &[ptr, len_ptr]);
             for (index, item) in items.iter().enumerate() {
-                let value = wrapper_const(module, builder, ptr_ty, runtime, item)?;
+                let value = wrapper_const(module, consts, builder, ptr_ty, runtime, item)?;
                 builder.ins().stack_store(value, slot, (index * 8) as i32);
             }
             let value = call_val_extern(module, builder, runtime.tuple_new, &[len_ptr, ptr]);
@@ -1847,6 +1914,7 @@ fn wrapper_const<M: Module>(
 #[allow(clippy::too_many_arguments)]
 fn bind_dynamic_arguments<M: Module>(
     module: &mut M,
+    consts: &mut StaticData,
     builder: &mut FunctionBuilder,
     ptr_ty: ir::Type,
     function: &Function,
@@ -1906,7 +1974,7 @@ fn bind_dynamic_arguments<M: Module>(
             .load(types::I64, MemFlags::new(), argv, offset);
         let value = match &function.params[capture_count + position].default {
             Some(default) => {
-                let fallback = wrapper_const(module, builder, ptr_ty, runtime, default)?;
+                let fallback = wrapper_const(module, consts, builder, ptr_ty, runtime, default)?;
                 let present =
                     builder
                         .ins()
@@ -1939,7 +2007,7 @@ fn bind_dynamic_arguments<M: Module>(
 
     for param in function.kwonly_params() {
         let value = match &param.default {
-            Some(default) => wrapper_const(module, builder, ptr_ty, runtime, default)?,
+            Some(default) => wrapper_const(module, consts, builder, ptr_ty, runtime, default)?,
             None => builder.ins().iconst(types::I64, NONE_TAG),
         };
         push_wrapper_arg(builder, roots, args, value)?;
@@ -2851,6 +2919,8 @@ struct Lower<'a, 'b, M: Module> {
     wrappers: &'a HashMap<FunctionId, FuncId>,
     full_wrappers: &'a HashMap<FunctionId, FuncId>,
     runtime: &'a Runtime,
+    /// Program-wide read-only byte constants (names, module keys, literals).
+    static_data: &'a mut StaticData,
     builder: FunctionBuilder<'b>,
     ptr_ty: ir::Type,
     epilogue: Option<Block>,
@@ -2955,6 +3025,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         wrappers: &'a HashMap<FunctionId, FuncId>,
         full_wrappers: &'a HashMap<FunctionId, FuncId>,
         runtime: &'a Runtime,
+        static_data: &'a mut StaticData,
         mut builder: FunctionBuilder<'b>,
         ptr_ty: ir::Type,
         layout: (usize, usize, usize),
@@ -3001,6 +3072,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             wrappers,
             full_wrappers,
             runtime,
+            static_data,
             builder,
             ptr_ty,
             epilogue: None,
@@ -3065,7 +3137,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .ins()
             .stack_addr(self.ptr_ty, self.root_slot, 0);
         let (sp, stack_high) = self.native_frame_extent();
-        let token = self.call_rt(
+        let token = self.call_rt_nosync(
             self.runtime.gc_frame_push_sp,
             &[base, capacity, sp, stack_high],
         )?;
@@ -3084,12 +3156,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         }
         let none = self.none();
         for index in 0..self.locals.len() {
-            self.define_var(Variable::from_u32(index as u32), none)?;
+            self.define_var_zeroed(Variable::from_u32(index as u32), none)?;
         }
         // The prologue initialisation above does not count as a Python
         // binding; parameters (defined next) and body assignments do.
         self.assigned_locals.clear();
-        self.define_var(self.ret_var, none)?;
+        self.define_var_zeroed(self.ret_var, none)?;
         let zero = self.builder.ins().iconst(types::I64, 0);
         self.builder.def_var(self.safepoint_counter, zero);
         self.builder.def_var(self.line_cache, zero);
@@ -3128,6 +3200,13 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         }
 
         self.emit_frame_enter()?;
+        // `frame_enter` enforces the recursion limit and reports a pending
+        // RecursionError; skip binding and the body on failure. The epilogue
+        // still runs `frame_leave` to pop the pushed activation and returns
+        // with the pending exception for the caller's check. `current_line` is
+        // still zero here, so this check adds no line publication.
+        self.emit_exc_check()?;
+        self.emit_frame_bind()?;
         // Every function (including the module body) polls once on entry so a
         // thread that just started running can park before touching the heap.
         self.emit_safepoint();
@@ -3308,6 +3387,19 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         Ok(())
     }
 
+    /// Defines a tagged variable whose shadow slot is already initialised to
+    /// `None` by the runtime frame zero-fill. Used only by the prologue for
+    /// fresh locals and the return slot, where writing `None` again is
+    /// redundant; later definitions still mirror through [`Self::define_var`].
+    fn define_var_zeroed(&mut self, var: Variable, value: Value) -> Result<(), CodegenError> {
+        let index = var.as_u32() as usize;
+        if index < self.locals.len() {
+            self.assigned_locals.insert(index as LocalId);
+        }
+        self.builder.def_var(var, value);
+        Ok(())
+    }
+
     /// Publishes every deferred fast-loop local and pending scratch operand
     /// into the precise shadow frame before a call that may collect.
     fn fast_flush_roots(&mut self) -> Result<(), CodegenError> {
@@ -3434,6 +3526,39 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.scratch_base + self.scratch_next
     }
 
+    /// Pointer to `count` contiguous tagged values parked in the precise root
+    /// frame starting at absolute slot `base`. The runtime scans the whole
+    /// frame, so the region needs no `gc_scope_push`/`gc_scope_pop`. A valid
+    /// non-null pointer is still returned for empty buffers (the ABI treats
+    /// argv/kw_argv as pointers even when the count is zero).
+    fn scratch_array_ptr(&mut self, base: usize, count: usize) -> Result<Value, CodegenError> {
+        if count == 0 {
+            return Ok(self
+                .builder
+                .ins()
+                .stack_addr(self.ptr_ty, self.root_slot, 0));
+        }
+        let end = base.checked_add(count).ok_or_else(|| {
+            CodegenError::new(format!("function {}: scratch range overflow", self.name))
+        })?;
+        if base < self.scratch_base || end > self.root_capacity {
+            return Err(CodegenError::new(format!(
+                "internal error: scratch range {base}..{end} out of bounds in function {}",
+                self.name
+            )));
+        }
+        let offset = i32::try_from(base * 8).map_err(|_| {
+            CodegenError::new(format!(
+                "function {}: scratch range offset out of range",
+                self.name
+            ))
+        })?;
+        Ok(self
+            .builder
+            .ins()
+            .stack_addr(self.ptr_ty, self.root_slot, offset))
+    }
+
     /// Reserve `count` contiguous scratch roots and return the first absolute
     /// shadow index. Returns an error when the statically reserved capacity is
     /// exhausted instead of writing past the frame.
@@ -3501,7 +3626,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// and needs no dynamic unwinding.
     fn open_scope(&mut self, base: Value, count: usize) -> Result<Value, CodegenError> {
         let count_value = self.builder.ins().iconst(self.ptr_ty, count as i64);
-        self.call_rt(self.runtime.gc_scope_push, &[base, count_value])
+        // Registering a root range is pure GC bookkeeping: it neither raises
+        // nor observes the line table.
+        self.call_rt_nosync(self.runtime.gc_scope_push, &[base, count_value])
     }
 
     /// Unregister a scope created by [`Self::open_scope`].
@@ -3550,15 +3677,33 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     }
 
     fn call_rt(&mut self, id: FuncId, args: &[Value]) -> Result<Value, CodegenError> {
+        self.call_runtime(id, args, true)
+    }
+
+    /// Runtime call for pure non-raising GC/frame support helpers that must
+    /// not publish or observe the current source line.
+    fn call_rt_nosync(&mut self, id: FuncId, args: &[Value]) -> Result<Value, CodegenError> {
+        self.call_runtime(id, args, false)
+    }
+
+    fn call_runtime(
+        &mut self,
+        id: FuncId,
+        args: &[Value],
+        sync_line: bool,
+    ) -> Result<Value, CodegenError> {
         let fast = self.fast_loop.is_some() && !self.fast_in_call;
         if fast {
             self.fast_in_call = true;
             self.fast_flush_roots()?;
         }
-        // Publish the current statement line before any runtime helper that
-        // may raise or expose `f_lineno`. Fast paths emit no calls at all, so
-        // this cost is confined to real runtime entry points and slow paths.
-        self.sync_line()?;
+        if sync_line {
+            // Publish the current statement line before any runtime helper that
+            // may raise or expose `f_lineno`. Fast paths emit no calls at all,
+            // so this cost is confined to real runtime entry points and slow
+            // paths.
+            self.sync_line()?;
+        }
         let reference = self.func_ref(id);
         let inst = self.builder.ins().call(reference, args);
         let result = self
@@ -3604,6 +3749,16 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             gv
         };
         self.builder.ins().symbol_value(self.ptr_ty, gv)
+    }
+
+    /// Materialises a read-only byte constant and returns `(pointer, length)`
+    /// in pointer-width values. The blob lives in module data for the whole
+    /// program, so every execution sees the same address and pays no stores.
+    fn static_bytes(&mut self, bytes: &[u8]) -> Result<(Value, Value), CodegenError> {
+        let (id, len) = self.static_data.intern(&mut *self.module, bytes)?;
+        let ptr = self.data_addr(id);
+        let len = self.builder.ins().iconst(self.ptr_ty, len as i64);
+        Ok((ptr, len))
     }
 
     /// Condition: `value` carries the heap tag (`0b010`).
@@ -4594,11 +4749,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     }
 
     fn emit_frame_enter(&mut self) -> Result<(), CodegenError> {
-        let (slot, len) = make_bytes_slot(&mut self.builder, self.name.as_bytes())?;
-        let ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
-        let len_value = self.builder.ins().iconst(self.ptr_ty, len as i64);
+        let name = self.name;
+        let (ptr, len_value) = self.static_bytes(name.as_bytes())?;
+        // `frame_enter` pushes the activation and enforces the recursion
+        // limit; it is pure frame bookkeeping with no line semantics. The
+        // caller checks the pending exception before binding/body.
         self.call_void(self.runtime.frame_enter, &[ptr, len_value]);
-        self.emit_frame_bind()?;
         Ok(())
     }
 
@@ -4607,9 +4763,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     ///
     /// The slot base is the same shadow frame registered by
     /// `hydro_gc_frame_push_sp`; the names blob is a NUL-separated UTF-8 list in
-    /// local-slot order. Both live in stack slots for the activation's
-    /// lifetime and are only decoded if frame introspection materialises the
-    /// record.
+    /// local-slot order, stored as immutable module data so every activation
+    /// shares the same stable bytes. Both are only decoded if frame
+    /// introspection materialises the record.
     fn emit_frame_bind(&mut self) -> Result<(), CodegenError> {
         let mut names = Vec::new();
         for (index, local) in self.locals.iter().enumerate() {
@@ -4618,13 +4774,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             }
             names.extend_from_slice(local.name.as_bytes());
         }
-        let (names_slot, names_len) = make_bytes_slot(&mut self.builder, &names)?;
-        let names_ptr = self.builder.ins().stack_addr(self.ptr_ty, names_slot, 0);
-        let names_len = self.builder.ins().iconst(self.ptr_ty, names_len as i64);
+        let (names_ptr, names_len) = self.static_bytes(&names)?;
         let module_name = self.module_name;
-        let (module_slot, module_len) = make_bytes_slot(&mut self.builder, module_name.as_bytes())?;
-        let module_ptr = self.builder.ins().stack_addr(self.ptr_ty, module_slot, 0);
-        let module_len = self.builder.ins().iconst(self.ptr_ty, module_len as i64);
+        let (module_ptr, module_len) = self.static_bytes(module_name.as_bytes())?;
         let base = self
             .builder
             .ins()
@@ -4672,17 +4824,15 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
 
     /// Bump this function's process-global profile counter.
     ///
-    /// The name is materialised in a stack slot exactly like the traceback
-    /// frame name, so the hook adds no heap allocation. Under default options
-    /// no hook is declared and this is a no-op.
+    /// The name is shared read-only module data, so the hook adds no heap
+    /// allocation or per-entry stores. Under default options no hook is
+    /// declared and this is a no-op.
     fn emit_profile_hit(&mut self) -> Result<(), CodegenError> {
         let Some(id) = self.runtime.profile_hit else {
             return Ok(());
         };
         let name = self.name;
-        let (slot, len) = make_bytes_slot(&mut self.builder, name.as_bytes())?;
-        let ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
-        let len_value = self.builder.ins().iconst(self.ptr_ty, len as i64);
+        let (ptr, len_value) = self.static_bytes(name.as_bytes())?;
         self.call_void(id, &[ptr, len_value]);
         Ok(())
     }
@@ -4693,9 +4843,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         if let Some(value) = self.str_consts.get(text).copied() {
             return Ok(value);
         }
-        let (slot, len) = make_bytes_slot(&mut self.builder, text.as_bytes())?;
-        let ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
-        let len_value = self.builder.ins().iconst(self.ptr_ty, len as i64);
+        let (ptr, len_value) = self.static_bytes(text.as_bytes())?;
         let id = self.runtime.const_str;
         let value = self.call_rt(id, &[ptr, len_value])?;
         self.str_consts.insert(text.to_string(), value);
@@ -4707,9 +4855,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// value fits and a heap `BigInt` otherwise; a malformed literal raises
     /// `ValueError`, so the result is exception-checked.
     fn bigint_const(&mut self, text: &str) -> Result<Value, CodegenError> {
-        let (slot, len) = make_bytes_slot(&mut self.builder, text.as_bytes())?;
-        let ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
-        let len_value = self.builder.ins().iconst(self.ptr_ty, len as i64);
+        let (ptr, len_value) = self.static_bytes(text.as_bytes())?;
         let id = self.runtime.bigint_from_str;
         let result = self.call_rt(id, &[ptr, len_value])?;
         self.emit_exc_check()?;
@@ -4717,9 +4863,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     }
 
     fn bytes_const(&mut self, bytes: &[u8]) -> Result<Value, CodegenError> {
-        let (slot, len) = make_bytes_slot(&mut self.builder, bytes)?;
-        let ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
-        let len_value = self.builder.ins().iconst(self.ptr_ty, len as i64);
+        let (ptr, len_value) = self.static_bytes(bytes)?;
         let id = self.runtime.bytes_new;
         self.call_rt(id, &[ptr, len_value])
     }
@@ -5081,9 +5225,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 let wrapper_address = self.builder.ins().func_addr(self.ptr_ty, reference);
                 let wrapper_address = self.pointer_to_i64(wrapper_address);
                 let arity = self.builder.ins().iconst(self.ptr_ty, user_arity as i64);
-                let (name_slot, name_len) = make_bytes_slot(&mut self.builder, name.as_bytes())?;
-                let name_ptr = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
-                let name_len = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
+                let (name_ptr, name_len) = self.static_bytes(name.as_bytes())?;
                 let capture_count = self
                     .builder
                     .ins()
@@ -5154,10 +5296,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 let funcs_slot = self.stack_array_slot(methods.len(), "class method functions")?;
                 let kinds_slot = self.stack_array_slot(methods.len(), "class method kinds")?;
                 for (index, method) in methods.iter().enumerate() {
-                    let (name_slot, name_len) =
-                        make_bytes_slot(&mut self.builder, method.name.as_bytes())?;
-                    let name_ptr = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
-                    let name_len = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
+                    let (name_ptr, name_len) = self.static_bytes(method.name.as_bytes())?;
                     let id = self.runtime.str_new;
                     let method_name = self.call_rt(id, &[name_ptr, name_len])?;
                     self.emit_exc_check()?;
@@ -5197,10 +5336,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 let attr_values_slot =
                     self.stack_array_slot(attributes.len(), "class attribute values")?;
                 for (index, attribute) in attributes.iter().enumerate() {
-                    let (name_slot, name_len) =
-                        make_bytes_slot(&mut self.builder, attribute.name.as_bytes())?;
-                    let name_ptr = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
-                    let name_len = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
+                    let (name_ptr, name_len) = self.static_bytes(attribute.name.as_bytes())?;
                     let id = self.runtime.str_new;
                     let attr_name = self.call_rt(id, &[name_ptr, name_len])?;
                     self.emit_exc_check()?;
@@ -5216,9 +5352,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         .stack_store(value, attr_values_slot, (index * 8) as i32);
                 }
 
-                let (class_slot, class_len) = make_bytes_slot(&mut self.builder, name.as_bytes())?;
-                let class_ptr = self.builder.ins().stack_addr(self.ptr_ty, class_slot, 0);
-                let class_len = self.builder.ins().iconst(self.ptr_ty, class_len as i64);
+                let (class_ptr, class_len) = self.static_bytes(name.as_bytes())?;
                 let count = self.builder.ins().iconst(self.ptr_ty, methods.len() as i64);
                 let names_ptr = self.builder.ins().stack_addr(self.ptr_ty, names_slot, 0);
                 let funcs_ptr = self.builder.ins().stack_addr(self.ptr_ty, funcs_slot, 0);
@@ -5317,9 +5451,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 let object_holder = self.temp_var()?;
                 self.define_var(object_holder, object)?;
 
-                let (name_slot, name_len) = make_bytes_slot(&mut self.builder, name.as_bytes())?;
-                let name_ptr = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
-                let name_len = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
+                let (name_ptr, name_len) = self.static_bytes(name.as_bytes())?;
                 let object = self.builder.use_var(object_holder);
                 let value = self.builder.use_var(value_holder);
                 let id = self.runtime.setattr;
@@ -5457,10 +5589,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                             let object = self.lower_expr(object)?;
                             let object_holder = self.temp_var()?;
                             self.define_var(object_holder, object)?;
-                            let (name_slot, name_len) =
-                                make_bytes_slot(&mut self.builder, name.as_bytes())?;
-                            let name_ptr = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
-                            let name_len = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
+                            let (name_ptr, name_len) = self.static_bytes(name.as_bytes())?;
                             let object = self.builder.use_var(object_holder);
                             let id = self.runtime.delete_attr;
                             let _ = self.call_rt(id, &[object, name_ptr, name_len])?;
@@ -7408,9 +7537,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 let object_holder = self.temp_var()?;
                 self.define_var(object_holder, object)?;
 
-                let (name_slot, name_len) = make_bytes_slot(&mut self.builder, name.as_bytes())?;
-                let name_ptr = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
-                let name_len = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
+                let (name_ptr, name_len) = self.static_bytes(name.as_bytes())?;
                 let object = self.builder.use_var(object_holder);
                 let value = self.builder.use_var(value_holder);
                 let _ = self.call_rt(self.runtime.setattr, &[object, name_ptr, name_len, value])?;
@@ -8373,16 +8500,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         }
                         None => self.none(),
                     };
-                    let (expression_slot, expression_len) =
-                        make_bytes_slot(&mut self.builder, interpolation.expression.as_bytes())?;
-                    let expression_ptr =
-                        self.builder
-                            .ins()
-                            .stack_addr(self.ptr_ty, expression_slot, 0);
-                    let expression_len = self
-                        .builder
-                        .ins()
-                        .iconst(self.ptr_ty, expression_len as i64);
+                    let (expression_ptr, expression_len) =
+                        self.static_bytes(interpolation.expression.as_bytes())?;
                     let conversion = self
                         .builder
                         .ins()
@@ -9249,18 +9368,18 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.emit_exc_check()?;
             return Ok(result);
         }
-        // Evaluate every operand left to right, rooting each one in the
-        // scratch region so a later argument's allocation cannot collect an
-        // earlier one. The buffers are only populated afterwards; they are
-        // registered as scopes for the single runtime call.
+        // Evaluate every operand left to right, rooting each one directly in
+        // the contiguous scratch region of the precise root frame so a later
+        // argument's allocation cannot collect an earlier one. The runtime
+        // reads argv/kw_argv straight from those roots, so no stack copy or
+        // dynamic GC scope is needed.
         let mark = self.scratch_mark();
         let receiver = self.lower_expr(object)?;
         self.scratch_push(receiver)?;
-        let mut arg_values = Vec::with_capacity(args.len());
+        let arg_base = mark + 1;
         for arg in args {
             let value = self.lower_expr(arg)?;
             self.scratch_push(value)?;
-            arg_values.push(value);
         }
         // The starred operand is evaluated after the positional arguments and
         // before the keywords, matching its position in the call.
@@ -9272,7 +9391,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             }
             None => None,
         };
-        let mut kw_values = Vec::with_capacity(keywords.len());
+        let kw_base = arg_base + args.len() + usize::from(star_value.is_some());
         for (keyword, value) in keywords {
             // Names are tagged strings, like every other ABI value, and are
             // materialised before the value to preserve left-to-right order.
@@ -9280,7 +9399,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.scratch_push(keyword)?;
             let value = self.lower_expr(value)?;
             self.scratch_push(value)?;
-            kw_values.push((keyword, value));
         }
         // `**mapping` is evaluated last.
         let double_star_value = match double_star {
@@ -9292,42 +9410,19 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             None => None,
         };
 
-        let receiver_slot = self.stack_array_slot(1, "method receiver")?;
-        self.builder.ins().stack_store(receiver, receiver_slot, 0);
-        let argv_slot = self.stack_array_slot(args.len(), "method arguments")?;
-        for (index, value) in arg_values.iter().enumerate() {
-            self.builder
-                .ins()
-                .stack_store(*value, argv_slot, (index * 8) as i32);
-        }
         let pairs = keywords
             .len()
             .checked_mul(2)
             .ok_or_else(|| CodegenError::new("method call: too many keyword arguments"))?;
-        let kw_slot = self.stack_array_slot(pairs, "method keyword arguments")?;
-        for (index, (keyword, value)) in kw_values.iter().enumerate() {
-            self.builder
-                .ins()
-                .stack_store(*keyword, kw_slot, (index * 16) as i32);
-            self.builder
-                .ins()
-                .stack_store(*value, kw_slot, (index * 16 + 8) as i32);
-        }
-
-        // Empty names still get a valid, non-null pointer to a one-byte slot.
-        let (name_slot, name_len) = make_bytes_slot(&mut self.builder, method.as_bytes())?;
-        let name = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
-        let name_len = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
+        let (name, name_len) = self.static_bytes(method.as_bytes())?;
         let argc = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
-        let receiver_ptr = self.builder.ins().stack_addr(self.ptr_ty, receiver_slot, 0);
-        let argv = self.builder.ins().stack_addr(self.ptr_ty, argv_slot, 0);
+        let argv = self.scratch_array_ptr(arg_base, args.len())?;
         let kwargc = self
             .builder
             .ins()
             .iconst(self.ptr_ty, keywords.len() as i64);
-        let kw_argv = self.builder.ins().stack_addr(self.ptr_ty, kw_slot, 0);
+        let kw_argv = self.scratch_array_ptr(kw_base, pairs)?;
 
-        let receiver_scope = self.open_scope(receiver_ptr, 1)?;
         let result = if star_value.is_some() || double_star_value.is_some() {
             // Runtime flattener: `*star` is appended to the positional
             // arguments, `**mapping` is merged into the keyword buffer and a
@@ -9340,18 +9435,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 Some(value) => value,
                 None => self.none(),
             };
-            let star_slot = self.stack_array_slot(1, "method starred argument")?;
-            self.builder.ins().stack_store(star_operand, star_slot, 0);
-            let map_slot = self.stack_array_slot(1, "method double-star argument")?;
-            self.builder.ins().stack_store(map_operand, map_slot, 0);
-            let star_ptr = self.builder.ins().stack_addr(self.ptr_ty, star_slot, 0);
-            let map_ptr = self.builder.ins().stack_addr(self.ptr_ty, map_slot, 0);
-            let argv_scope = self.open_scope(argv, args.len())?;
-            let kw_scope = self.open_scope(kw_argv, pairs)?;
-            let star_scope = self.open_scope(star_ptr, 1)?;
-            let map_scope = self.open_scope(map_ptr, 1)?;
             let id = self.runtime.method_star_kw;
-            let result: Result<Value, CodegenError> = self.call_rt(
+            self.call_rt(
                 id,
                 &[
                     receiver,
@@ -9364,38 +9449,14 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     kw_argv,
                     map_operand,
                 ],
-            );
-            self.close_scope(map_scope);
-            self.close_scope(star_scope);
-            self.close_scope(kw_scope);
-            self.close_scope(argv_scope);
-            self.clear_stack_array(star_slot, 1)?;
-            self.clear_stack_array(map_slot, 1)?;
-            self.clear_stack_array(kw_slot, pairs)?;
-            self.clear_stack_array(argv_slot, args.len())?;
-            result
+            )
         } else if keywords.is_empty() {
-            let argv_scope = self.open_scope(argv, args.len())?;
             let id = self.runtime.method;
-            let result: Result<Value, CodegenError> =
-                self.call_rt(id, &[receiver, name, name_len, argc, argv]);
-            self.close_scope(argv_scope);
-            self.clear_stack_array(argv_slot, args.len())?;
-            result
+            self.call_rt(id, &[receiver, name, name_len, argc, argv])
         } else {
-            let argv_scope = self.open_scope(argv, args.len())?;
-            let kw_scope = self.open_scope(kw_argv, pairs)?;
             let id = self.runtime.method_kw;
-            let result: Result<Value, CodegenError> =
-                self.call_rt(id, &[receiver, name, name_len, argc, argv, kwargc, kw_argv]);
-            self.close_scope(kw_scope);
-            self.close_scope(argv_scope);
-            self.clear_stack_array(kw_slot, pairs)?;
-            self.clear_stack_array(argv_slot, args.len())?;
-            result
+            self.call_rt(id, &[receiver, name, name_len, argc, argv, kwargc, kw_argv])
         };
-        self.close_scope(receiver_scope);
-        self.clear_stack_array(receiver_slot, 1)?;
         self.scratch_release(mark)?;
         let result = result?;
         self.emit_exc_check()?;
@@ -9420,11 +9481,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let mark = self.scratch_mark();
         let callee_value = self.lower_expr(callee)?;
         self.scratch_push(callee_value)?;
-        let mut arg_values = Vec::with_capacity(args.len());
+        let arg_base = mark + 1;
         for arg in args {
             let value = self.lower_expr(arg)?;
             self.scratch_push(value)?;
-            arg_values.push(value);
         }
         let star_value = match star {
             Some(star) => {
@@ -9434,13 +9494,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             }
             None => None,
         };
-        let mut kw_values = Vec::with_capacity(keywords.len());
+        let kw_base = arg_base + args.len() + usize::from(star_value.is_some());
         for (keyword, value) in keywords {
             let keyword = self.str_const(keyword)?;
             self.scratch_push(keyword)?;
             let value = self.lower_expr(value)?;
             self.scratch_push(value)?;
-            kw_values.push((keyword, value));
         }
         let map_value = match double_star {
             Some(mapping) => {
@@ -9459,44 +9518,17 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             None => self.none(),
         };
 
-        let argv_slot = self.stack_array_slot(args.len(), "call arguments")?;
-        for (index, value) in arg_values.iter().enumerate() {
-            self.builder
-                .ins()
-                .stack_store(*value, argv_slot, (index * 8) as i32);
-        }
         let pairs = keywords
             .len()
             .checked_mul(2)
             .ok_or_else(|| CodegenError::new("call: too many keyword arguments"))?;
-        let kw_slot = self.stack_array_slot(pairs, "call keyword arguments")?;
-        for (index, (keyword, value)) in kw_values.iter().enumerate() {
-            self.builder
-                .ins()
-                .stack_store(*keyword, kw_slot, (index * 16) as i32);
-            self.builder
-                .ins()
-                .stack_store(*value, kw_slot, (index * 16 + 8) as i32);
-        }
-        let star_slot = self.stack_array_slot(1, "call starred argument")?;
-        self.builder.ins().stack_store(star_operand, star_slot, 0);
-        let map_slot = self.stack_array_slot(1, "call double-star argument")?;
-        self.builder.ins().stack_store(map_operand, map_slot, 0);
-
         let argc = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
         let kwargc = self
             .builder
             .ins()
             .iconst(self.ptr_ty, keywords.len() as i64);
-        let argv = self.builder.ins().stack_addr(self.ptr_ty, argv_slot, 0);
-        let kw_argv = self.builder.ins().stack_addr(self.ptr_ty, kw_slot, 0);
-        let star_ptr = self.builder.ins().stack_addr(self.ptr_ty, star_slot, 0);
-        let map_ptr = self.builder.ins().stack_addr(self.ptr_ty, map_slot, 0);
-
-        let argv_scope = self.open_scope(argv, args.len())?;
-        let kw_scope = self.open_scope(kw_argv, pairs)?;
-        let star_scope = self.open_scope(star_ptr, 1)?;
-        let map_scope = self.open_scope(map_ptr, 1)?;
+        let argv = self.scratch_array_ptr(arg_base, args.len())?;
+        let kw_argv = self.scratch_array_ptr(kw_base, pairs)?;
         let id = self.runtime.call_star_kw;
         let result = self.call_rt(
             id,
@@ -9510,14 +9542,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 map_operand,
             ],
         );
-        self.close_scope(map_scope);
-        self.close_scope(star_scope);
-        self.close_scope(kw_scope);
-        self.close_scope(argv_scope);
-        self.clear_stack_array(star_slot, 1)?;
-        self.clear_stack_array(map_slot, 1)?;
-        self.clear_stack_array(kw_slot, pairs)?;
-        self.clear_stack_array(argv_slot, args.len())?;
         self.scratch_release(mark)?;
         let result = result?;
         self.emit_exc_check()?;
@@ -9546,61 +9570,34 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 return Ok(value);
             }
         }
-        // Evaluate all operands up front, rooting each in the scratch region;
-        // the argument buffers are registered as scopes only for the call.
+        // Evaluate all operands up front, rooting each in the contiguous
+        // scratch region; the runtime reads the argument buffers straight from
+        // those permanent root slots.
         let mark = self.scratch_mark();
-        let mut arg_values = Vec::with_capacity(args.len());
         for arg in args {
             let value = self.lower_expr(arg)?;
             self.scratch_push(value)?;
-            arg_values.push(value);
         }
-        let mut kw_values = Vec::with_capacity(keywords.len());
+        let pairs = keywords
+            .len()
+            .checked_mul(2)
+            .ok_or_else(|| CodegenError::new("module call: too many keyword arguments"))?;
+        let kw_base = mark + args.len();
         for (name, value) in keywords {
             let name = self.str_const(name)?;
             self.scratch_push(name)?;
             let value = self.lower_expr(value)?;
             self.scratch_push(value)?;
-            kw_values.push((name, value));
-        }
-        let argv_slot = self.stack_array_slot(args.len(), "module call arguments")?;
-        for (index, value) in arg_values.iter().enumerate() {
-            self.builder
-                .ins()
-                .stack_store(*value, argv_slot, (index * 8) as i32);
-        }
-        let kw_slot = self.stack_array_slot(
-            keywords
-                .len()
-                .checked_mul(2)
-                .ok_or_else(|| CodegenError::new("module call: too many keyword arguments"))?,
-            "module call keyword arguments",
-        )?;
-        for (index, (name, value)) in kw_values.iter().enumerate() {
-            self.builder
-                .ins()
-                .stack_store(*name, kw_slot, (index * 16) as i32);
-            self.builder
-                .ins()
-                .stack_store(*value, kw_slot, (index * 16 + 8) as i32);
         }
 
-        // Empty names still get a valid, non-null pointer to a one-byte slot.
-        let (module_slot, module_len) = make_bytes_slot(&mut self.builder, module.as_bytes())?;
-        let module_ptr = self.builder.ins().stack_addr(self.ptr_ty, module_slot, 0);
-        let module_len = self.builder.ins().iconst(self.ptr_ty, module_len as i64);
-        let (function_slot, function_len) =
-            make_bytes_slot(&mut self.builder, function.as_bytes())?;
-        let function_ptr = self.builder.ins().stack_addr(self.ptr_ty, function_slot, 0);
-        let function_len = self.builder.ins().iconst(self.ptr_ty, function_len as i64);
+        let (module_ptr, module_len) = self.static_bytes(module.as_bytes())?;
+        let (function_ptr, function_len) = self.static_bytes(function.as_bytes())?;
         let argc = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
-        let argv = self.builder.ins().stack_addr(self.ptr_ty, argv_slot, 0);
-        let pairs = keywords.len() * 2;
-        let kw_argv = self.builder.ins().stack_addr(self.ptr_ty, kw_slot, 0);
-        let argv_scope = self.open_scope(argv, args.len())?;
+        let argv = self.scratch_array_ptr(mark, args.len())?;
+        let kw_argv = self.scratch_array_ptr(kw_base, pairs)?;
         let result = if keywords.is_empty() {
             let id = self.runtime.module_call;
-            let result = self.call_rt(
+            self.call_rt(
                 id,
                 &[
                     module_ptr,
@@ -9610,18 +9607,14 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     argc,
                     argv,
                 ],
-            );
-            self.close_scope(argv_scope);
-            self.clear_stack_array(argv_slot, args.len())?;
-            result
+            )
         } else {
             let kwargc = self
                 .builder
                 .ins()
                 .iconst(self.ptr_ty, keywords.len() as i64);
-            let kw_scope = self.open_scope(kw_argv, pairs)?;
             let id = self.runtime.module_call_kw;
-            let result = self.call_rt(
+            self.call_rt(
                 id,
                 &[
                     module_ptr,
@@ -9633,12 +9626,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     kwargc,
                     kw_argv,
                 ],
-            );
-            self.close_scope(kw_scope);
-            self.close_scope(argv_scope);
-            self.clear_stack_array(kw_slot, pairs)?;
-            self.clear_stack_array(argv_slot, args.len())?;
-            result
+            )
         };
         self.scratch_release(mark)?;
         let result = result?;
@@ -9764,12 +9752,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.terminated = true;
 
         self.switch_to(slow);
-        let (module_slot, module_len) = make_bytes_slot(&mut self.builder, b"math")?;
-        let module_ptr = self.builder.ins().stack_addr(self.ptr_ty, module_slot, 0);
-        let module_len = self.builder.ins().iconst(self.ptr_ty, module_len as i64);
-        let (function_slot, function_len) = make_bytes_slot(&mut self.builder, b"sqrt")?;
-        let function_ptr = self.builder.ins().stack_addr(self.ptr_ty, function_slot, 0);
-        let function_len = self.builder.ins().iconst(self.ptr_ty, function_len as i64);
+        let (module_ptr, module_len) = self.static_bytes(b"math")?;
+        let (function_ptr, function_len) = self.static_bytes(b"sqrt")?;
         let argc = self.builder.ins().iconst(self.ptr_ty, 1);
         let argv = self.builder.ins().stack_addr(self.ptr_ty, argv_slot, 0);
         let scope = self.open_scope(argv, 1)?;
@@ -9810,10 +9794,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// module name; names are materialized in a byte slot like every other
     /// module ABI call.
     fn lower_module_ref(&mut self, module: &str) -> Result<Value, CodegenError> {
-        // Empty names still get a valid, non-null pointer to a one-byte slot.
-        let (name_slot, name_len) = make_bytes_slot(&mut self.builder, module.as_bytes())?;
-        let name_ptr = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
-        let name_len = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
+        let (name_ptr, name_len) = self.static_bytes(module.as_bytes())?;
         let id = self.runtime.module_value;
         let result = self.call_rt(id, &[name_ptr, name_len])?;
         self.emit_exc_check()?;
@@ -9827,13 +9808,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         module: &str,
         path: &str,
     ) -> Result<Value, CodegenError> {
-        // Empty names still get a valid, non-null pointer to a one-byte slot.
-        let (name_slot, name_len) = make_bytes_slot(&mut self.builder, module.as_bytes())?;
-        let name_ptr = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
-        let name_len = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
-        let (path_slot, path_len) = make_bytes_slot(&mut self.builder, path.as_bytes())?;
-        let path_ptr = self.builder.ins().stack_addr(self.ptr_ty, path_slot, 0);
-        let path_len = self.builder.ins().iconst(self.ptr_ty, path_len as i64);
+        let (name_ptr, name_len) = self.static_bytes(module.as_bytes())?;
+        let (path_ptr, path_len) = self.static_bytes(path.as_bytes())?;
         let id = self.runtime.extension_module_value;
         let result = self.call_rt(id, &[name_ptr, name_len, path_ptr, path_len])?;
         self.emit_exc_check()?;
@@ -9912,23 +9888,14 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// Materializes one module/global name in a byte slot and returns the
     /// `(pointer, length)` pair expected by the module/global ABI calls.
     fn module_name_args(&mut self, name: &str) -> Result<(Value, Value), CodegenError> {
-        // Empty names still get a valid, non-null pointer to a one-byte slot.
-        let (slot, len) = make_bytes_slot(&mut self.builder, name.as_bytes())?;
-        let ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
-        let len = self.builder.ins().iconst(self.ptr_ty, len as i64);
-        Ok((ptr, len))
+        self.static_bytes(name.as_bytes())
     }
 
     /// Lower `module.name` to `hydro_module_get` (constant or native function
     /// value).
     fn lower_module_attr(&mut self, module: &str, name: &str) -> Result<Value, CodegenError> {
-        // Empty names still get a valid, non-null pointer to a one-byte slot.
-        let (module_slot, module_len) = make_bytes_slot(&mut self.builder, module.as_bytes())?;
-        let module_ptr = self.builder.ins().stack_addr(self.ptr_ty, module_slot, 0);
-        let module_len = self.builder.ins().iconst(self.ptr_ty, module_len as i64);
-        let (name_slot, name_len) = make_bytes_slot(&mut self.builder, name.as_bytes())?;
-        let name_ptr = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
-        let name_len = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
+        let (module_ptr, module_len) = self.static_bytes(module.as_bytes())?;
+        let (name_ptr, name_len) = self.static_bytes(name.as_bytes())?;
         let id = self.runtime.module_get;
         let result = self.call_rt(id, &[module_ptr, module_len, name_ptr, name_len])?;
         self.emit_exc_check()?;
@@ -9951,37 +9918,22 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         args: &'a [Expr],
     ) -> Result<Value, CodegenError> {
         let mark = self.scratch_mark();
-        let mut arg_values = Vec::with_capacity(args.len());
         for arg in args {
             let value = self.lower_expr(arg)?;
             self.scratch_push(value)?;
-            arg_values.push(value);
-        }
-        let argv_slot = self.stack_array_slot(args.len(), "extension call arguments")?;
-        for (index, value) in arg_values.iter().enumerate() {
-            self.builder
-                .ins()
-                .stack_store(*value, argv_slot, (index * 8) as i32);
         }
 
-        // Empty names still get a valid, non-null pointer to a one-byte slot.
-        let (path_slot, path_len) = make_bytes_slot(&mut self.builder, path.as_bytes())?;
-        let path_ptr = self.builder.ins().stack_addr(self.ptr_ty, path_slot, 0);
-        let path_len = self.builder.ins().iconst(self.ptr_ty, path_len as i64);
-        let (member_slot, member_len) = make_bytes_slot(&mut self.builder, member.as_bytes())?;
-        let member_ptr = self.builder.ins().stack_addr(self.ptr_ty, member_slot, 0);
-        let member_len = self.builder.ins().iconst(self.ptr_ty, member_len as i64);
+        let (path_ptr, path_len) = self.static_bytes(path.as_bytes())?;
+        let (member_ptr, member_len) = self.static_bytes(member.as_bytes())?;
         let argc = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
-        let argv = self.builder.ins().stack_addr(self.ptr_ty, argv_slot, 0);
-        let scope = self.open_scope(argv, args.len())?;
+        let argv = self.scratch_array_ptr(mark, args.len())?;
         let id = self.runtime.extension_call;
         let result = self.call_rt(
             id,
             &[path_ptr, path_len, member_ptr, member_len, argc, argv],
-        )?;
-        self.close_scope(scope);
-        self.clear_stack_array(argv_slot, args.len())?;
+        );
         self.scratch_release(mark)?;
+        let result = result?;
         self.emit_exc_check()?;
         Ok(result)
     }
@@ -9989,13 +9941,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// Lower `ext.name` for a compiled CPython extension module to
     /// `hydro_extension_get` (constant or callable value).
     fn lower_extension_attr(&mut self, path: &str, member: &str) -> Result<Value, CodegenError> {
-        // Empty names still get a valid, non-null pointer to a one-byte slot.
-        let (path_slot, path_len) = make_bytes_slot(&mut self.builder, path.as_bytes())?;
-        let path_ptr = self.builder.ins().stack_addr(self.ptr_ty, path_slot, 0);
-        let path_len = self.builder.ins().iconst(self.ptr_ty, path_len as i64);
-        let (member_slot, member_len) = make_bytes_slot(&mut self.builder, member.as_bytes())?;
-        let member_ptr = self.builder.ins().stack_addr(self.ptr_ty, member_slot, 0);
-        let member_len = self.builder.ins().iconst(self.ptr_ty, member_len as i64);
+        let (path_ptr, path_len) = self.static_bytes(path.as_bytes())?;
+        let (member_ptr, member_len) = self.static_bytes(member.as_bytes())?;
         let id = self.runtime.extension_get;
         let result = self.call_rt(id, &[path_ptr, path_len, member_ptr, member_len])?;
         self.emit_exc_check()?;
@@ -10008,10 +9955,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let mark = self.scratch_mark();
         let object = self.lower_expr(object)?;
         self.scratch_push(object)?;
-        // Empty names still get a valid, non-null pointer to a one-byte slot.
-        let (name_slot, name_len) = make_bytes_slot(&mut self.builder, name.as_bytes())?;
-        let name_ptr = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
-        let name_len = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
+        let (name_ptr, name_len) = self.static_bytes(name.as_bytes())?;
         let id = self.runtime.getattr;
         let result = self.call_rt(id, &[object, name_ptr, name_len])?;
         self.scratch_release(mark)?;
@@ -10043,34 +9987,23 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // Materialise the callee, then evaluate both arguments into rooted
         // scratch slots; the argv buffer is scoped for the call only.
         let mark = self.scratch_mark();
-        let (name_slot, name_len) = make_bytes_slot(&mut self.builder, b"getattr")?;
-        let builtin_ptr = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
-        let builtin_len = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
+        let (builtin_ptr, builtin_len) = self.static_bytes(b"getattr")?;
         let id = self.runtime.builtin_function;
         let function = self.call_rt(id, &[builtin_ptr, builtin_len])?;
         self.emit_exc_check()?;
         self.scratch_push(function)?;
 
-        let mut values = Vec::with_capacity(args.len());
+        let arg_base = mark + 1;
         for argument in args {
             let value = self.lower_expr(argument)?;
             self.scratch_push(value)?;
-            values.push(value);
         }
-        let argv_slot = self.stack_array_slot(args.len(), "getattr arguments")?;
-        for (index, value) in values.iter().enumerate() {
-            self.builder
-                .ins()
-                .stack_store(*value, argv_slot, (index * 8) as i32);
-        }
-        let argv = self.builder.ins().stack_addr(self.ptr_ty, argv_slot, 0);
+        let argv = self.scratch_array_ptr(arg_base, args.len())?;
         let argc = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
-        let scope = self.open_scope(argv, args.len())?;
         let id = self.runtime.call;
-        let result = self.call_rt(id, &[function, argc, argv])?;
-        self.close_scope(scope);
-        self.clear_stack_array(argv_slot, args.len())?;
+        let result = self.call_rt(id, &[function, argc, argv]);
         self.scratch_release(mark)?;
+        let result = result?;
         self.emit_exc_check()?;
         Ok(result)
     }
@@ -10093,9 +10026,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let object = self.lower_expr(object)?;
         self.scratch_push(object)?;
         if let ExprKind::Const(Const::Str(name)) = &name.kind {
-            let (name_slot, name_len) = make_bytes_slot(&mut self.builder, name.as_bytes())?;
-            let name_ptr = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
-            let name_len = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
+            let (name_ptr, name_len) = self.static_bytes(name.as_bytes())?;
             let id = self.runtime.hasattr;
             let result = self.call_rt(id, &[object, name_ptr, name_len])?;
             self.scratch_release(mark)?;
@@ -10115,29 +10046,19 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     fn lower_items_literal(
         &mut self,
         items: &'a [Expr],
-        what: &str,
+        _what: &str,
         id: FuncId,
     ) -> Result<Value, CodegenError> {
         let mark = self.scratch_mark();
-        let mut values = Vec::with_capacity(items.len());
         for item in items {
             let value = self.lower_expr(item)?;
             self.scratch_push(value)?;
-            values.push(value);
         }
-        let slot = self.stack_array_slot(values.len(), what)?;
-        for (index, value) in values.iter().enumerate() {
-            self.builder
-                .ins()
-                .stack_store(*value, slot, (index * 8) as i32);
-        }
-        let items_ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
-        let argc = self.builder.ins().iconst(self.ptr_ty, values.len() as i64);
-        let scope = self.open_scope(items_ptr, values.len())?;
-        let result = self.call_rt(id, &[argc, items_ptr])?;
-        self.close_scope(scope);
-        self.clear_stack_array(slot, values.len())?;
+        let items_ptr = self.scratch_array_ptr(mark, items.len())?;
+        let argc = self.builder.ins().iconst(self.ptr_ty, items.len() as i64);
+        let result = self.call_rt(id, &[argc, items_ptr]);
         self.scratch_release(mark)?;
+        let result = result?;
         self.emit_exc_check()?;
         Ok(result)
     }
@@ -10187,25 +10108,14 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             Const::Global { module, name } => self.lower_global_get(module, name),
             Const::Tuple(items) => {
                 let mark = self.scratch_mark();
-                let mut values = Vec::with_capacity(items.len());
                 for item in items {
                     let value = self.lower_const(item)?;
                     self.scratch_push(value)?;
-                    values.push(value);
                 }
-                let slot = self.stack_array_slot(items.len(), "literal tuple default")?;
-                for (index, value) in values.iter().enumerate() {
-                    self.builder
-                        .ins()
-                        .stack_store(*value, slot, (index * 8) as i32);
-                }
-                let ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                let ptr = self.scratch_array_ptr(mark, items.len())?;
                 let len = self.builder.ins().iconst(self.ptr_ty, items.len() as i64);
                 let id = self.runtime.tuple_new;
-                let scope = self.open_scope(ptr, items.len())?;
                 let result = self.call_rt(id, &[len, ptr])?;
-                self.close_scope(scope);
-                self.clear_stack_array(slot, items.len())?;
                 self.scratch_release(mark)?;
                 Ok(result)
             }
@@ -10267,12 +10177,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .builder
             .ins()
             .iconst(self.ptr_ty, function.call_arity() as i64);
-        let (name_slot, name_len) = make_bytes_slot(
-            &mut self.builder,
-            Self::value_name(&function.name).as_bytes(),
-        )?;
-        let name = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
-        let name_len = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
+        let (name, name_len) = self.static_bytes(Self::value_name(&function.name).as_bytes())?;
         let flags = self.function_flags(function);
         // A `def` creates one function object in CPython; every later
         // reference to the name loads that same object. Consult the process
@@ -10281,9 +10186,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // source and function id; the wrapper check inside the runtime keeps a
         // recompiled program from reusing a stale value.
         let key = format!("\0hydro.fn\0{}\0{}", self.program.source_name, id);
-        let (key_slot, key_len) = make_bytes_slot(&mut self.builder, key.as_bytes())?;
-        let key_ptr = self.builder.ins().stack_addr(self.ptr_ty, key_slot, 0);
-        let key_len = self.builder.ins().iconst(self.ptr_ty, key_len as i64);
+        let (key_ptr, key_len) = self.static_bytes(key.as_bytes())?;
         let cached = self.call_rt(
             self.runtime.function_cache_get,
             &[key_ptr, key_len, wrapper_address],
@@ -10376,9 +10279,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let program: &'a Program = self.program;
         let module: &'a str = program.module_of(id);
         if !module.is_empty() {
-            let (slot, len) = make_bytes_slot(&mut self.builder, module.as_bytes())?;
-            let module_ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
-            let module_len = self.builder.ins().iconst(self.ptr_ty, len as i64);
+            let (module_ptr, module_len) = self.static_bytes(module.as_bytes())?;
             let call_id = self.runtime.function_set_module;
             self.call_rt(call_id, &[value, module_ptr, module_len])?;
         }
@@ -10387,9 +10288,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // named functions and closures publish their metadata; the value is
         // rooted above while the runtime allocates the docstring.
         if let Some(doc) = Self::function_docstring(function) {
-            let (slot, len) = make_bytes_slot(&mut self.builder, doc.as_bytes())?;
-            let doc_ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
-            let doc_len = self.builder.ins().iconst(self.ptr_ty, len as i64);
+            let (doc_ptr, doc_len) = self.static_bytes(doc.as_bytes())?;
             let id = self.runtime.function_set_doc;
             self.call_void(id, &[value, doc_ptr, doc_len]);
         }
@@ -10415,7 +10314,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             // The name is not a valid Python identifier, so a caller cannot
             // target a capture even through `**{"..."}` without spelling the
             // NUL-prefixed sentinel explicitly.
-            let capture_name = capture.map(|_| format!("\u{0}capture{index}"));
+            let capture_name = capture.map(|_| format!("\u{0}capture:{}", param.name));
             let name_bytes = match &capture_name {
                 Some(name) => name.as_bytes(),
                 None => param.name.as_bytes(),
@@ -10425,13 +10324,13 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             } else {
                 param.kind.abi_tag()
             };
-            let (name_slot, name_len) = make_bytes_slot(&mut self.builder, name_bytes)?;
-            let name_ptr = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
+            let (name_ptr, name_len) = self.static_bytes(name_bytes)?;
             let name_ptr = self.pointer_to_i64(name_ptr);
+            let name_len = self.pointer_to_i64(name_len);
             self.builder
                 .ins()
                 .stack_store(name_ptr, names, (index * 16) as i32);
-            let len = self.builder.ins().iconst(types::I64, name_len as i64);
+            let len = name_len;
             self.builder
                 .ins()
                 .stack_store(len, names, (index * 16 + 8) as i32);
@@ -10521,15 +10420,14 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .ok_or_else(|| CodegenError::new("function: too many parameters"))?;
         let names_slot = self.stack_array_slot(slots, "function parameter names")?;
         for (index, name) in names.iter().enumerate() {
-            let (name_slot, name_len) = make_bytes_slot(&mut self.builder, name.as_bytes())?;
+            let (name_ptr, name_len) = self.static_bytes(name.as_bytes())?;
             // Both words are `i64`: the ABI buffer layout is fixed-width even
             // on a 32-bit target.
-            let name_ptr = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
             let name_ptr = self.pointer_to_i64(name_ptr);
+            let name_len = self.pointer_to_i64(name_len);
             self.builder
                 .ins()
                 .stack_store(name_ptr, names_slot, (index * 16) as i32);
-            let name_len = self.builder.ins().iconst(types::I64, name_len as i64);
             self.builder
                 .ins()
                 .stack_store(name_len, names_slot, (index * 16 + 8) as i32);
@@ -10543,9 +10441,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// Lower a reference to a builtin function to a first-class function
     /// value via `hydro_builtin_function(name, name_len)`.
     fn lower_builtin_ref(&mut self, builtin: Builtin) -> Result<Value, CodegenError> {
-        let (name_slot, name_len) = make_bytes_slot(&mut self.builder, builtin.name().as_bytes())?;
-        let name = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
-        let name_len = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
+        let (name, name_len) = self.static_bytes(builtin.name().as_bytes())?;
         let id = self.runtime.builtin_function;
         let result = self.call_rt(id, &[name, name_len])?;
         self.emit_exc_check()?;
@@ -10585,9 +10481,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
 
     /// Materialise a constant `str` for a name or key.
     fn materialize_str(&mut self, text: &str) -> Result<Value, CodegenError> {
-        let (slot, len) = make_bytes_slot(&mut self.builder, text.as_bytes())?;
-        let ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
-        let len = self.builder.ins().iconst(self.ptr_ty, len as i64);
+        let (ptr, len) = self.static_bytes(text.as_bytes())?;
         let id = self.runtime.str_new;
         let value = self.call_rt(id, &[ptr, len])?;
         self.emit_exc_check()?;
@@ -10690,11 +10584,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let mark = self.scratch_mark();
         let callee = self.lower_expr(callee)?;
         self.scratch_push(callee)?;
-        let mut arg_values = Vec::with_capacity(args.len());
+        let arg_base = mark + 1;
         for arg in args {
             let value = self.lower_expr(arg)?;
             self.scratch_push(value)?;
-            arg_values.push(value);
         }
         // The starred operand is evaluated after the positional arguments.
         let star_value = match star {
@@ -10706,41 +10599,15 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             None => None,
         };
 
-        let argv_slot = self.stack_array_slot(args.len(), "call arguments")?;
-        for (position, value) in arg_values.iter().enumerate() {
-            self.builder
-                .ins()
-                .stack_store(*value, argv_slot, (position * 8) as i32);
-        }
-        let star_slot = match star_value {
-            Some(value) => {
-                let slot = self.stack_array_slot(1, "call starred argument")?;
-                self.builder.ins().stack_store(value, slot, 0);
-                Some(slot)
-            }
-            None => None,
-        };
-
         let argc = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
-        let argv = self.builder.ins().stack_addr(self.ptr_ty, argv_slot, 0);
-        let argv_scope = self.open_scope(argv, args.len())?;
-        let result = if let Some(star_slot) = star_slot {
-            let star_ptr = self.builder.ins().stack_addr(self.ptr_ty, star_slot, 0);
-            let star_scope = self.open_scope(star_ptr, 1)?;
-            let star = self.builder.ins().stack_load(types::I64, star_slot, 0);
+        let argv = self.scratch_array_ptr(arg_base, args.len())?;
+        let result = if let Some(star_value) = star_value {
             let id = self.runtime.call_star;
-            let result: Result<Value, CodegenError> = self.call_rt(id, &[callee, argc, argv, star]);
-            self.close_scope(star_scope);
-            result
+            self.call_rt(id, &[callee, argc, argv, star_value])
         } else {
             let id = self.runtime.call;
             self.call_rt(id, &[callee, argc, argv])
         };
-        self.close_scope(argv_scope);
-        if let Some(star_slot) = star_slot {
-            self.clear_stack_array(star_slot, 1)?;
-        }
-        self.clear_stack_array(argv_slot, args.len())?;
         self.scratch_release(mark)?;
         let result = result?;
         self.emit_exc_check()?;
@@ -10760,10 +10627,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     ) -> Result<Value, CodegenError> {
         let mark = self.scratch_mark();
         let receiver = self.lower_expr(object)?;
-        self.scratch_push(receiver)?;
-        let (name_slot, name_len) = make_bytes_slot(&mut self.builder, name.as_bytes())?;
-        let name_ptr = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
-        let name_len_value = self.builder.ins().iconst(self.ptr_ty, name_len as i64);
+        // Root the receiver in a temporary slot rather than the scratch stack:
+        // it stays live across the predicate call, either branch's calls and
+        // the compiled-time scratch state reset between the two branches.
+        let receiver_holder = self.temp_var()?;
+        self.define_var(receiver_holder, receiver)?;
+        let (name_ptr, name_len_value) = self.static_bytes(name.as_bytes())?;
 
         let id = self.runtime.plain_method_receiver;
         let plain = self.call_rt(id, &[receiver, name_ptr, name_len_value])?;
@@ -10779,26 +10648,15 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // Fast: evaluate the arguments with the receiver rooted, then call the
         // method directly without materialising a bound-method object.
         self.switch_to(fast_block);
-        let mut arg_values = Vec::with_capacity(args.len());
         for arg in args {
             let value = self.lower_expr(arg)?;
             self.scratch_push(value)?;
-            arg_values.push(value);
         }
-        let argv_slot = self.stack_array_slot(args.len(), "call arguments")?;
-        for (position, value) in arg_values.iter().enumerate() {
-            self.builder
-                .ins()
-                .stack_store(*value, argv_slot, (position * 8) as i32);
-        }
-        let argv = self.builder.ins().stack_addr(self.ptr_ty, argv_slot, 0);
+        let argv = self.scratch_array_ptr(mark, args.len())?;
         let argc = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
-        let argv_scope = self.open_scope(argv, args.len())?;
         let id = self.runtime.method;
         let result: Result<Value, CodegenError> =
             self.call_rt(id, &[receiver, name_ptr, name_len_value, argc, argv]);
-        self.close_scope(argv_scope);
-        self.clear_stack_array(argv_slot, args.len())?;
         self.scratch_release(mark)?;
         let result = result?;
         self.emit_exc_check()?;
@@ -10806,32 +10664,23 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.terminated = true;
 
         // Slow: read the attribute first (the receiver is still rooted in its
-        // scratch slot), then evaluate the arguments and call the bound method.
+        // temporary slot), then evaluate the arguments and call the bound
+        // method.
         self.switch_to(slow_block);
         let getattr_id = self.runtime.getattr;
-        let callee = self.call_rt(getattr_id, &[receiver, name_ptr, name_len_value])?;
-        self.scratch_release(mark)?;
-        self.emit_exc_check()?;
+        let callee = self.call_rt(getattr_id, &[receiver, name_ptr, name_len_value]);
+        let callee = callee?;
         self.scratch_push(callee)?;
-        let mut arg_values = Vec::with_capacity(args.len());
+        self.emit_exc_check()?;
+        let arg_base = mark + 1;
         for arg in args {
             let value = self.lower_expr(arg)?;
             self.scratch_push(value)?;
-            arg_values.push(value);
         }
-        let argv_slot = self.stack_array_slot(args.len(), "call arguments")?;
-        for (position, value) in arg_values.iter().enumerate() {
-            self.builder
-                .ins()
-                .stack_store(*value, argv_slot, (position * 8) as i32);
-        }
-        let argv = self.builder.ins().stack_addr(self.ptr_ty, argv_slot, 0);
+        let argv = self.scratch_array_ptr(arg_base, args.len())?;
         let argc = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
-        let argv_scope = self.open_scope(argv, args.len())?;
         let id = self.runtime.call;
         let result: Result<Value, CodegenError> = self.call_rt(id, &[callee, argc, argv]);
-        self.close_scope(argv_scope);
-        self.clear_stack_array(argv_slot, args.len())?;
         self.scratch_release(mark)?;
         let result = result?;
         self.emit_exc_check()?;
@@ -11010,21 +10859,18 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.define_var(mapping_holder, mapping)?;
             let names = self.stack_array_slot(param_names.len() * 2, "class parameter names")?;
             for (index, name) in param_names.iter().enumerate() {
-                let (name_slot, name_len) = make_bytes_slot(&mut self.builder, name.as_bytes())?;
-                let name_ptr = self.builder.ins().stack_addr(self.ptr_ty, name_slot, 0);
+                let (name_ptr, name_len) = self.static_bytes(name.as_bytes())?;
                 let name_ptr = self.pointer_to_i64(name_ptr);
+                let name_len = self.pointer_to_i64(name_len);
                 self.builder
                     .ins()
                     .stack_store(name_ptr, names, (index * 16) as i32);
-                let len = self.builder.ins().iconst(types::I64, name_len as i64);
+                let len = name_len;
                 self.builder
                     .ins()
                     .stack_store(len, names, (index * 16 + 8) as i32);
             }
-            let (class_slot, class_len) =
-                make_bytes_slot(&mut self.builder, class_name.as_bytes())?;
-            let class_ptr = self.builder.ins().stack_addr(self.ptr_ty, class_slot, 0);
-            let class_len = self.builder.ins().iconst(self.ptr_ty, class_len as i64);
+            let (class_ptr, class_len) = self.static_bytes(class_name.as_bytes())?;
             let names_ptr = self.builder.ins().stack_addr(self.ptr_ty, names, 0);
             let names_count = self
                 .builder
@@ -11110,13 +10956,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.scratch_push(value)?;
             arg_values.push(value);
         }
-        let slot = self.stack_array_slot(args.len(), "class constructor arguments")?;
-        for (index, value) in arg_values.iter().enumerate() {
-            self.builder
-                .ins()
-                .stack_store(*value, slot, (index * 8) as i32);
-        }
-        let slots_ptr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+        let slots_ptr = self.scratch_array_ptr(mark, args.len())?;
         let argc_value = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
         let fixed_value = self.builder.ins().iconst(self.ptr_ty, fixed_count as i64);
         let vararg_value = self.builder.ins().iconst(types::I64, vararg_index);
@@ -11152,7 +10992,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .ok_or_else(|| {
                 CodegenError::new("internal error: class initializer returned no value")
             })?;
-        self.clear_stack_array(slot, args.len())?;
         self.scratch_release(mark)?;
         self.emit_exc_check()?;
         Ok(self.builder.use_var(instance_holder))
@@ -11310,6 +11149,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 (None, Some(default)) => (
                     wrapper_const(
                         self.module,
+                        self.static_data,
                         &mut self.builder,
                         self.ptr_ty,
                         self.runtime,
@@ -11345,55 +11185,33 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let mark = self.scratch_mark();
         let function = self.lower_expr(callee)?;
         self.scratch_push(function)?;
-        let mut arg_values = Vec::with_capacity(args.len());
+        let arg_base = mark + 1;
         for arg in args {
             let value = self.lower_expr(arg)?;
             self.scratch_push(value)?;
-            arg_values.push(value);
         }
         let pairs = keywords
             .len()
             .checked_mul(2)
             .ok_or_else(|| CodegenError::new("call: too many keyword arguments"))?;
-        let mut kw_values = Vec::with_capacity(keywords.len());
+        let kw_base = arg_base + args.len();
         for (keyword, value) in keywords {
             let keyword = self.str_const(keyword)?;
             self.scratch_push(keyword)?;
             let value = self.lower_expr(value)?;
             self.scratch_push(value)?;
-            kw_values.push((keyword, value));
-        }
-        let argv_slot = self.stack_array_slot(args.len(), "call kw arguments")?;
-        for (index, value) in arg_values.iter().enumerate() {
-            self.builder
-                .ins()
-                .stack_store(*value, argv_slot, (index * 8) as i32);
-        }
-        let kw_slot = self.stack_array_slot(pairs, "call keyword arguments")?;
-        for (index, (keyword, value)) in kw_values.iter().enumerate() {
-            self.builder
-                .ins()
-                .stack_store(*keyword, kw_slot, (index * 16) as i32);
-            self.builder
-                .ins()
-                .stack_store(*value, kw_slot, (index * 16 + 8) as i32);
         }
         let argc = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
-        let argv = self.builder.ins().stack_addr(self.ptr_ty, argv_slot, 0);
+        let argv = self.scratch_array_ptr(arg_base, args.len())?;
         let kwargc = self
             .builder
             .ins()
             .iconst(self.ptr_ty, keywords.len() as i64);
-        let kw_argv = self.builder.ins().stack_addr(self.ptr_ty, kw_slot, 0);
-        let argv_scope = self.open_scope(argv, args.len())?;
-        let kw_scope = self.open_scope(kw_argv, pairs)?;
+        let kw_argv = self.scratch_array_ptr(kw_base, pairs)?;
         let id = self.runtime.call_kw;
-        let result = self.call_rt(id, &[function, argc, argv, kwargc, kw_argv])?;
-        self.close_scope(kw_scope);
-        self.close_scope(argv_scope);
-        self.clear_stack_array(kw_slot, pairs)?;
-        self.clear_stack_array(argv_slot, args.len())?;
+        let result = self.call_rt(id, &[function, argc, argv, kwargc, kw_argv]);
         self.scratch_release(mark)?;
+        let result = result?;
         self.emit_exc_check()?;
         Ok(result)
     }
@@ -11425,9 +11243,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let mark = self.scratch_mark();
         let value = self.lower_expr(&args[0])?;
         self.scratch_push(value)?;
-        let (spec_slot, spec_len) = make_bytes_slot(&mut self.builder, spec.as_bytes())?;
-        let spec_ptr = self.builder.ins().stack_addr(self.ptr_ty, spec_slot, 0);
-        let spec_len = self.builder.ins().iconst(self.ptr_ty, spec_len as i64);
+        let (spec_ptr, spec_len) = self.static_bytes(spec.as_bytes())?;
         let conversion = self.builder.ins().iconst(types::I32, conversion);
         let id = self.runtime.format;
         let result = self.call_rt(id, &[value, spec_ptr, spec_len, conversion])?;
@@ -11506,13 +11322,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 .ins()
                 .stack_store(*value, argv_slot, (index * 8) as i32);
         }
-        let (module_slot, module_len) = make_bytes_slot(&mut self.builder, b"builtins")?;
-        let module_ptr = self.builder.ins().stack_addr(self.ptr_ty, module_slot, 0);
-        let module_len = self.builder.ins().iconst(self.ptr_ty, module_len as i64);
-        let (function_slot, function_len) =
-            make_bytes_slot(&mut self.builder, function.as_bytes())?;
-        let function_ptr = self.builder.ins().stack_addr(self.ptr_ty, function_slot, 0);
-        let function_len = self.builder.ins().iconst(self.ptr_ty, function_len as i64);
+        let (module_ptr, module_len) = self.static_bytes(b"builtins")?;
+        let (function_ptr, function_len) = self.static_bytes(function.as_bytes())?;
         let argc_value = self.builder.ins().iconst(self.ptr_ty, argc as i64);
         let argv = self.builder.ins().stack_addr(self.ptr_ty, argv_slot, 0);
         let scope = self.open_scope(argv, argc)?;
@@ -12251,28 +12062,6 @@ fn is_format_field(args: &[Expr]) -> bool {
         && matches!(&args[2].kind, ExprKind::Const(Const::Int(flag)) if (0..=3).contains(flag))
 }
 
-/// Materialize `bytes` in a stack slot and return the slot plus its length.
-///
-/// Zero-length strings still get a one-byte slot so that a valid pointer can
-/// be passed to `hydro_str_new`.
-fn make_bytes_slot(
-    builder: &mut FunctionBuilder,
-    bytes: &[u8],
-) -> Result<(StackSlot, usize), CodegenError> {
-    let len = bytes.len();
-    if len > i32::MAX as usize {
-        return Err(CodegenError::new("string literal is too large"));
-    }
-    let size = len.max(1) as u32;
-    let slot =
-        builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 0));
-    for (index, byte) in bytes.iter().enumerate() {
-        let value = builder.ins().iconst(types::I8, *byte as i64);
-        builder.ins().stack_store(value, slot, index as i32);
-    }
-    Ok((slot, len))
-}
-
 #[allow(clippy::explicit_auto_deref, clippy::needless_borrow)]
 fn declare_ref<M: Module>(module: &mut M, builder: &mut FunctionBuilder, id: FuncId) -> FuncRef {
     module.declare_func_in_func(id, &mut *builder.func)
@@ -12379,15 +12168,15 @@ fn emit_function_registration_batch<M: Module>(
     module: &mut M,
     builder: &mut FunctionBuilder,
     runtime: &Runtime,
+    consts: &mut StaticData,
     entries: &[(&str, FuncId, usize)],
 ) -> Result<(), CodegenError> {
     let ptr_ty = module.target_config().pointer_type();
     for &(name, wrapper, arity) in entries {
         let reference = declare_ref(module, builder, wrapper);
         let wrapper_address = builder.ins().func_addr(ptr_ty, reference);
-        let (name_slot, name_len) = make_bytes_slot(builder, name.as_bytes())?;
-        let name = builder.ins().stack_addr(ptr_ty, name_slot, 0);
-        let name_len = builder.ins().iconst(ptr_ty, name_len as i64);
+        let (name, name_len) =
+            static_bytes_extern(module, consts, builder, ptr_ty, name.as_bytes())?;
         let arity = builder.ins().iconst(ptr_ty, arity as i64);
         call_void_extern(
             module,
@@ -12404,15 +12193,15 @@ fn emit_initializer_registration_batch<M: Module>(
     module: &mut M,
     builder: &mut FunctionBuilder,
     runtime: &Runtime,
+    consts: &mut StaticData,
     entries: &[(&str, FuncId)],
 ) -> Result<(), CodegenError> {
     let ptr_ty = module.target_config().pointer_type();
     for &(name, symbol) in entries {
         let reference = declare_ref(module, builder, symbol);
         let entry = builder.ins().func_addr(ptr_ty, reference);
-        let (name_slot, name_len) = make_bytes_slot(builder, name.as_bytes())?;
-        let name_ptr = builder.ins().stack_addr(ptr_ty, name_slot, 0);
-        let name_len = builder.ins().iconst(ptr_ty, name_len as i64);
+        let (name_ptr, name_len) =
+            static_bytes_extern(module, consts, builder, ptr_ty, name.as_bytes())?;
         call_void_extern(
             module,
             builder,
@@ -12427,15 +12216,16 @@ fn emit_function_registrations<M: Module>(
     module: &mut M,
     builder: &mut FunctionBuilder,
     runtime: &Runtime,
+    consts: &mut StaticData,
     entries: &[(&str, FuncId, usize)],
 ) -> Result<(), CodegenError> {
     if entries.len() <= STARTUP_REGISTER_BATCH {
-        return emit_function_registration_batch(module, builder, runtime, entries);
+        return emit_function_registration_batch(module, builder, runtime, consts, entries);
     }
     for (batch, chunk) in entries.chunks(STARTUP_REGISTER_BATCH).enumerate() {
         let name = format!("__hydro_register_functions_{batch}");
         let helper = define_startup_helper(module, &name, |module, helper_builder| {
-            emit_function_registration_batch(module, helper_builder, runtime, chunk)
+            emit_function_registration_batch(module, helper_builder, runtime, consts, chunk)
         })?;
         let reference = declare_ref(module, builder, helper);
         builder.ins().call(reference, &[]);
@@ -12447,15 +12237,16 @@ fn emit_initializer_registrations<M: Module>(
     module: &mut M,
     builder: &mut FunctionBuilder,
     runtime: &Runtime,
+    consts: &mut StaticData,
     entries: &[(&str, FuncId)],
 ) -> Result<(), CodegenError> {
     if entries.len() <= STARTUP_REGISTER_BATCH {
-        return emit_initializer_registration_batch(module, builder, runtime, entries);
+        return emit_initializer_registration_batch(module, builder, runtime, consts, entries);
     }
     for (batch, chunk) in entries.chunks(STARTUP_REGISTER_BATCH).enumerate() {
         let name = format!("__hydro_register_initializers_{batch}");
         let helper = define_startup_helper(module, &name, |module, helper_builder| {
-            emit_initializer_registration_batch(module, helper_builder, runtime, chunk)
+            emit_initializer_registration_batch(module, helper_builder, runtime, consts, chunk)
         })?;
         let reference = declare_ref(module, builder, helper);
         builder.ins().call(reference, &[]);
@@ -12470,6 +12261,7 @@ fn build_hydro_main<M: Module>(
     symbols: &HashMap<FunctionId, FuncId>,
     wrappers: &HashMap<FunctionId, FuncId>,
     runtime: &Runtime,
+    consts: &mut StaticData,
 ) -> Result<(), CodegenError> {
     let initializers = initializer_entries(program, symbols)?;
     let ptr_ty = module.target_config().pointer_type();
@@ -12486,9 +12278,13 @@ fn build_hydro_main<M: Module>(
 
         call_void_extern(module, &mut builder, runtime.runtime_init, &[]);
 
-        let (slot, len) = make_bytes_slot(&mut builder, program.source_name.as_bytes())?;
-        let ptr = builder.ins().stack_addr(ptr_ty, slot, 0);
-        let len_value = builder.ins().iconst(ptr_ty, len as i64);
+        let (ptr, len_value) = static_bytes_extern(
+            module,
+            consts,
+            &mut builder,
+            ptr_ty,
+            program.source_name.as_bytes(),
+        )?;
         call_void_extern(module, &mut builder, runtime.set_file, &[ptr, len_value]);
 
         // Register every function (except the module body) before the spawn
@@ -12510,14 +12306,14 @@ fn build_hydro_main<M: Module>(
             })?;
             function_entries.push((function.name.as_str(), wrapper, function.params.len()));
         }
-        emit_function_registrations(module, &mut builder, runtime, &function_entries)?;
+        emit_function_registrations(module, &mut builder, runtime, consts, &function_entries)?;
 
         // Publish every compiled module body keyed by its import name before
         // the startup loop (and before the spawn check, so a spawned child can
         // initialize a module a C extension asks for). The registered pointer
         // is the module body itself, not a capture wrapper: an initializer
         // takes no arguments and returns the tagged dummy value.
-        emit_initializer_registrations(module, &mut builder, runtime, &initializers)?;
+        emit_initializer_registrations(module, &mut builder, runtime, consts, &initializers)?;
 
         // `-1` means this is a normal start; anything else is the exit code
         // of a spawned child that already ran its single target function.
@@ -12541,9 +12337,8 @@ fn build_hydro_main<M: Module>(
         // once.
         let init_error = builder.create_block();
         for &(name, _) in &initializers {
-            let (name_slot, name_len) = make_bytes_slot(&mut builder, name.as_bytes())?;
-            let name_ptr = builder.ins().stack_addr(ptr_ty, name_slot, 0);
-            let name_len = builder.ins().iconst(ptr_ty, name_len as i64);
+            let (name_ptr, name_len) =
+                static_bytes_extern(module, consts, &mut builder, ptr_ty, name.as_bytes())?;
             call_void_extern(
                 module,
                 &mut builder,
