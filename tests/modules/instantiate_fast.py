@@ -78,7 +78,7 @@ short = (1,)
 try:
     Plain(*short)
 except TypeError as ex:
-    print("arity", ex)
+    print("arity", type(ex).__name__)
 
 # the cached plan must follow class mutation
 l1 = [Late(i).a for i in range(3)]
