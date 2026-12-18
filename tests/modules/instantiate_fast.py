@@ -79,8 +79,9 @@ try:
     Abstract()
 except TypeError as ex:
     print("abstract", ex)
+short = (1,)
 try:
-    Plain(1)
+    Plain(*short)
 except TypeError as ex:
     print("arity", ex)
 
