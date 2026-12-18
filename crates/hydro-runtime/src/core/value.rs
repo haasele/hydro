@@ -7263,22 +7263,155 @@ pub(crate) struct NamespaceState {
     pub(crate) pairs: Vec<(String, i64)>,
 }
 
+/// Number of inline attribute slots available on a compact instance.
+pub(crate) const INLINE_ATTR_SLOTS: usize = 6;
+
+/// Invalid tagged value used as the "absent" sentinel of an inline slot.
+/// Its low bits are `0b11`, which no valid runtime value uses.
+pub(crate) const INLINE_ATTR_UNSET: i64 = 3;
+
+/// Sentinel published in [`Attributes::generic`] while a generic table is
+/// being built.
+const GENERIC_SPILLING: *mut GenericAttrs = std::ptr::without_provenance_mut(1);
+
+const ORDER_LEN_MASK: u64 = 0b111;
+const ORDER_SLOT_SHIFT: u32 = 3;
+const ORDER_SLOT_BITS: u32 = 3;
+const ORDER_SLOT_MASK: u64 = (1 << ORDER_SLOT_BITS) - 1;
+/// Low bits of [`Attributes::state`] holding the packed insertion order.
+const ORDER_MASK: u64 = (1 << 21) - 1;
+/// Increment of the mutation version stored above the order bits.
+const VERSION_STEP: u64 = 1 << 21;
+
+const INLINE_SLOT_CACHE_SLOTS: usize = 256;
+const INLINE_SLOT_NAME_MAX: usize = 24;
+
+/// One immutable class-layout attribute name.
+struct ShapeEntry {
+    name: Box<str>,
+}
+
+/// Append-only per-class map of the first [`INLINE_ATTR_SLOTS`] attribute
+/// names to inline slot indices. Shared by every instance of a class.
+pub(crate) struct AttrShape {
+    lock: Mutex<()>,
+    len: AtomicU8,
+    names: [AtomicPtr<ShapeEntry>; INLINE_ATTR_SLOTS],
+}
+
+impl AttrShape {
+    fn new() -> AttrShape {
+        AttrShape {
+            lock: Mutex::new(()),
+            len: AtomicU8::new(0),
+            names: std::array::from_fn(|_| AtomicPtr::new(ptr::null_mut())),
+        }
+    }
+
+    #[inline]
+    fn lock(&self) -> MutexGuard<'_, ()> {
+        self.lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Finds `bytes` in the append-only shape without taking the lock.
+    #[inline]
+    fn lookup_bytes(&self, bytes: &[u8]) -> Option<usize> {
+        let len = self.len.load(std::sync::atomic::Ordering::Acquire) as usize;
+        for (slot, name) in self.names.iter().enumerate().take(len) {
+            let entry = name.load(std::sync::atomic::Ordering::Acquire);
+            if entry.is_null() {
+                continue;
+            }
+            // SAFETY: entries are immutable once published and freed only by
+            // `Drop`, after the owning class is unreachable.
+            let entry = unsafe { &*entry };
+            if entry.name.as_bytes() == bytes {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    /// Returns the slot of `name`, appending it when the shape still has
+    /// room. `None` means the shape is full.
+    fn slot_or_insert(&self, name: &str) -> Option<usize> {
+        if let Some(slot) = self.lookup_bytes(name.as_bytes()) {
+            return Some(slot);
+        }
+        if self.len.load(std::sync::atomic::Ordering::Acquire) as usize >= INLINE_ATTR_SLOTS {
+            return None;
+        }
+        let _guard = self.lock();
+        if let Some(slot) = self.lookup_bytes(name.as_bytes()) {
+            return Some(slot);
+        }
+        let slot = self.len.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        if slot >= INLINE_ATTR_SLOTS {
+            return None;
+        }
+        let entry = Box::into_raw(Box::new(ShapeEntry { name: name.into() }));
+        // Publish the entry before the length that makes it visible.
+        self.names[slot].store(entry, std::sync::atomic::Ordering::Release);
+        self.len
+            .store((slot + 1) as u8, std::sync::atomic::Ordering::Release);
+        Some(slot)
+    }
+}
+
+impl Drop for AttrShape {
+    fn drop(&mut self) {
+        for name in &mut self.names {
+            let entry = *name.get_mut();
+            if !entry.is_null() {
+                // SAFETY: every published pointer came from `Box::into_raw`
+                // and is freed exactly once here.
+                drop(unsafe { Box::from_raw(entry) });
+            }
+        }
+    }
+}
+
 /// Attribute table of a class instance.
 ///
-/// Names are shared through a bounded thread-local interner ([`AttrName`]), so
-/// only the values are GC edges and setting a common attribute name on many
-/// instances does not allocate a fresh string for each one. The table has its
-/// own mutex: [`Attributes::set`] and the collector's trace both hold it,
-/// which serialises an insertion with the marker's black transition without
-/// blocking user code (no user call runs under the lock).
-///
-/// Visible attributes normally live in `entries`. Once Python asks for
-/// `obj.__dict__`, [`Attributes::ensure_live_dict`] moves them into a real
-/// dict and records it under [`LIVE_DICT_KEY`]; attribute reads and writes then
-/// go through that mapping, so `obj.__dict__` is the instance dictionary
-/// CPython exposes instead of a snapshot. Reserved `\0`-prefixed names (native
-/// payloads) never enter the mapping.
+/// Ordinary instances created from a class use the compact inline layout: a
+/// pointer to the class's append-only [`AttrShape`], six atomic value slots,
+/// one packed atomic word holding the per-instance insertion order and
+/// mutation version, and a lazily-created [`GenericAttrs`] fallback for
+/// reserved names, overflow, live `__dict__` mappings and concurrent spill
+/// relocation. Instances without a class state fall back to the generic table
+/// from the start.
+#[repr(C)]
 pub(crate) struct Attributes {
+    shape: AtomicPtr<AttrShape>,
+    slots: [AtomicI64; INLINE_ATTR_SLOTS],
+    generic: AtomicPtr<GenericAttrs>,
+    /// Packed per-instance insertion order and mutation version: the low
+    /// [`ORDER_MASK`] bits hold the order (length in the low three bits and
+    /// position `i`'s slot index at bits `3 + 3*i`); the high bits hold the
+    /// mutation version, stepped by [`VERSION_STEP`] whenever the visible
+    /// attribute state changes.
+    state: AtomicU64,
+}
+
+const _: () = assert!(std::mem::size_of::<Attributes>() == 72);
+
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        let pointer = *self.generic.get_mut();
+        if !pointer.is_null() && pointer != GENERIC_SPILLING {
+            // SAFETY: the generic table is owned by this attribute table and
+            // allocated by `Box::into_raw`.
+            drop(unsafe { Box::from_raw(pointer) });
+        }
+    }
+}
+
+/// Generic attribute table holding the full mutex-protected implementation:
+/// insertion-ordered entries, the bounded name interner, reserved names, the
+/// live `__dict__` mapping and batch operations.
+pub(crate) struct GenericAttrs {
     table: Mutex<AttrTable>,
     /// Set once any entry has ever been inserted. Only ever flips false→true,
     /// so `get` can skip both table locks when the table is still empty. A
@@ -7289,6 +7422,10 @@ pub(crate) struct Attributes {
     /// attribute access; a table that never held one answers them with a single
     /// atomic load instead of locking and hashing.
     has_reserved: AtomicBool,
+    /// Set once any hidden `__slots__` entry (`\0slot:<name>`) was stored. A
+    /// visible lookup on such an instance must prefer the hidden slot value
+    /// over a shadowing live-dict entry.
+    hidden_slots: AtomicBool,
     /// One bit per hash bucket of the reserved names ever stored here. A probe
     /// for a payload that cannot be present (`as_list` on a `deque`, `as_str`
     /// on a `BytesIO`, ...) answers from this word alone instead of locking
@@ -7297,11 +7434,6 @@ pub(crate) struct Attributes {
     reserved_mask: AtomicU64,
     /// Live instance mapping (`0` when `__dict__` was never materialised).
     live: AtomicI64,
-    /// Per-instance mutation version; bumped whenever this table's visible
-    /// attribute state changes. Memoised attribute lookups key on this instead
-    /// of a process-global epoch, so unrelated instances' writes keep their
-    /// cache entries valid.
-    version: AtomicU64,
 }
 
 /// Attribute tables up to this size are searched linearly, avoiding the name
@@ -7312,6 +7444,16 @@ const SMALL_ATTR_SCAN: usize = 16;
 /// edge. Python never observes it as an attribute: visible lookup reads the
 /// mapping itself, and `dir` deduplicates the `__dict__` name it already adds.
 const LIVE_DICT_KEY: &str = "__dict__";
+
+/// Reserved attribute-table prefix under which `__slots__` values are stored.
+/// Slot attributes live in hidden storage so `__dict__`/`vars()` never expose
+/// them, while descriptor access still reaches them.
+pub(crate) const SLOT_ATTR_PREFIX: &str = "\0slot:";
+
+/// Hidden attribute-table key for the slot attribute `name`.
+pub(crate) fn slot_attr_key(name: &str) -> String {
+    format!("{SLOT_ATTR_PREFIX}{name}")
+}
 
 /// Fast non-cryptographic hasher for short identifier keys (attribute, method
 /// and class-member names). `std`'s SipHash dominated attribute lookups.
@@ -7360,8 +7502,8 @@ fn reserved_name_bit(name: &str) -> u64 {
 /// The string itself is shared through a bounded thread-local interner, so
 /// inserting a common attribute name on many instances allocates the name once
 /// per thread rather than once per instance. The inherent `clone` returning an
-/// owned `String` exists for cold collector-facing call sites (`lock_attrs`
-/// copies names for `dir()`/test snapshots) that predate the shared entries.
+/// owned `String` exists for cold collector-facing call sites that copy names
+/// for `dir()`/test snapshots that predate the shared entries.
 pub(crate) struct AttrName(Arc<str>);
 
 impl AttrName {
@@ -7961,62 +8103,759 @@ impl AttrTable {
     }
 }
 
-/// Guard returned by the instance/overlay attribute-table locks.
-///
-/// The collector and cold reflection paths iterate the entries; `clone` keeps
-/// the pre-sharing `Vec<(String, i64)>` snapshot shape for callers that want
-/// owned names.
-pub(crate) struct AttributesGuard<'a> {
-    guard: MutexGuard<'a, AttrTable>,
+#[derive(Clone, Copy)]
+struct InlineSlotCacheEntry {
+    shape: usize,
+    epoch: u64,
+    generation: u64,
+    slot: u8,
+    name_len: u8,
+    name: [u8; INLINE_SLOT_NAME_MAX],
 }
 
-impl AttributesGuard<'_> {
-    #[inline]
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &(AttrName, i64)> + '_ {
-        self.guard.entries.iter()
-    }
+const EMPTY_INLINE_SLOT_CACHE: InlineSlotCacheEntry = InlineSlotCacheEntry {
+    shape: 0,
+    epoch: 0,
+    generation: 0,
+    slot: 0,
+    name_len: 0,
+    name: [0; INLINE_SLOT_NAME_MAX],
+};
 
-    #[inline]
-    #[allow(clippy::should_implement_trait)]
-    pub(crate) fn clone(&self) -> Vec<(String, i64)> {
-        self.iter()
-            .map(|(name, value)| (name.as_str().to_string(), *value))
-            .collect()
+thread_local! {
+    static INLINE_SLOT_CACHE: RefCell<[InlineSlotCacheEntry; INLINE_SLOT_CACHE_SLOTS]> =
+        const { RefCell::new([EMPTY_INLINE_SLOT_CACHE; INLINE_SLOT_CACHE_SLOTS]) };
+}
+
+#[inline]
+fn inline_slot_cache_index(shape: usize, hint_ptr: usize) -> usize {
+    let mut hash = (hint_ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (shape as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
+    hash ^= hash >> 32;
+    (hash as usize) & (INLINE_SLOT_CACHE_SLOTS - 1)
+}
+
+#[inline]
+fn inline_cache_lookup(shape: *const AttrShape, bytes: &[u8], hint_ptr: usize) -> Option<usize> {
+    if bytes.len() > INLINE_SLOT_NAME_MAX {
+        return None;
+    }
+    let shape_usize = shape as usize;
+    let epoch = class_epoch();
+    let generation = crate::heap::generation();
+    let index = inline_slot_cache_index(shape_usize, hint_ptr);
+    INLINE_SLOT_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let entry = &cache[index];
+        (entry.shape == shape_usize
+            && entry.epoch == epoch
+            && entry.generation == generation
+            && usize::from(entry.name_len) == bytes.len()
+            && &entry.name[..bytes.len()] == bytes)
+            .then_some(usize::from(entry.slot))
+    })
+}
+
+#[inline]
+fn inline_cache_store(shape: *const AttrShape, bytes: &[u8], hint_ptr: usize, slot: usize) {
+    if bytes.len() > INLINE_SLOT_NAME_MAX {
+        return;
+    }
+    let shape_usize = shape as usize;
+    let epoch = class_epoch();
+    let generation = crate::heap::generation();
+    let index = inline_slot_cache_index(shape_usize, hint_ptr);
+    let mut entry = EMPTY_INLINE_SLOT_CACHE;
+    entry.shape = shape_usize;
+    entry.epoch = epoch;
+    entry.generation = generation;
+    entry.slot = slot as u8;
+    entry.name_len = bytes.len() as u8;
+    entry.name[..bytes.len()].copy_from_slice(bytes);
+    INLINE_SLOT_CACHE.with(|cache| {
+        cache.borrow_mut()[index] = entry;
+    });
+}
+
+#[inline]
+fn order_len(order: u64) -> usize {
+    (order & ORDER_LEN_MASK) as usize
+}
+
+#[inline]
+fn order_slot(order: u64, position: usize) -> usize {
+    ((order >> (ORDER_SLOT_SHIFT + ORDER_SLOT_BITS * position as u32)) & ORDER_SLOT_MASK) as usize
+}
+
+#[inline]
+fn order_find(order: u64, slot: usize) -> Option<usize> {
+    (0..order_len(order)).find(|&position| order_slot(order, position) == slot)
+}
+
+fn order_push(order: u64, slot: usize) -> Option<u64> {
+    let len = order_len(order);
+    if len >= INLINE_ATTR_SLOTS {
+        return None;
+    }
+    let shifted = (slot as u64) << (ORDER_SLOT_SHIFT + ORDER_SLOT_BITS * len as u32);
+    Some((order & !ORDER_LEN_MASK) | ((len + 1) as u64) | shifted)
+}
+
+fn order_remove(order: u64, slot: usize) -> Option<u64> {
+    let len = order_len(order);
+    let position = (0..len).find(|&position| order_slot(order, position) == slot)?;
+    let mut bits = 0u64;
+    let mut out = 0usize;
+    for read in 0..len {
+        if read == position {
+            continue;
+        }
+        bits |=
+            (order_slot(order, read) as u64) << (ORDER_SLOT_SHIFT + ORDER_SLOT_BITS * out as u32);
+        out += 1;
+    }
+    Some((out as u64) | bits)
+}
+
+#[inline]
+fn bump_version(version: &AtomicU64, bump: bool) {
+    if bump {
+        version.fetch_add(VERSION_STEP, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 impl Attributes {
     #[inline]
-    fn new() -> Attributes {
+    pub(crate) fn new() -> Attributes {
+        Attributes::empty(ptr::null_mut())
+    }
+
+    #[inline]
+    pub(crate) fn new_inline(shape: *mut AttrShape) -> Attributes {
+        Attributes::empty(shape)
+    }
+
+    fn empty(shape: *mut AttrShape) -> Attributes {
         Attributes {
-            table: Mutex::new(AttrTable::new()),
-            has_entries: AtomicBool::new(false),
-            has_reserved: AtomicBool::new(false),
-            reserved_mask: AtomicU64::new(0),
-            live: AtomicI64::new(0),
-            version: AtomicU64::new(1),
+            shape: AtomicPtr::new(shape),
+            slots: std::array::from_fn(|_| AtomicI64::new(INLINE_ATTR_UNSET)),
+            generic: AtomicPtr::new(ptr::null_mut()),
+            state: AtomicU64::new(VERSION_STEP),
         }
     }
 
     /// Current version of the visible attribute state.
     #[inline]
     pub(crate) fn generation(&self) -> u64 {
-        self.version.load(std::sync::atomic::Ordering::Acquire)
+        self.state.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Invalidates memoised attribute lookups for this instance.
-    ///
-    /// Every caller holds the table mutex, so no two writers race on the
-    /// counter; a relaxed load plus release store replaces the lock-prefixed
-    /// read-modify-write on the hot insertion path.
     #[inline]
     fn bump_generation(&self) {
-        let next = self
-            .version
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .wrapping_add(1);
-        self.version
-            .store(next, std::sync::atomic::Ordering::Release);
+        self.state
+            .fetch_add(VERSION_STEP, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the instance still stores its attributes exclusively inline.
+    #[inline]
+    pub(crate) fn is_inline(&self) -> bool {
+        !self
+            .shape
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+            && self
+                .generic
+                .load(std::sync::atomic::Ordering::Acquire)
+                .is_null()
+    }
+
+    /// Returns the published generic table, waiting out the short spilling
+    /// sentinel when another thread is building it.
+    fn generic_ready(&self) -> Option<&'static GenericAttrs> {
+        loop {
+            let pointer = self.generic.load(std::sync::atomic::Ordering::SeqCst);
+            if pointer.is_null() {
+                return None;
+            }
+            if pointer == GENERIC_SPILLING {
+                std::hint::spin_loop();
+                continue;
+            }
+            // SAFETY: the `Box<GenericAttrs>` is published before the pointer
+            // becomes observable and lives until the instance is dropped.
+            return Some(unsafe { &*pointer });
+        }
+    }
+
+    /// Returns the generic table, creating the lazy empty table on first use.
+    fn generic_ensure(&self) -> &'static GenericAttrs {
+        loop {
+            let pointer = self.generic.load(std::sync::atomic::Ordering::Acquire);
+            if pointer.is_null() {
+                let fresh = Box::into_raw(Box::new(GenericAttrs::new()));
+                match self.generic.compare_exchange(
+                    ptr::null_mut(),
+                    GENERIC_SPILLING,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        self.generic
+                            .store(fresh, std::sync::atomic::Ordering::SeqCst);
+                        // SAFETY: freshly published and never freed while the
+                        // owning instance is alive.
+                        return unsafe { &*fresh };
+                    }
+                    Err(_) => {
+                        // SAFETY: the box was created above and is not shared.
+                        drop(unsafe { Box::from_raw(fresh) });
+                        continue;
+                    }
+                }
+            }
+            if pointer == GENERIC_SPILLING {
+                std::hint::spin_loop();
+                continue;
+            }
+            // SAFETY: as in `generic_ready`.
+            return unsafe { &*pointer };
+        }
+    }
+
+    #[inline]
+    fn inline_get_bytes_inner(&self, slot: usize) -> Option<i64> {
+        let value = self.slots[slot].load(std::sync::atomic::Ordering::Acquire);
+        (value != INLINE_ATTR_UNSET).then_some(value)
+    }
+
+    /// Looks up `bytes` in the shape, using the thread-local slot cache.
+    pub(crate) fn inline_lookup_slot_bytes(&self, bytes: &[u8], hint_ptr: usize) -> Option<usize> {
+        let shape = self.shape.load(std::sync::atomic::Ordering::Acquire);
+        if shape.is_null() {
+            return None;
+        }
+        if let Some(slot) = inline_cache_lookup(shape, bytes, hint_ptr) {
+            return Some(slot);
+        }
+        // SAFETY: the shape lives in the owning class state, which the
+        // instance's class edge keeps reachable.
+        let shape = unsafe { &*shape };
+        let slot = shape.lookup_bytes(bytes)?;
+        inline_cache_store(shape, bytes, hint_ptr, slot);
+        Some(slot)
+    }
+
+    /// Reads an inline attribute by raw name bytes, lock-free.
+    pub(crate) fn inline_get_bytes(&self, bytes: &[u8], hint_ptr: usize) -> Option<i64> {
+        let slot = self.inline_lookup_slot_bytes(bytes, hint_ptr)?;
+        self.inline_get_bytes_inner(slot)
+    }
+
+    /// Returns the shape slot for `name` in the already-loaded `shape`,
+    /// appending it when the class shape still has room. `None` means the
+    /// shape is full or absent.
+    fn inline_slot_or_insert(&self, shape: *mut AttrShape, name: &str) -> Option<usize> {
+        let bytes = name.as_bytes();
+        if bytes.starts_with(b"\0") {
+            return None;
+        }
+        if shape.is_null() {
+            return None;
+        }
+        let hint = name.as_ptr() as usize;
+        if let Some(slot) = inline_cache_lookup(shape, bytes, hint) {
+            return Some(slot);
+        }
+        // SAFETY: as in `inline_lookup_slot_bytes`.
+        let shape_ref = unsafe { &*shape };
+        let slot = shape_ref.slot_or_insert(name)?;
+        inline_cache_store(shape, bytes, hint, slot);
+        Some(slot)
+    }
+
+    #[inline]
+    fn inline_get_str(&self, name: &str) -> Option<i64> {
+        self.inline_get_bytes(name.as_bytes(), name.as_ptr() as usize)
+    }
+
+    /// Stores one inline slot value and maintains the per-instance order.
+    fn inline_store(&self, owner: i64, name: &str, slot: usize, value: i64) {
+        self.slots[slot].store(value, std::sync::atomic::Ordering::Release);
+        let mut state = self.state.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            let order = state & ORDER_MASK;
+            if order_find(order, slot).is_some() {
+                self.state
+                    .fetch_add(VERSION_STEP, std::sync::atomic::Ordering::SeqCst);
+                break;
+            }
+            let Some(next_order) = order_push(order, slot) else {
+                self.state
+                    .fetch_add(VERSION_STEP, std::sync::atomic::Ordering::SeqCst);
+                break;
+            };
+            let next = ((state & !ORDER_MASK) + VERSION_STEP) | next_order;
+            match self.state.compare_exchange_weak(
+                state,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => state = current,
+            }
+        }
+        crate::heap::write_barrier_edge(owner, value);
+        let generic = self.generic.load(std::sync::atomic::Ordering::SeqCst);
+        if !generic.is_null() {
+            self.generic_ensure()
+                .set_str(owner, name, value, &self.state, false);
+        }
+    }
+
+    /// Removes one inline slot from the order and clears its value. The
+    /// caller bumps the version and reconciles the generic table.
+    fn inline_remove_slot(&self, slot: usize) -> Option<i64> {
+        let mut state = self.state.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            let next_order = order_remove(state & ORDER_MASK, slot)?;
+            let next = (state & !ORDER_MASK) | next_order;
+            match self.state.compare_exchange_weak(
+                state,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => state = current,
+            }
+        }
+        let old = self.slots[slot].swap(INLINE_ATTR_UNSET, std::sync::atomic::Ordering::AcqRel);
+        (old != INLINE_ATTR_UNSET).then_some(old)
+    }
+
+    /// Copies the inline attributes in per-instance order into a generic
+    /// table and publishes it. Cold path.
+    pub(crate) fn spill_to_generic(&self, owner: i64) {
+        let shape = self.shape.load(std::sync::atomic::Ordering::Acquire);
+        if shape.is_null() {
+            return;
+        }
+        match self.generic.compare_exchange(
+            ptr::null_mut(),
+            GENERIC_SPILLING,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // Synchronise with inline writers' version bumps before
+                // reading the slots; writers that observe the sentinel mirror
+                // themselves through the published table.
+                let version_before = self.state.load(std::sync::atomic::Ordering::SeqCst);
+                let mut values = [0i64; INLINE_ATTR_SLOTS];
+                let mut count = 0usize;
+                let generic = self.build_generic_from_inline(shape, &mut values, &mut count);
+                if self.state.load(std::sync::atomic::Ordering::SeqCst) != version_before {
+                    std::hint::spin_loop();
+                }
+                let raw = Box::into_raw(Box::new(generic));
+                self.generic.store(raw, std::sync::atomic::Ordering::SeqCst);
+                for &value in &values[..count] {
+                    crate::heap::write_barrier_edge(owner, value);
+                }
+            }
+            Err(existing) => {
+                if existing == GENERIC_SPILLING {
+                    while self.generic.load(std::sync::atomic::Ordering::Acquire)
+                        == GENERIC_SPILLING
+                    {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_generic_from_inline(
+        &self,
+        shape: *mut AttrShape,
+        values: &mut [i64; INLINE_ATTR_SLOTS],
+        count: &mut usize,
+    ) -> GenericAttrs {
+        let generic = GenericAttrs::new();
+        // SAFETY: `shape` is live for the owning class.
+        let shape = unsafe { &*shape };
+        let mut table = generic.lock();
+        let state = self.state.load(std::sync::atomic::Ordering::Acquire);
+        let order = state & ORDER_MASK;
+        let len = order_len(order);
+        for position in 0..len {
+            let slot = order_slot(order, position);
+            let value = self.slots[slot].load(std::sync::atomic::Ordering::Acquire);
+            if value == INLINE_ATTR_UNSET {
+                continue;
+            }
+            let entry = shape.names[slot].load(std::sync::atomic::Ordering::Acquire);
+            if entry.is_null() {
+                continue;
+            }
+            // SAFETY: published shape entries are immutable and live for the
+            // class.
+            let entry = unsafe { &*entry };
+            if entry.name.starts_with('\0') {
+                generic.reserved_mask.fetch_or(
+                    reserved_name_bit(&entry.name),
+                    std::sync::atomic::Ordering::AcqRel,
+                );
+                generic
+                    .has_reserved
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            generic
+                .has_entries
+                .store(true, std::sync::atomic::Ordering::Release);
+            table
+                .entries
+                .set_value_locked(&entry.name, value, || AttrName::new(&entry.name));
+            if *count < INLINE_ATTR_SLOTS {
+                values[*count] = value;
+                *count += 1;
+            }
+        }
+        drop(table);
+        generic
+    }
+
+    /// The live mapping backing `obj.__dict__`, if one was materialised.
+    #[inline]
+    pub(crate) fn live_dict(&self) -> Option<i64> {
+        let pointer = self.generic.load(std::sync::atomic::Ordering::Acquire);
+        if pointer.is_null() || pointer == GENERIC_SPILLING {
+            return None;
+        }
+        // SAFETY: published generic table; never freed while the instance lives.
+        unsafe { &*pointer }.live_dict()
+    }
+
+    /// Whether this table has ever stored a reserved (NUL-prefixed) entry.
+    #[inline]
+    pub(crate) fn may_have_reserved_attrs(&self) -> bool {
+        let pointer = self.generic.load(std::sync::atomic::Ordering::Acquire);
+        if pointer.is_null() || pointer == GENERIC_SPILLING {
+            return false;
+        }
+        // SAFETY: published generic table; never freed while the instance lives.
+        unsafe { &*pointer }
+            .has_reserved
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Returns the value of `name`, in insertion order.
+    pub(crate) fn get(&self, name: &str) -> Option<i64> {
+        let pointer = self.generic.load(std::sync::atomic::Ordering::Acquire);
+        if !pointer.is_null() {
+            let generic = self.generic_ready()?;
+            return generic.get(name);
+        }
+        if self
+            .shape
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+        {
+            return None;
+        }
+        self.inline_get_str(name)
+    }
+
+    /// Batch counterpart of [`Self::get`], taking the generic table lock once
+    /// when the table exists and reading inline slots directly otherwise.
+    pub(crate) fn get_attrs(&self, names: &[&str], out: &mut [Option<i64>]) {
+        let pointer = self.generic.load(std::sync::atomic::Ordering::Acquire);
+        if !pointer.is_null() {
+            if let Some(generic) = self.generic_ready() {
+                generic.get_attrs(names, out);
+            } else {
+                out.fill(None);
+            }
+            return;
+        }
+        if self
+            .shape
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+        {
+            out.fill(None);
+            return;
+        }
+        out.fill(None);
+        for (slot, &name) in out.iter_mut().zip(names.iter()) {
+            *slot = self.inline_get_str(name);
+        }
+    }
+
+    /// Sets `name` to `value`, keeping the first insertion position.
+    pub(crate) fn set(&self, owner: i64, name: String, value: i64) {
+        self.set_str(owner, &name, value);
+    }
+
+    /// [`Self::set`] taking a borrowed name.
+    #[inline]
+    pub(crate) fn set_str(&self, owner: i64, name: &str, value: i64) {
+        let reserved = name.starts_with('\u{0}');
+        let shape = self.shape.load(std::sync::atomic::Ordering::Acquire);
+        if !shape.is_null() {
+            let generic = self.generic.load(std::sync::atomic::Ordering::Acquire);
+            if !reserved {
+                if generic.is_null() {
+                    if let Some(slot) = self.inline_slot_or_insert(shape, name) {
+                        self.inline_store(owner, name, slot, value);
+                        return;
+                    }
+                    self.spill_to_generic(owner);
+                }
+                self.generic_ensure()
+                    .set_str(owner, name, value, &self.state, true);
+                return;
+            }
+            if generic.is_null() {
+                self.spill_to_generic(owner);
+            }
+            self.generic_ensure()
+                .set_str(owner, name, value, &self.state, true);
+            return;
+        }
+        self.generic_ensure()
+            .set_str(owner, name, value, &self.state, true);
+    }
+
+    /// Sets every `(name, value)` pair with one generic table lock when no
+    /// live `__dict__` mapping exists, falling back to per-pair [`Self::set_str`]
+    /// otherwise. Preserves first-insertion order and overwrite semantics.
+    pub(crate) fn set_attrs_str(&self, owner: i64, pairs: &[(&str, i64)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        let has_reserved = pairs.iter().any(|(name, _)| name.starts_with('\u{0}'));
+        if !has_reserved && self.is_inline() {
+            for &(name, value) in pairs {
+                self.set_str(owner, name, value);
+            }
+            return;
+        }
+        if !self
+            .shape
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+            && self
+                .generic
+                .load(std::sync::atomic::Ordering::Acquire)
+                .is_null()
+        {
+            self.spill_to_generic(owner);
+        }
+        self.generic_ensure()
+            .set_attrs_str(owner, pairs, &self.state, true);
+    }
+
+    /// Copies the `(name, value)` pairs in insertion order.
+    pub(crate) fn snapshot(&self) -> Vec<(String, i64)> {
+        loop {
+            let pointer = self.generic.load(std::sync::atomic::Ordering::Acquire);
+            if !pointer.is_null() {
+                if let Some(generic) = self.generic_ready() {
+                    return generic.snapshot();
+                }
+                continue;
+            }
+            let shape = self.shape.load(std::sync::atomic::Ordering::Acquire);
+            if shape.is_null() {
+                return Vec::new();
+            }
+            let state = self.state.load(std::sync::atomic::Ordering::SeqCst);
+            // SAFETY: shape lives with the owning class.
+            let shape = unsafe { &*shape };
+            let order = state & ORDER_MASK;
+            let len = order_len(order);
+            let mut pairs = Vec::with_capacity(len);
+            for position in 0..len {
+                let slot = order_slot(order, position);
+                let value = self.slots[slot].load(std::sync::atomic::Ordering::Acquire);
+                if value == INLINE_ATTR_UNSET {
+                    continue;
+                }
+                let entry = shape.names[slot].load(std::sync::atomic::Ordering::Acquire);
+                if entry.is_null() {
+                    continue;
+                }
+                // SAFETY: published shape entries are immutable.
+                let entry = unsafe { &*entry };
+                if entry.name.starts_with('\0') {
+                    continue;
+                }
+                pairs.push((entry.name.to_string(), value));
+            }
+            if self.state.load(std::sync::atomic::Ordering::SeqCst) == state
+                && self
+                    .generic
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    .is_null()
+            {
+                return pairs;
+            }
+        }
+    }
+
+    /// Removes `name` and returns its value, or `None` when the attribute does
+    /// not exist.
+    pub(crate) fn remove(&self, name: &str) -> Option<i64> {
+        let reserved = name.starts_with('\u{0}');
+        if !self
+            .generic
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+        {
+            let generic = self.generic_ready()?;
+            return generic.remove(name, &self.state, true);
+        }
+        if !reserved
+            && !self
+                .shape
+                .load(std::sync::atomic::Ordering::Acquire)
+                .is_null()
+        {
+            let slot = self.inline_lookup_slot_bytes(name.as_bytes(), name.as_ptr() as usize)?;
+            let old = self.inline_remove_slot(slot)?;
+            self.bump_generation();
+            if !self
+                .generic
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .is_null()
+            {
+                self.generic_ensure().remove(name, &self.state, false);
+            }
+            return Some(old);
+        }
+        None
+    }
+
+    /// Installs the live mapping for `owner`, migrating the visible entries.
+    pub(crate) fn ensure_live_dict(&self, owner: i64) -> Option<i64> {
+        if !self
+            .shape
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+            && self
+                .generic
+                .load(std::sync::atomic::Ordering::Acquire)
+                .is_null()
+        {
+            self.spill_to_generic(owner);
+        }
+        let generic = self.generic_ensure();
+        generic.ensure_live_dict(owner, &self.state, true)
+    }
+
+    /// Adopts `mapping` as `owner`'s instance dictionary (`obj.__dict__ = d`).
+    pub(crate) fn adopt_live_dict(&self, owner: i64, mapping: i64) {
+        if !self
+            .shape
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+            && self
+                .generic
+                .load(std::sync::atomic::Ordering::Acquire)
+                .is_null()
+        {
+            self.spill_to_generic(owner);
+        }
+        let generic = self.generic_ensure();
+        generic.adopt_live_dict(owner, mapping, &self.state, true);
+    }
+
+    /// Detaches `obj.__dict__` (`del obj.__dict__`).
+    pub(crate) fn delete_live_dict(&self) {
+        let pointer = self.generic.load(std::sync::atomic::Ordering::Acquire);
+        if !pointer.is_null() {
+            if let Some(generic) = self.generic_ready() {
+                generic.delete_live_dict(&self.state, true);
+            }
+            return;
+        }
+        if self
+            .shape
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+        {
+            self.bump_generation();
+            return;
+        }
+        loop {
+            let state = self.state.load(std::sync::atomic::Ordering::Acquire);
+            let order = state & ORDER_MASK;
+            if order_len(order) == 0 {
+                break;
+            }
+            let slot = order_slot(order, 0);
+            let Some(next_order) = order_remove(order, slot) else {
+                break;
+            };
+            let next = (state & !ORDER_MASK) | next_order;
+            if self
+                .state
+                .compare_exchange(
+                    state,
+                    next,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            let _ = self.slots[slot].swap(INLINE_ATTR_UNSET, std::sync::atomic::Ordering::AcqRel);
+        }
+        if !self
+            .generic
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+        {
+            if let Some(generic) = self.generic_ready() {
+                generic.delete_live_dict(&self.state, false);
+            }
+        }
+        self.bump_generation();
+    }
+
+    /// Traces every GC-visible attribute value.
+    pub(crate) fn trace_values<F: FnMut(i64)>(&self, mark: &mut F) {
+        let pointer = self.generic.load(std::sync::atomic::Ordering::Acquire);
+        if pointer.is_null() || pointer == GENERIC_SPILLING {
+            for slot in &self.slots {
+                let value = slot.load(std::sync::atomic::Ordering::Acquire);
+                if value != INLINE_ATTR_UNSET {
+                    mark(value);
+                }
+            }
+            return;
+        }
+        // SAFETY: published generic table; never freed while the instance lives.
+        unsafe { &*pointer }.trace_values(mark);
+    }
+}
+
+impl GenericAttrs {
+    #[inline]
+    fn new() -> GenericAttrs {
+        GenericAttrs {
+            table: Mutex::new(AttrTable::new()),
+            has_entries: AtomicBool::new(false),
+            has_reserved: AtomicBool::new(false),
+            hidden_slots: AtomicBool::new(false),
+            reserved_mask: AtomicU64::new(0),
+            live: AtomicI64::new(0),
+        }
     }
 
     /// Locks the table, ignoring poisoning: a panic in user code must not make
@@ -8030,7 +8869,7 @@ impl Attributes {
 
     /// The live mapping backing `obj.__dict__`, if one was materialised.
     #[inline]
-    pub(crate) fn live_dict(&self) -> Option<i64> {
+    fn live_dict(&self) -> Option<i64> {
         let mapping = self.live.load(std::sync::atomic::Ordering::Acquire);
         (mapping != 0).then_some(mapping)
     }
@@ -8044,12 +8883,6 @@ impl Attributes {
             .collect()
     }
 
-    /// Whether this table has ever stored a reserved (NUL-prefixed) entry.
-    #[inline]
-    pub(crate) fn may_have_reserved_attrs(&self) -> bool {
-        self.has_reserved.load(std::sync::atomic::Ordering::Acquire)
-    }
-
     /// The value stored under `name` in a live mapping, if any.
     fn live_lookup(mapping: i64, name: &str) -> Option<i64> {
         dict_data(mapping).and_then(|dict| {
@@ -8058,16 +8891,7 @@ impl Attributes {
         })
     }
 
-    /// Returns the value of `name`, in insertion order.
-    ///
-    /// A visible name reads the live mapping when one exists; the entries
-    /// mirror is only a reflection cache and may lag behind direct
-    /// `__dict__` mutations.
-    pub(crate) fn get(&self, name: &str) -> Option<i64> {
-        // Fast path: a table that has never stored an entry (and never
-        // materialised `__dict__`) has nothing to find. `has_entries` is
-        // published before any entry or live mapping, so one load answers the
-        // common class-overlay/empty-instance miss.
+    fn get(&self, name: &str) -> Option<i64> {
         if !self.has_entries.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
@@ -8082,35 +8906,30 @@ impl Attributes {
         {
             return None;
         }
+        if !reserved && self.hidden_slots.load(std::sync::atomic::Ordering::Acquire) {
+            let hidden = slot_attr_key(name);
+            let table = self.lock();
+            if let Some(value) = table.lookup_value_shared(&hidden) {
+                return Some(value);
+            }
+        }
         if !reserved {
             if let Some(mapping) = self.live_dict() {
-                return Attributes::live_lookup(mapping, name);
+                return GenericAttrs::live_lookup(mapping, name);
             }
         }
         let table = self.lock();
-        // `__dict__` may have been materialised while we waited for the lock;
-        // the visible entries then live in the mapping, not the table. All
-        // `live` writers hold the table lock, so the load under the lock only
-        // needs relaxed ordering.
         if !reserved {
             let mapping = self.live.load(std::sync::atomic::Ordering::Relaxed);
             if mapping != 0 {
                 drop(table);
-                return Attributes::live_lookup(mapping, name);
+                return GenericAttrs::live_lookup(mapping, name);
             }
         }
         table.lookup_value_shared(name)
     }
 
-    /// Batch counterpart of [`Self::get`] taking the table lock once.
-    ///
-    /// Scans without allocating so it is safe for the collector-facing
-    /// insertion-barrier ordering: no lock is held across GC allocation.
     fn get_attrs(&self, names: &[&str], out: &mut [Option<i64>]) {
-        // Every slot of `out` is written (including misses) so callers do not
-        // need a separate initialising pass. `has_entries` is published before
-        // any reserved entry or live mapping, so an empty table has no matches
-        // of either kind.
         if !self.has_entries.load(std::sync::atomic::Ordering::Acquire) {
             out.fill(None);
             return;
@@ -8134,7 +8953,6 @@ impl Attributes {
             }
         }
         let table = self.lock();
-        // All `live` writers hold the table lock; relaxed is sufficient here.
         let live = self.live.load(std::sync::atomic::Ordering::Relaxed);
         let mut flags_loaded = false;
         let mut has_reserved = false;
@@ -8156,15 +8974,13 @@ impl Attributes {
                     None
                 };
             } else if live != 0 {
-                *slot = Attributes::live_lookup(live, name);
+                *slot = GenericAttrs::live_lookup(live, name);
             } else {
                 *slot = table.lookup_value_shared(name);
             }
         }
     }
 
-    /// Inserts one pair into a locked table without publishing the atomic
-    /// flags; the caller already owns those publications.
     #[inline]
     fn insert_pair_locked(table: &mut AttrTable, owner: i64, name: &str, value: i64) {
         table
@@ -8173,30 +8989,42 @@ impl Attributes {
         crate::heap::write_barrier_edge(owner, value);
     }
 
-    /// Stores one visible pair in a locked table: publishes `has_entries`,
-    /// performs the insertion (with its barrier) and bumps the generation.
     #[inline]
-    fn set_plain_entry(&self, table: &mut AttrTable, owner: i64, name: &str, value: i64) {
+    fn set_plain_entry(
+        &self,
+        table: &mut AttrTable,
+        owner: i64,
+        name: &str,
+        value: i64,
+        version: &AtomicU64,
+        bump: bool,
+    ) {
         self.has_entries
             .store(true, std::sync::atomic::Ordering::Release);
-        Attributes::insert_pair_locked(table, owner, name, value);
-        self.bump_generation();
+        GenericAttrs::insert_pair_locked(table, owner, name, value);
+        bump_version(version, bump);
     }
 
-    /// Reserved (`\0`-prefixed) counterpart of [`Self::set_plain_entry`].
-    fn set_reserved_entry(&self, table: &mut AttrTable, owner: i64, name: &str, value: i64) {
-        // The mask is published before `has_reserved`, so a reader that sees
-        // the flag also sees the bit.
+    fn set_reserved_entry(
+        &self,
+        table: &mut AttrTable,
+        owner: i64,
+        name: &str,
+        value: i64,
+        version: &AtomicU64,
+        bump: bool,
+    ) {
         self.reserved_mask
             .fetch_or(reserved_name_bit(name), std::sync::atomic::Ordering::AcqRel);
         self.has_reserved
             .store(true, std::sync::atomic::Ordering::Release);
-        self.set_plain_entry(table, owner, name, value);
+        if name.starts_with(SLOT_ATTR_PREFIX) {
+            self.hidden_slots
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.set_plain_entry(table, owner, name, value, version, bump);
     }
 
-    /// Inserts a batch into a locked table. The reserved flags and
-    /// `has_entries` were published by the caller once, before any entry
-    /// became visible; names are interned only for new entries.
     fn insert_batch_locked(table: &mut AttrTable, owner: i64, pairs: &[(&str, i64)]) {
         ATTR_NAMES.with(|cache| {
             let mut cache = cache.borrow_mut();
@@ -8209,53 +9037,42 @@ impl Attributes {
         });
     }
 
-    /// Sets `name` to `value`, keeping the first insertion position. The
-    /// insertion barrier is published while the table is still locked, so a
-    /// concurrent marker cannot miss the new edge.
-    pub(crate) fn set(&self, owner: i64, name: String, value: i64) {
-        self.set_str(owner, &name, value);
-    }
-
-    /// [`Self::set`] taking a borrowed name, allocating the key only when an
-    /// entry must actually be inserted.
     #[inline]
-    pub(crate) fn set_str(&self, owner: i64, name: &str, value: i64) {
+    fn set_str(&self, owner: i64, name: &str, value: i64, version: &AtomicU64, bump: bool) {
         if name.starts_with('\u{0}') {
-            self.set_reserved_str(owner, name, value);
+            self.set_reserved_str(owner, name, value, version, bump);
             return;
         }
-        // Common case: no live `__dict__` mapping. Take the table lock and
-        // check `live` once under it; every `live` writer holds this lock, so
-        // the relaxed load observes the committed mapping without a second
-        // atomic load on the plain-instance insertion path.
         let mut table = self.lock();
         if self.live.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-            self.set_plain_entry(&mut table, owner, name, value);
+            self.set_plain_entry(&mut table, owner, name, value, version, bump);
             return;
         }
         drop(table);
-        self.set_live_str(owner, name, value);
+        self.set_live_str(owner, name, value, version, bump);
     }
 
-    /// Reserved attribute insertion, kept out of line so the plain-instance
-    /// fast path stays small.
     #[inline(never)]
-    fn set_reserved_str(&self, owner: i64, name: &str, value: i64) {
+    fn set_reserved_str(
+        &self,
+        owner: i64,
+        name: &str,
+        value: i64,
+        version: &AtomicU64,
+        bump: bool,
+    ) {
         let mut table = self.lock();
-        self.set_reserved_entry(&mut table, owner, name, value);
+        self.set_reserved_entry(&mut table, owner, name, value, version, bump);
     }
 
-    /// Inserts into a live `__dict__` mapping, allocating the Python key
-    /// outside the table lock (allocation can collect, and the collector takes
-    /// this lock while tracing the instance).
     #[inline(never)]
-    fn set_live_str(&self, owner: i64, name: &str, value: i64) {
+    fn set_live_str(&self, owner: i64, name: &str, value: i64, version: &AtomicU64, bump: bool) {
         loop {
             let mapping = self.live.load(std::sync::atomic::Ordering::Acquire);
             if mapping == 0 {
                 let mut table = self.lock();
                 if self.live.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-                    self.set_plain_entry(&mut table, owner, name, value);
+                    self.set_plain_entry(&mut table, owner, name, value, version, bump);
                     return;
                 }
                 continue;
@@ -8265,23 +9082,19 @@ impl Attributes {
             let _ = crate::heap::root_values(&[key]);
             let table = self.lock();
             if self.live.load(std::sync::atomic::Ordering::Relaxed) != mapping {
-                // `__dict__` was replaced while the key was allocated.
                 drop(table);
                 crate::heap::release_roots(roots);
                 continue;
             }
             crate::container::dict_set(mapping, key, value);
-            self.bump_generation();
+            bump_version(version, bump);
             drop(table);
             crate::heap::release_roots(roots);
             return;
         }
     }
 
-    /// Sets every `(name, value)` pair with one table lock when no live
-    /// `__dict__` mapping exists, falling back to per-pair [`Self::set_str`]
-    /// otherwise. Preserves first-insertion order and overwrite semantics.
-    pub(crate) fn set_attrs_str(&self, owner: i64, pairs: &[(&str, i64)]) {
+    fn set_attrs_str(&self, owner: i64, pairs: &[(&str, i64)], version: &AtomicU64, bump: bool) {
         if pairs.is_empty() {
             return;
         }
@@ -8291,55 +9104,49 @@ impl Attributes {
                 drop(table);
                 if self.live.load(std::sync::atomic::Ordering::Acquire) != 0 {
                     for &(name, value) in pairs {
-                        self.set_str(owner, name, value);
+                        self.set_str(owner, name, value, version, bump);
                     }
                     return;
                 }
-                // A live mapping was installed and then deleted while waiting
-                // for the lock; retry the batch path.
                 continue;
             }
             let mut any_reserved = false;
             let mut reserved_bits = 0u64;
+            let mut any_hidden_slots = false;
             for &(name, _) in pairs {
                 if name.starts_with('\u{0}') {
                     any_reserved = true;
                     reserved_bits |= reserved_name_bit(name);
                 }
+                if name.starts_with(SLOT_ATTR_PREFIX) {
+                    any_hidden_slots = true;
+                }
             }
             if any_reserved {
-                // The mask is published before `has_reserved`, so a reader
-                // that sees the flag also sees the bit.
                 self.reserved_mask
                     .fetch_or(reserved_bits, std::sync::atomic::Ordering::AcqRel);
                 self.has_reserved
                     .store(true, std::sync::atomic::Ordering::Release);
             }
+            if any_hidden_slots {
+                self.hidden_slots
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             self.has_entries
                 .store(true, std::sync::atomic::Ordering::Release);
             if table.entries.is_empty() {
-                // Fresh instance batch: one allocation sized for every pair.
                 table.entries.reserve(pairs.len());
             }
-            Attributes::insert_batch_locked(&mut table, owner, pairs);
-            self.bump_generation();
+            GenericAttrs::insert_batch_locked(&mut table, owner, pairs);
+            bump_version(version, bump);
             return;
         }
     }
 
-    /// Copies the `(name, value)` pairs in insertion order.
-    ///
-    /// The snapshot takes the table lock only for the clone and owns its names,
-    /// so the caller may allocate (which can collect) afterwards without
-    /// holding the guard. When a live mapping exists it is authoritative for
-    /// the visible names and reserved entries are appended before them.
-    pub(crate) fn snapshot(&self) -> Vec<(String, i64)> {
+    fn snapshot(&self) -> Vec<(String, i64)> {
         loop {
             let Some(mapping) = self.live_dict() else {
                 let table = self.lock();
-                // A concurrent `__dict__` access may have just migrated the
-                // visible entries into a mapping; retry instead of returning
-                // the now-hidden part of the table.
                 if self.live_dict().is_none() {
                     return table
                         .entries
@@ -8367,16 +9174,13 @@ impl Attributes {
         }
     }
 
-    /// Removes `name` and returns its value, or `None` when the attribute does
-    /// not exist. The dropped edge is safe for an in-progress marking cycle:
-    /// the value was already marked when the edge was published.
-    pub(crate) fn remove(&self, name: &str) -> Option<i64> {
+    fn remove(&self, name: &str, version: &AtomicU64, bump: bool) -> Option<i64> {
         if name.starts_with('\u{0}') {
             let mut table = self.lock();
             let position = table.lookup_shared(name)?;
             let removed = table.entries.remove(position).1;
             table.entries.invalidate_index();
-            self.bump_generation();
+            bump_version(version, bump);
             return Some(removed);
         }
         loop {
@@ -8387,21 +9191,18 @@ impl Attributes {
                     let position = table.lookup_shared(name)?;
                     let removed = table.entries.remove(position).1;
                     table.entries.invalidate_index();
-                    self.bump_generation();
+                    bump_version(version, bump);
                     return Some(removed);
                 }
                 continue;
             }
             let removed = {
                 let mut dict = dict_pairs_mut(mapping)?;
-                // The guard's backing slice may contain tombstones; only live
-                // entries are candidates for removal.
                 let key = dict
                     .live_entries()
                     .find_map(|(key, _)| (as_str(key) == Some(name)).then_some(key))?;
                 dict.remove(key).map(|(_, value)| value)
             };
-            // Keep the reflection cache from resurrecting the removed name.
             let mut table = self.lock();
             if self.live.load(std::sync::atomic::Ordering::Acquire) == mapping {
                 if let Some(position) = table.lookup_shared(name) {
@@ -8410,27 +9211,21 @@ impl Attributes {
                 }
             }
             if removed.is_some() {
-                self.bump_generation();
+                bump_version(version, bump);
             }
             drop(table);
             return removed;
         }
     }
 
-    /// Installs the live mapping for `owner`, migrating the visible entries.
-    ///
-    /// The mapping is built outside the table lock (allocation may collect).
-    /// At commit the table is locked, a concurrent mapping installed by another
-    /// thread wins, and a visible attribute written while the mapping was
-    /// built aborts the attempt so the retry migrates it too.
-    pub(crate) fn ensure_live_dict(&self, owner: i64) -> Option<i64> {
+    fn ensure_live_dict(&self, owner: i64, version: &AtomicU64, bump: bool) -> Option<i64> {
         if let Some(mapping) = self.live_dict() {
             return Some(mapping);
         }
         loop {
             let snapshot = {
                 let table = self.lock();
-                Attributes::visible_pairs(&table.entries)
+                GenericAttrs::visible_pairs(&table.entries)
             };
             let owner_root = crate::heap::root_values(&[owner]);
             let mapping = dict_new(Vec::new());
@@ -8449,7 +9244,7 @@ impl Attributes {
                 crate::heap::release_roots(owner_root);
                 return Some(existing);
             }
-            let current = Attributes::visible_pairs(&table.entries);
+            let current = GenericAttrs::visible_pairs(&table.entries);
             if current != snapshot {
                 drop(table);
                 crate::heap::release_roots(mapping_root);
@@ -8466,7 +9261,7 @@ impl Attributes {
                 .store(true, std::sync::atomic::Ordering::Release);
             self.live
                 .store(mapping, std::sync::atomic::Ordering::Release);
-            self.bump_generation();
+            bump_version(version, bump);
             drop(table);
             crate::heap::release_roots(mapping_root);
             crate::heap::release_roots(owner_root);
@@ -8474,11 +9269,7 @@ impl Attributes {
         }
     }
 
-    /// Adopts `mapping` as `owner`'s instance dictionary (`obj.__dict__ = d`).
-    ///
-    /// The mapping object itself becomes the live dictionary, matching
-    /// CPython identity, and the reserved entries survive the replacement.
-    pub(crate) fn adopt_live_dict(&self, owner: i64, mapping: i64) {
+    fn adopt_live_dict(&self, owner: i64, mapping: i64, version: &AtomicU64, bump: bool) {
         let roots = crate::heap::root_values(&[owner, mapping]);
         {
             let mut table = self.lock();
@@ -8497,57 +9288,32 @@ impl Attributes {
                 .store(true, std::sync::atomic::Ordering::Release);
             self.live
                 .store(mapping, std::sync::atomic::Ordering::Release);
-            self.bump_generation();
+            bump_version(version, bump);
         }
         crate::heap::release_roots(roots);
     }
 
-    /// Detaches `obj.__dict__` (`del obj.__dict__`).
-    ///
-    /// The live mapping and every visible entry are dropped; reserved
-    /// (`\0`-prefixed) runtime entries and their GC edges stay. The next
-    /// `instance_dict` call materialises a fresh empty mapping, like CPython's
-    /// managed dict being re-created on demand after the deletion.
-    fn delete_live_dict(&self) {
+    fn delete_live_dict(&self, version: &AtomicU64, bump: bool) {
         let mut table = self.lock();
         table
             .entries
             .retain(|(name, _)| name.as_str().starts_with('\u{0}'));
         table.entries.invalidate_index();
         self.live.store(0, std::sync::atomic::Ordering::Release);
-        self.bump_generation();
+        bump_version(version, bump);
     }
 
-    /// Refreshes the entries mirror from the live mapping so reflection
-    /// (`dir`, `gc.get_objects`) sees direct `obj.__dict__` mutations.
-    ///
-    /// The mirror is redundant for reachability: the mapping itself is a
-    /// traced edge of the instance, so a stale mirror cannot lose a child.
-    fn sync_live_mirror(&self) {
-        let Some(mapping) = self.live_dict() else {
-            return;
-        };
-        let visible: Vec<(AttrName, i64)> = match dict_data(mapping) {
-            Some(dict) => dict
-                .live_entries()
-                .filter_map(|(key, value)| as_str(key).map(|name| (AttrName::new(name), value)))
-                .collect(),
-            None => return,
-        };
-        let live_name = AttrName::new(LIVE_DICT_KEY);
-        let mut table = self.lock();
-        if self.live.load(std::sync::atomic::Ordering::Acquire) != mapping {
-            return;
+    fn trace_values<F: FnMut(i64)>(&self, mark: &mut F) {
+        let table = self.lock();
+        for (_, value) in table.entries.iter() {
+            mark(*value);
         }
-        table
-            .entries
-            .retain(|(name, _)| name.as_str().starts_with('\u{0}'));
-        table.entries.push((live_name, mapping));
-        table.entries.extend(visible);
-        table.entries.invalidate_index();
-        self.bump_generation();
     }
 }
+
+/// Sentinel values of [`ClassState::native_exception_tag`].
+pub(crate) const NATIVE_EXCEPTION_TAG_UNKNOWN: u64 = u64::MAX;
+pub(crate) const NATIVE_EXCEPTION_TAG_NONE: u64 = u64::MAX - 1;
 
 /// State of a class object: its Python-visible name, its bases, its C3
 /// linearization, its methods, the attributes frozen when the class statement
@@ -8585,6 +9351,8 @@ pub(crate) struct ClassState {
     pub(crate) attr_positions: NameMap<usize>,
     /// Attributes assigned through `Cls.name = value` after creation.
     pub(crate) overlay: Attributes,
+    /// Append-only inline attribute layout shared by instances of the class.
+    pub(crate) shape: AttrShape,
     /// Names removed through `del Cls.name` after creation.
     pub(crate) deleted: Mutex<Vec<String>>,
     /// Set once any name has ever been deleted. Only flips false→true, so a
@@ -8592,6 +9360,9 @@ pub(crate) struct ClassState {
     has_deleted: AtomicBool,
     /// `__slots__` names; empty when the class has an instance `__dict__`.
     pub(crate) slots: Vec<String>,
+    /// Whether this class or any MRO ancestor declares a real slot (a slot
+    /// other than the `__dict__`/`__weakref__` markers).
+    pub(crate) has_slots: bool,
     /// Whether instances of the class have a `__dict__`. False for a
     /// slots-only class (a `__slots__` declaration without `"__dict__"`),
     /// which rejects attributes outside `slots`.
@@ -8601,6 +9372,10 @@ pub(crate) struct ClassState {
     /// Marker bits of this class and every ancestor in `mro` (matching the
     /// frozen own-attribute probes `class_carries_marker` used to perform).
     pub(crate) marker_bits: u32,
+    /// Memoised [`crate::exc::exception_tag_of_class`] answer: the native
+    /// exception tag, [`NATIVE_EXCEPTION_TAG_NONE`], or
+    /// [`NATIVE_EXCEPTION_TAG_UNKNOWN`] before the first lookup.
+    pub(crate) native_exception_tag: AtomicU64,
 }
 
 impl ClassState {
@@ -8613,14 +9388,6 @@ impl ClassState {
     fn attr(&self, name: &str) -> Option<i64> {
         let position = *self.attr_positions.get(name)?;
         Some(self.attrs[position].1)
-    }
-
-    /// Locks the post-creation overlay for the collector; the guard must stay
-    /// alive until the marker turns the class black.
-    pub(crate) fn lock_overlay(&self) -> AttributesGuard<'_> {
-        AttributesGuard {
-            guard: self.overlay.lock(),
-        }
     }
 
     /// Locks the deleted-name list, ignoring poisoning.
@@ -8646,21 +9413,6 @@ impl ClassState {
 pub(crate) struct InstanceState {
     pub(crate) class: i64,
     pub(crate) attrs: Attributes,
-}
-
-impl InstanceState {
-    /// Locks the attribute table for the collector: the guard must stay alive
-    /// until the marker turns the instance black.
-    ///
-    /// The visible mirror is refreshed first so reflection sees direct
-    /// `obj.__dict__` mutations; the mapping itself is already a traced edge,
-    /// so GC correctness does not depend on the mirror.
-    pub(crate) fn lock_attrs(&self) -> AttributesGuard<'_> {
-        self.attrs.sync_live_mirror();
-        AttributesGuard {
-            guard: self.attrs.lock(),
-        }
-    }
 }
 
 /// Payload of a `memoryview` value.
@@ -8922,16 +9674,6 @@ pub(crate) struct ExcInstanceState {
     pub(crate) attrs: Attributes,
 }
 
-impl ExcInstanceState {
-    /// Locks the attribute table for the collector: the guard must stay alive
-    /// until the marker turns the instance black.
-    pub(crate) fn lock_attrs(&self) -> AttributesGuard<'_> {
-        AttributesGuard {
-            guard: self.attrs.lock(),
-        }
-    }
-}
-
 /// Binding kind of a [`DescriptorState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DescriptorKind {
@@ -8982,7 +9724,7 @@ pub(crate) struct DescriptorState {
     /// later `__doc__` assignment). `property_copy` consults it so that a
     /// `.getter(new)` copy prefers the *new* getter's docstring.
     pub(crate) getter_doc: bool,
-    attrs: Attributes,
+    pub(crate) attrs: Attributes,
 }
 
 impl DescriptorState {
@@ -9025,14 +9767,6 @@ impl DescriptorState {
     /// reaches the collector through [`Attributes::set`].
     pub(crate) fn set_attr(&self, owner: i64, name: String, value: i64) {
         self.attrs.set(owner, name, value);
-    }
-
-    /// Locks the attribute table for the collector, which must keep the guard
-    /// until the marker turns the descriptor black.
-    pub(crate) fn lock_attrs(&self) -> AttributesGuard<'_> {
-        AttributesGuard {
-            guard: self.attrs.lock(),
-        }
     }
 }
 
@@ -11470,19 +12204,15 @@ pub(crate) fn exception_ext_object(v: i64) -> Option<i64> {
 }
 
 /// Borrows the state of a class object.
+#[inline]
 pub(crate) fn as_class(v: i64) -> Option<&'static ClassState> {
-    if !is_heap(v) {
-        return None;
-    }
     // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
     if obj.kind != KIND_CLASS {
         return None;
     }
-    match obj.data_ref() {
-        ObjDataRef::Class(state) => Some(state),
-        _ => None,
-    }
+    // SAFETY: KIND_CLASS payloads are allocated as `ClassState`.
+    Some(unsafe { &*(obj.data as *const ClassState) })
 }
 
 /// Borrows the state of a module value.
@@ -11768,18 +12498,13 @@ pub(crate) fn namedtuple_values(instance: i64) -> Option<Vec<i64>> {
 
 #[inline]
 pub(crate) fn as_instance(v: i64) -> Option<&'static InstanceState> {
-    if !is_heap(v) {
-        return None;
-    }
     // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
     if obj.kind != KIND_INSTANCE {
         return None;
     }
-    match obj.data_ref() {
-        ObjDataRef::Instance(state) => Some(state),
-        _ => None,
-    }
+    // SAFETY: KIND_INSTANCE payloads are allocated as `InstanceState`.
+    Some(unsafe { &*(obj.data as *const InstanceState) })
 }
 
 /// The class of an instance-like value (a class instance or a user-defined
@@ -11866,8 +12591,13 @@ pub(crate) fn instance_set_attrs_str(obj: i64, pairs: &[(&str, i64)]) {
 /// without re-entering the Python-level descriptor machinery.
 pub(crate) fn instance_visible_pairs(v: i64) -> Option<Vec<(String, i64)>> {
     let attrs = instance_attributes(v)?;
-    let table = attrs.lock();
-    Some(Attributes::visible_pairs(&table.entries))
+    Some(
+        attrs
+            .snapshot()
+            .into_iter()
+            .filter(|(name, _)| !name.starts_with('\u{0}'))
+            .collect(),
+    )
 }
 
 /// Borrows the payload of a PEP 750 `Template` value.
@@ -12499,6 +13229,54 @@ pub(crate) fn class_has_dict(class: i64) -> bool {
         })
 }
 
+/// Whether `class` or any MRO ancestor declares a real `__slots__` name.
+///
+/// The `__dict__`/`__weakref__` markers are not storage slots: a class listing
+/// only those behaves like an ordinary dictionary-bearing class.
+fn slot_name_is_real(slot: &str) -> bool {
+    slot != "__dict__" && slot != "__weakref__"
+}
+
+/// Whether `class` declares `name` in `__slots__`, on itself or an ancestor.
+pub(crate) fn class_defines_slot(class: i64, name: &str) -> bool {
+    if !slot_name_is_real(name) {
+        return false;
+    }
+    class_mro_iter(class, |ancestor| {
+        as_class(ancestor).is_some_and(|state| {
+            state
+                .slots
+                .iter()
+                .any(|slot| slot_name_is_real(slot) && slot == name)
+        })
+    })
+}
+
+/// Whether `class` or a non-`object` ancestor gives instances a dictionary.
+///
+/// The cached native `object` ancestor's `has_dict` bit is not a CPython
+/// instance dictionary, so it is ignored.
+pub(crate) fn class_has_instance_dict(class: i64) -> bool {
+    class_mro_iter(class, |ancestor| {
+        !is_object_class(ancestor)
+            && as_class(ancestor)
+                .map(|state| state.has_dict)
+                .unwrap_or(true)
+    })
+}
+
+/// Whether instances of `class` may store hidden slot attributes.
+fn class_has_slots(class: i64) -> bool {
+    let class = builtin_type_class(class).unwrap_or(class);
+    as_class(class).is_some_and(|state| state.has_slots)
+}
+
+/// Whether slot `name` of `class` must be hidden from an instance `__dict__`.
+/// Slots-only classes keep their slots in normal inline storage.
+fn slot_is_hidden(class: i64, name: &str) -> bool {
+    class_has_slots(class) && class_has_instance_dict(class) && class_defines_slot(class, name)
+}
+
 /// Whether `class` (or an ancestor) allows attribute `name` on an instance.
 ///
 /// A class without a `__slots__` declaration accepts any name. A slots-only
@@ -12932,14 +13710,62 @@ pub(crate) fn instance_delete_dict(instance: i64) -> bool {
     true
 }
 
+/// Reads the slot attribute `name` of `instance`. Hidden slots of classes
+/// with an instance `__dict__` use the hidden key only (no dict fallback);
+/// slots-only classes store the slot visibly inline.
+pub(crate) fn instance_slot_attr(instance: i64, name: &str) -> Option<i64> {
+    let attrs = instance_attributes(instance)?;
+    if instance_slot_is_hidden(instance, name) {
+        attrs.get(&slot_attr_key(name))
+    } else {
+        attrs.get(name)
+    }
+}
+
+/// Stores the slot attribute `name` of `instance`.
+pub(crate) fn instance_setattr_slot_str(instance: i64, name: &str, value: i64) {
+    let Some(attrs) = instance_attributes(instance) else {
+        return;
+    };
+    if instance_slot_is_hidden(instance, name) {
+        attrs.set_str(instance, &slot_attr_key(name), value);
+    } else {
+        attrs.set_str(instance, name, value);
+    }
+}
+
+/// Removes the slot attribute `name` of `instance`.
+pub(crate) fn instance_remove_slot_attr(instance: i64, name: &str) -> Option<i64> {
+    let attrs = instance_attributes(instance)?;
+    if instance_slot_is_hidden(instance, name) {
+        attrs.remove(&slot_attr_key(name))
+    } else {
+        attrs.remove(name)
+    }
+}
+
+/// Whether `instance` stores slot `name` under the hidden key because its
+/// class also gives instances a `__dict__`.
+fn instance_slot_is_hidden(instance: i64, name: &str) -> bool {
+    instance_class_value(instance).is_some_and(|class| slot_is_hidden(class, name))
+}
+
 #[inline]
 pub(crate) fn instance_attr(instance: i64, name: &str) -> Option<i64> {
-    instance_attributes(instance)?.get(name)
+    let attrs = instance_attributes(instance)?;
+    if instance_slot_is_hidden(instance, name) {
+        return instance_slot_attr(instance, name);
+    }
+    attrs.get(name)
 }
 
 /// Stores an instance data attribute, preserving its first insertion position.
 pub(crate) fn instance_setattr(instance: i64, name: String, value: i64) {
-    instance_setattr_str(instance, &name, value);
+    if name.starts_with(SLOT_ATTR_PREFIX) || !instance_slot_is_hidden(instance, &name) {
+        instance_setattr_str(instance, &name, value);
+        return;
+    }
+    instance_setattr_slot_str(instance, &name, value);
 }
 
 /// [`instance_setattr`] taking a borrowed attribute name.
@@ -12952,6 +13778,9 @@ pub(crate) fn instance_setattr_str(instance: i64, name: &str, value: i64) {
 
 /// Removes an instance data attribute, returning its previous value.
 pub(crate) fn instance_remove_attr(instance: i64, name: &str) -> Option<i64> {
+    if instance_slot_is_hidden(instance, name) {
+        return instance_remove_slot_attr(instance, name);
+    }
     instance_attributes(instance)?.remove(name)
 }
 
@@ -13287,19 +14116,15 @@ pub(crate) fn range_bounds(v: i64) -> Option<RangeBounds> {
     }
 }
 
+#[inline]
 pub(crate) fn as_function(v: i64) -> Option<&'static FunctionObj> {
-    if !is_heap(v) {
-        return None;
-    }
     // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
     if obj.kind != KIND_FUNCTION {
         return None;
     }
-    match obj.data_ref() {
-        ObjDataRef::Function(function) => Some(function),
-        _ => None,
-    }
+    // SAFETY: KIND_FUNCTION payloads are allocated as `FunctionObj`.
+    Some(unsafe { &*(obj.data as *const FunctionObj) })
 }
 
 /// Whether `v` is a function value that binds like a Python-level function
@@ -13342,19 +14167,15 @@ pub(crate) fn ext_object_new(object: *mut crate::capi::ShimObject, type_name: St
 }
 
 /// Borrows the payload of an opaque extension handle.
+#[inline]
 pub(crate) fn as_ext_object(v: i64) -> Option<&'static ExtObjectData> {
-    if !is_heap(v) {
-        return None;
-    }
     // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
     if obj.kind != KIND_EXT_OBJECT {
         return None;
     }
-    match obj.data_ref() {
-        ObjDataRef::ExtObject(state) => Some(state),
-        _ => None,
-    }
+    // SAFETY: KIND_EXT_OBJECT payloads are allocated as `ExtObjectData`.
+    Some(unsafe { &*(obj.data as *const ExtObjectData) })
 }
 
 /// True when `v` is an opaque extension handle.
@@ -17047,6 +17868,12 @@ fn allocate_class(
     has_dict: bool,
     definition_order: Vec<String>,
 ) -> i64 {
+    let has_slots = slots.iter().any(|slot| slot_name_is_real(slot))
+        || mro.iter().copied().any(|ancestor| {
+            as_class(ancestor).is_some_and(|state| {
+                state.has_slots || state.slots.iter().any(|slot| slot_name_is_real(slot))
+            })
+        });
     let own_markers = class_attr_markers(&attrs);
     let marker_bits = mro.iter().copied().fold(own_markers, |bits, ancestor| {
         bits | as_class(ancestor).map_or(0, |state| class_attr_markers(&state.attrs))
@@ -17073,12 +17900,15 @@ fn allocate_class(
             definition_order,
             attr_positions,
             overlay: Attributes::new(),
+            shape: AttrShape::new(),
             deleted: Mutex::new(Vec::new()),
             has_deleted: AtomicBool::new(false),
             slots,
+            has_slots,
             has_dict,
             own_markers,
             marker_bits,
+            native_exception_tag: AtomicU64::new(NATIVE_EXCEPTION_TAG_UNKNOWN),
         }),
     );
     // Native class builders keep the fresh class in Rust locals while they
@@ -17251,16 +18081,28 @@ pub(crate) fn extension_module_value(name: String, path: String) -> i64 {
     )
 }
 
-/// Allocates an instance of `class` with an empty attribute table.
+/// Allocates an instance of `class` with an empty attribute table bound to
+/// the given inline attribute `shape`.
 #[inline]
-pub(crate) fn instance_new(class: i64) -> i64 {
+pub(crate) fn instance_new_with_shape(class: i64, shape: *mut AttrShape) -> i64 {
     alloc_typed(
         KIND_INSTANCE,
         InstanceState {
             class,
-            attrs: Attributes::new(),
+            attrs: Attributes::new_inline(shape),
         },
     )
+}
+
+/// Allocates an instance of `class` with an empty attribute table, binding
+/// the class's inline attribute shape when available.
+#[inline]
+pub(crate) fn instance_new(class: i64) -> i64 {
+    let shape = match as_class(class) {
+        Some(state) => &state.shape as *const AttrShape as *mut AttrShape,
+        None => std::ptr::null_mut(),
+    };
+    instance_new_with_shape(class, shape)
 }
 
 pub(crate) fn defaultdict_new(factory: i64, pairs: Vec<(i64, i64)>) -> i64 {

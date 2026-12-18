@@ -7596,6 +7596,9 @@ struct InitPlan {
     fast_entry: usize,
     /// Total bound slot count accepted by `fast_entry`.
     fast_arity: usize,
+    /// Class-owned inline attribute shape (`&ClassState::shape`), bound when
+    /// the plan is computed so allocation skips the class lookup.
+    shape: *mut value::AttrShape,
 }
 
 /// Largest plain constructor signature that takes the direct full-entry path;
@@ -7612,6 +7615,7 @@ const NO_PLAN: InitPlan = InitPlan {
     owner: NONE,
     fast_entry: 0,
     fast_arity: 0,
+    shape: std::ptr::null_mut(),
 };
 
 const INIT_PLAN_SLOTS: usize = 128;
@@ -7677,6 +7681,7 @@ struct ComputedInitPlan {
     owner: i64,
     fast_entry: usize,
     fast_arity: usize,
+    shape: *mut value::AttrShape,
 }
 
 /// Whether a class's `__init__` can be invoked directly through its generated
@@ -7737,6 +7742,7 @@ fn fast_init_shape_valid(plan: &InitPlan) -> bool {
 /// before that tail, so a class that qualifies behaves identically.
 fn compute_init_plan(class: i64) -> Option<ComputedInitPlan> {
     let state = value::as_class(class)?;
+    let shape = &state.shape as *const value::AttrShape as *mut value::AttrShape;
     if value::is_object_class(class) || value::is_cached_type_class(class) {
         return None;
     }
@@ -7798,6 +7804,7 @@ fn compute_init_plan(class: i64) -> Option<ComputedInitPlan> {
                 owner: NONE,
                 fast_entry: 0,
                 fast_arity: 0,
+                shape,
             });
         }
         Some(_) => return None,
@@ -7810,6 +7817,7 @@ fn compute_init_plan(class: i64) -> Option<ComputedInitPlan> {
             owner: value::class_lookup_owner(class, "__init__").unwrap_or(NONE),
             fast_entry: 0,
             fast_arity: 0,
+            shape,
         });
     }
     if kind != MethodKind::Normal
@@ -7827,6 +7835,7 @@ fn compute_init_plan(class: i64) -> Option<ComputedInitPlan> {
         owner,
         fast_entry,
         fast_arity,
+        shape,
     })
 }
 
@@ -7844,7 +7853,7 @@ fn fast_plain_instantiation(
         return None;
     }
     if plan.no_init {
-        return (argc == 0).then(|| value::instance_new(class));
+        return (argc == 0).then(|| value::instance_new_with_shape(class, plan.shape));
     }
     if plan.fast_entry == 0
         || argc.checked_add(1) != Some(plan.fast_arity)
@@ -7858,7 +7867,7 @@ fn fast_plain_instantiation(
         // SAFETY: above checked a non-null buffer of `argc` readable values.
         unsafe { std::slice::from_raw_parts(argv, argc) }
     };
-    let instance = value::instance_new(class);
+    let instance = value::instance_new_with_shape(class, plan.shape);
     let _defining_guard = if plan.owner == NONE {
         None
     } else {
@@ -7903,6 +7912,7 @@ fn init_plan_miss(class: i64, epoch: u64, index: usize) -> Option<InitPlan> {
                 owner: data.owner,
                 fast_entry: data.fast_entry,
                 fast_arity: data.fast_arity,
+                shape: data.shape,
             },
             None => InitPlan {
                 class,
@@ -7924,6 +7934,7 @@ fn init_plan_miss(class: i64, epoch: u64, index: usize) -> Option<InitPlan> {
         owner: data.owner,
         fast_entry: data.fast_entry,
         fast_arity: data.fast_arity,
+        shape: data.shape,
     })
 }
 
@@ -7966,7 +7977,7 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
                 return result;
             }
             if !plan.no_init {
-                let instance = value::instance_new(class);
+                let instance = value::instance_new_with_shape(class, plan.shape);
                 let _defining_guard = if plan.owner == NONE {
                     None
                 } else {
@@ -9855,12 +9866,31 @@ fn dir_value(object: i64) -> i64 {
     let mut names: Vec<String> = Vec::new();
     if let Some(state) = value::as_instance(object) {
         names.push("__class__".to_string());
-        names.push("__dict__".to_string());
-        {
-            let attrs = state.lock_attrs();
-            names.extend(attrs.iter().map(|(name, _)| name.clone()));
+        if value::class_has_instance_dict(state.class) {
+            names.push("__dict__".to_string());
         }
+        names.extend(
+            state
+                .attrs
+                .snapshot()
+                .into_iter()
+                .filter(|(name, _)| !name.starts_with('\0'))
+                .map(|(name, _)| name),
+        );
         collect_class_names_dir(state.class, &mut names);
+        for ancestor in value::class_mro(state.class) {
+            if let Some(class_state) = value::as_class(ancestor) {
+                names.extend(
+                    class_state
+                        .slots
+                        .iter()
+                        .filter(|slot| {
+                            slot.as_str() != "__dict__" && slot.as_str() != "__weakref__"
+                        })
+                        .cloned(),
+                );
+            }
+        }
     } else if value::as_class(object).is_some() {
         if let Some(surface) = native_class_dir(object) {
             // A builtin type publishes CPython's type dictionary; its runtime

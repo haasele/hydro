@@ -1081,7 +1081,30 @@ pub(crate) fn exception_tag_of_class(class: i64) -> Option<u32> {
     if fast.has_class_tag && fast.class_value == class {
         return Some(fast.class_tag);
     }
+    let state = value::as_class(class);
+    if let Some(state) = state {
+        let cached = state
+            .native_exception_tag
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if cached != value::NATIVE_EXCEPTION_TAG_UNKNOWN {
+            if cached == value::NATIVE_EXCEPTION_TAG_NONE {
+                return None;
+            }
+            let tag = cached as u32;
+            remember_class_tag(class, tag);
+            return Some(tag);
+        }
+    }
     let tag = lock_class_tags().get(&class).copied();
+    if let Some(state) = state {
+        state.native_exception_tag.store(
+            match tag {
+                Some(tag) => u64::from(tag),
+                None => value::NATIVE_EXCEPTION_TAG_NONE,
+            },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
     if let Some(tag) = tag {
         remember_class_tag(class, tag);
     }

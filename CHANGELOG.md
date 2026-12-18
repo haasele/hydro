@@ -6,6 +6,42 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (P37 cheap instances)
+
+### Performance
+- Class instances no longer own a locked generic attribute table on the hot
+  path. Each class holds an append-only `AttrShape` (first-insertion attribute
+  names to slot indices) shared by its instances; instances store up to six
+  attributes in inline atomic slots with per-instance insertion order and
+  mutation version packed into one atomic word, use pointer-keyed shape/name
+  caches for lock-free reads and writes, and spill to the locked generic table
+  only for overflow, reserved names, a materialised `__dict__` or a concurrent
+  spill. `__slots__`-only classes stay on the inline layout; a slot is stored
+  under a hidden key only when the class also has an instance `__dict__`.
+  Observable attribute order, descriptors, hooks, `__dict__`/`vars`,
+  pickling/copying, weakrefs and GC tracing are unchanged.
+- Construction also skips repeated class/shape lookups (`InitPlan` caches the
+  class shape; plain writes reuse the already-borrowed `Attributes`) and
+  memoises the native-exception tag on `ClassState` so ordinary class calls no
+  longer take the global exception-class mutex. Before/after
+  (`benchmarks/hydro/instance_path.py`, release AOT, `taskset -c 2`, best of
+  3; CPython 3.14.9 in brackets): `A(i, i)` construction 306 -> 124.9 ns [41],
+  instance attribute read 34 -> 16.5 ns [22], attribute write 57 -> 16.0 ns
+  [13]. Acceptance: construction 124.9 ns (<=150), read 16.5 ns (<=25), write
+  16.0 ns (<=25). Detailed best-of-three after values: empty 86.7 ns, six
+  attributes 205.4 ns, two slots 149.8 ns, six slots 247.7 ns, subclass
+  334.9 ns, dataclass-style 142.2 ns, del+set 61.1 ns, `hasattr` 396.1 ns,
+  `__dict__` access 542.7 ns, `vars` 569.5 ns, `copy` 6837.2 ns, pickle
+  roundtrip 6134.2 ns.
+- `tests/modules/instance_fast.py` differentially covers construction with
+  0/2/6/9 attributes, `__slots__` (including slots+dict and subclasses),
+  attribute order/delete/re-add, `__dict__` materialisation/assignment/deletion,
+  `dir`, data/non-data descriptors, `__getattr__`/`__setattr__`/`__delattr__`,
+  `hasattr`/`vars`, copy/deepcopy/pickle, weakrefs/GC cycles, builtin
+  subclasses, dataclass-style classes and a multi-threaded attribute stress
+  test against CPython 3.14.9 under JIT and AOT with default GC,
+  `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
+
 ## Unreleased (P29 cheaper calls)
 ### Performance
 - The call path no longer pays class/signature lookup, binder allocation or

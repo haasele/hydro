@@ -1061,17 +1061,15 @@ fn mark_black(addr: usize) {
 
 /// Insertion barrier: publishes a newly stored graph edge `parent -> child`.
 ///
-/// Called *after* `child` was stored into `parent`'s payload and, where the
-/// mutation is serialised against the marker, while the container's graph
-/// guard or the queue's item mutex is still held. If marking is running and
-/// `parent` is already black, `child` is marked grey and queued. The parent
-/// stays black, so a container that grows during a collection is traced once
-/// instead of once per inserted edge.
+/// Called *after* `child` was stored into `parent`'s payload. If marking is
+/// running and `parent` is already non-white (grey or black), `child` is
+/// marked grey and queued. Inline attribute slots and generic table writes
+/// release their locks before `mark_black`, so the barrier must also queue
+/// grey parents: the mutation may land after a grey parent's trace has
+/// already scanned that slot or table.
 ///
-/// If the parent is white or grey, no barrier is needed: its pending (or the
-/// final rescan's) traversal observes the new child, because a mutation and
-/// the marker's traversal/black transition are serialised by the graph lock
-/// (queues: by the item mutex).
+/// A white parent needs no barrier: its pending traversal observes the new
+/// child.
 ///
 /// Takes no heap or registry lock.
 #[inline]
@@ -1101,7 +1099,7 @@ fn write_barrier_edge_slow(parent: i64, child: i64) {
     // collector only sweeps while every other thread is parked).
     unsafe {
         let obj = &*(addr as *const HydroObj);
-        if obj.marked.load(Ordering::Acquire) == BLACK {
+        if obj.marked.load(Ordering::Acquire) != WHITE {
             mark_grey(child_addr);
         }
     }
@@ -5758,10 +5756,6 @@ unsafe fn trace(addr: usize) {
                 mark_black(addr);
                 return;
             };
-            // The frozen namespace is immutable, so only the overlay needs the
-            // lock: `class_set_attr` publishes its insertion barrier under the
-            // same mutex, so an edge added during marking cannot be lost.
-            let overlay = state.lock_overlay();
             mark_value(state.base);
             for &base in &state.bases {
                 mark_value(base);
@@ -5778,10 +5772,7 @@ unsafe fn trace(addr: usize) {
             for &(_, value) in &state.attrs {
                 mark_value(value);
             }
-            for &(_, value) in overlay.iter() {
-                mark_value(value);
-            }
-            drop(overlay);
+            state.overlay.trace_values(&mut mark_value);
             mark_black(addr);
         }
         crate::value::KIND_INSTANCE => {
@@ -5792,15 +5783,8 @@ unsafe fn trace(addr: usize) {
                 mark_black(addr);
                 return;
             };
-            // Hold the attribute mutex until the instance is black:
-            // `Attributes::set` publishes its insertion barrier under the same
-            // lock, so an edge added during marking cannot be lost between
-            // trace and black.
-            let attrs = state.lock_attrs();
             mark_value(state.class);
-            for &(_, value) in attrs.iter() {
-                mark_value(value);
-            }
+            state.attrs.trace_values(&mut mark_value);
             // A weak reference holds its callback as a strong edge even if a
             // user overwrote `__callback__`; the side table is authoritative.
             mark_weakref_callback(addr);
@@ -5853,10 +5837,8 @@ unsafe fn trace(addr: usize) {
                 }
                 // A user-defined exception traces its class identity, the
                 // exception chaining edges of its native payload and its
-                // instance attribute table (held under the mutex until black,
-                // like a normal instance).
+                // instance attribute table.
                 ObjDataRef::ExcInstance(state) => {
-                    let attrs = state.lock_attrs();
                     mark_value(state.class);
                     if let Some(cause) = state.data.cause {
                         mark_value(cause);
@@ -5879,10 +5861,7 @@ unsafe fn trace(addr: usize) {
                         mark_value(value);
                     }
                     mark_traceback_log(&state.data.traceback_log);
-                    for &(_, value) in attrs.iter() {
-                        mark_value(value);
-                    }
-                    drop(attrs);
+                    state.attrs.trace_values(&mut mark_value);
                 }
                 // Built-in descriptors wrap their target and, for
                 // `property`, the optional setter/deleter plus the writable
@@ -5895,11 +5874,7 @@ unsafe fn trace(addr: usize) {
                     if state.deleter != crate::value::NONE {
                         mark_value(state.deleter);
                     }
-                    let attrs = state.lock_attrs();
-                    for &(_, value) in attrs.iter() {
-                        mark_value(value);
-                    }
-                    drop(attrs);
+                    state.attrs.trace_values(&mut mark_value);
                 }
                 // A bytearray holds native bytes only.
                 ObjDataRef::ByteArray(_) => {}
