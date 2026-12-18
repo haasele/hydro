@@ -4240,6 +4240,7 @@ pub(crate) fn enable_shared() {
     // the heap; publish the main thread's cached classes so every worker sees
     // the same `type(x)` identity instead of building private duplicates.
     crate::value::on_heap_shared();
+    crate::modules::contextvars::on_heap_shared();
     weakrefs_enable_shared();
     // Finalizer records follow their cells into the process-wide registry:
     // the shared sweep forgets them and any thread may run their methods.

@@ -259,12 +259,14 @@ async def streams_and_servers():
     close_port = closing_server.sockets[0].getsockname()[1]
     reader, writer = await asyncio.open_connection("127.0.0.1", close_port)
     closing_server.close()
-    await closing_server.wait_closed()
     writer.write(b"after-close\n")
     await writer.drain()
     print("server_close", await reader.readline())
     writer.close()
     await writer.wait_closed()
+    # CPython 3.12+ waits for active connections to finish before returning,
+    # so wait_closed() comes after the client closes.
+    await closing_server.wait_closed()
 
     with tempfile.TemporaryDirectory() as directory:
         path = os.path.join(directory, "sock")

@@ -1,0 +1,286 @@
+=== 1 basic modes and attributes
+basic write counts 4 4 6
+basic tell after writes 14
+basic attrs w True False utf-8 None
+basic isinstance True True False True
+basic fileno int True
+basic fstat flushed 14
+basic fstat pending 14
+basic fstat after flush 16
+basic closed True raw b'one\ntwo\nthree\n\xc3\xa9'
+basic closed read ValueError
+basic closed readline ValueError
+basic closed readlines ValueError
+basic closed write ValueError
+basic closed flush ValueError
+basic closed tell ValueError
+basic closed seek ValueError
+basic closed fileno ValueError
+basic reopen read 'one\ntwo\nthree\né' False
+basic append count 5
+basic append raw b'one\ntwo\nthree\n\xc3\xa9four\n'
+basic seek start 0 0
+basic seek offset 4 4 'two'
+basic seek end-zero eof ''
+basic seek cur-zero eof ''
+basic seek reset 0 0
+basic read all 'one\ntwo\nthree\néfour\n' False
+basic with entered False
+basic with closed True raw b'ctx\n'
+basic mode attr r r True False utf-8 None True True
+basic mode closed r True
+basic mode attr w w True False utf-8 None True True
+basic mode closed w True
+basic mode attr a a True False utf-8 None True True
+basic mode closed a True
+basic mode attr r+ r+ True False utf-8 None True True
+basic mode closed r+ True
+basic mode attr w+ w+ True False utf-8 None True True
+basic mode closed w+ True
+basic mode attr a+ a+ True False utf-8 None True True
+basic mode closed a+ True
+basic exclusive x True False 7 7
+basic exclusive raw b'x-only\n'
+basic exclusive existing FileExistsError
+basic exclusive unchanged b'x-only\n'
+=== 2 reading styles
+read all None 'abc\ndef\n\nlast' 13
+read all -1 'abc\ndef\n\nlast' 13
+read all -5 'abc\ndef\n\nlast' 13
+read all 100 'abc\ndef\n\nlast' 13
+read limit 0 '' 0
+read limit 1 'a' 1
+read limit 2 'ab' 2
+read limit 3 'abc' 3
+read limit 4 'abc\n' 4
+read limit 5 'abc\nd' 5
+readline limit 0 '' 0
+readline limit 1 'a' 1
+readline limit 2 'ab' 2
+readline limit 4 'abc\n' 4
+readline limit 100 'abc\n' 4
+readline None TypeError
+readline first 'abc\n' 4
+readline rest 'def' 7
+readline eof '' 7
+readline eof again '' 7
+readlines all ['abc\n', 'def\n', '\n', 'last'] 13
+readlines empty [] 0
+read empty '' 0
+read zero empty '' 0
+readline empty '' 0
+iter trailing ['a\n', 'b\n'] 4
+iter blanks ['\n', '\n', 'x\n'] 4
+iter no-final-newline ['a\n', 'b'] 3
+iter next1 'a\n'
+iter next2 'b\n'
+iter stop StopIteration
+iter exhausted tell 4
+mixed readline1 'one\n' 4
+mixed read3 'two' 7
+mixed readline2 '\n' 8
+mixed seek1 1 1
+mixed readline3 'ne\n' 4
+mixed seek0 0 0
+mixed readall 'one\ntwo\nthree\nfour' 18
+mixed readline eof '' 18
+=== 3 newline handling
+newline write none 8 b'a\nb\r\nc\rd'
+newline write empty 8 b'a\nb\r\nc\rd'
+newline write lf 8 b'a\nb\r\nc\rd'
+newline write cr 8 b'a\rb\r\rc\rd'
+newline write crlf 8 b'a\r\nb\r\r\nc\rd'
+newline pre-read none None
+newline read none 'a\nb\nc\nd\n' ('\r', '\n', '\r\n')
+newline iter none ['a\n', 'b\n', 'c\n', 'd\n'] ('\r', '\n', '\r\n')
+newline readline none ['a\n', 'b\n', 'c\n', 'd\n'] ('\r', '\n', '\r\n')
+newline readlines none ['a\n', 'b\n', 'c\n', 'd\n'] ('\r', '\n', '\r\n')
+newline pre-read empty None
+newline read empty 'a\r\nb\rc\nd\r\n' ('\r', '\n', '\r\n')
+newline iter empty ['a\r\n', 'b\r', 'c\n', 'd\r\n'] ('\r', '\n', '\r\n')
+newline readline empty ['a\r\n', 'b\r', 'c\n', 'd\r\n'] ('\r', '\n', '\r\n')
+newline readlines empty ['a\r\n', 'b\r', 'c\n', 'd\r\n'] ('\r', '\n', '\r\n')
+newline pre-read lf None
+newline read lf 'a\r\nb\rc\nd\r\n' None
+newline iter lf ['a\r\n', 'b\rc\n', 'd\r\n'] None
+newline readline lf ['a\r\n', 'b\rc\n', 'd\r\n'] None
+newline readlines lf ['a\r\n', 'b\rc\n', 'd\r\n'] None
+newline pre-read cr None
+newline read cr 'a\r\nb\rc\nd\r\n' None
+newline iter cr ['a\r', '\nb\r', 'c\nd\r', '\n'] None
+newline readline cr ['a\r', '\nb\r', 'c\nd\r', '\n'] None
+newline readlines cr ['a\r', '\nb\r', 'c\nd\r', '\n'] None
+newline pre-read crlf None
+newline read crlf 'a\r\nb\rc\nd\r\n' None
+newline iter crlf ['a\r\n', 'b\rc\nd\r\n'] None
+newline readline crlf ['a\r\n', 'b\rc\nd\r\n'] None
+newline readlines crlf ['a\r\n', 'b\rc\nd\r\n'] None
+boundary read none 131077 'a' '\ntail\n' ('\n', '\r\n')
+boundary iter eof none StopIteration
+boundary iter none 131072 'a\n' 5 'tail\n' ('\n', '\r\n')
+boundary readline none [(131072, 'a\n'), (5, 'l\n')] ('\n', '\r\n')
+boundary readlines none [(131072, 'a\n'), (5, 'l\n')] ('\n', '\r\n')
+boundary read empty 131078 'a' '\ntail\n' ('\n', '\r\n')
+boundary iter eof empty StopIteration
+boundary iter empty 131073 '\r\n' 5 'tail\n' ('\n', '\r\n')
+boundary readline empty [(131073, '\r\n'), (5, 'l\n')] ('\n', '\r\n')
+boundary readlines empty [(131073, '\r\n'), (5, 'l\n')] ('\n', '\r\n')
+boundary read lf 131078 'a' '\ntail\n' None
+boundary iter eof lf StopIteration
+boundary iter lf 131073 '\r\n' 5 'tail\n' None
+boundary readline lf [(131073, '\r\n'), (5, 'l\n')] None
+boundary readlines lf [(131073, '\r\n'), (5, 'l\n')] None
+boundary read cr 131078 'a' '\ntail\n' None
+boundary iter eof cr StopIteration
+boundary iter cr 131072 'a\r' 6 '\ntail\n' None
+boundary readline cr [(131072, 'a\r'), (6, 'l\n')] None
+boundary readlines cr [(131072, 'a\r'), (6, 'l\n')] None
+boundary read crlf 131078 'a' '\ntail\n' None
+boundary iter eof crlf StopIteration
+boundary iter crlf 131073 '\r\n' 5 'tail\n' None
+boundary readline crlf [(131073, '\r\n'), (5, 'l\n')] None
+boundary readlines crlf [(131073, '\r\n'), (5, 'l\n')] None
+=== 4 encodings and errors
+encoding utf8 write 19 utf-8
+encoding utf8 raw b'h\xc3\xa9llo \xe2\x82\xac \xf0\x9f\x98\x80\nsecond \xc3\xa9\n'
+encoding utf8 read 'héllo € 😀\nsecond é\n' False '\n'
+encoding utf8 read5 'héllo' 5
+encoding utf8 readline1 'héllo € 😀\n'
+encoding utf8 readline2 'second é\n'
+encoding utf8 iter ['héllo € 😀\n', 'second é\n'] '\n'
+encoding utf8 readlines ['héllo € 😀\n', 'second é\n']
+encoding write latin-1 7 7 latin-1
+encoding raw latin-1 b'caf\xe9 \xa3\n'
+encoding read latin-1 'café £\n' 7 latin-1
+encoding write ascii 12 12 ascii
+encoding raw ascii b'plain ascii\n'
+encoding read ascii 'plain ascii\n' 12 ascii
+errors utf8 read replace 'a�b�('
+errors utf8 readline replace 'a�b�('
+errors utf8 read ignore 'ab('
+errors utf8 readline ignore 'ab('
+errors utf8 read backslashreplace 'a\\xffb\\xc3('
+errors utf8 readline backslashreplace 'a\\xffb\\xc3('
+errors utf8 read surrogateescape 'a\udcffb\udcc3('
+errors utf8 readline surrogateescape 'a\udcffb\udcc3('
+errors surrogate codepoints [97, 56575, 98, 56515, 40]
+errors utf8 strict UnicodeDecodeError 'utf-8' codec can't decode byte 0xff in position 1: invalid start byte
+errors surrogate write 5 5
+errors surrogate raw b'a\xffb\xc3(' True
+errors ascii read replace 'a�b'
+errors ascii read ignore 'ab'
+errors ascii read backslashreplace 'a\\xffb'
+errors ascii strict UnicodeDecodeError 'ascii' codec can't decode byte 0xff in position 1: ordinal not in range(128)
+errors boundary replace 131073 True '�b' 'a'
+errors boundary ignore 131072 'ab' 'a'
+errors boundary strict UnicodeDecodeError
+encoding boundary multibyte 131074 True 'éb\n' True
+=== 5 buffering
+buffering8 open raw b''
+buffering8 write4 4 b''
+buffering8 tell 4 b'abcd'
+buffering8 write2 2 b'abcd'
+buffering8 flush None b'abcdef'
+buffering8 write2b 2 b'abcdef'
+buffering8 seek2 2 b'abcdefgh'
+buffering8 write2c 2 b'abcdefgh'
+buffering8 tell2 4 b'abIJefgh'
+buffering8 close raw b'abIJefgh'
+line buffering pending b''
+line buffering after newline b'abcd\nef'
+line buffering flush None b'abcd\nef'
+line buffering tail pending b'abcd\nef'
+line buffering close raw b'abcd\neftail'
+default write 5 b''
+default pending 7 b''
+default flush None b'hello world\n'
+default tail 4 b'hello world\n'
+default close raw b'hello world\ntail'
+buffering unbuffered text ValueError
+=== 6 mixed modes
+rplus read2 'ab' 2
+rplus seek2 2 2
+rplus write2 2 4
+rplus seek0 0 'abXYef' 6
+rplus raw b'abXYef'
+wplus init 0
+wplus write 5 5
+wplus seek0 0 0
+wplus write2 2 2
+wplus seek0b 0 0 'HEllo' 5
+wplus seek2 2 2 'llo' 5
+wplus raw b'HEllo'
+append a init 5 a
+append a seek2 2 2
+append a write 2 7
+append a raw b'base\nXY'
+append a+ init 5 a+
+append a+ seek0 0 0
+append a+ read 'base\n' 5
+append a+ write 1 6
+append a+ read2 '' 6
+append a+ raw b'base\nQ'
+x existing FileExistsError
+x existing raw b'keep\n'
+unicode rplus line1 6 'héllo\n' False
+unicode rplus seek0 0
+unicode rplus read2 'hé' 2
+unicode rplus read3 'llo' 3
+unicode rplus read1 '\n'
+unicode rplus read2b 'wö'
+unicode rplus overwrite seek0 0
+unicode rplus overwrite write 1
+unicode rplus overwrite seek0b 0
+unicode rplus overwrite read 'Xéllo\nwörld\n' False
+unicode rplus raw b'X\xc3\xa9llo\nw\xc3\xb6rld\n' True 14
+mixed boundary line1 131073 '\r\n' 131073
+mixed boundary seek 131073 131073
+mixed boundary write 3 131076
+mixed boundary seek0 0 0
+mixed boundary read 131094 'aaaaaa\r\nXYZL-origina' '-é-text\n' False
+mixed boundary raw 131095 b'a\r\nXYZL-or' b'\xc3\xa9-text\n'
+=== 7 text/binary mix-ups
+mixup text write bytes TypeError
+mixup binary write str TypeError
+mixup binary write bytes 3 3
+mixup text read str 'hé' 2 False
+mixup text readinto AttributeError
+mixup binary read bytes b'abc' 3
+=== 8 fileno and descriptors
+fd read 'fd-text-héllo\n' 14 True True False
+fd read closed OSError
+fd write 10 False True True
+fd write raw b'fd-write-\xc3\xa9'
+fd write closed OSError
+fd closefd false read 'fd-text-héllo\n' True
+fd closefd false still open 15
+=== 9 subclassing
+subclass text init CustomTextWrapper True True custom utf-8 False
+subclass text write 6
+subclass text flush None False
+subclass text raw b'H\xc3\x89LLO\n'
+subclass text closed True True
+subclass string basics CustomString S '<ab>' True False
+subclass string read 'ab' 2
+subclass bytes basics CustomBytes B b'<ab>' True False
+subclass bytes read b'b' 2
+open type text write TextIOWrapper True True False True
+open type text read TextIOWrapper True True
+open type binary read BufferedReader True True True
+open type binary write BufferedWriter True True
+=== 10 larger than buffer
+large size 178573
+large readlines 2501 163572 131072 'a\n' 'row 0000 é€😀\n' 'row 1249 é€😀\n' 'row 2499 é€😀\n' False ('\n', '\r\n')
+large iter stop StopIteration
+large iter 2501 131072 'a\n' 'row 0000 é€😀\n' 'row 1249 é€😀\n' 'row 2499 é€😀\n' False ('\n', '\r\n')
+large readline 2501 163572 131072 'a\n' 'row 0000 é€😀\n' 'row 1249 é€😀\n' 'row 2499 é€😀\n' False ('\n', '\r\n')
+large read 163572 'a' 'a\nro' ' 2499 é€😀\n' 2501 False ('\n', '\r\n')
+large write 35000 35000 False
+large write raw 50000 b'wrow ' b'\xf0\x9f\x98\x80\n' True
+large write readback 35000 True False '\n'
+=== 11 GC churn
+gc drop raw b'dropped \xc3\xbcn\xc3\xafcode\n'
+gc churn closed True churn-49
+gc churn dropped 12 132 b'drop-00-\xc3\xa9\n' b'drop-11-\xc3\xa9\n'
+gc churn live open False 20 b'live-start\nlive-end\n'
+gc churn live raw b'live-start\nlive-end\n' True

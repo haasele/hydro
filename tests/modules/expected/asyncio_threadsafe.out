@@ -1,0 +1,5 @@
+executor [0, 1, 4]
+to_thread_context main-context
+callback_context from-thread
+coroutine_threadsafe worker-context
+context_type True

@@ -1,0 +1,41 @@
+gather_many 400 ('noop', 0) ('noop', 200) ('noop', 399) True
+gather_first_failure ValueError first-boom
+gather_return_exceptions ('noop', 1) ValueError kept-boom ('noop', 3)
+gather_cancel True
+gather_cancelled False
+gather_children True True ['a', 'b']
+lock_initial False
+lock_counter 200 False
+fair_lock_waiting True
+fair_lock ['first', 'second', 'third'] False
+lock_cancel (1, 0, 0, True) True
+lock_after_cancel acquired-after-cancel False
+sleep0_total 1000 [250, 250, 250, 250] [0, 1, 2, 3]
+sleep0_pattern 0123012301230123 01230123
+sleep0_roundrobin True
+sleep0_result zero
+event_pingpong 300 300 [('ping', 0), ('pong', 0), ('ping', 1)] [('pong', 298), ('ping', 299), ('pong', 299)]
+event_trace PQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQ
+event_flags False
+event_set True True
+event_clear False
+event_waiters_pending False []
+event_fifo [1, 2, 3] [1, 2, 3]
+event_waiter_cancel ('cancelled', 1, 0, 0, False) False
+event_after_cancel True
+timers_gather [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+timer_order ['soon1', 'soon2', 'later0', 'at1']
+timer_cancelled_handle True False
+timer_fired ['keep']
+timer_task_cancel True
+timer_sleep_result timer-result
+task_default_name True
+task_set_name fast-main
+task_child_default True
+task_child_custom custom-worker custom-worker
+contextvars [['unset', 'alpha'], ['unset', 'beta']] unset
+task_get_stack True True
+callbacks ['soon', 'later']
+run_result main-ok
+shutdown_observed ['cancelled'] ['cancelled']
+shutdown_states True False cleaned

@@ -44,7 +44,7 @@
 //! the worker's body executes inside the requested context.
 
 use std::cell::RefCell;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use hydro_ir::stdlib::FunctionSpec;
 use hydro_ir::{MethodKind, ParamKind, Type};
@@ -101,6 +101,12 @@ fn entered_context_lock() -> MutexGuard<'static, Vec<i64>> {
 
 /// Per-thread cache of native class values, invalidated by the heap
 /// generation (a runtime reset frees every heap object).
+///
+/// Once the heap becomes shared (`_thread.start_new_thread`), every thread
+/// must see the same `ContextVar`/`Context`/`Token` classes: `cached_class`
+/// switches to [`SHARED_CLASS_CACHE`], and [`on_heap_shared`] publishes the
+/// main thread's classes so identity survives the switch.
+#[derive(Clone, Copy)]
 struct ClassCache {
     generation: u64,
     var_class: i64,
@@ -108,6 +114,14 @@ struct ClassCache {
     token_class: i64,
     missing: i64,
 }
+
+const EMPTY_CLASS_CACHE: ClassCache = ClassCache {
+    generation: u64::MAX,
+    var_class: NO_CLASS,
+    context_class: NO_CLASS,
+    token_class: NO_CLASS,
+    missing: NO_CLASS,
+};
 
 const NO_CLASS: i64 = NONE;
 
@@ -150,15 +164,56 @@ fn function_spec(name: &str) -> Option<&'static FunctionSpec> {
 }
 
 thread_local! {
-    static CLASS_CACHE: RefCell<ClassCache> = const {
-        RefCell::new(ClassCache {
-            generation: u64::MAX,
-            var_class: NO_CLASS,
-            context_class: NO_CLASS,
-            token_class: NO_CLASS,
-            missing: NO_CLASS,
-        })
-    };
+    static CLASS_CACHE: RefCell<ClassCache> = const { RefCell::new(EMPTY_CLASS_CACHE) };
+}
+
+/// Process-wide cache of the context classes after the heap becomes shared.
+static SHARED_CLASS_CACHE: LazyLock<Mutex<ClassCache>> =
+    LazyLock::new(|| Mutex::new(EMPTY_CLASS_CACHE));
+
+fn lock_shared_class_cache() -> MutexGuard<'static, ClassCache> {
+    SHARED_CLASS_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Roots a class (or its `MISSING` instance) for the lifetime of the run.
+fn root_class_value(value: i64) {
+    if heap::is_shared() {
+        heap::add_global_root(value);
+    } else {
+        heap::add_thread_root(value);
+    }
+}
+
+/// Publishes the main thread's cached context classes when the heap switches
+/// to shared mode (called from `heap::enable_shared`).
+pub(crate) fn on_heap_shared() {
+    let generation = heap::generation();
+    let cached = CLASS_CACHE.with(|cell| *cell.borrow());
+    let valid = cached.generation == generation
+        && cached.var_class != NO_CLASS
+        && cached.context_class != NO_CLASS
+        && cached.token_class != NO_CLASS
+        && cached.missing != NO_CLASS
+        && heap::is_registered_class_named(cached.var_class, "ContextVar")
+        && heap::is_registered_class_named(cached.context_class, "Context")
+        && heap::is_registered_class_named(cached.token_class, "Token");
+    if valid {
+        let mut shared = lock_shared_class_cache();
+        if shared.generation != generation {
+            for value in [
+                cached.var_class,
+                cached.context_class,
+                cached.token_class,
+                cached.missing,
+            ] {
+                heap::add_global_root(value);
+            }
+            *shared = cached;
+        }
+    }
+    CLASS_CACHE.with(|cell| *cell.borrow_mut() = EMPTY_CLASS_CACHE);
 }
 
 /// The active context of this thread.
@@ -493,7 +548,7 @@ fn build_classes(generation: u64) -> ClassCache {
         ],
         Vec::new(),
     );
-    heap::add_thread_root(var_class);
+    root_class_value(var_class);
 
     let context_class = value::class_new_full(
         "Context".to_string(),
@@ -553,7 +608,7 @@ fn build_classes(generation: u64) -> ClassCache {
         ],
         Vec::new(),
     );
-    heap::add_thread_root(context_class);
+    root_class_value(context_class);
     // CPython's pure-Python `contextvars.py` ends with
     // `_collections_abc.Mapping.register(Context)`. Register the same
     // virtual-subclass edge so `isinstance(ctx, Mapping)` and
@@ -571,9 +626,9 @@ fn build_classes(generation: u64) -> ClassCache {
         vec![rooted_method("__repr__", "_contextvars_missing_repr", 1)],
         Vec::new(),
     );
-    heap::add_thread_root(missing_class);
+    root_class_value(missing_class);
     let missing = value::instance_new(missing_class);
-    heap::add_thread_root(missing);
+    root_class_value(missing);
 
     let token_class = value::class_new_full(
         "Token".to_string(),
@@ -604,7 +659,7 @@ fn build_classes(generation: u64) -> ClassCache {
         ],
         vec![("MISSING".to_string(), missing)],
     );
-    heap::add_thread_root(token_class);
+    root_class_value(token_class);
 
     ClassCache {
         generation,
@@ -616,8 +671,20 @@ fn build_classes(generation: u64) -> ClassCache {
 }
 
 /// Returns a cached class value, rebuilding the cache when the heap changed.
+///
+/// In shared-heap mode the classes are process-wide, so every thread must use
+/// the same objects: build them under the shared cache lock and root them
+/// globally. Before threads share the heap the original per-thread cache
+/// remains (it isolates unrelated unit-test heaps).
 fn cached_class(select: fn(&ClassCache) -> i64) -> i64 {
     let generation = heap::generation();
+    if heap::is_shared() {
+        let mut shared = lock_shared_class_cache();
+        if shared.generation != generation || shared.var_class == NO_CLASS {
+            *shared = build_classes(generation);
+        }
+        return select(&shared);
+    }
     let cached = CLASS_CACHE.with(|cell| {
         let cache = cell.borrow();
         if cache.generation == generation {

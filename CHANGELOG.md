@@ -6,6 +6,40 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (P39 asyncio module gate)
+
+### Fixed
+- The native `socket` module supports `AF_UNIX` stream sockets
+  (`socket(AF_UNIX, SOCK_STREAM)`, `bind`, `listen`, `accept`, `connect`,
+  `getsockname`/`getpeername` for filesystem and abstract paths), so asyncio
+  unix servers and `open_unix_connection` work instead of failing with
+  `EAFNOSUPPORT`.
+- Context class identity (`ContextVar`, `Context`, `Token`) is shared across
+  threads once `_thread` switches the heap to shared mode, so
+  `run_in_executor`/`to_thread`, `call_soon_threadsafe`,
+  `run_coroutine_threadsafe` and the subprocess child watcher pass the same
+  `Context` type between threads instead of raising
+  `TypeError: argument must be a Context object` and stalling the loop.
+- `tests/modules/asyncio_api.py` closes the client before awaiting
+  `closing_server.wait_closed()`: CPython 3.12+ documents and implements
+  `Server.wait_closed()` as waiting for active connections, so the previous
+  ordering deadlocked CPython 3.14.9 itself. With the corrected ordering its
+  normal-mode output matches CPython 3.14.9 byte for byte.
+
+### Testing
+- Added the nextest gate `crates/hydro-runtime/tests/module_compat.rs`: a fixed
+  set of cheap `tests/modules/*.py` programs (`asyncio_api`,
+  `asyncio_threadsafe`, `asyncio_fast`, `asyncio_lock_contention`, `exc_fast`,
+  `call_fast`, `textio_fast`, `complex_fast`, `instantiate_fast`) is
+  AOT-compiled with `tea brew`, linked
+  against the freshly built runtime, run with a 120 s timeout for the build and
+  the process, and compared byte for byte with stored CPython 3.14.9
+  transcripts under `tests/modules/expected/`. `asyncio_threadsafe.py` covers
+  `run_in_executor` and `to_thread` context copies plus
+  `call_soon_threadsafe`/`run_coroutine_threadsafe` from worker threads;
+  `asyncio_api.py` also matches CPython 3.14.9 under
+  `HYDRO_GC_THRESHOLD=50`.
+
 ## Unreleased (P29 cheaper calls)
 ### Performance
 - The call path no longer pays class/signature lookup, binder allocation or
