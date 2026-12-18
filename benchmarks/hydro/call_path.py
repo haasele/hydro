@@ -80,6 +80,20 @@ def f(x):
     return x + 1
 
 
+def fk(a, b=2, *, c=3):
+    return a + b + c
+
+
+def fv(*args):
+    return len(args)
+
+
+def fib(k):
+    if k < 2:
+        return k
+    return fib(k - 1) + fib(k - 2)
+
+
 lam = lambda x: x + 1
 
 
@@ -97,6 +111,9 @@ def gen():
 
 g = gen()
 next(g)  # prime the generator so `send` resumes from its first suspension
+
+g_next = gen()
+next(g_next)
 
 
 def partial_add(a, b):
@@ -261,6 +278,59 @@ def case_generator_send(n):
     return t
 
 
+def case_generator_next(n):
+    t = 0
+    for i in range(n):
+        t += next(g_next)
+    return t
+
+
+def case_function_kw(n):
+    t = 0
+    for i in range(n):
+        t += fk(1, c=4)
+    return t
+
+
+def case_function_varargs(n):
+    t = 0
+    for i in range(n):
+        t += fv(1, 2)
+    return t
+
+
+def case_bound_method(n):
+    a = A()
+    m = a.m
+    t = 0
+    for i in range(n):
+        t += m()
+    return t
+
+
+def case_builtin_len(n):
+    lst = [1, 2, 3, 4]
+    t = 0
+    for i in range(n):
+        t += len(lst)
+    return t
+
+
+def case_builtin_abs(n):
+    t = 0
+    for i in range(n):
+        t += abs(i)
+    return t
+
+
+def case_builtin_isinstance(n):
+    t = 0
+    for i in range(n):
+        if isinstance(i, int):
+            t += 1
+    return t
+
+
 async def _sleep0_worker(count):
     for _ in range(count):
         await asyncio.sleep(0)
@@ -295,6 +365,13 @@ CASES = [
     ("partial", case_partial, 1_000_000),
     ("construct", case_construct, 500_000),
     ("generator_send", case_generator_send, 1_000_000),
+    ("generator_next", case_generator_next, 1_000_000),
+    ("function_kw", case_function_kw, 2_000_000),
+    ("function_varargs", case_function_varargs, 2_000_000),
+    ("bound_method", case_bound_method, 1_000_000),
+    ("builtin_len", case_builtin_len, 2_000_000),
+    ("builtin_abs", case_builtin_abs, 2_000_000),
+    ("builtin_isinstance", case_builtin_isinstance, 2_000_000),
 ]
 
 EXTRA_CASES = [
@@ -318,6 +395,20 @@ def best_ns(case, n):
     return best / n
 
 
+def best_fib27_ms():
+    result = fib(27)  # warm up
+    assert result == 196418
+    best = None
+    for _ in range(3):
+        start = time.perf_counter_ns()
+        result = fib(27)
+        elapsed_ms = (time.perf_counter_ns() - start) / 1_000_000.0
+        assert result == 196418
+        if best is None or elapsed_ms < best:
+            best = elapsed_ms
+    return best
+
+
 def main():
     for name, case, n in CASES:
         print(f"{name} {best_ns(case, n):.1f}")
@@ -332,6 +423,7 @@ def main():
         if best is None or elapsed < best:
             best = elapsed
     print(f"asyncio_sleep0 {best / 40_000:.1f}")
+    print(f"fib27 {best_fib27_ms():.1f}")
 
 
 if __name__ == "__main__":

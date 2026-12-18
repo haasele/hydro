@@ -42,6 +42,49 @@ initial state of the first runnable core.
   test against CPython 3.14.9 under JIT and AOT with default GC,
   `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
 
+## Unreleased (P38 cheaper calls, part two)
+
+### Performance
+- The plain generated call path now fuses GC shadow-frame registration,
+  activation entry and static frame binding into one inlined helper, keeps up
+  to 32 activation records inline per thread/fiber stack, tears activations
+  down in place without copying their record, publishes caller/callee
+  locations only when the cached line changes, and checks direct-call
+  exception sentinels inline. Generated prologues prefill only the exact root
+  frame capacity they use. Module/closure/coroutine frames keep exact
+  definition (`co_firstlineno`) and executable-line metadata, direct calls
+  publish the call site before entering the callee, and lazy generator/
+  coroutine frames capture their source file/definition line at creation.
+  Recursion-limit failures raise from the caller without a synthetic failed
+  frame, and traceback recording keeps every distinct recursive activation.
+  `benchmarks/hydro/call_path.py` now also measures lambdas, closures,
+  keyword/default arguments, `*args`, recursion (`fib(27)`), bound methods,
+  generator `next()`, builtins (`len`, `abs`, `isinstance`) and asyncio
+  round trips.
+- Before/after (`benchmarks/hydro/call_path.py`, release AOT, `taskset -c 2`,
+  best of 3; baseline binary from the start of this slice): plain function
+  call 38.6 / 16.2 ns (acceptance <=30; previously reported 68 ns on the
+  quiet-server micro), method call `a.m()` 73.9 / 33.2 ns (acceptance <=45),
+  `fib(27)` 24.3 / 11.0 ms (**2.21x**, acceptance >=2x). Extended shapes
+  before/after (ns/op, best of 3): lambda 57.3/34.9, closure 61.3/38.2,
+  `function_kw` 41.7/17.1, `function_varargs` 93.1/78.2, `bound_method`
+  84.1/55.6, property read 66.9/30.4, property set 63.5/49.0, construction
+  181.4/165.5, generator `send` 298.5/302.6, `generator_next` 73.7/70.1,
+  `builtin_len` 3.0/3.2, `builtin_abs` 7.4/7.2, `builtin_isinstance`
+  64.2/66.0, `method_args` 129.2/95.4, `method_defaults` 128.7/94.3,
+  `method_kw` 273.5/246.4, `classmethod` 319.8/314.7, `staticmethod`
+  155.2/121.9, `super` 541.6/482.8, callable object 72.2/37.6, `partial`
+  70.7/43.1, `asyncio.sleep(0)` round trip 2975.2/3041.5.
+- `tests/modules/call_frames.py` differentially covers exact traceback rows
+  (including locals and `co_firstlineno`), `sys._getframe`/`inspect.stack`/
+  `f_locals`/frame snapshots, implicit/explicit exception chaining and bare
+  re-raise, nesting unwinding, interrupt/finally paths, generator/coroutine
+  pre-start and suspended frames, recursion limits (`RecursionError`) and
+  recovery against CPython 3.14.9. It matches under Hydro JIT and AOT with
+  default GC, `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
+  `tests/modules/call_fast.py` and `tests/modules/exc_fast.py` remain
+  unchanged and match CPython 3.14.9 under JIT and AOT.
+
 ## Unreleased (P29 cheaper calls)
 ### Performance
 - The call path no longer pays class/signature lookup, binder allocation or

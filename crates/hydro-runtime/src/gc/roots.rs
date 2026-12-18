@@ -44,7 +44,7 @@
 //! is a `debug_assert!` failure, and in release the call is ignored so a
 //! malformed token can never corrupt the registry or the collector's view.
 
-use std::cell::{Cell, UnsafeCell};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -150,61 +150,207 @@ impl SavedRoots {
         }
     }
 
+    #[inline(always)]
     fn fresh_token(&mut self) -> usize {
         // `usize` wrap is unreachable in practice; skipping `0` keeps the
         // "invalid token" sentinel unambiguous.
-        self.next_token = self.next_token.wrapping_add(1);
-        if self.next_token == 0 {
-            self.next_token = 1;
+        let next = self.next_token.wrapping_add(1);
+        let token = if next == 0 { 1 } else { next };
+        self.next_token = token;
+        token
+    }
+
+    /// Writes one frame descriptor into the reserved slot.
+    #[inline(always)]
+    fn push_frame_desc(
+        &mut self,
+        base: *mut i64,
+        capacity: usize,
+        sp: usize,
+        stack_high: usize,
+    ) -> usize {
+        if sp != 0 {
+            // Generated frames are pushed in call order on one native stack
+            // (a fiber's frames use that fiber's own saved root set), so each
+            // stamped frame lies strictly below the previous one.
+            debug_assert!(
+                self.frames
+                    .iter()
+                    .rev()
+                    .find(|frame| frame.sp != 0)
+                    .is_none_or(|frame| sp < frame.sp),
+                "hydro_gc_frame_push_sp: generated frame at {sp:#x} does not \
+                 nest below the previous generated frame"
+            );
         }
-        self.next_token
+        let token = self.fresh_token();
+        debug_assert_ne!(token, 0);
+        let frames = &mut self.frames;
+        let len = frames.len();
+        if len == frames.capacity() {
+            reserve_one_frame(frames);
+        }
+        // SAFETY: capacity was checked above (growing through an out-of-line
+        // cold helper only when full); every field is written before the
+        // length publishes the descriptor, and `RootFrame` is `Copy` with no
+        // drop glue.
+        unsafe {
+            let frame = frames.as_mut_ptr().add(len);
+            let low = base as usize;
+            let high = low + capacity * std::mem::size_of::<i64>();
+            std::ptr::addr_of_mut!((*frame).base).write(base);
+            std::ptr::addr_of_mut!((*frame).capacity).write(capacity);
+            std::ptr::addr_of_mut!((*frame).used).write(capacity);
+            std::ptr::addr_of_mut!((*frame).low).write(low);
+            std::ptr::addr_of_mut!((*frame).high).write(high);
+            std::ptr::addr_of_mut!((*frame).sp).write(sp);
+            std::ptr::addr_of_mut!((*frame).stack_high).write(stack_high);
+            std::ptr::addr_of_mut!((*frame).token).write(token);
+            frames.set_len(len + 1);
+        }
+        token
+    }
+
+    /// Removes the innermost frame descriptor when its token matches.
+    #[inline(always)]
+    fn pop_frame_desc(&mut self, token: usize) {
+        let len = self.frames.len();
+        if len != 0 {
+            // SAFETY: `len != 0`, so the last element exists and is
+            // initialised; `RootFrame` is `Copy` and has no drop glue.
+            let top = unsafe { &*self.frames.as_ptr().add(len - 1) };
+            if top.token == token {
+                // SAFETY: shortening a `Copy` element vector drops no entry.
+                unsafe { self.frames.set_len(len - 1) };
+                return;
+            }
+        }
+        debug_assert!(
+            false,
+            "hydro_gc_frame_pop: token {token} is not the innermost frame"
+        );
+    }
+
+    /// Writes one scope-range descriptor into the reserved slot.
+    #[inline(always)]
+    fn push_range_desc(&mut self, base: *const i64, count: usize) -> usize {
+        let token = self.fresh_token();
+        debug_assert_ne!(token, 0);
+        let ranges = &mut self.ranges;
+        let len = ranges.len();
+        if len == ranges.capacity() {
+            reserve_one_range(ranges);
+        }
+        // SAFETY: capacity was checked above (growing through an out-of-line
+        // cold helper only when full); every field is written before the
+        // length publishes the descriptor, and `RootRange` is `Copy` with no
+        // drop glue.
+        unsafe {
+            let range = ranges.as_mut_ptr().add(len);
+            std::ptr::addr_of_mut!((*range).base).write(base);
+            std::ptr::addr_of_mut!((*range).count).write(count);
+            std::ptr::addr_of_mut!((*range).token).write(token);
+            ranges.set_len(len + 1);
+        }
+        token
+    }
+
+    /// Removes the innermost scope range when its token matches.
+    #[inline(always)]
+    fn pop_range_desc(&mut self, token: usize) {
+        let len = self.ranges.len();
+        if len != 0 {
+            // SAFETY: `len != 0`, so the last element exists and is
+            // initialised; `RootRange` is `Copy` and has no drop glue.
+            let top = unsafe { &*self.ranges.as_ptr().add(len - 1) };
+            if top.token == token {
+                // SAFETY: shortening a `Copy` element vector drops no entry.
+                unsafe { self.ranges.set_len(len - 1) };
+                return;
+            }
+        }
+        debug_assert!(
+            false,
+            "hydro_gc_scope_pop: token {token} is not the innermost scope"
+        );
     }
 }
 
-/// One thread-local root slot combining the main context's set with the
-/// currently selected fiber set, so the common access path needs one TLS
-/// lookup instead of two.
-struct RootSlot {
-    /// The thread's main-context root set. Accessed only by the owning thread
-    /// through [`with_active`], one operation at a time; the collector reads
-    /// either a parked snapshot or a suspended fiber's `SavedRoots`, never
-    /// this cell while the mutator is running. `UnsafeCell` avoids the
-    /// per-push/pop `RefCell` borrow flag writes on the call fast path.
-    roots: UnsafeCell<SavedRoots>,
-    /// The fiber context currently running on this thread, or null for the
-    /// thread's main context. A switch writes this pointer; it does not move
-    /// any root descriptors.
-    active: Cell<*mut SavedRoots>,
+/// Grows a full frame descriptor vector on the out-of-line push path.
+#[cold]
+#[inline(never)]
+fn reserve_one_frame(frames: &mut Vec<RootFrame>) {
+    frames.reserve(1);
 }
 
+/// Grows a full scope range descriptor vector on the out-of-line push path.
+#[cold]
+#[inline(never)]
+fn reserve_one_range(ranges: &mut Vec<RootRange>) {
+    ranges.reserve(1);
+}
+
+/// Frees the main-context root set when its owning thread exits.
+struct RootGuard(Cell<*mut SavedRoots>);
+
+impl Drop for RootGuard {
+    fn drop(&mut self) {
+        let main = self.0.replace(std::ptr::null_mut());
+        // A later TLS destructor must not observe the freed set; resetting the
+        // selectors makes any such access fail like a destroyed thread-local.
+        ROOTS_CURRENT.with(|slot| slot.set(std::ptr::null_mut::<SavedRoots>()));
+        ROOTS_MAIN.with(|slot| slot.set(std::ptr::null_mut::<SavedRoots>()));
+        if !main.is_null() {
+            // SAFETY: `init_main_roots` allocated this Box for this thread and
+            // no root-set pointer survives the thread that owns it.
+            drop(unsafe { Box::from_raw(main) });
+        }
+    }
+}
+
+// The active root set is a raw pointer to the selected `SavedRoots`, so the
+// hot path needs one drop-free TLS load and no separate active-context branch.
+// `ROOTS_MAIN` keeps the main-context set for `thread_roots_ptr` and for
+// restoring it after a fiber switch; `ROOTS_GUARD` is touched once on first
+// allocation so the thread exit destructor frees the main set.
 thread_local! {
-    static ROOTS: RootSlot = const {
-        RootSlot {
-            roots: UnsafeCell::new(SavedRoots::new()),
-            active: Cell::new(std::ptr::null_mut()),
-        }
-    };
+    static ROOTS_CURRENT: Cell<*mut SavedRoots> =
+        const { Cell::new(std::ptr::null_mut::<SavedRoots>()) };
+    static ROOTS_MAIN: Cell<*mut SavedRoots> =
+        const { Cell::new(std::ptr::null_mut::<SavedRoots>()) };
+    static ROOTS_GUARD: RootGuard =
+        const { RootGuard(Cell::new(std::ptr::null_mut::<SavedRoots>())) };
 }
 
-#[inline]
+/// Allocates this thread's main root set on first use and publishes it in the
+/// active-set and main-set TLS cells.
+#[cold]
+#[inline(never)]
+fn init_main_roots(slot: &Cell<*mut SavedRoots>) -> *mut SavedRoots {
+    let main = Box::into_raw(Box::new(SavedRoots::new()));
+    ROOTS_GUARD.with(|guard| guard.0.set(main));
+    ROOTS_MAIN.with(|main_slot| main_slot.set(main));
+    slot.set(main);
+    main
+}
+
+#[inline(always)]
 fn with_active<R>(f: impl FnOnce(&mut SavedRoots) -> R) -> R {
-    ROOTS.with(|slot| {
-        let ptr = slot.active.get();
-        if ptr.is_null() {
-            // SAFETY: every access to the main-context root set is made by the
-            // owning thread through this function, one at a time (the push/pop
-            // fast path follows single-thread LIFO mutator discipline), and no
-            // closure passed here re-enters `with_active`. The collector only
-            // dereferences published copies or a parked snapshot, never this
-            // cell while the mutator runs.
-            f(unsafe { &mut *slot.roots.get() })
-        } else {
-            // SAFETY: the pointer names the `saved_roots` field of a live
-            // fiber Box. Only its owning thread can select it, and
-            // `switch_back` restores the caller before the fiber can be
-            // dropped.
-            f(unsafe { &mut *ptr })
+    ROOTS_CURRENT.with(|slot| {
+        let mut roots = slot.get();
+        if roots.is_null() {
+            roots = init_main_roots(slot);
         }
+        // SAFETY: every access to the active root set is made by the owning
+        // thread through this function, one at a time (the push/pop fast path
+        // follows single-thread LIFO mutator discipline), and no closure
+        // passed here re-enters `with_active`. The pointer names the
+        // main-context set (Box-owned until thread exit) or the `saved_roots`
+        // field of a live fiber Box, whose owner keeps it alive until
+        // `switch_back` restores the caller. The collector only dereferences
+        // published copies or a parked snapshot, never this set while the
+        // mutator runs.
+        f(unsafe { &mut *roots })
     })
 }
 
@@ -213,7 +359,22 @@ fn with_active<R>(f: impl FnOnce(&mut SavedRoots) -> R) -> R {
 /// This is the entire root half of a fiber context switch: one TLS write, no
 /// vector moves. The previous pointer is restored by [`switch_back`].
 pub fn switch_to(saved: &mut SavedRoots) -> *mut SavedRoots {
-    ROOTS.with(|slot| slot.active.replace(saved as *mut SavedRoots))
+    let previous = ROOTS_CURRENT.with(|slot| {
+        let mut current = slot.get();
+        if current.is_null() {
+            current = init_main_roots(slot);
+        }
+        slot.set(saved as *mut SavedRoots);
+        current
+    });
+    // Preserve the main context's public "null previous" representation even
+    // though its root set now lives in a lazily allocated Box.
+    let main = ROOTS_MAIN.with(Cell::get);
+    if previous == main {
+        std::ptr::null_mut()
+    } else {
+        previous
+    }
 }
 
 /// Restores the active root set selected before [`switch_to`].
@@ -223,18 +384,36 @@ pub fn switch_to(saved: &mut SavedRoots) -> *mut SavedRoots {
 /// `previous` must be null or a pointer returned by [`switch_to`] whose owner
 /// is still alive.
 pub fn switch_back(previous: *mut SavedRoots) {
-    ROOTS.with(|slot| slot.active.set(previous));
+    ROOTS_CURRENT.with(|slot| {
+        if previous.is_null() {
+            let main = ROOTS_MAIN.with(Cell::get);
+            if main.is_null() {
+                init_main_roots(slot);
+            } else {
+                slot.set(main);
+            }
+        } else {
+            slot.set(previous);
+        }
+    });
 }
 
 /// Returns the invoking thread's own root set.
 ///
 /// While a fiber runs, [`switch_to`] selects the fiber's set and the caller's
 /// set is inactive. When the resumer was the thread's main context, its set is
-/// this thread-local `ROOTS` and there is no saved pointer to it, so the
+/// the thread-local main root set and there is no saved pointer to it, so the
 /// collector reaches it through this accessor instead. The address is stable
 /// for the lifetime of the thread.
 pub(crate) fn thread_roots_ptr() -> *mut SavedRoots {
-    ROOTS.with(|slot| slot.roots.get())
+    let main = ROOTS_MAIN.with(Cell::get);
+    if !main.is_null() {
+        return main;
+    }
+    ROOTS_CURRENT.with(|slot| {
+        debug_assert!(slot.get().is_null());
+        init_main_roots(slot)
+    })
 }
 
 /// Source of the per-thread registry keys.
@@ -286,7 +465,7 @@ fn lock_published() -> MutexGuard<'static, HashMap<u64, PublishedRoots>> {
 #[inline]
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI contract: generated code owns `base..base+capacity` slots.
 pub fn frame_push(base: *mut i64, capacity: usize) -> usize {
-    push_frame(base, capacity, 0, 0)
+    push_frame_filled(base, capacity, 0, 0)
 }
 
 /// Registers a shadow frame plus the exact native stack extent of the
@@ -308,28 +487,75 @@ pub fn frame_push(base: *mut i64, capacity: usize) -> usize {
 #[inline]
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI contract: generated code owns `base..base+capacity` slots.
 pub fn frame_push_sp(base: *mut i64, capacity: usize, sp: usize, stack_high: usize) -> usize {
-    debug_assert!(
-        sp != 0 && stack_high > sp,
-        "hydro_gc_frame_push_sp: invalid frame extent {sp:#x}..{stack_high:#x}"
-    );
-    if sp == 0 || stack_high <= sp {
-        // Never publish a malformed extent: dereferencing it during a scan
-        // could read outside the stack mapping.
-        return push_frame(base, capacity, 0, 0);
-    }
-    push_frame(base, capacity, sp, stack_high)
+    let (sp, stack_high) = normalize_extent(sp, stack_high);
+    push_frame_filled(base, capacity, sp, stack_high)
 }
 
-/// Shared registration path for both pushes.
-#[inline]
-fn push_frame(base: *mut i64, capacity: usize, sp: usize, stack_high: usize) -> usize {
+/// Registers a shadow frame plus native stack extent whose slots the caller
+/// has already initialised, without overwriting them with tagged `None`.
+///
+/// Used by fused generated-code frame entry: the generated function stores
+/// its parameters (and `None` for its remaining slots) before calling, so a
+/// collection triggered by the activation's trace `call` event or a recursion
+/// error cannot observe uninitialised slots and must not have them cleared.
+/// Extent validation, token allocation and descriptor registration are
+/// identical to [`frame_push_sp`].
+#[inline(always)]
+pub fn frame_push_sp_prefilled(
+    base: *mut i64,
+    capacity: usize,
+    sp: usize,
+    stack_high: usize,
+) -> usize {
+    let (sp, stack_high) = normalize_extent(sp, stack_high);
+    push_frame_prefilled(base, capacity, sp, stack_high)
+}
+
+/// Validates a generated frame extent, replacing a malformed one with the
+/// disabled `(0, 0)` extent so a scan never dereferences it.
+#[inline(always)]
+fn normalize_extent(sp: usize, stack_high: usize) -> (usize, usize) {
+    if sp == 0 || stack_high <= sp {
+        invalid_extent(sp, stack_high)
+    } else {
+        (sp, stack_high)
+    }
+}
+
+/// Cold validation-failure path: debug builds assert, release disables the
+/// malformed extent so a scan can never dereference it.
+#[cold]
+#[inline(never)]
+fn invalid_extent(sp: usize, stack_high: usize) -> (usize, usize) {
+    debug_assert!(
+        false,
+        "hydro_gc_frame_push_sp: invalid frame extent {sp:#x}..{stack_high:#x}"
+    );
+    (0, 0)
+}
+
+/// Hot prefilled frame registration path (no slot filling).
+#[inline(always)]
+fn push_frame_prefilled(base: *mut i64, capacity: usize, sp: usize, stack_high: usize) -> usize {
     debug_assert!(
         !base.is_null() || capacity == 0,
         "hydro_gc_frame_push: NULL slot array for a non-empty frame"
     );
-    if base.is_null() && capacity != 0 {
-        // Compiled-code invariant violated: never expose a dangling frame.
-        return 0;
+    if base.is_null() {
+        return push_frame_null(base, capacity, sp, stack_high);
+    }
+    with_active(|roots| roots.push_frame_desc(base, capacity, sp, stack_high))
+}
+
+/// Filling frame registration path for Rust-side callers.
+#[inline]
+fn push_frame_filled(base: *mut i64, capacity: usize, sp: usize, stack_high: usize) -> usize {
+    debug_assert!(
+        !base.is_null() || capacity == 0,
+        "hydro_gc_frame_push: NULL slot array for a non-empty frame"
+    );
+    if base.is_null() {
+        return push_frame_null(base, capacity, sp, stack_high);
     }
     if capacity != 0 {
         // SAFETY: the codegen contract passes a live writable array of
@@ -338,53 +564,27 @@ fn push_frame(base: *mut i64, capacity: usize, sp: usize, stack_high: usize) -> 
             std::slice::from_raw_parts_mut(base, capacity).fill(crate::value::NONE);
         }
     }
-    with_active(|roots| {
-        if sp != 0 {
-            // Generated frames are pushed in call order on one native stack
-            // (a fiber's frames use that fiber's own saved root set), so each
-            // stamped frame lies strictly below the previous one.
-            debug_assert!(
-                roots
-                    .frames
-                    .iter()
-                    .rev()
-                    .find(|frame| frame.sp != 0)
-                    .is_none_or(|frame| sp < frame.sp),
-                "hydro_gc_frame_push_sp: generated frame at {sp:#x} does not \
-                 nest below the previous generated frame"
-            );
-        }
-        let token = roots.fresh_token();
-        debug_assert_ne!(token, 0);
-        roots.frames.push(RootFrame {
-            base,
-            capacity,
-            used: capacity,
-            low: base as usize,
-            high: base as usize + capacity * std::mem::size_of::<i64>(),
-            sp,
-            stack_high,
-            token,
-        });
-        token
-    })
+    with_active(|roots| roots.push_frame_desc(base, capacity, sp, stack_high))
+}
+
+/// Cold NULL-base path: a non-empty frame is rejected, while the legal empty
+/// `(NULL, 0)` frame is still registered.
+#[cold]
+#[inline(never)]
+fn push_frame_null(base: *mut i64, capacity: usize, sp: usize, stack_high: usize) -> usize {
+    if capacity != 0 {
+        return 0;
+    }
+    with_active(|roots| roots.push_frame_desc(base, capacity, sp, stack_high))
 }
 
 /// Unregisters the innermost frame.
 ///
 /// `token` must be the token returned by the matching [`frame_push`]; any
 /// other value trips a debug assertion and is ignored in release builds.
-#[inline]
+#[inline(always)]
 pub fn frame_pop(token: usize) {
-    with_active(|roots| match roots.frames.last().map(|frame| frame.token) {
-        Some(top) if top == token => {
-            roots.frames.pop();
-        }
-        _ => debug_assert!(
-            false,
-            "hydro_gc_frame_pop: token {token} is not the innermost frame"
-        ),
-    });
+    with_active(|roots| roots.pop_frame_desc(token));
 }
 
 /// Replaces the storage and capacity of the frame identified by `token`.
@@ -438,7 +638,7 @@ pub fn frame_used(token: usize, used: usize) {
 /// Used for `argv`/argument buffers, where the ABI receives a pointer to a
 /// caller-owned array instead of a compiled frame. Allocates no Hydro objects
 /// and takes no heap lock.
-#[inline]
+#[inline(always)]
 pub fn scope_push(base: *const i64, count: usize) -> usize {
     debug_assert!(
         !base.is_null() || count == 0,
@@ -447,26 +647,13 @@ pub fn scope_push(base: *const i64, count: usize) -> usize {
     if base.is_null() && count != 0 {
         return 0;
     }
-    with_active(|roots| {
-        let token = roots.fresh_token();
-        debug_assert_ne!(token, 0);
-        roots.ranges.push(RootRange { base, count, token });
-        token
-    })
+    with_active(|roots| roots.push_range_desc(base, count))
 }
 
 /// Unregisters the innermost scope range; LIFO, like [`frame_pop`].
-#[inline]
+#[inline(always)]
 pub fn scope_pop(token: usize) {
-    with_active(|roots| match roots.ranges.last().map(|range| range.token) {
-        Some(top) if top == token => {
-            roots.ranges.pop();
-        }
-        _ => debug_assert!(
-            false,
-            "hydro_gc_scope_pop: token {token} is not the innermost scope"
-        ),
-    });
+    with_active(|roots| roots.pop_range_desc(token));
 }
 
 /// Copies the calling thread's active roots into the process-wide registry.
@@ -534,7 +721,7 @@ fn append_running_fiber_roots(published: &mut PublishedRoots) {
         // SAFETY: `running_fiber_roots` returns the resumer root sets of the
         // fibers executing on this thread right now. Each set lives in the
         // suspended resumer context (an outer fiber's `saved_roots` or this
-        // thread's `ROOTS`) and stays valid until the innermost resume
+        // thread's main root set) and stays valid until the innermost resume
         // returns, which cannot happen while the collector runs on this
         // thread or while the thread stays parked.
         let set: &SavedRoots = unsafe { &*set };
@@ -549,11 +736,15 @@ fn append_running_fiber_roots(published: &mut PublishedRoots) {
 /// Called when a thread exits or after a `fork`, where the child no longer
 /// matches the forked address space.
 pub fn clear_current() {
-    with_active(|roots| {
+    let roots = ROOTS_CURRENT.with(Cell::get);
+    if !roots.is_null() {
+        // SAFETY: the pointer names this thread's active root set (main Box or
+        // live fiber set); an empty unallocated main set needs no clearing.
+        let roots = unsafe { &mut *roots };
         roots.frames.clear();
         roots.ranges.clear();
         roots.next_token = 0;
-    });
+    }
     let token = current_thread_token();
     lock_published().remove(&token);
 }
