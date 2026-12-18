@@ -13,7 +13,6 @@ use std::io::Write as _;
 use std::mem::MaybeUninit;
 use std::ops::{Deref, DerefMut};
 use std::ptr;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
@@ -22,6 +21,489 @@ use hydro_ir::MethodKind;
 
 #[path = "exception_impl.rs"]
 mod exception_impl;
+
+/// A cheaply cloned immutable string shared between exception locations,
+/// activations and traceback entries.
+///
+/// The empty string is represented by `None`, so an unknown location never
+/// allocates. Cloning a non-empty value is one refcount bump rather than a
+/// heap copy, which keeps the raise path free of `String` allocations.
+#[derive(Clone, Default)]
+pub(crate) struct SharedString(Option<Arc<String>>);
+
+impl SharedString {
+    pub(crate) fn new(value: &str) -> Self {
+        Self::from(value)
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_deref().map_or("", String::as_str)
+    }
+
+    /// Whether both values share the same backing allocation (or are both
+    /// empty), so publishing one over the other is a no-op.
+    #[inline]
+    fn same(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl std::ops::Deref for SharedString {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl From<&str> for SharedString {
+    fn from(text: &str) -> Self {
+        if text.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Arc::new(text.to_string())))
+        }
+    }
+}
+
+impl From<String> for SharedString {
+    fn from(text: String) -> Self {
+        if text.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Arc::new(text)))
+        }
+    }
+}
+
+impl std::fmt::Display for SharedString {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Debug for SharedString {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), formatter)
+    }
+}
+
+impl PartialEq for SharedString {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for SharedString {}
+
+impl PartialEq<str> for SharedString {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for SharedString {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for SharedString {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+/// Heap-backed vector newtype used to keep optional payload collections one
+/// pointer wide while avoiding clippy's `Box<Vec<_>>` lint.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BoxedVec<T>(Vec<T>);
+
+impl<T> std::ops::Deref for BoxedVec<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Vec<T> {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for BoxedVec<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        &mut self.0
+    }
+}
+
+/// Compact original-positional-argument storage. The common single-argument
+/// exception path keeps its edge inline instead of allocating a one-element
+/// `Vec` on every raise.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum ArgValues {
+    #[default]
+    Empty,
+    One(i64),
+    Many(Box<BoxedVec<i64>>),
+}
+
+pub(crate) enum ArgValuesIter<'a> {
+    Empty,
+    One(std::option::IntoIter<&'a i64>),
+    Many(std::slice::Iter<'a, i64>),
+}
+
+impl<'a> Iterator for ArgValuesIter<'a> {
+    type Item = &'a i64;
+
+    fn next(&mut self) -> Option<&'a i64> {
+        match self {
+            Self::Empty => None,
+            Self::One(item) => item.next(),
+            Self::Many(items) => items.next(),
+        }
+    }
+}
+
+impl ArgValues {
+    pub(crate) fn from_slice(values: &[i64]) -> Self {
+        match values {
+            [] => Self::Empty,
+            [value] => Self::One(*value),
+            _ => Self::Many(Box::new(BoxedVec(values.to_vec()))),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(values) => values.len(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    pub(crate) fn first(&self) -> Option<&i64> {
+        match self {
+            Self::Empty => None,
+            Self::One(value) => Some(value),
+            Self::Many(values) => values.first(),
+        }
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<&i64> {
+        match self {
+            Self::Empty => None,
+            Self::One(value) => (index == 0).then_some(value),
+            Self::Many(values) => values.get(index),
+        }
+    }
+
+    pub(crate) fn iter(&self) -> ArgValuesIter<'_> {
+        match self {
+            Self::Empty => ArgValuesIter::Empty,
+            Self::One(value) => ArgValuesIter::One(Some(value).into_iter()),
+            Self::Many(values) => ArgValuesIter::Many(values.iter()),
+        }
+    }
+}
+
+impl std::ops::Index<usize> for ArgValues {
+    type Output = i64;
+
+    fn index(&self, index: usize) -> &i64 {
+        self.get(index).expect("arg_values index out of range")
+    }
+}
+
+impl std::ops::IndexMut<usize> for ArgValues {
+    fn index_mut(&mut self, index: usize) -> &mut i64 {
+        match self {
+            Self::Empty => panic!("arg_values index out of range"),
+            Self::One(_) if index == 0 => match self {
+                Self::One(value) => value,
+                _ => unreachable!(),
+            },
+            Self::Many(values) => &mut values.as_mut_slice()[index],
+            _ => panic!("arg_values index out of range"),
+        }
+    }
+}
+
+impl From<Vec<i64>> for ArgValues {
+    fn from(values: Vec<i64>) -> Self {
+        ArgValues::from_slice(&values)
+    }
+}
+
+impl PartialEq for ArgValues {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)
+    }
+}
+
+impl PartialEq<Vec<i64>> for ArgValues {
+    fn eq(&self, other: &Vec<i64>) -> bool {
+        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| *a == *b)
+    }
+}
+
+impl<'a> IntoIterator for &'a ArgValues {
+    type Item = &'a i64;
+    type IntoIter = ArgValuesIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Lazily heap-backed vector for optional exception payload lists. The common
+/// constructor path leaves these empty (`None`) so `ExcData` stays compact and
+/// allocation-free; rare keyword/repr payloads allocate only when populated.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LazyVec<T>(Option<Box<BoxedVec<T>>>);
+
+impl<T> LazyVec<T> {
+    pub(crate) fn as_slice(&self) -> &[T] {
+        self.0.as_deref().map_or(&[], |values| values.0.as_slice())
+    }
+
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.as_slice().iter()
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> std::slice::IterMut<'_, T> {
+        if self.0.is_none() {
+            self.0 = Some(Box::new(BoxedVec(Vec::new())));
+        }
+        self.0
+            .as_mut()
+            .expect("present")
+            .0
+            .as_mut_slice()
+            .iter_mut()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    pub(crate) fn push(&mut self, value: T) {
+        self.0
+            .get_or_insert_with(|| Box::new(BoxedVec(Vec::new())))
+            .0
+            .push(value);
+    }
+
+    pub(crate) fn retain(&mut self, predicate: impl FnMut(&T) -> bool) {
+        if let Some(values) = self.0.as_mut() {
+            values.0.retain(predicate);
+        }
+    }
+}
+
+impl<T> std::ops::Deref for LazyVec<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> std::ops::Index<usize> for LazyVec<T> {
+    type Output = T;
+
+    fn index(&self, index: usize) -> &T {
+        &self.as_slice()[index]
+    }
+}
+
+impl<T> std::ops::IndexMut<usize> for LazyVec<T> {
+    fn index_mut(&mut self, index: usize) -> &mut T {
+        if self.0.is_none() {
+            self.0 = Some(Box::new(BoxedVec(Vec::new())));
+        }
+        &mut self.0.as_mut().expect("present").0[index]
+    }
+}
+
+impl<T> From<Vec<T>> for LazyVec<T> {
+    fn from(values: Vec<T>) -> Self {
+        if values.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Box::new(BoxedVec(values))))
+        }
+    }
+}
+
+impl<T: PartialEq> PartialEq<Vec<T>> for LazyVec<T> {
+    fn eq(&self, other: &Vec<T>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a LazyVec<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// One entry of an exception's compact lazy traceback log.
+///
+/// Real activations keep the shared introspection record and the recorded
+/// line, so appending an unwind entry performs no heap allocation and creates
+/// no traceback or frame objects. Synthetic entries carry the data needed to
+/// rebuild a stand-alone frame record when the chain is observed.
+#[derive(Clone)]
+pub(crate) struct SyntheticTracebackSite {
+    name: SharedString,
+    file: SharedString,
+    line: u32,
+    first_line: u32,
+    flags: u32,
+}
+
+#[derive(Clone)]
+pub(crate) enum TracebackEntry {
+    Activation { frame: Arc<FrameData>, line: u32 },
+    Synthetic(Box<SyntheticTracebackSite>),
+}
+
+impl std::fmt::Debug for TracebackEntry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Activation { frame, line } => formatter
+                .debug_struct("Activation")
+                .field("frame", &frame.name)
+                .field("line", line)
+                .finish(),
+            Self::Synthetic(site) => formatter
+                .debug_struct("Synthetic")
+                .field("name", &site.name)
+                .field("file", &site.file)
+                .field("line", &site.line)
+                .field("first_line", &site.first_line)
+                .field("flags", &site.flags)
+                .finish(),
+        }
+    }
+}
+
+impl TracebackEntry {
+    fn line(&self) -> u32 {
+        match self {
+            Self::Activation { line, .. } => *line,
+            Self::Synthetic(site) => site.line,
+        }
+    }
+
+    /// The live/ended activation record held by this entry, if any.
+    pub(crate) fn activation_frame(&self) -> Option<&Arc<FrameData>> {
+        match self {
+            Self::Activation { frame, .. } => Some(frame),
+            Self::Synthetic(_) => None,
+        }
+    }
+
+    fn is_activation_of(&self, frame: &Arc<FrameData>) -> bool {
+        matches!(self, Self::Activation { frame: held, .. } if Arc::ptr_eq(held, frame))
+    }
+
+    fn matches_frame(&self, frame: &Arc<FrameData>, line: u32) -> bool {
+        matches!(
+            self,
+            Self::Activation { frame: held, line: held_line }
+                if *held_line == line && Arc::ptr_eq(held, frame)
+        )
+    }
+
+    fn materialize_frame(&self) -> i64 {
+        match self {
+            Self::Activation { frame, .. } => frame_object(frame.clone()),
+            Self::Synthetic(site) => value::frame_new(synthetic_frame_data(
+                site.name.clone(),
+                site.file.clone(),
+                site.line,
+                site.first_line,
+                site.flags,
+            )),
+        }
+    }
+}
+
+/// Storage of an exception's compact traceback entries, head first.
+///
+/// The common one-entry case is inline (`first`); `rest` stays an empty
+/// `Vec` with no allocation until a second entry is prepended.
+#[derive(Clone, Debug, Default)]
+struct TracebackRest(Vec<TracebackEntry>);
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TracebackLog {
+    first: Option<TracebackEntry>,
+    rest: Option<Box<TracebackRest>>,
+}
+
+impl TracebackLog {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &TracebackEntry> {
+        self.first
+            .iter()
+            .chain(self.rest.iter().flat_map(|rest| rest.0.iter()))
+    }
+
+    pub(crate) fn entries_rev(&self) -> impl Iterator<Item = &TracebackEntry> {
+        self.rest
+            .iter()
+            .flat_map(|rest| rest.0.iter().rev())
+            .chain(self.first.iter())
+    }
+
+    fn push_front(&mut self, entry: TracebackEntry) {
+        if let Some(previous) = self.first.take() {
+            self.rest
+                .get_or_insert_with(|| Box::new(TracebackRest(Vec::new())))
+                .0
+                .insert(0, previous);
+        }
+        self.first = Some(entry);
+    }
+
+    fn head(&self) -> Option<&TracebackEntry> {
+        self.first.as_ref()
+    }
+
+    fn head_is_activation_of(&self, frame: &Arc<FrameData>) -> bool {
+        self.head()
+            .is_some_and(|entry| entry.is_activation_of(frame))
+    }
+
+    fn head_matches(&self, frame: &Arc<FrameData>, line: u32) -> bool {
+        self.head()
+            .is_some_and(|entry| entry.matches_frame(frame, line))
+    }
+
+    fn clear(&mut self) {
+        self.first = None;
+        self.rest = None;
+    }
+}
 
 /// Payload of a heap `Exception` object (kind 2).
 #[derive(Clone, Debug)]
@@ -33,11 +515,11 @@ pub(crate) struct ExcData {
     /// Message rendered by `str(exception)` and the traceback.
     pub(crate) msg: String,
     /// Source file at raise time (`""` if unknown).
-    pub(crate) file: String,
+    pub(crate) file: SharedString,
     /// 1-based source line at raise time (`0` if unknown).
     pub(crate) line: u32,
     /// Function name at raise time (`""` if unknown).
-    pub(crate) frame: String,
+    pub(crate) frame: SharedString,
     /// Tagged exception value passed to `raise ... from`, if any.
     pub(crate) cause: Option<i64>,
     /// Exception being handled when this one was raised (implicit chaining).
@@ -59,23 +541,27 @@ pub(crate) struct ExcData {
     /// `e.args` returns, and they are GC edges (see `gc::heap::mark_value`).
     /// Empty when the exception was produced by a raise whose argument
     /// exists only as text.
-    pub(crate) arg_values: Vec<i64>,
+    pub(crate) arg_values: ArgValues,
     /// `repr()` of each entry in [`Self::args`], in the same order.
     /// `repr(exception)` and the multi-argument `str(exception)` render from
     /// it, so `repr(Exception(1, "a"))` is `Exception(1, 'a')` rather than a
     /// quote-heavy reconstruction of the `str()` forms.
-    pub(crate) arg_reprs: Vec<String>,
+    pub(crate) arg_reprs: LazyVec<String>,
     /// Keyword-only constructor payload. `AttributeError` stores `name` and
     /// `obj`, `NameError` stores `name`, and the `SyntaxError` family stores
     /// the source-position keywords. The tagged values are GC edges (see
     /// `gc::heap::mark_value`).
-    pub(crate) keywords: Vec<(String, i64)>,
+    pub(crate) keywords: LazyVec<(String, i64)>,
     /// Original exception instance when the raise crossed the C-API boundary
     /// (pydantic-core raises its `ValidationError` this way). The tagged value
     /// is a [`crate::value::KIND_EXT_OBJECT`] handle and a GC edge: `str`,
     /// `repr`, `args`, attribute reads and method calls delegate to it, while
     /// the tag stays the handler-compatible approximation the frontend emits.
     pub(crate) object: Option<i64>,
+    /// Compact lazy traceback chain recorded while the exception unwinds and
+    /// reaches handlers. Materialised into traceback objects only when
+    /// observed; `traceback_log` is a GC-traced edge to each frame record.
+    pub(crate) traceback_log: TracebackLog,
 }
 
 // Exception tags, fixed by ARCHITECTURE §3.2.
@@ -476,7 +962,12 @@ pub(crate) fn tag_is_subclass(tag: u32, ancestor: u32) -> bool {
 ///
 /// An unknown tag reports `RuntimeError` and returns `None`.
 pub(crate) fn exception_class(tag: u32) -> i64 {
+    let fast = CLASS_LOOKUP.with(Cell::get);
+    if fast.has_tag && fast.tag == tag {
+        return fast.class;
+    }
     if let Some(class) = lock_class_cache().get(&tag).copied() {
+        remember_class_lookup(tag, class);
         return class;
     }
     if !known_tag(tag) {
@@ -568,11 +1059,14 @@ pub(crate) fn exception_class(tag: u32) -> i64 {
     // every thread observes one class per tag.
     let mut cache = lock_class_cache();
     if let Some(existing) = cache.get(&tag) {
-        return *existing;
+        let existing = *existing;
+        remember_class_lookup(tag, existing);
+        return existing;
     }
     crate::heap::add_global_root(class);
     cache.insert(tag, class);
     lock_class_tags().insert(class, tag);
+    remember_class_lookup(tag, class);
     class
 }
 
@@ -581,8 +1075,40 @@ pub(crate) fn exception_class(tag: u32) -> i64 {
 ///
 /// `type(ValueError('x')) is ValueError` relies on both paths resolving to
 /// the cached class for the same tag.
+#[inline]
 pub(crate) fn exception_tag_of_class(class: i64) -> Option<u32> {
-    lock_class_tags().get(&class).copied()
+    let fast = CLASS_LOOKUP.with(Cell::get);
+    if fast.has_class_tag && fast.class_value == class {
+        return Some(fast.class_tag);
+    }
+    let state = value::as_class(class);
+    if let Some(state) = state {
+        let cached = state
+            .native_exception_tag
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if cached != value::NATIVE_EXCEPTION_TAG_UNKNOWN {
+            if cached == value::NATIVE_EXCEPTION_TAG_NONE {
+                return None;
+            }
+            let tag = cached as u32;
+            remember_class_tag(class, tag);
+            return Some(tag);
+        }
+    }
+    let tag = lock_class_tags().get(&class).copied();
+    if let Some(state) = state {
+        state.native_exception_tag.store(
+            match tag {
+                Some(tag) => u64::from(tag),
+                None => value::NATIVE_EXCEPTION_TAG_NONE,
+            },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    if let Some(tag) = tag {
+        remember_class_tag(class, tag);
+    }
+    tag
 }
 
 /// CPython 3.14 built-in exception classes that have no `ExcKind` tag in the
@@ -988,18 +1514,19 @@ pub(crate) fn exception_value_with_keywords(
         tag,
         name: tag_name(tag),
         msg: message.to_string(),
-        file: String::new(),
+        file: SharedString::default(),
         line: 0,
-        frame: String::new(),
+        frame: SharedString::default(),
         cause: None,
         context: None,
         suppress_context: false,
         exit_code: None,
         args,
-        arg_values: Vec::new(),
-        arg_reprs: Vec::new(),
-        keywords,
+        arg_values: ArgValues::default(),
+        arg_reprs: Default::default(),
+        keywords: keywords.into(),
         object: None,
+        traceback_log: TracebackLog::default(),
     });
     crate::heap::release_roots(roots);
     exception
@@ -1049,25 +1576,26 @@ pub(crate) fn exception_value_with_arguments(
     message: &str,
     args: Vec<String>,
     reprs: Vec<String>,
-    values: Vec<i64>,
+    values: ArgValues,
     keywords: Vec<(String, i64)>,
 ) -> i64 {
     value::exception_new(ExcData {
         tag,
         name: tag_name(tag),
         msg: message.to_string(),
-        file: String::new(),
+        file: SharedString::default(),
         line: 0,
-        frame: String::new(),
+        frame: SharedString::default(),
         cause: None,
         context: None,
         suppress_context: false,
         exit_code: None,
         args,
         arg_values: values,
-        arg_reprs: reprs,
-        keywords,
+        arg_reprs: reprs.into(),
+        keywords: keywords.into(),
         object: None,
+        traceback_log: TracebackLog::default(),
     })
 }
 
@@ -1131,6 +1659,24 @@ pub(crate) fn exception_value_from_call(
             return raise_with_message(TYPE_ERROR, &message);
         }
     }
+    // The common single-string constructor (`ValueError("x")`) keeps only
+    // the original tagged argument and renders `str()`/`repr()`/`args`
+    // lazily on observation. OSError (structured members), groups
+    // (message+exceptions), the SyntaxError family (source-position
+    // keywords), non-string and multi-argument constructors keep the
+    // pre-rendered payload fields.
+    let lazy_arguments = (values.len() == 1 && value::as_str(values[0]).is_some())
+        || (values.is_empty() && keywords.is_empty());
+    if !is_os_error_tag(tag) && !is_syntax_tag(tag) && lazy_arguments {
+        return exception_value_with_arguments(
+            tag,
+            "",
+            Vec::new(),
+            Vec::new(),
+            ArgValues::from_slice(values),
+            keywords.to_vec(),
+        );
+    }
     let mut args = Vec::with_capacity(values.len());
     let mut reprs = Vec::with_capacity(values.len());
     for &value in values {
@@ -1142,7 +1688,14 @@ pub(crate) fn exception_value_from_call(
     } else {
         (message_from_args(tag, &args, &reprs), keywords.to_vec())
     };
-    exception_value_with_arguments(tag, &message, args, reprs, values.to_vec(), reserved)
+    exception_value_with_arguments(
+        tag,
+        &message,
+        args,
+        reprs,
+        ArgValues::from_slice(values),
+        reserved,
+    )
 }
 
 /// Builds the exception payload for an `OSError`-family class call.
@@ -1359,7 +1912,7 @@ fn os_error_payload(
         &fields.message,
         rendered,
         reprs,
-        fields.args,
+        ArgValues::from(fields.args),
         fields.keywords,
     )
 }
@@ -1459,11 +2012,49 @@ fn group_repr_named(name: &str, data: &ExcData) -> String {
 /// runtime-generated ones (whose arguments exist only as text) fall back to
 /// quoting their `str()` form, which is exact because those arguments are
 /// strings by construction.
+/// Whether the payload holds constructor arguments whose rendered forms have
+/// not been materialised yet. Runtime-generated raises always fill `args` (or
+/// `msg`); lazy constructor payloads leave `args`, `arg_reprs` and `msg`
+/// empty while keeping the original tagged arguments.
+#[inline]
+fn args_are_lazy(data: &ExcData) -> bool {
+    data.args.is_empty()
+        && data.arg_reprs.is_empty()
+        && data.msg.is_empty()
+        && !data.arg_values.is_empty()
+}
+
+/// The lazily rendered `str`/`repr` strings of a constructor payload.
+fn lazy_argument_strings(data: &ExcData) -> (Vec<String>, Vec<String>) {
+    let mut args = Vec::with_capacity(data.arg_values.len());
+    let mut reprs = Vec::with_capacity(data.arg_values.len());
+    for &value in &data.arg_values {
+        args.push(value::to_string(value));
+        reprs.push(value::repr(value));
+    }
+    (args, reprs)
+}
+
+/// The stored `str()` forms of an exception's positional arguments, including
+/// lazily constructed payloads (used by rare structured-member lookups).
+fn stored_arg_strings(data: &ExcData) -> Vec<String> {
+    if args_are_lazy(data) {
+        data.arg_values
+            .iter()
+            .map(|&value| value::to_string(value))
+            .collect()
+    } else {
+        data.args.clone()
+    }
+}
+
 fn argument_reprs(data: &ExcData) -> Vec<String> {
     if data.arg_reprs.len() == data.args.len() && !data.arg_reprs.is_empty() {
-        return data.arg_reprs.clone();
+        return data.arg_reprs.as_slice().to_vec();
     }
-    if data.arg_values.len() == data.args.len() && !data.arg_values.is_empty() {
+    if !data.arg_values.is_empty()
+        && (data.arg_values.len() == data.args.len() || args_are_lazy(data))
+    {
         return data
             .arg_values
             .iter()
@@ -1508,10 +2099,8 @@ pub(crate) struct Activation {
     name: *const u8,
     name_len: usize,
     /// Source file active at entry. Shared, so capturing it is a refcount
-    /// bump rather than a string copy. `Rc` keeps the bump non-atomic on the
-    /// per-call path; activations belong to one thread's frame chain / fiber
-    /// at a time (the same ownership discipline as the raw slot pointers).
-    file: Rc<String>,
+    /// bump rather than a string copy.
+    file: SharedString,
     module: *const u8,
     module_len: usize,
     names: *const u8,
@@ -1530,15 +2119,30 @@ pub(crate) struct Activation {
     /// Introspection record, built on first observation and then shared with
     /// every frame object materialised for this activation.
     cached: Option<Arc<FrameData>>,
+    /// Decoded function name, cached on first observation so repeated raises
+    /// in one activation never decode the ABI bytes or allocate again.
+    cached_name: Option<SharedString>,
 }
 
 impl Activation {
+    /// The activation's function name as a shared string, decoding the ABI
+    /// bytes only the first time an activation is observed.
+    fn shared_name(&mut self) -> SharedString {
+        if let Some(name) = &self.cached_name {
+            return name.clone();
+        }
+        let name = SharedString::from(decode_bytes(self.name, self.name_len));
+        self.cached_name = Some(name.clone());
+        name
+    }
+
     /// Builds the introspection record for this activation on demand.
-    fn materialize(&self, parent: Option<Arc<FrameData>>) -> FrameData {
+    fn materialize(&mut self, parent: Option<Arc<FrameData>>) -> FrameData {
+        let name = self.shared_name();
         FrameData {
-            name: decode_bytes(self.name, self.name_len),
+            name: name.as_str().to_string(),
             module: Mutex::new(decode_bytes(self.module, self.module_len)),
-            file: (*self.file).clone(),
+            file: self.file.as_str().to_string(),
             first_line: AtomicU32::new(self.first_line),
             line: AtomicU32::new(self.line),
             flags: AtomicU32::new(self.flags),
@@ -1632,19 +2236,35 @@ impl FrameStack {
         }
     }
 
-    pub(crate) fn pop(&mut self) -> Option<Activation> {
+    /// Drops the innermost activation in place and returns whether one was
+    /// present. Avoids moving the whole record out just to drop it.
+    pub(crate) fn pop_drop(&mut self) -> bool {
         match &mut self.storage {
             FrameStorage::Inline { slots, len } => {
                 if *len == 0 {
-                    None
+                    false
                 } else {
                     *len -= 1;
                     // SAFETY: the slot at the decremented index was the last
-                    // initialised entry.
-                    Some(unsafe { slots[*len].assume_init_read() })
+                    // initialised entry; it is dropped exactly once.
+                    unsafe { slots[*len].assume_init_drop() };
+                    true
                 }
             }
-            FrameStorage::Heap(vec) => vec.pop(),
+            FrameStorage::Heap(vec) => {
+                let len = vec.len();
+                if len == 0 {
+                    return false;
+                }
+                // SAFETY: `len - 1` is an initialised element; dropping it in
+                // place and shortening the vector leaves every remaining slot
+                // valid.
+                unsafe {
+                    std::ptr::drop_in_place(vec.as_mut_ptr().add(len - 1));
+                    vec.set_len(len - 1);
+                }
+                true
+            }
         }
     }
 
@@ -1796,16 +2416,14 @@ impl FrameData {
 
 #[derive(Default)]
 struct State {
-    file: Rc<String>,
+    file: SharedString,
     line: u32,
     /// Synthetic frame name for raises with no generated activation (the
     /// runtime-compiled interpreter). Generated code overrides it through the
     /// activation stack.
-    frame: String,
+    frame: SharedString,
     /// Active call activations, innermost last.
     frames: FrameStack,
-    /// Tagged heap pointer to the pending exception object, if any.
-    pending: Option<i64>,
     /// Exceptions whose handlers are active (and in-flight exceptions while a
     /// `finally` body runs), innermost last. Implicit chaining reads the top;
     /// the heap mirror keeps these values alive.
@@ -1831,14 +2449,12 @@ thread_local! {
     /// entry. Ordinary generator resumes have none, so `fiber::resume_raw`
     /// reads this single thread-local flag instead of borrowing `STATE`.
     static HANDLERS_NONEMPTY: Cell<bool> = const { Cell::new(false) };
-    /// Fast mirror of `State::pending.is_some()`: `pending()` is polled after
-    /// almost every runtime call and by every frame return, so it must not
-    /// borrow the thread-local `STATE` when no exception is in flight.
-    static PENDING_NONEMPTY: Cell<bool> = const { Cell::new(false) };
-    /// Fast mirror of `State::pending`: `pending_value()`/`pending_tag()` are
-    /// read on every exception-driving branch, so they avoid borrowing
-    /// `STATE`.
-    static PENDING_VALUE: Cell<i64> = const { Cell::new(value::NONE) };
+    /// Fast direct pending-exception value (`NONE` when nothing is pending).
+    /// Polled by `hydro_exc_pending`, `hydro_exc_value` and every handler
+    /// capture, so `pending()` is one thread-local read without a `RefCell`
+    /// borrow. Deriving non-emptiness from this value removes a second cell
+    /// write from every raise and clear.
+    static PENDING_VALUE: Cell<i64> = const { Cell::new(NONE) };
 }
 
 #[inline]
@@ -1872,6 +2488,65 @@ static CLASS_CACHE: LazyLock<Mutex<HashMap<u32, i64>>> =
 static CLASS_TAGS: LazyLock<Mutex<HashMap<i64, u32>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Per-thread last-hit cache for the two process-wide class caches above.
+///
+/// Builtin exception class calls hit `exception_tag_of_class` on every
+/// instantiation; remembering the most recent class/tag pair avoids the global
+/// mutex and hash lookup on repeated calls. Only positive hits are cached (the
+/// native class objects live as global roots until a reset), and both
+/// directions are cleared on [`init`]/[`after_fork_child`].
+#[derive(Clone, Copy)]
+struct FastClassLookup {
+    has_tag: bool,
+    tag: u32,
+    class: i64,
+    has_class_tag: bool,
+    class_value: i64,
+    class_tag: u32,
+}
+
+impl FastClassLookup {
+    const EMPTY: Self = Self {
+        has_tag: false,
+        tag: 0,
+        class: 0,
+        has_class_tag: false,
+        class_value: 0,
+        class_tag: 0,
+    };
+}
+
+thread_local! {
+    static CLASS_LOOKUP: Cell<FastClassLookup> = const { Cell::new(FastClassLookup::EMPTY) };
+}
+
+fn remember_class_lookup(tag: u32, class: i64) {
+    CLASS_LOOKUP.with(|cell| {
+        let mut fast = cell.get();
+        fast.has_tag = true;
+        fast.tag = tag;
+        fast.class = class;
+        fast.has_class_tag = true;
+        fast.class_value = class;
+        fast.class_tag = tag;
+        cell.set(fast);
+    });
+}
+
+fn remember_class_tag(class: i64, tag: u32) {
+    CLASS_LOOKUP.with(|cell| {
+        let mut fast = cell.get();
+        fast.has_class_tag = true;
+        fast.class_value = class;
+        fast.class_tag = tag;
+        cell.set(fast);
+    });
+}
+
+fn clear_class_lookup() {
+    CLASS_LOOKUP.with(|cell| cell.set(FastClassLookup::EMPTY));
+}
+
 fn lock_class_tags() -> MutexGuard<'static, HashMap<i64, u32>> {
     CLASS_TAGS
         .lock()
@@ -1884,6 +2559,7 @@ fn lock_class_cache() -> MutexGuard<'static, HashMap<u32, i64>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[inline]
 fn with_frames<R>(f: impl FnOnce(&mut FrameStack) -> R) -> R {
     if let Some(ptr) = crate::fiber::current_ptr() {
         // SAFETY: a fiber's `saved_frames` lives in its boxed `FiberState` for
@@ -1986,17 +2662,27 @@ pub(crate) fn frame_depth() -> usize {
 // Source location tracking
 
 pub(crate) fn set_file_ptr(ptr: *const u8, len: usize) {
-    let mut source = decode_bytes(ptr, len);
-    if source == "<tea -c>" {
-        source = "<string>".to_string();
-    }
-    let file = Rc::new(source);
+    let source: std::borrow::Cow<'_, str> =
+        if ptr.is_null() || len == 0 || len > isize::MAX as usize {
+            std::borrow::Cow::Borrowed("")
+        } else {
+            // SAFETY: the ABI contract requires `ptr..ptr+len` readable.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+            let decoded = String::from_utf8_lossy(bytes);
+            if &*decoded == "<tea -c>" {
+                std::borrow::Cow::Borrowed("<string>")
+            } else {
+                decoded
+            }
+        };
     STATE.with(|s| {
         let mut state = s.borrow_mut();
-        state.file = file;
+        if state.file.as_str() != &*source {
+            state.file = SharedString::from(&*source);
+        }
         // A generated frame is authoritative again; drop any interpreter
         // name published by an earlier `exec` on this thread.
-        state.frame.clear();
+        state.frame = SharedString::default();
     });
 }
 
@@ -2010,11 +2696,10 @@ pub(crate) fn set_synthetic_location(file: &str, frame: &str, line: u32) {
     STATE.with(|s| {
         let mut state = s.borrow_mut();
         if state.file.as_str() != file {
-            state.file = Rc::new(file.to_string());
+            state.file = SharedString::new(file);
         }
-        if state.frame != frame {
-            state.frame.clear();
-            state.frame.push_str(frame);
+        if state.frame.as_str() != frame {
+            state.frame = SharedString::new(frame);
         }
         state.line = line;
     });
@@ -2026,8 +2711,8 @@ pub(crate) fn set_line(line: u32) {
     // authoritative again, so an interpreter `exec` visited earlier cannot
     // leak its synthetic location into later generated frames. Update the
     // active activation and the shared location in one thread-local borrow,
-    // avoiding a second activation lookup and a redundant `Rc` clone when the
-    // file is unchanged.
+    // avoiding a second activation lookup and a redundant `SharedString` clone
+    // when the file is unchanged.
     if let Some(fiber) = crate::fiber::current_ptr() {
         // SAFETY: `current_ptr` names the running fiber owned by this thread;
         // its activation stack lives in the boxed state.
@@ -2047,12 +2732,14 @@ pub(crate) fn set_line(line: u32) {
                     ..
                 } = &mut *state;
                 if !synthetic.is_empty() {
-                    synthetic.clear();
+                    *synthetic = SharedString::default();
                 }
-                if !Rc::ptr_eq(current_file, file) {
+                if !current_file.same(file) {
                     *current_file = file.clone();
                 }
-                *current_line = line;
+                if *current_line != line {
+                    *current_line = line;
+                }
             });
         } else {
             STATE.with(|s| {
@@ -2063,9 +2750,11 @@ pub(crate) fn set_line(line: u32) {
                     ..
                 } = &mut *state;
                 if !synthetic.is_empty() {
-                    synthetic.clear();
+                    *synthetic = SharedString::default();
                 }
-                *current_line = line;
+                if *current_line != line {
+                    *current_line = line;
+                }
             });
         }
         crate::core::trace::line_event();
@@ -2081,18 +2770,20 @@ pub(crate) fn set_line(line: u32) {
             ..
         } = &mut *state;
         if !synthetic.is_empty() {
-            synthetic.clear();
+            *synthetic = SharedString::default();
         }
         if let Some(activation) = frames.last_mut() {
             activation.line = line;
             if let Some(cached) = &activation.cached {
                 cached.line.store(line, Ordering::Relaxed);
             }
-            if !Rc::ptr_eq(current_file, &activation.file) {
+            if !current_file.same(&activation.file) {
                 *current_file = activation.file.clone();
             }
         }
-        *current_line = line;
+        if *current_line != line {
+            *current_line = line;
+        }
     });
     // Generated code reports a new source line before executing it, which is
     // exactly when CPython raises a trace `line` event.
@@ -2111,12 +2802,35 @@ pub(crate) fn source_line() -> u32 {
 /// Pushes one activation. The record captures the current file and line; the
 /// caller link is reconstructed from the activation stack when (and only
 /// when) introspection materialises it, so `f_back` still follows the real
-/// call chain. No heap allocation happens here.
+/// call chain. The activation is always pushed before checking the configured
+/// recursion limit, so a frame that raises `RecursionError` still unwinds
+/// through `frame_leave`; the normal path allocates no heap objects.
+#[inline]
+#[allow(clippy::needless_borrow)]
 pub(crate) fn frame_enter_ptr(ptr: *const u8, len: usize) {
+    let limit = crate::modules::recursion_limit();
     if let Some(fiber) = crate::fiber::current_ptr() {
-        let (file, line) = STATE.with(|s| {
+        let (file, line, depth) = STATE.with(|s| {
             let state = s.borrow();
-            (state.file.clone(), state.line)
+            // Count the same activations `frame_depth` reports: the running
+            // fiber's chain (its resumer fibers included) and the thread's
+            // own stack. The new activation is not pushed yet, so add one.
+            let depth = if unsafe { (*fiber).running } {
+                let mut total = state.frames.len();
+                let mut node = fiber;
+                loop {
+                    total += unsafe { (&(*node).saved_frames).len() };
+                    let owner = unsafe { (*node).frame_owner };
+                    if owner.is_null() {
+                        break;
+                    }
+                    node = owner;
+                }
+                total
+            } else {
+                unsafe { (&(*fiber).saved_frames).len() }
+            };
+            (state.file.clone(), state.line, depth + 1)
         });
         // SAFETY: `fiber` names the running fiber owned by this thread; its
         // activation vector lives in the boxed state for the whole lifetime.
@@ -2136,12 +2850,17 @@ pub(crate) fn frame_enter_ptr(ptr: *const u8, len: usize) {
                 line,
                 first_line: 0,
                 cached: None,
+                cached_name: None,
             });
+        }
+        if depth > limit {
+            raise_with_message(RECURSION_ERROR, "maximum recursion depth exceeded");
         }
         return;
     }
-    STATE.with(|s| {
+    let depth = STATE.with(|s| {
         let mut state = s.borrow_mut();
+        let depth = state.frames.len() + 1;
         let file = state.file.clone();
         let line = state.line;
         state.frames.push(Activation {
@@ -2159,8 +2878,13 @@ pub(crate) fn frame_enter_ptr(ptr: *const u8, len: usize) {
             line,
             first_line: 0,
             cached: None,
+            cached_name: None,
         });
+        depth
     });
+    if depth > limit {
+        raise_with_message(RECURSION_ERROR, "maximum recursion depth exceeded");
+    }
 }
 
 /// Binds the innermost activation to its live local slots and metadata.
@@ -2170,6 +2894,7 @@ pub(crate) fn frame_enter_ptr(ptr: *const u8, len: usize) {
 /// `hydro_gc_frame_push`. An invalid pointer or blob is ignored
 /// rather than dereferenced, and never panic: the frame then exposes its
 /// metadata but no live locals.
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn frame_bind(
     base: *mut i64,
@@ -2193,7 +2918,7 @@ pub(crate) fn frame_bind(
             return false;
         };
         activation.base = if slots == 0 { ptr::null_mut() } else { base };
-        activation.slots = if slots == 0 { 0 } else { slots };
+        activation.slots = slots;
         activation.names = names;
         activation.names_len = names_len;
         if !module.is_null() && module_len != 0 {
@@ -2234,17 +2959,45 @@ pub(crate) fn frame_bind(
     }
 }
 
+/// Restores the shared source location from the caller activation, writing
+/// only fields that actually changed.
+#[inline]
+fn sync_caller_location(
+    file: &mut SharedString,
+    line: &mut u32,
+    synthetic: &mut SharedString,
+    caller: Option<(&SharedString, u32)>,
+) {
+    if !synthetic.is_empty() {
+        *synthetic = SharedString::default();
+    }
+    match caller {
+        Some((caller_file, caller_line)) => {
+            if !file.same(caller_file) {
+                *file = caller_file.clone();
+            }
+            if *line != caller_line {
+                *line = caller_line;
+            }
+        }
+        None => {
+            if *line != 0 {
+                *line = 0;
+            }
+        }
+    }
+}
+
 /// Pops the innermost call frame. A frame object may outlive it, so the live
 /// slot view is replaced by a rooted snapshot when any frame object (or a
 /// retained child record) still references the activation.
+#[inline]
 pub(crate) fn frame_leave() {
     // The activation is still on the chain: a return event reports this
-    // frame, including while an exception unwinds through it. With no trace
-    // or profile hook installed the whole event dispatch is a no-op, so skip
-    // the thread-local hook reads on this per-call path.
-    if crate::core::trace::hooks_active() {
-        crate::core::trace::return_event(NONE);
-    }
+    // frame, including while an exception unwinds through it. `return_event`
+    // is inline and its first check is the single thread-local hook load, so
+    // the no-hook path returns there without a second check here.
+    crate::core::trace::return_event(NONE);
     // While an exception unwinds, this is the only point that observes each
     // intermediate frame; prepend its traceback entry before the activation is
     // popped.
@@ -2253,35 +3006,52 @@ pub(crate) fn frame_leave() {
     }
     // Take the cached introspection record and pop the activation in place
     // (moving the whole record out of the vector just to drop it would copy
-    // every field on the hot return path), and read the caller's published
-    // location in the same thread-local access.
-    let popped = with_frames(|frames| {
-        let activation = frames.last_mut()?;
-        let cached = activation.cached.take();
-        let _ = frames.pop();
-        let caller = frames.last().map(|frame| (frame.file.clone(), frame.line));
-        Some((cached, caller))
-    });
-    let Some((cached, caller)) = popped else {
-        return;
+    // every field on the hot return path). Restore the caller's published
+    // location only when it actually differs, avoiding an unconditional
+    // `Rc` clone and state writes on the common return path.
+    let cached = if let Some(fiber) = crate::fiber::current_ptr() {
+        // SAFETY: `current_ptr` names the running fiber owned by this thread;
+        // its activation stack lives in the boxed state for the whole lifetime.
+        let frames = unsafe { &mut (*fiber).saved_frames };
+        let Some(top) = frames.last_mut() else {
+            return;
+        };
+        let cached = top.cached.take();
+        frames.pop_drop();
+        let caller = frames.last().map(|frame| (&frame.file, frame.line));
+        STATE.with(|s| {
+            let mut state = s.borrow_mut();
+            let State {
+                file,
+                line,
+                frame: synthetic,
+                ..
+            } = &mut *state;
+            sync_caller_location(file, line, synthetic, caller);
+        });
+        cached
+    } else {
+        let popped = STATE.with(|s| {
+            let mut state = s.borrow_mut();
+            let State {
+                frames,
+                file,
+                line,
+                frame: synthetic,
+                ..
+            } = &mut *state;
+            let top = frames.last_mut()?;
+            let cached = top.cached.take();
+            frames.pop_drop();
+            let caller = frames.last().map(|frame| (&frame.file, frame.line));
+            sync_caller_location(file, line, synthetic, caller);
+            Some(cached)
+        });
+        let Some(cached) = popped else {
+            return;
+        };
+        cached
     };
-    // Restore the caller's published location as the thread's active one.
-    // Generated code caches the last line it published, so an inline
-    // operation after a Python call assumes the source location was not
-    // changed by the callee (or by a runtime-compiled `exec`); leaving the
-    // callee's final line/file in the global state would otherwise
-    // misattribute a later raise in the caller.
-    STATE.with(|s| {
-        let mut state = s.borrow_mut();
-        state.frame.clear();
-        match caller {
-            Some((file, line)) => {
-                state.file = file;
-                state.line = line;
-            }
-            None => state.line = 0,
-        }
-    });
     // The common path never materialised the record: dropping the activation
     // is all that is left, and its slots are dead with the caller's storage.
     let Some(data) = cached else {
@@ -2374,6 +3144,25 @@ fn build_locals_dict(names: &[String], base: *mut i64, slots: usize) -> i64 {
 /// Activation record at `depth` frames above the caller of `sys._getframe`
 /// (`depth == 0` is the innermost running Hydro activation).
 pub(crate) fn frame_at(depth: usize) -> Option<Arc<FrameData>> {
+    if crate::fiber::current_ptr().is_none() {
+        return STATE.with(|s| {
+            let mut state = s.borrow_mut();
+            let frames = &mut state.frames;
+            let last = frames.len().checked_sub(1)?;
+            let index = last.checked_sub(depth)?;
+            // Materialise bottom-up so every record's `parent` is the caller's
+            // record: observing an inner frame caches the whole `f_back` chain.
+            let mut parent: Option<Arc<FrameData>> = None;
+            for activation in frames[..=index].iter_mut() {
+                if activation.cached.is_none() {
+                    let data = activation.materialize(parent.clone());
+                    activation.cached = Some(Arc::new(data));
+                }
+                parent = activation.cached.clone();
+            }
+            frames[index].cached.clone()
+        });
+    }
     with_chain_ptrs(|ptrs| {
         let last = ptrs.len().checked_sub(1)?;
         let index = last.checked_sub(depth)?;
@@ -2402,6 +3191,23 @@ pub(crate) fn frame_at(depth: usize) -> Option<Arc<FrameData>> {
 /// A callback that needs the caller chain still gets it through
 /// `sys._getframe()`/`f_back`, which materialise the parent records on demand.
 pub(crate) fn top_frame() -> Option<Arc<FrameData>> {
+    if let Some(start) = crate::fiber::current_ptr() {
+        // SAFETY: `start` is the running fiber owned by this thread; its
+        // activation vector cannot reallocate while we only inspect or
+        // materialise its innermost record.
+        unsafe {
+            let frames = &mut (*start).saved_frames;
+            let cached_top = frames.last().is_some_and(|frame| frame.cached.is_some());
+            if cached_top || frames.len() >= 2 {
+                return top_frame_in(frames);
+            }
+        }
+    } else {
+        return STATE.with(|s| {
+            let mut state = s.borrow_mut();
+            top_frame_in(&mut state.frames)
+        });
+    }
     with_chain_ptrs(|ptrs| {
         let index = ptrs.len().checked_sub(1)?;
         // SAFETY: pointers were collected from live activation vectors that
@@ -2452,7 +3258,7 @@ pub(crate) fn origin_frames(limit: usize) -> Vec<(String, u32, String)> {
                 // SAFETY: pointers were collected from live activation vectors.
                 let activation = unsafe { &**activation };
                 (
-                    (*activation.file).clone(),
+                    activation.file.as_str().to_string(),
                     activation.line,
                     origin_function_name(activation),
                 )
@@ -2563,12 +3369,11 @@ pub(crate) fn current_frame() -> i64 {
 pub(crate) fn location_at_depth(depth: usize) -> Option<(String, u32, String)> {
     with_frames(|frames| {
         let index = frames.len().checked_sub(depth + 1)?;
-        let activation = frames.get(index)?;
-        Some((
-            (*activation.file).clone(),
-            activation.line,
-            decode_bytes(activation.name, activation.name_len),
-        ))
+        let activation = frames.get_mut(index)?;
+        let file = activation.file.as_str().to_string();
+        let line = activation.line;
+        let name = activation.shared_name();
+        Some((file, line, name.as_str().to_string()))
     })
 }
 
@@ -2986,7 +3791,11 @@ fn exception_side_id(exception: i64) -> Option<i64> {
 /// differs from "never assigned": a payload that records a raise location would
 /// otherwise report a synthesised chain again.
 fn explicit_traceback(exception: i64) -> Option<i64> {
-    value::exception_data(exception).and_then(|data| keyword_value(data, EXC_TRACEBACK_KEY))
+    let data = value::exception_data(exception)?;
+    if data.keywords.is_empty() {
+        return None;
+    }
+    keyword_value(data, EXC_TRACEBACK_KEY)
 }
 
 /// Stores (or clears, with `None`) the explicitly assigned `__traceback__` of
@@ -2997,6 +3806,8 @@ pub(crate) fn set_exception_traceback(exception: i64, traceback: i64) {
     let roots = crate::heap::root_values(&[exception, traceback]);
     if let Some(data) = exception_data_mut(exception) {
         set_exception_keyword(data, EXC_TRACEBACK_KEY, traceback);
+        // An assigned/materialised chain supersedes any pending compact log.
+        data.traceback_log.clear();
     }
     crate::heap::release_roots(roots);
 }
@@ -3004,6 +3815,12 @@ pub(crate) fn set_exception_traceback(exception: i64, traceback: i64) {
 /// Drops an explicit "no traceback" marker when the exception is raised again:
 /// the new raise records a location, so the synthesised chain applies again.
 fn clear_explicit_none(exception: i64) {
+    let Some(data) = value::exception_data(exception) else {
+        return;
+    };
+    if data.keywords.is_empty() {
+        return;
+    }
     if explicit_traceback(exception) == Some(NONE) {
         if let Some(data) = exception_data_mut(exception) {
             data.keywords
@@ -3033,16 +3850,22 @@ fn traceback_entry(next: i64, frame: i64, lineno: u32) -> i64 {
     traceback
 }
 
-/// Builds a synthetic frame record with the given function name, source file
-/// and current line.
-fn synthetic_frame(name: &str, file: String, line: u32) -> i64 {
-    value::frame_new(Arc::new(FrameData {
-        name: name.to_string(),
+/// Builds a stand-alone `FrameData` record. `FrameData` keeps owned `String`
+/// fields for introspection, so the shared names materialise here once.
+fn synthetic_frame_data(
+    name: SharedString,
+    file: SharedString,
+    line: u32,
+    first_line: u32,
+    flags: u32,
+) -> Arc<FrameData> {
+    Arc::new(FrameData {
+        name: name.as_str().to_string(),
         module: Mutex::new(String::new()),
-        file,
-        first_line: AtomicU32::new(line),
+        file: file.as_str().to_string(),
+        first_line: AtomicU32::new(first_line),
         line: AtomicU32::new(line),
-        flags: AtomicU32::new(0x3),
+        flags: AtomicU32::new(flags),
         argcount: AtomicUsize::new(0),
         trace: Mutex::new(NONE),
         trace_lines: AtomicBool::new(true),
@@ -3057,7 +3880,26 @@ fn synthetic_frame(name: &str, file: String, line: u32) -> i64 {
         object: Mutex::new((0, NONE)),
         object_root: Mutex::new(None),
         live: AtomicBool::new(false),
-    }))
+    })
+}
+
+/// Builds a synthetic frame record with the given function name, source file
+/// and current line.
+fn synthetic_frame(name: &str, file: SharedString, line: u32) -> i64 {
+    value::frame_new(synthetic_frame_data(
+        SharedString::from(name),
+        file,
+        line,
+        line,
+        0x3,
+    ))
+}
+
+/// Shared `"<module>"` frame name for runtime-compiled module code, which has
+/// no generated activation name. Allocated at most once per process.
+fn module_frame_name() -> SharedString {
+    static NAME: LazyLock<SharedString> = LazyLock::new(|| SharedString::new("<module>"));
+    NAME.clone()
 }
 
 /// Prepends one synthetic traceback entry to `exception`'s explicit chain.
@@ -3067,25 +3909,59 @@ fn synthetic_frame(name: &str, file: String, line: u32) -> i64 {
 /// this so their tracebacks carry the same frame entries as the Python
 /// implementation.
 pub(crate) fn prepend_synthetic_traceback(exception: i64, name: &str, file: String, line: u32) {
+    let file = SharedString::from(file);
     let Some(data) = value::exception_data(exception) else {
         return;
     };
-    let mut existing = explicit_traceback(exception).filter(|&traceback| traceback != NONE);
-    if existing.is_none() {
-        existing = if data.frame.is_empty() && data.file.is_empty() && data.line == 0 {
-            None
-        } else {
-            Some(traceback_entry(NONE, traceback_site_frame(data), data.line))
-        };
+    if let Some(explicit) = explicit_traceback(exception) {
+        // Rare explicitly assigned chain: preserve the original eager path.
+        let mut existing = (explicit != NONE).then_some(explicit);
+        if existing.is_none() {
+            existing = if data.frame.is_empty() && data.file.is_empty() && data.line == 0 {
+                None
+            } else {
+                Some(traceback_entry(NONE, traceback_site_frame(data), data.line))
+            };
+        }
+        let existing = existing.unwrap_or(NONE);
+        let roots = crate::heap::root_values(&[exception, existing]);
+        let frame = synthetic_frame(name, file, line);
+        let frame_roots = crate::heap::root_values(std::slice::from_ref(&frame));
+        let entry = traceback_entry(existing, frame, line);
+        set_exception_traceback(exception, entry);
+        crate::heap::release_roots(frame_roots);
+        crate::heap::release_roots(roots);
+        return;
     }
-    let existing = existing.unwrap_or(NONE);
-    let roots = crate::heap::root_values(&[exception, existing]);
-    let frame = synthetic_frame(name, file, line);
-    let frame_roots = crate::heap::root_values(std::slice::from_ref(&frame));
-    let entry = traceback_entry(existing, frame, line);
-    set_exception_traceback(exception, entry);
-    crate::heap::release_roots(frame_roots);
-    crate::heap::release_roots(roots);
+    let has_location = !data.frame.is_empty() || !data.file.is_empty() || data.line != 0;
+    let log_was_empty = data.traceback_log.is_empty();
+    let Some(data) = exception_data_mut(exception) else {
+        return;
+    };
+    if log_was_empty && has_location {
+        let site = TracebackEntry::Synthetic(Box::new(SyntheticTracebackSite {
+            name: if data.frame.is_empty() {
+                module_frame_name()
+            } else {
+                data.frame.clone()
+            },
+            file: data.file.clone(),
+            line: data.line,
+            first_line: 0,
+            flags: 0,
+        }));
+        data.traceback_log.push_front(site);
+    }
+    data.traceback_log
+        .push_front(TracebackEntry::Synthetic(Box::new(
+            SyntheticTracebackSite {
+                name: SharedString::from(name),
+                file,
+                line,
+                first_line: line,
+                flags: 0x3,
+            },
+        )));
 }
 
 /// A synthetic frame record for one recorded raise location.
@@ -3094,34 +3970,47 @@ pub(crate) fn prepend_synthetic_traceback(exception: i64, name: &str, file: Stri
 /// the definition line and code metadata are unknown, so `co_firstlineno` stays
 /// 0 rather than inventing one.
 fn traceback_site_frame(data: &ExcData) -> i64 {
-    value::frame_new(Arc::new(FrameData {
+    value::frame_new(synthetic_frame_data(
         // Runtime-compiled module code has no generated activation name;
         // CPython reports its module frame as `<module>`.
-        name: if data.frame.is_empty() {
-            "<module>".to_string()
+        if data.frame.is_empty() {
+            module_frame_name()
         } else {
             data.frame.clone()
         },
-        module: Mutex::new(String::new()),
-        file: data.file.clone(),
-        first_line: AtomicU32::new(0),
-        line: AtomicU32::new(data.line),
-        flags: AtomicU32::new(0),
-        argcount: AtomicUsize::new(0),
-        trace: Mutex::new(NONE),
-        trace_lines: AtomicBool::new(true),
-        trace_opcodes: AtomicBool::new(false),
-        parent: None,
-        locals: FrameLocals {
-            base: AtomicUsize::new(0),
-            slots: AtomicUsize::new(0),
-            names: Vec::new(),
-            snapshot: Mutex::new(None),
+        data.file.clone(),
+        data.line,
+        0,
+        0,
+    ))
+}
+
+/// Compact synthetic raise-site entry for a payload recording a location.
+fn traceback_site_entry(data: &ExcData) -> TracebackEntry {
+    TracebackEntry::Synthetic(Box::new(SyntheticTracebackSite {
+        name: if data.frame.is_empty() {
+            module_frame_name()
+        } else {
+            data.frame.clone()
         },
-        object: Mutex::new((0, NONE)),
-        object_root: Mutex::new(None),
-        live: AtomicBool::new(false),
+        file: data.file.clone(),
+        line: data.line,
+        first_line: 0,
+        flags: 0,
     }))
+}
+
+/// Materialises a compact log into a traceback chain, head first.
+fn materialize_traceback_log(log: &TracebackLog) -> i64 {
+    let roots = crate::heap::root_values(&[]);
+    let mut next = NONE;
+    for entry in log.entries_rev() {
+        let frame = entry.materialize_frame();
+        next = traceback_entry(next, frame, entry.line());
+        crate::heap::push_scoped_root(next);
+    }
+    crate::heap::release_roots(roots);
+    next
 }
 
 /// Whether `frame` is the activation recorded as `data`'s raise site.
@@ -3130,7 +4019,7 @@ fn traceback_site_frame(data: &ExcData) -> i64 {
 /// both must agree, so a recursive invocation that happens to share the name
 /// is not mistaken for the site.
 fn frame_is_raise_site(frame: &FrameData, data: &ExcData) -> bool {
-    frame.name == data.frame && frame.current_line() == data.line
+    frame.name.as_str() == data.frame.as_str() && frame.current_line() == data.line
 }
 
 /// Whether `chain`'s first entry already describes `frame` at `line`.
@@ -3166,18 +4055,35 @@ fn traceback_of(exception: i64, data: &ExcData) -> i64 {
     if let Some(traceback) = explicit_traceback(exception) {
         return traceback;
     }
-    if data.frame.is_empty() && data.file.is_empty() && data.line == 0 {
+    let has_location = !data.frame.is_empty() || !data.file.is_empty() || data.line != 0;
+    let log_present = !data.traceback_log.is_empty();
+    if !has_location && !log_present {
         return NONE;
     }
-    let mut next = NONE;
-    let Some(current) = frame_at(0) else {
-        return traceback_entry(next, traceback_site_frame(data), data.line);
+    let roots = crate::heap::root_values(std::slice::from_ref(&exception));
+    let chain = if log_present {
+        materialize_traceback_log(&data.traceback_log)
+    } else {
+        let start = crate::heap::root_values(&[]);
+        let mut next = NONE;
+        if let Some(current) = frame_at(0) {
+            let line = current.current_line();
+            if !frame_is_raise_site(&current, data) {
+                next = traceback_entry(next, traceback_site_frame(data), data.line);
+                crate::heap::push_scoped_root(next);
+            }
+            next = traceback_entry(next, frame_object(current), line);
+        } else {
+            next = traceback_entry(next, traceback_site_frame(data), data.line);
+        }
+        crate::heap::release_roots(start);
+        next
     };
-    let line = current.current_line();
-    if !frame_is_raise_site(&current, data) {
-        next = traceback_entry(next, traceback_site_frame(data), data.line);
+    if chain != NONE {
+        set_exception_traceback(exception, chain);
     }
-    traceback_entry(next, frame_object(current), line)
+    crate::heap::release_roots(roots);
+    chain
 }
 
 /// Records one traceback link for the activation that is returning while
@@ -3204,43 +4110,79 @@ fn record_unwinding_traceback() {
         return;
     };
     let has_location = !data.frame.is_empty() || !data.file.is_empty() || data.line != 0;
-    let explicit = explicit_traceback(exception).filter(|traceback| *traceback != NONE);
-    if explicit.is_none() && !has_location {
+    let explicit_key = explicit_traceback(exception);
+    if let Some(traceback) = explicit_key {
+        // Explicit/assigned chains keep the original eager materialisation.
+        let explicit = (traceback != NONE).then_some(traceback);
+        if explicit.is_none() && !has_location {
+            return;
+        }
+        let Some(current) = top_frame() else {
+            return;
+        };
+        let site = frame_is_raise_site(&current, data);
+        let roots = crate::heap::root_values(std::slice::from_ref(&exception));
+        let frame = frame_object(current.clone());
+        let line = current.current_line();
+        match explicit {
+            Some(traceback) => {
+                if !site && !traceback_head_is_frame(traceback, frame) {
+                    let extended = traceback_entry(traceback, frame, line);
+                    set_exception_traceback(exception, extended);
+                }
+            }
+            None if site => {
+                let seeded = traceback_entry(NONE, frame, data.line);
+                set_exception_traceback(exception, seeded);
+            }
+            None => {
+                let seeded = traceback_entry(NONE, traceback_site_frame(data), data.line);
+                let extended = if traceback_head_is_frame(seeded, frame) {
+                    seeded
+                } else {
+                    traceback_entry(seeded, frame, line)
+                };
+                set_exception_traceback(exception, extended);
+            }
+        }
+        crate::heap::release_roots(roots);
+        return;
+    }
+    let log_was_empty = data.traceback_log.is_empty();
+    if log_was_empty && !has_location {
         return;
     }
     let Some(current) = top_frame() else {
         return;
     };
     let site = frame_is_raise_site(&current, data);
-    // Root the exception before materialising frames: that allocates, and a
-    // collection must not reclaim the value being unwound.
-    let roots = crate::heap::root_values(std::slice::from_ref(&exception));
-    let frame = frame_object(current.clone());
     let line = current.current_line();
-    match explicit {
-        Some(traceback) => {
-            if !site && !traceback_head_is_frame(traceback, frame) {
-                let extended = traceback_entry(traceback, frame, line);
-                set_exception_traceback(exception, extended);
-            }
-        }
-        None if site => {
+    let data_line = data.line;
+    let Some(data) = exception_data_mut(exception) else {
+        return;
+    };
+    if log_was_empty {
+        if site {
             // The raise site is represented by its real frame; no separate
             // entry is needed for this activation.
-            let seeded = traceback_entry(NONE, frame, data.line);
-            set_exception_traceback(exception, seeded);
+            data.traceback_log.push_front(TracebackEntry::Activation {
+                frame: current,
+                line: data_line,
+            });
+        } else {
+            let site_entry = traceback_site_entry(data);
+            data.traceback_log.push_front(site_entry);
+            data.traceback_log.push_front(TracebackEntry::Activation {
+                frame: current,
+                line,
+            });
         }
-        None => {
-            let seeded = traceback_entry(NONE, traceback_site_frame(data), data.line);
-            let extended = if traceback_head_is_frame(seeded, frame) {
-                seeded
-            } else {
-                traceback_entry(seeded, frame, line)
-            };
-            set_exception_traceback(exception, extended);
-        }
+    } else if !site && !data.traceback_log.head_is_activation_of(&current) {
+        data.traceback_log.push_front(TracebackEntry::Activation {
+            frame: current,
+            line,
+        });
     }
-    crate::heap::release_roots(roots);
 }
 
 /// Materialises `exception`'s traceback when it reaches a handler.
@@ -3260,48 +4202,108 @@ fn record_unwinding_traceback() {
 /// copied its original's chain) keeps its entries; only the catching frame is
 /// prepended when it is not already described by the head. A payload that was
 /// never raised has no file location and stays traceback-less.
+fn current_frame_for_traceback() -> Option<Arc<FrameData>> {
+    if let Some(start) = crate::fiber::current_ptr() {
+        // SAFETY: `start` is the running fiber on this thread.
+        unsafe {
+            if let Some(cached) = (*start).saved_frames.last().and_then(|a| a.cached.clone()) {
+                return Some(cached);
+            }
+        }
+    } else {
+        let cached = STATE.with(|s| {
+            s.borrow()
+                .frames
+                .last()
+                .and_then(|activation| activation.cached.clone())
+        });
+        if cached.is_some() {
+            return cached;
+        }
+    }
+    frame_at(0)
+}
+
 fn attach_handling_traceback(exception: i64) {
     let Some(data) = value::exception_data(exception) else {
         return;
     };
     let has_location = !data.frame.is_empty() || !data.file.is_empty() || data.line != 0;
-    let explicit = explicit_traceback(exception).filter(|traceback| *traceback != NONE);
-    if explicit.is_none() && !has_location {
-        return;
-    }
-    let Some(current) = frame_at(0) else {
-        if explicit.is_none() {
-            let site = traceback_entry(NONE, traceback_site_frame(data), data.line);
-            set_exception_traceback(exception, site);
+    let explicit_key = explicit_traceback(exception);
+    if let Some(traceback) = explicit_key {
+        // Explicit/assigned chains keep the original eager materialisation.
+        let explicit = (traceback != NONE).then_some(traceback);
+        if explicit.is_none() && !has_location {
+            return;
         }
-        return;
-    };
-    let site = frame_is_raise_site(&current, data);
-    let roots = crate::heap::root_values(std::slice::from_ref(&exception));
-    let frame = frame_object(current.clone());
-    let line = current.current_line();
-    match explicit {
-        Some(traceback) => {
-            if !site && !traceback_head_is_frame(traceback, frame) {
-                let extended = traceback_entry(traceback, frame, line);
+        let Some(current) = frame_at(0) else {
+            if explicit.is_none() {
+                let site = traceback_entry(NONE, traceback_site_frame(data), data.line);
+                set_exception_traceback(exception, site);
+            }
+            return;
+        };
+        let site = frame_is_raise_site(&current, data);
+        let roots = crate::heap::root_values(std::slice::from_ref(&exception));
+        let frame = frame_object(current.clone());
+        let line = current.current_line();
+        match explicit {
+            Some(traceback) => {
+                if !site && !traceback_head_is_frame(traceback, frame) {
+                    let extended = traceback_entry(traceback, frame, line);
+                    set_exception_traceback(exception, extended);
+                }
+            }
+            None if site => {
+                let seeded = traceback_entry(NONE, frame, data.line);
+                set_exception_traceback(exception, seeded);
+            }
+            None => {
+                let seeded = traceback_entry(NONE, traceback_site_frame(data), data.line);
+                let extended = if traceback_head_is_frame(seeded, frame) {
+                    seeded
+                } else {
+                    traceback_entry(seeded, frame, line)
+                };
                 set_exception_traceback(exception, extended);
             }
         }
-        None if site => {
-            let seeded = traceback_entry(NONE, frame, data.line);
-            set_exception_traceback(exception, seeded);
-        }
-        None => {
-            let seeded = traceback_entry(NONE, traceback_site_frame(data), data.line);
-            let extended = if traceback_head_is_frame(seeded, frame) {
-                seeded
-            } else {
-                traceback_entry(seeded, frame, line)
-            };
-            set_exception_traceback(exception, extended);
-        }
+        crate::heap::release_roots(roots);
+        return;
     }
-    crate::heap::release_roots(roots);
+    let log_was_empty = data.traceback_log.is_empty();
+    if log_was_empty && !has_location {
+        return;
+    }
+    let Some(current) = current_frame_for_traceback() else {
+        return;
+    };
+    let site = frame_is_raise_site(&current, data);
+    let line = current.current_line();
+    let data_line = data.line;
+    let Some(data) = exception_data_mut(exception) else {
+        return;
+    };
+    if log_was_empty {
+        if site {
+            data.traceback_log.push_front(TracebackEntry::Activation {
+                frame: current,
+                line: data_line,
+            });
+        } else {
+            let site_entry = traceback_site_entry(data);
+            data.traceback_log.push_front(site_entry);
+            data.traceback_log.push_front(TracebackEntry::Activation {
+                frame: current,
+                line,
+            });
+        }
+    } else if !site && !data.traceback_log.head_is_activation_of(&current) {
+        data.traceback_log.push_front(TracebackEntry::Activation {
+            frame: current,
+            line,
+        });
+    }
 }
 
 thread_local! {
@@ -3310,22 +4312,21 @@ thread_local! {
     /// so the re-raised group keeps the original's chain (and derived parts
     /// compare equal by identity). Consumed by
     /// [`prepend_reraise_traceback`] on the immediately following raise.
-    static PRESERVED_RERAISE: RefCell<Option<i64>> = const { RefCell::new(None) };
+    static PRESERVED_RERAISE: Cell<Option<i64>> = const { Cell::new(None) };
 }
 
 /// Marks `exception` as the implicit `except*` remainder: the next raise must
 /// not prepend another entry to its traceback.
 fn preserve_reraise_traceback(exception: i64) {
-    PRESERVED_RERAISE.with(|slot| *slot.borrow_mut() = Some(exception));
+    PRESERVED_RERAISE.with(|slot| slot.set(Some(exception)));
 }
 
 /// Whether `exception` was marked by [`preserve_reraise_traceback`], clearing
 /// the marker either way (it only ever guards one raise).
 fn take_preserved_reraise(exception: i64) -> bool {
     PRESERVED_RERAISE.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if *slot == Some(exception) {
-            *slot = None;
+        if slot.get() == Some(exception) {
+            slot.set(None);
             true
         } else {
             false
@@ -3344,29 +4345,61 @@ fn take_preserved_reraise(exception: i64) -> bool {
 /// `except*` remainder is re-raised implicitly by the runtime, which likewise
 /// adds no entry (see [`preserve_reraise_traceback`]).
 fn prepend_reraise_traceback(exception: i64) {
+    let Some(data) = value::exception_data(exception) else {
+        return;
+    };
+    if data.keywords.is_empty() && data.traceback_log.is_empty() {
+        return;
+    }
     if take_preserved_reraise(exception) {
         return;
     }
-    if explicit_traceback(exception).is_none_or(|traceback| traceback == NONE)
-        || handled() == Some(exception)
-    {
+    if handled() == Some(exception) {
         return;
     }
-    // Root the exception before materialising the frame: that allocates and a
-    // collection must not reclaim the value being raised.
-    let roots = crate::heap::root_values(&[exception]);
-    let Some(current) = frame_at(0) else {
-        crate::heap::release_roots(roots);
-        return;
-    };
-    let previous = explicit_traceback(exception).unwrap_or(NONE);
-    let line = current.current_line();
-    let frame = frame_object(current);
-    if !traceback_head_matches(previous, frame, line) {
-        let entry = traceback_entry(previous, frame, line);
-        set_exception_traceback(exception, entry);
+    let explicit = explicit_traceback(exception);
+    match explicit {
+        Some(traceback) => {
+            if traceback == NONE {
+                return;
+            }
+            // Root the exception before materialising the frame: that
+            // allocates and a collection must not reclaim the value raised.
+            let roots = crate::heap::root_values(&[exception]);
+            let Some(current) = current_frame_for_traceback() else {
+                crate::heap::release_roots(roots);
+                return;
+            };
+            let line = current.current_line();
+            let frame = frame_object(current);
+            if !traceback_head_matches(traceback, frame, line) {
+                let entry = traceback_entry(traceback, frame, line);
+                set_exception_traceback(exception, entry);
+            }
+            crate::heap::release_roots(roots);
+        }
+        None => {
+            let Some(data) = value::exception_data(exception) else {
+                return;
+            };
+            if data.traceback_log.is_empty() {
+                return;
+            }
+            let Some(current) = current_frame_for_traceback() else {
+                return;
+            };
+            let line = current.current_line();
+            let Some(data) = exception_data_mut(exception) else {
+                return;
+            };
+            if !data.traceback_log.head_matches(&current, line) {
+                data.traceback_log.push_front(TracebackEntry::Activation {
+                    frame: current,
+                    line,
+                });
+            }
+        }
     }
-    crate::heap::release_roots(roots);
 }
 
 /// The frame record behind a traceback object, or `None` for any other value.
@@ -3621,9 +4654,11 @@ pub(crate) fn code_attr(code: i64, name: &str) -> Option<i64> {
         "co_nlocals" => Some(int(state.nlocals)),
         "co_flags" => Some(int(state.flags as usize)),
         "co_varnames" => Some(string_tuple(&state.varnames)),
-        "co_freevars" | "co_cellvars" | "co_names" | "co_consts" => {
-            Some(value::tuple_new(Vec::new()))
+        "co_freevars" => {
+            let names = value::code_freevar_names(code);
+            Some(string_tuple(&names))
         }
+        "co_cellvars" | "co_names" | "co_consts" => Some(value::tuple_new(Vec::new())),
         // Hydro keeps no bytecode, so it has no per-instruction line table:
         // `co_linetable` cannot encode positions and `co_lines()` has no
         // offsets to describe. Reporting the empty table, rather than invented
@@ -3719,18 +4754,21 @@ fn decode_bytes(ptr: *const u8, len: usize) -> String {
 
 #[inline]
 pub(crate) fn pending() -> bool {
-    PENDING_NONEMPTY.with(Cell::get)
+    PENDING_VALUE.with(|cell| cell.get() != NONE)
 }
 
 #[inline]
 pub(crate) fn pending_tag() -> i64 {
-    let pending = PENDING_VALUE.with(Cell::get);
-    if pending == NONE {
-        return -1;
-    }
-    value::exception_data(pending)
-        .map(|e| e.tag as i64)
-        .unwrap_or(-1)
+    PENDING_VALUE.with(|cell| {
+        let pending = cell.get();
+        if pending == NONE {
+            -1
+        } else {
+            value::exception_data(pending)
+                .map(|e| e.tag as i64)
+                .unwrap_or(-1)
+        }
+    })
 }
 
 #[inline]
@@ -3744,9 +4782,7 @@ pub(crate) fn pending_value() -> i64 {
 /// parks the in-flight exception here, roots the returned value, and restores
 /// it with [`restore_pending_value`] after the hook returns.
 pub(crate) fn take_pending_value() -> i64 {
-    let pending = STATE.with(|s| s.borrow_mut().pending.take().unwrap_or(NONE));
-    PENDING_NONEMPTY.with(|cell| cell.set(false));
-    PENDING_VALUE.with(|cell| cell.set(value::NONE));
+    let pending = PENDING_VALUE.with(|cell| cell.replace(NONE));
     crate::heap::set_pending_mirror(value::NONE);
     pending
 }
@@ -3756,16 +4792,12 @@ pub(crate) fn restore_pending_value(exception: i64) {
     if exception == NONE {
         return;
     }
-    STATE.with(|s| s.borrow_mut().pending = Some(exception));
-    PENDING_NONEMPTY.with(|cell| cell.set(true));
     PENDING_VALUE.with(|cell| cell.set(exception));
     crate::heap::set_pending_mirror(exception);
 }
 
 pub(crate) fn clear() -> i64 {
-    STATE.with(|s| s.borrow_mut().pending = None);
-    PENDING_NONEMPTY.with(|cell| cell.set(false));
-    PENDING_VALUE.with(|cell| cell.set(value::NONE));
+    PENDING_VALUE.with(|cell| cell.set(NONE));
     // Keep the collector's mirror in sync: the exception object is no longer
     // a root and may be reclaimed.
     crate::heap::set_pending_mirror(value::NONE);
@@ -3785,19 +4817,19 @@ pub(crate) fn init() {
     // from handing out a dangling pointer.
     lock_class_cache().clear();
     lock_class_tags().clear();
+    clear_class_lookup();
     // Sessions and notes hold values (and permanent thread roots) from the
     // heap that is about to be freed.
     STAR_SESSIONS.with(|sessions| sessions.borrow_mut().clear());
     NOTES.with(|notes| notes.borrow_mut().clear());
     NEXT_SIDE_ID.store(0, Ordering::Relaxed);
-    PRESERVED_RERAISE.with(|slot| *slot.borrow_mut() = None);
+    PRESERVED_RERAISE.with(|slot| slot.set(None));
     TRACEBACK_CLASS_CACHE.with(|cache| *cache.borrow_mut() = None);
     value::clear_type_class_cache();
-    PENDING_VALUE.with(|cell| cell.set(value::NONE));
     crate::heap::set_pending_mirror(value::NONE);
     crate::heap::set_handled_mirror(&[]);
     HANDLERS_NONEMPTY.with(|cell| cell.set(false));
-    PENDING_NONEMPTY.with(|cell| cell.set(false));
+    PENDING_VALUE.with(|cell| cell.set(NONE));
 }
 
 /// Resets the calling thread's exception state in a freshly forked child.
@@ -3808,12 +4840,12 @@ pub(crate) fn init() {
 pub(crate) fn after_fork_child() {
     STATE.with(|s| *s.borrow_mut() = State::default());
     crate::core::trace::reset();
-    PRESERVED_RERAISE.with(|slot| *slot.borrow_mut() = None);
-    PENDING_VALUE.with(|cell| cell.set(value::NONE));
+    clear_class_lookup();
+    PRESERVED_RERAISE.with(|slot| slot.set(None));
     crate::heap::set_pending_mirror(value::NONE);
     crate::heap::set_handled_mirror(&[]);
     HANDLERS_NONEMPTY.with(|cell| cell.set(false));
-    PENDING_NONEMPTY.with(|cell| cell.set(false));
+    PENDING_VALUE.with(|cell| cell.set(NONE));
 }
 
 /// Pushes `value` (a tagged exception or `None`) as the active handler
@@ -3947,6 +4979,9 @@ pub(crate) fn handled_own() -> Option<i64> {
 /// when it handles nothing, the parked caller stacks supply the exception
 /// CPython reaches through `previous_item`.
 fn handled() -> Option<i64> {
+    if handlers_state_empty() {
+        return None;
+    }
     STATE.with(|s| {
         let state = s.borrow();
         state
@@ -3981,9 +5016,17 @@ pub(crate) fn handled_values() -> Vec<i64> {
 /// Mirror the live handler values into the thread registration for the
 /// collector. Looks only at the thread-local state; callers must not hold a
 /// borrow.
+#[inline]
 fn refresh_handled_mirror() {
-    let values = handled_values();
-    crate::heap::set_handled_mirror(&values);
+    // Local-heap mode reads the thread-local handler stacks directly in its
+    // collector; only the shared concurrent collector needs the mirror.
+    if !crate::heap::shared_mode() {
+        return;
+    }
+    STATE.with(|s| {
+        let state = s.borrow();
+        crate::heap::set_handled_mirror_slices(&state.handled, &state.saved_handled);
+    });
 }
 
 /// `sys.exc_info()`: the `(type, value, traceback)` triple of the exception
@@ -4193,7 +5236,7 @@ pub(crate) fn raise_os_error_with_members(
     // through `keywords` until the payload owns them.
     let keyword_values: Vec<i64> = keywords.iter().map(|(_, value)| *value).collect();
     crate::heap::root_values(&keyword_values);
-    let (file, line, frame) = current_location();
+    let (file, line, frame) = current_location_shared();
     // CPython's syscall failures carry `args == (errno, strerror)`; the
     // filename is a member, not a positional argument.
     let args = vec![errno.to_string(), strerror.to_string()];
@@ -4210,10 +5253,11 @@ pub(crate) fn raise_os_error_with_members(
         suppress_context: false,
         exit_code: None,
         args,
-        arg_values,
-        arg_reprs: Vec::new(),
-        keywords,
+        arg_values: arg_values.into(),
+        arg_reprs: Default::default(),
+        keywords: keywords.into(),
         object: None,
+        traceback_log: TracebackLog::default(),
     });
     crate::heap::release_roots(start);
     publish(exception)
@@ -4221,27 +5265,62 @@ pub(crate) fn raise_os_error_with_members(
 
 /// Source location `(file, line, frame name)` of the innermost activation, as
 /// recorded on a newly raised exception.
-pub(crate) fn current_location() -> (String, u32, String) {
-    let (file, line) = STATE.with(|s| {
+///
+/// Every component is a shared string: reading a location is a refcount bump
+/// on the already materialised file/name and never allocates on the raise
+/// path.
+pub(crate) fn current_location_shared() -> (SharedString, u32, SharedString) {
+    // The common non-fiber case takes one thread-local borrow: the published
+    // file/line/synthetic name and the innermost activation's cached name.
+    if crate::fiber::current_ptr().is_none() {
+        return STATE.with(|s| {
+            let mut state = s.borrow_mut();
+            let file = state.file.clone();
+            let line = state.line;
+            let frame = if !state.frame.is_empty() {
+                state.frame.clone()
+            } else {
+                state
+                    .frames
+                    .last_mut()
+                    .map_or_else(SharedString::default, |activation| activation.shared_name())
+            };
+            (file, line, frame)
+        });
+    }
+    let (file, line, synthetic) = STATE.with(|s| {
         let state = s.borrow();
-        ((*state.file).clone(), state.line)
-    });
-    let activation_frame = with_frames(|frames| {
-        frames.last().map_or_else(String::new, |activation| {
-            decode_bytes(activation.name, activation.name_len)
-        })
+        let frame = if state.frame.is_empty() {
+            None
+        } else {
+            Some(state.frame.clone())
+        };
+        (state.file.clone(), state.line, frame)
     });
     // The interpreter's published name wins: while `exec`/`compile` code runs
     // there may still be an enclosing generated activation on the stack, and
     // attributing the raise to that caller would misname the frame (and make
     // the handler think the raise and the catch share an activation).
-    let synthetic = STATE.with(|s| s.borrow().frame.clone());
-    let frame = if synthetic.is_empty() {
-        activation_frame
-    } else {
-        synthetic
+    let frame = match synthetic {
+        Some(frame) => frame,
+        None => with_frames(|frames| {
+            frames
+                .last_mut()
+                .map_or_else(SharedString::default, |activation| {
+                    // Reuse the decoded name cached on the activation; the ABI
+                    // bytes are decoded only the first time a frame is observed.
+                    activation.shared_name()
+                })
+        }),
     };
     (file, line, frame)
+}
+
+/// [`current_location_shared`] with owned `String` components, for native
+/// module callers (warnings attribution) that store owned text.
+pub(crate) fn current_location() -> (String, u32, String) {
+    let (file, line, frame) = current_location_shared();
+    (file.as_str().to_string(), line, frame.as_str().to_string())
 }
 
 /// Records the raise location on a payload that has none.
@@ -4252,11 +5331,12 @@ pub(crate) fn current_location() -> (String, u32, String) {
 /// it; CPython sets `__traceback__` at exactly that point. A re-raised
 /// exception already has a location and keeps it (the traceback of its first
 /// raise).
+#[inline]
 fn record_raise_location(data: &mut ExcData) {
     if !data.file.is_empty() || data.line != 0 || !data.frame.is_empty() {
         return;
     }
-    let (file, line, frame) = current_location();
+    let (file, line, frame) = current_location_shared();
     data.file = file;
     data.line = line;
     data.frame = frame;
@@ -4278,7 +5358,7 @@ fn raise_with_message_cause(
     cause: Option<i64>,
     suppress_context: bool,
 ) -> i64 {
-    let (file, line, frame) = current_location();
+    let (file, line, frame) = current_location_shared();
     // Root the tagged payload before allocating the exception object.
     let start = crate::heap::root_values(&values);
     if let Some(cause) = cause {
@@ -4312,10 +5392,11 @@ fn raise_with_message_cause(
         suppress_context,
         exit_code: None,
         args,
-        arg_values: values,
-        arg_reprs: reprs,
-        keywords: os_keywords,
+        arg_values: values.into(),
+        arg_reprs: reprs.into(),
+        keywords: os_keywords.into(),
         object: None,
+        traceback_log: TracebackLog::default(),
     };
     let exception = value::exception_new(data);
     crate::heap::release_roots(start);
@@ -4348,7 +5429,7 @@ pub(crate) fn raise_stop_iteration(result: i64) -> i64 {
     if result == NONE {
         return raise_with_message(STOP_ITERATION, "");
     }
-    let (file, line, frame) = current_location();
+    let (file, line, frame) = current_location_shared();
     // `result` only lives on the Rust stack while the payload allocates.
     let start = crate::heap::root_values(&[result]);
     let text = value::to_string(result);
@@ -4369,10 +5450,11 @@ pub(crate) fn raise_stop_iteration(result: i64) -> i64 {
         suppress_context: false,
         exit_code: None,
         args: vec![text],
-        arg_values: vec![result],
-        arg_reprs: vec![repr],
-        keywords: Vec::new(),
+        arg_values: ArgValues::from(vec![result]),
+        arg_reprs: vec![repr].into(),
+        keywords: Default::default(),
         object: None,
+        traceback_log: TracebackLog::default(),
     };
     let exception = value::exception_new(data);
     crate::heap::release_roots(start);
@@ -4425,7 +5507,7 @@ pub(crate) fn raise_injected(v: i64, context: Option<i64>) -> i64 {
 /// CPython's `stopiteration_error` sets both `__cause__` and `__context__` to
 /// the escaping exception and suppresses the implicit context rendering.
 pub(crate) fn raise_generator_stop(error: i64, message: &str) -> i64 {
-    let (file, line, frame) = current_location();
+    let (file, line, frame) = current_location_shared();
     // `error` stays referenced by the pending slot, but the payload copy must
     // survive a collection during allocation.
     let start = crate::heap::root_values(&[error]);
@@ -4441,10 +5523,11 @@ pub(crate) fn raise_generator_stop(error: i64, message: &str) -> i64 {
         suppress_context: true,
         exit_code: None,
         args: vec![message.to_string()],
-        arg_values: Vec::new(),
-        arg_reprs: vec![value::quote_str(message)],
-        keywords: Vec::new(),
+        arg_values: ArgValues::default(),
+        arg_reprs: vec![value::quote_str(message)].into(),
+        keywords: Default::default(),
         object: None,
+        traceback_log: TracebackLog::default(),
     };
     let exception = value::exception_new(data);
     crate::heap::release_roots(start);
@@ -4486,7 +5569,7 @@ pub(crate) fn raise_exit(code: i64) -> i64 {
             vec![code],
         )
     };
-    let (file, line, frame) = current_location();
+    let (file, line, frame) = current_location_shared();
     let start = crate::heap::root_values(&values);
     let data = ExcData {
         tag: SYSTEM_EXIT,
@@ -4500,10 +5583,11 @@ pub(crate) fn raise_exit(code: i64) -> i64 {
         suppress_context: true,
         exit_code,
         args,
-        arg_values: values,
-        arg_reprs: reprs,
-        keywords: Vec::new(),
+        arg_values: values.into(),
+        arg_reprs: reprs.into(),
+        keywords: Default::default(),
         object: None,
+        traceback_log: TracebackLog::default(),
     };
     let exception = value::exception_new(data);
     crate::heap::release_roots(start);
@@ -4513,14 +5597,13 @@ pub(crate) fn raise_exit(code: i64) -> i64 {
 /// Installs `exc` as the pending exception and mirrors it into the thread's
 /// GC registration so a collector stopping the world at a safepoint also
 /// marks it. Returns the ABI dummy value (`None`).
+#[inline]
 fn publish(exc: i64) -> i64 {
     // The implicit `except*` re-raise marker only guards the traceback prepend
     // of one raise; publishing an exception (including through a path that
     // never prepends) consumes it so it cannot leak to a later, unrelated
     // raise of the same object.
-    PRESERVED_RERAISE.with(|slot| *slot.borrow_mut() = None);
-    STATE.with(|s| s.borrow_mut().pending = Some(exc));
-    PENDING_NONEMPTY.with(|cell| cell.set(true));
+    PRESERVED_RERAISE.with(|slot| slot.set(None));
     PENDING_VALUE.with(|cell| cell.set(exc));
     crate::heap::set_pending_mirror(exc);
     // CPython raises the `exception` trace event at the raising instruction,
@@ -4537,8 +5620,6 @@ fn publish(exc: i64) -> i64 {
 /// (class materialisation). Unlike [`publish`] this is not a raise, so it must
 /// not deliver a fresh `exception` trace event.
 fn restore_pending(exc: i64) -> i64 {
-    STATE.with(|s| s.borrow_mut().pending = Some(exc));
-    PENDING_NONEMPTY.with(|cell| cell.set(true));
     PENDING_VALUE.with(|cell| cell.set(exc));
     crate::heap::set_pending_mirror(exc);
     NONE
@@ -4880,8 +5961,16 @@ pub(crate) fn raise_value(v: i64) -> i64 {
     // An exception built by its constructor has no source location yet; the
     // `raise` statement publishes it, so record the raise site now. A
     // re-raised exception keeps the location of its first raise.
+    let mut plain_raise = false;
     if let Some(data) = exception_data_mut(v) {
         record_raise_location(data);
+        plain_raise =
+            data.keywords.is_empty() && data.traceback_log.is_empty() && data.context.is_none();
+    }
+    // A fresh plain exception with no handler stack active needs none of the
+    // re-raise-chain, explicit-`__traceback__`, or implicit-context work.
+    if plain_raise && handlers_state_empty() {
+        return publish(v);
     }
     // An explicit `__traceback__ = None` only held until the next raise, which
     // records a fresh location.
@@ -4894,7 +5983,7 @@ pub(crate) fn raise_value(v: i64) -> i64 {
     // CPython's `PyException_SetContext` mutates the re-raised object, so
     // `raise` through an outer handler preserves its identity.
     let needs_context = value::exception_data(v).is_some_and(|data| data.context.is_none());
-    if needs_context {
+    if needs_context && !handlers_state_empty() {
         if let Some(context) = handled().filter(|&h| h != v) {
             break_context_cycle(v, context);
             if !set_exception_context(v, context) {
@@ -4957,10 +6046,13 @@ pub(crate) fn exception_message(data: &ExcData) -> String {
 
 /// `str(exception)` for a native payload: the `SyntaxError` family renders its
 /// filename/line members (CPython's `SyntaxError_str`), every other class uses
-/// the stored message.
+/// the stored message or renders lazily from its constructor arguments.
 fn syntax_error_or_message(data: &ExcData) -> String {
     if is_syntax_tag(data.tag) {
         syntax_error_str(data)
+    } else if args_are_lazy(data) {
+        let (args, reprs) = lazy_argument_strings(data);
+        message_from_args(data.tag, &args, &reprs)
     } else {
         data.msg.clone()
     }
@@ -4998,7 +6090,7 @@ fn raise_extension_with(
     } else {
         vec![message.to_string()]
     };
-    let (file, line, frame) = current_location();
+    let (file, line, frame) = current_location_shared();
     let context = handled();
     // The extension handle is not reachable from the pending mirror until the
     // exception object exists, so root it across the allocation.
@@ -5015,10 +6107,11 @@ fn raise_extension_with(
         suppress_context,
         exit_code: None,
         args,
-        arg_values: Vec::new(),
-        arg_reprs: Vec::new(),
-        keywords: Vec::new(),
+        arg_values: ArgValues::default(),
+        arg_reprs: Default::default(),
+        keywords: Default::default(),
         object: Some(object),
+        traceback_log: TracebackLog::default(),
     };
     let exception = value::exception_new(data);
     publish(exception);
@@ -5082,16 +6175,30 @@ pub(crate) fn raise_value_from(v: i64, cause: i64) -> i64 {
                 break_context_cycle(v, context);
                 data.context = Some(context);
             }
+            let explicit = explicit_traceback(v);
+            // A compact unlinking chain follows the copied exception; raising
+            // it again prepends this site's entry just like an explicit chain.
+            if explicit.is_none() && !data.traceback_log.is_empty() && handled() != Some(v) {
+                if let Some(current) = current_frame_for_traceback() {
+                    let line = current.current_line();
+                    if !data.traceback_log.head_matches(&current, line) {
+                        data.traceback_log.push_front(TracebackEntry::Activation {
+                            frame: current,
+                            line,
+                        });
+                    }
+                }
+            }
             // Keep a user-defined exception's Python class identity.
             let published = value::exception_with_data(v, data);
             // The copy replaces the object the traceback table is keyed by, so
             // an explicitly assigned chain follows the exception. Raising it
             // again prepends this site's entry, keeping the older chain as
             // `tb_next` (see [`prepend_reraise_traceback`]).
-            if let Some(traceback) = explicit_traceback(v) {
+            if let Some(traceback) = explicit {
                 if traceback != NONE {
                     let roots = crate::heap::root_values(&[published]);
-                    let traceback = match frame_at(0) {
+                    let traceback = match current_frame_for_traceback() {
                         Some(current) if handled() != Some(v) => {
                             let line = current.current_line();
                             traceback_entry(traceback, frame_object(current), line)
@@ -5125,8 +6232,11 @@ pub(crate) fn raise_value_from(v: i64, cause: i64) -> i64 {
 /// `Exception`; an unknown handler tag never matches. Without a pending
 /// exception nothing matches.
 pub(crate) fn matches_handler(handler_tag: u32) -> i32 {
-    let pending = STATE.with(|s| s.borrow().pending);
-    let Some(tag) = pending.and_then(|exc| value::exception_data(exc).map(|data| data.tag)) else {
+    let pending = pending_value();
+    if pending == NONE {
+        return 0;
+    }
+    let Some(tag) = value::exception_data(pending).map(|data| data.tag) else {
         return 0;
     };
     if !known_tag(handler_tag) {
@@ -5138,7 +6248,7 @@ pub(crate) fn matches_handler(handler_tag: u32) -> i32 {
         // handler.
         return i32::from(handler_tag == BASE_EXCEPTION || handler_tag == EXCEPTION);
     }
-    i32::from(tag_is_subclass(tag, handler_tag))
+    i32::from(tag == handler_tag || tag_is_subclass(tag, handler_tag))
 }
 
 /// `except <expression>:` dispatch: whether `exception` is caught by
@@ -5329,18 +6439,19 @@ fn group_value(
         tag,
         name: tag_name(tag),
         msg,
-        file: String::new(),
+        file: SharedString::default(),
         line: 0,
-        frame: String::new(),
+        frame: SharedString::default(),
         cause: None,
         context: None,
         suppress_context: false,
         exit_code: None,
         args: vec![message_text, String::new()],
-        arg_values: vec![message, source_value],
-        arg_reprs: Vec::new(),
-        keywords,
+        arg_values: ArgValues::from(vec![message, source_value]),
+        arg_reprs: Default::default(),
+        keywords: keywords.into(),
         object: None,
+        traceback_log: TracebackLog::default(),
     };
     let result = value::exception_new(data);
     crate::heap::release_roots(roots);
@@ -5856,6 +6967,16 @@ fn group_subset(orig: i64, children: &[i64]) -> Option<i64> {
     }
     let roots = crate::heap::root_values(children);
     crate::heap::root_values(std::slice::from_ref(&orig));
+    // The perspective this group is split/subgrouped under must share one
+    // traceback object identity: pin a compact chain before the derived part
+    // copies its `__traceback__` (and before a user `derive` observes it).
+    if explicit_traceback(orig).is_none() {
+        if let Some(data) = value::exception_data(orig) {
+            if !data.traceback_log.is_empty() {
+                let _ = traceback_of(orig, data);
+            }
+        }
+    }
     let list = value::list_new(children.to_vec());
     crate::heap::root_values(std::slice::from_ref(&list));
     let derive = crate::core::methods::getattr(orig, b"derive".as_ptr(), b"derive".len());
@@ -5893,6 +7014,8 @@ fn group_subset(orig: i64, children: &[i64]) -> Option<i64> {
     let file = source.file.clone();
     let line = source.line;
     let frame = source.frame.clone();
+    let traceback = explicit_traceback(orig);
+    let log = (traceback.is_none()).then(|| source.traceback_log.clone());
     let Some(group_data) = exception_data_mut(derived) else {
         crate::heap::release_roots(roots);
         return None;
@@ -5911,9 +7034,14 @@ fn group_subset(orig: i64, children: &[i64]) -> Option<i64> {
     group_data.file = file;
     group_data.line = line;
     group_data.frame = frame;
+    if let Some(log) = log {
+        // No pinned chain yet: carry the compact chain so a lazily observed
+        // derived part materialises the same frames as the original.
+        group_data.traceback_log = log;
+    }
     let group = derived;
     crate::heap::root_values(std::slice::from_ref(&group));
-    if let Some(traceback) = explicit_traceback(orig) {
+    if let Some(traceback) = traceback {
         // An explicit `None` is a marker too: the derived part reports no
         // traceback exactly like the original.
         set_exception_traceback(group, traceback);
@@ -6392,6 +7520,12 @@ fn star_index(token: i64) -> Option<usize> {
 pub(crate) fn star_begin(orig: i64) -> i64 {
     let roots = crate::heap::root_values(&[orig]);
     attach_handling_traceback(orig);
+    // CPython fixes the caught group's chain before any `split`/`derive` runs,
+    // so every derived part copies one traceback object identity. Materialise
+    // (and thereby pin) the compact chain here.
+    if let Some(data) = value::exception_data(orig) {
+        let _ = traceback_of(orig, data);
+    }
     STAR_SESSIONS.with(|sessions| {
         let mut sessions = sessions.borrow_mut();
         sessions.push(StarSession {
@@ -6752,7 +7886,8 @@ pub(crate) fn exception_attr(object: i64, name: &str) -> Option<i64> {
 /// reason)`; `UnicodeTranslateError` omits the leading encoding.
 fn unicode_error_member(data: &ExcData, name: &str) -> Option<i64> {
     let translate = data.tag == UNICODE_TRANSLATE_ERROR;
-    let slot = |index: usize| data.args.get(index);
+    let args = stored_arg_strings(data);
+    let slot = |index: usize| args.get(index);
     let text = |index: usize| slot(index).map(|item| value::str_from_bytes(item.as_bytes()));
     let position = |index: usize| {
         slot(index)
@@ -6804,9 +7939,9 @@ pub(crate) fn exception_setattr(object: i64, name: &str, new_value: i64) -> Opti
                 crate::heap::release_roots(roots);
                 return Some(NONE);
             };
-            data.arg_values = items;
+            data.arg_values = items.into();
             data.args = rendered;
-            data.arg_reprs = reprs;
+            data.arg_reprs = reprs.into();
             if let Some(message) = message {
                 data.msg = message;
             }
@@ -6831,6 +7966,12 @@ pub(crate) fn exception_setattr(object: i64, name: &str, new_value: i64) -> Opti
         )),
         "value" if tag == STOP_ITERATION => {
             let data = exception_data_mut(object)?;
+            if args_are_lazy(data) {
+                let (rendered, reprs) = lazy_argument_strings(data);
+                data.msg = message_from_args(tag, &rendered, &reprs);
+                data.args = rendered;
+                data.arg_reprs = reprs.into();
+            }
             // The member starts as `args[0]`; assignment replaces it while
             // the rendered message (`str(e)`) stays what the constructor
             // stored, exactly like CPython's member slot.
@@ -6839,7 +7980,7 @@ pub(crate) fn exception_setattr(object: i64, name: &str, new_value: i64) -> Opti
             if !data.arg_values.is_empty() {
                 data.arg_values[0] = new_value;
             } else {
-                data.arg_values = vec![new_value];
+                data.arg_values = vec![new_value].into();
             }
             if !data.args.is_empty() {
                 data.args[0] = text;
@@ -6849,7 +7990,7 @@ pub(crate) fn exception_setattr(object: i64, name: &str, new_value: i64) -> Opti
             if !data.arg_reprs.is_empty() {
                 data.arg_reprs[0] = repr;
             } else {
-                data.arg_reprs = vec![repr];
+                data.arg_reprs = vec![repr].into();
             }
             Some(NONE)
         }
@@ -7060,6 +8201,9 @@ fn exception_arity(method: &str, expected: usize, given: usize) -> i64 {
 /// Value stored for the keyword-only constructor argument `name`, if the
 /// exception was built with it.
 fn keyword_value(data: &ExcData, name: &str) -> Option<i64> {
+    if data.keywords.is_empty() {
+        return None;
+    }
     data.keywords
         .iter()
         .find(|(keyword, _)| keyword == name)
@@ -7104,9 +8248,14 @@ fn iteration_items(source: i64) -> Result<(Vec<i64>, usize), ()> {
 /// until the tuple owns it: allocation can trigger a collection, and the
 /// element would otherwise be invisible to the stack scan.
 fn args_tuple(data: &ExcData) -> i64 {
+    let lazy = args_are_lazy(data);
     let start = crate::heap::root_values(&[]);
-    let mut items = Vec::with_capacity(data.args.len());
-    if data.arg_values.len() == data.args.len() && !data.arg_values.is_empty() {
+    let mut items = Vec::with_capacity(if lazy {
+        data.arg_values.len()
+    } else {
+        data.args.len()
+    });
+    if !data.arg_values.is_empty() && (data.arg_values.len() == data.args.len() || lazy) {
         for &item in &data.arg_values {
             items.push(item);
             crate::heap::root_values(std::slice::from_ref(&item));
@@ -7139,26 +8288,27 @@ const DIRECT_CAUSE: &str = "The above exception was the direct cause of the foll
 /// Prints the traceback for the pending exception to stderr, clears it and
 /// returns the process exit code `1`. Returns `0` if nothing is pending.
 pub(crate) fn uncaught() -> i64 {
-    let root = STATE.with(|s| s.borrow().pending);
-    let Some(root) = root else {
+    let root = pending_value();
+    if root == NONE {
         return 0;
-    };
+    }
     let data = value::exception_clone(root).unwrap_or_else(|| ExcData {
         tag: RUNTIME_ERROR,
         name: tag_name(RUNTIME_ERROR),
         msg: default_message(RUNTIME_ERROR).to_string(),
-        file: String::new(),
+        file: SharedString::default(),
         line: 0,
-        frame: String::new(),
+        frame: SharedString::default(),
         cause: None,
         context: None,
         suppress_context: false,
         exit_code: None,
         args: Vec::new(),
-        arg_values: Vec::new(),
-        arg_reprs: Vec::new(),
-        keywords: Vec::new(),
+        arg_values: ArgValues::default(),
+        arg_reprs: Default::default(),
+        keywords: Default::default(),
         object: None,
+        traceback_log: TracebackLog::default(),
     });
 
     // A `pytest.skip()`/`unittest.SkipTest` escaping the module body is the
@@ -7167,7 +8317,7 @@ pub(crate) fn uncaught() -> i64 {
     if data.tag == SKIPPED {
         let stderr = std::io::stderr();
         let mut stderr = stderr.lock();
-        let _ = writeln!(stderr, "Skipped: {}", data.msg);
+        let _ = writeln!(stderr, "Skipped: {}", exception_message(&data));
         let _ = stderr.flush();
         clear();
         return 0;
@@ -7185,7 +8335,7 @@ pub(crate) fn uncaught() -> i64 {
                 // message.
                 let stderr = std::io::stderr();
                 let mut stderr = stderr.lock();
-                let _ = stderr.write_all(data.msg.as_bytes());
+                let _ = stderr.write_all(exception_message(&data).as_bytes());
                 let _ = stderr.write_all(b"\n");
                 let _ = stderr.flush();
                 1
@@ -7690,18 +8840,19 @@ mod tests {
             tag,
             name: tag_name(tag),
             msg: msg.to_string(),
-            file: "test.py".to_string(),
+            file: SharedString::new("test.py"),
             line,
-            frame: frame.to_string(),
+            frame: SharedString::new(frame),
             cause,
             context: None,
             suppress_context: false,
             exit_code: None,
             args: vec![msg.to_string()],
-            arg_values: Vec::new(),
-            arg_reprs: Vec::new(),
-            keywords: Vec::new(),
+            arg_values: ArgValues::default(),
+            arg_reprs: Default::default(),
+            keywords: Default::default(),
             object: None,
+            traceback_log: TracebackLog::default(),
         }
     }
 
@@ -7926,18 +9077,19 @@ mod tests {
             tag: 9_999,
             name: tag_name(9_999),
             msg: String::new(),
-            file: String::new(),
+            file: SharedString::default(),
             line: 0,
-            frame: String::new(),
+            frame: SharedString::default(),
             cause: None,
             context: None,
             suppress_context: false,
             exit_code: None,
             args: Vec::new(),
-            arg_values: Vec::new(),
-            arg_reprs: Vec::new(),
-            keywords: Vec::new(),
+            arg_values: ArgValues::default(),
+            arg_reprs: Default::default(),
+            keywords: Default::default(),
             object: None,
+            traceback_log: TracebackLog::default(),
         };
         publish(value::exception_new(data));
         assert_eq!(matches_handler(EXCEPTION), 1);

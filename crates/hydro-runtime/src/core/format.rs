@@ -252,6 +252,56 @@ fn unknown_code(ty: char, type_name: &str) -> FormatError {
 
 // Public entry points
 
+/// Decimal pairs `00`..`99`, used to emit two digits per division.
+const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+/// Writes `value` in decimal into `buf`, returning the start offset of the
+/// filled tail.
+#[inline]
+fn write_decimal(value: i64, buf: &mut [u8; 20]) -> usize {
+    let negative = value < 0;
+    let mut magnitude = value.unsigned_abs();
+    let mut start = buf.len();
+    while magnitude >= 100 {
+        let pair = (magnitude % 100) as usize;
+        magnitude /= 100;
+        start -= 2;
+        buf[start] = DIGIT_PAIRS[pair * 2];
+        buf[start + 1] = DIGIT_PAIRS[pair * 2 + 1];
+    }
+    if magnitude >= 10 {
+        let pair = magnitude as usize;
+        start -= 2;
+        buf[start] = DIGIT_PAIRS[pair * 2];
+        buf[start + 1] = DIGIT_PAIRS[pair * 2 + 1];
+    } else {
+        start -= 1;
+        buf[start] = b'0' + magnitude as u8;
+    }
+    if negative {
+        start -= 1;
+        buf[start] = b'-';
+    }
+    start
+}
+
+/// Renders an `int` in decimal with one `String` allocation.
+fn int_decimal(value: i64) -> String {
+    let mut buf = [0u8; 20];
+    let start = write_decimal(value, &mut buf);
+    // SAFETY: the filled tail contains only ASCII digits and an optional `-`.
+    unsafe { std::str::from_utf8_unchecked(&buf[start..]) }.to_owned()
+}
+
+/// Renders an `int` in decimal as a fresh Hydro string without a heap `String`
+/// buffer or metadata rescan.
+#[inline]
+pub(crate) fn int_value(value: i64) -> i64 {
+    let mut buf = [0u8; 20];
+    let start = write_decimal(value, &mut buf);
+    value::str_alloc_ascii_bytes(&buf[start..])
+}
+
 /// Formats one value for an f-string field.
 ///
 /// `conversion` is `0` (none), `1` (`!s`), `2` (`!r`) or `3` (`!a`); the
@@ -261,6 +311,11 @@ pub(crate) fn format_value(
     spec_text: &str,
     conversion: u8,
 ) -> Result<String, FormatError> {
+    // Empty-spec plain `int` fields are the hot f-string case; skip the
+    // instance/spec machinery entirely.
+    if conversion == CONVERSION_NONE && spec_text.is_empty() && value::is_int(value) {
+        return Ok(int_decimal(value >> 3));
+    }
     match conversion {
         CONVERSION_NONE => format_native(value, spec_text),
         CONVERSION_STR => format_text(&value::to_string(value), &parse_spec(spec_text)?),
@@ -671,7 +726,7 @@ fn take_pending_error(before: i64) -> Option<FormatError> {
     let error = match value::exception_data(after) {
         Some(data) => FormatError {
             tag: data.tag,
-            message: data.msg.clone(),
+            message: crate::exc::exception_message(data),
         },
         None => FormatError::value_error("invalid format operation"),
     };

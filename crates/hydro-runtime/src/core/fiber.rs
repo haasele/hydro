@@ -44,8 +44,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::exc::{
-    self, ATTRIBUTE_ERROR, RECURSION_ERROR, RUNTIME_ERROR, STOP_ASYNC_ITERATION, STOP_ITERATION,
-    TYPE_ERROR, VALUE_ERROR,
+    self, ATTRIBUTE_ERROR, MEMORY_ERROR, RECURSION_ERROR, RUNTIME_ERROR, STOP_ASYNC_ITERATION,
+    STOP_ITERATION, TYPE_ERROR, VALUE_ERROR,
 };
 use crate::gc::roots::{self, SavedRoots};
 use crate::value::{self, NONE};
@@ -538,6 +538,16 @@ impl AlignedStack {
         if ptr == libc::MAP_FAILED {
             return None;
         }
+        // Keep each sparse 1 MiB stack on 4 KiB pages. Linux's default
+        // transparent-hugepage policy faults in a full 2 MiB huge page on the
+        // first stack touch, which makes every freshly mapped coroutine pay a
+        // ~60 us zero-fill and 2 MiB of RSS for a few KiB of live frames.
+        // Failure is harmless: an older kernel keeps its normal fault policy.
+        // SAFETY: `ptr`/`size` name the mapping just created; the advice only
+        // changes the backing page granularity.
+        unsafe {
+            libc::madvise(ptr, size, libc::MADV_NOHUGEPAGE);
+        }
         let ptr = ptr.cast::<u8>();
         LIVE_STACK_BYTES.fetch_add(size as u64, Ordering::Relaxed);
         LIVE_STACKS.fetch_add(1, Ordering::Relaxed);
@@ -793,10 +803,44 @@ impl FiberState {
         name: String,
         args: Vec<i64>,
     ) -> Option<Box<FiberState>> {
+        // On x86_64 the private stack and its initial contexts are created on
+        // the first resume: a coroutine object that is never awaited (or sits
+        // in a large gather batch before the loop runs it) then allocates no
+        // 1 MiB stack mapping at all. Other architectures keep their eager
+        // ucontext setup, where the boxed context owns internal pointers.
+        #[cfg(target_arch = "x86_64")]
+        let (stack, ctx, caller_ctx) = (
+            AlignedStack {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+            },
+            Context {
+                rsp: 0,
+                rbx: 0,
+                rbp: 0,
+                r12: 0,
+                r13: 0,
+                r14: 0,
+                r15: 0,
+            },
+            Context {
+                rsp: 0,
+                rbx: 0,
+                rbp: 0,
+                r12: 0,
+                r13: 0,
+                r14: 0,
+                r15: 0,
+            },
+        );
+        #[cfg(not(target_arch = "x86_64"))]
         let stack = AlignedStack::new(FIBER_STACK_SIZE)?;
+        #[cfg(not(target_arch = "x86_64"))]
         let (ctx, caller_ctx) = make_arch_contexts(&stack)?;
-        let stack_lo = stack.low();
-        let stack_hi = stack.high();
+        #[cfg(target_arch = "x86_64")]
+        let (stack_lo, stack_hi) = (0, 0);
+        #[cfg(not(target_arch = "x86_64"))]
+        let (stack_lo, stack_hi) = (stack.low(), stack.high());
         let state = Box::new(FiberState {
             kind,
             name,
@@ -850,7 +894,9 @@ impl FiberState {
         // values. The native caller stack is published per resume instead.
         let [(ctx_lo, ctx_hi), (caller_lo, caller_hi)] = context_root_ranges(&state);
         let fiber = Box::as_ref(&state) as *const FiberState;
-        crate::heap::register_fiber_range(fiber, FiberRootKind::Stack, stack_lo, stack_hi);
+        if stack_lo != 0 && stack_hi > stack_lo {
+            crate::heap::register_fiber_range(fiber, FiberRootKind::Stack, stack_lo, stack_hi);
+        }
         crate::heap::register_fiber_range(fiber, FiberRootKind::Registers, ctx_lo, ctx_hi);
         crate::heap::register_fiber_range(
             fiber,
@@ -859,6 +905,36 @@ impl FiberState {
             caller_hi,
         );
         Some(state)
+    }
+
+    /// Ensures the private stack and initial switch contexts exist. Called
+    /// before the first resume; the x86_64 fiber is stackless until then.
+    fn ensure_stack(&mut self) -> bool {
+        if !self.stack.is_released() {
+            return true;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let Some(stack) = AlignedStack::new(FIBER_STACK_SIZE) else {
+                return false;
+            };
+            let Some((ctx, caller_ctx)) = make_arch_contexts(&stack) else {
+                return false;
+            };
+            let (lo, hi) = (stack.low(), stack.high());
+            self.stack = stack;
+            self.ctx = ctx;
+            self.caller_ctx = caller_ctx;
+            // SAFETY: `self` is a `FiberState` payload allocated in a stable
+            // heap cell; registering a root range does not move it.
+            let fiber = self as *mut FiberState;
+            crate::heap::register_fiber_range(fiber, FiberRootKind::Stack, lo, hi);
+            true
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
     }
 
     /// GC token of the thread that last drove (or created) this fiber.
@@ -1171,31 +1247,94 @@ pub(crate) const STACK_RESERVE: usize = 128 * 1024;
 /// checks: a raised limit never turns into a stack overflow abort.
 struct CallDepthGuard;
 
+/// Cached native stack bounds of the context currently running on this
+/// thread, kept beside the call-depth counter so the dynamic call fast path
+/// needs one TLS access instead of looking up both `CURRENT` and the native
+/// bounds separately.
+#[derive(Clone, Copy)]
+enum StackBoundsState {
+    /// The thread's native bounds have not been queried yet.
+    Unloaded,
+    /// The thread has no usable bounds (unsupported platform or query failed).
+    Unavailable,
+    /// Active bounds of the running context (a fiber stack while a fiber runs,
+    /// the native stack otherwise).
+    Bounds(usize, usize),
+}
+
+struct CallState {
+    depth: Cell<usize>,
+    stack: Cell<StackBoundsState>,
+}
+
 thread_local! {
-    static CALL_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static CALL_STATE: CallState = const {
+        CallState {
+            depth: Cell::new(0),
+            stack: Cell::new(StackBoundsState::Unloaded),
+        }
+    };
+}
+
+#[inline]
+fn cached_stack_bounds(state: &CallState) -> Option<(usize, usize)> {
+    match state.stack.get() {
+        StackBoundsState::Bounds(low, high) => Some((low, high)),
+        StackBoundsState::Unavailable => None,
+        StackBoundsState::Unloaded => {
+            let bounds = crate::heap::native_stack_bounds_cached();
+            match bounds {
+                Some((low, high)) => {
+                    state.stack.set(StackBoundsState::Bounds(low, high));
+                    Some((low, high))
+                }
+                None => {
+                    state.stack.set(StackBoundsState::Unavailable);
+                    None
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn headroom_with(state: &CallState, sp: usize) -> Option<usize> {
+    let (low, high) = cached_stack_bounds(state)?;
+    // `sp` outside the range means the bounds describe another stack (or a
+    // custom thread); nothing reliable can be concluded, so stay permissive.
+    if sp <= low || sp > high {
+        return None;
+    }
+    Some(sp - low)
 }
 
 impl CallDepthGuard {
     /// Enters one Python call. `None` means the limit was reached; the caller
     /// raises `RecursionError` (no exception is raised here, so the caller
     /// stays in control of the message and the frame).
+    #[inline]
     fn enter() -> Option<CallDepthGuard> {
-        let depth = CALL_DEPTH.with(|cell| {
-            let depth = cell.get() + 1;
-            cell.set(depth);
-            depth
-        });
-        if depth > crate::modules::recursion_limit() || !stack_has_room(STACK_RESERVE) {
-            CALL_DEPTH.with(|cell| cell.set(depth - 1));
-            return None;
-        }
-        Some(CallDepthGuard)
+        CALL_STATE.with(|state| {
+            let next = state.depth.get() + 1;
+            if next > crate::modules::recursion_limit() {
+                return None;
+            }
+            let sp = stack_pointer();
+            if headroom_with(state, sp).is_some_and(|left| left < STACK_RESERVE) {
+                return None;
+            }
+            state.depth.set(next);
+            Some(CallDepthGuard)
+        })
     }
 }
 
 impl Drop for CallDepthGuard {
+    #[inline]
     fn drop(&mut self) {
-        CALL_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
+        CALL_STATE.with(|state| {
+            state.depth.set(state.depth.get().saturating_sub(1));
+        });
     }
 }
 
@@ -1210,7 +1349,7 @@ impl Drop for CallDepthGuard {
 /// `max` so a dynamic call observed without a matching frame (a native re-entry)
 /// is still accounted for.
 pub(crate) fn recursion_depth() -> usize {
-    let calls = CALL_DEPTH.with(Cell::get);
+    let calls = CALL_STATE.with(|state| state.depth.get());
     calls.max(exc::frame_depth())
 }
 
@@ -1259,16 +1398,7 @@ fn stack_pointer() -> usize {
 #[inline]
 pub(crate) fn stack_headroom() -> Option<usize> {
     let sp = stack_pointer();
-    let (low, high) = match current_stack_bounds() {
-        Some(bounds) => bounds,
-        None => crate::heap::native_stack_bounds_cached()?,
-    };
-    // `sp` outside the range means the bounds describe another stack (or a
-    // custom thread); nothing reliable can be concluded, so stay permissive.
-    if sp <= low || sp > high {
-        return None;
-    }
-    Some(sp - low)
+    CALL_STATE.with(|state| headroom_with(state, sp))
 }
 
 /// Whether at least `need` bytes of native stack remain in this context.
@@ -1276,6 +1406,25 @@ pub(crate) fn stack_headroom() -> Option<usize> {
 #[inline]
 pub(crate) fn stack_has_room(need: usize) -> bool {
     stack_headroom().map(|left| left >= need).unwrap_or(true)
+}
+
+/// Switches the cached stack bounds to `ptr`'s private fiber stack and returns
+/// the previous state for [`restore_stack_bounds`].
+///
+/// # Safety
+///
+/// `ptr` must point at a live fiber owned by the calling thread.
+#[inline]
+fn enter_fiber_bounds(ptr: *mut FiberState) -> StackBoundsState {
+    // SAFETY: caller contract; the stack bounds are fixed for the fiber's
+    // lifetime.
+    let (low, high) = unsafe { ((*ptr).stack.low(), (*ptr).stack.high()) };
+    CALL_STATE.with(|state| state.stack.replace(StackBoundsState::Bounds(low, high)))
+}
+
+#[inline]
+fn restore_stack_bounds(previous: StackBoundsState) {
+    CALL_STATE.with(|state| state.stack.set(previous));
 }
 
 /// The exception every call entry point raises when
@@ -1508,6 +1657,17 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
             // The exception is pending; the fiber keeps running.
             return false;
         }
+        if !(*ptr).ensure_stack() {
+            exc::raise_with_message(MEMORY_ERROR, "cannot allocate a generator/coroutine stack");
+            let error = exc::pending_value();
+            let _ = exc::clear();
+            (*ptr).error = error;
+            (*ptr).started = true;
+            (*ptr).done = true;
+            (*ptr).finish_seq = next_finish_seq();
+            (*ptr).release_finished_storage();
+            return true;
+        }
         // A resume is a Python call: the body runs on this thread's native
         // stack chain (on a fiber stack when the resumer is itself a fiber).
         // Refuse instead of switching when the recursion limit or the stack
@@ -1585,6 +1745,7 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
                 crate::heap::set_aux_stack(live_low, high, 0, 0);
             }
         }
+        let previous_bounds = enter_fiber_bounds(ptr);
         CURRENT.with(|cell| cell.set(Some(CurrentFiber { ptr, value })));
         // CPython swaps `tstate->exc_info` to the fiber's own exception state
         // for the duration of a resume (`gi_exc_state`/`cr_exc_state`), and
@@ -1611,6 +1772,7 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
             crate::heap::set_aux_stack(0, 0, 0, 0);
         }
         CURRENT.with(|cell| cell.set(outer));
+        restore_stack_bounds(previous_bounds);
         // The fiber suspended or finished: park its handler stack again and
         // make the caller's current.
         if handlers_idle {
@@ -1919,9 +2081,11 @@ unsafe fn suspended_frame(ptr: *mut FiberState) -> Option<std::sync::Arc<exc::Fr
         return None;
     }
     let previous = CURRENT.with(Cell::get);
+    let previous_bounds = enter_fiber_bounds(ptr);
     CURRENT.with(|cell| cell.set(Some(CurrentFiber { ptr, value: NONE })));
     let data = exc::frame_at(length - 1);
     CURRENT.with(|cell| cell.set(previous));
+    restore_stack_bounds(previous_bounds);
     data
 }
 

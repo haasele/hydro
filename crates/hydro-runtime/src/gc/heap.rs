@@ -146,7 +146,7 @@
 //! Stack words are read with inline assembly because they may be
 //! uninitialized; those invariants are documented where they occur.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -259,6 +259,8 @@ static STAT_PAUSE_MAX_US: AtomicU64 = AtomicU64::new(0);
 static STAT_MARK_TOTAL_US: AtomicU64 = AtomicU64::new(0);
 static STAT_SWEEP_TOTAL_US: AtomicU64 = AtomicU64::new(0);
 static STAT_FREED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Allocation calls through [`allocate`]/[`allocate_typed`] since reset.
+static STAT_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 /// Precise frames marked by the most recent collection (diagnostic only).
 static STAT_PRECISE_FRAMES: AtomicU64 = AtomicU64::new(0);
 
@@ -329,6 +331,38 @@ pub fn reset_gc_stats() {
     STAT_MARK_TOTAL_US.store(0, Ordering::Relaxed);
     STAT_SWEEP_TOTAL_US.store(0, Ordering::Relaxed);
     STAT_FREED_TOTAL.store(0, Ordering::Relaxed);
+    STAT_ALLOCATIONS.store(0, Ordering::Relaxed);
+    LOCAL_ALLOCATIONS.with(|count| count.set(0));
+}
+
+thread_local! {
+    /// Heap-object allocations on this thread's private (pre-shared) heap.
+    /// They are folded into the process-wide [`STAT_ALLOCATIONS`] counter when
+    /// the heap switches to shared mode, so local hot paths avoid a locked
+    /// read-modify-write while the diagnostic total stays exact.
+    static LOCAL_ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts one allocation in the current thread's private heap.
+#[inline(always)]
+fn count_local_allocation() {
+    LOCAL_ALLOCATIONS.with(|count| count.set(count.get().wrapping_add(1)));
+}
+
+/// Counts one allocation in the shared heap.
+#[inline(always)]
+fn count_shared_allocation() {
+    STAT_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Total heap-object allocations through the collector since reset.
+///
+/// Diagnostic counter used to measure per-task allocation counts; exposed
+/// through the private `gc._hydro_allocation_count` attribute.
+pub(crate) fn allocation_count() -> u64 {
+    STAT_ALLOCATIONS
+        .load(Ordering::Relaxed)
+        .saturating_add(LOCAL_ALLOCATIONS.with(Cell::get))
 }
 
 /// Finalises a 64-bit value with the SplitMix64 mixers: two xor-shift
@@ -1145,23 +1179,30 @@ fn mark_black(addr: usize) {
 
 /// Insertion barrier: publishes a newly stored graph edge `parent -> child`.
 ///
-/// Called *after* `child` was stored into `parent`'s payload and, where the
-/// mutation is serialised against the marker, while the container's graph
-/// guard or the queue's item mutex is still held. If marking is running and
-/// `parent` is already black, `child` is marked grey and queued. The parent
-/// stays black, so a container that grows during a collection is traced once
-/// instead of once per inserted edge.
+/// Called *after* `child` was stored into `parent`'s payload. If marking is
+/// running and `parent` is already non-white (grey or black), `child` is
+/// marked grey and queued. Inline attribute slots and generic table writes
+/// release their locks before `mark_black`, so the barrier must also queue
+/// grey parents: the mutation may land after a grey parent's trace has
+/// already scanned that slot or table.
 ///
-/// If the parent is white or grey, no barrier is needed: its pending (or the
-/// final rescan's) traversal observes the new child, because a mutation and
-/// the marker's traversal/black transition are serialised by the graph lock
-/// (queues: by the item mutex).
+/// A white parent needs no barrier: its pending traversal observes the new
+/// child.
 ///
 /// Takes no heap or registry lock.
+#[inline]
 pub(crate) fn write_barrier_edge(parent: i64, child: i64) {
     if !MARKING.load(Ordering::Acquire) {
         return;
     }
+    write_barrier_edge_slow(parent, child);
+}
+
+/// Cold half of [`write_barrier_edge`]: only reached while a concurrent mark
+/// is running, kept out of line so the common non-marking insertion path
+/// stays tiny.
+#[inline(never)]
+fn write_barrier_edge_slow(parent: i64, child: i64) {
     if parent & crate::value::TAG_MASK != crate::value::TAG_HEAP
         || child & crate::value::TAG_MASK != crate::value::TAG_HEAP
     {
@@ -1176,7 +1217,7 @@ pub(crate) fn write_barrier_edge(parent: i64, child: i64) {
     // collector only sweeps while every other thread is parked).
     unsafe {
         let obj = &*(addr as *const HydroObj);
-        if obj.marked.load(Ordering::Acquire) == BLACK {
+        if obj.marked.load(Ordering::Acquire) != WHITE {
             mark_grey(child_addr);
         }
     }
@@ -1196,6 +1237,45 @@ fn mark_value(value: i64) {
         return;
     }
     mark_grey(addr);
+}
+
+/// Traces the GC-visible children of one frame record and its `f_back` chain.
+///
+/// A frame record's locals snapshot and trace callback live in Rust-side state
+/// that only this traversal can reach. Used both by a retained `frame` object
+/// and by compact traceback log entries holding the `FrameData` before the
+/// chain is materialised.
+fn mark_frame_record(data: &crate::core::exc::FrameData) {
+    let mut current = Some(data);
+    while let Some(data) = current {
+        let snapshot = *data
+            .locals
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(snapshot) = snapshot {
+            if snapshot != crate::value::NONE {
+                mark_value(snapshot);
+            }
+        }
+        let trace = *data
+            .trace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if trace != crate::value::NONE {
+            mark_value(trace);
+        }
+        current = data.parent.as_deref();
+    }
+}
+
+/// Marks the frame records retained by an exception's compact traceback log.
+fn mark_traceback_log(log: &crate::core::exc::TracebackLog) {
+    for entry in log.entries() {
+        if let Some(frame) = entry.activation_frame() {
+            mark_frame_record(frame);
+        }
+    }
 }
 
 /// Marks every pinned weak-reference object as a root.
@@ -2128,10 +2208,14 @@ pub(crate) fn run_pending_finalizers() -> bool {
                 call_finalizer(function, item.instance);
             }
             if exc::pending() {
-                // A raising finalizer is an unraisable exception: report it
-                // through `sys.unraisablehook` with the instance as `object`
-                // and clear the pending slot (CPython's `slot_tp_finalize`).
-                exc::report_unraisable(exc::pending_value(), item.instance, "");
+                // A raising finalizer is CPython's `slot_tp_finalize` report:
+                // `object` is None and `err_msg` names the deallocator; clear
+                // the pending slot afterwards.
+                let message = format!(
+                    "Exception ignored while calling deallocator {}",
+                    crate::value::repr(function)
+                );
+                exc::report_unraisable(exc::pending_value(), crate::value::NONE, &message);
             }
         }
     }
@@ -2975,6 +3059,11 @@ static GC_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 struct ScopedRoots {
     active: bool,
     roots: Vec<i64>,
+    /// Innermost Python function body currently executing on this thread
+    /// (see [`push_call_scope`]), or `NONE` when none. The RAII call-scope
+    /// guard saves the previous value, so nesting is restored without a
+    /// separate stack vector.
+    scope: i64,
 }
 
 /// Size of the per-thread ring of recently created native objects.
@@ -2982,6 +3071,15 @@ const RECENT_ROOTS: usize = 256;
 const _: () = assert!(
     RECENT_ROOTS.is_power_of_two(),
     "recent-root ring wraps with a mask"
+);
+
+/// Batch size used when parking freshly allocated values in the scoped roots.
+/// It must not exceed [`RECENT_ROOTS`] so every value in an unflushed batch is
+/// still remembered by [`note_recent`].
+pub(crate) const SCOPED_ROOT_BATCH: usize = 32;
+const _: () = assert!(
+    SCOPED_ROOT_BATCH <= RECENT_ROOTS,
+    "scoped-root batch must fit in the recent-object ring"
 );
 
 thread_local! {
@@ -2993,10 +3091,11 @@ thread_local! {
     /// mutex); [`publish_scoped_roots`] mirrors them into the thread's
     /// registration before the thread parks, where the stop-the-world
     /// collector reads them.
-    static SCOPED_ROOTS: RefCell<ScopedRoots> = const {
-        RefCell::new(ScopedRoots {
+    static SCOPED_ROOTS: UnsafeCell<ScopedRoots> = const {
+        UnsafeCell::new(ScopedRoots {
             active: false,
             roots: Vec::new(),
+            scope: crate::value::NONE,
         })
     };
     /// Ring of the most recently created native objects ([`note_recent`]).
@@ -3114,11 +3213,27 @@ fn current_gc() -> Option<Arc<ThreadGc>> {
     GC_SELF.with(|cell| cell.borrow().clone())
 }
 
+/// Runs `f` with this thread's scoped-root state.
+///
+/// # Safety
+///
+/// The scoped-root set belongs to the owning thread and every access goes
+/// through this helper, one at a time (mutator LIFO discipline; the collector
+/// reads published copies or a parked snapshot, never this cell while the
+/// mutator runs). No closure passed here re-enters `with_scoped_roots`.
+#[inline]
+fn with_scoped_roots<R>(f: impl FnOnce(&mut ScopedRoots) -> R) -> R {
+    SCOPED_ROOTS.with(|state| {
+        // SAFETY: see the helper contract; the cell is owned by this thread
+        // and access is strictly sequential.
+        f(unsafe { &mut *state.get() })
+    })
+}
+
 /// Mirrors the calling thread's fast-path scoped roots into its registration
 /// so a collector on another thread sees them while this thread is parked.
 fn publish_scoped_roots(gc: &ThreadGc) {
-    SCOPED_ROOTS.with(|state| {
-        let state = state.borrow();
+    with_scoped_roots(|state| {
         let mut published = gc
             .roots
             .lock()
@@ -3283,23 +3398,52 @@ pub(crate) fn blocking_leave() {
 
 /// Mirrors the calling thread's pending exception value (tagged `i64`) into
 /// its registration so parked threads' exception objects stay reachable.
+///
+/// Local-heap mode has no concurrent collector: the thread-local TLS state is
+/// read directly by the only collector, so the mirror is skipped entirely.
+#[inline]
 pub(crate) fn set_pending_mirror(value: i64) {
-    if let Some(gc) = current_gc() {
-        gc.pending.store(value, Ordering::Release);
+    if !shared() {
+        return;
     }
+    with_current_gc(|gc| gc.pending.store(value, Ordering::Release));
 }
 
 /// Mirrors the calling thread's handled-exception stack into its registration
 /// so a collector keeps exceptions that only implicit chaining references.
+#[inline]
 pub(crate) fn set_handled_mirror(values: &[i64]) {
-    if let Some(gc) = current_gc() {
+    if !shared() {
+        return;
+    }
+    with_current_gc(|gc| {
         let mut handled = gc
             .handled
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         handled.clear();
         handled.extend_from_slice(values);
+    });
+}
+
+/// Refreshes the shared-mode handler mirror directly from the live and parked
+/// handler stacks, reusing the registration vector's capacity.
+#[inline]
+pub(crate) fn set_handled_mirror_slices(current: &[i64], saved: &[Vec<i64>]) {
+    if !shared() {
+        return;
     }
+    with_current_gc(|gc| {
+        let mut handled = gc
+            .handled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        handled.clear();
+        handled.extend_from_slice(current);
+        for stack in saved {
+            handled.extend_from_slice(stack);
+        }
+    });
 }
 
 /// Adds `value` to the calling thread's permanent out-of-stack roots so a
@@ -3364,15 +3508,64 @@ thread_local! {
 ///
 /// The marker indexes the scoped vector only: it can never release a permanent
 /// root added with [`add_thread_root`], nor a persistent root.
+#[inline]
 pub(crate) fn root_values(values: &[i64]) -> usize {
-    SCOPED_ROOTS.with(|state| {
-        let mut state = state.borrow_mut();
+    with_scoped_roots(|state| {
         if !state.active {
             return 0;
         }
         let start = state.roots.len();
-        state.roots.extend_from_slice(values);
+        if !values.is_empty() {
+            state.roots.extend_from_slice(values);
+        }
         start
+    })
+}
+
+/// Marks `function` as executing for the duration of its body and roots it in
+/// the scoped root stack, returning `(mark, previous_scope)` for
+/// [`release_call_scope`].
+///
+/// The call scope and its root push share one TLS borrow. The scope stays
+/// visible to `executing_definition_scope` even outside runtime registration
+/// (when the scoped-root vector itself is inactive), matching the separate
+/// call-scope stack it replaces.
+#[inline]
+pub(crate) fn push_call_scope(function: i64) -> (usize, i64) {
+    with_scoped_roots(|state| {
+        let previous = state.scope;
+        state.scope = function;
+        let mark = if state.active {
+            let mark = state.roots.len();
+            state.roots.push(function);
+            mark
+        } else {
+            0
+        };
+        (mark, previous)
+    })
+}
+
+/// Leaves the innermost call scope and releases the rooted function value.
+///
+/// `mark` and `previous` must be the values returned by the matching
+/// [`push_call_scope`].
+#[inline]
+pub(crate) fn release_call_scope(mark: usize, previous: i64) {
+    with_scoped_roots(|state| {
+        state.scope = previous;
+        if state.active && mark < state.roots.len() {
+            state.roots.truncate(mark);
+        }
+    })
+}
+
+/// The innermost executing Python function value on this thread.
+#[inline]
+pub(crate) fn current_call_scope() -> Option<i64> {
+    with_scoped_roots(|state| {
+        let scope = state.scope;
+        (scope != crate::value::NONE).then_some(scope)
     })
 }
 
@@ -3428,11 +3621,26 @@ fn extend_recent_roots(out: &mut Vec<i64>) {
 /// until the enclosing [`root_values`] marker is released (a temporary in a
 /// native helper). The permanent vector is never touched, so nested cache
 /// roots are safe. A no-op outside the runtime.
+#[inline(always)]
 pub(crate) fn push_scoped_root(value: i64) {
-    SCOPED_ROOTS.with(|state| {
-        let mut state = state.borrow_mut();
+    with_scoped_roots(|state| {
         if state.active {
             state.roots.push(value);
+        }
+    });
+}
+
+/// Pushes every value in `values` onto the calling thread's scoped
+/// out-of-stack roots in one TLS borrow.
+///
+/// Only callers whose values are all protected by the recent-object ring until
+/// they are parked here may leave a batch larger than 1 unrooted; see
+/// [`SCOPED_ROOT_BATCH`].
+#[inline(always)]
+pub(crate) fn push_scoped_roots(values: &[i64]) {
+    with_scoped_roots(|state| {
+        if state.active {
+            state.roots.extend_from_slice(values);
         }
     });
 }
@@ -3441,10 +3649,10 @@ pub(crate) fn push_scoped_root(value: i64) {
 ///
 /// Only the scoped vector is touched: permanent roots (and persistent slots)
 /// live elsewhere and cannot be truncated by a marker, however old.
+#[inline]
 pub(crate) fn release_roots(start: usize) {
-    SCOPED_ROOTS.with(|state| {
-        let mut state = state.borrow_mut();
-        if state.active && start <= state.roots.len() {
+    with_scoped_roots(|state| {
+        if state.active && start < state.roots.len() {
             state.roots.truncate(start);
         }
     });
@@ -3454,14 +3662,7 @@ pub(crate) fn release_roots(start: usize) {
 /// thread's registration.
 #[cfg(test)]
 pub(crate) fn scoped_root_count() -> usize {
-    SCOPED_ROOTS.with(|state| {
-        let state = state.borrow();
-        if state.active {
-            state.roots.len()
-        } else {
-            0
-        }
-    })
+    with_scoped_roots(|state| if state.active { state.roots.len() } else { 0 })
 }
 
 /// Test-only: number of permanent roots (`add_thread_root`) held by the
@@ -3479,10 +3680,7 @@ pub(crate) fn permanent_root_count() -> usize {
 /// Test-only: whether `value` is a scoped root of the calling thread.
 #[cfg(test)]
 pub(crate) fn scoped_root_contains(value: i64) -> bool {
-    SCOPED_ROOTS.with(|state| {
-        let state = state.borrow();
-        state.active && state.roots.contains(&value)
-    })
+    with_scoped_roots(|state| state.active && state.roots.contains(&value))
 }
 
 /// Test-only: whether `value` is a permanent root of the calling thread.
@@ -4011,8 +4209,90 @@ fn allocate_float_local(value: f64) -> i64 {
     }
 
     let tagged = (addr as i64) | TAG_HEAP;
+    count_local_allocation();
     note_recent(tagged);
     tagged
+}
+
+/// Allocates a `KIND_STR` object holding an inline string.
+///
+/// `bytes.len()` must be at most the inline string capacity; the pool copies
+/// exactly the written bytes into an in-place `StrData` payload and installs
+/// the fast-view fields directly.
+#[inline]
+pub(crate) fn allocate_str_inline(bytes: &[u8], ascii: bool, char_len: usize) -> i64 {
+    allocate_via(move |pool| unsafe { pool.allocate_str_inline(bytes, ascii, char_len) })
+}
+
+/// Whether a native batch operation may defer collection checks to the next
+/// allocation: local heap, not in stress mode. Shared heaps keep the checks
+/// so concurrent marking still stops mutators at allocation safepoints.
+#[inline]
+pub(crate) fn can_defer_collection() -> bool {
+    if shared() {
+        return false;
+    }
+    HEAP.with(|cell| !cell.borrow().stress)
+}
+
+/// Local-heap allocation that registers the object but skips the collection
+/// check. Used only when the caller roots every produced value and the whole
+/// batch belongs to the returned result, so deferring the collection to the
+/// next ordinary allocation cannot delay reclamation of garbage created here.
+#[inline]
+fn allocate_deferred_local<T>(kind: u32, value: T) -> i64 {
+    HEAP.with(|cell| {
+        let mut heap = cell.borrow_mut();
+        let raw = heap.pool.allocate_typed(kind, value);
+        let (tagged, pending) = finish_registration(&mut heap, raw);
+        if let Some(addr) = pending {
+            push_work(addr);
+        }
+        drop(heap);
+        note_recent(tagged);
+        tagged
+    })
+}
+
+pub(crate) fn allocate_typed_deferred<T>(kind: u32, value: T) -> i64 {
+    allocate_deferred_local(kind, value)
+}
+
+/// Deferred inline-string allocation matching [`allocate_str_inline`], with
+/// the same root/registration contract as [`allocate_typed_deferred`].
+#[inline]
+pub(crate) fn allocate_str_inline_deferred(bytes: &[u8], ascii: bool, char_len: usize) -> i64 {
+    HEAP.with(|cell| {
+        let mut heap = cell.borrow_mut();
+        let raw = unsafe { heap.pool.allocate_str_inline(bytes, ascii, char_len) };
+        let (tagged, pending) = finish_registration(&mut heap, raw);
+        if let Some(addr) = pending {
+            push_work(addr);
+        }
+        drop(heap);
+        note_recent(tagged);
+        tagged
+    })
+}
+
+/// Allocates a `KIND_STR` object holding the concatenation of two inline
+/// slices (`first.len() + second.len()` within the inline capacity).
+#[inline]
+pub(crate) fn allocate_str_inline_parts(
+    first: &[u8],
+    second: &[u8],
+    ascii: bool,
+    char_len: usize,
+) -> i64 {
+    allocate_via(move |pool| unsafe {
+        pool.allocate_str_inline_parts(first, second, ascii, char_len)
+    })
+}
+
+/// Allocates a `KIND_STR` object whose payload owns `text`.
+#[inline]
+pub(crate) fn allocate_str_heap(text: String, ascii: bool, char_len: usize) -> i64 {
+    allocate_via(move |pool| pool.allocate_str_heap(text, ascii, char_len))
 }
 
 /// Shared body of [`allocate`] and [`allocate_typed`]; `make` creates the
@@ -4127,6 +4407,7 @@ fn register_box_locked(heap: &mut HeapState, kind: u32, data: ObjData) -> (i64, 
 #[inline(always)]
 fn register_float_local(heap: &mut HeapState, value: f64) -> i64 {
     let raw = heap.pool.allocate_float(value);
+    count_local_allocation();
     let addr = raw as usize;
     debug_assert_eq!(
         addr & TAG_MASK as usize,
@@ -4146,6 +4427,7 @@ fn register_float_local(heap: &mut HeapState, value: f64) -> i64 {
 #[inline(always)]
 fn register_float_locked(heap: &mut HeapState, value: f64) -> (i64, Option<usize>) {
     let raw = heap.pool.allocate_float(value);
+    count_shared_allocation();
     let addr = raw as usize;
     debug_assert_eq!(
         addr & TAG_MASK as usize,
@@ -4176,6 +4458,7 @@ fn register_box_local_via<F: FnOnce(&mut alloc::ObjectPool) -> *mut HydroObj>(
     make: F,
 ) -> i64 {
     let raw = make(&mut heap.pool);
+    count_local_allocation();
     let addr = raw as usize;
     debug_assert_eq!(
         addr & TAG_MASK as usize,
@@ -4194,6 +4477,21 @@ fn register_box_locked_via<F: FnOnce(&mut alloc::ObjectPool) -> *mut HydroObj>(
     make: F,
 ) -> (i64, Option<usize>) {
     let raw = make(&mut heap.pool);
+    finish_registration(heap, raw)
+}
+
+/// Completes registration of an object `make` already created in `heap.pool`.
+///
+/// The object is appended to `objects` and inserted into `addresses` before
+/// the tagged handle is returned; the `MARKING` transition happens under the
+/// same heap lock, matching [`register_box_locked`] exactly.
+#[inline(always)]
+fn finish_registration(heap: &mut HeapState, raw: *mut HydroObj) -> (i64, Option<usize>) {
+    if shared() {
+        count_shared_allocation();
+    } else {
+        count_local_allocation();
+    }
     let addr = raw as usize;
     debug_assert_eq!(
         addr & TAG_MASK as usize,
@@ -4297,6 +4595,10 @@ pub(crate) fn enable_shared() {
     let mut global_heap = lock_global();
     if shared() {
         return;
+    }
+    let local_allocations = LOCAL_ALLOCATIONS.with(|count| count.replace(0));
+    if local_allocations != 0 {
+        STAT_ALLOCATIONS.fetch_add(local_allocations, Ordering::Relaxed);
     }
     HEAP.with(|cell| {
         let mut local = cell.borrow_mut();
@@ -4411,10 +4713,10 @@ pub(crate) fn reset() {
     GC_REQUESTED.store(false, Ordering::SeqCst);
     PARKED.store(0, Ordering::SeqCst);
     GC_SELF.with(|cell| cell.borrow_mut().take());
-    SCOPED_ROOTS.with(|state| {
-        let mut state = state.borrow_mut();
+    with_scoped_roots(|state| {
         state.active = false;
         state.roots.clear();
+        state.scope = crate::value::NONE;
     });
     reset_recent_roots();
     // The previous run's shadow frames and their publication are stale: the
@@ -4536,8 +4838,7 @@ fn snapshot_roots(registry: &HashMap<i64, Arc<ThreadGc>>) -> Option<Vec<RootSnap
         // and only cleared after it marked itself exited, so copying them
         // under the registry lock is safe.
         let roots = if id == self_id {
-            SCOPED_ROOTS.with(|state| {
-                let state = state.borrow();
+            with_scoped_roots(|state| {
                 if state.active {
                     let mut roots = state.roots.clone();
                     // Only a collection started by an allocation can interrupt
@@ -5226,10 +5527,10 @@ fn register_current_thread(id: i64, roots: Vec<i64>) {
         persistent: Mutex::new(Vec::new()),
     });
     GC_SELF.with(|cell| *cell.borrow_mut() = Some(gc.clone()));
-    SCOPED_ROOTS.with(|state| {
-        let mut state = state.borrow_mut();
+    with_scoped_roots(|state| {
         state.active = true;
         state.roots.clear();
+        state.scope = crate::value::NONE;
     });
     reset_recent_roots();
     let mut registry = lock_thread_registry();
@@ -5285,10 +5586,10 @@ pub(crate) fn leave_thread() {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
     }
-    SCOPED_ROOTS.with(|state| {
-        let mut state = state.borrow_mut();
+    with_scoped_roots(|state| {
         state.active = false;
         state.roots.clear();
+        state.scope = crate::value::NONE;
     });
     reset_recent_roots();
     // The private heap dies with the thread: its queued finalizers can never
@@ -5333,10 +5634,10 @@ pub(crate) fn thread_ids() -> Vec<i64> {
 pub(crate) fn after_fork_child() {
     THREAD_ID.with(|id| id.set(1));
     GC_SELF.with(|cell| cell.borrow_mut().take());
-    SCOPED_ROOTS.with(|state| {
-        let mut state = state.borrow_mut();
+    with_scoped_roots(|state| {
         state.active = false;
         state.roots.clear();
+        state.scope = crate::value::NONE;
     });
     reset_recent_roots();
     {
@@ -5476,8 +5777,7 @@ fn collect_state(heap: &mut HeapState, extra_root: Option<i64>) -> usize {
         // separate vector so a stale `release_roots` marker cannot reach the
         // permanent ones.
         if let Some(gc) = current_gc() {
-            SCOPED_ROOTS.with(|state| {
-                let state = state.borrow();
+            with_scoped_roots(|state| {
                 if state.active {
                     for &root in state.roots.iter() {
                         mark_word(root as usize, addresses);
@@ -5849,10 +6149,6 @@ unsafe fn trace(addr: usize) {
                 mark_black(addr);
                 return;
             };
-            // The frozen namespace is immutable, so only the overlay needs the
-            // lock: `class_set_attr` publishes its insertion barrier under the
-            // same mutex, so an edge added during marking cannot be lost.
-            let overlay = state.lock_overlay();
             mark_value(state.base);
             for &base in &state.bases {
                 mark_value(base);
@@ -5869,10 +6165,7 @@ unsafe fn trace(addr: usize) {
             for &(_, value) in &state.attrs {
                 mark_value(value);
             }
-            for &(_, value) in overlay.iter() {
-                mark_value(value);
-            }
-            drop(overlay);
+            state.overlay.trace_values(&mut mark_value);
             mark_black(addr);
         }
         crate::value::KIND_INSTANCE => {
@@ -5883,15 +6176,8 @@ unsafe fn trace(addr: usize) {
                 mark_black(addr);
                 return;
             };
-            // Hold the attribute mutex until the instance is black:
-            // `Attributes::set` publishes its insertion barrier under the same
-            // lock, so an edge added during marking cannot be lost between
-            // trace and black.
-            let attrs = state.lock_attrs();
             mark_value(state.class);
-            for &(_, value) in attrs.iter() {
-                mark_value(value);
-            }
+            state.attrs.trace_values(&mut mark_value);
             // A weak reference holds its callback as a strong edge even if a
             // user overwrote `__callback__`; the side table is authoritative.
             mark_weakref_callback(addr);
@@ -5944,10 +6230,8 @@ unsafe fn trace(addr: usize) {
                 }
                 // A user-defined exception traces its class identity, the
                 // exception chaining edges of its native payload and its
-                // instance attribute table (held under the mutex until black,
-                // like a normal instance).
+                // instance attribute table.
                 ObjDataRef::ExcInstance(state) => {
-                    let attrs = state.lock_attrs();
                     mark_value(state.class);
                     if let Some(cause) = state.data.cause {
                         mark_value(cause);
@@ -5969,10 +6253,8 @@ unsafe fn trace(addr: usize) {
                     for &(_, value) in &state.data.keywords {
                         mark_value(value);
                     }
-                    for &(_, value) in attrs.iter() {
-                        mark_value(value);
-                    }
-                    drop(attrs);
+                    mark_traceback_log(&state.data.traceback_log);
+                    state.attrs.trace_values(&mut mark_value);
                 }
                 // Built-in descriptors wrap their target and, for
                 // `property`, the optional setter/deleter plus the writable
@@ -5985,11 +6267,7 @@ unsafe fn trace(addr: usize) {
                     if state.deleter != crate::value::NONE {
                         mark_value(state.deleter);
                     }
-                    let attrs = state.lock_attrs();
-                    for &(_, value) in attrs.iter() {
-                        mark_value(value);
-                    }
-                    drop(attrs);
+                    state.attrs.trace_values(&mut mark_value);
                 }
                 // A bytearray holds native bytes only.
                 ObjDataRef::ByteArray(_) => {}
@@ -6166,6 +6444,7 @@ unsafe fn trace(addr: usize) {
                     if let Some(object) = exception.object {
                         mark_value(object);
                     }
+                    mark_traceback_log(&exception.traceback_log);
                 }
                 // A frame object owns its introspection record. The record is
                 // Rust-side state the collector cannot otherwise see, so its
@@ -6178,27 +6457,7 @@ unsafe fn trace(addr: usize) {
                     // through the `parent` links, including the ended callers'
                     // locals snapshots (whose values are Rust-side and only
                     // traced here) and trace callbacks.
-                    let mut current = Some(state.data.as_ref());
-                    while let Some(data) = current {
-                        let snapshot = *data
-                            .locals
-                            .snapshot
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if let Some(snapshot) = snapshot {
-                            if snapshot != crate::value::NONE {
-                                mark_value(snapshot);
-                            }
-                        }
-                        let trace = *data
-                            .trace
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if trace != crate::value::NONE {
-                            mark_value(trace);
-                        }
-                        current = data.parent.as_deref();
-                    }
+                    mark_frame_record(state.data.as_ref());
                 }
                 // Scalars, ranges, locks, events, cross-process
                 // queues, files, csv readers, paths, compiled patterns and
@@ -6462,6 +6721,7 @@ unsafe fn load_stack_word(addr: usize) -> usize {
 
 /// Runs `f` with the calling thread's collector registration, without the
 /// `Arc` clone of [`current_gc`] (this is on the per-resume path).
+#[inline]
 fn with_current_gc(f: impl FnOnce(&ThreadGc)) {
     GC_SELF.with(|cell| {
         if let Some(gc) = cell.borrow().as_ref() {

@@ -2684,6 +2684,57 @@ pub(crate) fn attach_generator_code(function: i64, fiber: i64) {
     crate::heap::release_roots(roots);
 }
 
+/// Cached answer for whether a class resolves `__call__`.
+#[derive(Clone, Copy)]
+struct CallableClassSlot {
+    epoch: u64,
+    class: i64,
+    has_call: bool,
+}
+
+const EMPTY_CALLABLE_CLASS: CallableClassSlot = CallableClassSlot {
+    epoch: 0,
+    class: 0,
+    has_call: false,
+};
+
+const CALLABLE_CLASS_SLOTS: usize = 64;
+
+thread_local! {
+    static CALLABLE_CLASSES: [Cell<CallableClassSlot>; CALLABLE_CLASS_SLOTS] =
+        const { [const { Cell::new(EMPTY_CALLABLE_CLASS) }; CALLABLE_CLASS_SLOTS] };
+}
+
+#[inline]
+fn callable_class_index(class: i64) -> usize {
+    let mut hash = (class as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
+    hash ^= hash >> 32;
+    (hash as usize) & (CALLABLE_CLASS_SLOTS - 1)
+}
+
+/// Whether instances of `class` are callable, memoised on `(class, epoch)`.
+fn class_has_call(class: i64) -> bool {
+    let epoch = value::class_epoch();
+    let index = callable_class_index(class);
+    let cached = CALLABLE_CLASSES.with(|cache| cache[index].get());
+    if cached.epoch == epoch && cached.class == class {
+        return cached.has_call;
+    }
+    let has_call = value::class_lookup(class, "__call__").is_some();
+    if value::class_epoch() == epoch {
+        CALLABLE_CLASSES.with(|cache| {
+            cache[index].set(CallableClassSlot {
+                epoch,
+                class,
+                has_call,
+            });
+        });
+    }
+    has_call
+}
+
 /// `fn(args...)`: calls a function value.
 ///
 /// Wrapper functions have the C signature `extern "C" fn(*const i64) -> i64`
@@ -2703,6 +2754,22 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
         return modules::extension::ext_object_call(function, argc, argv);
     }
     if value::as_class(function).is_some() {
+        if let Some(error) = validate_class_call_args(argc, argv) {
+            return error;
+        }
+        if let Some(tag) = exc::exception_tag_of_class(function) {
+            return instantiate_exception(tag, argc, argv);
+        }
+        // Plain user-class construction is the common class call; resolve its
+        // cached plan before the special-class ladder (those classes are all
+        // excluded from `compute_init_plan`).
+        if methods::type_call_class() != function {
+            if let Some(plan) = init_plan(function) {
+                if let Some(result) = fast_plain_instantiation(function, &plan, argc, argv) {
+                    return result;
+                }
+            }
+        }
         // Mapping views are not constructible from Python:
         // `type({}.keys())()` raises TypeError in CPython.
         if let Some(name) = value::class_display_name(function) {
@@ -2800,7 +2867,7 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
         if let Some(result) = crate::modules::functools::lru_try_call(function, argc, argv) {
             return result;
         }
-        if value::class_lookup(instance.class, "__call__").is_some() {
+        if class_has_call(instance.class) {
             return methods::call(function, b"__call__".as_ptr(), "__call__".len(), argc, argv);
         }
     }
@@ -2811,6 +2878,147 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
         TYPE_ERROR,
         &format!("'{}' object is not callable", value::type_name_of(function)),
     )
+}
+
+/// Entry point of a generated wrapper that can be invoked without binding,
+/// or `None` when the call shape requires [`call`]'s general dispatch.
+#[inline]
+fn generated_plain_entry(func: &value::FunctionObj, argc: usize) -> Option<usize> {
+    let FunctionBody::Wrapper { entry, captures } = &func.body else {
+        return None;
+    };
+    const BINDING_FLAGS: u32 = value::FUNCTION_FLAG_ASYNC
+        | value::FUNCTION_FLAG_GENERATOR
+        | value::FUNCTION_FLAG_VARARGS
+        | value::FUNCTION_FLAG_DYNAMIC_DEFAULTS
+        | value::FUNCTION_FLAG_REQUIRED_KWONLY
+        | value::FUNCTION_FLAG_PLAIN_POSITIONAL;
+    let flags = func.flags;
+    if !captures.is_empty()
+        || *entry == 0
+        || flags & BINDING_FLAGS != value::FUNCTION_FLAG_PLAIN_POSITIONAL
+        || argc != func.arity
+    {
+        return None;
+    }
+    Some(*entry)
+}
+
+/// Invokes a prepared plain generated wrapper entry after its function value
+/// and call shape were validated by the caller.
+#[inline]
+fn invoke_generated_plain_entry(function: i64, entry: usize, argc: usize, argv: *const i64) -> i64 {
+    if let Some(result) = crate::modules::testcapi::vectorcall_override_result(function) {
+        return result;
+    }
+    let _call_scope = value::enter_call_scope_executable(function);
+    let Some(_recursion) = crate::fiber::enter_python_call() else {
+        return crate::fiber::recursion_error();
+    };
+    // SAFETY: `entry` is a generated wrapper entry point with the uniform
+    // `(argv) -> i64` calling convention.
+    let wrapper: unsafe extern "C" fn(*const i64) -> i64 = unsafe { std::mem::transmute(entry) };
+    let args = if argc == 0 { std::ptr::null() } else { argv };
+    // SAFETY: argc == arity and a non-null buffer for non-zero argc were
+    // checked above; the wrapper reads exactly that many arguments.
+    unsafe { wrapper(args) }
+}
+
+/// Same as [`invoke_generated_plain_entry`] without charging the recursion
+/// budget; the caller already holds a [`crate::fiber::enter_python_call`]
+/// guard.
+#[inline]
+fn invoke_generated_plain_entry_unguarded(
+    function: i64,
+    entry: usize,
+    argc: usize,
+    argv: *const i64,
+) -> i64 {
+    if let Some(result) = crate::modules::testcapi::vectorcall_override_result(function) {
+        return result;
+    }
+    let _call_scope = value::enter_call_scope_executable(function);
+    // SAFETY: `entry` is a generated wrapper entry point with the uniform
+    // `(argv) -> i64` calling convention.
+    let wrapper: unsafe extern "C" fn(*const i64) -> i64 = unsafe { std::mem::transmute(entry) };
+    let args = if argc == 0 { std::ptr::null() } else { argv };
+    // SAFETY: argc == arity and a non-null buffer for non-zero argc were
+    // checked above; the wrapper reads exactly that many arguments.
+    unsafe { wrapper(args) }
+}
+
+/// Calls a generated wrapper using a prepared entry point, skipping the
+/// function/body/signature validation of [`call_generated_plain`]. The caller
+/// must have validated that `entry` is the plain fixed-arity wrapper entry for
+/// `function` and `argc`; the testcapi vectorcall override, Python call scope,
+/// recursion guard and wrapper ABI are preserved.
+#[inline]
+pub(crate) fn call_generated_plain_entry(
+    function: i64,
+    entry: usize,
+    argc: usize,
+    argv: *const i64,
+) -> i64 {
+    if argc > 0 && argv.is_null() {
+        return call_generated_plain(function, argc, argv);
+    }
+    invoke_generated_plain_entry(function, entry, argc, argv)
+}
+
+/// Same as [`call_generated_plain_entry`] without charging the recursion
+/// budget; the caller already holds a [`crate::fiber::enter_python_call`]
+/// guard (for example `methods::call`'s method entry).
+#[inline]
+pub(crate) fn call_generated_plain_entry_unguarded(
+    function: i64,
+    entry: usize,
+    argc: usize,
+    argv: *const i64,
+) -> i64 {
+    if argc > 0 && argv.is_null() {
+        return call_generated_plain(function, argc, argv);
+    }
+    invoke_generated_plain_entry_unguarded(function, entry, argc, argv)
+}
+
+/// Calls a generated wrapper function value with plain fixed positional
+/// arguments, falling back to [`call`] for any other shape.
+///
+/// The caller must guarantee that `argv` is rooted or is a stack buffer whose
+/// values the wrapper prologue roots before allocating; this helper performs
+/// no Hydro allocation before entering the wrapper.
+pub(crate) fn call_generated_plain(function: i64, argc: usize, argv: *const i64) -> i64 {
+    if argc > 0 && argv.is_null() {
+        return call(function, argc, argv);
+    }
+    let Some(func) = value::as_function(function) else {
+        return call(function, argc, argv);
+    };
+    let Some(entry) = generated_plain_entry(func, argc) else {
+        return call(function, argc, argv);
+    };
+    invoke_generated_plain_entry(function, entry, argc, argv)
+}
+
+/// Same as [`call_generated_plain`] without charging the recursion budget for
+/// the wrapper invocation.
+///
+/// The caller must already hold a [`crate::fiber::enter_python_call`] guard
+/// (for example `methods::call`'s method entry). Any call shape that cannot
+/// take the plain wrapper path falls back to [`call`], which supplies its own
+/// recursion guard.
+#[inline]
+pub(crate) fn call_generated_plain_unguarded(function: i64, argc: usize, argv: *const i64) -> i64 {
+    if argc > 0 && argv.is_null() {
+        return call(function, argc, argv);
+    }
+    let Some(func) = value::as_function(function) else {
+        return call(function, argc, argv);
+    };
+    let Some(entry) = generated_plain_entry(func, argc) else {
+        return call(function, argc, argv);
+    };
+    invoke_generated_plain_entry_unguarded(function, entry, argc, argv)
 }
 
 /// Dispatches a call on a function value (wrapper, native, builtin, bound
@@ -2835,7 +3043,7 @@ fn call_function_value(
     }
     match &func.body {
         FunctionBody::Wrapper { entry, captures } => {
-            let _call_scope = value::enter_call_scope(function);
+            let _call_scope = value::enter_call_scope_executable(function);
             // Every Python-body invocation charges the recursion budget. The
             // JIT method-call helper has its own guard, but plain calls
             // (`hydro_call`, descriptor getters, `builtins::call` from native
@@ -2846,29 +3054,18 @@ fn call_function_value(
                 return crate::fiber::recursion_error();
             };
             let arity = func.arity;
+            let flags = func.flags;
             // A dynamic signature stores the minimum positional arity and
             // lets the generated wrapper bind defaults, `*args` and
             // `**kwargs`; an ordinary wrapper takes exactly `arity`
             // arguments.
-            let varargs = func.flags & value::FUNCTION_FLAG_VARARGS != 0;
+            let varargs = flags & value::FUNCTION_FLAG_VARARGS != 0;
             // A required keyword-only parameter can never be supplied by a
             // positional call. Bind through the signature so the call raises
             // CPython's precise "missing N required keyword-only argument(s)"
             // instead of reaching the wrapper with a `None` slot.
-            let has_required_kwonly = func.full_entry != 0
-                && !func.signature.is_empty()
-                && func
-                    .signature
-                    .iter()
-                    .any(|param| param.kind == ParamKind::KwOnly && !param.name.starts_with('\0'))
-                && {
-                    let assigned = value::function_kwdefaults_slot(function);
-                    func.signature.iter().any(|param| {
-                        param.kind == ParamKind::KwOnly
-                            && !param.name.starts_with('\0')
-                            && value::default_for_param(assigned, param).is_none()
-                    })
-                };
+            let has_required_kwonly =
+                flags & value::FUNCTION_FLAG_REQUIRED_KWONLY != 0 && func.full_entry != 0;
             if has_required_kwonly {
                 return call_kw(function, argc, argv, 0, std::ptr::null());
             }
@@ -2878,7 +3075,7 @@ fn call_function_value(
                 // the attached signature carries the evaluated value. Route
                 // through the shared binder so that value is applied instead
                 // of the wrapper's compile-time `None` fallback.
-                if func.flags & value::FUNCTION_FLAG_DYNAMIC_DEFAULTS != 0
+                if flags & value::FUNCTION_FLAG_DYNAMIC_DEFAULTS != 0
                     && func.full_entry != 0
                     && !func.signature.is_empty()
                 {
@@ -2888,10 +3085,7 @@ fn call_function_value(
                 // literal defaults, so calls that omit keyword-only arguments
                 // must bind through the signature metadata too.
                 if func.full_entry != 0
-                    && !func.signature.is_empty()
-                    && func.signature.iter().any(|param| {
-                        param.kind == ParamKind::KwOnly && !param.name.starts_with('\0')
-                    })
+                    && flags & value::FUNCTION_FLAG_HAS_VISIBLE_KWONLY != 0
                     && value::function_kwdefaults_slot(function).is_some()
                 {
                     return call_kw(function, argc, argv, 0, std::ptr::null());
@@ -2913,60 +3107,57 @@ fn call_function_value(
                 // is the hot path for callbacks like `gather`'s
                 // `_done_callback(fut, cur_task=cur_task)`.
                 if func.full_entry != 0 && !func.signature.is_empty() {
-                    if func.flags & (value::FUNCTION_FLAG_ASYNC | value::FUNCTION_FLAG_GENERATOR)
-                        == 0
+                    if flags & (value::FUNCTION_FLAG_ASYNC | value::FUNCTION_FLAG_GENERATOR) == 0
                         && argc < arity
+                        && flags & value::FUNCTION_FLAG_SLOT_BINDABLE != 0
+                        && value::function_visible_parameter_count(func) >= argc
                     {
                         const FAST_SLOTS: usize = 16;
                         let capture = |param: &value::ParamMeta| {
                             param.kind == ParamKind::KwOnly
                                 && param.name.starts_with("\u{0}capture")
                         };
-                        if func.signature.len() <= FAST_SLOTS
-                            && func.signature.iter().all(|param| {
-                                matches!(param.kind, ParamKind::Positional | ParamKind::PosOnly)
-                                    || capture(param)
-                            })
-                            && func.signature.iter().filter(|p| !capture(p)).count() >= argc
-                        {
-                            let args: &[i64] = if argc == 0 {
-                                &[]
-                            } else {
-                                // SAFETY: argc > 0 was checked against a
-                                // non-null buffer at entry.
-                                unsafe { std::slice::from_raw_parts(argv, argc) }
-                            };
-                            let mut slots = [value::NONE; FAST_SLOTS];
-                            let mut next = 0usize;
-                            let mut complete = true;
-                            for (index, param) in func.signature.iter().enumerate() {
-                                if capture(param) {
-                                    match param.default {
-                                        Some(default) => slots[index] = default,
-                                        None => {
-                                            complete = false;
-                                            break;
-                                        }
+                        let args: &[i64] = if argc == 0 {
+                            &[]
+                        } else {
+                            // SAFETY: argc > 0 was checked against a non-null
+                            // buffer at entry.
+                            unsafe { std::slice::from_raw_parts(argv, argc) }
+                        };
+                        let mut slots = [value::NONE; FAST_SLOTS];
+                        let mut next = 0usize;
+                        let mut complete = true;
+                        for (index, param) in func.signature.iter().enumerate() {
+                            if capture(param) {
+                                match param.default {
+                                    Some(default) => slots[index] = default,
+                                    None => {
+                                        complete = false;
+                                        break;
                                     }
-                                } else if next < argc {
-                                    slots[index] = args[next];
-                                    next += 1;
-                                } else {
-                                    match param.default {
-                                        Some(default) => slots[index] = default,
-                                        None => {
-                                            complete = false;
-                                            break;
-                                        }
+                                }
+                            } else if next < argc {
+                                slots[index] = args[next];
+                                next += 1;
+                            } else {
+                                match param.default {
+                                    Some(default) => slots[index] = default,
+                                    None => {
+                                        complete = false;
+                                        break;
                                     }
                                 }
                             }
-                            if complete && next == argc {
-                                return call_full_entry(
+                        }
+                        if complete && next == argc {
+                            return if *entry == 0 {
+                                call_full_entry(func.full_entry, &slots[..func.signature.len()])
+                            } else {
+                                call_generated_full_entry(
                                     func.full_entry,
                                     &slots[..func.signature.len()],
-                                );
-                            }
+                                )
+                            };
                         }
                     }
                     return call_kw(function, argc, argv, 0, std::ptr::null());
@@ -2978,6 +3169,24 @@ fn call_function_value(
             }
             if *entry == 0 {
                 return exc::raise_with_message(RUNTIME_ERROR, "function has no code");
+            }
+            // Common path: a fixed-arity plain wrapper with no captures.
+            // Invoke it directly without materialising a count word or
+            // copying the caller's argument buffer.
+            if !varargs
+                && captures.is_empty()
+                && flags & (value::FUNCTION_FLAG_ASYNC | value::FUNCTION_FLAG_GENERATOR) == 0
+            {
+                // SAFETY: `entry` is a generated entry point with this exact
+                // signature (ARCHITECTURE §3/§5); the callee only reads the
+                // buffer up to the checked arity.
+                let entry: unsafe extern "C" fn(*const i64) -> i64 =
+                    unsafe { std::mem::transmute(*entry) };
+                let argv_ptr = if argc == 0 { std::ptr::null() } else { argv };
+                // SAFETY: the generated wrapper is called in-process with its
+                // emitted calling convention; the caller's arguments are
+                // already rooted or stack-owned.
+                return unsafe { entry(argv_ptr) };
             }
             // The wrapper's argument buffer for a dynamic signature starts
             // with the tagged total count (captures + user arguments), so the
@@ -3044,51 +3253,80 @@ fn call_function_value(
                     ),
                 };
             }
-            // The generated wrapper takes captures followed by user
-            // arguments. Avoid a copy for ordinary functions.
-            let mut buffer: Vec<i64> = Vec::new();
-            let argv = if !varargs && captures.is_empty() {
-                if argc == 0 {
-                    std::ptr::null()
-                } else {
-                    argv
-                }
-            } else {
-                let prefix = usize::from(varargs);
-                buffer.reserve(prefix + total);
-                if let Some(count) = count_value {
-                    buffer.push(count);
-                }
-                buffer.extend_from_slice(captures);
-                if argc > 0 {
-                    // SAFETY: caller passed a valid buffer of `argc` values; NULL checked above.
-                    let args = unsafe { std::slice::from_raw_parts(argv, argc) };
-                    buffer.extend_from_slice(args);
-                }
-                buffer.as_ptr()
-            };
             // SAFETY: `entry` is a generated entry point with this exact signature
             // (ARCHITECTURE §3/§5); the callee only reads the buffer up to the checked arity.
             let entry: unsafe extern "C" fn(*const i64) -> i64 =
                 unsafe { std::mem::transmute(*entry) };
-            // The copied buffer stays alive for the duration of the call; mark
-            // its own allocation as a precise root range instead of copying the
-            // values into the scoped-root vector.
-            let scope = if buffer.is_empty() {
-                None
-            } else {
-                Some(crate::gc::roots::scope_push(buffer.as_ptr(), buffer.len()))
-            };
+            // The generated wrapper takes captures followed by user
+            // arguments. Avoid a copy for ordinary functions and keep small
+            // closures/varargs buffers on the stack instead of allocating a
+            // `Vec` per call.
+            if !varargs && captures.is_empty() {
+                let argv_ptr = if argc == 0 { std::ptr::null() } else { argv };
+                // SAFETY: the generated wrapper is called in-process with its
+                // emitted calling convention; the caller's arguments are
+                // already rooted or stack-owned.
+                return unsafe { entry(argv_ptr) };
+            }
+            const STACK_ARGS: usize = 32;
+            let prefix = usize::from(varargs);
+            let total_len = prefix + total;
+            if total_len <= STACK_ARGS {
+                let mut stack_buffer = [value::NONE; STACK_ARGS];
+                let mut index = 0usize;
+                if let Some(count) = count_value {
+                    stack_buffer[index] = count;
+                    index += 1;
+                }
+                stack_buffer[index..index + captures.len()].copy_from_slice(captures);
+                index += captures.len();
+                if argc > 0 {
+                    // SAFETY: caller passed a valid buffer of `argc` values; NULL checked above.
+                    let args = unsafe { std::slice::from_raw_parts(argv, argc) };
+                    stack_buffer[index..index + argc].copy_from_slice(args);
+                }
+                let ptr = stack_buffer.as_ptr();
+                // A dynamic wrapper binds defaults/`*args`/`**kwargs` before
+                // rooting its parameters, so its stack buffer must stay
+                // visible to a collection during that binding. A plain
+                // fixed-arity closure wrapper roots its parameters before
+                // allocating.
+                let scope = if varargs {
+                    Some(crate::gc::roots::scope_push(ptr, total_len))
+                } else {
+                    None
+                };
+                // SAFETY: the generated wrapper is called in-process with its
+                // emitted calling convention; the buffer is rooted while the
+                // callee may allocate.
+                let result = unsafe { entry(ptr) };
+                if let Some(scope) = scope {
+                    crate::gc::roots::scope_pop(scope);
+                }
+                return result;
+            }
+            let mut heap_buffer: Vec<i64> = Vec::with_capacity(total_len);
+            if let Some(count) = count_value {
+                heap_buffer.push(count);
+            }
+            heap_buffer.extend_from_slice(captures);
+            if argc > 0 {
+                // SAFETY: caller passed a valid buffer of `argc` values; NULL checked above.
+                let args = unsafe { std::slice::from_raw_parts(argv, argc) };
+                heap_buffer.extend_from_slice(args);
+            }
+            let ptr = heap_buffer.as_ptr();
+            let scope = Some(crate::gc::roots::scope_push(ptr, heap_buffer.len()));
             // SAFETY: the generated wrapper is called in-process with its emitted
             // calling convention; the copied buffer is rooted while the callee may allocate.
-            let result = unsafe { entry(argv) };
+            let result = unsafe { entry(ptr) };
             if let Some(scope) = scope {
                 crate::gc::roots::scope_pop(scope);
             }
             result
         }
         FunctionBody::Host { token, captures } => {
-            let _call_scope = value::enter_call_scope(function);
+            let _call_scope = value::enter_call_scope_executable(function);
             // Interpreter functions run on the caller's native stack too, so
             // they charge the same recursion budget as generated wrappers.
             let Some(_recursion) = crate::fiber::enter_python_call() else {
@@ -3267,13 +3505,30 @@ fn call_function_value(
                     "partial call received arguments without an argument buffer",
                 );
             }
-            let mut call_args = Vec::with_capacity(bound.len() + argc);
-            call_args.extend_from_slice(bound);
-            if argc > 0 {
-                // SAFETY: NULL checked above; the ABI contract makes `argv..argv+argc` readable.
-                let supplied = unsafe { std::slice::from_raw_parts(argv, argc) };
-                call_args.extend_from_slice(supplied);
-            }
+            const STACK_ARGS: usize = 32;
+            let total = bound.len() + argc;
+            let mut stack_buffer = [value::NONE; STACK_ARGS];
+            let mut heap_buffer: Vec<i64> = Vec::new();
+            let call_args: &[i64] = if total <= STACK_ARGS {
+                stack_buffer[..bound.len()].copy_from_slice(bound);
+                if argc > 0 {
+                    // SAFETY: NULL checked above; the ABI contract makes `argv..argv+argc` readable.
+                    let supplied = unsafe { std::slice::from_raw_parts(argv, argc) };
+                    stack_buffer[bound.len()..total].copy_from_slice(supplied);
+                }
+                &stack_buffer[..total]
+            } else {
+                heap_buffer.reserve(total);
+                heap_buffer.extend_from_slice(bound);
+                if argc > 0 {
+                    // SAFETY: NULL checked above; the ABI contract makes `argv..argv+argc` readable.
+                    let supplied = unsafe { std::slice::from_raw_parts(argv, argc) };
+                    heap_buffer.extend_from_slice(supplied);
+                }
+                &heap_buffer
+            };
+            // The target's call path may allocate before rooting bound values;
+            // register the combined buffer as one precise root range.
             let scope = if call_args.is_empty() {
                 None
             } else {
@@ -3287,7 +3542,7 @@ fn call_function_value(
             } else {
                 // The bound keyword values move into the target's positional
                 // slots in parameter order.
-                call_with_keywords(*inner, &call_args, keywords)
+                call_with_keywords(*inner, call_args, keywords)
             };
             if let Some(scope) = scope {
                 crate::gc::roots::scope_pop(scope);
@@ -3310,7 +3565,7 @@ fn call_function_value(
             locals,
             ..
         } => {
-            let _call_scope = value::enter_call_scope(function);
+            let _call_scope = value::enter_call_scope_executable(function);
             exec_check_call(&func.name, check, *globals, *locals, argc, argv)
         }
     }
@@ -3496,6 +3751,28 @@ fn call_binder_name(function: i64) -> String {
     }
 }
 
+/// Materializes keyword name/value pairs for a Hydro call, keeping small
+/// keyword lists on the stack.
+fn with_keyword_pairs<R>(keywords: &[(String, i64)], dispatch: impl FnOnce(&[i64]) -> R) -> R {
+    const STACK_PAIRS: usize = 16;
+    let pair_count = keywords.len() * 2;
+    if pair_count <= STACK_PAIRS {
+        let mut stack = [NONE; STACK_PAIRS];
+        for (index, (name, value)) in keywords.iter().enumerate() {
+            stack[index * 2] = value::str_alloc(name.clone());
+            stack[index * 2 + 1] = *value;
+        }
+        dispatch(&stack[..pair_count])
+    } else {
+        let mut pairs: Vec<i64> = Vec::with_capacity(pair_count);
+        for (name, value) in keywords {
+            pairs.push(value::str_alloc(name.clone()));
+            pairs.push(*value);
+        }
+        dispatch(&pairs)
+    }
+}
+
 /// Calls `target` with `args` plus keyword pairs bound by parameter name.
 ///
 /// Used by `functools.partial`: a generated wrapper binds by the parameter
@@ -3511,54 +3788,45 @@ fn call_with_keywords(target: i64, args: &[i64], keywords: &[(String, i64)]) -> 
             receiver, method, ..
         } = &func.body
         {
-            let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
-            for (name, value) in keywords {
-                pairs.push(value::str_alloc(name.clone()));
-                pairs.push(*value);
-            }
-            return methods::call_kw(
-                *receiver,
-                method.as_ptr(),
-                method.len(),
-                args.len(),
-                args.as_ptr(),
-                keywords.len(),
-                pairs.as_ptr(),
-            );
+            return with_keyword_pairs(keywords, |pairs| {
+                methods::call_kw(
+                    *receiver,
+                    method.as_ptr(),
+                    method.len(),
+                    args.len(),
+                    args.as_ptr(),
+                    keywords.len(),
+                    pairs.as_ptr(),
+                )
+            });
         }
         if matches!(&func.body, FunctionBody::Builtin(_)) {
             // Builtin bodies have runtime keyword parameters (`print(file=...)`,
             // `__import__(fromlist=...)`, ...); the shared binder knows which
             // names they accept. Previously this path rejected every keyword,
             // so `print(..., sep=...)` failed inside `exec`/doctest code.
-            let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
-            for (name, value) in keywords {
-                pairs.push(value::str_alloc(name.clone()));
-                pairs.push(*value);
-            }
-            return call_kw(
-                target,
-                args.len(),
-                args.as_ptr(),
-                keywords.len(),
-                pairs.as_ptr(),
-            );
-        }
-        if let FunctionBody::Native { module, name } = &func.body {
-            if crate::modules::native_accepts_keywords(module, name) {
-                let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
-                for (keyword, value) in keywords {
-                    pairs.push(value::str_alloc(keyword.clone()));
-                    pairs.push(*value);
-                }
-                return crate::modules::call_native_kw(
-                    module,
-                    name,
+            return with_keyword_pairs(keywords, |pairs| {
+                call_kw(
+                    target,
                     args.len(),
                     args.as_ptr(),
                     keywords.len(),
                     pairs.as_ptr(),
-                );
+                )
+            });
+        }
+        if let FunctionBody::Native { module, name } = &func.body {
+            if crate::modules::native_accepts_keywords(module, name) {
+                return with_keyword_pairs(keywords, |pairs| {
+                    crate::modules::call_native_kw(
+                        module,
+                        name,
+                        args.len(),
+                        args.as_ptr(),
+                        keywords.len(),
+                        pairs.as_ptr(),
+                    )
+                });
             }
         }
         // A value with declared parameter metadata binds every keyword by
@@ -3571,18 +3839,15 @@ fn call_with_keywords(target: i64, args: &[i64], keywords: &[(String, i64)]) -> 
             && func.flags & value::FUNCTION_FLAG_VARARGS == 0
             && matches!(&func.body, FunctionBody::Wrapper { .. });
         if has_signature || has_params {
-            let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
-            for (name, value) in keywords {
-                pairs.push(value::str_alloc(name.clone()));
-                pairs.push(*value);
-            }
-            return call_kw(
-                target,
-                args.len(),
-                args.as_ptr(),
-                keywords.len(),
-                pairs.as_ptr(),
-            );
+            return with_keyword_pairs(keywords, |pairs| {
+                call_kw(
+                    target,
+                    args.len(),
+                    args.as_ptr(),
+                    keywords.len(),
+                    pairs.as_ptr(),
+                )
+            });
         }
     }
     if value::as_function(target).is_none() {
@@ -3837,17 +4102,15 @@ fn quoted_parameter_names(names: &[&str]) -> String {
 }
 
 /// CPython's `missing_arguments` message (`positional` or `keyword-only`),
-/// listing every missing name in signature order.
-fn missing_arguments_message(function: &str, kind: &str, names: &[&str]) -> Option<String> {
-    if names.is_empty() {
-        return None;
-    }
-    Some(format!(
+/// listing every missing name in signature order. The caller only invokes it
+/// for a non-empty `names` list, so successful binds never render a name.
+fn missing_arguments_message(function: &str, kind: &str, names: &[&str]) -> String {
+    format!(
         "{function}() missing {} required {kind} argument{}: {}",
         names.len(),
         if names.len() == 1 { "" } else { "s" },
         quoted_parameter_names(names)
-    ))
+    )
 }
 
 /// CPython's `too_many_positional` message.
@@ -3890,6 +4153,29 @@ pub(crate) fn too_many_positional_message(
     message
 }
 
+/// Decodes the raw keyword name/value buffer into owned keyword pairs,
+/// validating that every name is a `str`.
+fn keyword_pairs(kwargc: usize, kw_argv: *const i64) -> Result<Vec<(String, i64)>, i64> {
+    // SAFETY: the caller validated the buffer for nonzero `kwargc`; empty
+    // keyword lists do not dereference `kw_argv` (which may be NULL).
+    let pairs: &[i64] = if kwargc == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) }
+    };
+    let mut keywords = Vec::with_capacity(kwargc);
+    for pair in pairs.as_chunks::<2>().0 {
+        let Some(keyword) = value::as_str(pair[0]) else {
+            return Err(exc::raise_with_message(
+                TYPE_ERROR,
+                "keyword name must be str",
+            ));
+        };
+        keywords.push((keyword.to_string(), pair[1]));
+    }
+    Ok(keywords)
+}
+
 /// `fn(args..., name=value...)`: runtime keyword binding for a function value.
 ///
 /// Generated functions carry their full parameter metadata and a uniform
@@ -3914,8 +4200,11 @@ pub(crate) fn call_kw(
         // A generated function may still use its metadata for omitted
         // defaults; only native/builtin values fall back to the positional
         // call here.
-        let signature = value::function_signature(function);
-        let entry = value::function_full_entry(function);
+        let Some(func) = value::as_function(function) else {
+            return call(function, argc, argv);
+        };
+        let signature = &func.signature;
+        let entry = func.full_entry;
         if signature.is_empty() || entry == 0 {
             return call(function, argc, argv);
         }
@@ -3928,17 +4217,65 @@ pub(crate) fn call_kw(
         let is_capture = |param: &value::ParamMeta| {
             param.kind == ParamKind::KwOnly && param.name.starts_with("\u{0}capture")
         };
-        if signature.len() <= FAST_SLOTS
-            && signature.iter().all(|param| {
-                matches!(param.kind, ParamKind::Positional | ParamKind::PosOnly)
-                    || is_capture(param)
-            })
-            && signature.iter().filter(|param| !is_capture(param)).count() >= argc
+        if func.flags & value::FUNCTION_FLAG_SLOT_BINDABLE != 0
+            && value::function_visible_parameter_count(func) >= argc
+            && matches!(&func.body, FunctionBody::Wrapper { .. })
+            && func.flags & (value::FUNCTION_FLAG_ASYNC | value::FUNCTION_FLAG_GENERATOR) == 0
         {
-            if let Some(func) = value::as_function(function) {
-                if matches!(&func.body, FunctionBody::Wrapper { .. })
-                    && func.flags & (value::FUNCTION_FLAG_ASYNC | value::FUNCTION_FLAG_GENERATOR)
-                        == 0
+            // SAFETY: caller contract; `argc` values are readable (checked
+            // non-null above when `argc > 0`).
+            let args: &[i64] = if argc == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(argv, argc) }
+            };
+            let mut slots = [NONE; FAST_SLOTS];
+            let mut next = 0usize;
+            let mut complete = true;
+            for (index, param) in signature.iter().enumerate() {
+                if is_capture(param) {
+                    // Hidden parameters always keep their literal default
+                    // (`default_for_param` ignores `__kwdefaults__` for them).
+                    match param.default {
+                        Some(captured) => slots[index] = captured,
+                        None => {
+                            complete = false;
+                            break;
+                        }
+                    }
+                } else if next < args.len() {
+                    slots[index] = args[next];
+                    next += 1;
+                } else {
+                    // Omitted trailing positional parameter: bind its literal
+                    // default directly, or fall through to the shared binder
+                    // for the precise missing-argument error.
+                    match param.default {
+                        Some(default) => slots[index] = default,
+                        None => {
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+                // Native functions with a full signature and trampoline
+                // (`asyncio.sleep(delay, result=None)`, native methods with
+                // optional trailing parameters) bind omitted trailing
+                // positional defaults directly from the signature slots. A
+                // missing required parameter or any non-positional kind falls
+                // through to the generic binder so its error wording and
+                // keyword-only/`**kwargs` semantics stay exact.
+                if matches!(&func.body, FunctionBody::Native { .. })
+                    && signature.iter().all(|param| {
+                        !param.name.starts_with('\0')
+                            && matches!(param.kind, ParamKind::Positional | ParamKind::PosOnly)
+                    })
+                    && argc <= signature.len()
+                    && signature
+                        .iter()
+                        .filter(|param| param.default.is_none())
+                        .count()
+                        <= argc
                 {
                     // SAFETY: caller contract; `argc` values are readable (checked
                     // non-null above when `argc > 0`).
@@ -3948,27 +4285,11 @@ pub(crate) fn call_kw(
                         unsafe { std::slice::from_raw_parts(argv, argc) }
                     };
                     let mut slots = [NONE; FAST_SLOTS];
-                    let mut next = 0usize;
                     let mut complete = true;
                     for (index, param) in signature.iter().enumerate() {
-                        if is_capture(param) {
-                            // Hidden parameters always keep their literal default
-                            // (`default_for_param` ignores `__kwdefaults__` for them).
-                            match param.default {
-                                Some(captured) => slots[index] = captured,
-                                None => {
-                                    complete = false;
-                                    break;
-                                }
-                            }
-                        } else if next < args.len() {
-                            slots[index] = args[next];
-                            next += 1;
+                        if index < argc {
+                            slots[index] = args[index];
                         } else {
-                            // Omitted trailing positional parameter: bind its
-                            // literal default directly, or fall through to the
-                            // shared binder for the precise missing-argument
-                            // error.
                             match param.default {
                                 Some(default) => slots[index] = default,
                                 None => {
@@ -3982,6 +4303,17 @@ pub(crate) fn call_kw(
                         return call_full_entry(entry, &slots[..signature.len()]);
                     }
                 }
+            }
+            if complete {
+                let wrapper_entry = match &func.body {
+                    FunctionBody::Wrapper { entry: wrapper, .. } => *wrapper,
+                    _ => 0,
+                };
+                return if wrapper_entry == 0 {
+                    call_full_entry(entry, &slots[..signature.len()])
+                } else {
+                    call_generated_full_entry(entry, &slots[..signature.len()])
+                };
             }
         }
     }
@@ -4008,23 +4340,31 @@ pub(crate) fn call_kw(
     }
     if value::as_class(function).is_some() {
         let class = function;
-        if let Some(base) = value::extension_class_base(class) {
-            return modules::extension::ext_object_call_kw(base, argc, argv, kwargc, kw_argv);
-        }
         // SAFETY: checked above; caller contract.
         let args: &[i64] = if argc == 0 {
             &[]
         } else {
             unsafe { std::slice::from_raw_parts(argv, argc) }
         };
-        let pairs = unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) };
-        let mut keywords = Vec::with_capacity(kwargc);
-        for pair in pairs.as_chunks::<2>().0 {
-            let Some(keyword) = value::as_str(pair[0]) else {
-                return exc::raise_with_message(TYPE_ERROR, "keyword name must be str");
+        // Cached native exception classes construct straight from their
+        // arguments; skip the metaclass and registry checks below.
+        if let Some(tag) = exc::exception_tag_of_class(class) {
+            if kwargc == 0 {
+                return instantiate_exception_kw(tag, args, &[]);
+            }
+            let keywords = match keyword_pairs(kwargc, kw_argv) {
+                Ok(keywords) => keywords,
+                Err(error) => return error,
             };
-            keywords.push((keyword.to_string(), pair[1]));
+            return instantiate_exception_kw(tag, args, &keywords);
         }
+        if let Some(base) = value::extension_class_base(class) {
+            return modules::extension::ext_object_call_kw(base, argc, argv, kwargc, kw_argv);
+        }
+        let keywords = match keyword_pairs(kwargc, kw_argv) {
+            Ok(keywords) => keywords,
+            Err(error) => return error,
+        };
         // `complex` is the canonical cached native scalar class B. Keyword
         // construction must build the `KIND_COMPLEX` payload instead of a
         // blank `KIND_INSTANCE` with no scalar payload (whose repr recurses).
@@ -4094,9 +4434,6 @@ pub(crate) fn call_kw(
         // path, so it leaves the fast path below in place.
         if let Some(result) = methods::metaclass_call(class, args, &keywords) {
             return result;
-        }
-        if let Some(tag) = exc::exception_tag_of_class(class) {
-            return instantiate_exception_kw(tag, args, &keywords);
         }
         // A user class derived from a native exception class packages its
         // keywords through the same subclass-aware exception payload as the
@@ -5448,8 +5785,11 @@ pub(crate) fn call_kw(
     };
     // Keyword names borrow the tagged string payloads (immortal heap
     // objects); clone only when an error message or **kwargs dict needs an
-    // owned name.
-    let mut keywords: Vec<(&'static str, i64)> = Vec::with_capacity(kwargc);
+    // owned name. Small keyword lists stay on the stack.
+    const STACK_KEYWORDS: usize = 8;
+    let mut stack_keywords = [("", NONE); STACK_KEYWORDS];
+    let mut heap_keywords: Vec<(&'static str, i64)> = Vec::new();
+    let mut keyword_count = 0usize;
     for pair in pairs.as_chunks::<2>().0 {
         let Some(keyword) = value::as_str(pair[0]) else {
             return exc::raise_with_message(
@@ -5460,8 +5800,21 @@ pub(crate) fn call_kw(
                 ),
             );
         };
-        keywords.push((keyword, pair[1]));
+        if keyword_count < STACK_KEYWORDS {
+            stack_keywords[keyword_count] = (keyword, pair[1]);
+        } else {
+            if heap_keywords.is_empty() {
+                heap_keywords.extend_from_slice(&stack_keywords);
+            }
+            heap_keywords.push((keyword, pair[1]));
+        }
+        keyword_count += 1;
     }
+    let keywords: &[(&'static str, i64)] = if keyword_count <= STACK_KEYWORDS {
+        &stack_keywords[..keyword_count]
+    } else {
+        &heap_keywords
+    };
 
     const STACK_SLOTS: usize = 16;
     let mut stack_slots = [None; STACK_SLOTS];
@@ -5493,11 +5846,11 @@ pub(crate) fn call_kw(
     }
     // CPython processes keyword arguments before the positional arity and
     // missing-argument checks (`initialize_locals` in Python/ceval.c).
-    let has_kwargs = signature.iter().any(|param| param.kind == ParamKind::KwArg);
+    let has_kwargs = func.flags & value::FUNCTION_FLAG_HAS_KWARG != 0;
     let mut extra_keywords: Vec<(&'static str, i64)> = Vec::new();
     let mut positional_only_keywords: Vec<&'static str> = Vec::new();
     let mut unexpected: Option<&'static str> = None;
-    for &(keyword, argument) in &keywords {
+    for &(keyword, argument) in keywords {
         let mut matched = false;
         for (index, param) in signature.iter().enumerate() {
             if param.name != keyword {
@@ -5576,9 +5929,7 @@ pub(crate) fn call_kw(
         .iter()
         .filter(|param| param.kind.is_positional())
         .count();
-    let has_varargs = signature
-        .iter()
-        .any(|param| param.kind == ParamKind::VarArg);
+    let has_varargs = func.flags & value::FUNCTION_FLAG_HAS_VARARG != 0;
     if !has_varargs && args.len() > positional_count {
         let kwonly_given = signature
             .iter()
@@ -5626,9 +5977,11 @@ pub(crate) fn call_kw(
         .filter(|(index, _)| slots[*index].is_none())
         .map(|(_, param)| param.name.as_str())
         .collect();
-    if let Some(message) = missing_arguments_message(&display(), "positional", &missing_positional)
-    {
-        return exc::raise_with_message(TYPE_ERROR, &message);
+    if !missing_positional.is_empty() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &missing_arguments_message(&display(), "positional", &missing_positional),
+        );
     }
     let missing_keyword_only: Vec<&str> = signature
         .iter()
@@ -5640,10 +5993,11 @@ pub(crate) fn call_kw(
         .filter(|(index, _)| slots[*index].is_none())
         .map(|(_, param)| param.name.as_str())
         .collect();
-    if let Some(message) =
-        missing_arguments_message(&display(), "keyword-only", &missing_keyword_only)
-    {
-        return exc::raise_with_message(TYPE_ERROR, &message);
+    if !missing_keyword_only.is_empty() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &missing_arguments_message(&display(), "keyword-only", &missing_keyword_only),
+        );
     }
 
     // Every value bound into `slots` (and the native keyword keyword/value
@@ -5781,16 +6135,53 @@ pub(crate) fn call_kw(
             // bound positional vector goes through its regular wrapper.
             return call(function, full.len(), full.as_ptr());
         }
-        call_full_entry(entry, full)
+        // Generated wrappers root their argument slots before any allocation;
+        // native entries and runtime-compiled trampolines may allocate before
+        // rooting, so they keep the caller-owned scope range (when the scoped
+        // roots above were inactive).
+        if matches!(&func.body, FunctionBody::Wrapper { entry: wrapper, .. } if *wrapper != 0) {
+            call_generated_full_entry(entry, full)
+        } else {
+            call_full_entry(entry, full)
+        }
     })();
     crate::heap::release_roots(bind_mark);
     bound
 }
 
-/// Calls a generated full-argv trampoline while keeping every argument value
-/// visible to the collector. The caller's slice already holds the arguments;
-/// registering it as a precise root range avoids copying them onto a stack
-/// array on every call.
+/// Invokes a generated full-argv trampoline whose callee (or caller) already
+/// roots every argument value before any Hydro allocation.
+///
+/// Generated full wrappers (`define_full_wrapper` in hydro-codegen) register
+/// their precise shadow frame first, then immediately load and store every
+/// `argv` slot into it before calling the concrete body; no Hydro allocation
+/// occurs between entry and those roots. Dropping the per-call `scope_push`
+/// here removes two thread-local root-vector operations from every bound call.
+/// The caller must guarantee the arguments are either rooted by the callee's
+/// frame prologue or already rooted by the caller's precise frame/scoped roots.
+#[inline]
+pub(crate) fn call_generated_full_entry(entry: usize, args: &[i64]) -> i64 {
+    // Full-entry trampolines are generated Python bodies reached through the
+    // bound-method binder; charge the recursion budget here too, otherwise a
+    // constructor/method chain (`def __init__(self): self.c = C()`) overflows
+    // the native stack instead of raising RecursionError.
+    let Some(_recursion) = crate::fiber::enter_python_call() else {
+        return crate::fiber::recursion_error();
+    };
+    // SAFETY: `entry` is the generated trampoline for this exact argument count.
+    let trampoline: extern "C" fn(*const i64) -> i64 =
+        unsafe { std::mem::transmute::<usize, extern "C" fn(*const i64) -> i64>(entry) };
+    if args.is_empty() {
+        let empty = [NONE];
+        return trampoline(empty.as_ptr());
+    }
+    trampoline(args.as_ptr())
+}
+
+/// Calls an arbitrary full-argv trampoline while keeping every argument value
+/// visible to the collector. Some full entries are native Rust functions or
+/// runtime-compiled trampolines that allocate before rooting their argument
+/// slots, so the caller-owned range must stay registered for the call.
 pub(crate) fn call_full_entry(entry: usize, args: &[i64]) -> i64 {
     // Full-entry trampolines are generated Python bodies reached through the
     // bound-method binder; charge the recursion budget here too, otherwise a
@@ -7008,7 +7399,75 @@ pub(crate) fn container_instance_new(class: i64, argc: usize, argv: *const i64) 
     Some(container_new_value(base, class, iterable))
 }
 
-/// Allocates the instance `type.__call__` creates before `__init__` runs.
+/// Cached answer for whether a class is a plain user class whose instance
+/// allocation needs no native container/scalar payload.
+#[derive(Clone, Copy)]
+struct PlainAllocClassSlot {
+    epoch: u64,
+    class: i64,
+    plain: bool,
+}
+
+const EMPTY_PLAIN_ALLOC_CLASS: PlainAllocClassSlot = PlainAllocClassSlot {
+    epoch: 0,
+    class: 0,
+    plain: false,
+};
+
+const PLAIN_ALLOC_CLASS_SLOTS: usize = 64;
+
+thread_local! {
+    static PLAIN_ALLOC_CLASSES: [Cell<PlainAllocClassSlot>; PLAIN_ALLOC_CLASS_SLOTS] =
+        const { [const { Cell::new(EMPTY_PLAIN_ALLOC_CLASS) }; PLAIN_ALLOC_CLASS_SLOTS] };
+}
+
+#[inline]
+fn plain_alloc_class_index(class: i64) -> usize {
+    let mut hash = (class as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    hash ^= hash >> 32;
+    (hash as usize) & (PLAIN_ALLOC_CLASS_SLOTS - 1)
+}
+
+/// Looks up a cached plain-allocation answer for `class` under `epoch`.
+///
+/// Entries are only stored after [`value::as_class`] validated the class
+/// under the same epoch, so a hit is also evidence that `class` is a class
+/// value at the current epoch.
+#[inline]
+fn cached_plain_alloc_class(class: i64, epoch: u64) -> Option<bool> {
+    let index = plain_alloc_class_index(class);
+    let cached = PLAIN_ALLOC_CLASSES.with(|cache| cache[index].get());
+    (cached.epoch == epoch && cached.class == class).then_some(cached.plain)
+}
+
+/// Records the plain-allocation answer for `class` under `epoch`, provided
+/// the class epoch did not change while it was computed and no exception is
+/// pending.
+fn remember_plain_alloc_class(class: i64, epoch: u64, plain: bool) {
+    if value::class_epoch() == epoch && !exc::pending() {
+        let index = plain_alloc_class_index(class);
+        PLAIN_ALLOC_CLASSES.with(|cache| {
+            cache[index].set(PlainAllocClassSlot {
+                epoch,
+                class,
+                plain,
+            });
+        });
+    }
+}
+
+/// Computes whether `class` allocates a plain instance (see
+/// [`methods::plain_class`]) and memoises the answer for `epoch` on a stable
+/// class epoch.
+fn plain_alloc_class_for_epoch(class: i64, epoch: u64) -> bool {
+    let plain = methods::plain_class(class);
+    remember_plain_alloc_class(class, epoch, plain);
+    plain
+}
+
+/// Allocates the payload of a class that is known not to be a plain class.
 ///
 /// A subclass of a native container/scalar gets the payload its builtin base
 /// allocates from the constructor operands; any other class gets a plain
@@ -7031,6 +7490,7 @@ fn instance_alloc_payload(class: i64, argc: usize, argv: *const i64) -> i64 {
 /// after `self` (positional, `*args`, keyword-only, `**kwargs`). The operand
 /// tuple of a `*args` parameter is expanded, so the builtin base's allocator
 /// sees the same positional arguments CPython's `__new__` receives.
+#[inline]
 pub(crate) fn instance_alloc_from_slots(
     class: i64,
     argc: usize,
@@ -7038,38 +7498,75 @@ pub(crate) fn instance_alloc_from_slots(
     fixed_count: usize,
     vararg_index: i64,
 ) -> i64 {
-    if value::as_class(class).is_none() {
+    let epoch = value::class_epoch();
+    let cached_plain = cached_plain_alloc_class(class, epoch);
+    // A cache hit was filled for a class validated under this same epoch, so
+    // only a miss needs the tag/kind walk. Non-class arguments always miss.
+    if cached_plain.is_none() && value::as_class(class).is_none() {
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!("class expected, got '{}'", value::type_name(class)),
         );
     }
+    if argc > 0 && (argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>()) {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "class constructor received arguments without an argument buffer",
+        );
+    }
+    let plain = match cached_plain {
+        Some(plain) => plain,
+        None => plain_alloc_class_for_epoch(class, epoch),
+    };
+    if plain {
+        // Plain instances ignore constructor operands, so this path needs
+        // neither the argument slice nor the expanded `*args` tuple.
+        return value::instance_new(class);
+    }
     let slots: &[i64] = if argc == 0 {
         &[]
     } else {
-        if argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>() {
-            return exc::raise_with_message(
-                TYPE_ERROR,
-                "class constructor received arguments without an argument buffer",
-            );
-        }
-        // SAFETY: ABI contract: `argv` points at `argc` readable values.
+        // SAFETY: ABI contract: `argv` points at `argc` readable values,
+        // checked non-null and in range above.
         unsafe { std::slice::from_raw_parts(argv, argc) }
     };
     let fixed = fixed_count.min(slots.len());
-    let mut effective: Vec<i64> = slots[..fixed].to_vec();
-    if vararg_index >= 0 {
-        if let Some(items) = slots.get(vararg_index as usize).copied() {
-            if let Some(items) = value::as_tuple(items) {
-                effective.extend_from_slice(items);
-            } else if let Some(items) = value::as_list(items) {
-                effective.extend_from_slice(items);
-            }
-        }
+    if vararg_index < 0 {
+        // The effective operands are the leading `fixed` slots; the caller's
+        // buffer stays live across the call, so no copy or extra root is
+        // needed.
+        return instance_alloc_payload(class, fixed, slots.as_ptr());
     }
-    let roots = crate::heap::root_values(&effective);
-    let result = instance_alloc_payload(class, effective.len(), effective.as_ptr());
-    crate::heap::release_roots(roots);
+    let extra: &[i64] = slots
+        .get(vararg_index as usize)
+        .copied()
+        .and_then(|items| value::as_tuple(items).or_else(|| value::as_list(items)))
+        .unwrap_or(&[]);
+    let total = fixed + extra.len();
+    const STACK_ARGS: usize = 32;
+    let mut stack_buffer = [NONE; STACK_ARGS];
+    let mut heap_buffer: Vec<i64> = Vec::new();
+    let effective: &[i64] = if total <= STACK_ARGS {
+        stack_buffer[..fixed].copy_from_slice(&slots[..fixed]);
+        stack_buffer[fixed..total].copy_from_slice(extra);
+        &stack_buffer[..total]
+    } else {
+        heap_buffer.extend_from_slice(&slots[..fixed]);
+        heap_buffer.extend_from_slice(extra);
+        &heap_buffer
+    };
+    let scope = if total == 0 {
+        None
+    } else {
+        Some(crate::gc::roots::scope_push(
+            effective.as_ptr(),
+            effective.len(),
+        ))
+    };
+    let result = instance_alloc_payload(class, total, effective.as_ptr());
+    if let Some(scope) = scope {
+        crate::gc::roots::scope_pop(scope);
+    }
     result
 }
 
@@ -7088,19 +7585,37 @@ struct InitPlan {
     epoch: u64,
     /// Whether `class` constructs through the plain tail.
     plain: bool,
+    /// Whether the class has no user initializer (plain `object.__init__`).
+    no_init: bool,
     kind: MethodKind,
     init: i64,
     /// Class owning `__init__` (the `super()` start position), or `NONE`.
     owner: i64,
+    /// Generated full-entry trampoline for an exact plain positional
+    /// `__init__` call (receiver plus positional arguments), or `0`.
+    fast_entry: usize,
+    /// Total bound slot count accepted by `fast_entry`.
+    fast_arity: usize,
+    /// Class-owned inline attribute shape (`&ClassState::shape`), bound when
+    /// the plan is computed so allocation skips the class lookup.
+    shape: *mut value::AttrShape,
 }
+
+/// Largest plain constructor signature that takes the direct full-entry path;
+/// covers `[receiver, args...]` on the stack without allocating.
+const INIT_FAST_SLOTS: usize = 16;
 
 const NO_PLAN: InitPlan = InitPlan {
     class: 0,
     epoch: 0,
     plain: false,
+    no_init: false,
     kind: MethodKind::Normal,
     init: NONE,
     owner: NONE,
+    fast_entry: 0,
+    fast_arity: 0,
+    shape: std::ptr::null_mut(),
 };
 
 const INIT_PLAN_SLOTS: usize = 128;
@@ -7157,15 +7672,87 @@ fn is_special_native_class_name(name: &str) -> bool {
     )
 }
 
+/// Computed plain-construction plan before it is keyed by class/epoch.
+#[derive(Clone, Copy)]
+struct ComputedInitPlan {
+    no_init: bool,
+    kind: MethodKind,
+    init: i64,
+    owner: i64,
+    fast_entry: usize,
+    fast_arity: usize,
+    shape: *mut value::AttrShape,
+}
+
+/// Whether a class's `__init__` can be invoked directly through its generated
+/// full-entry trampoline for an exact positional call. Generated plain
+/// positional wrappers place the receiver first in the attached signature and
+/// forward every slot unchanged; the generated full wrapper roots all of its
+/// `argv` slots into a precise frame before any allocation.
+fn fast_init_shape(init: i64) -> (usize, usize) {
+    let Some(func) = value::as_function(init) else {
+        return (0, 0);
+    };
+    let FunctionBody::Wrapper { entry, captures } = &func.body else {
+        return (0, 0);
+    };
+    if *entry == 0 || !captures.is_empty() || func.full_entry == 0 {
+        return (0, 0);
+    }
+    if func.flags
+        & (value::FUNCTION_FLAG_ASYNC
+            | value::FUNCTION_FLAG_GENERATOR
+            | value::FUNCTION_FLAG_HAS_CAPTURES)
+        != 0
+    {
+        return (0, 0);
+    }
+    let signature = &func.signature;
+    if signature.is_empty() || signature.len() > INIT_FAST_SLOTS {
+        return (0, 0);
+    }
+    if !signature
+        .iter()
+        .all(|param| param.kind.is_positional() && !param.name.starts_with('\0'))
+    {
+        return (0, 0);
+    }
+    (*entry, signature.len())
+}
+
+/// Cheap stale-plan check for [`InitPlan::fast_entry`]: the initializer's
+/// attached code must still be the same plain positional wrapper (a
+/// `function.__code__` reassignment changes `full_entry`/flags without bumping
+/// the class epoch, so compare the cached entry and call-shape flags).
+#[inline]
+fn fast_init_shape_valid(plan: &InitPlan) -> bool {
+    value::as_function(plan.init).is_some_and(|func| {
+        let FunctionBody::Wrapper { entry, captures } = &func.body else {
+            return false;
+        };
+        *entry == plan.fast_entry
+            && captures.is_empty()
+            && func.arity == plan.fast_arity
+            && func.signature.len() == plan.fast_arity
+    })
+}
+
 /// Decides whether `class` takes the plain construction tail of
 /// [`instantiate`]; every predicate mirrors a check the generic path makes
 /// before that tail, so a class that qualifies behaves identically.
-fn compute_init_plan(class: i64) -> Option<(MethodKind, i64, i64)> {
+fn compute_init_plan(class: i64) -> Option<ComputedInitPlan> {
     let state = value::as_class(class)?;
+    let shape = &state.shape as *const value::AttrShape as *mut value::AttrShape;
     if value::is_object_class(class) || value::is_cached_type_class(class) {
         return None;
     }
     if value::class_metaclass(class) != NONE {
+        return None;
+    }
+    if value::extension_class_base(class).is_some()
+        || crate::modules::typing::is_generic_alias_class(class)
+        || crate::modules::typing::is_namedtuple_class(class)
+    {
         return None;
     }
     // Every ancestor must be `object` or another user class (no native base,
@@ -7179,7 +7766,9 @@ fn compute_init_plan(class: i64) -> Option<(MethodKind, i64, i64)> {
         }
     }
     let name = value::class_display_name(class)?;
-    if is_special_native_class_name(name) {
+    if is_special_native_class_name(name)
+        || matches!(name, "dict_keys" | "dict_items" | "dict_values")
+    {
         return None;
     }
     for &ancestor in state.mro.iter() {
@@ -7200,24 +7789,102 @@ fn compute_init_plan(class: i64) -> Option<(MethodKind, i64, i64)> {
     {
         return None;
     }
-    // A plain `Method` `__init__` with a compiled body: descriptors, native
-    // initializers and `object.__init__` keep the generic path.
-    let value::ClassEntry::Method(kind, init) = value::class_lookup(class, "__init__")? else {
-        return None;
+    // A plain `Method` `__init__` with a compiled body: descriptors and native
+    // initializers keep the generic path. An inherited `object.__init__` (or
+    // no initializer at all) allocates directly for the zero-argument call;
+    // extra arguments still fall through to the generic path for the exact
+    // "Class() takes no arguments" diagnostic.
+    let (kind, init) = match value::class_lookup(class, "__init__") {
+        Some(value::ClassEntry::Method(kind, init)) => (kind, init),
+        None => {
+            return Some(ComputedInitPlan {
+                no_init: true,
+                kind: MethodKind::Normal,
+                init: NONE,
+                owner: NONE,
+                fast_entry: 0,
+                fast_arity: 0,
+                shape,
+            });
+        }
+        Some(_) => return None,
     };
+    if kind == MethodKind::Normal && value::is_object_init(init) {
+        return Some(ComputedInitPlan {
+            no_init: true,
+            kind,
+            init,
+            owner: value::class_lookup_owner(class, "__init__").unwrap_or(NONE),
+            fast_entry: 0,
+            fast_arity: 0,
+            shape,
+        });
+    }
     if kind != MethodKind::Normal
-        || value::is_object_init(init)
         || value::function_signature(init).is_empty()
         || value::function_full_entry(init) == 0
     {
         return None;
     }
     let owner = value::class_lookup_owner(class, "__init__").unwrap_or(NONE);
-    Some((kind, init, owner))
+    let (fast_entry, fast_arity) = fast_init_shape(init);
+    Some(ComputedInitPlan {
+        no_init: false,
+        kind,
+        init,
+        owner,
+        fast_entry,
+        fast_arity,
+        shape,
+    })
+}
+
+/// Fast allocation and initializer invocation for an [`InitPlan`] whose call
+/// shape matches the cached plain wrapper. Returns `None` for shapes that must
+/// take the generic constructor/binding path so exact diagnostics are kept.
+#[inline]
+fn fast_plain_instantiation(
+    class: i64,
+    plan: &InitPlan,
+    argc: usize,
+    argv: *const i64,
+) -> Option<i64> {
+    if argc > 0 && (argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>()) {
+        return None;
+    }
+    if plan.no_init {
+        return (argc == 0).then(|| value::instance_new_with_shape(class, plan.shape));
+    }
+    if plan.fast_entry == 0
+        || argc.checked_add(1) != Some(plan.fast_arity)
+        || !fast_init_shape_valid(plan)
+    {
+        return None;
+    }
+    let args: &[i64] = if argc == 0 {
+        &[]
+    } else {
+        // SAFETY: above checked a non-null buffer of `argc` readable values.
+        unsafe { std::slice::from_raw_parts(argv, argc) }
+    };
+    let instance = value::instance_new_with_shape(class, plan.shape);
+    let _defining_guard = if plan.owner == NONE {
+        None
+    } else {
+        Some(methods::DefiningClassGuard::enter(plan.owner))
+    };
+    let mut buffer = [NONE; INIT_FAST_SLOTS];
+    buffer[0] = instance;
+    if argc > 0 {
+        buffer[1..=argc].copy_from_slice(args);
+    }
+    let _ = call_generated_full_entry(plan.fast_entry, &buffer[..plan.fast_arity]);
+    Some(if exc::pending() { NONE } else { instance })
 }
 
 /// The cached [`InitPlan`] for `class` when it constructs through the plain
 /// tail, computing and caching it on first use per class epoch.
+#[inline]
 fn init_plan(class: i64) -> Option<InitPlan> {
     let epoch = value::class_epoch();
     let index = (class as usize >> 4) & (INIT_PLAN_SLOTS - 1);
@@ -7225,18 +7892,27 @@ fn init_plan(class: i64) -> Option<InitPlan> {
     if cached.class == class && cached.epoch == epoch {
         return cached.plain.then_some(cached);
     }
+    init_plan_miss(class, epoch, index)
+}
+
+#[cold]
+fn init_plan_miss(class: i64, epoch: u64, index: usize) -> Option<InitPlan> {
     let plan = compute_init_plan(class);
     // Class setup inside the lookups may have bumped the epoch: only cache an
     // answer computed under the epoch that is still current.
     if value::class_epoch() == epoch && !exc::pending() {
         let entry = match plan {
-            Some((kind, init, owner)) => InitPlan {
+            Some(data) => InitPlan {
                 class,
                 epoch,
                 plain: true,
-                kind,
-                init,
-                owner,
+                no_init: data.no_init,
+                kind: data.kind,
+                init: data.init,
+                owner: data.owner,
+                fast_entry: data.fast_entry,
+                fast_arity: data.fast_arity,
+                shape: data.shape,
             },
             None => InitPlan {
                 class,
@@ -7248,25 +7924,44 @@ fn init_plan(class: i64) -> Option<InitPlan> {
         INIT_PLANS.with(|plans| plans[index].set(entry));
         return entry.plain.then_some(entry);
     }
-    plan.map(|(kind, init, owner)| InitPlan {
+    plan.map(|data| InitPlan {
         class,
         epoch,
         plain: true,
-        kind,
-        init,
-        owner,
+        no_init: data.no_init,
+        kind: data.kind,
+        init: data.init,
+        owner: data.owner,
+        fast_entry: data.fast_entry,
+        fast_arity: data.fast_arity,
+        shape: data.shape,
     })
 }
 
-fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
+/// Validates the argument buffer of a class call, reporting the pending
+/// `TypeError` result when the ABI contract is broken.
+fn validate_class_call_args(argc: usize, argv: *const i64) -> Option<i64> {
     if argc > 0 && argv.is_null() {
-        return exc::raise_with_message(
+        return Some(exc::raise_with_message(
             TYPE_ERROR,
             &format!("class instantiation received {argc} argument(s) without an argument buffer"),
-        );
+        ));
     }
     if argc > isize::MAX as usize / std::mem::size_of::<i64>() {
-        return exc::raise_with_message(TYPE_ERROR, "class instantiation has too many arguments");
+        return Some(exc::raise_with_message(
+            TYPE_ERROR,
+            "class instantiation has too many arguments",
+        ));
+    }
+    None
+}
+
+fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
+    if let Some(error) = validate_class_call_args(argc, argv) {
+        return error;
+    }
+    if let Some(tag) = exc::exception_tag_of_class(class) {
+        return instantiate_exception(tag, argc, argv);
     }
     let args: &[i64] = if argc == 0 {
         &[]
@@ -7274,26 +7969,33 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
         // SAFETY: checked above for NULL; caller contract.
         unsafe { std::slice::from_raw_parts(argv, argc) }
     };
-    // Ordinary user class with a compiled `__init__`: skip the special-case
-    // ladder below (see `InitPlan`).
+    // Ordinary user class with a compiled `__init__` (or no initializer):
+    // skip the special-case ladder below (see `InitPlan`).
     if methods::type_call_class() != class {
         if let Some(plan) = init_plan(class) {
-            let instance = value::instance_new(class);
-            let _defining_guard = if plan.owner == NONE {
-                None
-            } else {
-                Some(methods::DefiningClassGuard::enter(plan.owner))
-            };
-            let _ = methods::call_user_method(
-                instance,
-                class,
-                plan.kind,
-                plan.init,
-                "__init__",
-                args,
-                &[],
-            );
-            return if exc::pending() { NONE } else { instance };
+            if let Some(result) = fast_plain_instantiation(class, &plan, argc, argv) {
+                return result;
+            }
+            if !plan.no_init {
+                let instance = value::instance_new_with_shape(class, plan.shape);
+                let _defining_guard = if plan.owner == NONE {
+                    None
+                } else {
+                    Some(methods::DefiningClassGuard::enter(plan.owner))
+                };
+                let _ = methods::call_user_method(
+                    instance,
+                    class,
+                    plan.kind,
+                    plan.init,
+                    "__init__",
+                    args,
+                    &[],
+                );
+                return if exc::pending() { NONE } else { instance };
+            }
+            // A no-init class with arguments falls through to the generic
+            // path for CPython's exact "takes no arguments" diagnostic.
         }
     }
     // A TypedDict is a runtime dict factory (`ConfigDict(title=None, ...)`
@@ -7524,9 +8226,6 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
                 native_name.unwrap_or("Pattern")
             ),
         );
-    }
-    if let Some(tag) = exc::exception_tag_of_class(class) {
-        return instantiate_exception(tag, argc, argv);
     }
     // A user class derived from a native exception class instantiates as a
     // real exception payload that still remembers its Python class, so
@@ -9167,12 +9866,31 @@ fn dir_value(object: i64) -> i64 {
     let mut names: Vec<String> = Vec::new();
     if let Some(state) = value::as_instance(object) {
         names.push("__class__".to_string());
-        names.push("__dict__".to_string());
-        {
-            let attrs = state.lock_attrs();
-            names.extend(attrs.iter().map(|(name, _)| name.clone()));
+        if value::class_has_instance_dict(state.class) {
+            names.push("__dict__".to_string());
         }
+        names.extend(
+            state
+                .attrs
+                .snapshot()
+                .into_iter()
+                .filter(|(name, _)| !name.starts_with('\0'))
+                .map(|(name, _)| name),
+        );
         collect_class_names_dir(state.class, &mut names);
+        for ancestor in value::class_mro(state.class) {
+            if let Some(class_state) = value::as_class(ancestor) {
+                names.extend(
+                    class_state
+                        .slots
+                        .iter()
+                        .filter(|slot| {
+                            slot.as_str() != "__dict__" && slot.as_str() != "__weakref__"
+                        })
+                        .cloned(),
+                );
+            }
+        }
     } else if value::as_class(object).is_some() {
         if let Some(surface) = native_class_dir(object) {
             // A builtin type publishes CPython's type dictionary; its runtime

@@ -18,13 +18,15 @@
 //! same list/dict requires a user lock.
 
 use std::alloc::Layout;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ops::{Deref, DerefMut};
+use std::hash::Hasher as _;
+use std::ops::{Deref, DerefMut, Index, IndexMut};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use num_bigint::{BigInt, Sign};
@@ -229,6 +231,31 @@ pub(crate) const FUNCTION_FLAG_DYNAMIC_DEFAULTS: u32 = 8;
 /// wrapper has an empty signature vector that is still authoritative, so
 /// callers such as `inspect.signature` must not treat it as "no metadata".
 pub(crate) const FUNCTION_FLAG_HAS_SIGNATURE: u32 = 16;
+/// Function flag: the signature has at least one user-visible keyword-only
+/// parameter (hidden closure-capture slots do not count).
+pub(crate) const FUNCTION_FLAG_HAS_VISIBLE_KWONLY: u32 = 32;
+/// Function flag: at least one user-visible keyword-only parameter has no
+/// effective default under the current `__kwdefaults__` state.
+pub(crate) const FUNCTION_FLAG_REQUIRED_KWONLY: u32 = 64;
+/// Function flag: the signature consists entirely of positional parameters
+/// (an authoritative empty signature also qualifies). Captures and keyword-only
+/// slots disqualify it.
+pub(crate) const FUNCTION_FLAG_PLAIN_POSITIONAL: u32 = 128;
+/// Function flag: the signature fits the stack slot binder (at most 16
+/// parameters, all positional/positional-only or hidden capture slots).
+pub(crate) const FUNCTION_FLAG_SLOT_BINDABLE: u32 = 256;
+/// Function flag: the body carries captured values.
+pub(crate) const FUNCTION_FLAG_HAS_CAPTURES: u32 = 512;
+/// Function flag: the signature has a `*args` parameter.
+pub(crate) const FUNCTION_FLAG_HAS_VARARG: u32 = 1024;
+/// Function flag: the signature has a `**kwargs` parameter.
+pub(crate) const FUNCTION_FLAG_HAS_KWARG: u32 = 2048;
+/// Bit offset of the visible parameter count packed into `FunctionObj::flags`.
+/// Only meaningful together with [`FUNCTION_FLAG_SLOT_BINDABLE`] (counts fit
+/// in 8 bits) or as an upper bound for longer signatures.
+pub(crate) const FUNCTION_FLAG_VISIBLE_COUNT_SHIFT: u32 = 16;
+/// Mask of the packed visible parameter count in `FunctionObj::flags`.
+pub(crate) const FUNCTION_FLAG_VISIBLE_COUNT_MASK: u32 = 0xff << FUNCTION_FLAG_VISIBLE_COUNT_SHIFT;
 
 /// Largest integer representable in a tagged immediate (`2^60 - 1`).
 pub(crate) const MAX_INT: i64 = i64::MAX >> 3;
@@ -462,6 +489,9 @@ pub(crate) struct ParamMeta {
 /// the same lock the assignment path uses (the [`Attributes`] pattern).
 pub(crate) struct FunctionMetadata {
     state: Mutex<FunctionMetadataState>,
+    /// Mirrors `state.kwdefaults.is_some()` so callers can detect the common
+    /// "never assigned" case without locking the metadata mutex.
+    kwdefaults_present: AtomicBool,
 }
 
 /// Memoised answer for the class whose namespace owns a function under a given
@@ -551,7 +581,30 @@ impl FunctionMetadata {
                 type_params: None,
                 defining_class: None,
             }),
+            kwdefaults_present: AtomicBool::new(false),
         }
+    }
+
+    /// Stores the assigned `__kwdefaults__` slot (or clears it), keeping the
+    /// lock-free presence flag in sync. The caller holds the graph lock when
+    /// the signature is updated alongside the slot.
+    fn set_kwdefaults(&self, value: Option<i64>) {
+        let mut state = self.lock();
+        state.kwdefaults = value;
+        self.kwdefaults_present
+            .store(value.is_some(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// The assigned `__kwdefaults__` slot without locking when it was never
+    /// written (the common call-path case).
+    fn kwdefaults_fast(&self) -> Option<i64> {
+        if !self
+            .kwdefaults_present
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        self.lock().kwdefaults
     }
 
     /// Locks the metadata, ignoring poisoning: a panic in user code must not
@@ -662,27 +715,22 @@ fn qualify_scope(scope: &str) -> String {
     segments.join(".<locals>.")
 }
 
-thread_local! {
-    /// Python function values whose bodies are currently executing on this
-    /// thread. Nested `def`/`class` statements read the innermost entry to
-    /// qualify themselves against the function's *effective* qualname (which
-    /// applies the compiler's `global`-declared nested definition rule).
-    static CALL_SCOPES: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
-}
-
 /// RAII scope for one executing Python function body.
+///
+/// The executing function value is both the innermost lexical scope (read by
+/// nested `def`/`class` qualification) and a scoped GC root while its body
+/// runs. Both live in the heap's thread-local scoped-root state, so entering
+/// and leaving a call costs one TLS borrow instead of two separate
+/// thread-locals.
 pub(crate) struct CallScopeGuard {
-    mark: Option<usize>,
+    mark: usize,
+    previous: i64,
 }
 
 impl Drop for CallScopeGuard {
+    #[inline]
     fn drop(&mut self) {
-        CALL_SCOPES.with(|scopes| {
-            scopes.borrow_mut().pop();
-        });
-        if let Some(mark) = self.mark {
-            crate::heap::release_roots(mark);
-        }
+        crate::heap::release_call_scope(self.mark, self.previous);
     }
 }
 
@@ -699,14 +747,22 @@ pub(crate) fn enter_call_scope(function: i64) -> Option<CallScopeGuard> {
     if !executable {
         return None;
     }
-    let mark = crate::heap::root_values(std::slice::from_ref(&function));
-    CALL_SCOPES.with(|scopes| scopes.borrow_mut().push(function));
-    Some(CallScopeGuard { mark: Some(mark) })
+    Some(enter_call_scope_executable(function))
+}
+
+/// Pushes the call scope for a function value whose body is already known to
+/// be Python-level (wrapper, interpreter function or exec subset). Avoids the
+/// receiver/body re-check of [`enter_call_scope`] on hot call paths.
+#[inline]
+pub(crate) fn enter_call_scope_executable(function: i64) -> CallScopeGuard {
+    let (mark, previous) = crate::heap::push_call_scope(function);
+    CallScopeGuard { mark, previous }
 }
 
 /// The innermost executing Python function value on this thread.
+#[inline]
 fn current_call_scope() -> Option<i64> {
-    CALL_SCOPES.with(|scopes| scopes.borrow().last().copied())
+    crate::heap::current_call_scope()
 }
 
 /// The effective qualname of the Python function whose body is executing,
@@ -720,10 +776,11 @@ fn current_call_scope() -> Option<i64> {
 fn executing_definition_scope() -> Option<String> {
     // The live frame activation is the innermost truth: a direct IR
     // `Callee::Function` call runs a function body without installing a
-    // `CallScopeGuard`, so CALL_SCOPES may still name an outer function while
-    // the frame stack already holds the function whose nested `def`/`class`
-    // is being created. Prefer it, and only fall back to the value-based call
-    // scope when the frame has no usable (non-module, non-exec) name.
+    // `CallScopeGuard`, so the value-based call scope may still name an outer
+    // function while the frame stack already holds the function whose nested
+    // `def`/`class` is being created. Prefer it, and only fall back to the
+    // value-based call scope when the frame has no usable (non-module,
+    // non-exec) name.
     if let Some(frame_name) = crate::exc::current_definition_scope() {
         if let Some(current) = current_call_scope() {
             if as_function(current).is_some() {
@@ -796,9 +853,33 @@ fn function_is_module_global(function: i64, name: &str) -> bool {
         .any(|module| crate::core::globals::lookup(module, name) == Some(function))
 }
 
+/// Sets the Python-visible definition name of a runtime-created native
+/// function without changing its internal `FunctionBody::Native` dispatch
+/// spelling.
+pub(crate) fn function_set_metadata_name(function: i64, name: &str) {
+    if let Some(func) = as_function(function) {
+        func.metadata.lock().name = Some(name.to_string());
+    }
+}
+
 /// Installs a class-qualified `__qualname__` on a method function unless the
-/// program already assigned one.
+/// program already assigned one, and propagates it through any stored
+/// `__wrapped__` chain.
+///
+/// `functools.wraps` copies the bare method name a class body captured before
+/// the class existed onto both the wrapper and its original function. CPython
+/// gives the original the class-qualified name at definition time; matching
+/// that means a slot is replaced only when it is unset or still equals the
+/// bare method name, never when the program assigned a distinct name.
 pub(crate) fn function_set_class_qualname(function: i64, qualname: String) {
+    function_set_class_qualname_inner(function, qualname, 0);
+}
+
+/// Depth bound on the `__wrapped__` walk: `functools.wraps` chains are short,
+/// and a program can create a cycle with `wrapper.__wrapped__ = wrapper`.
+const MAX_WRAPPED_QUALNAME_DEPTH: u32 = 32;
+
+fn function_set_class_qualname_inner(function: i64, qualname: String, depth: u32) {
     let Some(func) = as_function(function) else {
         return;
     };
@@ -811,10 +892,28 @@ pub(crate) fn function_set_class_qualname(function: i64, qualname: String) {
     ) {
         return;
     }
-    let mut state = func.metadata.lock();
-    if state.qualname.is_none() {
-        state.qualname = Some(qualname);
-        state.qualname_value = None;
+    let bare = qualname.rsplit('.').next().unwrap_or("").to_string();
+    {
+        let mut state = func.metadata.lock();
+        let replace = state
+            .qualname
+            .as_deref()
+            .is_none_or(|existing| existing == bare);
+        if replace {
+            state.qualname = Some(qualname.clone());
+            state.qualname_value = None;
+        }
+    }
+    if depth >= MAX_WRAPPED_QUALNAME_DEPTH {
+        return;
+    }
+    // The metadata lock is released before reading the attribute dictionary,
+    // which locks the same metadata state again.
+    match function_attribute(function, "__wrapped__") {
+        Some(wrapped) if as_function(wrapped).is_some() => {
+            function_set_class_qualname_inner(wrapped, qualname, depth + 1);
+        }
+        _ => {}
     }
 }
 
@@ -842,6 +941,80 @@ pub(crate) struct FunctionObj {
     /// `functools.partial` uses them to bind keyword arguments by name; derived
     /// callables (native functions, getters, partials) have none.
     pub(crate) params: Vec<String>,
+}
+
+/// Recomputes the derived call-shape flags and packed visible parameter count
+/// of `func` from its attached signature and current `__kwdefaults__` state.
+/// `assigned_kwdefaults` must be the function's current slot value (`None`
+/// when unassigned).
+pub(crate) fn refresh_call_shape_flags(func: &mut FunctionObj, assigned_kwdefaults: Option<i64>) {
+    const DERIVED: u32 = FUNCTION_FLAG_HAS_VISIBLE_KWONLY
+        | FUNCTION_FLAG_REQUIRED_KWONLY
+        | FUNCTION_FLAG_PLAIN_POSITIONAL
+        | FUNCTION_FLAG_SLOT_BINDABLE
+        | FUNCTION_FLAG_HAS_VARARG
+        | FUNCTION_FLAG_HAS_KWARG
+        | FUNCTION_FLAG_VISIBLE_COUNT_MASK;
+    let mut flags = func.flags & !DERIVED;
+    if func.flags & FUNCTION_FLAG_HAS_SIGNATURE != 0 || !func.signature.is_empty() {
+        let signature = &func.signature;
+        let mut visible_kwonly = false;
+        let mut required_kwonly = false;
+        let mut plain = true;
+        let mut slot_bindable = !signature.is_empty() && signature.len() <= 16;
+        let mut visible_count = 0usize;
+        for param in signature {
+            let hidden_capture = param.kind == ParamKind::KwOnly && param.name.starts_with('\0');
+            match param.kind {
+                ParamKind::Positional | ParamKind::PosOnly => {
+                    visible_count += 1;
+                }
+                ParamKind::KwOnly if hidden_capture => {
+                    plain = false;
+                }
+                ParamKind::KwOnly => {
+                    plain = false;
+                    slot_bindable = false;
+                    visible_count += 1;
+                    visible_kwonly = true;
+                    if default_for_param(assigned_kwdefaults, param).is_none() {
+                        required_kwonly = true;
+                    }
+                }
+                ParamKind::VarArg => {
+                    plain = false;
+                    slot_bindable = false;
+                    flags |= FUNCTION_FLAG_HAS_VARARG;
+                }
+                ParamKind::KwArg => {
+                    plain = false;
+                    slot_bindable = false;
+                    flags |= FUNCTION_FLAG_HAS_KWARG;
+                }
+            }
+        }
+        if plain {
+            flags |= FUNCTION_FLAG_PLAIN_POSITIONAL;
+        }
+        if slot_bindable {
+            flags |= FUNCTION_FLAG_SLOT_BINDABLE;
+        }
+        if visible_kwonly {
+            flags |= FUNCTION_FLAG_HAS_VISIBLE_KWONLY;
+        }
+        if required_kwonly {
+            flags |= FUNCTION_FLAG_REQUIRED_KWONLY;
+        }
+        flags |= ((visible_count.min(0xff) as u32) << FUNCTION_FLAG_VISIBLE_COUNT_SHIFT)
+            & FUNCTION_FLAG_VISIBLE_COUNT_MASK;
+    }
+    func.flags = flags;
+}
+
+/// Number of non-hidden parameters recorded in `FunctionObj::flags` (exact for
+/// stack-bindable signatures, saturated at 255 otherwise).
+pub(crate) fn function_visible_parameter_count(func: &FunctionObj) -> usize {
+    ((func.flags & FUNCTION_FLAG_VISIBLE_COUNT_MASK) >> FUNCTION_FLAG_VISIBLE_COUNT_SHIFT) as usize
 }
 
 /// Ownership state of a runtime lock, guarded by one mutex.
@@ -2398,18 +2571,18 @@ impl FileEncoding {
     }
 
     /// BOM bytes this codec writes for a concrete resolved encoding.
-    fn bom_bytes(self, resolved: FileEncoding) -> Vec<u8> {
+    fn bom_bytes(self, resolved: FileEncoding) -> &'static [u8] {
         match self {
             FileEncoding::Utf16 => match resolved {
-                FileEncoding::Utf16Be => vec![0xFE, 0xFF],
-                _ => vec![0xFF, 0xFE],
+                FileEncoding::Utf16Be => &[0xFE, 0xFF],
+                _ => &[0xFF, 0xFE],
             },
             FileEncoding::Utf32 => match resolved {
-                FileEncoding::Utf32Be => vec![0x00, 0x00, 0xFE, 0xFF],
-                _ => vec![0xFF, 0xFE, 0x00, 0x00],
+                FileEncoding::Utf32Be => &[0x00, 0x00, 0xFE, 0xFF],
+                _ => &[0xFF, 0xFE, 0x00, 0x00],
             },
-            FileEncoding::Utf8Sig => vec![0xEF, 0xBB, 0xBF],
-            _ => Vec::new(),
+            FileEncoding::Utf8Sig => &[0xEF, 0xBB, 0xBF],
+            _ => &[],
         }
     }
 
@@ -2669,6 +2842,18 @@ fn push_code(out: &mut String, code: u32) {
     str_push_code(out, code);
 }
 
+fn push_ascii_encoded(out: &mut Vec<u8>, resolved: FileEncoding, text: &str) {
+    for b in text.bytes() {
+        match resolved {
+            FileEncoding::Utf16Le => out.extend_from_slice(&u16::from(b).to_le_bytes()),
+            FileEncoding::Utf16Be => out.extend_from_slice(&u16::from(b).to_be_bytes()),
+            FileEncoding::Utf32Le => out.extend_from_slice(&u32::from(b).to_le_bytes()),
+            FileEncoding::Utf32Be => out.extend_from_slice(&u32::from(b).to_be_bytes()),
+            _ => out.push(b),
+        }
+    }
+}
+
 /// Encodes `text` with the requested error handler.
 pub(crate) fn encode_file_text_errored(
     text: &str,
@@ -2676,39 +2861,41 @@ pub(crate) fn encode_file_text_errored(
     errors: &str,
 ) -> Result<Vec<u8>, FileError> {
     let resolved = encoding.native();
-    let codes: Vec<u32> = str_codes(text).collect();
     let mut out = Vec::with_capacity(text.len());
-    let mut position = 0usize;
-    let encode_ascii_text = |s: &str, resolved: FileEncoding| -> Vec<u8> {
-        let mut bytes = Vec::new();
-        for b in s.bytes() {
-            match resolved {
-                FileEncoding::Utf16Le => bytes.extend_from_slice(&u16::from(b).to_le_bytes()),
-                FileEncoding::Utf16Be => bytes.extend_from_slice(&u16::from(b).to_be_bytes()),
-                FileEncoding::Utf32Le => bytes.extend_from_slice(&u32::from(b).to_le_bytes()),
-                FileEncoding::Utf32Be => bytes.extend_from_slice(&u32::from(b).to_be_bytes()),
-                _ => bytes.push(b),
-            }
-        }
-        bytes
-    };
-    while position < codes.len() {
-        let code = codes[position];
-        let direct: Option<Vec<u8>> = match resolved {
+    for (position, code) in str_codes(text).enumerate() {
+        match resolved {
             FileEncoding::Utf8 | FileEncoding::Utf8Sig => {
-                if is_surrogate_code(code) {
+                if let Some(character) = if is_surrogate_code(code) {
                     None
                 } else {
-                    Some(char::from_u32(code).unwrap().to_string().into_bytes())
+                    char::from_u32(code)
+                } {
+                    let mut buffer = [0u8; 4];
+                    out.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+                    continue;
                 }
             }
-            FileEncoding::Ascii => (code <= 0x7f).then_some(vec![code as u8]),
-            FileEncoding::Latin1 => (code <= 0xff).then_some(vec![code as u8]),
-            FileEncoding::Iso8859_15 => iso8859_15_byte(code).map(|b| vec![b]),
+            FileEncoding::Ascii => {
+                if code <= 0x7f {
+                    out.push(code as u8);
+                    continue;
+                }
+            }
+            FileEncoding::Latin1 => {
+                if code <= 0xff {
+                    out.push(code as u8);
+                    continue;
+                }
+            }
+            FileEncoding::Iso8859_15 => {
+                if let Some(byte) = iso8859_15_byte(code) {
+                    out.push(byte);
+                    continue;
+                }
+            }
             FileEncoding::Utf16Le | FileEncoding::Utf16Be => {
                 if code <= 0x10FFFF && !is_surrogate_code(code) {
                     let little = resolved == FileEncoding::Utf16Le;
-                    let mut bytes = Vec::new();
                     if code < 0x10000 {
                         let unit = code as u16;
                         let pair = if little {
@@ -2716,7 +2903,7 @@ pub(crate) fn encode_file_text_errored(
                         } else {
                             unit.to_be_bytes()
                         };
-                        bytes.extend_from_slice(&pair);
+                        out.extend_from_slice(&pair);
                     } else {
                         let value = code - 0x10000;
                         let high = 0xD800 + (value >> 10) as u16;
@@ -2727,12 +2914,10 @@ pub(crate) fn encode_file_text_errored(
                             } else {
                                 unit.to_be_bytes()
                             };
-                            bytes.extend_from_slice(&pair);
+                            out.extend_from_slice(&pair);
                         }
                     }
-                    Some(bytes)
-                } else {
-                    None
+                    continue;
                 }
             }
             FileEncoding::Utf32Le | FileEncoding::Utf32Be => {
@@ -2742,17 +2927,11 @@ pub(crate) fn encode_file_text_errored(
                     } else {
                         code.to_be_bytes()
                     };
-                    Some(bytes.to_vec())
-                } else {
-                    None
+                    out.extend_from_slice(&bytes);
+                    continue;
                 }
             }
             FileEncoding::Utf16 | FileEncoding::Utf32 => unreachable!(),
-        };
-        if let Some(bytes) = direct {
-            out.extend_from_slice(&bytes);
-            position += 1;
-            continue;
         }
         let action = error_action(errors)?;
         match action {
@@ -2762,19 +2941,19 @@ pub(crate) fn encode_file_text_errored(
                 )))
             }
             ErrorAction::Ignore => {}
-            ErrorAction::Replace => out.extend_from_slice(&encode_ascii_text("?", resolved)),
+            ErrorAction::Replace => push_ascii_encoded(&mut out, resolved, "?"),
             ErrorAction::BackslashReplace => {
-                out.extend_from_slice(&encode_ascii_text(&encode_escaped_code(code), resolved))
+                push_ascii_encoded(&mut out, resolved, &encode_escaped_code(code))
             }
             ErrorAction::NameReplace => {
                 let escape = match crate::modules::unicodedata::char_name(code) {
                     Some(name) => format!("\\N{{{name}}}"),
                     None => encode_escaped_code(code),
                 };
-                out.extend_from_slice(&encode_ascii_text(&escape, resolved));
+                push_ascii_encoded(&mut out, resolved, &escape);
             }
             ErrorAction::XmlCharrefReplace => {
-                out.extend_from_slice(&encode_ascii_text(&format!("&#{code};"), resolved))
+                push_ascii_encoded(&mut out, resolved, &format!("&#{code};"))
             }
             ErrorAction::SurrogateEscape => {
                 if matches!(
@@ -2794,7 +2973,6 @@ pub(crate) fn encode_file_text_errored(
                 }
             }
         }
-        position += 1;
     }
     Ok(out)
 }
@@ -3182,13 +3360,50 @@ impl std::os::unix::io::AsRawFd for InterruptibleReader {
 /// the `std::fs::File` is closed when the object is dropped, and `close()`
 /// drops it explicitly (idempotent).
 enum FileBody {
-    Read(Vec<char>),
+    Read(ReadText),
     ReadBytes(Vec<u8>),
     ReadLazy(LazyReadText),
     Write(std::fs::File),
     ReadWrite(std::fs::File),
     Pipe(std::io::BufReader<InterruptibleReader>),
     Raw(InterruptibleReader),
+}
+
+/// A fully decoded text snapshot. `text` holds the newline-translated content
+/// once; `char_len` and `ascii` avoid rescanning it for every cursor update.
+struct ReadText {
+    text: String,
+    char_len: usize,
+    ascii: bool,
+}
+
+impl ReadText {
+    fn new_mapped(text: String, ascii_hint: Option<bool>) -> ReadText {
+        let ascii = ascii_hint.unwrap_or_else(|| text.is_ascii());
+        let char_len = if ascii {
+            text.len()
+        } else {
+            text.chars().count()
+        };
+        ReadText {
+            text,
+            char_len,
+            ascii,
+        }
+    }
+
+    fn byte_at_char(&self, character: usize) -> usize {
+        if self.ascii {
+            character.min(self.text.len())
+        } else if character >= self.char_len {
+            self.text.len()
+        } else {
+            self.text
+                .char_indices()
+                .nth(character)
+                .map_or(self.text.len(), |(byte, _)| byte)
+        }
+    }
 }
 
 struct LazyReadText {
@@ -3224,6 +3439,21 @@ struct FileInner {
     bom_skip: usize,
     append: bool,
     append_end: usize,
+    /// Byte offset in a [`ReadText`] snapshot corresponding to `cursor`.
+    text_byte: usize,
+    /// Decoded read-ahead for seekable text `ReadWrite` streams.
+    decoded: String,
+    decoded_pos: usize,
+    decoded_eof: bool,
+    decoded_ascii: bool,
+    /// Packed `(byte_end << 3) | mask_bits` newline-mask events for `decoded`.
+    decoded_events: Vec<u64>,
+    decoded_event_idx: usize,
+    /// Whether text read-ahead has moved the descriptor past `cursor`.
+    text_read_dirty: bool,
+    /// Cached write-buffer threshold for the plain ASCII text fast path, or 0
+    /// when the stream does not satisfy its invariants.
+    write_fast_cap: usize,
 }
 
 impl FileInner {
@@ -3251,8 +3481,48 @@ impl FileInner {
             bom_skip: 0,
             append: false,
             append_end: cursor,
+            text_byte: 0,
+            decoded: String::new(),
+            decoded_pos: 0,
+            decoded_eof: false,
+            decoded_ascii: true,
+            decoded_events: Vec::new(),
+            decoded_event_idx: 0,
+            text_read_dirty: false,
+            write_fast_cap: 0,
         }
     }
+}
+
+/// Threshold for the single-lock plain ASCII text write path, or 0 when the
+/// stream needs the full newline/encoding/read-state machinery.
+fn write_fast_cap(
+    binary: bool,
+    writable: bool,
+    encoding: FileEncoding,
+    newline: NewlineMode,
+    inner: &FileInner,
+) -> usize {
+    if binary
+        || !writable
+        || !inner.seekable
+        || inner.append
+        || !matches!(
+            newline,
+            NewlineMode::Universal | NewlineMode::Untranslated | NewlineMode::Lf
+        )
+        || encoding.writes_bom()
+        || !matches!(inner.resolved, FileEncoding::Utf8 | FileEncoding::Ascii)
+        || !matches!(inner.body.as_ref(), Some(FileBody::Write(_)))
+        || inner.text_read_dirty
+        || !inner.read_buf.is_empty()
+        || !inner.decoded.is_empty()
+        || inner.decoded_eof
+        || inner.buffer_mode == BufferMode::LineBuffered
+    {
+        return 0;
+    }
+    buffer_capacity(inner.buffer_mode).unwrap_or(0)
 }
 
 /// How `file.name` should present a file's origin: bytes paths stay bytes,
@@ -3275,6 +3545,8 @@ pub(crate) struct FileState {
     errors: String,
     class: AtomicU8,
     newline_mask: AtomicU8,
+    encoding_display: Mutex<Option<String>>,
+    plus: bool,
 }
 
 /// Universal-newline translation (`newline=None`) plus the kinds seen.
@@ -3301,35 +3573,56 @@ fn translate_universal_newlines(text: &str) -> (String, u8) {
     (out, mask)
 }
 
+fn untranslated_newline_mask(text: &str) -> u8 {
+    let mut mask = 0u8;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+                mask |= 4;
+            } else {
+                mask |= 2;
+            }
+        } else if ch == '\n' {
+            mask |= 1;
+        }
+    }
+    mask
+}
+
 fn translate_read_newlines(text: &str, mode: NewlineMode) -> (String, u8) {
     match mode {
         NewlineMode::Universal => translate_universal_newlines(text),
-        NewlineMode::Untranslated => {
-            let mut mask = 0u8;
-            let mut chars = text.chars().peekable();
-            while let Some(ch) = chars.next() {
-                if ch == '\r' {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                        mask |= 4;
-                    } else {
-                        mask |= 2;
-                    }
-                } else if ch == '\n' {
-                    mask |= 1;
-                }
-            }
-            (text.to_string(), mask)
-        }
+        NewlineMode::Untranslated => (text.to_string(), untranslated_newline_mask(text)),
         _ => (text.to_string(), 0),
     }
 }
 
-fn translate_write_newlines(text: &str, mode: NewlineMode) -> String {
+/// Owned newline translation that preserves the mask when no CRLF folding
+/// rewrite is needed.
+fn translate_read_newlines_owned(text: String, mode: NewlineMode) -> (String, u8) {
     match mode {
-        NewlineMode::Cr => text.replace('\n', "\r"),
-        NewlineMode::CrLf => text.replace('\n', "\r\n"),
-        _ => text.to_string(),
+        NewlineMode::Universal => {
+            if !text.contains('\r') {
+                let mask = if text.contains('\n') { 1 } else { 0 };
+                return (text, mask);
+            }
+            translate_universal_newlines(&text)
+        }
+        NewlineMode::Untranslated => {
+            let mask = untranslated_newline_mask(&text);
+            (text, mask)
+        }
+        _ => (text, 0),
+    }
+}
+
+fn translate_write_newlines<'a>(text: &'a str, mode: NewlineMode) -> Cow<'a, str> {
+    match mode {
+        NewlineMode::Cr if text.contains('\n') => Cow::Owned(text.replace('\n', "\r")),
+        NewlineMode::CrLf if text.contains('\n') => Cow::Owned(text.replace('\n', "\r\n")),
+        _ => Cow::Borrowed(text),
     }
 }
 
@@ -3395,14 +3688,21 @@ fn decode_text_pipeline(
     max_chars: Option<usize>,
     eof: bool,
     base: usize,
+    mut event_log: Option<&mut Vec<u64>>,
 ) -> Result<DOut, FileError> {
+    macro_rules! record_event {
+        ($pos:expr, $bits:expr) => {
+            if let Some(log) = event_log.as_mut() {
+                (**log).push((($pos as u64) << 3) | ($bits as u64));
+            }
+        };
+    }
     let mut out = String::new();
     let mut out_count = 0usize;
     let mut committed = 0usize;
     let mut pos = 0usize;
     let mut mask = 0u8;
     let mut peeked: Option<DecodeToken> = None;
-    let mut prev_cr_untranslated = false;
     let mut crlf_prev_cr = false;
     loop {
         if max_chars.is_some_and(|m| out_count >= m) {
@@ -3445,7 +3745,6 @@ fn decode_text_pipeline(
                 out_count += replacement.chars().count();
                 committed = end;
                 pos = end;
-                prev_cr_untranslated = false;
                 crlf_prev_cr = false;
                 continue;
             }
@@ -3472,6 +3771,7 @@ fn decode_text_pipeline(
                                     push_code(&mut out, 0x0A);
                                     out_count += 1;
                                     mask |= 4;
+                                    record_event!(out.len(), 4);
                                     committed = *e2;
                                     pos = *e2;
                                     if line {
@@ -3482,13 +3782,14 @@ fn decode_text_pipeline(
                                             status: DStatus::Done,
                                         });
                                     }
-                                    prev_cr_untranslated = false;
+                                    crlf_prev_cr = false;
                                     continue;
                                 }
                                 _ => {
                                     push_code(&mut out, 0x0A);
                                     out_count += 1;
                                     mask |= 2;
+                                    record_event!(out.len(), 2);
                                     committed = end;
                                     pos = end;
                                     if matches!(
@@ -3505,7 +3806,7 @@ fn decode_text_pipeline(
                                             status: DStatus::Done,
                                         });
                                     }
-                                    prev_cr_untranslated = false;
+                                    crlf_prev_cr = false;
                                     continue;
                                 }
                             }
@@ -3514,6 +3815,7 @@ fn decode_text_pipeline(
                             if code == 0x0A {
                                 push_code(&mut out, 0x0A);
                                 mask |= 1;
+                                record_event!(out.len(), 1);
                                 committed = end;
                                 return Ok(DOut {
                                     text: out,
@@ -3540,6 +3842,7 @@ fn decode_text_pipeline(
                         out_count += 1;
                         if code == 0x0A {
                             mask |= 1;
+                            record_event!(out.len(), 1);
                         }
                         committed = end;
                         pos = end;
@@ -3554,37 +3857,42 @@ fn decode_text_pipeline(
                     }
                     NewlineMode::Untranslated => {
                         if code == 0x0D {
-                            if line {
-                                if max_chars.is_some_and(|m| out_count + 1 >= m) {
-                                    push_code(&mut out, 0x0D);
-                                    mask |= 2;
-                                    committed = end;
+                            if max_chars.is_some_and(|m| out_count + 1 >= m) {
+                                push_code(&mut out, 0x0D);
+                                mask |= 2;
+                                record_event!(out.len(), 2);
+                                committed = end;
+                                return Ok(DOut {
+                                    text: out,
+                                    consumed: committed,
+                                    mask,
+                                    status: DStatus::Done,
+                                });
+                            }
+                            let next = decode_next(bytes, end, encoding, eof);
+                            match &next {
+                                DecodeToken::End | DecodeToken::Incomplete if !eof => {
                                     return Ok(DOut {
                                         text: out,
                                         consumed: committed,
                                         mask,
-                                        status: DStatus::Done,
+                                        status: DStatus::NeedMore,
                                     });
                                 }
-                                let next = decode_next(bytes, end, encoding, eof);
-                                match &next {
-                                    DecodeToken::End | DecodeToken::Incomplete if !eof => {
-                                        return Ok(DOut {
-                                            text: out,
-                                            consumed: committed,
-                                            mask,
-                                            status: DStatus::NeedMore,
-                                        });
-                                    }
-                                    DecodeToken::Char {
-                                        code: 0x0A,
-                                        end: e2,
-                                        ..
-                                    } => {
-                                        push_code(&mut out, 0x0D);
-                                        push_code(&mut out, 0x0A);
-                                        mask |= 4;
-                                        committed = *e2;
+                                DecodeToken::Char {
+                                    code: 0x0A,
+                                    end: e2,
+                                    ..
+                                } => {
+                                    push_code(&mut out, 0x0D);
+                                    push_code(&mut out, 0x0A);
+                                    out_count += 2;
+                                    mask |= 4;
+                                    record_event!(out.len(), 4);
+                                    committed = *e2;
+                                    pos = *e2;
+                                    crlf_prev_cr = false;
+                                    if line {
                                         return Ok(DOut {
                                             text: out,
                                             consumed: committed,
@@ -3592,10 +3900,7 @@ fn decode_text_pipeline(
                                             status: DStatus::Done,
                                         });
                                     }
-                                    _ => {
-                                        push_code(&mut out, 0x0D);
-                                        mask |= 2;
-                                        committed = end;
+                                    if max_chars.is_some_and(|m| out_count >= m) {
                                         return Ok(DOut {
                                             text: out,
                                             consumed: committed,
@@ -3603,35 +3908,50 @@ fn decode_text_pipeline(
                                             status: DStatus::Done,
                                         });
                                     }
+                                    continue;
+                                }
+                                _ => {
+                                    push_code(&mut out, 0x0D);
+                                    out_count += 1;
+                                    mask |= 2;
+                                    record_event!(out.len(), 2);
+                                    committed = end;
+                                    pos = end;
+                                    crlf_prev_cr = false;
+                                    if matches!(
+                                        &next,
+                                        DecodeToken::Char { .. } | DecodeToken::Error { .. }
+                                    ) {
+                                        peeked = Some(next);
+                                    }
+                                    if line {
+                                        return Ok(DOut {
+                                            text: out,
+                                            consumed: committed,
+                                            mask,
+                                            status: DStatus::Done,
+                                        });
+                                    }
+                                    if max_chars.is_some_and(|m| out_count >= m) {
+                                        return Ok(DOut {
+                                            text: out,
+                                            consumed: committed,
+                                            mask,
+                                            status: DStatus::Done,
+                                        });
+                                    }
+                                    continue;
                                 }
                             }
-                            push_code(&mut out, 0x0D);
-                            out_count += 1;
-                            committed = end;
-                            pos = end;
-                            prev_cr_untranslated = true;
-                            if max_chars.is_some_and(|m| out_count >= m) {
-                                return Ok(DOut {
-                                    text: out,
-                                    consumed: committed,
-                                    mask,
-                                    status: DStatus::Done,
-                                });
-                            }
-                            continue;
                         }
                         if code == 0x0A {
                             push_code(&mut out, 0x0A);
                             out_count += 1;
-                            if prev_cr_untranslated {
-                                mask &= !2;
-                                mask |= 4;
-                            } else {
-                                mask |= 1;
-                            }
-                            prev_cr_untranslated = false;
+                            mask |= 1;
+                            record_event!(out.len(), 1);
                             committed = end;
                             pos = end;
+                            crlf_prev_cr = false;
                             if line {
                                 return Ok(DOut {
                                     text: out,
@@ -3650,7 +3970,7 @@ fn decode_text_pipeline(
                             }
                             continue;
                         }
-                        prev_cr_untranslated = false;
+                        crlf_prev_cr = false;
                         push_code(&mut out, code);
                         out_count += 1;
                         committed = end;
@@ -3695,6 +4015,27 @@ fn decode_text_pipeline(
                     NewlineMode::CrLf => {
                         let is_cr = code == 0x0D;
                         let is_lf = code == 0x0A;
+                        if is_cr && !eof && !max_chars.is_some_and(|m| out_count + 1 >= m) {
+                            let next = decode_next(bytes, end, encoding, eof);
+                            match &next {
+                                DecodeToken::End | DecodeToken::Incomplete => {
+                                    return Ok(DOut {
+                                        text: out,
+                                        consumed: committed,
+                                        mask,
+                                        status: DStatus::NeedMore,
+                                    });
+                                }
+                                _ => {
+                                    if matches!(
+                                        &next,
+                                        DecodeToken::Char { .. } | DecodeToken::Error { .. }
+                                    ) {
+                                        peeked = Some(next);
+                                    }
+                                }
+                            }
+                        }
                         push_code(&mut out, code);
                         out_count += 1;
                         committed = end;
@@ -3716,53 +4057,78 @@ fn decode_text_pipeline(
     }
 }
 
-fn find_line_end(chars: &[char], newline: NewlineMode) -> usize {
+/// Length of the LF-terminated line at the head of `bytes` (including the
+/// newline), or `bytes.len()` when none is present.
+///
+/// Word-at-a-time zero-byte scan for the common LF/universal snapshot path;
+/// returns the same value as `find_line_end_bytes(bytes, Lf).0`.
+#[inline(always)]
+fn find_lf_end(bytes: &[u8]) -> usize {
+    const LF_WORD: u64 = u64::from_le_bytes([b'\n'; 8]);
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    let mut index = 0usize;
+    while index + 8 <= len {
+        // SAFETY: `index + 8 <= len`, and `read_unaligned` accepts any
+        // alignment.
+        let word = u64::from_le(unsafe { (ptr.add(index) as *const u64).read_unaligned() });
+        let x = word ^ LF_WORD;
+        let mask = x.wrapping_sub(ONES) & !x & HIGHS;
+        if mask != 0 {
+            return index + ((mask.trailing_zeros() >> 3) as usize) + 1;
+        }
+        index += 8;
+    }
+    while index < len {
+        // SAFETY: `index < len`.
+        if unsafe { *bytes.get_unchecked(index) } == b'\n' {
+            return index + 1;
+        }
+        index += 1;
+    }
+    len
+}
+
+fn find_line_end_bytes(bytes: &[u8], newline: NewlineMode) -> (usize, bool) {
     match newline {
-        NewlineMode::Universal => chars
-            .iter()
-            .position(|&c| c == '\n')
-            .map_or(chars.len(), |i| i + 1),
-        NewlineMode::Lf => chars
-            .iter()
-            .position(|&c| c == '\n')
-            .map_or(chars.len(), |i| i + 1),
-        NewlineMode::Cr => chars
-            .iter()
-            .position(|&c| c == '\r')
-            .map_or(chars.len(), |i| i + 1),
+        NewlineMode::Universal | NewlineMode::Lf => match bytes.iter().position(|&b| b == b'\n') {
+            Some(index) => (index + 1, true),
+            None => (bytes.len(), false),
+        },
+        NewlineMode::Cr => match bytes.iter().position(|&b| b == b'\r') {
+            Some(index) => (index + 1, true),
+            None => (bytes.len(), false),
+        },
         NewlineMode::Untranslated => {
-            let mut i = 0;
-            while i < chars.len() {
-                if chars[i] == '\n' {
-                    return i + 1;
+            for (index, &byte) in bytes.iter().enumerate() {
+                if byte == b'\n' {
+                    return (index + 1, true);
                 }
-                if chars[i] == '\r' {
-                    if i + 1 < chars.len() && chars[i + 1] == '\n' {
-                        return i + 2;
+                if byte == b'\r' {
+                    if index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
+                        return (index + 2, true);
                     }
-                    return i + 1;
+                    return (index + 1, true);
                 }
-                i += 1;
             }
-            chars.len()
+            (bytes.len(), false)
         }
         NewlineMode::CrLf => {
-            let mut i = 0;
-            while i < chars.len() {
-                if chars[i] == '\n' && i > 0 && chars[i - 1] == '\r' {
-                    return i + 1;
+            for index in 0..bytes.len() {
+                if bytes[index] == b'\n' && index > 0 && bytes[index - 1] == b'\r' {
+                    return (index + 1, true);
                 }
-                i += 1;
             }
-            chars.len()
+            (bytes.len(), false)
         }
     }
 }
-
 impl FileState {
     #[allow(clippy::too_many_arguments)]
     fn make(
-        inner: FileInner,
+        mut inner: FileInner,
         path: String,
         mode: char,
         binary: bool,
@@ -3771,6 +4137,8 @@ impl FileState {
         writable: bool,
         class: FileClass,
     ) -> FileState {
+        inner.write_fast_cap = write_fast_cap(binary, writable, encoding, config.newline, &inner);
+        let plus = writable && matches!(inner.body.as_ref(), Some(FileBody::ReadWrite(_)));
         FileState {
             inner: live_inner(inner),
             path,
@@ -3783,6 +4151,8 @@ impl FileState {
             newline_mask: AtomicU8::new(0),
             path_display: Mutex::new(None),
             writable,
+            encoding_display: Mutex::new(None),
+            plus,
         }
     }
 
@@ -3791,10 +4161,11 @@ impl FileState {
     }
 
     fn new_read_with_encoding(path: String, content: String, encoding: FileEncoding) -> FileState {
-        let (content, newline_mask) = translate_universal_newlines(&content);
+        let (content, newline_mask) =
+            translate_read_newlines_owned(content, NewlineMode::Universal);
         let config = FileConfig::unbuffered();
         let mut inner = FileInner::new(
-            Some(FileBody::Read(content.chars().collect())),
+            Some(FileBody::Read(ReadText::new_mapped(content, None))),
             0,
             encoding,
             0,
@@ -4157,6 +4528,25 @@ impl FileState {
         self.binary
     }
 
+    /// Whether this stream was opened with `+` (both reading and writing).
+    pub(crate) fn plus_mode(&self) -> bool {
+        self.plus
+    }
+
+    pub(crate) fn encoding_display(&self) -> Option<String> {
+        self.encoding_display
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_encoding_display(&self, display: Option<String>) {
+        *self
+            .encoding_display
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = display;
+    }
+
     pub(crate) fn newlines_report(&self) -> i64 {
         let cursor = self.lock().cursor;
         if cursor == 0 {
@@ -4276,6 +4666,8 @@ impl FileState {
         inner.write_buf.clear();
         inner.read_buf.clear();
         inner.read_pos = 0;
+        reset_decoded(&mut inner);
+        inner.text_read_dirty = false;
         inner.body = None;
         inner.descriptor = None;
     }
@@ -4432,63 +4824,51 @@ impl FileState {
         let mut inner = self.lock();
         let binary = self.binary;
         let newline = self.newline;
-        let errors = self.errors.clone();
         let resolved = inner.resolved;
-        let FileInner { body, cursor, .. } = &mut *inner;
-        match body.as_mut() {
-            None => return Err(FileError::Closed),
-            Some(FileBody::Pipe(reader)) => {
-                let bytes = pipe_read(reader, limit, false)?;
-                return pipe_text(&bytes, resolved);
+        if inner.body.is_none() {
+            return Err(FileError::Closed);
+        }
+        if matches!(inner.body.as_ref(), Some(FileBody::Read(_))) {
+            let FileInner {
+                body,
+                cursor,
+                text_byte,
+                ..
+            } = &mut *inner;
+            let Some(FileBody::Read(body)) = body.as_mut() else {
+                unreachable!()
+            };
+            let start = *cursor;
+            if start >= body.char_len {
+                return Ok(String::new());
             }
-            Some(FileBody::Raw(reader)) => {
-                let bytes = raw_read(reader, limit)?;
-                return pipe_text(&bytes, resolved);
+            let max = limit_to_usize(limit);
+            let end_char = match max {
+                Some(limit) => start.saturating_add(limit).min(body.char_len),
+                None => body.char_len,
+            };
+            let start_byte = *text_byte;
+            if body.ascii {
+                let end_byte = end_char;
+                let text = body.text[start_byte..end_byte].to_string();
+                *cursor = end_char;
+                *text_byte = end_byte;
+                return Ok(text);
             }
-            Some(FileBody::ReadWrite(_)) => {
-                if binary {
-                    return Err(FileError::Value(
-                        "cannot read binary file as text".to_string(),
-                    ));
-                }
-            }
-            Some(FileBody::ReadBytes(_)) => {
+            let (end_byte, taken) = scan_chars_to(&body.text, start_byte, Some(end_char - start));
+            let text = body.text[start_byte..end_byte].to_string();
+            *cursor = start.saturating_add(taken);
+            *text_byte = end_byte;
+            return Ok(text);
+        }
+        if matches!(inner.body.as_ref(), Some(FileBody::ReadWrite(_))) {
+            if binary {
                 return Err(FileError::Value(
                     "cannot read binary file as text".to_string(),
                 ));
             }
-            Some(FileBody::ReadLazy(lazy)) => {
-                let max = limit_to_usize(limit);
-                if max == Some(0) {
-                    return Ok(String::new());
-                }
-                let start = *cursor;
-                let raw = lazy.bytes.clone();
-                let skip = lazy.bom.min(raw.len());
-                let encoding = lazy.encoding;
-                let lazy_newline = lazy.newline;
-                let lazy_errors = lazy.errors.clone();
-                let (text, consumed, mask, _) = decode_from_char_cursor(
-                    &raw[skip..],
-                    encoding,
-                    &lazy_errors,
-                    lazy_newline,
-                    start,
-                    max,
-                    false,
-                    &errors,
-                )?;
-                let _ = consumed;
-                *cursor = start.saturating_add(text.chars().count());
-                self.apply_mask(mask);
-                return Ok(text);
-            }
-            Some(_) => {}
-        }
-        let is_read_write = matches!(inner.body.as_ref(), Some(FileBody::ReadWrite(_)));
-        if is_read_write {
+            let max = limit_to_usize(limit);
             if !inner.seekable {
-                let max = limit_to_usize(limit);
                 if max == Some(0) {
                     return Ok(String::new());
                 }
@@ -4498,7 +4878,7 @@ impl FileState {
                     };
                     raw_read(file, limit)?
                 };
-                let text = decode_file_text_errored(&bytes, inner.resolved, &errors)?;
+                let text = decode_file_text_errored(&bytes, resolved, &self.errors)?;
                 let (text, mask) = translate_read_newlines(&text, newline);
                 let taken: String = match max {
                     Some(max) => text.chars().take(max).collect(),
@@ -4511,41 +4891,63 @@ impl FileState {
             if !inner.write_buf.is_empty() {
                 flush_write_buffer(&mut inner)?;
             }
+            if max == Some(0) {
+                return Ok(String::new());
+            }
+            inner.text_read_dirty = true;
+            let (text, mask) = read_decoded_text(&mut inner, resolved, newline, &self.errors, max)?;
+            self.apply_mask(mask);
+            return Ok(text);
+        }
+        if matches!(inner.body.as_ref(), Some(FileBody::ReadBytes(_))) {
+            return Err(FileError::Value(
+                "cannot read binary file as text".to_string(),
+            ));
+        }
+        if matches!(inner.body.as_ref(), Some(FileBody::ReadLazy(_))) {
             let max = limit_to_usize(limit);
             if max == Some(0) {
                 return Ok(String::new());
             }
-            let (text, mask) =
-                read_write_text_buffered(&mut inner, resolved, newline, &errors, max, false)?;
+            let start = inner.cursor;
+            let (text, mask) = {
+                let Some(FileBody::ReadLazy(lazy)) = inner.body.as_ref() else {
+                    unreachable!()
+                };
+                let skip = lazy.bom.min(lazy.bytes.len());
+                let (text, _consumed, mask, _) = decode_from_char_cursor(
+                    &lazy.bytes[skip..],
+                    lazy.encoding,
+                    &lazy.errors,
+                    lazy.newline,
+                    start,
+                    max,
+                    false,
+                    "",
+                )?;
+                (text, mask)
+            };
+            inner.cursor = start.saturating_add(text.chars().count());
             self.apply_mask(mask);
             return Ok(text);
         }
-        let FileInner { body, cursor, .. } = &mut *inner;
-        let chars = match body.as_mut() {
-            Some(FileBody::Read(chars)) => chars,
-            Some(FileBody::ReadBytes(_)) => {
-                return Err(FileError::Value(
-                    "cannot read binary file as text".to_string(),
-                ))
-            }
-            Some(FileBody::Write(_)) => {
-                return Err(FileError::Os("file not open for reading".to_string()))
-            }
-            _ => return Err(FileError::Closed),
-        };
-        let start = *cursor;
-        if start >= chars.len() {
-            return Ok(String::new());
+        if matches!(inner.body.as_ref(), Some(FileBody::Write(_))) {
+            return Err(FileError::Os("file not open for reading".to_string()));
         }
-        let end = match limit {
-            Some(n) if n >= 0 => start
-                .saturating_add(usize::try_from(n).unwrap_or(usize::MAX))
-                .min(chars.len()),
-            _ => chars.len(),
-        };
-        let text: String = chars[start..end].iter().copied().collect();
-        *cursor = end;
-        Ok(text)
+        // The remaining ReadWrite/Pipe/Raw bodies are handled above; this is
+        // only reachable if the body is closed between checks (impossible
+        // under the lock).
+        match inner.body.as_mut() {
+            Some(FileBody::Pipe(reader)) => {
+                let bytes = pipe_read(reader, limit, false)?;
+                pipe_text(&bytes, resolved)
+            }
+            Some(FileBody::Raw(reader)) => {
+                let bytes = raw_read(reader, limit)?;
+                pipe_text(&bytes, resolved)
+            }
+            _ => Err(FileError::Closed),
+        }
     }
 
     pub(crate) fn read_bytes(&self, limit: Option<i64>) -> Result<Vec<u8>, FileError> {
@@ -4723,75 +5125,143 @@ impl FileState {
 
     pub(crate) fn readline(&self, limit: Option<i64>) -> Result<Option<String>, FileError> {
         let mut inner = self.lock();
+        self.readline_locked(&mut inner, limit)
+    }
+
+    /// Reads one line like [`Self::readline`], returning a tagged Hydro string
+    /// (or bytes for a binary stream) directly.
+    ///
+    /// Snapshot text files copy the line straight into a fresh string object
+    /// with its already-known metadata, avoiding an intermediate `String`.
+    pub(crate) fn readline_value(&self, limit: Option<i64>) -> Result<Option<i64>, FileError> {
+        let mut inner = self.lock();
+        if self.binary {
+            return match self.readline_bytes_locked(&mut inner, limit)? {
+                Some(bytes) => Ok(Some(bytes_new(bytes))),
+                None => Ok(None),
+            };
+        }
+        let newline = self.newline;
+        if matches!(inner.body.as_ref(), Some(FileBody::Read(_))) {
+            let FileInner {
+                body,
+                cursor,
+                text_byte,
+                ..
+            } = &mut *inner;
+            let Some(FileBody::Read(body)) = body.as_mut() else {
+                unreachable!()
+            };
+            let start = *cursor;
+            if start >= body.char_len {
+                return Ok(None);
+            }
+            let max = limit_to_usize(limit);
+            if max == Some(0) {
+                return Ok(Some(str_alloc_slice_meta("", true, 0)));
+            }
+            let start_byte = *text_byte;
+            let bytes = body.text.as_bytes();
+            let rest = &bytes[start_byte..];
+            let line_rel = match newline {
+                NewlineMode::Universal | NewlineMode::Lf => find_lf_end(rest),
+                _ => find_line_end_bytes(rest, newline).0,
+            };
+            if body.ascii {
+                let mut end_byte = start_byte + line_rel;
+                let mut chars = line_rel;
+                if let Some(max) = max {
+                    if max < chars {
+                        chars = max;
+                        end_byte = start_byte + chars;
+                    }
+                }
+                let value = str_alloc_ascii_bytes(&bytes[start_byte..end_byte]);
+                *cursor = start.saturating_add(chars);
+                *text_byte = end_byte;
+                return Ok(Some(value));
+            }
+            let line_chars = count_chars_bytes(&bytes[start_byte..start_byte + line_rel]);
+            let (end_byte, chars) = match max {
+                Some(max) if max < line_chars => scan_chars_to(&body.text, start_byte, Some(max)),
+                _ => (start_byte + line_rel, line_chars),
+            };
+            let value = str_alloc_slice_meta(&body.text[start_byte..end_byte], false, chars);
+            *cursor = start.saturating_add(chars);
+            *text_byte = end_byte;
+            return Ok(Some(value));
+        }
+        match self.readline_locked(&mut inner, limit)? {
+            Some(line) => Ok(Some(str_alloc(line))),
+            None => Ok(None),
+        }
+    }
+
+    fn readline_locked(
+        &self,
+        inner: &mut FileInner,
+        limit: Option<i64>,
+    ) -> Result<Option<String>, FileError> {
         let binary = self.binary;
         let newline = self.newline;
-        let errors = self.errors.clone();
         let resolved = inner.resolved;
-        let FileInner { body, cursor, .. } = &mut *inner;
-        match body.as_mut() {
-            None => return Err(FileError::Closed),
-            Some(FileBody::Pipe(reader)) => {
-                let bytes = pipe_read(reader, limit, true)?;
-                if bytes.is_empty() {
-                    return Ok(None);
-                }
-                return Ok(Some(pipe_text(&bytes, resolved)?));
+        if inner.body.is_none() {
+            return Err(FileError::Closed);
+        }
+        if matches!(inner.body.as_ref(), Some(FileBody::Read(_))) {
+            let FileInner {
+                body,
+                cursor,
+                text_byte,
+                ..
+            } = &mut *inner;
+            let Some(FileBody::Read(body)) = body.as_mut() else {
+                unreachable!()
+            };
+            let start = *cursor;
+            if start >= body.char_len {
+                return Ok(None);
             }
-            Some(FileBody::Raw(reader)) => {
-                let bytes = raw_read_line(reader, limit)?;
-                if bytes.is_empty() {
-                    return Ok(None);
-                }
-                return Ok(Some(pipe_text(&bytes, resolved)?));
+            let max = limit_to_usize(limit);
+            if max == Some(0) {
+                return Ok(Some(String::new()));
             }
-            Some(FileBody::ReadWrite(_)) => {
-                if binary {
-                    return Err(FileError::Value(
-                        "cannot read binary file as text".to_string(),
-                    ));
+            let start_byte = *text_byte;
+            let bytes = body.text.as_bytes();
+            let (line_rel, _) = find_line_end_bytes(&bytes[start_byte..], newline);
+            if body.ascii {
+                let mut end_byte = start_byte + line_rel;
+                let mut chars = line_rel;
+                if let Some(max) = max {
+                    if max < chars {
+                        chars = max;
+                        end_byte = start_byte + chars;
+                    }
                 }
-            }
-            Some(FileBody::ReadBytes(_)) => {
-                return Err(FileError::Value(
-                    "cannot read binary file as text".to_string(),
-                ))
-            }
-            Some(FileBody::ReadLazy(lazy)) => {
-                let max = limit_to_usize(limit);
-                if max == Some(0) {
-                    return Ok(Some(String::new()));
-                }
-                let start = *cursor;
-                let raw = lazy.bytes.clone();
-                let skip = lazy.bom.min(raw.len());
-                let encoding = lazy.encoding;
-                let lazy_newline = lazy.newline;
-                let lazy_errors = lazy.errors.clone();
-                let (text, _consumed, mask, at_end) = decode_from_char_cursor(
-                    &raw[skip..],
-                    encoding,
-                    &lazy_errors,
-                    lazy_newline,
-                    start,
-                    max,
-                    true,
-                    &errors,
-                )?;
-                let _ = at_end;
-                if text.is_empty() && max != Some(0) {
-                    return Ok(None);
-                }
-                *cursor = start.saturating_add(text.chars().count());
-                self.apply_mask(mask);
+                let text = body.text[start_byte..end_byte].to_string();
+                *cursor = start.saturating_add(chars);
+                *text_byte = end_byte;
                 return Ok(Some(text));
             }
-            Some(_) => {}
+            let line_chars = count_chars_bytes(&bytes[start_byte..start_byte + line_rel]);
+            let (end_byte, chars) = match max {
+                Some(max) if max < line_chars => scan_chars_to(&body.text, start_byte, Some(max)),
+                _ => (start_byte + line_rel, line_chars),
+            };
+            let text = body.text[start_byte..end_byte].to_string();
+            *cursor = start.saturating_add(chars);
+            *text_byte = end_byte;
+            return Ok(Some(text));
         }
-        let is_read_write = matches!(inner.body.as_ref(), Some(FileBody::ReadWrite(_)));
-        if is_read_write {
+        if matches!(inner.body.as_ref(), Some(FileBody::ReadWrite(_))) {
+            if binary {
+                return Err(FileError::Value(
+                    "cannot read binary file as text".to_string(),
+                ));
+            }
             let max = limit_to_usize(limit);
             if inner.seekable && !inner.write_buf.is_empty() {
-                flush_write_buffer(&mut inner)?;
+                flush_write_buffer(inner)?;
             }
             if max == Some(0) {
                 return Ok(Some(String::new()));
@@ -4806,7 +5276,7 @@ impl FileState {
                 if bytes.is_empty() {
                     return Ok(None);
                 }
-                let text = decode_file_text_errored(&bytes, inner.resolved, &errors)?;
+                let text = decode_file_text_errored(&bytes, resolved, &self.errors)?;
                 let (text, mask) = translate_read_newlines(&text, newline);
                 let taken: String = match max {
                     Some(max) => text.chars().take(max).collect(),
@@ -4816,48 +5286,78 @@ impl FileState {
                 self.apply_mask(mask);
                 return Ok(Some(taken));
             }
-            let (text, mask) =
-                read_write_text_buffered(&mut inner, resolved, newline, &errors, max, true)?;
+            inner.text_read_dirty = true;
+            let (line, mask) = read_decoded_line(inner, resolved, newline, &self.errors, max)?;
             self.apply_mask(mask);
+            return Ok(line);
+        }
+        if matches!(inner.body.as_ref(), Some(FileBody::ReadBytes(_))) {
+            return Err(FileError::Value(
+                "cannot read binary file as text".to_string(),
+            ));
+        }
+        if matches!(inner.body.as_ref(), Some(FileBody::ReadLazy(_))) {
+            let max = limit_to_usize(limit);
+            if max == Some(0) {
+                return Ok(Some(String::new()));
+            }
+            let start = inner.cursor;
+            let (text, mask) = {
+                let Some(FileBody::ReadLazy(lazy)) = inner.body.as_ref() else {
+                    unreachable!()
+                };
+                let skip = lazy.bom.min(lazy.bytes.len());
+                let (text, _consumed, mask, _) = decode_from_char_cursor(
+                    &lazy.bytes[skip..],
+                    lazy.encoding,
+                    &lazy.errors,
+                    lazy.newline,
+                    start,
+                    max,
+                    true,
+                    "",
+                )?;
+                (text, mask)
+            };
             if text.is_empty() && max != Some(0) {
                 return Ok(None);
             }
+            inner.cursor = start.saturating_add(text.chars().count());
+            self.apply_mask(mask);
             return Ok(Some(text));
         }
-        let FileInner { body, cursor, .. } = &mut *inner;
-        let chars = match body.as_mut() {
-            Some(FileBody::Read(chars)) => chars,
-            Some(FileBody::ReadBytes(_)) => {
-                return Err(FileError::Value(
-                    "cannot read binary file as text".to_string(),
-                ))
+        if matches!(inner.body.as_ref(), Some(FileBody::Write(_))) {
+            return Err(FileError::Os("file not open for reading".to_string()));
+        }
+        match inner.body.as_mut() {
+            Some(FileBody::Pipe(reader)) => {
+                let bytes = pipe_read(reader, limit, true)?;
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(pipe_text(&bytes, resolved)?))
             }
-            Some(FileBody::Write(_)) => {
-                return Err(FileError::Os("file not open for reading".to_string()))
+            Some(FileBody::Raw(reader)) => {
+                let bytes = raw_read_line(reader, limit)?;
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(pipe_text(&bytes, resolved)?))
             }
-            _ => return Err(FileError::Closed),
-        };
-        let start = *cursor;
-        if start >= chars.len() {
-            return Ok(None);
+            _ => Err(FileError::Closed),
         }
-        let max = limit_to_usize(limit);
-        if max == Some(0) {
-            return Ok(Some(String::new()));
-        }
-        let slice = &chars[start..];
-        let mut end_len = find_line_end(slice, newline);
-        if let Some(max) = max {
-            end_len = end_len.min(max);
-        }
-        let end = start + end_len;
-        let text: String = chars[start..end].iter().copied().collect();
-        *cursor = end;
-        Ok(Some(text))
     }
 
     pub(crate) fn readline_bytes(&self, limit: Option<i64>) -> Result<Option<Vec<u8>>, FileError> {
         let mut inner = self.lock();
+        self.readline_bytes_locked(&mut inner, limit)
+    }
+
+    fn readline_bytes_locked(
+        &self,
+        inner: &mut FileInner,
+        limit: Option<i64>,
+    ) -> Result<Option<Vec<u8>>, FileError> {
         let binary = self.binary;
         let FileInner { body, cursor, .. } = &mut *inner;
         match body.as_mut() {
@@ -4908,7 +5408,7 @@ impl FileState {
             }
         }
         if inner.seekable && !inner.write_buf.is_empty() {
-            flush_write_buffer(&mut inner)?;
+            flush_write_buffer(inner)?;
         }
         let max = limit_to_usize(limit);
         if max == Some(0) {
@@ -4928,7 +5428,7 @@ impl FileState {
             return Ok(Some(data));
         }
         if buffer_capacity(inner.buffer_mode).is_some() {
-            binary_readline_buffered(&mut inner, limit)
+            binary_readline_buffered(inner, limit)
         } else {
             let data = {
                 let Some(FileBody::ReadWrite(file)) = inner.body.as_mut() else {
@@ -4946,11 +5446,208 @@ impl FileState {
     }
 
     pub(crate) fn readlines(&self) -> Result<Vec<String>, FileError> {
-        let mut lines = Vec::new();
-        while let Some(line) = self.readline(None)? {
-            lines.push(line);
+        let mut inner = self.lock();
+        if matches!(inner.body.as_ref(), Some(FileBody::Read(_))) {
+            let newline = self.newline;
+            let FileInner {
+                body,
+                cursor,
+                text_byte,
+                ..
+            } = &mut *inner;
+            let Some(FileBody::Read(body)) = body.as_mut() else {
+                unreachable!()
+            };
+            let mut lines = Vec::new();
+            loop {
+                let start = *cursor;
+                if start >= body.char_len {
+                    return Ok(lines);
+                }
+                let start_byte = *text_byte;
+                let bytes = body.text.as_bytes();
+                let (line_rel, _) = find_line_end_bytes(&bytes[start_byte..], newline);
+                let end_byte = start_byte + line_rel;
+                let chars = if body.ascii {
+                    line_rel
+                } else {
+                    count_chars_bytes(&bytes[start_byte..end_byte])
+                };
+                lines.push(body.text[start_byte..end_byte].to_string());
+                *cursor = start.saturating_add(chars);
+                *text_byte = end_byte;
+            }
         }
-        Ok(lines)
+        let mut lines = Vec::new();
+        loop {
+            match self.readline_locked(&mut inner, None) {
+                Ok(Some(line)) => lines.push(line),
+                Ok(None) => return Ok(lines),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Reads all remaining lines like [`Self::readlines`], returning a fresh
+    /// Hydro list of string (or bytes) objects.
+    ///
+    /// Snapshot text files allocate each line directly into the list without
+    /// building an intermediate `Vec<String>`.
+    pub(crate) fn readlines_value(&self) -> Result<i64, FileError> {
+        let mut inner = self.lock();
+        let marker = crate::heap::root_values(&[]);
+        let mut items = Vec::new();
+        // All lines of the snapshot live in the returned list, so an inline
+        // allocation batch can defer collection checks until the next ordinary
+        // allocation instead of repeatedly scanning a growing live list.
+        let defer = matches!(
+            inner.body.as_ref(),
+            Some(FileBody::Read(body))
+                if body.ascii && matches!(self.newline, NewlineMode::Universal | NewlineMode::Lf)
+        ) && crate::heap::can_defer_collection();
+        let result = self.collect_readlines_value(&mut inner, &mut items, defer);
+        match result {
+            Ok(()) => {
+                let list = if defer {
+                    crate::heap::allocate_typed_deferred(KIND_LIST, items)
+                } else {
+                    list_new(items)
+                };
+                crate::heap::release_roots(marker);
+                Ok(list)
+            }
+            Err(error) => {
+                crate::heap::release_roots(marker);
+                Err(error)
+            }
+        }
+    }
+
+    fn collect_readlines_value(
+        &self,
+        inner: &mut FileInner,
+        items: &mut Vec<i64>,
+        defer: bool,
+    ) -> Result<(), FileError> {
+        if self.binary {
+            loop {
+                match self.readline_bytes_locked(inner, None) {
+                    Ok(Some(bytes)) => {
+                        let item = bytes_new(bytes);
+                        crate::heap::push_scoped_root(item);
+                        items.push(item);
+                    }
+                    Ok(None) => return Ok(()),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        if matches!(inner.body.as_ref(), Some(FileBody::Read(_))) {
+            let newline = self.newline;
+            let FileInner {
+                body,
+                cursor,
+                text_byte,
+                ..
+            } = &mut *inner;
+            let Some(FileBody::Read(body)) = body.as_mut() else {
+                unreachable!()
+            };
+            let ascii = body.ascii;
+            let char_len = body.char_len;
+            let text = body.text.as_str();
+            let bytes = text.as_bytes();
+            let fast_lf = matches!(newline, NewlineMode::Universal | NewlineMode::Lf);
+            // Capacity hint only: reserve proportional to the remaining text
+            // size (average line ~26 bytes) to avoid repeated RawVec growth;
+            // very short lines grow past the hint and are harmless.
+            let remaining = &bytes[*text_byte..];
+            let estimated_lines = if remaining.is_empty() {
+                0
+            } else {
+                (remaining.len() / 24).clamp(1, 1 << 20)
+            };
+            items.reserve(estimated_lines);
+            let mut rooted_items = 0usize;
+            if ascii && fast_lf {
+                // Common ASCII text with LF line endings: slice each line
+                // straight out of the snapshot bytes into an inline string.
+                let mut start_byte = *text_byte;
+                let mut next_cursor = *cursor;
+                let len = bytes.len();
+                while start_byte < len {
+                    let line_rel = find_lf_end(&bytes[start_byte..]);
+                    let end_byte = start_byte + line_rel;
+                    let line = &bytes[start_byte..end_byte];
+                    let item = if defer && line.len() <= INLINE_STR_CAP {
+                        crate::heap::allocate_str_inline_deferred(line, true, line.len())
+                    } else {
+                        str_alloc_ascii_bytes(line)
+                    };
+                    items.push(item);
+                    if items.len() - rooted_items >= crate::heap::SCOPED_ROOT_BATCH {
+                        crate::heap::push_scoped_roots(&items[rooted_items..]);
+                        rooted_items = items.len();
+                    }
+                    next_cursor = next_cursor.saturating_add(line_rel);
+                    start_byte = end_byte;
+                }
+                *cursor = next_cursor;
+                *text_byte = start_byte;
+                if rooted_items < items.len() {
+                    crate::heap::push_scoped_roots(&items[rooted_items..]);
+                }
+                return Ok(());
+            }
+            loop {
+                let start = *cursor;
+                if start >= char_len {
+                    if rooted_items < items.len() {
+                        crate::heap::push_scoped_roots(&items[rooted_items..]);
+                    }
+                    return Ok(());
+                }
+                let start_byte = *text_byte;
+                let rest = &bytes[start_byte..];
+                let line_rel = if fast_lf {
+                    find_lf_end(rest)
+                } else {
+                    find_line_end_bytes(rest, newline).0
+                };
+                let end_byte = start_byte + line_rel;
+                let chars = if ascii {
+                    line_rel
+                } else {
+                    count_chars_bytes(&bytes[start_byte..end_byte])
+                };
+                let item = if ascii {
+                    str_alloc_ascii_bytes(&bytes[start_byte..end_byte])
+                } else {
+                    str_alloc_slice_meta(&text[start_byte..end_byte], false, chars)
+                };
+                items.push(item);
+                // Each fresh string is covered by the recent-object ring until
+                // this batch is parked in the scoped roots (the batch size is
+                // at most RECENT_ROOTS, so nothing can fall out of the ring).
+                if items.len() - rooted_items >= crate::heap::SCOPED_ROOT_BATCH {
+                    crate::heap::push_scoped_roots(&items[rooted_items..]);
+                    rooted_items = items.len();
+                }
+                *cursor = start.saturating_add(chars);
+                *text_byte = end_byte;
+            }
+        }
+        loop {
+            match self.readline_locked(inner, None) {
+                Ok(Some(line)) => {
+                    let item = str_alloc(line);
+                    crate::heap::push_scoped_root(item);
+                    items.push(item);
+                }
+                Ok(None) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     pub(crate) fn readlines_bytes(&self) -> Result<Vec<Vec<u8>>, FileError> {
@@ -4962,6 +5659,25 @@ impl FileState {
     }
 
     pub(crate) fn write(&self, text: &str) -> Result<usize, FileError> {
+        let ascii = text.is_ascii();
+        let char_len = if ascii {
+            text.len()
+        } else {
+            text.chars().count()
+        };
+        self.write_plain(text, ascii, char_len)
+    }
+
+    /// Writes `text` using caller-computed `ASCII`/code-point metadata.
+    ///
+    /// Semantics match [`Self::write`] exactly; the metadata lets the hot
+    /// UTF-8/ASCII path skip rescanning the text.
+    pub(crate) fn write_plain(
+        &self,
+        text: &str,
+        ascii: bool,
+        char_len: usize,
+    ) -> Result<usize, FileError> {
         if !self.writable {
             if self.lock().body.is_none() {
                 return Err(FileError::Closed);
@@ -4969,6 +5685,21 @@ impl FileState {
             return Err(FileError::Os("file not open for writing".to_string()));
         }
         let mut inner = self.lock();
+        if ascii && inner.write_fast_cap != 0 {
+            match inner.body.as_ref() {
+                Some(FileBody::Write(_)) => {
+                    let count = text.len();
+                    inner.cursor = inner.cursor.saturating_add(count);
+                    inner.write_buf.extend_from_slice(text.as_bytes());
+                    if inner.write_buf.len() >= inner.write_fast_cap {
+                        flush_write_buffer(&mut inner)?;
+                    }
+                    return Ok(count);
+                }
+                None => return Err(FileError::Closed),
+                _ => {}
+            }
+        }
         if inner.body.is_none() {
             return Err(FileError::Closed);
         }
@@ -4983,23 +5714,100 @@ impl FileState {
                 "cannot write text to binary file".to_string(),
             ));
         }
-        prepare_write_state(&mut inner)?;
-        let translated = translate_write_newlines(text, self.newline);
+        let plain_newlines = matches!(
+            self.newline,
+            NewlineMode::Universal | NewlineMode::Untranslated | NewlineMode::Lf
+        );
+        // Common buffered, seekable, non-append ASCII write: the read-ahead
+        // state is already empty so `prepare_write_state` is a no-op, no BOM
+        // is involved and no newline translation or encoding is needed.
+        let fast_cap = if ascii
+            && plain_newlines
+            && matches!(inner.resolved, FileEncoding::Utf8 | FileEncoding::Ascii)
+            && !self.encoding.writes_bom()
+            && inner.seekable
+            && !inner.append
+            && !inner.text_read_dirty
+            && inner.read_buf.is_empty()
+            && inner.decoded.is_empty()
+            && !inner.decoded_eof
+        {
+            buffer_capacity(inner.buffer_mode)
+        } else {
+            None
+        };
+        if let Some(cap) = fast_cap {
+            let count = text.len();
+            let line_flush = inner.buffer_mode == BufferMode::LineBuffered && text.contains('\n');
+            inner.cursor = inner.cursor.saturating_add(count);
+            inner.write_buf.extend_from_slice(text.as_bytes());
+            if line_flush || inner.write_buf.len() >= cap {
+                flush_write_buffer(&mut inner)?;
+            }
+            return Ok(count);
+        }
+        self.prepare_write_state(&mut inner)?;
         let resolved = inner.resolved;
+        let mut fast_bytes = false;
+        let mut fast_count = 0usize;
+        if plain_newlines {
+            if matches!(resolved, FileEncoding::Utf8 | FileEncoding::Utf8Sig) {
+                if ascii {
+                    fast_bytes = true;
+                    fast_count = text.len();
+                } else {
+                    let surrogate = text.chars().any(|character| {
+                        (SURROGATE_STORAGE_BASE..SURROGATE_STORAGE_BASE + SURROGATE_STORAGE_LEN)
+                            .contains(&(character as u32))
+                    });
+                    if !surrogate {
+                        fast_bytes = true;
+                        fast_count = char_len;
+                    }
+                }
+            } else if resolved == FileEncoding::Ascii && ascii {
+                fast_bytes = true;
+                fast_count = text.len();
+            }
+        }
+        if fast_bytes {
+            let include_bom = self.encoding.writes_bom()
+                && inner.bom == 0
+                && inner.cursor == 0
+                && inner.file_len == 0
+                && inner.write_buf.is_empty();
+            let bom: &[u8] = if include_bom {
+                self.encoding.bom_bytes(resolved)
+            } else {
+                &[]
+            };
+            if include_bom {
+                inner.bom = bom.len();
+            }
+            if inner.append {
+                inner.append_end = inner.append_end.saturating_add(fast_count);
+                inner.cursor = inner.append_end;
+            } else {
+                inner.cursor = inner.cursor.saturating_add(fast_count);
+            }
+            let line_flush = inner.buffer_mode == BufferMode::LineBuffered && text.contains('\n');
+            write_text_payload(&mut inner, bom, text.as_bytes(), line_flush)?;
+            return Ok(fast_count);
+        }
+        let translated = translate_write_newlines(text, self.newline);
         let encoded = encode_file_text_errored(&translated, resolved, &self.errors)?;
         let include_bom = self.encoding.writes_bom()
             && inner.bom == 0
             && inner.cursor == 0
             && inner.file_len == 0
             && inner.write_buf.is_empty();
-        let mut payload = Vec::with_capacity(encoded.len() + 4);
+        let bom: &[u8] = if include_bom {
+            self.encoding.bom_bytes(resolved)
+        } else {
+            &[]
+        };
         if include_bom {
-            payload.extend_from_slice(&self.encoding.bom_bytes(resolved));
-        }
-        let bom_len = payload.len();
-        payload.extend_from_slice(&encoded);
-        if include_bom {
-            inner.bom = bom_len;
+            inner.bom = bom.len();
         }
         let count = text.chars().count();
         if inner.append {
@@ -5009,7 +5817,7 @@ impl FileState {
             inner.cursor = inner.cursor.saturating_add(count);
         }
         let line_flush = inner.buffer_mode == BufferMode::LineBuffered && translated.contains('\n');
-        write_file_payload(&mut inner, &payload, line_flush)?;
+        write_text_payload(&mut inner, bom, &encoded, line_flush)?;
         Ok(count)
     }
 
@@ -5035,7 +5843,7 @@ impl FileState {
                 "cannot write bytes to text file".to_string(),
             ));
         }
-        prepare_write_state(&mut inner)?;
+        self.prepare_write_state(&mut inner)?;
         let count = data.len();
         if inner.append {
             inner.append_end = inner.append_end.saturating_add(count);
@@ -5085,15 +5893,23 @@ impl FileState {
         }
         // Drop any read-ahead and put the descriptor back at the logical
         // cursor before resizing.
+        let dirty_text = !self.binary && inner.text_read_dirty && !inner.append;
         let unread = inner.read_buf.len().saturating_sub(inner.read_pos);
         let mut back_pos = inner.raw_pos.saturating_sub(unread as u64);
         if inner.read_buf.is_empty() {
             back_pos = inner.raw_pos;
         }
+        let mut must_seek = unread > 0 || !inner.write_buf.is_empty();
+        if dirty_text {
+            back_pos = text_cursor_byte_offset(&mut inner, self.newline, &self.errors)?;
+            must_seek = true;
+        }
         inner.read_buf.clear();
         inner.read_pos = 0;
         inner.read_eof = false;
-        if unread > 0 || !inner.write_buf.is_empty() {
+        reset_decoded(&mut inner);
+        inner.text_read_dirty = false;
+        if must_seek {
             if let Some(FileBody::Write(file)) | Some(FileBody::ReadWrite(file)) =
                 inner.body.as_mut()
             {
@@ -5136,94 +5952,255 @@ impl FileState {
         if is_live && !inner.write_buf.is_empty() {
             flush_write_buffer(&mut inner)?;
         }
-        let (len, text_content) = match inner.body.as_mut() {
-            Some(FileBody::Read(chars)) => (chars.len(), None),
-            Some(FileBody::ReadBytes(bytes)) => (bytes.len(), None),
-            Some(FileBody::ReadLazy(lazy)) => {
-                let skip = lazy.bom.min(lazy.bytes.len());
-                let text =
-                    decode_file_text_errored(&lazy.bytes[skip..], lazy.encoding, &lazy.errors)?;
-                let (text, _) = translate_read_newlines(&text, lazy.newline);
-                (text.chars().count(), None)
+        if !matches!(whence, 0..=2) {
+            return Err(FileError::Value(
+                "seek() whence must be 0, 1 or 2".to_string(),
+            ));
+        }
+        if self.binary {
+            let len = match inner.body.as_ref() {
+                Some(FileBody::Read(text)) => text.char_len,
+                Some(FileBody::ReadBytes(bytes)) => bytes.len(),
+                Some(FileBody::ReadLazy(lazy)) => {
+                    let skip = lazy.bom.min(lazy.bytes.len());
+                    let text =
+                        decode_file_text_errored(&lazy.bytes[skip..], lazy.encoding, &lazy.errors)?;
+                    let (text, _) = translate_read_newlines(&text, lazy.newline);
+                    text.chars().count()
+                }
+                Some(FileBody::Write(_)) | Some(FileBody::ReadWrite(_)) => inner.file_len as usize,
+                _ => return Err(FileError::Closed),
+            };
+            let base = match whence {
+                0 => 0,
+                1 => i64::try_from(inner.cursor).unwrap_or(i64::MAX),
+                _ => i64::try_from(len).unwrap_or(i64::MAX),
+            };
+            let target = base
+                .checked_add(offset)
+                .ok_or_else(|| FileError::Value("seek() offset is out of range".to_string()))?;
+            if target < 0 {
+                return Err(FileError::Os("invalid argument".to_string()));
             }
-            Some(FileBody::Write(_)) => (inner.file_len as usize, None),
-            Some(FileBody::ReadWrite(file)) => {
-                if self.binary {
-                    (inner.file_len as usize, None)
-                } else if whence == 0 && offset == 0 {
-                    (0, None)
-                } else {
-                    let bytes = read_whole_file_for_seek(file)?;
-                    let skip = inner.bom.min(bytes.len());
-                    (0, Some((bytes, skip)))
+            let target = usize::try_from(target).unwrap_or(usize::MAX);
+            inner.read_buf.clear();
+            inner.read_pos = 0;
+            inner.read_eof = false;
+            reset_decoded(&mut inner);
+            inner.text_read_dirty = false;
+            if matches!(inner.body.as_ref(), Some(FileBody::ReadWrite(_))) {
+                let byte_target = u64::try_from(target).unwrap_or(u64::MAX);
+                let Some(FileBody::ReadWrite(file)) = inner.body.as_mut() else {
+                    unreachable!()
+                };
+                use std::io::Seek as _;
+                file.seek(std::io::SeekFrom::Start(byte_target))
+                    .map_err(|error| FileError::Os(error.to_string()))?;
+                inner.raw_pos = byte_target;
+                inner.bom_skip = 0;
+            } else if matches!(inner.body.as_ref(), Some(FileBody::Write(_))) {
+                let byte_target = u64::try_from(target).unwrap_or(u64::MAX);
+                let Some(FileBody::Write(file)) = inner.body.as_mut() else {
+                    unreachable!()
+                };
+                use std::io::Seek as _;
+                file.seek(std::io::SeekFrom::Start(byte_target))
+                    .map_err(|error| FileError::Os(error.to_string()))?;
+                inner.raw_pos = byte_target;
+            }
+            inner.cursor = target;
+            let text_byte = match inner.body.as_ref() {
+                Some(FileBody::Read(text)) => Some(text.byte_at_char(target)),
+                _ => None,
+            };
+            if let Some(byte) = text_byte {
+                inner.text_byte = byte;
+            }
+            return Ok(());
+        }
+        let resolved = inner.resolved;
+        let newline = self.newline;
+        let bom = inner.bom;
+        let Some(mut body) = inner.body.take() else {
+            return Err(FileError::Closed);
+        };
+        let result = (|| -> Result<(), FileError> {
+            match &mut body {
+                FileBody::Read(text) => {
+                    let base = match whence {
+                        0 => 0,
+                        1 => i64::try_from(inner.cursor).unwrap_or(i64::MAX),
+                        _ => i64::try_from(text.char_len).unwrap_or(i64::MAX),
+                    };
+                    let target = base.checked_add(offset).ok_or_else(|| {
+                        FileError::Value("seek() offset is out of range".to_string())
+                    })?;
+                    if target < 0 {
+                        return Err(FileError::Os("invalid argument".to_string()));
+                    }
+                    let target = usize::try_from(target).unwrap_or(usize::MAX);
+                    inner.cursor = target;
+                    inner.text_byte = text.byte_at_char(target);
+                    Ok(())
+                }
+                FileBody::ReadBytes(bytes) => {
+                    let len = bytes.len();
+                    let base = match whence {
+                        0 => 0,
+                        1 => i64::try_from(inner.cursor).unwrap_or(i64::MAX),
+                        _ => i64::try_from(len).unwrap_or(i64::MAX),
+                    };
+                    let target = base.checked_add(offset).ok_or_else(|| {
+                        FileError::Value("seek() offset is out of range".to_string())
+                    })?;
+                    if target < 0 {
+                        return Err(FileError::Os("invalid argument".to_string()));
+                    }
+                    inner.cursor = usize::try_from(target).unwrap_or(usize::MAX);
+                    Ok(())
+                }
+                FileBody::ReadLazy(lazy) => {
+                    let skip = lazy.bom.min(lazy.bytes.len());
+                    let text =
+                        decode_file_text_errored(&lazy.bytes[skip..], lazy.encoding, &lazy.errors)?;
+                    let (text, _) = translate_read_newlines(&text, lazy.newline);
+                    let char_len = text.chars().count();
+                    let base = match whence {
+                        0 => 0,
+                        1 => i64::try_from(inner.cursor).unwrap_or(i64::MAX),
+                        _ => i64::try_from(char_len).unwrap_or(i64::MAX),
+                    };
+                    let target = base.checked_add(offset).ok_or_else(|| {
+                        FileError::Value("seek() offset is out of range".to_string())
+                    })?;
+                    if target < 0 {
+                        return Err(FileError::Os("invalid argument".to_string()));
+                    }
+                    let target = usize::try_from(target).unwrap_or(usize::MAX);
+                    inner.read_buf.clear();
+                    inner.read_pos = 0;
+                    inner.read_eof = false;
+                    reset_decoded(&mut inner);
+                    inner.text_read_dirty = false;
+                    inner.cursor = target;
+                    Ok(())
+                }
+                FileBody::Write(file) => {
+                    let (target, byte_target) = plan_write_text_seek(
+                        &self.path,
+                        whence,
+                        offset,
+                        inner.cursor,
+                        inner.file_len,
+                        bom,
+                        resolved,
+                        newline,
+                        &self.errors,
+                    )?;
+                    use std::io::Seek as _;
+                    file.seek(std::io::SeekFrom::Start(byte_target))
+                        .map_err(|error| FileError::Os(error.to_string()))?;
+                    inner.raw_pos = byte_target;
+                    inner.cursor = target;
+                    Ok(())
+                }
+                FileBody::ReadWrite(file) => {
+                    let original = inner.raw_pos;
+                    let plan = plan_read_write_text_seek(
+                        file,
+                        whence,
+                        offset,
+                        inner.cursor,
+                        bom,
+                        resolved,
+                        newline,
+                        &self.errors,
+                    );
+                    let (target, byte_target) = match plan {
+                        Ok(plan) => plan,
+                        Err(error) => {
+                            use std::io::Seek as _;
+                            let _ = file.seek(std::io::SeekFrom::Start(original));
+                            return Err(error);
+                        }
+                    };
+                    use std::io::Seek as _;
+                    file.seek(std::io::SeekFrom::Start(byte_target))
+                        .map_err(|error| FileError::Os(error.to_string()))?;
+                    inner.read_buf.clear();
+                    inner.read_pos = 0;
+                    inner.read_eof = false;
+                    reset_decoded(&mut inner);
+                    inner.text_read_dirty = false;
+                    inner.raw_pos = byte_target;
+                    inner.bom_skip = 0;
+                    inner.cursor = target;
+                    Ok(())
+                }
+                FileBody::Pipe(_) | FileBody::Raw(_) => {
+                    Err(FileError::Os("Illegal seek (os error 29)".to_string()))
                 }
             }
-            _ => return Err(FileError::Closed),
-        };
-        let char_len = if let Some((bytes, skip)) = &text_content {
-            let (text, _) =
-                decode_read_whole(&bytes[*skip..], inner.resolved, self.newline, &self.errors)?;
-            text.chars().count()
-        } else {
-            len
-        };
-        let base = match whence {
-            0 => 0,
-            1 => i64::try_from(inner.cursor).unwrap_or(i64::MAX),
-            2 => i64::try_from(char_len).unwrap_or(i64::MAX),
-            _ => {
-                return Err(FileError::Value(
-                    "seek() whence must be 0, 1 or 2".to_string(),
-                ))
+        })();
+        inner.body = Some(body);
+        result
+    }
+
+    fn prepare_write_state(&self, inner: &mut FileInner) -> Result<(), FileError> {
+        if !self.binary && inner.seekable && inner.text_read_dirty {
+            if !inner.write_buf.is_empty() {
+                flush_write_buffer(inner)?;
             }
-        };
-        let target = base
-            .checked_add(offset)
-            .ok_or_else(|| FileError::Value("seek() offset is out of range".to_string()))?;
-        if target < 0 {
-            return Err(FileError::Os("invalid argument".to_string()));
+            if !inner.append {
+                let byte_target = text_cursor_byte_offset(inner, self.newline, &self.errors)?;
+                inner.read_buf.clear();
+                inner.read_pos = 0;
+                inner.read_eof = false;
+                reset_decoded(inner);
+                inner.text_read_dirty = false;
+                let FileInner {
+                    body,
+                    raw_pos,
+                    bom_skip,
+                    ..
+                } = inner;
+                if let Some(FileBody::ReadWrite(file)) = body.as_mut() {
+                    use std::io::Seek as _;
+                    file.seek(std::io::SeekFrom::Start(byte_target))
+                        .map_err(|error| FileError::Os(error.to_string()))?;
+                    *raw_pos = byte_target;
+                }
+                *bom_skip = 0;
+                return Ok(());
+            }
+            inner.read_buf.clear();
+            inner.read_pos = 0;
+            inner.read_eof = false;
+            reset_decoded(inner);
+            inner.text_read_dirty = false;
+            return Ok(());
         }
-        let target = usize::try_from(target).unwrap_or(usize::MAX);
+        if inner.read_buf.is_empty() {
+            if inner.decoded_eof || !inner.decoded.is_empty() {
+                reset_decoded(inner);
+            }
+            return Ok(());
+        }
+        let unread = inner.read_buf.len().saturating_sub(inner.read_pos);
+        if inner.seekable && unread > 0 && !inner.append {
+            let target = inner.raw_pos.saturating_sub(unread as u64);
+            let FileInner { body, raw_pos, .. } = inner;
+            if let Some(FileBody::ReadWrite(file)) = body.as_mut() {
+                use std::io::Seek as _;
+                file.seek(std::io::SeekFrom::Start(target))
+                    .map_err(|error| FileError::Os(error.to_string()))?;
+                *raw_pos = target;
+            }
+        }
         inner.read_buf.clear();
         inner.read_pos = 0;
         inner.read_eof = false;
-        if matches!(inner.body.as_ref(), Some(FileBody::ReadWrite(_))) {
-            let byte_target = if self.binary {
-                u64::try_from(target).unwrap_or(u64::MAX)
-            } else if target == 0 {
-                inner.bom as u64
-            } else if let Some((bytes, skip)) = text_content {
-                let needed = target.min(char_len);
-                let offset = text_prefix_bytes(
-                    &bytes[skip..],
-                    inner.resolved,
-                    self.newline,
-                    &self.errors,
-                    needed,
-                )?;
-                (skip + offset) as u64
-            } else {
-                u64::try_from(target).unwrap_or(u64::MAX)
-            };
-            let Some(FileBody::ReadWrite(file)) = inner.body.as_mut() else {
-                unreachable!()
-            };
-            use std::io::Seek as _;
-            file.seek(std::io::SeekFrom::Start(byte_target))
-                .map_err(|error| FileError::Os(error.to_string()))?;
-            inner.raw_pos = byte_target;
-            inner.bom_skip = 0;
-        } else if matches!(inner.body.as_ref(), Some(FileBody::Write(_))) {
-            let byte_target = u64::try_from(target).unwrap_or(u64::MAX);
-            let Some(FileBody::Write(file)) = inner.body.as_mut() else {
-                unreachable!()
-            };
-            use std::io::Seek as _;
-            file.seek(std::io::SeekFrom::Start(byte_target))
-                .map_err(|error| FileError::Os(error.to_string()))?;
-            inner.raw_pos = byte_target;
-        }
-        inner.cursor = target;
+        reset_decoded(inner);
         Ok(())
     }
 }
@@ -5374,25 +6351,89 @@ fn write_direct(inner: &mut FileInner, data: &[u8]) -> Result<(), FileError> {
     Ok(())
 }
 
-fn prepare_write_state(inner: &mut FileInner) -> Result<(), FileError> {
-    let unread = inner.read_buf.len().saturating_sub(inner.read_pos);
-    if inner.read_buf.is_empty() {
-        return Ok(());
+fn clear_decoded_buffer(inner: &mut FileInner) {
+    inner.decoded.clear();
+    inner.decoded_pos = 0;
+    inner.decoded_ascii = true;
+    inner.decoded_events.clear();
+    inner.decoded_event_idx = 0;
+}
+
+fn reset_decoded(inner: &mut FileInner) {
+    clear_decoded_buffer(inner);
+    inner.decoded_eof = false;
+}
+
+fn scan_chars_to(text: &str, start_byte: usize, max_chars: Option<usize>) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let limit = max_chars.unwrap_or(usize::MAX);
+    let mut index = start_byte;
+    let mut chars = 0usize;
+    while index < len && chars < limit {
+        let byte = bytes[index];
+        let step = if byte < 0x80 {
+            1
+        } else if byte < 0xE0 {
+            2
+        } else if byte < 0xF0 {
+            3
+        } else {
+            4
+        };
+        index += step;
+        chars += 1;
     }
-    if inner.seekable && unread > 0 && !inner.append {
-        let target = inner.raw_pos.saturating_sub(unread as u64);
-        let FileInner { body, raw_pos, .. } = inner;
-        if let Some(FileBody::ReadWrite(file)) = body.as_mut() {
-            use std::io::Seek as _;
-            file.seek(std::io::SeekFrom::Start(target))
-                .map_err(|error| FileError::Os(error.to_string()))?;
-            *raw_pos = target;
+    (index, chars)
+}
+
+fn count_chars_bytes(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|byte| (**byte & 0xC0) != 0x80).count()
+}
+
+fn text_cursor_byte_offset(
+    inner: &mut FileInner,
+    newline: NewlineMode,
+    errors: &str,
+) -> Result<u64, FileError> {
+    let cursor = inner.cursor;
+    if cursor == 0 {
+        return Ok(inner.bom as u64);
+    }
+    let bom = inner.bom;
+    let resolved = inner.resolved;
+    let FileInner { body, .. } = inner;
+    let Some(FileBody::ReadWrite(file)) = body.as_mut() else {
+        return Ok(u64::try_from(cursor).unwrap_or(u64::MAX));
+    };
+    let bytes = read_whole_file_for_seek(file)?;
+    let skip = bom.min(bytes.len());
+    let offset = text_prefix_bytes(&bytes[skip..], resolved, newline, errors, cursor)?;
+    Ok((skip + offset) as u64)
+}
+
+fn write_text_payload(
+    inner: &mut FileInner,
+    bom: &[u8],
+    data: &[u8],
+    line_flush: bool,
+) -> Result<(), FileError> {
+    if inner.seekable {
+        if let Some(cap) = buffer_capacity(inner.buffer_mode) {
+            if !bom.is_empty() {
+                inner.write_buf.extend_from_slice(bom);
+            }
+            inner.write_buf.extend_from_slice(data);
+            if line_flush || inner.write_buf.len() >= cap {
+                flush_write_buffer(inner)?;
+            }
+            return Ok(());
         }
     }
-    inner.read_buf.clear();
-    inner.read_pos = 0;
-    inner.read_eof = false;
-    Ok(())
+    if !bom.is_empty() {
+        write_direct(inner, bom)?;
+    }
+    write_direct(inner, data)
 }
 
 fn write_file_payload(
@@ -5578,86 +6619,232 @@ fn binary_readline_buffered(
     Ok(if data.is_empty() { None } else { Some(data) })
 }
 
-fn read_write_text_buffered(
+fn ensure_decoded(
     inner: &mut FileInner,
     resolved: FileEncoding,
     newline: NewlineMode,
     errors: &str,
-    max: Option<usize>,
-    line: bool,
-) -> Result<(String, u8), FileError> {
+) -> Result<(), FileError> {
     let cap = buffer_capacity(inner.buffer_mode).unwrap_or(FILE_DEFAULT_BUFFER_SIZE);
-    if max == Some(0) {
-        return Ok((String::new(), 0));
-    }
-    let mut out = String::new();
-    let mut mask = 0u8;
     loop {
-        if max.is_some_and(|m| out.chars().count() >= m) {
-            break;
+        if inner.decoded_pos < inner.decoded.len() {
+            return Ok(());
+        }
+        if !inner.decoded.is_empty() {
+            clear_decoded_buffer(inner);
+        }
+        if inner.decoded_eof {
+            return Ok(());
         }
         if inner.read_pos >= inner.read_buf.len() {
             inner.read_buf.clear();
             inner.read_pos = 0;
             if inner.read_eof {
-                break;
+                inner.decoded_eof = true;
+                return Ok(());
             }
             fill_read_buffer(inner, cap)?;
             if inner.read_buf.is_empty() {
                 if inner.read_eof {
-                    break;
+                    inner.decoded_eof = true;
+                    return Ok(());
                 }
                 continue;
             }
-            continue;
         }
         let eof = inner.read_eof;
-        let remaining = max.map(|m| m.saturating_sub(out.chars().count()));
         let base = inner.read_pos;
-        let d = decode_text_pipeline(
-            &inner.read_buf[inner.read_pos..],
-            resolved,
-            errors,
-            newline,
-            line,
-            remaining,
-            eof,
-            base,
-        )?;
-        let chars = d.text.chars().count();
-        out.push_str(&d.text);
-        mask |= d.mask;
-        inner.read_pos += d.consumed;
+        let mut events: Vec<u64> = Vec::new();
+        let (text, consumed, _status) = {
+            let d = decode_text_pipeline(
+                &inner.read_buf[inner.read_pos..],
+                resolved,
+                errors,
+                newline,
+                false,
+                None,
+                eof,
+                base,
+                Some(&mut events),
+            )?;
+            (d.text, d.consumed, d.status)
+        };
+        if !text.is_empty() {
+            let offset = inner.decoded.len();
+            inner.decoded_ascii = text.is_ascii();
+            inner.decoded.push_str(&text);
+            if !events.is_empty() {
+                let shift = (offset as u64) << 3;
+                inner
+                    .decoded_events
+                    .extend(events.into_iter().map(|event| event + shift));
+            }
+        }
+        inner.read_pos += consumed;
+        if inner.read_pos >= inner.read_buf.len() {
+            inner.read_buf.clear();
+            inner.read_pos = 0;
+            if inner.read_eof {
+                inner.decoded_eof = true;
+            }
+        }
+        if !inner.decoded.is_empty() {
+            return Ok(());
+        }
+        if inner.decoded_eof {
+            return Ok(());
+        }
+        if inner.read_pos > 0 {
+            let remaining = inner.read_buf.len() - inner.read_pos;
+            if remaining == 0 {
+                inner.read_buf.clear();
+                inner.read_pos = 0;
+            } else {
+                inner.read_buf.copy_within(inner.read_pos.., 0);
+                inner.read_buf.truncate(remaining);
+                inner.read_pos = 0;
+            }
+        }
+        if inner.read_eof {
+            if consumed == 0 {
+                inner.decoded_eof = true;
+                return Ok(());
+            }
+            continue;
+        }
+        fill_read_buffer(inner, cap)?;
+    }
+}
+
+/// Consumes newline events up to `end_byte`, returning the newline kind mask.
+fn consume_decoded_events(inner: &mut FileInner, end_byte: usize) -> u8 {
+    let mut mask = 0u8;
+    while inner.decoded_event_idx < inner.decoded_events.len() {
+        let event = inner.decoded_events[inner.decoded_event_idx];
+        let position = (event >> 3) as usize;
+        if position > end_byte {
+            break;
+        }
+        mask |= (event & 7) as u8;
+        inner.decoded_event_idx += 1;
+    }
+    mask
+}
+
+fn read_decoded_text(
+    inner: &mut FileInner,
+    resolved: FileEncoding,
+    newline: NewlineMode,
+    errors: &str,
+    max: Option<usize>,
+) -> Result<(String, u8), FileError> {
+    if max == Some(0) {
+        return Ok((String::new(), 0));
+    }
+    let mut out = String::new();
+    let mut mask = 0u8;
+    let mut remaining = max;
+    loop {
+        ensure_decoded(inner, resolved, newline, errors)?;
+        if inner.decoded_pos >= inner.decoded.len() {
+            break;
+        }
+        let start = inner.decoded_pos;
+        let len = inner.decoded.len();
+        let (end, chars) = if inner.decoded_ascii {
+            match remaining {
+                Some(limit) => {
+                    let end = start.saturating_add(limit).min(len);
+                    (end, end - start)
+                }
+                None => (len, len - start),
+            }
+        } else {
+            match remaining {
+                Some(limit) => scan_chars_to(&inner.decoded, start, Some(limit)),
+                None => {
+                    let chars = count_chars_bytes(&inner.decoded.as_bytes()[start..]);
+                    (len, chars)
+                }
+            }
+        };
+        if end > start {
+            out.push_str(&inner.decoded[start..end]);
+        }
+        inner.decoded_pos = end;
         inner.cursor = inner.cursor.saturating_add(chars);
-        match d.status {
-            DStatus::Done => {
-                if inner.read_eof && inner.read_pos >= inner.read_buf.len() {
-                    break;
-                }
-                if line && chars > 0 {
-                    break;
-                }
-                if max.is_some_and(|m| out.chars().count() >= m) {
-                    break;
-                }
-                break;
-            }
-            DStatus::NeedMore => {
-                if inner.read_eof {
-                    break;
-                }
-                if inner.read_pos >= inner.read_buf.len() {
-                    inner.read_buf.clear();
-                    inner.read_pos = 0;
-                }
-                fill_read_buffer(inner, cap)?;
-                if inner.read_buf.len() == inner.read_pos && inner.read_eof {
-                    break;
-                }
-            }
+        if let Some(rem) = remaining.as_mut() {
+            *rem = rem.saturating_sub(chars);
+        }
+        mask |= consume_decoded_events(inner, end);
+        if remaining == Some(0) || end == start {
+            break;
         }
     }
     Ok((out, mask))
+}
+
+fn read_decoded_line(
+    inner: &mut FileInner,
+    resolved: FileEncoding,
+    newline: NewlineMode,
+    errors: &str,
+    max: Option<usize>,
+) -> Result<(Option<String>, u8), FileError> {
+    if max == Some(0) {
+        return Ok((Some(String::new()), 0));
+    }
+    let mut out = String::new();
+    let mut out_chars = 0usize;
+    let mut mask = 0u8;
+    loop {
+        ensure_decoded(inner, resolved, newline, errors)?;
+        if inner.decoded_pos >= inner.decoded.len() {
+            if inner.decoded_eof {
+                return Ok((if out.is_empty() { None } else { Some(out) }, mask));
+            }
+            continue;
+        }
+        let start = inner.decoded_pos;
+        let len = inner.decoded.len();
+        let allowed = max.map(|limit| limit.saturating_sub(out_chars));
+        if allowed == Some(0) {
+            return Ok((Some(out), mask));
+        }
+        let ascii = inner.decoded_ascii;
+        let (line_rel, terminated) =
+            find_line_end_bytes(&inner.decoded.as_bytes()[start..], newline);
+        let line_end = start + line_rel;
+        let (end_byte, chars_taken) = if ascii {
+            match allowed {
+                Some(allowed) if allowed < line_rel => (start + allowed, allowed),
+                _ => (line_end, line_rel),
+            }
+        } else {
+            let line_chars = count_chars_bytes(&inner.decoded.as_bytes()[start..line_end]);
+            match allowed {
+                Some(allowed) if allowed < line_chars => {
+                    scan_chars_to(&inner.decoded, start, Some(allowed))
+                }
+                _ => (line_end, line_chars),
+            }
+        };
+        let line_consumed = terminated && end_byte == line_end;
+        let reached_limit = allowed.is_some_and(|allowed| chars_taken >= allowed);
+        if end_byte > start {
+            out.push_str(&inner.decoded[start..end_byte]);
+        }
+        out_chars += chars_taken;
+        inner.decoded_pos = end_byte;
+        inner.cursor = inner.cursor.saturating_add(chars_taken);
+        mask |= consume_decoded_events(inner, end_byte);
+        if line_consumed || reached_limit {
+            return Ok((Some(out), mask));
+        }
+        if inner.decoded_pos >= len && inner.decoded_eof {
+            return Ok((Some(out), mask));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5674,8 +6861,17 @@ fn decode_from_char_cursor(
     let mut consumed_prefix = 0usize;
     let mut prefix_mask = 0u8;
     if cursor > 0 {
-        let prefix =
-            decode_text_pipeline(raw, encoding, errors, newline, false, Some(cursor), true, 0)?;
+        let prefix = decode_text_pipeline(
+            raw,
+            encoding,
+            errors,
+            newline,
+            false,
+            Some(cursor),
+            true,
+            0,
+            None,
+        )?;
         consumed_prefix = prefix.consumed;
         prefix_mask = prefix.mask;
         if prefix.text.chars().count() < cursor {
@@ -5691,6 +6887,7 @@ fn decode_from_char_cursor(
         max,
         true,
         consumed_prefix,
+        None,
     )?;
     let at_end = consumed_prefix + rest.consumed >= raw.len();
     Ok((
@@ -5699,16 +6896,6 @@ fn decode_from_char_cursor(
         prefix_mask | rest.mask,
         at_end,
     ))
-}
-
-fn decode_read_whole(
-    raw: &[u8],
-    encoding: FileEncoding,
-    newline: NewlineMode,
-    errors: &str,
-) -> Result<(String, u8), FileError> {
-    let out = decode_text_pipeline(raw, encoding, errors, newline, false, None, true, 0)?;
-    Ok((out.text, out.mask))
 }
 
 fn text_prefix_bytes(
@@ -5730,8 +6917,132 @@ fn text_prefix_bytes(
         Some(needed_chars),
         true,
         0,
+        None,
     )?;
     Ok(out.consumed)
+}
+
+fn text_byte_target(
+    raw: &[u8],
+    skip: usize,
+    resolved: FileEncoding,
+    newline: NewlineMode,
+    errors: &str,
+    target: usize,
+    char_len: usize,
+) -> Result<u64, FileError> {
+    let needed = target.min(char_len);
+    let offset = text_prefix_bytes(&raw[skip..], resolved, newline, errors, needed)?;
+    let mut byte = skip.saturating_add(offset);
+    if target > char_len {
+        byte = byte.saturating_add(target - char_len);
+    }
+    Ok(u64::try_from(byte).unwrap_or(u64::MAX))
+}
+
+fn text_snapshot_from_disk(
+    path: &str,
+    resolved: FileEncoding,
+    newline: NewlineMode,
+    errors: &str,
+    bom: usize,
+) -> Result<Option<(Vec<u8>, usize, usize)>, FileError> {
+    if path.starts_with('<') {
+        return Ok(None);
+    }
+    use std::io::Read as _;
+    let Ok(mut probe) = std::fs::File::open(path) else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    probe
+        .read_to_end(&mut bytes)
+        .map_err(|error| FileError::Os(error.to_string()))?;
+    let skip = bom.min(bytes.len());
+    let text = decode_file_text_errored(&bytes[skip..], resolved, errors)?;
+    let (translated, _) = translate_read_newlines(&text, newline);
+    Ok(Some((bytes, skip, translated.chars().count())))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_write_text_seek(
+    path: &str,
+    whence: i64,
+    offset: i64,
+    cursor: usize,
+    file_len: u64,
+    bom: usize,
+    resolved: FileEncoding,
+    newline: NewlineMode,
+    errors: &str,
+) -> Result<(usize, u64), FileError> {
+    let snapshot = text_snapshot_from_disk(path, resolved, newline, errors, bom)?;
+    let char_len = match &snapshot {
+        Some((_, _, chars)) => *chars,
+        None => usize::try_from(file_len).unwrap_or(usize::MAX),
+    };
+    let base = match whence {
+        0 => 0,
+        1 => i64::try_from(cursor).unwrap_or(i64::MAX),
+        _ => i64::try_from(char_len).unwrap_or(i64::MAX),
+    };
+    let target = base
+        .checked_add(offset)
+        .ok_or_else(|| FileError::Value("seek() offset is out of range".to_string()))?;
+    if target < 0 {
+        return Err(FileError::Os("invalid argument".to_string()));
+    }
+    let target = usize::try_from(target).unwrap_or(usize::MAX);
+    let byte_target = if target == 0 {
+        bom as u64
+    } else if let Some((bytes, skip, chars)) = snapshot {
+        text_byte_target(&bytes, skip, resolved, newline, errors, target, chars)?
+    } else {
+        u64::try_from(target).unwrap_or(u64::MAX)
+    };
+    Ok((target, byte_target))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_read_write_text_seek(
+    file: &mut std::fs::File,
+    whence: i64,
+    offset: i64,
+    cursor: usize,
+    bom: usize,
+    resolved: FileEncoding,
+    newline: NewlineMode,
+    errors: &str,
+) -> Result<(usize, u64), FileError> {
+    let (char_len, content) = if whence == 0 && offset == 0 {
+        (0usize, None)
+    } else {
+        let bytes = read_whole_file_for_seek(file)?;
+        let skip = bom.min(bytes.len());
+        let text = decode_file_text_errored(&bytes[skip..], resolved, errors)?;
+        let (translated, _) = translate_read_newlines(&text, newline);
+        (translated.chars().count(), Some((bytes, skip)))
+    };
+    let base = match whence {
+        0 => 0,
+        1 => i64::try_from(cursor).unwrap_or(i64::MAX),
+        _ => i64::try_from(char_len).unwrap_or(i64::MAX),
+    };
+    let target = base
+        .checked_add(offset)
+        .ok_or_else(|| FileError::Value("seek() offset is out of range".to_string()))?;
+    if target < 0 {
+        return Err(FileError::Os("invalid argument".to_string()));
+    }
+    let target = usize::try_from(target).unwrap_or(usize::MAX);
+    let byte_target = if target == 0 {
+        bom as u64
+    } else if let Some((bytes, skip)) = &content {
+        text_byte_target(bytes, *skip, resolved, newline, errors, target, char_len)?
+    } else {
+        u64::try_from(target).unwrap_or(u64::MAX)
+    };
+    Ok((target, byte_target))
 }
 
 fn read_whole_file_for_seek(file: &mut std::fs::File) -> Result<Vec<u8>, FileError> {
@@ -5954,22 +7265,155 @@ pub(crate) struct NamespaceState {
     pub(crate) pairs: Vec<(String, i64)>,
 }
 
+/// Number of inline attribute slots available on a compact instance.
+pub(crate) const INLINE_ATTR_SLOTS: usize = 6;
+
+/// Invalid tagged value used as the "absent" sentinel of an inline slot.
+/// Its low bits are `0b11`, which no valid runtime value uses.
+pub(crate) const INLINE_ATTR_UNSET: i64 = 3;
+
+/// Sentinel published in [`Attributes::generic`] while a generic table is
+/// being built.
+const GENERIC_SPILLING: *mut GenericAttrs = std::ptr::without_provenance_mut(1);
+
+const ORDER_LEN_MASK: u64 = 0b111;
+const ORDER_SLOT_SHIFT: u32 = 3;
+const ORDER_SLOT_BITS: u32 = 3;
+const ORDER_SLOT_MASK: u64 = (1 << ORDER_SLOT_BITS) - 1;
+/// Low bits of [`Attributes::state`] holding the packed insertion order.
+const ORDER_MASK: u64 = (1 << 21) - 1;
+/// Increment of the mutation version stored above the order bits.
+const VERSION_STEP: u64 = 1 << 21;
+
+const INLINE_SLOT_CACHE_SLOTS: usize = 256;
+const INLINE_SLOT_NAME_MAX: usize = 24;
+
+/// One immutable class-layout attribute name.
+struct ShapeEntry {
+    name: Box<str>,
+}
+
+/// Append-only per-class map of the first [`INLINE_ATTR_SLOTS`] attribute
+/// names to inline slot indices. Shared by every instance of a class.
+pub(crate) struct AttrShape {
+    lock: Mutex<()>,
+    len: AtomicU8,
+    names: [AtomicPtr<ShapeEntry>; INLINE_ATTR_SLOTS],
+}
+
+impl AttrShape {
+    fn new() -> AttrShape {
+        AttrShape {
+            lock: Mutex::new(()),
+            len: AtomicU8::new(0),
+            names: std::array::from_fn(|_| AtomicPtr::new(ptr::null_mut())),
+        }
+    }
+
+    #[inline]
+    fn lock(&self) -> MutexGuard<'_, ()> {
+        self.lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Finds `bytes` in the append-only shape without taking the lock.
+    #[inline]
+    fn lookup_bytes(&self, bytes: &[u8]) -> Option<usize> {
+        let len = self.len.load(std::sync::atomic::Ordering::Acquire) as usize;
+        for (slot, name) in self.names.iter().enumerate().take(len) {
+            let entry = name.load(std::sync::atomic::Ordering::Acquire);
+            if entry.is_null() {
+                continue;
+            }
+            // SAFETY: entries are immutable once published and freed only by
+            // `Drop`, after the owning class is unreachable.
+            let entry = unsafe { &*entry };
+            if entry.name.as_bytes() == bytes {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    /// Returns the slot of `name`, appending it when the shape still has
+    /// room. `None` means the shape is full.
+    fn slot_or_insert(&self, name: &str) -> Option<usize> {
+        if let Some(slot) = self.lookup_bytes(name.as_bytes()) {
+            return Some(slot);
+        }
+        if self.len.load(std::sync::atomic::Ordering::Acquire) as usize >= INLINE_ATTR_SLOTS {
+            return None;
+        }
+        let _guard = self.lock();
+        if let Some(slot) = self.lookup_bytes(name.as_bytes()) {
+            return Some(slot);
+        }
+        let slot = self.len.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        if slot >= INLINE_ATTR_SLOTS {
+            return None;
+        }
+        let entry = Box::into_raw(Box::new(ShapeEntry { name: name.into() }));
+        // Publish the entry before the length that makes it visible.
+        self.names[slot].store(entry, std::sync::atomic::Ordering::Release);
+        self.len
+            .store((slot + 1) as u8, std::sync::atomic::Ordering::Release);
+        Some(slot)
+    }
+}
+
+impl Drop for AttrShape {
+    fn drop(&mut self) {
+        for name in &mut self.names {
+            let entry = *name.get_mut();
+            if !entry.is_null() {
+                // SAFETY: every published pointer came from `Box::into_raw`
+                // and is freed exactly once here.
+                drop(unsafe { Box::from_raw(entry) });
+            }
+        }
+    }
+}
+
 /// Attribute table of a class instance.
 ///
-/// Names are shared through a bounded thread-local interner ([`AttrName`]), so
-/// only the values are GC edges and setting a common attribute name on many
-/// instances does not allocate a fresh string for each one. The table has its
-/// own mutex: [`Attributes::set`] and the collector's trace both hold it,
-/// which serialises an insertion with the marker's black transition without
-/// blocking user code (no user call runs under the lock).
-///
-/// Visible attributes normally live in `entries`. Once Python asks for
-/// `obj.__dict__`, [`Attributes::ensure_live_dict`] moves them into a real
-/// dict and records it under [`LIVE_DICT_KEY`]; attribute reads and writes then
-/// go through that mapping, so `obj.__dict__` is the instance dictionary
-/// CPython exposes instead of a snapshot. Reserved `\0`-prefixed names (native
-/// payloads) never enter the mapping.
+/// Ordinary instances created from a class use the compact inline layout: a
+/// pointer to the class's append-only [`AttrShape`], six atomic value slots,
+/// one packed atomic word holding the per-instance insertion order and
+/// mutation version, and a lazily-created [`GenericAttrs`] fallback for
+/// reserved names, overflow, live `__dict__` mappings and concurrent spill
+/// relocation. Instances without a class state fall back to the generic table
+/// from the start.
+#[repr(C)]
 pub(crate) struct Attributes {
+    shape: AtomicPtr<AttrShape>,
+    slots: [AtomicI64; INLINE_ATTR_SLOTS],
+    generic: AtomicPtr<GenericAttrs>,
+    /// Packed per-instance insertion order and mutation version: the low
+    /// [`ORDER_MASK`] bits hold the order (length in the low three bits and
+    /// position `i`'s slot index at bits `3 + 3*i`); the high bits hold the
+    /// mutation version, stepped by [`VERSION_STEP`] whenever the visible
+    /// attribute state changes.
+    state: AtomicU64,
+}
+
+const _: () = assert!(std::mem::size_of::<Attributes>() == 72);
+
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        let pointer = *self.generic.get_mut();
+        if !pointer.is_null() && pointer != GENERIC_SPILLING {
+            // SAFETY: the generic table is owned by this attribute table and
+            // allocated by `Box::into_raw`.
+            drop(unsafe { Box::from_raw(pointer) });
+        }
+    }
+}
+
+/// Generic attribute table holding the full mutex-protected implementation:
+/// insertion-ordered entries, the bounded name interner, reserved names, the
+/// live `__dict__` mapping and batch operations.
+pub(crate) struct GenericAttrs {
     table: Mutex<AttrTable>,
     /// Set once any entry has ever been inserted. Only ever flips false→true,
     /// so `get` can skip both table locks when the table is still empty. A
@@ -5980,6 +7424,10 @@ pub(crate) struct Attributes {
     /// attribute access; a table that never held one answers them with a single
     /// atomic load instead of locking and hashing.
     has_reserved: AtomicBool,
+    /// Set once any hidden `__slots__` entry (`\0slot:<name>`) was stored. A
+    /// visible lookup on such an instance must prefer the hidden slot value
+    /// over a shadowing live-dict entry.
+    hidden_slots: AtomicBool,
     /// One bit per hash bucket of the reserved names ever stored here. A probe
     /// for a payload that cannot be present (`as_list` on a `deque`, `as_str`
     /// on a `BytesIO`, ...) answers from this word alone instead of locking
@@ -5988,11 +7436,6 @@ pub(crate) struct Attributes {
     reserved_mask: AtomicU64,
     /// Live instance mapping (`0` when `__dict__` was never materialised).
     live: AtomicI64,
-    /// Per-instance mutation version; bumped whenever this table's visible
-    /// attribute state changes. Memoised attribute lookups key on this instead
-    /// of a process-global epoch, so unrelated instances' writes keep their
-    /// cache entries valid.
-    version: AtomicU64,
 }
 
 /// Attribute tables up to this size are searched linearly, avoiding the name
@@ -6003,6 +7446,16 @@ const SMALL_ATTR_SCAN: usize = 16;
 /// edge. Python never observes it as an attribute: visible lookup reads the
 /// mapping itself, and `dir` deduplicates the `__dict__` name it already adds.
 const LIVE_DICT_KEY: &str = "__dict__";
+
+/// Reserved attribute-table prefix under which `__slots__` values are stored.
+/// Slot attributes live in hidden storage so `__dict__`/`vars()` never expose
+/// them, while descriptor access still reaches them.
+pub(crate) const SLOT_ATTR_PREFIX: &str = "\0slot:";
+
+/// Hidden attribute-table key for the slot attribute `name`.
+pub(crate) fn slot_attr_key(name: &str) -> String {
+    format!("{SLOT_ATTR_PREFIX}{name}")
+}
 
 /// Fast non-cryptographic hasher for short identifier keys (attribute, method
 /// and class-member names). `std`'s SipHash dominated attribute lookups.
@@ -6051,8 +7504,8 @@ fn reserved_name_bit(name: &str) -> u64 {
 /// The string itself is shared through a bounded thread-local interner, so
 /// inserting a common attribute name on many instances allocates the name once
 /// per thread rather than once per instance. The inherent `clone` returning an
-/// owned `String` exists for cold collector-facing call sites (`lock_attrs`
-/// copies names for `dir()`/test snapshots) that predate the shared entries.
+/// owned `String` exists for cold collector-facing call sites that copy names
+/// for `dir()`/test snapshots that predate the shared entries.
 pub(crate) struct AttrName(Arc<str>);
 
 impl AttrName {
@@ -6092,28 +7545,532 @@ impl Deref for AttrName {
 /// so arbitrary user attribute names never leak without bound.
 const ATTR_NAME_CACHE_LIMIT: usize = 2048;
 
-type AttrNameCache = HashSet<Arc<str>, std::hash::BuildHasherDefault<NameHasher>>;
+/// Number of direct-mapped hot slots in front of the bounded interner set.
+/// A direct hit answers the common "same attribute name on many instances"
+/// insertion with one byte compare and no hash-set probe.
+const ATTR_NAME_DIRECT_SLOTS: usize = 64;
 
-thread_local! {
-    static ATTR_NAMES: RefCell<AttrNameCache> = RefCell::new(HashSet::default());
+type AttrNameSet = HashSet<Arc<str>, std::hash::BuildHasherDefault<NameHasher>>;
+
+/// Per-thread bounded attribute-name interner: a small direct-mapped hot cache
+/// in front of the full set. Both halves are bounded, so arbitrary user
+/// attribute names never leak without bound even on a long-lived thread.
+struct AttrNameCache {
+    direct: [Option<Arc<str>>; ATTR_NAME_DIRECT_SLOTS],
+    set: AttrNameSet,
 }
 
-/// Interns `name` through `cache`, the calling thread's bounded interner.
+impl AttrNameCache {
+    fn new() -> AttrNameCache {
+        AttrNameCache {
+            direct: std::array::from_fn(|_| None),
+            set: AttrNameSet::default(),
+        }
+    }
+}
+
+thread_local! {
+    static ATTR_NAMES: RefCell<AttrNameCache> = RefCell::new(AttrNameCache::new());
+}
+
+/// Hash used for the direct-mapped interner slot.
+///
+/// Short identifier bytes (the overwhelmingly common case for attribute
+/// names) use a cheap folded hash instead of the general byte-chunk hasher;
+/// the full set still performs collision-free equality checks, so this only
+/// affects cache displacement.
+#[inline]
+fn attr_name_slot(name: &str) -> usize {
+    let mask = ATTR_NAME_DIRECT_SLOTS - 1;
+    match name.as_bytes() {
+        [first] => usize::from(*first) & mask,
+        [first, second] => ((usize::from(*first) * 31) ^ usize::from(*second)) & mask,
+        [first, second, third] => {
+            ((usize::from(*first) * 31) ^ (usize::from(*second) * 17) ^ usize::from(*third)) & mask
+        }
+        _ => attr_name_slot_hashed(name) & mask,
+    }
+}
+
+#[inline]
+fn attr_name_slot_hashed(name: &str) -> usize {
+    let mut hasher = NameHasher::default();
+    hasher.write(name.as_bytes());
+    (hasher.finish() >> 32) as usize
+}
+
+/// Interns `name`, taking the cold allocation/set path only when the
+/// direct-mapped slot misses.
+#[inline]
 fn intern_attr_name_in(cache: &mut AttrNameCache, name: &str) -> Arc<str> {
-    if let Some(existing) = cache.get(name) {
-        return Arc::clone(existing);
+    let slot = attr_name_slot(name);
+    match &cache.direct[slot] {
+        Some(existing) if existing.as_ref() == name => return Arc::clone(existing),
+        _ => {}
+    }
+    intern_attr_name_slow(cache, name, slot)
+}
+
+#[inline(never)]
+fn intern_attr_name_slow(cache: &mut AttrNameCache, name: &str, slot: usize) -> Arc<str> {
+    if let Some(existing) = cache.set.get(name) {
+        let interned = Arc::clone(existing);
+        cache.direct[slot] = Some(Arc::clone(&interned));
+        return interned;
     }
     let interned: Arc<str> = Arc::from(name);
-    if cache.len() >= ATTR_NAME_CACHE_LIMIT {
-        cache.clear();
+    if cache.set.len() >= ATTR_NAME_CACHE_LIMIT {
+        cache.set.clear();
+        cache.direct = std::array::from_fn(|_| None);
     }
-    cache.insert(Arc::clone(&interned));
+    cache.set.insert(Arc::clone(&interned));
+    cache.direct[slot] = Some(Arc::clone(&interned));
     interned
 }
 
 /// Interns an attribute name in the calling thread's bounded cache.
+#[inline]
 fn intern_attr_name(name: &str) -> Arc<str> {
     ATTR_NAMES.with(|cache| intern_attr_name_in(&mut cache.borrow_mut(), name))
+}
+
+/// Attribute entries up to this count live inline in the table; the first
+/// spill moves them into the growable `Large` representation (which also owns
+/// the name index used above [`SMALL_ATTR_SCAN`]).
+const INLINE_ATTRS: usize = 2;
+
+/// Iterator over an attribute table's entries, hiding whether the small
+/// inline slots or the spilled vector is in use.
+enum AttrEntriesIter<'a> {
+    Inline(std::iter::Flatten<std::slice::Iter<'a, Option<(AttrName, i64)>>>),
+    Large(std::slice::Iter<'a, (AttrName, i64)>),
+}
+
+impl<'a> Iterator for AttrEntriesIter<'a> {
+    type Item = &'a (AttrName, i64);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            AttrEntriesIter::Inline(iter) => iter.next(),
+            AttrEntriesIter::Large(iter) => iter.next(),
+        }
+    }
+}
+
+/// Insertion-ordered attribute entries of one table.
+///
+/// The first [`INLINE_ATTRS`] entries live inline (no per-instance heap
+/// allocation); a larger table spills to a `Vec` and lazily owns the name
+/// index, so a small instance pays none of the vector/index storage while a
+/// large one behaves exactly like the old linear-scan-plus-index table.
+enum AttrEntriesStorage {
+    Inline {
+        items: [Option<(AttrName, i64)>; INLINE_ATTRS],
+        len: u8,
+    },
+    Large {
+        items: Vec<(AttrName, i64)>,
+        index: HashMap<Arc<str>, usize, std::hash::BuildHasherDefault<NameHasher>>,
+        index_valid: bool,
+    },
+}
+
+impl AttrEntriesStorage {
+    #[inline]
+    fn empty_inline() -> AttrEntriesStorage {
+        AttrEntriesStorage::Inline {
+            items: [None, None],
+            len: 0,
+        }
+    }
+}
+
+struct AttrEntries {
+    storage: AttrEntriesStorage,
+}
+
+impl AttrEntries {
+    #[inline]
+    fn new() -> AttrEntries {
+        AttrEntries {
+            storage: AttrEntriesStorage::empty_inline(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match &self.storage {
+            AttrEntriesStorage::Inline { len, .. } => usize::from(*len),
+            AttrEntriesStorage::Large { items, .. } => items.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match &self.storage {
+            AttrEntriesStorage::Inline { len, .. } => *len == 0,
+            AttrEntriesStorage::Large { items, .. } => items.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Option<&(AttrName, i64)> {
+        match &self.storage {
+            AttrEntriesStorage::Inline { items, len } => {
+                if index < usize::from(*len) {
+                    items.get(index).and_then(Option::as_ref)
+                } else {
+                    None
+                }
+            }
+            AttrEntriesStorage::Large { items, .. } => items.get(index),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, index: usize) -> Option<&mut (AttrName, i64)> {
+        match &mut self.storage {
+            AttrEntriesStorage::Inline { items, len } => {
+                if index < usize::from(*len) {
+                    items.get_mut(index).and_then(Option::as_mut)
+                } else {
+                    None
+                }
+            }
+            AttrEntriesStorage::Large { items, .. } => items.get_mut(index),
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> AttrEntriesIter<'_> {
+        match &self.storage {
+            AttrEntriesStorage::Inline { items, .. } => {
+                AttrEntriesIter::Inline(items.iter().flatten())
+            }
+            AttrEntriesStorage::Large { items, .. } => AttrEntriesIter::Large(items.iter()),
+        }
+    }
+
+    /// Moves an inline table into the spilled representation with room for
+    /// `capacity` entries. The caller holds the table lock.
+    fn spill_inline(storage: &mut AttrEntriesStorage, capacity: usize) {
+        match std::mem::replace(storage, AttrEntriesStorage::empty_inline()) {
+            AttrEntriesStorage::Inline { items, len } => {
+                let mut spilled = Vec::with_capacity(capacity.max(usize::from(len)));
+                for entry in items.into_iter().take(usize::from(len)).flatten() {
+                    spilled.push(entry);
+                }
+                *storage = AttrEntriesStorage::Large {
+                    items: spilled,
+                    index: HashMap::with_hasher(
+                        std::hash::BuildHasherDefault::<NameHasher>::default(),
+                    ),
+                    // Entries moved from the inline slots are not in the index;
+                    // the first insertion above SMALL_ATTR_SCAN rebuilds it.
+                    index_valid: false,
+                };
+            }
+            other => *storage = other,
+        }
+    }
+
+    /// Appends one entry, keeping the name index in step for a large table.
+    #[inline]
+    fn push(&mut self, entry: (AttrName, i64)) {
+        match &mut self.storage {
+            AttrEntriesStorage::Inline { items, len } => {
+                let position = usize::from(*len);
+                if position < INLINE_ATTRS {
+                    items[position] = Some(entry);
+                    *len += 1;
+                    return;
+                }
+            }
+            AttrEntriesStorage::Large {
+                items,
+                index,
+                index_valid,
+            } => {
+                let position = items.len();
+                if *index_valid {
+                    let key = entry.0.shared();
+                    items.push(entry);
+                    index.insert(key, position);
+                } else {
+                    items.push(entry);
+                }
+                return;
+            }
+        }
+        Self::spill_inline(&mut self.storage, 4);
+        if let AttrEntriesStorage::Large { items, .. } = &mut self.storage {
+            items.push(entry);
+        }
+    }
+
+    /// Reserves room for `additional` entries before a batched insert.
+    fn reserve(&mut self, additional: usize) {
+        let spill_capacity = match &mut self.storage {
+            AttrEntriesStorage::Inline { len, .. } => {
+                let total = usize::from(*len) + additional;
+                (total > INLINE_ATTRS).then_some(total.max(4))
+            }
+            AttrEntriesStorage::Large { items, .. } => {
+                items.reserve(additional);
+                return;
+            }
+        };
+        if let Some(capacity) = spill_capacity {
+            Self::spill_inline(&mut self.storage, capacity);
+        }
+    }
+
+    /// Removes and returns the entry at `index`, preserving insertion order.
+    fn remove(&mut self, index: usize) -> (AttrName, i64) {
+        match &mut self.storage {
+            AttrEntriesStorage::Inline { items, len } => {
+                let count = usize::from(*len);
+                assert!(index < count, "attribute index out of bounds");
+                let removed = items[index].take().expect("inline attribute slot filled");
+                for slot in index..count - 1 {
+                    items[slot] = items[slot + 1].take();
+                }
+                *len -= 1;
+                removed
+            }
+            AttrEntriesStorage::Large {
+                items, index_valid, ..
+            } => {
+                let removed = items.remove(index);
+                *index_valid = false;
+                removed
+            }
+        }
+    }
+
+    /// Retains only entries matching `predicate`, preserving order.
+    fn retain(&mut self, mut predicate: impl FnMut(&(AttrName, i64)) -> bool) {
+        match &mut self.storage {
+            AttrEntriesStorage::Inline { items, len } => {
+                let count = usize::from(*len);
+                let mut written = 0usize;
+                for read in 0..count {
+                    match items[read].take() {
+                        Some(entry) if predicate(&entry) => {
+                            items[written] = Some(entry);
+                            written += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                *len = written as u8;
+            }
+            AttrEntriesStorage::Large {
+                items, index_valid, ..
+            } => {
+                items.retain(|entry| predicate(entry));
+                *index_valid = false;
+            }
+        }
+    }
+
+    /// Appends every entry of `iter`, in order.
+    fn extend<I: IntoIterator<Item = (AttrName, i64)>>(&mut self, iter: I) {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        if lower > 0 {
+            self.reserve(lower);
+        }
+        for entry in iter {
+            self.push(entry);
+        }
+    }
+
+    /// Finds `name` without allocating. Large tables with a stale index fall
+    /// back to a linear scan rather than rebuilding under a read.
+    #[inline]
+    fn lookup_shared(&self, name: &str) -> Option<usize> {
+        match &self.storage {
+            AttrEntriesStorage::Inline { items, len } => {
+                let count = usize::from(*len);
+                if count == 0 {
+                    return None;
+                }
+                if let Some((key, _)) = items[0].as_ref() {
+                    if key.as_str() == name {
+                        return Some(0);
+                    }
+                }
+                if count > 1 {
+                    if let Some((key, _)) = items[1].as_ref() {
+                        if key.as_str() == name {
+                            return Some(1);
+                        }
+                    }
+                }
+                None
+            }
+            AttrEntriesStorage::Large {
+                items,
+                index,
+                index_valid,
+            } => {
+                if items.len() <= SMALL_ATTR_SCAN || !*index_valid {
+                    return items.iter().position(|(key, _)| key.as_str() == name);
+                }
+                index
+                    .get(name)
+                    .copied()
+                    .filter(|&position| position < items.len())
+            }
+        }
+    }
+
+    /// Finds the value stored under `name` without allocating.
+    #[inline]
+    fn lookup_value_shared(&self, name: &str) -> Option<i64> {
+        match &self.storage {
+            AttrEntriesStorage::Inline { items, len } => {
+                let count = usize::from(*len);
+                if count > 0 {
+                    if let Some((key, value)) = items[0].as_ref() {
+                        if key.as_str() == name {
+                            return Some(*value);
+                        }
+                    }
+                    if count > 1 {
+                        if let Some((key, value)) = items[1].as_ref() {
+                            if key.as_str() == name {
+                                return Some(*value);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            AttrEntriesStorage::Large {
+                items,
+                index,
+                index_valid,
+            } => {
+                if items.len() <= SMALL_ATTR_SCAN || !*index_valid {
+                    return items
+                        .iter()
+                        .find_map(|(key, value)| (key.as_str() == name).then_some(*value));
+                }
+                index
+                    .get(name)
+                    .copied()
+                    .and_then(|position| items.get(position))
+                    .map(|(_, value)| *value)
+            }
+        }
+    }
+
+    /// Marks a large table's name index stale after a removal or retain.
+    #[inline]
+    fn invalidate_index(&mut self) {
+        if let AttrEntriesStorage::Large { index_valid, .. } = &mut self.storage {
+            *index_valid = false;
+        }
+    }
+
+    /// Sets `name` to `value`, appending when the name is new while keeping
+    /// its first insertion position. The caller holds the table lock and has
+    /// already published the table flags; `intern` runs only for a new name.
+    #[inline]
+    fn set_value_locked<I: FnMut() -> AttrName>(&mut self, name: &str, value: i64, mut intern: I) {
+        match &mut self.storage {
+            AttrEntriesStorage::Inline { items, len } => {
+                let count = usize::from(*len);
+                if count > 0 {
+                    if let Some((key, stored)) = items[0].as_mut() {
+                        if key.as_str() == name {
+                            *stored = value;
+                            return;
+                        }
+                    }
+                    if count > 1 {
+                        if let Some((key, stored)) = items[1].as_mut() {
+                            if key.as_str() == name {
+                                *stored = value;
+                                return;
+                            }
+                        }
+                    }
+                }
+                if count < INLINE_ATTRS {
+                    items[count] = Some((intern(), value));
+                    *len = (count + 1) as u8;
+                    return;
+                }
+            }
+            AttrEntriesStorage::Large {
+                items,
+                index,
+                index_valid,
+            } => {
+                if items.len() <= SMALL_ATTR_SCAN {
+                    if let Some(position) = items.iter().position(|(key, _)| key.as_str() == name) {
+                        items[position].1 = value;
+                        return;
+                    }
+                    let attr_name = intern();
+                    let position = items.len();
+                    if *index_valid {
+                        index.insert(attr_name.shared(), position);
+                    }
+                    items.push((attr_name, value));
+                    return;
+                }
+                if !*index_valid {
+                    index.clear();
+                    index.reserve(items.len());
+                    for (position, (key, _)) in items.iter().enumerate() {
+                        index.entry(key.shared()).or_insert(position);
+                    }
+                    *index_valid = true;
+                }
+                if let Some(position) = index
+                    .get(name)
+                    .copied()
+                    .filter(|&position| position < items.len())
+                {
+                    items[position].1 = value;
+                } else {
+                    let attr_name = intern();
+                    let position = items.len();
+                    index.insert(attr_name.shared(), position);
+                    items.push((attr_name, value));
+                }
+                return;
+            }
+        }
+        // `count == INLINE_ATTRS`: the inline slots are full, so move them to
+        // the spilled vector and append the new entry.
+        let attr_name = intern();
+        Self::spill_inline(&mut self.storage, 4);
+        if let AttrEntriesStorage::Large { items, .. } = &mut self.storage {
+            items.push((attr_name, value));
+        }
+    }
+}
+
+impl Index<usize> for AttrEntries {
+    type Output = (AttrName, i64);
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("attribute index out of bounds")
+    }
+}
+
+impl IndexMut<usize> for AttrEntries {
+    #[inline]
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        self.get_mut(index).expect("attribute index out of bounds")
+    }
 }
 
 /// Attribute entries protected by one lock: the insertion-ordered `(name,
@@ -6123,129 +8080,784 @@ fn intern_attr_name(name: &str) -> Arc<str> {
 /// every attribute read and write, and keeps the collector's lock order
 /// single-lock. The index is only used above [`SMALL_ATTR_SCAN`] entries.
 struct AttrTable {
-    entries: Vec<(AttrName, i64)>,
-    index: HashMap<Arc<str>, usize, std::hash::BuildHasherDefault<NameHasher>>,
-    index_valid: bool,
+    entries: AttrEntries,
 }
 
 impl AttrTable {
+    #[inline]
     fn new() -> AttrTable {
         AttrTable {
-            entries: Vec::new(),
-            index: HashMap::with_hasher(std::hash::BuildHasherDefault::<NameHasher>::default()),
-            index_valid: true,
+            entries: AttrEntries::new(),
         }
-    }
-
-    /// Rebuilds the name index for `entries`. The caller holds the table lock.
-    fn rebuild_index(&mut self) {
-        self.index.clear();
-        self.index.reserve(self.entries.len());
-        for (position, (name, _)) in self.entries.iter().enumerate() {
-            self.index.entry(name.shared()).or_insert(position);
-        }
-        self.index_valid = true;
     }
 
     /// Finds `name` without allocating. Large tables with a stale index fall
     /// back to a linear scan rather than rebuilding under a read.
     #[inline]
     fn lookup_shared(&self, name: &str) -> Option<usize> {
-        if self.entries.len() <= SMALL_ATTR_SCAN || !self.index_valid {
-            return self
-                .entries
-                .iter()
-                .position(|(key, _)| key.as_str() == name);
-        }
-        self.index
-            .get(name)
-            .copied()
-            .filter(|&position| position < self.entries.len())
+        self.entries.lookup_shared(name)
     }
 
     /// Finds the value stored under `name` without allocating.
     #[inline]
     fn lookup_value_shared(&self, name: &str) -> Option<i64> {
-        if self.entries.len() <= SMALL_ATTR_SCAN || !self.index_valid {
-            return self
-                .entries
-                .iter()
-                .find_map(|(key, value)| (key.as_str() == name).then_some(*value));
-        }
-        self.index
-            .get(name)
-            .copied()
-            .and_then(|position| self.entries.get(position))
-            .map(|(_, value)| *value)
-    }
-
-    /// Finds `name`, rebuilding the index when a large table needs it. Used
-    /// only by insertion paths, which are already permitted to grow the table.
-    fn lookup_mutable(&mut self, name: &str) -> Option<usize> {
-        if self.entries.len() <= SMALL_ATTR_SCAN {
-            return self
-                .entries
-                .iter()
-                .position(|(key, _)| key.as_str() == name);
-        }
-        if !self.index_valid {
-            self.rebuild_index();
-        }
-        self.index
-            .get(name)
-            .copied()
-            .filter(|&position| position < self.entries.len())
+        self.entries.lookup_value_shared(name)
     }
 }
 
-/// Guard returned by the instance/overlay attribute-table locks.
-///
-/// The collector and cold reflection paths iterate the entries; `clone` keeps
-/// the pre-sharing `Vec<(String, i64)>` snapshot shape for callers that want
-/// owned names.
-pub(crate) struct AttributesGuard<'a> {
-    guard: MutexGuard<'a, AttrTable>,
+#[derive(Clone, Copy)]
+struct InlineSlotCacheEntry {
+    shape: usize,
+    epoch: u64,
+    generation: u64,
+    slot: u8,
+    name_len: u8,
+    name: [u8; INLINE_SLOT_NAME_MAX],
 }
 
-impl AttributesGuard<'_> {
-    #[inline]
-    pub(crate) fn iter(&self) -> std::slice::Iter<'_, (AttrName, i64)> {
-        self.guard.entries.iter()
-    }
+const EMPTY_INLINE_SLOT_CACHE: InlineSlotCacheEntry = InlineSlotCacheEntry {
+    shape: 0,
+    epoch: 0,
+    generation: 0,
+    slot: 0,
+    name_len: 0,
+    name: [0; INLINE_SLOT_NAME_MAX],
+};
 
-    #[inline]
-    #[allow(clippy::should_implement_trait)]
-    pub(crate) fn clone(&self) -> Vec<(String, i64)> {
-        self.iter()
-            .map(|(name, value)| (name.as_str().to_string(), *value))
-            .collect()
+thread_local! {
+    static INLINE_SLOT_CACHE: RefCell<[InlineSlotCacheEntry; INLINE_SLOT_CACHE_SLOTS]> =
+        const { RefCell::new([EMPTY_INLINE_SLOT_CACHE; INLINE_SLOT_CACHE_SLOTS]) };
+}
+
+#[inline]
+fn inline_slot_cache_index(shape: usize, hint_ptr: usize) -> usize {
+    let mut hash = (hint_ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (shape as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
+    hash ^= hash >> 32;
+    (hash as usize) & (INLINE_SLOT_CACHE_SLOTS - 1)
+}
+
+#[inline]
+fn inline_cache_lookup(shape: *const AttrShape, bytes: &[u8], hint_ptr: usize) -> Option<usize> {
+    if bytes.len() > INLINE_SLOT_NAME_MAX {
+        return None;
+    }
+    let shape_usize = shape as usize;
+    let epoch = class_epoch();
+    let generation = crate::heap::generation();
+    let index = inline_slot_cache_index(shape_usize, hint_ptr);
+    INLINE_SLOT_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let entry = &cache[index];
+        (entry.shape == shape_usize
+            && entry.epoch == epoch
+            && entry.generation == generation
+            && usize::from(entry.name_len) == bytes.len()
+            && &entry.name[..bytes.len()] == bytes)
+            .then_some(usize::from(entry.slot))
+    })
+}
+
+#[inline]
+fn inline_cache_store(shape: *const AttrShape, bytes: &[u8], hint_ptr: usize, slot: usize) {
+    if bytes.len() > INLINE_SLOT_NAME_MAX {
+        return;
+    }
+    let shape_usize = shape as usize;
+    let epoch = class_epoch();
+    let generation = crate::heap::generation();
+    let index = inline_slot_cache_index(shape_usize, hint_ptr);
+    let mut entry = EMPTY_INLINE_SLOT_CACHE;
+    entry.shape = shape_usize;
+    entry.epoch = epoch;
+    entry.generation = generation;
+    entry.slot = slot as u8;
+    entry.name_len = bytes.len() as u8;
+    entry.name[..bytes.len()].copy_from_slice(bytes);
+    INLINE_SLOT_CACHE.with(|cache| {
+        cache.borrow_mut()[index] = entry;
+    });
+}
+
+#[inline]
+fn order_len(order: u64) -> usize {
+    (order & ORDER_LEN_MASK) as usize
+}
+
+#[inline]
+fn order_slot(order: u64, position: usize) -> usize {
+    ((order >> (ORDER_SLOT_SHIFT + ORDER_SLOT_BITS * position as u32)) & ORDER_SLOT_MASK) as usize
+}
+
+#[inline]
+fn order_find(order: u64, slot: usize) -> Option<usize> {
+    (0..order_len(order)).find(|&position| order_slot(order, position) == slot)
+}
+
+fn order_push(order: u64, slot: usize) -> Option<u64> {
+    let len = order_len(order);
+    if len >= INLINE_ATTR_SLOTS {
+        return None;
+    }
+    let shifted = (slot as u64) << (ORDER_SLOT_SHIFT + ORDER_SLOT_BITS * len as u32);
+    Some((order & !ORDER_LEN_MASK) | ((len + 1) as u64) | shifted)
+}
+
+fn order_remove(order: u64, slot: usize) -> Option<u64> {
+    let len = order_len(order);
+    let position = (0..len).find(|&position| order_slot(order, position) == slot)?;
+    let mut bits = 0u64;
+    let mut out = 0usize;
+    for read in 0..len {
+        if read == position {
+            continue;
+        }
+        bits |=
+            (order_slot(order, read) as u64) << (ORDER_SLOT_SHIFT + ORDER_SLOT_BITS * out as u32);
+        out += 1;
+    }
+    Some((out as u64) | bits)
+}
+
+#[inline]
+fn bump_version(version: &AtomicU64, bump: bool) {
+    if bump {
+        version.fetch_add(VERSION_STEP, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 impl Attributes {
     #[inline]
-    fn new() -> Attributes {
+    pub(crate) fn new() -> Attributes {
+        Attributes::empty(ptr::null_mut())
+    }
+
+    #[inline]
+    pub(crate) fn new_inline(shape: *mut AttrShape) -> Attributes {
+        Attributes::empty(shape)
+    }
+
+    fn empty(shape: *mut AttrShape) -> Attributes {
         Attributes {
-            table: Mutex::new(AttrTable::new()),
-            has_entries: AtomicBool::new(false),
-            has_reserved: AtomicBool::new(false),
-            reserved_mask: AtomicU64::new(0),
-            live: AtomicI64::new(0),
-            version: AtomicU64::new(1),
+            shape: AtomicPtr::new(shape),
+            slots: std::array::from_fn(|_| AtomicI64::new(INLINE_ATTR_UNSET)),
+            generic: AtomicPtr::new(ptr::null_mut()),
+            state: AtomicU64::new(VERSION_STEP),
         }
     }
 
     /// Current version of the visible attribute state.
     #[inline]
     pub(crate) fn generation(&self) -> u64 {
-        self.version.load(std::sync::atomic::Ordering::Acquire)
+        self.state.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Invalidates memoised attribute lookups for this instance.
     #[inline]
     fn bump_generation(&self) {
-        self.version
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.state
+            .fetch_add(VERSION_STEP, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the instance still stores its attributes exclusively inline.
+    #[inline]
+    pub(crate) fn is_inline(&self) -> bool {
+        !self
+            .shape
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+            && self
+                .generic
+                .load(std::sync::atomic::Ordering::Acquire)
+                .is_null()
+    }
+
+    /// Returns the published generic table, waiting out the short spilling
+    /// sentinel when another thread is building it.
+    fn generic_ready(&self) -> Option<&'static GenericAttrs> {
+        loop {
+            let pointer = self.generic.load(std::sync::atomic::Ordering::SeqCst);
+            if pointer.is_null() {
+                return None;
+            }
+            if pointer == GENERIC_SPILLING {
+                std::hint::spin_loop();
+                continue;
+            }
+            // SAFETY: the `Box<GenericAttrs>` is published before the pointer
+            // becomes observable and lives until the instance is dropped.
+            return Some(unsafe { &*pointer });
+        }
+    }
+
+    /// Returns the generic table, creating the lazy empty table on first use.
+    fn generic_ensure(&self) -> &'static GenericAttrs {
+        loop {
+            let pointer = self.generic.load(std::sync::atomic::Ordering::Acquire);
+            if pointer.is_null() {
+                let fresh = Box::into_raw(Box::new(GenericAttrs::new()));
+                match self.generic.compare_exchange(
+                    ptr::null_mut(),
+                    GENERIC_SPILLING,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        self.generic
+                            .store(fresh, std::sync::atomic::Ordering::SeqCst);
+                        // SAFETY: freshly published and never freed while the
+                        // owning instance is alive.
+                        return unsafe { &*fresh };
+                    }
+                    Err(_) => {
+                        // SAFETY: the box was created above and is not shared.
+                        drop(unsafe { Box::from_raw(fresh) });
+                        continue;
+                    }
+                }
+            }
+            if pointer == GENERIC_SPILLING {
+                std::hint::spin_loop();
+                continue;
+            }
+            // SAFETY: as in `generic_ready`.
+            return unsafe { &*pointer };
+        }
+    }
+
+    #[inline]
+    fn inline_get_bytes_inner(&self, slot: usize) -> Option<i64> {
+        let value = self.slots[slot].load(std::sync::atomic::Ordering::Acquire);
+        (value != INLINE_ATTR_UNSET).then_some(value)
+    }
+
+    /// Looks up `bytes` in the shape, using the thread-local slot cache.
+    pub(crate) fn inline_lookup_slot_bytes(&self, bytes: &[u8], hint_ptr: usize) -> Option<usize> {
+        let shape = self.shape.load(std::sync::atomic::Ordering::Acquire);
+        if shape.is_null() {
+            return None;
+        }
+        if let Some(slot) = inline_cache_lookup(shape, bytes, hint_ptr) {
+            return Some(slot);
+        }
+        // SAFETY: the shape lives in the owning class state, which the
+        // instance's class edge keeps reachable.
+        let shape = unsafe { &*shape };
+        let slot = shape.lookup_bytes(bytes)?;
+        inline_cache_store(shape, bytes, hint_ptr, slot);
+        Some(slot)
+    }
+
+    /// Reads an inline attribute by raw name bytes, lock-free.
+    pub(crate) fn inline_get_bytes(&self, bytes: &[u8], hint_ptr: usize) -> Option<i64> {
+        let slot = self.inline_lookup_slot_bytes(bytes, hint_ptr)?;
+        self.inline_get_bytes_inner(slot)
+    }
+
+    /// Returns the shape slot for `name` in the already-loaded `shape`,
+    /// appending it when the class shape still has room. `None` means the
+    /// shape is full or absent.
+    fn inline_slot_or_insert(&self, shape: *mut AttrShape, name: &str) -> Option<usize> {
+        let bytes = name.as_bytes();
+        if bytes.starts_with(b"\0") {
+            return None;
+        }
+        if shape.is_null() {
+            return None;
+        }
+        let hint = name.as_ptr() as usize;
+        if let Some(slot) = inline_cache_lookup(shape, bytes, hint) {
+            return Some(slot);
+        }
+        // SAFETY: as in `inline_lookup_slot_bytes`.
+        let shape_ref = unsafe { &*shape };
+        let slot = shape_ref.slot_or_insert(name)?;
+        inline_cache_store(shape, bytes, hint, slot);
+        Some(slot)
+    }
+
+    #[inline]
+    fn inline_get_str(&self, name: &str) -> Option<i64> {
+        self.inline_get_bytes(name.as_bytes(), name.as_ptr() as usize)
+    }
+
+    /// Stores one inline slot value and maintains the per-instance order.
+    fn inline_store(&self, owner: i64, name: &str, slot: usize, value: i64) {
+        self.slots[slot].store(value, std::sync::atomic::Ordering::Release);
+        let mut state = self.state.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            let order = state & ORDER_MASK;
+            if order_find(order, slot).is_some() {
+                self.state
+                    .fetch_add(VERSION_STEP, std::sync::atomic::Ordering::SeqCst);
+                break;
+            }
+            let Some(next_order) = order_push(order, slot) else {
+                self.state
+                    .fetch_add(VERSION_STEP, std::sync::atomic::Ordering::SeqCst);
+                break;
+            };
+            let next = ((state & !ORDER_MASK) + VERSION_STEP) | next_order;
+            match self.state.compare_exchange_weak(
+                state,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => state = current,
+            }
+        }
+        crate::heap::write_barrier_edge(owner, value);
+        let generic = self.generic.load(std::sync::atomic::Ordering::SeqCst);
+        if !generic.is_null() {
+            self.generic_ensure()
+                .set_str(owner, name, value, &self.state, false);
+        }
+    }
+
+    /// Removes one inline slot from the order and clears its value. The
+    /// caller bumps the version and reconciles the generic table.
+    fn inline_remove_slot(&self, slot: usize) -> Option<i64> {
+        let mut state = self.state.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            let next_order = order_remove(state & ORDER_MASK, slot)?;
+            let next = (state & !ORDER_MASK) | next_order;
+            match self.state.compare_exchange_weak(
+                state,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => state = current,
+            }
+        }
+        let old = self.slots[slot].swap(INLINE_ATTR_UNSET, std::sync::atomic::Ordering::AcqRel);
+        (old != INLINE_ATTR_UNSET).then_some(old)
+    }
+
+    /// Copies the inline attributes in per-instance order into a generic
+    /// table and publishes it. Cold path.
+    pub(crate) fn spill_to_generic(&self, owner: i64) {
+        let shape = self.shape.load(std::sync::atomic::Ordering::Acquire);
+        if shape.is_null() {
+            return;
+        }
+        match self.generic.compare_exchange(
+            ptr::null_mut(),
+            GENERIC_SPILLING,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // Synchronise with inline writers' version bumps before
+                // reading the slots; writers that observe the sentinel mirror
+                // themselves through the published table.
+                let version_before = self.state.load(std::sync::atomic::Ordering::SeqCst);
+                let mut values = [0i64; INLINE_ATTR_SLOTS];
+                let mut count = 0usize;
+                let generic = self.build_generic_from_inline(shape, &mut values, &mut count);
+                if self.state.load(std::sync::atomic::Ordering::SeqCst) != version_before {
+                    std::hint::spin_loop();
+                }
+                let raw = Box::into_raw(Box::new(generic));
+                self.generic.store(raw, std::sync::atomic::Ordering::SeqCst);
+                for &value in &values[..count] {
+                    crate::heap::write_barrier_edge(owner, value);
+                }
+            }
+            Err(existing) => {
+                if existing == GENERIC_SPILLING {
+                    while self.generic.load(std::sync::atomic::Ordering::Acquire)
+                        == GENERIC_SPILLING
+                    {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_generic_from_inline(
+        &self,
+        shape: *mut AttrShape,
+        values: &mut [i64; INLINE_ATTR_SLOTS],
+        count: &mut usize,
+    ) -> GenericAttrs {
+        let generic = GenericAttrs::new();
+        // SAFETY: `shape` is live for the owning class.
+        let shape = unsafe { &*shape };
+        let mut table = generic.lock();
+        let state = self.state.load(std::sync::atomic::Ordering::Acquire);
+        let order = state & ORDER_MASK;
+        let len = order_len(order);
+        for position in 0..len {
+            let slot = order_slot(order, position);
+            let value = self.slots[slot].load(std::sync::atomic::Ordering::Acquire);
+            if value == INLINE_ATTR_UNSET {
+                continue;
+            }
+            let entry = shape.names[slot].load(std::sync::atomic::Ordering::Acquire);
+            if entry.is_null() {
+                continue;
+            }
+            // SAFETY: published shape entries are immutable and live for the
+            // class.
+            let entry = unsafe { &*entry };
+            if entry.name.starts_with('\0') {
+                generic.reserved_mask.fetch_or(
+                    reserved_name_bit(&entry.name),
+                    std::sync::atomic::Ordering::AcqRel,
+                );
+                generic
+                    .has_reserved
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            generic
+                .has_entries
+                .store(true, std::sync::atomic::Ordering::Release);
+            table
+                .entries
+                .set_value_locked(&entry.name, value, || AttrName::new(&entry.name));
+            if *count < INLINE_ATTR_SLOTS {
+                values[*count] = value;
+                *count += 1;
+            }
+        }
+        drop(table);
+        generic
+    }
+
+    /// The live mapping backing `obj.__dict__`, if one was materialised.
+    #[inline]
+    pub(crate) fn live_dict(&self) -> Option<i64> {
+        let pointer = self.generic.load(std::sync::atomic::Ordering::Acquire);
+        if pointer.is_null() || pointer == GENERIC_SPILLING {
+            return None;
+        }
+        // SAFETY: published generic table; never freed while the instance lives.
+        unsafe { &*pointer }.live_dict()
+    }
+
+    /// Whether this table has ever stored a reserved (NUL-prefixed) entry.
+    #[inline]
+    pub(crate) fn may_have_reserved_attrs(&self) -> bool {
+        let pointer = self.generic.load(std::sync::atomic::Ordering::Acquire);
+        if pointer.is_null() || pointer == GENERIC_SPILLING {
+            return false;
+        }
+        // SAFETY: published generic table; never freed while the instance lives.
+        unsafe { &*pointer }
+            .has_reserved
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Returns the value of `name`, in insertion order.
+    pub(crate) fn get(&self, name: &str) -> Option<i64> {
+        let pointer = self.generic.load(std::sync::atomic::Ordering::Acquire);
+        if !pointer.is_null() {
+            let generic = self.generic_ready()?;
+            return generic.get(name);
+        }
+        if self
+            .shape
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+        {
+            return None;
+        }
+        self.inline_get_str(name)
+    }
+
+    /// Batch counterpart of [`Self::get`], taking the generic table lock once
+    /// when the table exists and reading inline slots directly otherwise.
+    pub(crate) fn get_attrs(&self, names: &[&str], out: &mut [Option<i64>]) {
+        let pointer = self.generic.load(std::sync::atomic::Ordering::Acquire);
+        if !pointer.is_null() {
+            if let Some(generic) = self.generic_ready() {
+                generic.get_attrs(names, out);
+            } else {
+                out.fill(None);
+            }
+            return;
+        }
+        if self
+            .shape
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+        {
+            out.fill(None);
+            return;
+        }
+        out.fill(None);
+        for (slot, &name) in out.iter_mut().zip(names.iter()) {
+            *slot = self.inline_get_str(name);
+        }
+    }
+
+    /// Sets `name` to `value`, keeping the first insertion position.
+    pub(crate) fn set(&self, owner: i64, name: String, value: i64) {
+        self.set_str(owner, &name, value);
+    }
+
+    /// [`Self::set`] taking a borrowed name.
+    #[inline]
+    pub(crate) fn set_str(&self, owner: i64, name: &str, value: i64) {
+        let reserved = name.starts_with('\u{0}');
+        let shape = self.shape.load(std::sync::atomic::Ordering::Acquire);
+        if !shape.is_null() {
+            let generic = self.generic.load(std::sync::atomic::Ordering::Acquire);
+            if !reserved {
+                if generic.is_null() {
+                    if let Some(slot) = self.inline_slot_or_insert(shape, name) {
+                        self.inline_store(owner, name, slot, value);
+                        return;
+                    }
+                    self.spill_to_generic(owner);
+                }
+                self.generic_ensure()
+                    .set_str(owner, name, value, &self.state, true);
+                return;
+            }
+            if generic.is_null() {
+                self.spill_to_generic(owner);
+            }
+            self.generic_ensure()
+                .set_str(owner, name, value, &self.state, true);
+            return;
+        }
+        self.generic_ensure()
+            .set_str(owner, name, value, &self.state, true);
+    }
+
+    /// Sets every `(name, value)` pair with one generic table lock when no
+    /// live `__dict__` mapping exists, falling back to per-pair [`Self::set_str`]
+    /// otherwise. Preserves first-insertion order and overwrite semantics.
+    pub(crate) fn set_attrs_str(&self, owner: i64, pairs: &[(&str, i64)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        let has_reserved = pairs.iter().any(|(name, _)| name.starts_with('\u{0}'));
+        if !has_reserved && self.is_inline() {
+            for &(name, value) in pairs {
+                self.set_str(owner, name, value);
+            }
+            return;
+        }
+        if !self
+            .shape
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+            && self
+                .generic
+                .load(std::sync::atomic::Ordering::Acquire)
+                .is_null()
+        {
+            self.spill_to_generic(owner);
+        }
+        self.generic_ensure()
+            .set_attrs_str(owner, pairs, &self.state, true);
+    }
+
+    /// Copies the `(name, value)` pairs in insertion order.
+    pub(crate) fn snapshot(&self) -> Vec<(String, i64)> {
+        loop {
+            let pointer = self.generic.load(std::sync::atomic::Ordering::Acquire);
+            if !pointer.is_null() {
+                if let Some(generic) = self.generic_ready() {
+                    return generic.snapshot();
+                }
+                continue;
+            }
+            let shape = self.shape.load(std::sync::atomic::Ordering::Acquire);
+            if shape.is_null() {
+                return Vec::new();
+            }
+            let state = self.state.load(std::sync::atomic::Ordering::SeqCst);
+            // SAFETY: shape lives with the owning class.
+            let shape = unsafe { &*shape };
+            let order = state & ORDER_MASK;
+            let len = order_len(order);
+            let mut pairs = Vec::with_capacity(len);
+            for position in 0..len {
+                let slot = order_slot(order, position);
+                let value = self.slots[slot].load(std::sync::atomic::Ordering::Acquire);
+                if value == INLINE_ATTR_UNSET {
+                    continue;
+                }
+                let entry = shape.names[slot].load(std::sync::atomic::Ordering::Acquire);
+                if entry.is_null() {
+                    continue;
+                }
+                // SAFETY: published shape entries are immutable.
+                let entry = unsafe { &*entry };
+                if entry.name.starts_with('\0') {
+                    continue;
+                }
+                pairs.push((entry.name.to_string(), value));
+            }
+            if self.state.load(std::sync::atomic::Ordering::SeqCst) == state
+                && self
+                    .generic
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    .is_null()
+            {
+                return pairs;
+            }
+        }
+    }
+
+    /// Removes `name` and returns its value, or `None` when the attribute does
+    /// not exist.
+    pub(crate) fn remove(&self, name: &str) -> Option<i64> {
+        let reserved = name.starts_with('\u{0}');
+        if !self
+            .generic
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+        {
+            let generic = self.generic_ready()?;
+            return generic.remove(name, &self.state, true);
+        }
+        if !reserved
+            && !self
+                .shape
+                .load(std::sync::atomic::Ordering::Acquire)
+                .is_null()
+        {
+            let slot = self.inline_lookup_slot_bytes(name.as_bytes(), name.as_ptr() as usize)?;
+            let old = self.inline_remove_slot(slot)?;
+            self.bump_generation();
+            if !self
+                .generic
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .is_null()
+            {
+                self.generic_ensure().remove(name, &self.state, false);
+            }
+            return Some(old);
+        }
+        None
+    }
+
+    /// Installs the live mapping for `owner`, migrating the visible entries.
+    pub(crate) fn ensure_live_dict(&self, owner: i64) -> Option<i64> {
+        if !self
+            .shape
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+            && self
+                .generic
+                .load(std::sync::atomic::Ordering::Acquire)
+                .is_null()
+        {
+            self.spill_to_generic(owner);
+        }
+        let generic = self.generic_ensure();
+        generic.ensure_live_dict(owner, &self.state, true)
+    }
+
+    /// Adopts `mapping` as `owner`'s instance dictionary (`obj.__dict__ = d`).
+    pub(crate) fn adopt_live_dict(&self, owner: i64, mapping: i64) {
+        if !self
+            .shape
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+            && self
+                .generic
+                .load(std::sync::atomic::Ordering::Acquire)
+                .is_null()
+        {
+            self.spill_to_generic(owner);
+        }
+        let generic = self.generic_ensure();
+        generic.adopt_live_dict(owner, mapping, &self.state, true);
+    }
+
+    /// Detaches `obj.__dict__` (`del obj.__dict__`).
+    pub(crate) fn delete_live_dict(&self) {
+        let pointer = self.generic.load(std::sync::atomic::Ordering::Acquire);
+        if !pointer.is_null() {
+            if let Some(generic) = self.generic_ready() {
+                generic.delete_live_dict(&self.state, true);
+            }
+            return;
+        }
+        if self
+            .shape
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+        {
+            self.bump_generation();
+            return;
+        }
+        loop {
+            let state = self.state.load(std::sync::atomic::Ordering::Acquire);
+            let order = state & ORDER_MASK;
+            if order_len(order) == 0 {
+                break;
+            }
+            let slot = order_slot(order, 0);
+            let Some(next_order) = order_remove(order, slot) else {
+                break;
+            };
+            let next = (state & !ORDER_MASK) | next_order;
+            if self
+                .state
+                .compare_exchange(
+                    state,
+                    next,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            let _ = self.slots[slot].swap(INLINE_ATTR_UNSET, std::sync::atomic::Ordering::AcqRel);
+        }
+        if !self
+            .generic
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null()
+        {
+            if let Some(generic) = self.generic_ready() {
+                generic.delete_live_dict(&self.state, false);
+            }
+        }
+        self.bump_generation();
+    }
+
+    /// Traces every GC-visible attribute value.
+    pub(crate) fn trace_values<F: FnMut(i64)>(&self, mark: &mut F) {
+        let pointer = self.generic.load(std::sync::atomic::Ordering::Acquire);
+        if pointer.is_null() || pointer == GENERIC_SPILLING {
+            for slot in &self.slots {
+                let value = slot.load(std::sync::atomic::Ordering::Acquire);
+                if value != INLINE_ATTR_UNSET {
+                    mark(value);
+                }
+            }
+            return;
+        }
+        // SAFETY: published generic table; never freed while the instance lives.
+        unsafe { &*pointer }.trace_values(mark);
+    }
+}
+
+impl GenericAttrs {
+    #[inline]
+    fn new() -> GenericAttrs {
+        GenericAttrs {
+            table: Mutex::new(AttrTable::new()),
+            has_entries: AtomicBool::new(false),
+            has_reserved: AtomicBool::new(false),
+            hidden_slots: AtomicBool::new(false),
+            reserved_mask: AtomicU64::new(0),
+            live: AtomicI64::new(0),
+        }
     }
 
     /// Locks the table, ignoring poisoning: a panic in user code must not make
@@ -6259,24 +8871,18 @@ impl Attributes {
 
     /// The live mapping backing `obj.__dict__`, if one was materialised.
     #[inline]
-    pub(crate) fn live_dict(&self) -> Option<i64> {
+    fn live_dict(&self) -> Option<i64> {
         let mapping = self.live.load(std::sync::atomic::Ordering::Acquire);
         (mapping != 0).then_some(mapping)
     }
 
     /// Copies the non-reserved entries of a locked table.
-    fn visible_pairs(entries: &[(AttrName, i64)]) -> Vec<(String, i64)> {
+    fn visible_pairs(entries: &AttrEntries) -> Vec<(String, i64)> {
         entries
             .iter()
             .filter(|(name, _)| !name.as_str().starts_with('\u{0}'))
             .map(|(name, value)| (name.as_str().to_string(), *value))
             .collect()
-    }
-
-    /// Whether this table has ever stored a reserved (NUL-prefixed) entry.
-    #[inline]
-    pub(crate) fn may_have_reserved_attrs(&self) -> bool {
-        self.has_reserved.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The value stored under `name` in a live mapping, if any.
@@ -6287,18 +8893,8 @@ impl Attributes {
         })
     }
 
-    /// Returns the value of `name`, in insertion order.
-    ///
-    /// A visible name reads the live mapping when one exists; the entries
-    /// mirror is only a reflection cache and may lag behind direct
-    /// `__dict__` mutations.
-    pub(crate) fn get(&self, name: &str) -> Option<i64> {
-        // Fast path: a table that has never stored an entry (and never
-        // materialised `__dict__`) has nothing to find. This is the common case
-        // for a class overlay, which attribute lookup probes on every miss.
-        if !self.has_entries.load(std::sync::atomic::Ordering::Acquire)
-            && self.live.load(std::sync::atomic::Ordering::Acquire) == 0
-        {
+    fn get(&self, name: &str) -> Option<i64> {
+        if !self.has_entries.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
         let reserved = name.starts_with('\u{0}');
@@ -6312,47 +8908,32 @@ impl Attributes {
         {
             return None;
         }
+        if !reserved && self.hidden_slots.load(std::sync::atomic::Ordering::Acquire) {
+            let hidden = slot_attr_key(name);
+            let table = self.lock();
+            if let Some(value) = table.lookup_value_shared(&hidden) {
+                return Some(value);
+            }
+        }
         if !reserved {
             if let Some(mapping) = self.live_dict() {
-                return Attributes::live_lookup(mapping, name);
+                return GenericAttrs::live_lookup(mapping, name);
             }
         }
         let table = self.lock();
-        // `__dict__` may have been materialised while we waited for the lock;
-        // the visible entries then live in the mapping, not the table.
         if !reserved {
-            let mapping = self.live.load(std::sync::atomic::Ordering::Acquire);
+            let mapping = self.live.load(std::sync::atomic::Ordering::Relaxed);
             if mapping != 0 {
                 drop(table);
-                return Attributes::live_lookup(mapping, name);
+                return GenericAttrs::live_lookup(mapping, name);
             }
         }
-        table
-            .lookup_shared(name)
-            .and_then(|position| table.entries.get(position))
-            .map(|(_, value)| *value)
+        table.lookup_value_shared(name)
     }
 
-    /// Batch counterpart of [`Self::get`] taking the table lock once.
-    ///
-    /// Scans without allocating so it is safe for the collector-facing
-    /// insertion-barrier ordering: no lock is held across GC allocation.
     fn get_attrs(&self, names: &[&str], out: &mut [Option<i64>]) {
-        // Every slot of `out` is written (including misses) so callers do not
-        // need a separate initialising pass.
         if !self.has_entries.load(std::sync::atomic::Ordering::Acquire) {
-            let live = self.live.load(std::sync::atomic::Ordering::Acquire);
-            if live == 0 || names.iter().all(|name| name.starts_with('\u{0}')) {
-                out.fill(None);
-                return;
-            }
-            for (slot, &name) in out.iter_mut().zip(names.iter()) {
-                *slot = if name.starts_with('\u{0}') {
-                    None
-                } else {
-                    Attributes::live_lookup(live, name)
-                };
-            }
+            out.fill(None);
             return;
         }
         let all_reserved = names.iter().copied().all(|name| name.starts_with('\u{0}'));
@@ -6374,7 +8955,7 @@ impl Attributes {
             }
         }
         let table = self.lock();
-        let live = self.live.load(std::sync::atomic::Ordering::Acquire);
+        let live = self.live.load(std::sync::atomic::Ordering::Relaxed);
         let mut flags_loaded = false;
         let mut has_reserved = false;
         let mut mask = 0u64;
@@ -6395,217 +8976,179 @@ impl Attributes {
                     None
                 };
             } else if live != 0 {
-                *slot = Attributes::live_lookup(live, name);
+                *slot = GenericAttrs::live_lookup(live, name);
             } else {
                 *slot = table.lookup_value_shared(name);
             }
         }
     }
 
-    /// Inserts one pair into a locked table without publishing the atomic
-    /// flags; the caller already owns those publications.
+    #[inline]
     fn insert_pair_locked(table: &mut AttrTable, owner: i64, name: &str, value: i64) {
-        if table.entries.len() <= SMALL_ATTR_SCAN {
-            if let Some((_, existing)) = table
-                .entries
-                .iter_mut()
-                .find(|(key, _)| key.as_str() == name)
-            {
-                *existing = value;
-            } else {
-                table.entries.push((AttrName::new(name), value));
-                table.index_valid = false;
-            }
-        } else {
-            match table.lookup_mutable(name) {
-                Some(position) => table.entries[position].1 = value,
-                None => {
-                    let position = table.entries.len();
-                    let attr_name = AttrName::new(name);
-                    let key = attr_name.shared();
-                    table.entries.push((attr_name, value));
-                    table.index.insert(key, position);
-                }
-            }
-        }
+        table
+            .entries
+            .set_value_locked(name, value, || AttrName::new(name));
         crate::heap::write_barrier_edge(owner, value);
     }
 
-    /// Stores `name` in a locked table, keeping the first insertion position.
-    /// The insertion barrier is published while the table is still locked.
-    fn insert_entry(
+    #[inline]
+    fn set_plain_entry(
         &self,
         table: &mut AttrTable,
         owner: i64,
         name: &str,
         value: i64,
-        reserved: bool,
+        version: &AtomicU64,
+        bump: bool,
     ) {
-        if reserved {
-            // The mask is published before `has_reserved`, so a reader that
-            // sees the flag also sees the bit.
-            self.reserved_mask
-                .fetch_or(reserved_name_bit(name), std::sync::atomic::Ordering::AcqRel);
-            self.has_reserved
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
         self.has_entries
             .store(true, std::sync::atomic::Ordering::Release);
-        Attributes::insert_pair_locked(table, owner, name, value);
+        GenericAttrs::insert_pair_locked(table, owner, name, value);
+        bump_version(version, bump);
     }
 
-    /// Inserts a batch into a locked table. The reserved flags and
-    /// `has_entries` were published by the caller once, before any entry
-    /// became visible; names are interned only for new entries.
+    fn set_reserved_entry(
+        &self,
+        table: &mut AttrTable,
+        owner: i64,
+        name: &str,
+        value: i64,
+        version: &AtomicU64,
+        bump: bool,
+    ) {
+        self.reserved_mask
+            .fetch_or(reserved_name_bit(name), std::sync::atomic::Ordering::AcqRel);
+        self.has_reserved
+            .store(true, std::sync::atomic::Ordering::Release);
+        if name.starts_with(SLOT_ATTR_PREFIX) {
+            self.hidden_slots
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.set_plain_entry(table, owner, name, value, version, bump);
+    }
+
     fn insert_batch_locked(table: &mut AttrTable, owner: i64, pairs: &[(&str, i64)]) {
         ATTR_NAMES.with(|cache| {
             let mut cache = cache.borrow_mut();
-            let mut small_index_invalidated = false;
             for &(name, value) in pairs {
-                if table.entries.len() <= SMALL_ATTR_SCAN {
-                    if let Some((_, existing)) = table
-                        .entries
-                        .iter_mut()
-                        .find(|(key, _)| key.as_str() == name)
-                    {
-                        *existing = value;
-                    } else {
-                        let attr_name = AttrName(intern_attr_name_in(&mut cache, name));
-                        table.entries.push((attr_name, value));
-                        if !small_index_invalidated {
-                            table.index_valid = false;
-                            small_index_invalidated = true;
-                        }
-                    }
-                } else {
-                    match table.lookup_mutable(name) {
-                        Some(position) => table.entries[position].1 = value,
-                        None => {
-                            let position = table.entries.len();
-                            let attr_name = AttrName(intern_attr_name_in(&mut cache, name));
-                            let key = attr_name.shared();
-                            table.entries.push((attr_name, value));
-                            table.index.insert(key, position);
-                        }
-                    }
-                }
+                table.entries.set_value_locked(name, value, || {
+                    AttrName(intern_attr_name_in(&mut cache, name))
+                });
                 crate::heap::write_barrier_edge(owner, value);
             }
         });
     }
 
-    /// Stores `name` and bumps this instance's attribute version.
-    fn set_entry(&self, table: &mut AttrTable, owner: i64, name: &str, value: i64, reserved: bool) {
-        self.insert_entry(table, owner, name, value, reserved);
-        self.bump_generation();
-    }
-
-    /// Sets `name` to `value`, keeping the first insertion position. The
-    /// insertion barrier is published while the table is still locked, so a
-    /// concurrent marker cannot miss the new edge.
-    pub(crate) fn set(&self, owner: i64, name: String, value: i64) {
-        self.set_str(owner, &name, value);
-    }
-
-    /// [`Self::set`] taking a borrowed name, allocating the key only when an
-    /// entry must actually be inserted.
-    pub(crate) fn set_str(&self, owner: i64, name: &str, value: i64) {
+    #[inline]
+    fn set_str(&self, owner: i64, name: &str, value: i64, version: &AtomicU64, bump: bool) {
         if name.starts_with('\u{0}') {
-            let mut table = self.lock();
-            self.set_entry(&mut table, owner, name, value, true);
+            self.set_reserved_str(owner, name, value, version, bump);
             return;
         }
+        let mut table = self.lock();
+        if self.live.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            self.set_plain_entry(&mut table, owner, name, value, version, bump);
+            return;
+        }
+        drop(table);
+        self.set_live_str(owner, name, value, version, bump);
+    }
+
+    #[inline(never)]
+    fn set_reserved_str(
+        &self,
+        owner: i64,
+        name: &str,
+        value: i64,
+        version: &AtomicU64,
+        bump: bool,
+    ) {
+        let mut table = self.lock();
+        self.set_reserved_entry(&mut table, owner, name, value, version, bump);
+    }
+
+    #[inline(never)]
+    fn set_live_str(&self, owner: i64, name: &str, value: i64, version: &AtomicU64, bump: bool) {
         loop {
             let mapping = self.live.load(std::sync::atomic::Ordering::Acquire);
             if mapping == 0 {
                 let mut table = self.lock();
-                if self.live.load(std::sync::atomic::Ordering::Acquire) == 0 {
-                    self.set_entry(&mut table, owner, name, value, false);
+                if self.live.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    self.set_plain_entry(&mut table, owner, name, value, version, bump);
                     return;
                 }
                 continue;
             }
-            // A live mapping owns the attribute. Allocate its Python key
-            // outside the table lock: allocation can collect, and the
-            // collector takes this lock while tracing the instance.
             let roots = crate::heap::root_values(&[owner, mapping, value]);
             let key = str_alloc(name.to_string());
             let _ = crate::heap::root_values(&[key]);
             let table = self.lock();
-            if self.live.load(std::sync::atomic::Ordering::Acquire) != mapping {
-                // `__dict__` was replaced while the key was allocated.
+            if self.live.load(std::sync::atomic::Ordering::Relaxed) != mapping {
                 drop(table);
                 crate::heap::release_roots(roots);
                 continue;
             }
             crate::container::dict_set(mapping, key, value);
-            self.bump_generation();
+            bump_version(version, bump);
             drop(table);
             crate::heap::release_roots(roots);
             return;
         }
     }
 
-    /// Sets every `(name, value)` pair with one table lock when no live
-    /// `__dict__` mapping exists, falling back to per-pair [`Self::set_str`]
-    /// otherwise. Preserves first-insertion order and overwrite semantics.
-    pub(crate) fn set_attrs_str(&self, owner: i64, pairs: &[(&str, i64)]) {
+    fn set_attrs_str(&self, owner: i64, pairs: &[(&str, i64)], version: &AtomicU64, bump: bool) {
         if pairs.is_empty() {
             return;
         }
         loop {
-            if self.live.load(std::sync::atomic::Ordering::Acquire) != 0 {
-                for &(name, value) in pairs {
-                    self.set_str(owner, name, value);
-                }
-                return;
-            }
             let mut table = self.lock();
-            if self.live.load(std::sync::atomic::Ordering::Acquire) == 0 {
-                let mut any_reserved = false;
-                let mut reserved_bits = 0u64;
-                for &(name, _) in pairs {
-                    if name.starts_with('\u{0}') {
-                        any_reserved = true;
-                        reserved_bits |= reserved_name_bit(name);
+            if self.live.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                drop(table);
+                if self.live.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                    for &(name, value) in pairs {
+                        self.set_str(owner, name, value, version, bump);
                     }
+                    return;
                 }
-                if any_reserved {
-                    // The mask is published before `has_reserved`, so a reader
-                    // that sees the flag also sees the bit.
-                    self.reserved_mask
-                        .fetch_or(reserved_bits, std::sync::atomic::Ordering::AcqRel);
-                    self.has_reserved
-                        .store(true, std::sync::atomic::Ordering::Release);
-                }
-                self.has_entries
-                    .store(true, std::sync::atomic::Ordering::Release);
-                if table.entries.is_empty() {
-                    // Fresh instance batch: one allocation sized for every pair.
-                    table.entries.reserve(pairs.len());
-                }
-                Attributes::insert_batch_locked(&mut table, owner, pairs);
-                self.bump_generation();
-                return;
+                continue;
             }
-            // A live mapping was installed while waiting for the lock; retry
-            // through the per-pair path so visible writes reach the mapping.
+            let mut any_reserved = false;
+            let mut reserved_bits = 0u64;
+            let mut any_hidden_slots = false;
+            for &(name, _) in pairs {
+                if name.starts_with('\u{0}') {
+                    any_reserved = true;
+                    reserved_bits |= reserved_name_bit(name);
+                }
+                if name.starts_with(SLOT_ATTR_PREFIX) {
+                    any_hidden_slots = true;
+                }
+            }
+            if any_reserved {
+                self.reserved_mask
+                    .fetch_or(reserved_bits, std::sync::atomic::Ordering::AcqRel);
+                self.has_reserved
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            if any_hidden_slots {
+                self.hidden_slots
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            self.has_entries
+                .store(true, std::sync::atomic::Ordering::Release);
+            if table.entries.is_empty() {
+                table.entries.reserve(pairs.len());
+            }
+            GenericAttrs::insert_batch_locked(&mut table, owner, pairs);
+            bump_version(version, bump);
+            return;
         }
     }
 
-    /// Copies the `(name, value)` pairs in insertion order.
-    ///
-    /// The snapshot takes the table lock only for the clone and owns its names,
-    /// so the caller may allocate (which can collect) afterwards without
-    /// holding the guard. When a live mapping exists it is authoritative for
-    /// the visible names and reserved entries are appended before them.
-    pub(crate) fn snapshot(&self) -> Vec<(String, i64)> {
+    fn snapshot(&self) -> Vec<(String, i64)> {
         loop {
             let Some(mapping) = self.live_dict() else {
                 let table = self.lock();
-                // A concurrent `__dict__` access may have just migrated the
-                // visible entries into a mapping; retry instead of returning
-                // the now-hidden part of the table.
                 if self.live_dict().is_none() {
                     return table
                         .entries
@@ -6633,16 +9176,13 @@ impl Attributes {
         }
     }
 
-    /// Removes `name` and returns its value, or `None` when the attribute does
-    /// not exist. The dropped edge is safe for an in-progress marking cycle:
-    /// the value was already marked when the edge was published.
-    pub(crate) fn remove(&self, name: &str) -> Option<i64> {
+    fn remove(&self, name: &str, version: &AtomicU64, bump: bool) -> Option<i64> {
         if name.starts_with('\u{0}') {
             let mut table = self.lock();
             let position = table.lookup_shared(name)?;
             let removed = table.entries.remove(position).1;
-            table.index_valid = false;
-            self.bump_generation();
+            table.entries.invalidate_index();
+            bump_version(version, bump);
             return Some(removed);
         }
         loop {
@@ -6652,51 +9192,42 @@ impl Attributes {
                 if self.live.load(std::sync::atomic::Ordering::Acquire) == 0 {
                     let position = table.lookup_shared(name)?;
                     let removed = table.entries.remove(position).1;
-                    table.index_valid = false;
-                    self.bump_generation();
+                    table.entries.invalidate_index();
+                    bump_version(version, bump);
                     return Some(removed);
                 }
                 continue;
             }
             let removed = {
                 let mut dict = dict_pairs_mut(mapping)?;
-                // The guard's backing slice may contain tombstones; only live
-                // entries are candidates for removal.
                 let key = dict
                     .live_entries()
                     .find_map(|(key, _)| (as_str(key) == Some(name)).then_some(key))?;
                 dict.remove(key).map(|(_, value)| value)
             };
-            // Keep the reflection cache from resurrecting the removed name.
             let mut table = self.lock();
             if self.live.load(std::sync::atomic::Ordering::Acquire) == mapping {
                 if let Some(position) = table.lookup_shared(name) {
                     table.entries.remove(position);
-                    table.index_valid = false;
+                    table.entries.invalidate_index();
                 }
             }
             if removed.is_some() {
-                self.bump_generation();
+                bump_version(version, bump);
             }
             drop(table);
             return removed;
         }
     }
 
-    /// Installs the live mapping for `owner`, migrating the visible entries.
-    ///
-    /// The mapping is built outside the table lock (allocation may collect).
-    /// At commit the table is locked, a concurrent mapping installed by another
-    /// thread wins, and a visible attribute written while the mapping was
-    /// built aborts the attempt so the retry migrates it too.
-    pub(crate) fn ensure_live_dict(&self, owner: i64) -> Option<i64> {
+    fn ensure_live_dict(&self, owner: i64, version: &AtomicU64, bump: bool) -> Option<i64> {
         if let Some(mapping) = self.live_dict() {
             return Some(mapping);
         }
         loop {
             let snapshot = {
                 let table = self.lock();
-                Attributes::visible_pairs(&table.entries)
+                GenericAttrs::visible_pairs(&table.entries)
             };
             let owner_root = crate::heap::root_values(&[owner]);
             let mapping = dict_new(Vec::new());
@@ -6715,7 +9246,7 @@ impl Attributes {
                 crate::heap::release_roots(owner_root);
                 return Some(existing);
             }
-            let current = Attributes::visible_pairs(&table.entries);
+            let current = GenericAttrs::visible_pairs(&table.entries);
             if current != snapshot {
                 drop(table);
                 crate::heap::release_roots(mapping_root);
@@ -6726,11 +9257,13 @@ impl Attributes {
                 .entries
                 .retain(|(name, _)| name.as_str().starts_with('\u{0}'));
             table.entries.push((AttrName::new(LIVE_DICT_KEY), mapping));
-            table.index_valid = false;
+            table.entries.invalidate_index();
             crate::heap::write_barrier_edge(owner, mapping);
+            self.has_entries
+                .store(true, std::sync::atomic::Ordering::Release);
             self.live
                 .store(mapping, std::sync::atomic::Ordering::Release);
-            self.bump_generation();
+            bump_version(version, bump);
             drop(table);
             crate::heap::release_roots(mapping_root);
             crate::heap::release_roots(owner_root);
@@ -6738,11 +9271,7 @@ impl Attributes {
         }
     }
 
-    /// Adopts `mapping` as `owner`'s instance dictionary (`obj.__dict__ = d`).
-    ///
-    /// The mapping object itself becomes the live dictionary, matching
-    /// CPython identity, and the reserved entries survive the replacement.
-    pub(crate) fn adopt_live_dict(&self, owner: i64, mapping: i64) {
+    fn adopt_live_dict(&self, owner: i64, mapping: i64, version: &AtomicU64, bump: bool) {
         let roots = crate::heap::root_values(&[owner, mapping]);
         {
             let mut table = self.lock();
@@ -6755,61 +9284,38 @@ impl Attributes {
                 .entries
                 .retain(|(name, _)| name.as_str().starts_with('\u{0}'));
             table.entries.push((AttrName::new(LIVE_DICT_KEY), mapping));
-            table.index_valid = false;
+            table.entries.invalidate_index();
             crate::heap::write_barrier_edge(owner, mapping);
+            self.has_entries
+                .store(true, std::sync::atomic::Ordering::Release);
             self.live
                 .store(mapping, std::sync::atomic::Ordering::Release);
-            self.bump_generation();
+            bump_version(version, bump);
         }
         crate::heap::release_roots(roots);
     }
 
-    /// Detaches `obj.__dict__` (`del obj.__dict__`).
-    ///
-    /// The live mapping and every visible entry are dropped; reserved
-    /// (`\0`-prefixed) runtime entries and their GC edges stay. The next
-    /// `instance_dict` call materialises a fresh empty mapping, like CPython's
-    /// managed dict being re-created on demand after the deletion.
-    fn delete_live_dict(&self) {
+    fn delete_live_dict(&self, version: &AtomicU64, bump: bool) {
         let mut table = self.lock();
         table
             .entries
             .retain(|(name, _)| name.as_str().starts_with('\u{0}'));
-        table.index_valid = false;
+        table.entries.invalidate_index();
         self.live.store(0, std::sync::atomic::Ordering::Release);
-        self.bump_generation();
+        bump_version(version, bump);
     }
 
-    /// Refreshes the entries mirror from the live mapping so reflection
-    /// (`dir`, `gc.get_objects`) sees direct `obj.__dict__` mutations.
-    ///
-    /// The mirror is redundant for reachability: the mapping itself is a
-    /// traced edge of the instance, so a stale mirror cannot lose a child.
-    fn sync_live_mirror(&self) {
-        let Some(mapping) = self.live_dict() else {
-            return;
-        };
-        let visible: Vec<(AttrName, i64)> = match dict_data(mapping) {
-            Some(dict) => dict
-                .live_entries()
-                .filter_map(|(key, value)| as_str(key).map(|name| (AttrName::new(name), value)))
-                .collect(),
-            None => return,
-        };
-        let live_name = AttrName::new(LIVE_DICT_KEY);
-        let mut table = self.lock();
-        if self.live.load(std::sync::atomic::Ordering::Acquire) != mapping {
-            return;
+    fn trace_values<F: FnMut(i64)>(&self, mark: &mut F) {
+        let table = self.lock();
+        for (_, value) in table.entries.iter() {
+            mark(*value);
         }
-        table
-            .entries
-            .retain(|(name, _)| name.as_str().starts_with('\u{0}'));
-        table.entries.push((live_name, mapping));
-        table.entries.extend(visible);
-        table.index_valid = false;
-        self.bump_generation();
     }
 }
+
+/// Sentinel values of [`ClassState::native_exception_tag`].
+pub(crate) const NATIVE_EXCEPTION_TAG_UNKNOWN: u64 = u64::MAX;
+pub(crate) const NATIVE_EXCEPTION_TAG_NONE: u64 = u64::MAX - 1;
 
 /// State of a class object: its Python-visible name, its bases, its C3
 /// linearization, its methods, the attributes frozen when the class statement
@@ -6847,6 +9353,8 @@ pub(crate) struct ClassState {
     pub(crate) attr_positions: NameMap<usize>,
     /// Attributes assigned through `Cls.name = value` after creation.
     pub(crate) overlay: Attributes,
+    /// Append-only inline attribute layout shared by instances of the class.
+    pub(crate) shape: AttrShape,
     /// Names removed through `del Cls.name` after creation.
     pub(crate) deleted: Mutex<Vec<String>>,
     /// Set once any name has ever been deleted. Only flips false→true, so a
@@ -6854,6 +9362,9 @@ pub(crate) struct ClassState {
     has_deleted: AtomicBool,
     /// `__slots__` names; empty when the class has an instance `__dict__`.
     pub(crate) slots: Vec<String>,
+    /// Whether this class or any MRO ancestor declares a real slot (a slot
+    /// other than the `__dict__`/`__weakref__` markers).
+    pub(crate) has_slots: bool,
     /// Whether instances of the class have a `__dict__`. False for a
     /// slots-only class (a `__slots__` declaration without `"__dict__"`),
     /// which rejects attributes outside `slots`.
@@ -6863,6 +9374,10 @@ pub(crate) struct ClassState {
     /// Marker bits of this class and every ancestor in `mro` (matching the
     /// frozen own-attribute probes `class_carries_marker` used to perform).
     pub(crate) marker_bits: u32,
+    /// Memoised [`crate::exc::exception_tag_of_class`] answer: the native
+    /// exception tag, [`NATIVE_EXCEPTION_TAG_NONE`], or
+    /// [`NATIVE_EXCEPTION_TAG_UNKNOWN`] before the first lookup.
+    pub(crate) native_exception_tag: AtomicU64,
 }
 
 impl ClassState {
@@ -6875,14 +9390,6 @@ impl ClassState {
     fn attr(&self, name: &str) -> Option<i64> {
         let position = *self.attr_positions.get(name)?;
         Some(self.attrs[position].1)
-    }
-
-    /// Locks the post-creation overlay for the collector; the guard must stay
-    /// alive until the marker turns the class black.
-    pub(crate) fn lock_overlay(&self) -> AttributesGuard<'_> {
-        AttributesGuard {
-            guard: self.overlay.lock(),
-        }
     }
 
     /// Locks the deleted-name list, ignoring poisoning.
@@ -6908,21 +9415,6 @@ impl ClassState {
 pub(crate) struct InstanceState {
     pub(crate) class: i64,
     pub(crate) attrs: Attributes,
-}
-
-impl InstanceState {
-    /// Locks the attribute table for the collector: the guard must stay alive
-    /// until the marker turns the instance black.
-    ///
-    /// The visible mirror is refreshed first so reflection sees direct
-    /// `obj.__dict__` mutations; the mapping itself is already a traced edge,
-    /// so GC correctness does not depend on the mirror.
-    pub(crate) fn lock_attrs(&self) -> AttributesGuard<'_> {
-        self.attrs.sync_live_mirror();
-        AttributesGuard {
-            guard: self.attrs.lock(),
-        }
-    }
 }
 
 /// Payload of a `memoryview` value.
@@ -7184,16 +9676,6 @@ pub(crate) struct ExcInstanceState {
     pub(crate) attrs: Attributes,
 }
 
-impl ExcInstanceState {
-    /// Locks the attribute table for the collector: the guard must stay alive
-    /// until the marker turns the instance black.
-    pub(crate) fn lock_attrs(&self) -> AttributesGuard<'_> {
-        AttributesGuard {
-            guard: self.attrs.lock(),
-        }
-    }
-}
-
 /// Binding kind of a [`DescriptorState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DescriptorKind {
@@ -7244,7 +9726,7 @@ pub(crate) struct DescriptorState {
     /// later `__doc__` assignment). `property_copy` consults it so that a
     /// `.getter(new)` copy prefers the *new* getter's docstring.
     pub(crate) getter_doc: bool,
-    attrs: Attributes,
+    pub(crate) attrs: Attributes,
 }
 
 impl DescriptorState {
@@ -7287,14 +9769,6 @@ impl DescriptorState {
     /// reaches the collector through [`Attributes::set`].
     pub(crate) fn set_attr(&self, owner: i64, name: String, value: i64) {
         self.attrs.set(owner, name, value);
-    }
-
-    /// Locks the attribute table for the collector, which must keep the guard
-    /// until the marker turns the descriptor black.
-    pub(crate) fn lock_attrs(&self) -> AttributesGuard<'_> {
-        AttributesGuard {
-            guard: self.attrs.lock(),
-        }
     }
 }
 
@@ -7405,21 +9879,210 @@ pub(crate) enum StrBuilderState {
     Materialized(i64),
 }
 
+const INLINE_STR_CAP: usize = 28;
+const HEAP_STR_TAG: u8 = u8::MAX;
+
+/// Inline bytes or an owned buffer for a string payload.
+///
+/// The inline variant only initialises its written prefix; the remaining
+/// bytes stay uninitialised (`MaybeUninit`), so constructing an inline string
+/// copies exactly its length instead of zeroing the full inline storage.
+#[repr(C)]
+union StrStorage {
+    inline: std::mem::MaybeUninit<[u8; INLINE_STR_CAP]>,
+    heap: std::mem::ManuallyDrop<String>,
+}
+
 /// Stored payload of a Python `str`.
 ///
 /// Hydro keeps exactly one `char` per code point (lone surrogates are mirrored
 /// into the Private Use Area, see the representation note below), so a char
 /// index is a char-index lookup. ASCII strings — the overwhelmingly common
 /// case — have `byte index == char index`, so `len`, `s[i]`, slicing step 1
-/// and iteration are constant time without any extra table. Non-ASCII strings
-/// cache their character count eagerly and build a char→byte offset table on
-/// the first random access, so repeated indexing and slicing are amortised
-/// O(1) instead of rescanning the text per access.
+/// and iteration are constant time without any extra table. Strings up to
+/// [`INLINE_STR_CAP`] UTF-8 bytes live inline in this payload, avoiding a
+/// separate heap buffer; longer strings keep an owned `String`. Non-ASCII
+/// strings cache their character count eagerly and build a char→byte offset
+/// table on the first random access, so repeated indexing and slicing are
+/// amortised O(1) instead of rescanning the text per access.
+#[repr(C)]
 pub(crate) struct StrData {
-    text: String,
+    storage: StrStorage,
     char_len: usize,
+    /// Lazily built char→byte offsets (null until the first random access).
+    /// A thin pointer plus `offsets_len` keeps the payload in the 64-byte
+    /// size class; the slice length comes from the actual table.
+    offsets: AtomicPtr<u32>,
+    offsets_len: AtomicU64,
     ascii: bool,
-    offsets: OnceLock<Box<[u32]>>,
+    /// Inline byte length (`0..=INLINE_STR_CAP`), or [`HEAP_STR_TAG`] for the
+    /// owned `String` variant.
+    len_tag: u8,
+}
+
+/// Fast-view fields installed into a fresh string object's header.
+pub(crate) struct StrFastFields {
+    pub(crate) ptr: *mut u8,
+    pub(crate) len: usize,
+    pub(crate) aux: usize,
+    pub(crate) flags: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<StrData>() <= 64);
+
+/// Initialises a `StrData` payload block in place from a single byte slice.
+///
+/// # Safety
+///
+/// `dst` must be uninitialised, aligned storage for a `StrData` of at least
+/// `size_of::<StrData>()` bytes; `bytes.len()` must be at most
+/// [`INLINE_STR_CAP`]. Only the written prefix of the inline storage is ever
+/// read, and the caller must eventually drop the payload through
+/// [`drop_payload`](crate::value::drop_payload).
+#[inline(always)]
+pub(crate) unsafe fn str_init_inline(
+    dst: *mut u8,
+    bytes: &[u8],
+    ascii: bool,
+    char_len: usize,
+) -> StrFastFields {
+    debug_assert!(bytes.len() <= INLINE_STR_CAP);
+    let data = dst as *mut StrData;
+    // SAFETY: `dst` is an uninitialised payload block; every field is written
+    // exactly once and the union's inline bytes start at the payload base.
+    unsafe {
+        let inline = ptr::addr_of_mut!((*data).storage) as *mut u8;
+        ptr::copy_nonoverlapping(bytes.as_ptr(), inline, bytes.len());
+        init_str_meta(
+            data,
+            inline,
+            bytes.len(),
+            ascii,
+            char_len,
+            bytes.len() as u8,
+        )
+    }
+}
+
+/// Initialises a `StrData` payload block in place from two byte slices.
+///
+/// # Safety
+///
+/// As [`str_init_inline`], with `first.len() + second.len() <=
+/// INLINE_STR_CAP`.
+#[inline(always)]
+pub(crate) unsafe fn str_init_inline_parts(
+    dst: *mut u8,
+    first: &[u8],
+    second: &[u8],
+    ascii: bool,
+    char_len: usize,
+) -> StrFastFields {
+    let total = first.len() + second.len();
+    debug_assert!(total <= INLINE_STR_CAP);
+    let data = dst as *mut StrData;
+    // SAFETY: as `str_init_inline`; both slices are copied into the inline
+    // prefix without initialising the tail.
+    unsafe {
+        let inline = ptr::addr_of_mut!((*data).storage) as *mut u8;
+        ptr::copy_nonoverlapping(first.as_ptr(), inline, first.len());
+        ptr::copy_nonoverlapping(second.as_ptr(), inline.add(first.len()), second.len());
+        init_str_meta(data, inline, total, ascii, char_len, total as u8)
+    }
+}
+
+/// Initialises a `StrData` payload block in place with an owned `String`.
+///
+/// # Safety
+///
+/// `dst` must be uninitialised, aligned storage for a `StrData`. The caller
+/// must eventually drop the payload through
+/// [`drop_payload`](crate::value::drop_payload).
+#[inline(always)]
+pub(crate) unsafe fn str_init_heap(
+    dst: *mut u8,
+    text: String,
+    ascii: bool,
+    char_len: usize,
+) -> StrFastFields {
+    let fast_ptr = text.as_ptr() as *mut u8;
+    let fast_len = text.len();
+    let data = dst as *mut StrData;
+    // SAFETY: `dst` is uninitialised storage; the `String` field is moved
+    // directly into the heap variant and every remaining field is written.
+    unsafe {
+        ptr::write(
+            ptr::addr_of_mut!((*data).storage.heap),
+            std::mem::ManuallyDrop::new(text),
+        );
+        init_str_meta(data, fast_ptr, fast_len, ascii, char_len, HEAP_STR_TAG)
+    }
+}
+
+/// Writes the metadata fields of an in-place `StrData` initialisation.
+///
+/// # Safety
+///
+/// `data` must point to uninitialised (or partially initialised) storage for
+/// a `StrData`; the storage variant and inline prefix must already be written.
+#[inline(always)]
+unsafe fn init_str_meta(
+    data: *mut StrData,
+    fast_ptr: *mut u8,
+    fast_len: usize,
+    ascii: bool,
+    char_len: usize,
+    len_tag: u8,
+) -> StrFastFields {
+    // SAFETY: every metadata field is written exactly once into uninitialised
+    // storage; no field is read here.
+    unsafe {
+        ptr::write(ptr::addr_of_mut!((*data).char_len), char_len);
+        ptr::write(
+            ptr::addr_of_mut!((*data).offsets),
+            AtomicPtr::new(ptr::null_mut()),
+        );
+        ptr::write(ptr::addr_of_mut!((*data).offsets_len), AtomicU64::new(0));
+        ptr::write(ptr::addr_of_mut!((*data).ascii), ascii);
+        ptr::write(ptr::addr_of_mut!((*data).len_tag), len_tag);
+    }
+    StrFastFields {
+        ptr: fast_ptr,
+        len: fast_len,
+        aux: char_len,
+        flags: u8::from(ascii),
+    }
+}
+
+impl Drop for StrData {
+    fn drop(&mut self) {
+        if self.len_tag == HEAP_STR_TAG {
+            // SAFETY: only heap-tagged payloads initialise the owned variant.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.storage.heap) };
+        }
+        let offsets = *self.offsets.get_mut();
+        if !offsets.is_null() {
+            let len = *self.offsets_len.get_mut() as usize;
+            // SAFETY: the pointer came from `Box::into_raw` of a `[u32]` slice
+            // whose length was recorded in `offsets_len`.
+            unsafe {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    offsets, len,
+                )));
+            }
+        }
+    }
+}
+
+fn inline_storage(bytes: &[u8]) -> StrStorage {
+    debug_assert!(bytes.len() <= INLINE_STR_CAP);
+    let mut inline = std::mem::MaybeUninit::<[u8; INLINE_STR_CAP]>::uninit();
+    // SAFETY: `bytes.len() <= INLINE_STR_CAP`; only the copied prefix is ever
+    // exposed by `StrData::as_str`.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), inline.as_mut_ptr() as *mut u8, bytes.len());
+    }
+    StrStorage { inline }
 }
 
 impl StrData {
@@ -7430,20 +10093,53 @@ impl StrData {
         } else {
             text.chars().count()
         };
-        StrData {
-            text,
-            char_len,
-            ascii,
-            offsets: OnceLock::new(),
+        StrData::from_string_meta(text, ascii, char_len)
+    }
+
+    fn from_string_meta(text: String, ascii: bool, char_len: usize) -> StrData {
+        if text.len() <= INLINE_STR_CAP {
+            let len_tag = text.len() as u8;
+            let storage = inline_storage(text.as_bytes());
+            drop(text);
+            StrData {
+                storage,
+                char_len,
+                offsets: AtomicPtr::new(ptr::null_mut()),
+                offsets_len: AtomicU64::new(0),
+                ascii,
+                len_tag,
+            }
+        } else {
+            StrData {
+                storage: StrStorage {
+                    heap: std::mem::ManuallyDrop::new(text),
+                },
+                char_len,
+                offsets: AtomicPtr::new(ptr::null_mut()),
+                offsets_len: AtomicU64::new(0),
+                ascii,
+                len_tag: HEAP_STR_TAG,
+            }
         }
     }
 
     pub(crate) fn as_str(&self) -> &str {
-        &self.text
-    }
-
-    pub(crate) fn text(&self) -> &String {
-        &self.text
+        if self.len_tag == HEAP_STR_TAG {
+            // SAFETY: the tag says the owned `String` variant is active;
+            // `ManuallyDrop<String>` has the layout and validity of `String`.
+            unsafe {
+                let heap = ptr::addr_of!(self.storage.heap) as *const String;
+                return (&*heap).as_str();
+            }
+        }
+        let len = self.len_tag as usize;
+        // SAFETY: inline bytes `0..len` were copied from validated UTF-8 (or
+        // ASCII bytes) and only that prefix is exposed.
+        unsafe {
+            let inline = &self.storage.inline;
+            let ptr = inline.as_ptr() as *const u8;
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len))
+        }
     }
 
     pub(crate) fn char_len(&self) -> usize {
@@ -7455,7 +10151,7 @@ impl StrData {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.text.is_empty()
+        self.as_str().is_empty()
     }
 
     /// Byte offset of every character plus a trailing `text.len()` sentinel.
@@ -7464,17 +10160,49 @@ impl StrData {
     /// string falls back to a scanning path instead of caching a truncated
     /// table. Built once per string.
     fn byte_offsets(&self) -> Option<&[u32]> {
-        if self.text.len() > u32::MAX as usize {
+        let text = self.as_str();
+        if text.len() > u32::MAX as usize {
             return None;
         }
-        Some(self.offsets.get_or_init(|| {
-            let mut offsets = Vec::with_capacity(self.char_len + 1);
-            for (offset, _) in self.text.char_indices() {
-                offsets.push(offset as u32);
+        let existing = self.offsets.load(std::sync::atomic::Ordering::Acquire);
+        if !existing.is_null() {
+            let len = self.offsets_len.load(std::sync::atomic::Ordering::Relaxed) as usize;
+            // SAFETY: `existing` came from `Box::into_raw` of a `[u32]` slice
+            // with this exact length and lives until `StrData::drop`.
+            return Some(unsafe { std::slice::from_raw_parts(existing, len) });
+        }
+        let mut offsets = Vec::with_capacity(self.char_len + 1);
+        for (offset, _) in text.char_indices() {
+            offsets.push(offset as u32);
+        }
+        offsets.push(text.len() as u32);
+        let boxed = offsets.into_boxed_slice();
+        let len = boxed.len();
+        if len > u32::MAX as usize {
+            return None;
+        }
+        self.offsets_len
+            .store(len as u64, std::sync::atomic::Ordering::Relaxed);
+        let raw = Box::into_raw(boxed) as *mut u32;
+        match self.offsets.compare_exchange(
+            ptr::null_mut(),
+            raw,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            // SAFETY: the table we built won the race and stays owned by this
+            // `StrData`; its boxed slice has length `len`.
+            Ok(_) => Some(unsafe { std::slice::from_raw_parts(raw, len) }),
+            Err(existing) => {
+                // SAFETY: the table we built lost the race; release our copy.
+                unsafe {
+                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(raw, len)));
+                }
+                // SAFETY: `existing` is the winner's boxed slice with the same
+                // length, owned by this `StrData` until drop.
+                Some(unsafe { std::slice::from_raw_parts(existing, len) })
             }
-            offsets.push(self.text.len() as u32);
-            offsets.into_boxed_slice()
-        }))
+        }
     }
 
     /// The character at char index `index`, or `None` past the end.
@@ -7482,13 +10210,14 @@ impl StrData {
         if index >= self.char_len {
             return None;
         }
+        let text = self.as_str();
         if self.ascii {
-            let byte = *self.text.as_bytes().get(index)?;
+            let byte = *text.as_bytes().get(index)?;
             return Some(byte as char);
         }
         let offsets = self.byte_offsets()?;
         let start = *offsets.get(index)? as usize;
-        self.text[start..].chars().next()
+        text[start..].chars().next()
     }
 
     /// Byte range of char slice `start..stop` (step 1), or `None` when the
@@ -8081,8 +10810,9 @@ impl HydroObj {
             KIND_STR => {
                 // SAFETY: the allocator wrote a `StrData` payload for this kind.
                 let text = unsafe { &*(self.data as *const StrData) };
-                self.fast_ptr = text.text.as_ptr() as *mut u8;
-                self.fast_len = text.text.len();
+                let text_str = text.as_str();
+                self.fast_ptr = text_str.as_ptr() as *mut u8;
+                self.fast_len = text_str.len();
                 self.fast_aux = text.char_len;
                 self.fast_flags = u8::from(text.ascii);
             }
@@ -8886,18 +11616,40 @@ pub(crate) fn as_str_data(v: i64) -> Option<&'static StrData> {
 /// native string comparison uses this check to stay authoritative only for
 /// plain strings; an instance keeps the `__eq__`/`__lt__` dispatch.
 pub(crate) fn plain_str_data(v: i64) -> Option<&'static StrData> {
-    if !is_heap(v) {
-        return None;
-    }
     // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
     if obj.kind != KIND_STR {
         return None;
     }
-    match obj.data_ref() {
-        ObjDataRef::Str(s) => Some(s),
-        _ => None,
+    // SAFETY: the allocator installed a `StrData` payload for this kind.
+    Some(unsafe { &*(obj.data as *const StrData) })
+}
+
+/// Borrowed plain-string bytes and cached metadata read from the object's
+/// fast-view header fields, avoiding payload indirection on hot paths.
+#[derive(Clone, Copy)]
+pub(crate) struct PlainStrView {
+    pub(crate) bytes: &'static [u8],
+    pub(crate) ascii: bool,
+    pub(crate) char_len: usize,
+}
+
+/// Fast literal view of a plain `str`; excludes subclass instances.
+#[inline]
+pub(crate) fn plain_str_view(v: i64) -> Option<PlainStrView> {
+    // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
+    let obj = unsafe { as_obj(v) }?;
+    if obj.kind != KIND_STR {
+        return None;
     }
+    // SAFETY: `fast_ptr`/`fast_len` describe the immutable UTF-8 bytes of
+    // this `KIND_STR` object for its whole lifetime.
+    let bytes = unsafe { std::slice::from_raw_parts(obj.fast_ptr, obj.fast_len) };
+    Some(PlainStrView {
+        bytes,
+        ascii: obj.fast_flags & 1 != 0,
+        char_len: obj.fast_aux,
+    })
 }
 
 /// Number of Python code points in a string value, in constant time.
@@ -9456,19 +12208,15 @@ pub(crate) fn exception_ext_object(v: i64) -> Option<i64> {
 }
 
 /// Borrows the state of a class object.
+#[inline]
 pub(crate) fn as_class(v: i64) -> Option<&'static ClassState> {
-    if !is_heap(v) {
-        return None;
-    }
     // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
     if obj.kind != KIND_CLASS {
         return None;
     }
-    match obj.data_ref() {
-        ObjDataRef::Class(state) => Some(state),
-        _ => None,
-    }
+    // SAFETY: KIND_CLASS payloads are allocated as `ClassState`.
+    Some(unsafe { &*(obj.data as *const ClassState) })
 }
 
 /// Borrows the state of a module value.
@@ -9754,18 +12502,13 @@ pub(crate) fn namedtuple_values(instance: i64) -> Option<Vec<i64>> {
 
 #[inline]
 pub(crate) fn as_instance(v: i64) -> Option<&'static InstanceState> {
-    if !is_heap(v) {
-        return None;
-    }
     // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
     if obj.kind != KIND_INSTANCE {
         return None;
     }
-    match obj.data_ref() {
-        ObjDataRef::Instance(state) => Some(state),
-        _ => None,
-    }
+    // SAFETY: KIND_INSTANCE payloads are allocated as `InstanceState`.
+    Some(unsafe { &*(obj.data as *const InstanceState) })
 }
 
 /// The class of an instance-like value (a class instance or a user-defined
@@ -9780,10 +12523,30 @@ pub(crate) fn instance_class_value(v: i64) -> Option<i64> {
 /// The mutable attribute table of an instance-like value.
 #[inline]
 pub(crate) fn instance_attributes(v: i64) -> Option<&'static Attributes> {
-    if let Some(state) = as_instance(v) {
-        return Some(&state.attrs);
+    if !is_heap(v) {
+        return None;
     }
-    as_exc_instance(v).map(|state| &state.attrs)
+    // SAFETY: heap tag checked; object rooted (collector frees only
+    // unreachable objects).
+    let obj = unsafe { as_obj(v) }?;
+    match obj.kind {
+        KIND_INSTANCE => {
+            debug_assert!(!obj.data.is_null(), "heap object without a payload");
+            // SAFETY: the allocator writes an `InstanceState` payload for
+            // `KIND_INSTANCE`; the reference is tied to the header, which the
+            // collector keeps alive while the object is reachable.
+            let state = unsafe { &*(obj.data as *const InstanceState) };
+            Some(&state.attrs)
+        }
+        KIND_EXC_INSTANCE => {
+            debug_assert!(!obj.data.is_null(), "heap object without a payload");
+            // SAFETY: the allocator writes an `ExcInstanceState` payload for
+            // `KIND_EXC_INSTANCE`; see above.
+            let state = unsafe { &*(obj.data as *const ExcInstanceState) };
+            Some(&state.attrs)
+        }
+        _ => None,
+    }
 }
 
 /// Whether the instance attribute table may hold a NUL-prefixed
@@ -9832,8 +12595,13 @@ pub(crate) fn instance_set_attrs_str(obj: i64, pairs: &[(&str, i64)]) {
 /// without re-entering the Python-level descriptor machinery.
 pub(crate) fn instance_visible_pairs(v: i64) -> Option<Vec<(String, i64)>> {
     let attrs = instance_attributes(v)?;
-    let table = attrs.lock();
-    Some(Attributes::visible_pairs(&table.entries))
+    Some(
+        attrs
+            .snapshot()
+            .into_iter()
+            .filter(|(name, _)| !name.starts_with('\u{0}'))
+            .collect(),
+    )
 }
 
 /// Borrows the payload of a PEP 750 `Template` value.
@@ -10465,6 +13233,54 @@ pub(crate) fn class_has_dict(class: i64) -> bool {
         })
 }
 
+/// Whether `class` or any MRO ancestor declares a real `__slots__` name.
+///
+/// The `__dict__`/`__weakref__` markers are not storage slots: a class listing
+/// only those behaves like an ordinary dictionary-bearing class.
+fn slot_name_is_real(slot: &str) -> bool {
+    slot != "__dict__" && slot != "__weakref__"
+}
+
+/// Whether `class` declares `name` in `__slots__`, on itself or an ancestor.
+pub(crate) fn class_defines_slot(class: i64, name: &str) -> bool {
+    if !slot_name_is_real(name) {
+        return false;
+    }
+    class_mro_iter(class, |ancestor| {
+        as_class(ancestor).is_some_and(|state| {
+            state
+                .slots
+                .iter()
+                .any(|slot| slot_name_is_real(slot) && slot == name)
+        })
+    })
+}
+
+/// Whether `class` or a non-`object` ancestor gives instances a dictionary.
+///
+/// The cached native `object` ancestor's `has_dict` bit is not a CPython
+/// instance dictionary, so it is ignored.
+pub(crate) fn class_has_instance_dict(class: i64) -> bool {
+    class_mro_iter(class, |ancestor| {
+        !is_object_class(ancestor)
+            && as_class(ancestor)
+                .map(|state| state.has_dict)
+                .unwrap_or(true)
+    })
+}
+
+/// Whether instances of `class` may store hidden slot attributes.
+fn class_has_slots(class: i64) -> bool {
+    let class = builtin_type_class(class).unwrap_or(class);
+    as_class(class).is_some_and(|state| state.has_slots)
+}
+
+/// Whether slot `name` of `class` must be hidden from an instance `__dict__`.
+/// Slots-only classes keep their slots in normal inline storage.
+fn slot_is_hidden(class: i64, name: &str) -> bool {
+    class_has_slots(class) && class_has_instance_dict(class) && class_defines_slot(class, name)
+}
+
 /// Whether `class` (or an ancestor) allows attribute `name` on an instance.
 ///
 /// A class without a `__slots__` declaration accepts any name. A slots-only
@@ -10898,14 +13714,62 @@ pub(crate) fn instance_delete_dict(instance: i64) -> bool {
     true
 }
 
+/// Reads the slot attribute `name` of `instance`. Hidden slots of classes
+/// with an instance `__dict__` use the hidden key only (no dict fallback);
+/// slots-only classes store the slot visibly inline.
+pub(crate) fn instance_slot_attr(instance: i64, name: &str) -> Option<i64> {
+    let attrs = instance_attributes(instance)?;
+    if instance_slot_is_hidden(instance, name) {
+        attrs.get(&slot_attr_key(name))
+    } else {
+        attrs.get(name)
+    }
+}
+
+/// Stores the slot attribute `name` of `instance`.
+pub(crate) fn instance_setattr_slot_str(instance: i64, name: &str, value: i64) {
+    let Some(attrs) = instance_attributes(instance) else {
+        return;
+    };
+    if instance_slot_is_hidden(instance, name) {
+        attrs.set_str(instance, &slot_attr_key(name), value);
+    } else {
+        attrs.set_str(instance, name, value);
+    }
+}
+
+/// Removes the slot attribute `name` of `instance`.
+pub(crate) fn instance_remove_slot_attr(instance: i64, name: &str) -> Option<i64> {
+    let attrs = instance_attributes(instance)?;
+    if instance_slot_is_hidden(instance, name) {
+        attrs.remove(&slot_attr_key(name))
+    } else {
+        attrs.remove(name)
+    }
+}
+
+/// Whether `instance` stores slot `name` under the hidden key because its
+/// class also gives instances a `__dict__`.
+fn instance_slot_is_hidden(instance: i64, name: &str) -> bool {
+    instance_class_value(instance).is_some_and(|class| slot_is_hidden(class, name))
+}
+
 #[inline]
 pub(crate) fn instance_attr(instance: i64, name: &str) -> Option<i64> {
-    instance_attributes(instance)?.get(name)
+    let attrs = instance_attributes(instance)?;
+    if instance_slot_is_hidden(instance, name) {
+        return instance_slot_attr(instance, name);
+    }
+    attrs.get(name)
 }
 
 /// Stores an instance data attribute, preserving its first insertion position.
 pub(crate) fn instance_setattr(instance: i64, name: String, value: i64) {
-    instance_setattr_str(instance, &name, value);
+    if name.starts_with(SLOT_ATTR_PREFIX) || !instance_slot_is_hidden(instance, &name) {
+        instance_setattr_str(instance, &name, value);
+        return;
+    }
+    instance_setattr_slot_str(instance, &name, value);
 }
 
 /// [`instance_setattr`] taking a borrowed attribute name.
@@ -10918,6 +13782,9 @@ pub(crate) fn instance_setattr_str(instance: i64, name: &str, value: i64) {
 
 /// Removes an instance data attribute, returning its previous value.
 pub(crate) fn instance_remove_attr(instance: i64, name: &str) -> Option<i64> {
+    if instance_slot_is_hidden(instance, name) {
+        return instance_remove_slot_attr(instance, name);
+    }
     instance_attributes(instance)?.remove(name)
 }
 
@@ -11253,19 +14120,15 @@ pub(crate) fn range_bounds(v: i64) -> Option<RangeBounds> {
     }
 }
 
+#[inline]
 pub(crate) fn as_function(v: i64) -> Option<&'static FunctionObj> {
-    if !is_heap(v) {
-        return None;
-    }
     // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
     if obj.kind != KIND_FUNCTION {
         return None;
     }
-    match obj.data_ref() {
-        ObjDataRef::Function(function) => Some(function),
-        _ => None,
-    }
+    // SAFETY: KIND_FUNCTION payloads are allocated as `FunctionObj`.
+    Some(unsafe { &*(obj.data as *const FunctionObj) })
 }
 
 /// Whether `v` is a function value that binds like a Python-level function
@@ -11308,19 +14171,15 @@ pub(crate) fn ext_object_new(object: *mut crate::capi::ShimObject, type_name: St
 }
 
 /// Borrows the payload of an opaque extension handle.
+#[inline]
 pub(crate) fn as_ext_object(v: i64) -> Option<&'static ExtObjectData> {
-    if !is_heap(v) {
-        return None;
-    }
     // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
     let obj = unsafe { as_obj(v) }?;
     if obj.kind != KIND_EXT_OBJECT {
         return None;
     }
-    match obj.data_ref() {
-        ObjDataRef::ExtObject(state) => Some(state),
-        _ => None,
-    }
+    // SAFETY: KIND_EXT_OBJECT payloads are allocated as `ExtObjectData`.
+    Some(unsafe { &*(obj.data as *const ExtObjectData) })
 }
 
 /// True when `v` is an opaque extension handle.
@@ -11991,9 +14850,13 @@ pub(crate) fn exception_clone(v: i64) -> Option<ExcData> {
 ///
 /// Audit note: an `&str`/payload borrow/`&mut` reference into *another* heap
 /// object is a plain pointer, not a tagged root, so it must not be read
-/// after an allocation that may collect. All current call sites finish
-/// reading their inputs before calling an allocator and only retain owned
+/// after a collection that may free its owner. Generic allocations finish
+/// reading their inputs before calling an allocator and retain only owned
 /// Rust data (e.g. the `String`/`Vec` handed to this function) afterwards.
+/// The in-place string fast path copies borrowed input bytes into the fresh
+/// payload after the shared heap's policy-driven collection, so callers pass
+/// bytes backed either by owned Rust memory or by a value that stays rooted
+/// for the duration of the call (the receiver/arguments of the native call).
 fn alloc(kind: u32, data: ObjData) -> i64 {
     crate::heap::allocate(kind, data)
 }
@@ -12006,7 +14869,81 @@ fn alloc_typed<T>(kind: u32, value: T) -> i64 {
 }
 
 pub(crate) fn str_alloc(s: String) -> i64 {
-    alloc_typed(KIND_STR, StrData::new(s))
+    let ascii = s.is_ascii();
+    let char_len = if ascii { s.len() } else { s.chars().count() };
+    if s.len() <= INLINE_STR_CAP {
+        // `s` is Rust-owned, so its bytes stay valid even if the allocator
+        // triggers a collection before writing the payload.
+        crate::heap::allocate_str_inline(s.as_bytes(), ascii, char_len)
+    } else {
+        crate::heap::allocate_str_heap(s, ascii, char_len)
+    }
+}
+
+/// Allocates a string from bytes already known to be ASCII.
+///
+/// The caller guarantees every byte is `< 0x80`; inline storage copies the
+/// bytes into the GC payload and long strings allocate one buffer.
+#[inline]
+pub(crate) fn str_alloc_ascii_bytes(bytes: &[u8]) -> i64 {
+    if bytes.len() <= INLINE_STR_CAP {
+        crate::heap::allocate_str_inline(bytes, true, bytes.len())
+    } else {
+        // SAFETY: the caller contract guarantees ASCII, which is valid UTF-8.
+        let text = unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned();
+        crate::heap::allocate_str_heap(text, true, bytes.len())
+    }
+}
+
+/// Allocates a string with caller-supplied `ASCII` and code-point metadata.
+#[inline]
+pub(crate) fn str_alloc_slice_meta(text: &str, ascii: bool, char_len: usize) -> i64 {
+    if text.len() <= INLINE_STR_CAP {
+        crate::heap::allocate_str_inline(text.as_bytes(), ascii, char_len)
+    } else {
+        crate::heap::allocate_str_heap(text.to_owned(), ascii, char_len)
+    }
+}
+
+/// Copies `text` into a fresh string object, computing metadata once.
+#[inline]
+pub(crate) fn str_alloc_slice(text: &str) -> i64 {
+    let ascii = text.is_ascii();
+    let char_len = if ascii {
+        text.len()
+    } else {
+        text.chars().count()
+    };
+    str_alloc_slice_meta(text, ascii, char_len)
+}
+
+/// Concatenates `left` and `right` into a fresh string object using supplied
+/// metadata; the caller has already checked the length against `isize::MAX`.
+#[inline]
+pub(crate) fn str_alloc_concat(left: &str, right: &str, ascii: bool, char_len: usize) -> i64 {
+    str_alloc_concat_bytes(left.as_bytes(), right.as_bytes(), ascii, char_len)
+}
+
+/// Concatenates two valid UTF-8 byte slices into a fresh string object.
+#[inline]
+pub(crate) fn str_alloc_concat_bytes(
+    left: &[u8],
+    right: &[u8],
+    ascii: bool,
+    char_len: usize,
+) -> i64 {
+    let total = left.len() + right.len();
+    if total <= INLINE_STR_CAP {
+        crate::heap::allocate_str_inline_parts(left, right, ascii, char_len)
+    } else {
+        let mut bytes = Vec::with_capacity(total);
+        bytes.extend_from_slice(left);
+        bytes.extend_from_slice(right);
+        // SAFETY: both operands are Hydro `str` payloads and therefore valid
+        // UTF-8; concatenation preserves UTF-8 validity.
+        let text = unsafe { String::from_utf8_unchecked(bytes) };
+        crate::heap::allocate_str_heap(text, ascii, char_len)
+    }
 }
 
 /// Allocates a PEP 750 `Template` value. Both vectors hold tagged values:
@@ -14935,6 +17872,12 @@ fn allocate_class(
     has_dict: bool,
     definition_order: Vec<String>,
 ) -> i64 {
+    let has_slots = slots.iter().any(|slot| slot_name_is_real(slot))
+        || mro.iter().copied().any(|ancestor| {
+            as_class(ancestor).is_some_and(|state| {
+                state.has_slots || state.slots.iter().any(|slot| slot_name_is_real(slot))
+            })
+        });
     let own_markers = class_attr_markers(&attrs);
     let marker_bits = mro.iter().copied().fold(own_markers, |bits, ancestor| {
         bits | as_class(ancestor).map_or(0, |state| class_attr_markers(&state.attrs))
@@ -14961,12 +17904,15 @@ fn allocate_class(
             definition_order,
             attr_positions,
             overlay: Attributes::new(),
+            shape: AttrShape::new(),
             deleted: Mutex::new(Vec::new()),
             has_deleted: AtomicBool::new(false),
             slots,
+            has_slots,
             has_dict,
             own_markers,
             marker_bits,
+            native_exception_tag: AtomicU64::new(NATIVE_EXCEPTION_TAG_UNKNOWN),
         }),
     );
     // Native class builders keep the fresh class in Rust locals while they
@@ -15139,15 +18085,28 @@ pub(crate) fn extension_module_value(name: String, path: String) -> i64 {
     )
 }
 
-/// Allocates an instance of `class` with an empty attribute table.
-pub(crate) fn instance_new(class: i64) -> i64 {
+/// Allocates an instance of `class` with an empty attribute table bound to
+/// the given inline attribute `shape`.
+#[inline]
+pub(crate) fn instance_new_with_shape(class: i64, shape: *mut AttrShape) -> i64 {
     alloc_typed(
         KIND_INSTANCE,
         InstanceState {
             class,
-            attrs: Attributes::new(),
+            attrs: Attributes::new_inline(shape),
         },
     )
+}
+
+/// Allocates an instance of `class` with an empty attribute table, binding
+/// the class's inline attribute shape when available.
+#[inline]
+pub(crate) fn instance_new(class: i64) -> i64 {
+    let shape = match as_class(class) {
+        Some(state) => &state.shape as *const AttrShape as *mut AttrShape,
+        None => std::ptr::null_mut(),
+    };
+    instance_new_with_shape(class, shape)
 }
 
 pub(crate) fn defaultdict_new(factory: i64, pairs: Vec<(i64, i64)>) -> i64 {
@@ -15672,6 +18631,11 @@ pub(crate) fn closure_new_with_flags(
     } else {
         FunctionMetadata::with_definition(&name)
     };
+    let flags = if captures.is_empty() {
+        flags
+    } else {
+        flags | FUNCTION_FLAG_HAS_CAPTURES
+    };
     alloc(
         KIND_FUNCTION,
         ObjData::Function(FunctionObj {
@@ -15781,20 +18745,19 @@ pub(crate) fn hna_function_new(
             default: None,
         })
         .collect();
-    alloc(
-        KIND_FUNCTION,
-        ObjData::Function(FunctionObj {
-            body: FunctionBody::Hna { module, index },
-            arity: min_args,
-            name,
-            flags: 0,
-            full_entry: 0,
-            signature,
-            def_line: 0,
-            metadata: FunctionMetadata::default(),
-            params,
-        }),
-    )
+    let mut func = FunctionObj {
+        body: FunctionBody::Hna { module, index },
+        arity: min_args,
+        name,
+        flags: 0,
+        full_entry: 0,
+        signature,
+        def_line: 0,
+        metadata: FunctionMetadata::default(),
+        params,
+    };
+    refresh_call_shape_flags(&mut func, None);
+    alloc(KIND_FUNCTION, ObjData::Function(func))
 }
 
 /// A fresh builtin-function value that is *not* canonicalised in the registry.
@@ -15880,22 +18843,26 @@ pub(crate) fn host_function_new(
     // does.
     let def_line = crate::exc::source_line();
     let metadata = FunctionMetadata::with_definition(&name);
-    alloc(
-        KIND_FUNCTION,
-        ObjData::Function(FunctionObj {
-            body: FunctionBody::Host { token, captures },
-            arity,
-            name,
-            flags,
-            // Non-zero sentinel: keyword/omitted-default binding must route
-            // through the runtime binder for interpreter functions too.
-            full_entry: 1,
-            signature,
-            def_line,
-            metadata,
-            params: positional,
-        }),
-    )
+    let flags = if captures.is_empty() {
+        flags
+    } else {
+        flags | FUNCTION_FLAG_HAS_CAPTURES
+    };
+    let mut func = FunctionObj {
+        body: FunctionBody::Host { token, captures },
+        arity,
+        name,
+        flags,
+        // Non-zero sentinel: keyword/omitted-default binding must route
+        // through the runtime binder for interpreter functions too.
+        full_entry: 1,
+        signature,
+        def_line,
+        metadata,
+        params: positional,
+    };
+    refresh_call_shape_flags(&mut func, None);
+    alloc(KIND_FUNCTION, ObjData::Function(func))
 }
 
 /// Allocates a function value compiled by the runtime `exec` subset.
@@ -15926,26 +18893,25 @@ pub(crate) fn exec_function_new(
         .collect();
     let arity = params.len();
     let metadata = FunctionMetadata::with_definition(&name);
-    alloc(
-        KIND_FUNCTION,
-        ObjData::Function(FunctionObj {
-            body: FunctionBody::Exec {
-                check,
-                globals,
-                locals,
-            },
-            arity,
-            name,
-            flags: 0,
-            // No machine-code trampoline: keyword calls are rejected by the
-            // runtime binder before it consults the signature.
-            full_entry: 0,
-            signature,
-            def_line: 0,
-            metadata,
-            params,
-        }),
-    )
+    let mut func = FunctionObj {
+        body: FunctionBody::Exec {
+            check,
+            globals,
+            locals,
+        },
+        arity,
+        name,
+        flags: 0,
+        // No machine-code trampoline: keyword calls are rejected by the
+        // runtime binder before it consults the signature.
+        full_entry: 0,
+        signature,
+        def_line: 0,
+        metadata,
+        params,
+    };
+    refresh_call_shape_flags(&mut func, None);
+    alloc(KIND_FUNCTION, ObjData::Function(func))
 }
 
 /// Allocates an `operator.attrgetter` key function. `arity` is `1`: the
@@ -16128,6 +19094,8 @@ pub(crate) fn function_set_signature(function: i64, signature: Vec<ParamMeta>) {
                 .collect();
             func.signature = signature;
             func.flags |= FUNCTION_FLAG_HAS_SIGNATURE;
+            let assigned = func.metadata.kwdefaults_fast();
+            refresh_call_shape_flags(func, assigned);
         }
     }
 }
@@ -16471,7 +19439,7 @@ pub(crate) fn function_closure(function: i64) -> i64 {
 /// A written `None` reports `Some(NONE)` and makes every keyword-only
 /// parameter required, exactly like CPython's function object.
 pub(crate) fn function_kwdefaults_slot(function: i64) -> Option<i64> {
-    as_function(function).and_then(|func| func.metadata.lock().kwdefaults)
+    as_function(function).and_then(|func| func.metadata.kwdefaults_fast())
 }
 
 /// The default a call must use for `param`, honoring an assigned
@@ -17013,8 +19981,8 @@ pub(crate) fn function_set_kwdefaults(function: i64, defaults: i64) -> bool {
     let _graph = crate::heap::graph_lock();
     if defaults == NONE {
         function_clear_kwdefaults(function);
-        if let Some(func) = as_function(function) {
-            func.metadata.lock().kwdefaults = Some(NONE);
+        if let Some(func) = function_object_mut(function) {
+            func.metadata.set_kwdefaults(Some(NONE));
         }
         return true;
     }
@@ -17027,7 +19995,7 @@ pub(crate) fn function_set_kwdefaults(function: i64, defaults: i64) -> bool {
     // The call binder reads the assigned mapping through the slot
     // ([`function_kwdefaults_slot`]), so an explicitly written dictionary takes
     // precedence over the signature's literal defaults.
-    func.metadata.lock().kwdefaults = Some(defaults);
+    func.metadata.set_kwdefaults(Some(defaults));
     for param in &mut func.signature {
         // Hidden closure-capture slots are not Python keyword-only parameters;
         // writing `__kwdefaults__` must never make them required.
@@ -17041,6 +20009,7 @@ pub(crate) fn function_set_kwdefaults(function: i64, defaults: i64) -> bool {
             crate::heap::write_barrier_edge(function, default);
         }
     }
+    refresh_call_shape_flags(func, Some(defaults));
     true
 }
 
@@ -17048,11 +20017,13 @@ pub(crate) fn function_set_kwdefaults(function: i64, defaults: i64) -> bool {
 pub(crate) fn function_clear_kwdefaults(function: i64) {
     let _graph = crate::heap::graph_lock();
     if let Some(func) = function_object_mut(function) {
+        func.metadata.set_kwdefaults(None);
         for param in &mut func.signature {
             if param.kind == ParamKind::KwOnly && !param.name.starts_with('\0') {
                 param.default = None;
             }
         }
+        refresh_call_shape_flags(func, None);
     }
 }
 
@@ -17067,19 +20038,54 @@ pub(crate) fn function_freevar_count(function: i64) -> usize {
     }
 }
 
+/// Names of the free variables a function value closes over, in capture order
+/// (CPython's `co_freevars`).
+///
+/// Captures are encoded as leading hidden NUL-prefixed signature parameters
+/// (`\0capture:<name>`, or legacy `\0capture<index>` whose original name is
+/// unavailable). The returned vector always has one entry per capture so its
+/// length matches `function_freevar_count`, padding unknown names with empty
+/// strings.
+pub(crate) fn function_freevar_names(function: i64) -> Vec<String> {
+    let count = function_freevar_count(function);
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut names = Vec::with_capacity(count);
+    for param in function_signature(function) {
+        if !param.name.starts_with("\u{0}capture") {
+            continue;
+        }
+        names.push(
+            param
+                .name
+                .strip_prefix("\u{0}capture:")
+                .unwrap_or_default()
+                .to_string(),
+        );
+        if names.len() == count {
+            break;
+        }
+    }
+    while names.len() < count {
+        names.push(String::new());
+    }
+    names
+}
+
 thread_local! {
-    /// Free-variable count of materialised function code objects, keyed by the
+    /// Free-variable names of materialised function code objects, keyed by the
     /// code object's address and tagged with the heap generation that owns it.
-    static CODE_FREEVARS: RefCell<HashMap<usize, (u64, usize)>> =
+    static CODE_FREEVARS: RefCell<HashMap<usize, (u64, Vec<String>)>> =
         RefCell::new(HashMap::new());
 }
 
-/// Records the free-variable count of a materialised function code object.
-pub(crate) fn code_note_freevars(code: i64, count: usize) {
+/// Records the free-variable names of a materialised function code object.
+pub(crate) fn code_note_freevars(code: i64, names: Vec<String>) {
     let key = (code & !TAG_MASK) as usize;
     let generation = crate::heap::generation();
     CODE_FREEVARS.with(|map| {
-        map.borrow_mut().insert(key, (generation, count));
+        map.borrow_mut().insert(key, (generation, names));
     });
 }
 
@@ -17091,7 +20097,21 @@ pub(crate) fn code_freevars(code: i64) -> Option<usize> {
         map.borrow()
             .get(&key)
             .filter(|(owner, _)| *owner == generation)
-            .map(|(_, count)| *count)
+            .map(|(_, names)| names.len())
+    })
+}
+
+/// The recorded free-variable names of a code object (empty when unrecorded or
+/// stale for the current heap generation).
+pub(crate) fn code_freevar_names(code: i64) -> Vec<String> {
+    let key = (code & !TAG_MASK) as usize;
+    let generation = crate::heap::generation();
+    CODE_FREEVARS.with(|map| {
+        map.borrow()
+            .get(&key)
+            .filter(|(owner, _)| *owner == generation)
+            .map(|(_, names)| names.clone())
+            .unwrap_or_default()
     })
 }
 
@@ -17288,20 +20308,19 @@ pub(crate) fn function_from_code(code: i64, globals: i64, name: Option<String>) 
     });
     let inherited_builtins = explicit_builtins.or(builtins);
     let function_name = name.unwrap_or_else(|| state.name.clone());
-    let function = alloc(
-        KIND_FUNCTION,
-        ObjData::Function(FunctionObj {
-            body,
-            arity,
-            name: function_name,
-            flags,
-            full_entry,
-            signature,
-            def_line: 0,
-            metadata: FunctionMetadata::new(),
-            params,
-        }),
-    );
+    let mut func = FunctionObj {
+        body,
+        arity,
+        name: function_name,
+        flags,
+        full_entry,
+        signature,
+        def_line: 0,
+        metadata: FunctionMetadata::new(),
+        params,
+    };
+    refresh_call_shape_flags(&mut func, None);
+    let function = alloc(KIND_FUNCTION, ObjData::Function(func));
     crate::heap::add_global_root(globals);
     let key = (function & !TAG_MASK) as usize;
     let generation = crate::heap::generation();
@@ -17328,7 +20347,7 @@ pub(crate) fn function_code_value(function: i64) -> i64 {
         return code;
     }
     let code = code_new(function_code_state(function));
-    code_note_freevars(code, function_freevar_count(function));
+    code_note_freevars(code, function_freevar_names(function));
     crate::heap::add_thread_root(code);
     note_code_body(code, function, func);
     func.metadata.lock().code = Some(code);
@@ -17365,6 +20384,8 @@ pub(crate) fn function_set_code(function: i64, code: i64) -> bool {
         target.flags = snapshot.flags;
         target.signature = snapshot.signature;
         target.params = snapshot.params;
+        let assigned = target.metadata.kwdefaults_fast();
+        refresh_call_shape_flags(target, assigned);
     }
     crate::heap::add_thread_root(code);
     target.metadata.lock().code = Some(code);
@@ -17579,6 +20600,7 @@ fn fiber_alloc(
     Some(alloc(KIND_FIBER, ObjData::Fiber(state)))
 }
 
+#[inline]
 pub(crate) fn exception_new(data: ExcData) -> i64 {
     alloc_typed(KIND_EXCEPTION, data)
 }
@@ -17712,12 +20734,60 @@ pub(crate) fn file_new_read_encoded_configured(
 ) -> i64 {
     let head = &content[..content.len().min(4)];
     let (resolved, bom) = encoding.detect(head);
-    let body = &content[bom.min(content.len())..];
-    match decode_file_text_errored(body, resolved, &config.errors) {
+    let source_ascii = content.is_ascii() && bom == 0;
+    let decoded: Result<String, Vec<u8>> = match resolved {
+        FileEncoding::Utf8 | FileEncoding::Utf8Sig => {
+            let utf8 = if source_ascii {
+                // ASCII bytes are valid UTF-8, so adopt the buffer without a
+                // second validation pass.
+                Ok(unsafe { String::from_utf8_unchecked(content) })
+            } else {
+                String::from_utf8(content)
+            };
+            match utf8 {
+                Ok(mut text) => {
+                    if bom > 0 && bom <= text.len() {
+                        text.drain(..bom);
+                    }
+                    Ok(text)
+                }
+                Err(error) => {
+                    let bytes = error.into_bytes();
+                    let skip = bom.min(bytes.len());
+                    match decode_file_text_errored(&bytes[skip..], resolved, &config.errors) {
+                        Ok(text) => Ok(text),
+                        Err(_) => Err(bytes),
+                    }
+                }
+            }
+        }
+        FileEncoding::Ascii => {
+            let skip = bom.min(content.len());
+            if content[skip..].is_ascii() {
+                Ok(String::from_utf8(content).unwrap())
+            } else {
+                match decode_file_text_errored(&content[skip..], resolved, &config.errors) {
+                    Ok(text) => Ok(text),
+                    Err(_) => Err(content),
+                }
+            }
+        }
+        _ => {
+            let skip = bom.min(content.len());
+            match decode_file_text_errored(&content[skip..], resolved, &config.errors) {
+                Ok(text) => Ok(text),
+                Err(_) => Err(content),
+            }
+        }
+    };
+    match decoded {
         Ok(text) => {
-            let (translated, mask) = translate_read_newlines(&text, config.newline);
+            let (translated, mask) = translate_read_newlines_owned(text, config.newline);
             let mut inner = FileInner::new(
-                Some(FileBody::Read(translated.chars().collect())),
+                Some(FileBody::Read(ReadText::new_mapped(
+                    translated,
+                    source_ascii.then_some(true),
+                ))),
                 0,
                 resolved,
                 bom,
@@ -17740,7 +20810,7 @@ pub(crate) fn file_new_read_encoded_configured(
                 .store(mask, std::sync::atomic::Ordering::Release);
             alloc(KIND_FILE, ObjData::File(state))
         }
-        Err(_) => alloc(
+        Err(content) => alloc(
             KIND_FILE,
             ObjData::File(FileState::new_read_lazy(
                 path, content, encoding, resolved, bom, &config,
@@ -18000,7 +21070,13 @@ pub(crate) fn file_new_read_write_encoded_configured(
 /// Updates the shared buffering mode of an existing file stream.
 pub(crate) fn file_configure_buffer(file: i64, mode: BufferMode) {
     if let Some(state) = as_file(file) {
-        state.lock().buffer_mode = mode;
+        let binary = state.binary;
+        let writable = state.writable;
+        let encoding = state.encoding;
+        let newline = state.newline;
+        let mut inner = state.lock();
+        inner.buffer_mode = mode;
+        inner.write_fast_cap = write_fast_cap(binary, writable, encoding, newline, &inner);
     }
 }
 
@@ -18009,6 +21085,13 @@ pub(crate) fn file_configure_buffer(file: i64, mode: BufferMode) {
 pub(crate) fn file_set_path_display(file: i64, display: PathDisplay) {
     if let Some(state) = as_file(file) {
         state.set_path_display(display);
+    }
+}
+
+/// Sets the explicitly supplied encoding name reported by `file.encoding`.
+pub(crate) fn file_set_encoding_display(file: i64, display: Option<String>) {
+    if let Some(state) = as_file(file) {
+        state.set_encoding_display(display);
     }
 }
 
@@ -18031,6 +21114,8 @@ pub(crate) fn file_binary_view(source: i64) -> Option<i64> {
         newline_mask: AtomicU8::new(file.newline_mask.load(std::sync::atomic::Ordering::Acquire)),
         path_display: Mutex::new(file.path_display_value()),
         writable: file.writable,
+        encoding_display: Mutex::new(file.encoding_display()),
+        plus: file.plus_mode(),
     };
     Some(alloc(KIND_FILE, ObjData::File(wrapped)))
 }
@@ -18049,6 +21134,8 @@ pub(crate) fn file_wrap(source: i64, class: FileClass) -> Option<i64> {
         newline_mask: AtomicU8::new(file.newline_mask.load(std::sync::atomic::Ordering::Acquire)),
         path_display: Mutex::new(file.path_display_value()),
         writable: file.writable,
+        encoding_display: Mutex::new(file.encoding_display()),
+        plus: file.plus_mode(),
     };
     Some(alloc(KIND_FILE, ObjData::File(wrapped)))
 }
@@ -20987,7 +24074,7 @@ pub(crate) fn to_string(v: i64) -> String {
         // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
         if let Some(obj) = unsafe { as_obj(v) } {
             return match obj.data_ref() {
-                ObjDataRef::Str(s) => s.text().clone(),
+                ObjDataRef::Str(s) => s.as_str().to_string(),
                 ObjDataRef::Complex(data) => {
                     crate::core::builtins::complex_repr_text(data.real, data.imag)
                 }

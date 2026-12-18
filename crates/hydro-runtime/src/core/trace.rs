@@ -46,14 +46,20 @@ thread_local! {
     static PROFILE: Cell<i64> = const { Cell::new(NONE) };
     /// Persistent-root slot keeping [`PROFILE`] reachable, or [`NO_ROOT`].
     static PROFILE_ROOT: Cell<usize> = const { Cell::new(NO_ROOT) };
-    /// Whether either hook slot is currently installed. Kept beside the slots
-    /// so the no-hook hot path can skip event work with one TLS load.
-    static HOOKS_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// Installed hook presence and active-callback nesting in one word so
+    /// every event check needs a single TLS load:
+    /// `flags = state & 3` (`ANY` installed, `TRACE` installed) and
+    /// `callback depth = state >> 2` (non-zero suppresses nested events).
+    static HOOK_STATE: Cell<u32> = const { Cell::new(0) };
     /// `sys.set_coroutine_origin_tracking_depth`'s per-thread depth.
     static ORIGIN_DEPTH: Cell<i64> = const { Cell::new(0) };
-    /// Non-zero while a trace/profile callback runs; suppresses nested events.
-    static HOOK_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
+
+const HOOK_ANY: u32 = 1;
+const HOOK_TRACE: u32 = 2;
+const HOOK_DEPTH_SHIFT: u32 = 2;
+const HOOK_FLAGS_MASK: u32 = HOOK_ANY | HOOK_TRACE;
+const HOOK_DEPTH_MAX: u32 = u32::MAX >> HOOK_DEPTH_SHIFT;
 
 /// Sentinel for "this thread registration owns no persistent root".
 ///
@@ -77,16 +83,23 @@ pub(crate) fn reset() {
     TRACE_ROOT.with(|slot| slot.set(NO_ROOT));
     PROFILE.with(|slot| slot.set(NONE));
     PROFILE_ROOT.with(|slot| slot.set(NO_ROOT));
-    HOOKS_ACTIVE.with(|slot| slot.set(false));
+    HOOK_STATE.with(|slot| slot.set(0));
     ORIGIN_DEPTH.with(|slot| slot.set(0));
-    HOOK_DEPTH.with(|slot| slot.set(0));
     C_EVENT_DEPTH.with(|slot| slot.set(0));
     EXCEPTION_REPORTED.with(|seen| seen.borrow_mut().clear());
 }
 
 #[inline]
 fn in_hook() -> bool {
-    HOOK_DEPTH.with(Cell::get) != 0
+    (HOOK_STATE.with(Cell::get) >> HOOK_DEPTH_SHIFT) != 0
+}
+
+#[inline]
+fn update_hook_state(flags: u32) {
+    HOOK_STATE.with(|cell| {
+        let depth = cell.get() >> HOOK_DEPTH_SHIFT;
+        cell.set((depth << HOOK_DEPTH_SHIFT) | (flags & HOOK_FLAGS_MASK));
+    });
 }
 
 /// Whether a trace or profile callback is running on this thread.
@@ -110,14 +123,24 @@ struct HookGuard;
 
 impl HookGuard {
     fn enter() -> Self {
-        HOOK_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        HOOK_STATE.with(|cell| {
+            let state = cell.get();
+            let depth = (state >> HOOK_DEPTH_SHIFT)
+                .saturating_add(1)
+                .min(HOOK_DEPTH_MAX);
+            cell.set((state & HOOK_FLAGS_MASK) | (depth << HOOK_DEPTH_SHIFT));
+        });
         HookGuard
     }
 }
 
 impl Drop for HookGuard {
     fn drop(&mut self) {
-        HOOK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        HOOK_STATE.with(|cell| {
+            let state = cell.get();
+            let depth = (state >> HOOK_DEPTH_SHIFT).saturating_sub(1);
+            cell.set((state & HOOK_FLAGS_MASK) | (depth << HOOK_DEPTH_SHIFT));
+        });
     }
 }
 
@@ -203,8 +226,11 @@ fn install(slot: Slot, callback: i64) -> i64 {
         }
         Slot::Profile => PROFILE.with(|cell| cell.set(callback)),
     }
-    HOOKS_ACTIVE
-        .with(|slot| slot.set(TRACE.with(Cell::get) != NONE || PROFILE.with(Cell::get) != NONE));
+    let trace_installed = TRACE.with(Cell::get) != NONE;
+    let any_installed = trace_installed || PROFILE.with(Cell::get) != NONE;
+    let flags =
+        (if any_installed { HOOK_ANY } else { 0 }) | (if trace_installed { HOOK_TRACE } else { 0 });
+    update_hook_state(flags);
     if callback != NONE {
         // The callback lives in Rust-side thread state the collector cannot
         // scan. A persistent slot (unlike a permanent root) can be released
@@ -368,7 +394,7 @@ fn invoke(slot: Slot, callback: i64, data: &Arc<FrameData>, event: &[u8], argume
 /// (`f_trace`), which drives the later `line`/`return` events; `None` stops
 /// tracing that frame exactly like CPython.
 pub(crate) fn call_event_for(data: Option<Arc<FrameData>>) {
-    if in_hook() {
+    if !hooks_active() {
         return;
     }
     let trace = gettrace();
@@ -415,10 +441,12 @@ pub(crate) fn call_event_for(data: Option<Arc<FrameData>>) {
 /// decoding.
 #[inline]
 pub(crate) fn hooks_active() -> bool {
-    HOOKS_ACTIVE.with(Cell::get) && !in_hook()
+    let state = HOOK_STATE.with(Cell::get);
+    (state & HOOK_ANY) != 0 && (state >> HOOK_DEPTH_SHIFT) == 0
 }
 
 /// Dispatches a `call` event for the innermost activation on this thread.
+#[inline]
 pub(crate) fn call_event() {
     if !hooks_active() {
         return;
@@ -431,13 +459,19 @@ pub(crate) fn call_event() {
 ///
 /// Only the frame's local trace function runs; a frame whose `f_trace` is
 /// `None` (the call callback returned `None`) receives no line events.
+#[inline]
 pub(crate) fn line_event() {
-    // The no-hook case exits on the single `HOOKS_ACTIVE` load; `line` events
-    // only exist for the trace hook, so check that slot before touching the
-    // activation chain.
-    if !hooks_active() || gettrace() == NONE {
+    // `line` events only exist for the trace hook; with no trace hook this is
+    // one TLS load before returning, and the slow path stays out of line.
+    let state = HOOK_STATE.with(Cell::get);
+    if (state & HOOK_TRACE) == 0 || (state >> HOOK_DEPTH_SHIFT) != 0 {
         return;
     }
+    line_event_slow();
+}
+
+#[inline(never)]
+fn line_event_slow() {
     let Some(data) = exc::top_frame() else {
         return;
     };
@@ -471,10 +505,16 @@ pub(crate) fn line_event() {
 /// `argument` is the yielded value for a generator suspension and `None`
 /// elsewhere: generated code reports the ABI return value before the epilogue
 /// pops the activation, but not as an argument of `hydro_frame_leave`.
+#[inline]
 pub(crate) fn return_event(argument: i64) {
-    if in_hook() {
+    if !hooks_active() {
         return;
     }
+    return_event_slow(argument);
+}
+
+#[inline(never)]
+fn return_event_slow(argument: i64) {
     let trace = gettrace();
     let profile = getprofile();
     if trace == NONE && profile == NONE {
@@ -541,7 +581,7 @@ pub(crate) fn suspend_event(yielded: i64) {
 /// events; the caller must invoke this from the instruction that raised, while
 /// the raising activation is still the innermost one.
 pub(crate) fn exception_event(exception: i64) {
-    if in_hook() || gettrace() == NONE || exception == NONE {
+    if exception == NONE || gettrace() == NONE || in_hook() {
         return;
     }
     let Some(data) = exc::top_frame() else {
@@ -577,8 +617,9 @@ pub(crate) fn exception_event(exception: i64) {
 /// `pending()`/call-result check would otherwise deliver the same event again
 /// for every probe. The raise site itself should still use
 /// [`exception_event`] (a bare `raise` of the same object is a new event).
+#[inline]
 pub(crate) fn exception_event_once(exception: i64) {
-    if in_hook() || gettrace() == NONE || exception == NONE {
+    if exception == NONE || gettrace() == NONE || in_hook() {
         return;
     }
     let Some(data) = exc::top_frame() else {
@@ -706,11 +747,8 @@ pub(crate) fn c_exception_event(callable: i64) {
 }
 
 fn profile_c_event(event: &[u8], callable: i64) {
-    if in_hook() || c_events_suppressed() {
-        return;
-    }
     let profile = getprofile();
-    if profile == NONE {
+    if profile == NONE || in_hook() || c_events_suppressed() {
         return;
     }
     let Some(data) = exc::top_frame() else {

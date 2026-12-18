@@ -213,7 +213,7 @@ fn dataclasses_replace_copies_the_instance() {
     );
     let state = value::as_instance(copy).expect("instance copy");
     assert_eq!(state.class, class);
-    let pairs: Vec<(String, i64)> = state.lock_attrs().clone();
+    let pairs: Vec<(String, i64)> = state.attrs.snapshot();
     assert_eq!(
         pairs
             .iter()

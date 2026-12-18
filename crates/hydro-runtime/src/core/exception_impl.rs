@@ -9,12 +9,10 @@
 //! way the payload allows:
 //!
 //! * `__setstate__` restores the receiver's instance attributes from a dict
-//!   (the pickle state). Built-in exceptions have no attribute table in this
-//!   runtime — their payload is immutable — so the state is still validated
-//!   and snapshotted, but there is nothing to attach it to. The legacy tuple
-//!   form (`self.args = state`) is accepted and validated for the same reason;
-//!   [`super::exception_value_from_call`] stores `args` at construction, so
-//!   the `__reduce__` form this runtime emits never needs it.
+//!   (the pickle state), routing exception members such as `args` through the
+//!   native setter while ordinary attributes go to the instance table. Built-in
+//!   exceptions have no attribute table to attach ordinary attributes to. The
+//!   legacy tuple form (`self.args = state`) replaces the stored arguments.
 //! * `__reduce__`/`__reduce_ex__` return the reconstruction tuple
 //!   `(type(self), self.args[, instance_dict])`, which is what `copy`,
 //!   `copyreg` and `pickle` consume.
@@ -29,7 +27,8 @@ use crate::value;
 /// A dict state restores the receiver's attributes; the pairs are snapshotted
 /// before any attribute write so a key whose `__hash__`/`__eq__` mutates the
 /// dict cannot invalidate the iteration (the CPython gh-97591 fix). A tuple
-/// state is the legacy `self.args = state` form; it is validated and accepted.
+/// state is the legacy `self.args = state` form; it replaces the stored
+/// arguments through the exception setter.
 ///
 /// Any other state reports `TypeError: state is not a dictionary`.
 pub(super) fn setstate(object: i64, _data: &ExcData, args: &[i64]) -> i64 {
@@ -39,9 +38,8 @@ pub(super) fn setstate(object: i64, _data: &ExcData, args: &[i64]) -> i64 {
     let state = args[0];
     let Some(pairs) = value::as_dict(state) else {
         if value::as_tuple(state).is_some() {
-            // Legacy pickle form; see the module comment. The receiver keeps
-            // the arguments it was constructed with.
-            return NONE;
+            // Legacy pickle form: `self.args = state`.
+            return super::exception_setattr(object, "args", state).unwrap_or(NONE);
         }
         return super::raise_with_message(TYPE_ERROR, "state is not a dictionary");
     };
@@ -58,6 +56,12 @@ pub(super) fn setstate(object: i64, _data: &ExcData, args: &[i64]) -> i64 {
                 ),
             );
         };
+        if let Some(result) = super::exception_setattr(object, name, new_value) {
+            if super::pending() {
+                return result;
+            }
+            continue;
+        }
         let name = name.to_string();
         value::instance_setattr(object, name, new_value);
     }
@@ -151,16 +155,21 @@ pub(super) fn init(object: i64, args: &[i64]) -> i64 {
                 .iter()
                 .map(|&item| value::to_string(item))
                 .collect();
-            data.arg_reprs = fields.args.iter().map(|&item| value::repr(item)).collect();
-            data.arg_values = fields.args;
+            data.arg_reprs = fields
+                .args
+                .iter()
+                .map(|&item| value::repr(item))
+                .collect::<Vec<_>>()
+                .into();
+            data.arg_values = super::ArgValues::from(fields.args);
             for (name, item) in fields.keywords {
                 super::set_exception_keyword(data, &name, item);
             }
         }
         None => {
             data.args = rendered;
-            data.arg_reprs = reprs;
-            data.arg_values = args.to_vec();
+            data.arg_reprs = reprs.into();
+            data.arg_values = super::ArgValues::from_slice(args);
         }
     }
     data.msg = message;

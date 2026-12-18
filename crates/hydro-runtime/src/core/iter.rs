@@ -1106,10 +1106,30 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     if state.exhausted {
         return 0;
     }
-    // Fast paths for ordinary (untracked) list/range/tuple iterators: every
-    // step of a comprehension or `map`/`filter` source lands here, so avoid
-    // the mutation checks and long target-kind cascade.
+    // Fast paths for ordinary (untracked) file/list/range/tuple iterators:
+    // every step of a comprehension, `map`/`filter` source or `for line in f`
+    // lands here, so avoid the mutation checks and long target-kind cascade.
     if state.mutation_kind == 0 && state.dict_len == usize::MAX {
+        // File iteration advances the file's own cursor; checking it first
+        // keeps the per-line step off the target-kind cascade.
+        if let Some(file) = value::as_file(target) {
+            return match file.readline_value(None) {
+                Ok(Some(item)) => {
+                    state.index += 1;
+                    // SAFETY: `out` is non-null (checked above).
+                    unsafe { *out = item };
+                    1
+                }
+                Ok(None) => {
+                    state.exhausted = true;
+                    0
+                }
+                Err(error) => {
+                    value::raise_file_error(error);
+                    0
+                }
+            };
+        }
         let index = state.index;
         let position = usize::try_from(index).unwrap_or(usize::MAX);
         if let Some((start, stop, step)) = value::as_range(target) {
@@ -1292,14 +1312,8 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     } else if let Some(file) = value::as_file(target) {
         // `for line in f` yields each line including its trailing newline:
         // `bytes` for a binary file, `str` for a text file.
-        let line = if file.binary() {
-            file.readline_bytes(None)
-                .map(|line| line.map(value::bytes_new))
-        } else {
-            file.readline(None).map(|line| line.map(value::str_alloc))
-        };
-        match line {
-            Ok(Some(item)) => Some(item),
+        match file.readline_value(None) {
+            Ok(Some(value)) => Some(value),
             Ok(None) => None,
             Err(error) => {
                 value::raise_file_error(error);

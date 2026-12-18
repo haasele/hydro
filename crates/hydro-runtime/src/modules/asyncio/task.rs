@@ -36,11 +36,9 @@ pub(crate) const TASK_FUT_WAITER: &str = "\0aio_fut_waiter";
 pub(crate) const TASK_CORO: &str = "\0aio_coro";
 pub(crate) const TASK_NAME: &str = "\0aio_name";
 pub(crate) const TASK_CONTEXT: &str = "\0aio_context";
-const TASK_STEP_CB: &str = "\0aio_step_cb";
+const TASK_CALLBACK: &str = "\0aio_callback";
 pub(crate) const TASK_STEP_HANDLE: &str = "\0aio_step_handle";
-pub(crate) const TASK_WAKEUP_HANDLE: &str = "\0aio_wakeup_handle";
 pub(crate) const TASK_REUSABLE_FUTURE: &str = "\0aio_reusable_future";
-const TASK_WAKEUP_CB: &str = "\0aio_wakeup_cb";
 
 const TASK_CLASS_KEY: &str = "asyncio._asyncio.Task";
 const SCHEDULED_TASKS_KEY: &str = "asyncio._asyncio.scheduled_tasks";
@@ -310,9 +308,7 @@ fn safe_repr(item: i64) -> String {
 /// Look up a cache-backed native bound method (`receiver.method`) rooted for
 /// the duration of an enclosing scoped-root marker.
 fn bound_self_method(receiver: i64, method: &str) -> i64 {
-    let value = value::bound_method_new(receiver, method.to_string());
-    heap::push_scoped_root(value);
-    value
+    value::bound_method_new(receiver, method.to_string())
 }
 
 /// Bound `__step`/`__wakeup` callback of a Task. Exact Task instances cache
@@ -329,7 +325,7 @@ pub(crate) fn wakeup_callback_task(callback: i64) -> Option<i64> {
     if !is_exact_task(receiver) {
         return None;
     }
-    let cached_cb = value::instance_attr(receiver, TASK_WAKEUP_CB).unwrap_or(NONE);
+    let cached_cb = value::instance_attr(receiver, TASK_CALLBACK).unwrap_or(NONE);
     if cached_cb == NONE || !ops::identical(cached_cb, callback) {
         return None;
     }
@@ -339,54 +335,114 @@ pub(crate) fn wakeup_callback_task(callback: i64) -> Option<i64> {
 pub(crate) fn try_schedule_cached_wakeup(
     loop_value: i64,
     callback: i64,
-    future_value: i64,
+    _future_value: i64,
     context: i64,
 ) -> Option<i64> {
     let receiver = wakeup_callback_task(callback)?;
-    super::schedule_cached_wakeup_handle(loop_value, receiver, callback, future_value, context)
+    super::schedule_cached_wakeup_handle(loop_value, receiver, callback, context)
 }
 
 /// Wakes an exact Task for a completed Future owner through its cached
 /// wakeup path, without materialising a bound method or callback list.
 pub(crate) fn schedule_task_wakeup(loop_value: i64, task: i64, future_value: i64) -> i64 {
+    let root_buf = [loop_value, task, future_value, NONE, NONE];
+    let _roots = future::StackRootGuard::push(&root_buf);
     if is_exact_task(task) {
-        let callback = task_cached_callback(task, TASK_WAKEUP_CB, "__wakeup");
+        let callback = task_cached_callback(task, "__wakeup");
+        _roots.put(3, callback);
         let context = value::instance_attr(task, TASK_CONTEXT).unwrap_or(NONE);
+        _roots.put(4, context);
         if let Some(result) =
-            super::schedule_cached_wakeup_handle(loop_value, task, callback, future_value, context)
+            super::schedule_cached_wakeup_handle(loop_value, task, callback, context)
         {
             return result;
         }
-        let mark = heap::root_values(&[loop_value, task, callback, future_value, context]);
-        let result = super::schedule_soon(loop_value, callback, future_value, context);
-        heap::release_roots(mark);
-        return result;
+        return super::schedule_soon(loop_value, callback, future_value, context);
     }
-    let mark = heap::root_values(&[task, future_value]);
     let callback = methods::getattr(task, b"__wakeup".as_ptr(), b"__wakeup".len());
-    let result = if exc::pending() {
-        NONE
-    } else {
-        heap::push_scoped_root(callback);
-        super::schedule_soon(loop_value, callback, future_value, NONE)
-    };
-    heap::release_roots(mark);
-    result
+    if exc::pending() {
+        return NONE;
+    }
+    _roots.put(3, callback);
+    super::schedule_soon(loop_value, callback, future_value, NONE)
 }
 
-fn task_cached_callback(task: i64, key: &str, method: &str) -> i64 {
+fn task_cached_callback(task: i64, method: &str) -> i64 {
     if is_exact_task(task) {
-        if let Some(callback) = value::instance_attr(task, key) {
+        if let Some(callback) = value::instance_attr(task, TASK_CALLBACK) {
             if callback != NONE {
                 return callback;
             }
         }
-        let callback = bound_self_method(task, method);
-        value::instance_setattr_str(task, key, callback);
+        // One native dispatcher drives both `__step` and `__wakeup`, so a
+        // Task needs a single cached callable and Handle for its whole life.
+        let class = value::instance_class_value(task).unwrap_or(NONE);
+        let dispatch = "_hydro_task_dispatch";
+        let callback = match value::class_lookup(class, dispatch) {
+            Some(value::ClassEntry::Method(MethodKind::Normal, function)) => {
+                value::bound_method_snapshot(task, dispatch.to_string(), function)
+            }
+            _ => bound_self_method(task, method),
+        };
+        let root_buf = [task, callback];
+        let _roots = future::StackRootGuard::push(&root_buf);
+        value::instance_setattr_str(task, TASK_CALLBACK, callback);
         callback
     } else {
         bound_self_method(task, method)
     }
+}
+
+/// Reuses a completed exact Task's cached `__step` Handle for the first done
+/// callback that has no cached wakeup Handle of its own.
+///
+/// The Handle is appended to the stock loop's `_ready` container by
+/// [`super::schedule_cached_task_step`] (which performs the exact-task and
+/// loop-capability checks), then rewritten in place as the done callback's
+/// Handle. This is only called for an exact Task whose state is no longer
+/// pending, so the cached step Handle can never be needed for a future step.
+/// Returns `None` without touching the Handle when the loop or Task does not
+/// qualify; callers fall back to `schedule_soon`.
+pub(crate) fn try_reuse_step_handle_for_done_callback(
+    loop_value: i64,
+    completed_task: i64,
+    callback: i64,
+    context: i64,
+) -> Option<i64> {
+    if context == NONE || !is_exact_task(completed_task) {
+        return None;
+    }
+    let cached = value::instance_attr(completed_task, TASK_STEP_HANDLE).unwrap_or(NONE);
+    if cached == NONE {
+        return None;
+    }
+    let scheduled =
+        super::schedule_cached_task_step(loop_value, completed_task, callback, context)?;
+    if scheduled != cached {
+        return Some(NONE);
+    }
+    let handle_buf = [cached, NONE];
+    let _roots = future::StackRootGuard::push(&handle_buf);
+    let args = value::tuple_new(vec![completed_task]);
+    if args == NONE {
+        value::instance_setattr_str(cached, "_cancelled", TRUE);
+        let _ = value::instance_remove_attr(completed_task, TASK_STEP_HANDLE);
+        return None;
+    }
+    _roots.put(1, args);
+    value::instance_set_attrs_str(
+        cached,
+        &[
+            ("_callback", callback),
+            ("_args", args),
+            ("_context", context),
+            ("_cancelled", FALSE),
+            ("_source_traceback", NONE),
+            ("_repr", NONE),
+        ],
+    );
+    let _ = value::instance_remove_attr(completed_task, TASK_STEP_HANDLE);
+    Some(cached)
 }
 
 /// `loop.call_soon(callback, arg, context=context)`.
@@ -433,9 +489,9 @@ fn pure_current_tasks() -> Option<i64> {
 /// `asyncio/tasks.py` still read that dict through their source functions.
 fn mirror_pure_enter(loop_obj: i64, task: i64) -> bool {
     if let Some(dict) = pure_current_tasks() {
-        let root = heap::root_values(&[dict, loop_obj, task]);
+        let root_buf = [dict, loop_obj, task];
+        let _root = future::StackRootGuard::push(&root_buf);
         let _ = crate::container::dict_set(dict, loop_obj, task);
-        heap::release_roots(root);
         return !exc::pending();
     }
     true
@@ -457,9 +513,9 @@ fn mirror_pure_swap(loop_obj: i64, task: i64) -> bool {
                 let _ = pairs.remove(loop_obj);
             }
         } else {
-            let root = heap::root_values(&[dict, loop_obj, task]);
+            let root_buf = [dict, loop_obj, task];
+            let _root = future::StackRootGuard::push(&root_buf);
             let _ = crate::container::dict_set(dict, loop_obj, task);
-            heap::release_roots(root);
         }
     }
     !exc::pending()
@@ -615,6 +671,12 @@ struct WeakSetCacheState {
     container: i64,
     add_fn: i64,
     discard_fn: i64,
+    /// Exact `weakref.WeakSet` fast-path state: its backing `set` and the
+    /// `_remove` callback installed in `__init__`.
+    data_set: i64,
+    remove_fn: i64,
+    attr_version: u64,
+    fast: bool,
     pure_loaded: bool,
     resolved: bool,
 }
@@ -625,6 +687,10 @@ const WEAKSET_EMPTY: WeakSetCacheState = WeakSetCacheState {
     container: NONE,
     add_fn: NONE,
     discard_fn: NONE,
+    data_set: NONE,
+    remove_fn: NONE,
+    attr_version: u64::MAX,
+    fast: false,
     pure_loaded: false,
     resolved: false,
 };
@@ -676,6 +742,10 @@ fn cached_weakset_state(key: &str) -> WeakSetCacheState {
                         state.container = pure;
                         state.add_fn = NONE;
                         state.discard_fn = NONE;
+                        state.data_set = NONE;
+                        state.remove_fn = NONE;
+                        state.attr_version = u64::MAX;
+                        state.fast = false;
                         state.resolved = false;
                     }
                     state.pure_loaded = true;
@@ -690,12 +760,19 @@ fn cached_weakset_state(key: &str) -> WeakSetCacheState {
             state.container = container;
             state.add_fn = NONE;
             state.discard_fn = NONE;
+            state.data_set = NONE;
+            state.remove_fn = NONE;
+            state.attr_version = u64::MAX;
+            state.fast = false;
             state.resolved = false;
         }
         changed = true;
     }
     let epoch = value::class_epoch();
-    if !state.resolved || state.epoch != epoch {
+    let current_attr_version = value::as_instance(state.container)
+        .map(|s| s.attrs.generation())
+        .unwrap_or(u64::MAX);
+    if !state.resolved || state.epoch != epoch || current_attr_version != state.attr_version {
         let class = value::instance_class_value(state.container).unwrap_or(NONE);
         let add_fn = match value::class_lookup(class, "add") {
             Some(value::ClassEntry::Method(MethodKind::Normal, function)) => function,
@@ -712,6 +789,31 @@ fn cached_weakset_state(key: &str) -> WeakSetCacheState {
             state.add_fn = NONE;
             state.discard_fn = NONE;
         }
+        let weakset_class = optional_module_attr("weakref", "WeakSet").unwrap_or(NONE);
+        let instance = value::as_instance(state.container);
+        let exact_weakset =
+            instance.is_some_and(|s| weakset_class != NONE && s.class == weakset_class);
+        let data_set = if exact_weakset {
+            attr_or(state.container, "data", NONE)
+        } else {
+            NONE
+        };
+        let remove_fn = if exact_weakset {
+            attr_or(state.container, "_remove", NONE)
+        } else {
+            NONE
+        };
+        state.fast = exact_weakset
+            && value::set_data(data_set).is_some()
+            && value::as_function(remove_fn).is_some();
+        if state.fast {
+            state.data_set = data_set;
+            state.remove_fn = remove_fn;
+        } else {
+            state.data_set = NONE;
+            state.remove_fn = NONE;
+        }
+        state.attr_version = current_attr_version;
         state.epoch = epoch;
         state.resolved = true;
         changed = true;
@@ -723,14 +825,10 @@ fn cached_weakset_state(key: &str) -> WeakSetCacheState {
     state
 }
 
-fn container_add(key: &str, item: i64) -> i64 {
-    let start = heap::root_values(&[item]);
-    let state = cached_weakset_state(key);
-    heap::push_scoped_root(state.container);
+fn container_add_with_state(state: &WeakSetCacheState, item: i64) -> i64 {
     if state.add_fn != NONE {
         let args = [state.container, item];
         let result = crate::builtins::call(state.add_fn, 2, args.as_ptr());
-        heap::release_roots(start);
         if exc::pending() {
             return NONE;
         }
@@ -739,7 +837,6 @@ fn container_add(key: &str, item: i64) -> i64 {
     } else {
         let result =
             methods::call(state.container, b"add".as_ptr(), b"add".len(), 1, &item as *const i64);
-        heap::release_roots(start);
         if exc::pending() {
             NONE
         } else {
@@ -749,14 +846,43 @@ fn container_add(key: &str, item: i64) -> i64 {
     }
 }
 
-fn container_discard(key: &str, item: i64) -> i64 {
-    let start = heap::root_values(&[item]);
+fn container_add(key: &str, item: i64) -> i64 {
+    let root_buf = [item, NONE, NONE, NONE, NONE];
+    let roots = future::StackRootGuard::push(&root_buf);
     let state = cached_weakset_state(key);
-    heap::push_scoped_root(state.container);
+    roots.put(1, state.container);
+    if state.fast {
+        roots.put(2, state.data_set);
+        roots.put(3, state.remove_fn);
+        let reference = crate::modules::weakref::create_reference(item, state.remove_fn);
+        if exc::pending() {
+            return NONE;
+        }
+        roots.put(4, reference);
+        let _ = crate::container::set_add(state.data_set, reference);
+        if exc::pending() {
+            return NONE;
+        }
+        return NONE;
+    }
+    container_add_with_state(&state, item)
+}
+
+fn container_discard(key: &str, item: i64) -> i64 {
+    let root_buf = [item, NONE];
+    let _roots = future::StackRootGuard::push(&root_buf);
+    let state = cached_weakset_state(key);
+    _roots.put(1, state.container);
+    if state.fast {
+        let _ = crate::container::set_discard_weak_target(state.data_set, item);
+        if exc::pending() {
+            return NONE;
+        }
+        return NONE;
+    }
     if state.discard_fn != NONE {
         let args = [state.container, item];
         let result = crate::builtins::call(state.discard_fn, 2, args.as_ptr());
-        heap::release_roots(start);
         if exc::pending() {
             return NONE;
         }
@@ -770,7 +896,6 @@ fn container_discard(key: &str, item: i64) -> i64 {
             1,
             &item as *const i64,
         );
-        heap::release_roots(start);
         if exc::pending() {
             NONE
         } else {
@@ -939,7 +1064,8 @@ pub(crate) fn get_event_loop_internal() -> i64 {
 }
 
 fn enter_task_state(loop_obj: i64, task: i64, persistent: bool) -> i64 {
-    let root = heap::root_values(&[loop_obj, task]);
+    let root_buf = [loop_obj, task];
+    let _root = future::StackRootGuard::push(&root_buf);
     let current_task = running_task_state();
     if current_task != NONE {
         let message = format!(
@@ -947,16 +1073,13 @@ fn enter_task_state(loop_obj: i64, task: i64, persistent: bool) -> i64 {
             safe_repr(task),
             safe_repr(current_task)
         );
-        heap::release_roots(root);
         return exc::raise_with_message(RUNTIME_ERROR, &message);
     }
     set_running_task_state(task, persistent);
     if !mirror_pure_enter(loop_obj, task) {
         set_running_task_state(NONE, persistent);
-        heap::release_roots(root);
         return NONE;
     }
-    heap::release_roots(root);
     NONE
 }
 
@@ -965,7 +1088,8 @@ pub(crate) fn enter_task_internal(loop_obj: i64, task: i64) -> i64 {
 }
 
 fn leave_task_state(loop_obj: i64, task: i64, persistent: bool) -> i64 {
-    let root = heap::root_values(&[loop_obj, task]);
+    let root_buf = [loop_obj, task];
+    let _root = future::StackRootGuard::push(&root_buf);
     let current_task = running_task_state();
     if !ops::identical(current_task, task) {
         let message = format!(
@@ -977,15 +1101,12 @@ fn leave_task_state(loop_obj: i64, task: i64, persistent: bool) -> i64 {
                 safe_repr(current_task)
             }
         );
-        heap::release_roots(root);
         return exc::raise_with_message(RUNTIME_ERROR, &message);
     }
     set_running_task_state(NONE, persistent);
     if !mirror_pure_leave(loop_obj) {
-        heap::release_roots(root);
         return NONE;
     }
-    heap::release_roots(root);
     NONE
 }
 
@@ -994,9 +1115,9 @@ pub(crate) fn leave_task_internal(loop_obj: i64, task: i64) -> i64 {
 }
 
 fn swap_current_task_state(loop_obj: i64, task: i64, persistent: bool) -> i64 {
-    let root = heap::root_values(&[loop_obj, task]);
     let previous = running_task_state();
-    heap::push_scoped_root(previous);
+    let root_buf = [loop_obj, task, previous];
+    let _root = future::StackRootGuard::push(&root_buf);
     if task == NONE {
         set_running_task_state(NONE, persistent);
     } else {
@@ -1004,10 +1125,8 @@ fn swap_current_task_state(loop_obj: i64, task: i64, persistent: bool) -> i64 {
     }
     if !mirror_pure_swap(loop_obj, task) {
         set_running_task_state(previous, persistent);
-        heap::release_roots(root);
         return NONE;
     }
-    heap::release_roots(root);
     previous
 }
 
@@ -1168,6 +1287,15 @@ pub(crate) fn task_class() -> i64 {
             "_asyncio_task_wakeup",
             task_wakeup_entry,
             vec![self_parameter(), positional_parameter("future")],
+        ),
+        native_method(
+            "_hydro_task_dispatch",
+            "_asyncio_task_dispatch",
+            task_dispatch_entry,
+            vec![
+                self_parameter(),
+                optional_positional_parameter("future", NONE),
+            ],
         ),
         native_method(
             "_asyncio_eager_step",
@@ -1334,7 +1462,13 @@ fn task_init_impl(
     context_arg: i64,
     eager_start: i64,
 ) -> i64 {
-    let start = heap::root_values(&[task, coro, loop_arg, name_arg, context_arg]);
+    let mut slots = [NONE; 8];
+    slots[0] = task;
+    slots[1] = coro;
+    slots[2] = loop_arg;
+    slots[3] = name_arg;
+    slots[4] = context_arg;
+    let _roots = future::StackRootGuard::push(&slots);
     // A second `__init__` starts from a clean task; a first one stores only
     // the non-default fields below (absent reads as `False`/`0`/`None`).
     if value::instance_has_reserved_attrs(task) {
@@ -1346,19 +1480,26 @@ fn task_init_impl(
             TASK_CORO,
             TASK_CONTEXT,
             TASK_NAME,
-            TASK_STEP_CB,
+            TASK_CALLBACK,
             TASK_STEP_HANDLE,
-            TASK_WAKEUP_CB,
-            TASK_WAKEUP_HANDLE,
             TASK_REUSABLE_FUTURE,
         ] {
             value::instance_remove_attr(task, name);
         }
     }
-    let init = future::future_init_internal(task, loop_arg);
+    let loop_value = if loop_arg == NONE {
+        let resolved = get_event_loop_internal();
+        if exc::pending() {
+            return NONE;
+        }
+        resolved
+    } else {
+        loop_arg
+    };
+    _roots.put(2, loop_value);
+    let init = future::future_init_internal(task, loop_value);
     let _ = init;
     if exc::pending() {
-        heap::release_roots(start);
         return NONE;
     }
     // Reset task-specific fields before validation, so a partly initialized
@@ -1368,7 +1509,6 @@ fn task_init_impl(
     } else {
         let result = modules::inspect::call("iscoroutine", &[coro]);
         if exc::pending() {
-            heap::release_roots(start);
             return NONE;
         }
         value::truthy(result) || is_hydro_sleep_awaitable(coro)
@@ -1379,36 +1519,33 @@ fn task_init_impl(
             exc::clear();
         }
         set_attr(task, TASK_LOG_DESTROY_PENDING, FALSE);
-        heap::release_roots(start);
         return exc::raise_with_message(TYPE_ERROR, &message);
     }
 
     let context_value = if context_arg == NONE {
-        let context = modules::contextvars::call("copy_context", &[]);
+        let context = crate::modules::contextvars::copy_context_internal();
         if exc::pending() {
-            heap::release_roots(start);
             return NONE;
         }
         context
     } else {
         context_arg
     };
-    heap::push_scoped_root(context_value);
+    _roots.put(5, context_value);
 
     let name_value = if name_arg == NONE {
         let counter = TASK_NAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-        value::str_alloc(format!("Task-{counter}"))
+        int_value(counter as i64)
     } else if value::plain_str_data(name_arg).is_some() {
         name_arg
     } else {
         let text = value::to_string(name_arg);
         if exc::pending() {
-            heap::release_roots(start);
             return NONE;
         }
         value::str_alloc(text)
     };
-    heap::push_scoped_root(name_value);
+    _roots.put(6, name_value);
     value::instance_set_attrs_str(
         task,
         &[
@@ -1419,46 +1556,44 @@ fn task_init_impl(
         ],
     );
 
-    if value::truthy(eager_start) {
-        let mut out = [None, None];
-        value::instance_get_attrs(task, &[future::FUT_LOOP, TASK_CONTEXT], &mut out);
-        let loop_value = out[0].unwrap_or(NONE);
-        if loop_value != NONE {
-            let running = methods::call(
-                loop_value,
-                b"is_running".as_ptr(),
-                b"is_running".len(),
-                0,
-                std::ptr::null(),
-            );
-            if exc::pending() {
-                heap::release_roots(start);
-                return NONE;
-            }
-            if value::truthy(running) {
-                let result = task_eager_start(task);
-                heap::release_roots(start);
-                return result;
-            }
+    if value::truthy(eager_start) && loop_value != NONE {
+        let running = methods::call(
+            loop_value,
+            b"is_running".as_ptr(),
+            b"is_running".len(),
+            0,
+            std::ptr::null(),
+        );
+        if exc::pending() {
+            return NONE;
+        }
+        if value::truthy(running) {
+            return task_eager_start(task);
         }
     }
 
-    let scheduled = task_call_step_soon(task, NONE);
+    let scheduled = task_call_step_soon_with(task, NONE, loop_value, context_value);
     if exc::pending() {
-        heap::release_roots(start);
         return NONE;
     }
     let _ = scheduled;
-    let registered = register_task_internal(task);
-    heap::release_roots(start);
-    registered
+    register_task_internal(task);
+    NONE
 }
 
 fn task_call_step_soon_with(task: i64, arg: i64, loop_value: i64, context: i64) -> i64 {
     if loop_value == NONE {
         return exc::raise_with_message(RUNTIME_ERROR, "uninitialized Task object");
     }
-    let callback = task_cached_callback(task, TASK_STEP_CB, "__step");
+    let callback = if arg == NONE {
+        task_cached_callback(task, "__step")
+    } else {
+        // An exception is delivered as the positional `__step` argument; keep
+        // the zero-argument dispatcher exclusively for step/wakeup turns.
+        bound_self_method(task, "__step")
+    };
+    let callback_buf = [task, callback];
+    let _callback_roots = future::StackRootGuard::push(&callback_buf);
     if arg == NONE {
         if let Some(result) =
             super::schedule_cached_task_step(loop_value, task, callback, context)
@@ -1500,6 +1635,8 @@ fn task_eager_start(task: i64) -> i64 {
         return NONE;
     }
     let callback = bound_self_method(task, "_asyncio_eager_step");
+    let callback_buf = [task, callback];
+    let _callback_roots = future::StackRootGuard::push(&callback_buf);
     let context = out[1].unwrap_or(NONE);
     let outcome = if context != NONE {
         let args = [callback];
@@ -1554,9 +1691,34 @@ extern "C" fn task_eager_step_entry(argv: *const i64) -> i64 {
     task_step_impl(task, NONE)
 }
 
+fn task_step_attrs(task: i64) -> [Option<i64>; 6] {
+    let mut attrs = [None, None, None, None, None, None];
+    value::instance_get_attrs(
+        task,
+        &[
+            future::FUT_LOOP,
+            future::FUT_STATE,
+            TASK_MUST_CANCEL,
+            TASK_FUT_WAITER,
+            TASK_CORO,
+            TASK_CONTEXT,
+        ],
+        &mut attrs,
+    );
+    attrs
+}
+
 fn task_step_public(task: i64, exc_value: i64) -> i64 {
     let start = heap::root_values(&[task, exc_value]);
-    let (loop_value, state) = future::future_state_and_loop(task);
+    let attrs = task_step_attrs(task);
+    let loop_value = attrs[0].unwrap_or(NONE);
+    let state = if loop_value == NONE {
+        -1
+    } else {
+        attrs[1]
+            .and_then(value::as_integer)
+            .unwrap_or(future::FUTURE_PENDING)
+    };
     if state != 0 {
         let exc_repr = if exc_value == NONE {
             "None".to_string()
@@ -1578,10 +1740,11 @@ fn task_step_public(task: i64, exc_value: i64) -> i64 {
         heap::release_roots(start);
         return NONE;
     }
-    let result = task_step_impl(task, exc_value);
+    let result = task_step_impl_inner(task, exc_value, attrs);
     if exc::pending() {
         let original = exc::take_pending_value();
-        heap::push_scoped_root(original);
+        let orig_buf = [original];
+        let _orig_root = future::StackRootGuard::push(&orig_buf);
         let _ = leave_task_state(loop_value, task, false);
         if exc::pending() {
             exc::clear();
@@ -1602,25 +1765,13 @@ fn task_step_public(task: i64, exc_value: i64) -> i64 {
 
 fn task_step_impl(task: i64, exc_value: i64) -> i64 {
     let start = heap::root_values(&[task, exc_value]);
-    let result = task_step_impl_inner(task, exc_value);
+    let attrs = task_step_attrs(task);
+    let result = task_step_impl_inner(task, exc_value, attrs);
     heap::release_roots(start);
     result
 }
 
-fn task_step_impl_inner(task: i64, exc_value: i64) -> i64 {
-    let mut attrs = [None, None, None, None, None, None];
-    value::instance_get_attrs(
-        task,
-        &[
-            future::FUT_LOOP,
-            future::FUT_STATE,
-            TASK_MUST_CANCEL,
-            TASK_FUT_WAITER,
-            TASK_CORO,
-            TASK_CONTEXT,
-        ],
-        &mut attrs,
-    );
+fn task_step_impl_inner(task: i64, exc_value: i64, attrs: [Option<i64>; 6]) -> i64 {
     let loop_value = attrs[0].unwrap_or(NONE);
     let state = if loop_value == NONE {
         -1
@@ -1739,7 +1890,8 @@ fn task_step_impl_inner(task: i64, exc_value: i64) -> i64 {
 }
 
 fn finish_task_result(task: i64, result_value: i64) -> i64 {
-    heap::push_scoped_root(result_value);
+    let root_buf = [result_value];
+    let _roots = future::StackRootGuard::push(&root_buf);
     let outcome = if attr_true(task, TASK_MUST_CANCEL) {
         set_attr(task, TASK_MUST_CANCEL, FALSE);
         let msg = future::future_cancel_message(task);
@@ -1760,10 +1912,9 @@ fn task_step_handle_result(
     task_loop: i64,
     context: i64,
 ) -> i64 {
-    let start = heap::root_values(&[task, result]);
-    let outcome = task_step_handle_result_inner(task, result, task_loop, context);
-    heap::release_roots(start);
-    outcome
+    let root_buf = [task, result];
+    let _roots = future::StackRootGuard::push(&root_buf);
+    task_step_handle_result_inner(task, result, task_loop, context)
 }
 
 fn task_step_handle_result_inner(
@@ -1805,7 +1956,9 @@ fn task_step_handle_result_inner(
             return NONE;
         }
         if attached != TRUE {
-            let wakeup = task_cached_callback(task, TASK_WAKEUP_CB, "__wakeup");
+            let wakeup = task_cached_callback(task, "__wakeup");
+            let wakeup_buf = [task, wakeup];
+            let _wakeup_roots = future::StackRootGuard::push(&wakeup_buf);
             let callback = future::future_add_done_callback_internal(result, wakeup, context);
             if exc::pending() {
                 return NONE;
@@ -1872,7 +2025,9 @@ fn task_step_handle_result_inner(
         if exc::pending() {
             return NONE;
         }
-        let wakeup = task_cached_callback(task, TASK_WAKEUP_CB, "__wakeup");
+        let wakeup = task_cached_callback(task, "__wakeup");
+        let wakeup_buf = [task, wakeup];
+        let _wakeup_roots = future::StackRootGuard::push(&wakeup_buf);
         let kw_name = super::context_keyword_value();
         let args = [wakeup];
         let keyword = [kw_name, context];
@@ -1927,14 +2082,16 @@ fn maybe_cancel_waiter(task: i64, waiter: i64) -> i64 {
 }
 
 fn task_set_error_soon(task: i64, message: &str) -> i64 {
+    let root_buf = [NONE, NONE];
+    let _roots = future::StackRootGuard::push(&root_buf);
     let text = value::str_alloc(message.to_string());
-    heap::push_scoped_root(text);
+    _roots.put(0, text);
     let args = [text];
     let error = exc::exception_value_from_call(RUNTIME_ERROR, &args, &[]);
     if exc::pending() {
         return NONE;
     }
-    heap::push_scoped_root(error);
+    _roots.put(1, error);
     task_call_step_soon(task, error)
 }
 
@@ -1954,10 +2111,9 @@ fn get_future_loop_value(obj: i64) -> i64 {
         }
         return NONE;
     }
-    let roots = heap::root_values(&[get_loop]);
-    let called = crate::builtins::call(get_loop, 0, std::ptr::null());
-    heap::release_roots(roots);
-    called
+    let root_buf = [get_loop];
+    let _roots = future::StackRootGuard::push(&root_buf);
+    crate::builtins::call(get_loop, 0, std::ptr::null())
 }
 
 // -------------------------------------------------------------------------
@@ -1970,44 +2126,62 @@ extern "C" fn task_wakeup_entry(argv: *const i64) -> i64 {
     task_wakeup_impl(task, future_obj)
 }
 
-fn task_wakeup_impl(task: i64, future_obj: i64) -> i64 {
-    let start = heap::root_values(&[task, future_obj]);
-    if future::is_future_instance(future_obj) {
-        let discarded = future::future_awaited_by_discard_internal(future_obj, task);
-        if exc::pending() {
-            heap::release_roots(start);
-            return NONE;
-        }
-        let _ = discarded;
+extern "C" fn task_dispatch_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self, future=None]`.
+    let (task, future_obj) = unsafe { (*argv, *argv.add(1)) };
+    dispatch_task(task, future_obj)
+}
+
+/// Shared native dispatcher behind a Task's cached zero-argument callback:
+/// routes an active `_fut_waiter` to the wakeup path and all other turns to
+/// the normal step path. Also called directly by the native ready-batch runner
+/// to bypass bound-method dispatch for exact Task handles.
+pub(crate) fn dispatch_task(task: i64, future_obj: i64) -> i64 {
+    if future_obj != NONE {
+        return task_wakeup_impl(task, future_obj);
     }
-    let fast = future::is_exact_future(future_obj) || is_exact_task(future_obj);
-    let outcome = if fast {
-        let _ = future::future_get_result_internal(future_obj);
-        if exc::pending() {
-            let exception = exc::take_pending_value();
-            heap::push_scoped_root(exception);
-            task_step_public(task, exception)
-        } else {
-            task_step_public(task, NONE)
-        }
+    let waiter = value::instance_attr(task, TASK_FUT_WAITER).unwrap_or(NONE);
+    if waiter != NONE {
+        task_wakeup_impl(task, waiter)
     } else {
-        let _ = methods::call(
-            future_obj,
-            b"result".as_ptr(),
-            b"result".len(),
-            0,
-            std::ptr::null(),
-        );
-        if exc::pending() {
-            let exception = exc::take_pending_value();
-            heap::push_scoped_root(exception);
-            task_step_public(task, exception)
+        task_step_public(task, NONE)
+    }
+}
+
+fn task_wakeup_impl(task: i64, future_obj: i64) -> i64 {
+    let exception = {
+        let root_buf = [task, future_obj];
+        let _roots = future::StackRootGuard::push(&root_buf);
+        if future::is_future_instance(future_obj) {
+            let discarded = future::future_awaited_by_discard_internal(future_obj, task);
+            if exc::pending() {
+                return NONE;
+            }
+            let _ = discarded;
+        }
+        let fast = future::is_exact_future(future_obj) || is_exact_task(future_obj);
+        if fast {
+            let _ = future::future_get_result_internal(future_obj);
         } else {
-            task_step_public(task, NONE)
+            let _ = methods::call(
+                future_obj,
+                b"result".as_ptr(),
+                b"result".len(),
+                0,
+                std::ptr::null(),
+            );
+        }
+        if exc::pending() {
+            Some(exc::take_pending_value())
+        } else {
+            None
         }
     };
-    heap::release_roots(start);
-    outcome
+    if let Some(exception) = exception {
+        task_step_public(task, exception)
+    } else {
+        task_step_public(task, NONE)
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -2021,7 +2195,8 @@ extern "C" fn task_cancel_entry(argv: *const i64) -> i64 {
 }
 
 fn task_cancel_impl(task: i64, msg: i64) -> i64 {
-    let start = heap::root_values(&[task, msg]);
+    let root_buf = [task, msg];
+    let _roots = future::StackRootGuard::push(&root_buf);
     let _ = future::future_log_traceback_set(task, FALSE);
     let mut out = [None, None, None, None];
     value::instance_get_attrs(
@@ -2043,7 +2218,6 @@ fn task_cancel_impl(task: i64, msg: i64) -> i64 {
             .unwrap_or(future::FUTURE_PENDING)
     };
     if state != 0 {
-        heap::release_roots(start);
         return FALSE;
     }
     let count = out[2]
@@ -2053,7 +2227,6 @@ fn task_cancel_impl(task: i64, msg: i64) -> i64 {
     set_attr(task, TASK_NUM_CANCELS, int_value(count));
     let waiter = out[3].unwrap_or(NONE);
     if waiter != NONE {
-        heap::push_scoped_root(waiter);
         let args = [msg];
         let cancelled = methods::call(
             waiter,
@@ -2063,11 +2236,9 @@ fn task_cancel_impl(task: i64, msg: i64) -> i64 {
             args.as_ptr(),
         );
         if exc::pending() {
-            heap::release_roots(start);
             return NONE;
         }
         if value::truthy(cancelled) {
-            heap::release_roots(start);
             return TRUE;
         }
     }
@@ -2078,7 +2249,6 @@ fn task_cancel_impl(task: i64, msg: i64) -> i64 {
             (future::FUT_CANCEL_MSG, msg),
         ],
     );
-    heap::release_roots(start);
     if exc::pending() {
         NONE
     } else {
@@ -2155,18 +2325,16 @@ fn print_stack_name() -> &'static str {
 }
 
 fn task_delegate(name: &'static str, task: i64, limit: i64, file: i64) -> i64 {
-    let start = heap::root_values(&[task, limit, file]);
+    let root_buf = [task, limit, file, NONE];
+    let _root = future::StackRootGuard::push(&root_buf);
     let function = modules::module_get_by_name("asyncio.base_tasks", name);
-    heap::push_scoped_root(function);
+    _root.put(3, function);
     if exc::pending() {
-        heap::release_roots(start);
         return NONE;
     }
     let args = [task, limit, file];
     let argc = if name == stack_name() { 2 } else { 3 };
-    let result = crate::builtins::call(function, argc, args.as_ptr());
-    heap::release_roots(start);
-    result
+    crate::builtins::call(function, argc, args.as_ptr())
 }
 
 extern "C" fn task_get_coro_entry(argv: *const i64) -> i64 {
@@ -2188,21 +2356,19 @@ extern "C" fn task_get_name_entry(argv: *const i64) -> i64 {
 }
 
 fn task_get_name_impl(task: i64) -> i64 {
-    let start = heap::root_values(&[task]);
+    let root_buf = [task, NONE];
+    let _root = future::StackRootGuard::push(&root_buf);
     let stored = attr_or(task, TASK_NAME, NONE);
     if stored == NONE {
-        heap::release_roots(start);
         return NONE;
     }
     if value::is_int(stored) {
         let counter = value::as_integer(stored).unwrap_or(0);
         let name = value::str_alloc(format!("Task-{counter}"));
-        heap::push_scoped_root(name);
+        _root.put(1, name);
         set_attr(task, TASK_NAME, name);
-        heap::release_roots(start);
         return name;
     }
-    heap::release_roots(start);
     stored
 }
 
@@ -2213,21 +2379,20 @@ extern "C" fn task_set_name_entry(argv: *const i64) -> i64 {
 }
 
 fn task_set_name_impl(task: i64, item: i64) -> i64 {
-    let start = heap::root_values(&[task, item]);
+    let root_buf = [task, item, NONE];
+    let _root = future::StackRootGuard::push(&root_buf);
     let name = if value::plain_str_data(item).is_some() {
         item
     } else {
         let text = value::to_string(item);
         if exc::pending() {
-            heap::release_roots(start);
             return NONE;
         }
         let name = value::str_alloc(text);
-        heap::push_scoped_root(name);
+        _root.put(2, name);
         name
     };
     set_attr(task, TASK_NAME, name);
-    heap::release_roots(start);
     NONE
 }
 
@@ -2238,28 +2403,22 @@ extern "C" fn task_repr_entry(argv: *const i64) -> i64 {
 }
 
 fn task_repr_impl(task: i64) -> i64 {
-    let start = heap::root_values(&[task]);
+    let root_buf = [task, NONE];
+    let _root = future::StackRootGuard::push(&root_buf);
     let function = modules::module_get_by_name("asyncio.base_tasks", "_task_repr");
     if exc::pending() {
         if exc::pending_tag() == i64::from(ATTRIBUTE_ERROR) {
             exc::clear();
-            let result = task_repr_fallback(task);
-            heap::release_roots(start);
-            return result;
+            return task_repr_fallback(task);
         }
-        heap::release_roots(start);
         return NONE;
     }
     if function != NONE {
-        heap::push_scoped_root(function);
+        _root.put(1, function);
         let args = [task];
-        let result = crate::builtins::call(function, 1, args.as_ptr());
-        heap::release_roots(start);
-        return result;
+        return crate::builtins::call(function, 1, args.as_ptr());
     }
-    let result = task_repr_fallback(task);
-    heap::release_roots(start);
-    result
+    task_repr_fallback(task)
 }
 
 fn task_repr_fallback(task: i64) -> i64 {
@@ -2462,9 +2621,264 @@ extern "C" fn module_swap_current_task_entry(argv: *const i64) -> i64 {
     swap_current_task_internal(loop_obj, task)
 }
 
+/// Native module function whose positional dispatch goes straight to
+/// `modules::call_native` (signature present, no full-entry trampoline) while
+/// a leading `self` parameter lets it bind as a class method.
+fn dispatch_module_function(
+    internal: &'static str,
+    display: &'static str,
+    signature: Vec<value::ParamMeta>,
+) -> i64 {
+    let key = format!("asyncio._asyncio.fn.{internal}");
+    if let Some(cached) = globals::registry_get(&key) {
+        return cached;
+    }
+    let function = value::native_function_new("_asyncio", internal, usize::MAX);
+    value::function_set_metadata_name(function, display);
+    value::function_set_signature(function, signature);
+    heap::add_thread_root(function);
+    globals::registry_set(&key, function);
+    function
+}
+
+fn kwargs_parameter() -> value::ParamMeta {
+    value::ParamMeta {
+        name: "kwargs".to_string(),
+        kind: ParamKind::KwArg,
+        default: Some(NONE),
+    }
+}
+
+pub(crate) fn gather_loop_supported(loop_obj: i64) -> bool {
+    value::instance_attr(loop_obj, "_task_factory") == Some(NONE)
+        && super::loop_create_task_fast_ready(loop_obj)
+        && task_creation_is_stock()
+}
+
+pub(crate) fn gather_coro_supported(coro: i64) -> bool {
+    fiber::kind(coro) == Some(FiberKind::Coroutine)
+}
+
+/// Schedules an exact coroutine as a Task for gather's native fast path after
+/// [`gather_loop_supported`] and [`gather_coro_supported`] validated the call
+/// shape. Returns `Some(NONE)` when task initialization raised.
+pub(crate) fn gather_create_coro_task(coro: i64, loop_obj: i64) -> Option<i64> {
+    let task = value::instance_new(task_class());
+    if task == NONE || exc::pending() {
+        return Some(if exc::pending() { NONE } else { task });
+    }
+    let slots = [task, coro, loop_obj];
+    let _roots = future::StackRootGuard::push(&slots);
+    task_init_impl(task, coro, loop_obj, NONE, NONE, FALSE);
+    if exc::pending() {
+        return Some(NONE);
+    }
+    Some(task)
+}
+
+fn task_creation_is_stock() -> bool {
+    let Some(task_class) = cached_task_class() else {
+        return false;
+    };
+    if globals::lookup("asyncio.tasks", "Task") != Some(task_class) {
+        return false;
+    }
+    let Some(init) = value::class_own_function(task_class, "__init__") else {
+        return false;
+    };
+    value::as_function(init).is_some_and(|function| {
+        matches!(
+            &function.body,
+            value::FunctionBody::Native {
+                module: "_asyncio",
+                name: "_asyncio_task_init"
+            }
+        )
+    })
+}
+
+/// Builds a Task on `loop_obj` without the generic class-call/keyword binder.
+/// Returns `None` when the loop, task class or task factory is non-stock and
+/// the Python implementation must run instead. A pending exception from
+/// validation is returned as `Some(NONE)` to avoid rerunning user code.
+fn create_task_fast(coro: i64, loop_obj: i64) -> Option<i64> {
+    if value::instance_attr(loop_obj, "_task_factory") != Some(NONE) {
+        return None;
+    }
+    if !super::loop_create_task_fast_ready(loop_obj) {
+        return None;
+    }
+    if !task_creation_is_stock() {
+        return None;
+    }
+    let task = value::instance_new(task_class());
+    if task == NONE || exc::pending() {
+        return Some(if exc::pending() { NONE } else { task });
+    }
+    let slots = [task, coro, loop_obj];
+    let _roots = future::StackRootGuard::push(&slots);
+    task_init_impl(task, coro, loop_obj, NONE, NONE, FALSE);
+    if exc::pending() {
+        return Some(NONE);
+    }
+    Some(task)
+}
+
+fn root_keyword_pairs(keywords: &[(String, i64)]) -> (Vec<i64>, usize) {
+    let mut values: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
+    for (name, value) in keywords {
+        let key = value::str_alloc(name.clone());
+        values.push(key);
+        values.push(*value);
+    }
+    let mark = heap::root_values(&values);
+    (values, mark)
+}
+
+fn loop_create_task_fallback(loop_obj: i64, coro: i64, keywords: &[(String, i64)]) -> i64 {
+    let root_buf = [loop_obj, coro];
+    let _roots = future::StackRootGuard::push(&root_buf);
+    if keywords.is_empty() {
+        let args = [coro];
+        return methods::call(
+            loop_obj,
+            b"_create_task_impl".as_ptr(),
+            b"_create_task_impl".len(),
+            1,
+            args.as_ptr(),
+        );
+    }
+    let (pairs, mark) = root_keyword_pairs(keywords);
+    let args = [coro];
+    let result = methods::call_kw(
+        loop_obj,
+        b"_create_task_impl".as_ptr(),
+        b"_create_task_impl".len(),
+        1,
+        args.as_ptr(),
+        keywords.len(),
+        pairs.as_ptr(),
+    );
+    heap::release_roots(mark);
+    result
+}
+
+fn tasks_create_task_fallback(coro: i64, keywords: &[(String, i64)]) -> i64 {
+    let root_buf = [coro];
+    let _roots = future::StackRootGuard::push(&root_buf);
+    let Some(implementation) = globals::lookup("asyncio.tasks", "_create_task_impl") else {
+        return exc::raise_with_message(
+            RUNTIME_ERROR,
+            "asyncio.tasks._create_task_impl is unavailable",
+        );
+    };
+    if keywords.is_empty() {
+        let args = [coro];
+        return crate::builtins::call(implementation, 1, args.as_ptr());
+    }
+    let (pairs, mark) = root_keyword_pairs(keywords);
+    let args = [coro];
+    let result = crate::builtins::call_kw(
+        implementation,
+        1,
+        args.as_ptr(),
+        keywords.len(),
+        pairs.as_ptr(),
+    );
+    heap::release_roots(mark);
+    result
+}
+
+fn hydro_create_task(args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    if args.is_empty() {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "create_task() missing 1 required positional argument: 'coro'",
+        );
+    }
+    if args.len() > 1 {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "create_task() takes 1 positional argument but {} were given",
+                args.len()
+            ),
+        );
+    }
+    let coro = args[0];
+    if !keywords.is_empty() {
+        return tasks_create_task_fallback(coro, keywords);
+    }
+    let loop_obj = _get_running_loop_internal();
+    if loop_obj == NONE || exc::pending() {
+        if exc::pending() {
+            return NONE;
+        }
+        return exc::raise_with_message(RUNTIME_ERROR, "no running event loop");
+    }
+    if let Some(result) = create_task_fast(coro, loop_obj) {
+        return result;
+    }
+    tasks_create_task_fallback(coro, &[])
+}
+
+fn hydro_loop_create_task(args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    let Some(&loop_obj) = args.first() else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "create_task() missing 1 required positional argument: 'self'",
+        );
+    };
+    if args.len() < 2 {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            "BaseEventLoop.create_task() missing 1 required positional argument: 'coro'",
+        );
+    }
+    if args.len() > 2 {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "BaseEventLoop.create_task() takes 2 positional arguments but {} were given",
+                args.len()
+            ),
+        );
+    }
+    let coro = args[1];
+    if keywords.is_empty() {
+        if let Some(result) = create_task_fast(coro, loop_obj) {
+            return result;
+        }
+    }
+    loop_create_task_fallback(loop_obj, coro, keywords)
+}
+
+/// Keyword-aware dispatch for the internal `_asyncio` create-task helpers.
+pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> Option<i64> {
+    Some(match function {
+        "_hydro_create_task" => hydro_create_task(args, keywords),
+        "_hydro_loop_create_task" => hydro_loop_create_task(args, keywords),
+        _ => return None,
+    })
+}
+
 pub(crate) fn module_value(name: &str) -> Option<i64> {
     Some(match name {
         "Task" => task_class(),
+        "_hydro_create_task" => dispatch_module_function(
+            "_hydro_create_task",
+            "create_task",
+            vec![positional_parameter("coro"), kwargs_parameter()],
+        ),
+        "_hydro_loop_create_task" => dispatch_module_function(
+            "_hydro_loop_create_task",
+            "create_task",
+            vec![
+                self_parameter(),
+                positional_parameter("coro"),
+                kwargs_parameter(),
+            ],
+        ),
         "current_task" => module_function_value(
             "current_task",
             module_current_task_entry,
@@ -2545,6 +2959,8 @@ pub(crate) fn call(function: &str, args: &[i64]) -> Option<i64> {
     Some(match function {
         "current_task" => current_task_internal(first),
         "all_tasks" => all_tasks_internal(first),
+        "_hydro_create_task" => hydro_create_task(args, &[]),
+        "_hydro_loop_create_task" => hydro_loop_create_task(args, &[]),
         "get_running_loop" => get_running_loop_internal(),
         "_get_running_loop" => _get_running_loop_internal(),
         "get_event_loop" => get_event_loop_internal(),

@@ -9,9 +9,10 @@
 //!
 //! ## Storage and collector safety
 //!
-//! * A `Context` instance owns one `_data` dict mapping `ContextVar` object
-//!   (identity keys) to values. The dict is an ordinary instance attribute, so
-//!   the precise/conservative collector traces every stored value.
+//! * A `Context` instance owns a lazily created `_data` dict mapping
+//!   `ContextVar` object (identity keys) to values. The dict is an ordinary
+//!   instance attribute, so the precise/conservative collector traces every
+//!   stored value; an empty context has no dict until first use.
 //! * The thread's current context is kept in a thread-local record and is
 //!   registered as a *persistent* heap root, so values reachable only through
 //!   the active context survive collection. The record carries the heap
@@ -25,10 +26,9 @@
 //!
 //! Each OS thread has its own current context, matching CPython (a new thread
 //! starts in an empty context unless its bootstrap calls `Context.run`). A
-//! module-level mutex serialises every read-modify-write on a `Context`: the
-//! instance attribute table has its own lock, but entering a context and
-//! updating `_data` need check-then-act atomicity. `Context.run` holds that
-//! mutex only around the enter/leave bookkeeping, never while user code runs.
+//! module-level mutex serialises read-modify-write on `_data`, and a small
+//! process-wide table tracks contexts currently entered by `Context.run`;
+//! neither lock is held while user code runs.
 //!
 //! `Context` implements the mapping protocol (`__iter__` yields the variable
 //! keys, `__eq__`/`__ne__` compare bindings) and, exactly like CPython's pure
@@ -52,7 +52,9 @@ use hydro_ir::{MethodKind, ParamKind, Type};
 use super::ModuleDef;
 
 use crate::container;
+use crate::core::globals;
 use crate::exc::{self, ATTRIBUTE_ERROR, LOOKUP_ERROR, RUNTIME_ERROR, TYPE_ERROR, VALUE_ERROR};
+use crate::gc::roots;
 use crate::heap;
 use crate::iter;
 use crate::ops;
@@ -65,7 +67,6 @@ const VAR_HAS_DEFAULT: &str = "_has_default";
 
 /// Instance attributes of a `Context`.
 const CTX_DATA: &str = "_data";
-const CTX_ENTERED: &str = "_entered";
 
 /// Instance attributes of a `Token`.
 const TOKEN_VAR: &str = "var";
@@ -81,6 +82,19 @@ static CONTEXT_LOCK: Mutex<()> = Mutex::new(());
 
 fn context_lock() -> MutexGuard<'static, ()> {
     CONTEXT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Contexts currently executing a `Context.run` callback. `Context` is not
+/// subclassable and instances carry no Python-level `__dict__` bookkeeping
+/// for this state, so a small process-wide table tracks re-entry without
+/// touching the instance attribute table. The lock is held only around the
+/// check/push and remove operations, never while user code runs.
+static ENTERED_CONTEXTS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+
+fn entered_context_lock() -> MutexGuard<'static, Vec<i64>> {
+    ENTERED_CONTEXTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -271,6 +285,160 @@ extern "C" fn ctx_ne_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self, other]`.
     let args = unsafe { std::slice::from_raw_parts(argv, 2) };
     ctx_compare(args, true)
+}
+
+const RUN_CONTEXT0_FN_KEY: &str = "contextvars._contextvars.fn._hydro_run_context0";
+const RUN_CONTEXT1_FN_KEY: &str = "contextvars._contextvars.fn._hydro_run_context1";
+const RUN_CONTEXT_ARGS_FN_KEY: &str = "contextvars._contextvars.fn._hydro_run_context_args";
+
+/// Materialises a private fast context-call helper as a native function with
+/// a declared signature and a full-argv trampoline. The function value is
+/// cached in the runtime registry (cleared with the globals store on a heap
+/// reset) and rooted before publication.
+fn cached_run_context_helper(
+    key: &'static str,
+    name: &'static str,
+    entry: extern "C" fn(*const i64) -> i64,
+    signature: Vec<value::ParamMeta>,
+) -> i64 {
+    if let Some(cached) = globals::registry_get(key) {
+        return cached;
+    }
+    let function = value::native_function_new("_contextvars", name, signature.len());
+    heap::add_thread_root(function);
+    value::function_set_signature(function, signature);
+    value::function_set_full_entry(function, entry as *const () as usize);
+    globals::registry_set(key, function);
+    function
+}
+
+fn dynamic_context_run(context: i64, callable: i64, args: &[i64]) -> i64 {
+    let mut call_args = Vec::with_capacity(args.len() + 1);
+    call_args.push(callable);
+    call_args.extend_from_slice(args);
+    let roots = heap::root_values(&call_args);
+    let result = crate::core::methods::call(
+        context,
+        b"run".as_ptr(),
+        3,
+        call_args.len(),
+        call_args.as_ptr(),
+    );
+    heap::release_roots(roots);
+    result
+}
+
+fn collect_call_arguments(args_value: i64) -> Option<Vec<i64>> {
+    let container_buf = [args_value];
+    let _container = roots::scope_push(container_buf.as_ptr(), 1);
+    let iterator = iter::iter_new(args_value);
+    if exc::pending() {
+        return None;
+    }
+    let iterator_buf = [iterator];
+    let _iterator = roots::scope_push(iterator_buf.as_ptr(), 1);
+    let mut items = Vec::new();
+    loop {
+        let mut item = NONE;
+        let status = iter::iter_next(iterator, &mut item);
+        if exc::pending() {
+            return None;
+        }
+        if status == 0 {
+            break;
+        }
+        items.push(item);
+        heap::push_scoped_root(item);
+    }
+    Some(items)
+}
+
+extern "C" fn run_context0_entry(argv: *const i64) -> i64 {
+    // SAFETY: the declared signature has exactly two positional slots.
+    let (context, callable) = unsafe { (*argv, *argv.add(1)) };
+    if !is_context_instance(context) {
+        return dynamic_context_run(context, callable, &[]);
+    }
+    run_in_context(context, callable, &[])
+}
+
+extern "C" fn run_context1_entry(argv: *const i64) -> i64 {
+    // SAFETY: the declared signature has exactly three positional slots.
+    let (context, callable, arg) = unsafe { (*argv, *argv.add(1), *argv.add(2)) };
+    if !is_context_instance(context) {
+        let args = [arg];
+        return dynamic_context_run(context, callable, &args);
+    }
+    let args = [arg];
+    run_in_context(context, callable, &args)
+}
+
+extern "C" fn run_context_args_entry(argv: *const i64) -> i64 {
+    // SAFETY: the declared signature has exactly three positional slots.
+    let (context, callable, args_value) = unsafe { (*argv, *argv.add(1), *argv.add(2)) };
+    if let Some(items) = value::as_list(args_value).or_else(|| value::as_tuple(args_value)) {
+        // Keep the container (and therefore the Vec backing `items`) alive for
+        // the duration of the call.
+        let container = [args_value];
+        let container_scope = roots::scope_push(container.as_ptr(), 1);
+        let result = if is_context_instance(context) {
+            run_in_context(context, callable, items)
+        } else {
+            dynamic_context_run(context, callable, items)
+        };
+        roots::scope_pop(container_scope);
+        return result;
+    }
+    // `*args` accepts any iterable in `Handle._run`; the fast list/tuple
+    // shape above covers normal scheduling, and unusual sequences fall back
+    // to materialising their items.
+    let mark = heap::root_values(&[context, callable]);
+    let Some(items) = collect_call_arguments(args_value) else {
+        heap::release_roots(mark);
+        return NONE;
+    };
+    let result = if is_context_instance(context) {
+        run_in_context(context, callable, &items)
+    } else {
+        dynamic_context_run(context, callable, &items)
+    };
+    heap::release_roots(mark);
+    result
+}
+
+fn run_context0_helper() -> i64 {
+    cached_run_context_helper(
+        RUN_CONTEXT0_FN_KEY,
+        "_hydro_run_context0",
+        run_context0_entry,
+        vec![positional_parameter("context"), positional_parameter("callable")],
+    )
+}
+
+fn run_context1_helper() -> i64 {
+    cached_run_context_helper(
+        RUN_CONTEXT1_FN_KEY,
+        "_hydro_run_context1",
+        run_context1_entry,
+        vec![
+            positional_parameter("context"),
+            positional_parameter("callable"),
+            positional_parameter("arg"),
+        ],
+    )
+}
+
+fn run_context_args_helper() -> i64 {
+    cached_run_context_helper(
+        RUN_CONTEXT_ARGS_FN_KEY,
+        "_hydro_run_context_args",
+        run_context_args_entry,
+        vec![
+            positional_parameter("context"),
+            positional_parameter("callable"),
+            positional_parameter("args"),
+        ],
+    )
 }
 
 extern "C" fn token_enter_entry(argv: *const i64) -> i64 {
@@ -564,21 +732,19 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     // hook only affects value use such as `class X(ContextVar)`.
     getattr: Some(|name| match name {
         "ContextVar" => Some(var_class()),
+        "_hydro_run_context0" => Some(run_context0_helper()),
+        "_hydro_run_context1" => Some(run_context1_helper()),
+        "_hydro_run_context_args" => Some(run_context_args_helper()),
         _ => None,
     }),
     function_spec: Some(function_spec),
     ..ModuleDef::EMPTY
 };
 
-/// Allocates an empty `Context` with its own data dict.
+/// Allocates an empty `Context`; its `_data` dict is created lazily on the
+/// first mutation or lookup that needs it.
 fn fresh_context() -> i64 {
-    let data = value::dict_new(Vec::new());
-    let roots = heap::root_values(&[data]);
-    let context = value::instance_new(context_class());
-    value::instance_setattr(context, CTX_DATA.to_string(), data);
-    value::instance_setattr(context, CTX_ENTERED.to_string(), FALSE);
-    heap::release_roots(roots);
-    context
+    value::instance_new(context_class())
 }
 
 /// The thread's current context, creating an empty one on first use.
@@ -1071,13 +1237,13 @@ extern "C" fn ctx_init_entry(argv: *const i64) -> i64 {
 /// context active, forwarding the positional and keyword arguments.
 fn ctx_run(args: &[i64]) -> i64 {
     let context = args.first().copied().unwrap_or(NONE);
-    if context_data(context).is_none() {
+    if !is_instance_of(context, "Context") {
         return context_error();
     }
     let Some(callable) = args.get(1).copied() else {
         return missing_run_callable();
     };
-    ctx_run_slots(context, callable, &args[2..], &[])
+    run_entered_context(context, callable, &args[2..], &[])
 }
 
 fn missing_run_callable() -> i64 {
@@ -1099,18 +1265,20 @@ extern "C" fn ctx_run_entry(argv: *const i64) -> i64 {
             let Some((&callable, forwarded)) = items.split_first() else {
                 return missing_run_callable();
             };
-            let roots = heap::root_values(&[context, rest, keywords]);
+            let held = [context, rest, keywords];
+            let scope = roots::scope_push(held.as_ptr(), held.len());
             let result = ctx_run_slots(context, callable, forwarded, &[]);
-            heap::release_roots(roots);
+            roots::scope_pop(scope);
             return result;
         }
         if let Some(items) = value::as_tuple(rest) {
             let Some((&callable, forwarded)) = items.split_first() else {
                 return missing_run_callable();
             };
-            let roots = heap::root_values(&[context, rest, keywords]);
+            let held = [context, rest, keywords];
+            let scope = roots::scope_push(held.as_ptr(), held.len());
             let result = ctx_run_slots(context, callable, forwarded, &[]);
-            heap::release_roots(roots);
+            roots::scope_pop(scope);
             return result;
         }
     }
@@ -1137,29 +1305,109 @@ extern "C" fn ctx_run_entry(argv: *const i64) -> i64 {
     owned.push(keywords);
     owned.extend_from_slice(forwarded);
     owned.extend(pairs.iter().map(|(_, item)| *item));
-    let roots = heap::root_values(&owned);
+    let scope = roots::scope_push(owned.as_ptr(), owned.len());
     let result = ctx_run_slots(context, callable, forwarded, &pairs);
-    heap::release_roots(roots);
+    roots::scope_pop(scope);
     result
 }
 
-/// Shared body of `Context.run`: validates the context, enters it, forwards
-/// the arguments to `callable` and restores the previous context afterwards.
-fn ctx_run_slots(context: i64, callable: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
-    if context_data(context).is_none() {
+/// Validates `context` and runs `callable` with it active and `args`
+/// forwarded. Native callers (asyncio task/handle dispatch) use this directly
+/// with the same semantics as `Context.run`.
+fn is_context_instance(context: i64) -> bool {
+    value::as_instance(context).is_some_and(|state| state.class == context_class())
+}
+
+pub(crate) fn run_in_context(context: i64, callable: i64, args: &[i64]) -> i64 {
+    if !is_context_instance(context) {
         return context_error();
     }
-    {
-        let _guard = context_lock();
-        if value::instance_attr(context, CTX_ENTERED) == Some(TRUE) {
-            return exc::raise_with_message(
-                RUNTIME_ERROR,
-                "cannot enter context: Context is already entered",
-            );
-        }
-        value::instance_setattr_str(context, CTX_ENTERED, TRUE);
+    run_entered_context(context, callable, args, &[])
+}
+
+/// Event-loop Handle dispatch: exact native `Context` uses the fast
+/// enter/leave path; duck-typed context objects retain `context.run(...)`
+/// semantics.
+pub(crate) fn run_with_context(context: i64, callable: i64, args: &[i64]) -> i64 {
+    if !is_context_instance(context) {
+        return dynamic_context_run(context, callable, args);
     }
-    let roots = heap::root_values(&[context, callable]);
+    run_entered_context(context, callable, args, &[])
+}
+
+/// Whether `value` is an exact native `Context` instance (fast-path guard for
+/// callers that can invoke a Rust closure directly inside the entered context).
+pub(crate) fn is_context(value: i64) -> bool {
+    is_context_instance(value)
+}
+
+/// Runs a native closure inside `context`, with the same enter/leave and GC
+/// rooting contract as [`Context.run`], without materialising a Python call.
+pub(crate) fn run_in_context_direct<F: FnOnce() -> i64>(context: i64, call: F) -> i64 {
+    if !is_context_instance(context) {
+        return context_error();
+    }
+    let fixed = [context];
+    let fixed_scope = roots::scope_push(fixed.as_ptr(), fixed.len());
+    if let Err(raised) = enter_context(context) {
+        roots::scope_pop(fixed_scope);
+        return raised;
+    }
+    let previous = enter_current(context);
+    let result = call();
+    leave_current(previous);
+    leave_context(context);
+    roots::scope_pop(fixed_scope);
+    result
+}
+
+/// Marks `context` entered, raising CPython's re-entry `RuntimeError` when it
+/// is already running. The lock is released before any allocation.
+fn enter_context(context: i64) -> Result<(), i64> {
+    let mut entered = entered_context_lock();
+    if entered.contains(&context) {
+        drop(entered);
+        return Err(exc::raise_with_message(
+            RUNTIME_ERROR,
+            "cannot enter context: Context is already entered",
+        ));
+    }
+    entered.push(context);
+    Ok(())
+}
+
+/// Clears the entered mark for `context` without holding the lock across
+/// user code or allocating.
+fn leave_context(context: i64) {
+    let mut entered = entered_context_lock();
+    if let Some(index) = entered.iter().rposition(|&item| item == context) {
+        entered.swap_remove(index);
+    }
+}
+
+/// Shared enter/call/restore body for an already validated `Context`.
+fn run_entered_context(
+    context: i64,
+    callable: i64,
+    args: &[i64],
+    keywords: &[(String, i64)],
+) -> i64 {
+    // The fixed pair and the forwarded arguments live in pointer ranges the
+    // collector registers directly; no scoped-root vector entry is needed.
+    let fixed = [context, callable];
+    let fixed_scope = roots::scope_push(fixed.as_ptr(), fixed.len());
+    let args_scope = if args.is_empty() {
+        None
+    } else {
+        Some(roots::scope_push(args.as_ptr(), args.len()))
+    };
+    if let Err(raised) = enter_context(context) {
+        if let Some(scope) = args_scope {
+            roots::scope_pop(scope);
+        }
+        roots::scope_pop(fixed_scope);
+        return raised;
+    }
     let previous = enter_current(context);
     let result = if keywords.is_empty() {
         crate::builtins::call(callable, args.len(), args.as_ptr())
@@ -1180,18 +1428,41 @@ fn ctx_run_slots(context: i64, callable: i64, args: &[i64], keywords: &[(String,
         heap::release_roots(pair_roots);
         result
     };
-    leave_current(previous);
-    {
-        let _guard = context_lock();
-        value::instance_setattr_str(context, CTX_ENTERED, FALSE);
+    if let Some(scope) = args_scope {
+        roots::scope_pop(scope);
     }
-    heap::release_roots(roots);
+    leave_current(previous);
+    leave_context(context);
+    roots::scope_pop(fixed_scope);
     result
 }
 
+/// Shared body of `Context.run`: validates the context, enters it, forwards
+/// the arguments to `callable` and restores the previous context afterwards.
+fn ctx_run_slots(context: i64, callable: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    if keywords.is_empty() {
+        return run_in_context(context, callable, args);
+    }
+    if !is_instance_of(context, "Context") {
+        return context_error();
+    }
+    run_entered_context(context, callable, args, keywords)
+}
+
+/// Snapshots a context's bindings; a context without a materialised `_data`
+/// dict is empty and stays untouched.
 fn snapshot_pairs(context: i64) -> Option<Vec<(i64, i64)>> {
-    let data = context_data(context)?;
-    Some(value::as_dict(data)?.to_vec())
+    if !is_instance_of(context, "Context") {
+        return None;
+    }
+    match value::instance_attr(context, CTX_DATA) {
+        Some(data) => Some(
+            value::as_dict(data)
+                .map(|pairs| pairs.to_vec())
+                .unwrap_or_default(),
+        ),
+        None => Some(Vec::new()),
+    }
 }
 
 /// Binds `context.run(target)` for `threading.Thread(context=...)`.
@@ -1233,6 +1504,12 @@ pub(crate) fn bind_thread_context(context: i64, target: i64) -> i64 {
 
 /// `copy_context()`: a new context holding the current bindings.
 fn copy_context() -> i64 {
+    copy_context_internal()
+}
+
+/// Native-reachable form of `copy_context()`: copies the calling thread's
+/// current bindings into a fresh `Context`.
+pub(crate) fn copy_context_internal() -> i64 {
     let context = current_context();
     let pairs = {
         let _guard = context_lock();
@@ -1245,11 +1522,13 @@ fn copy_context() -> i64 {
 }
 
 fn context_from_pairs(pairs: Vec<(i64, i64)>) -> i64 {
+    if pairs.is_empty() {
+        return value::instance_new(context_class());
+    }
     let data = value::dict_new(pairs);
     let roots = heap::root_values(&[data]);
     let context = value::instance_new(context_class());
     value::instance_setattr(context, CTX_DATA.to_string(), data);
-    value::instance_setattr(context, CTX_ENTERED.to_string(), FALSE);
     heap::release_roots(roots);
     context
 }

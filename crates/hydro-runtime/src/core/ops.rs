@@ -592,6 +592,14 @@ pub(crate) fn binop(op: u32, a: i64, b: i64) -> i64 {
             _ => {}
         }
     }
+    // Plain `str + str` concatenation dominates f-strings and string building;
+    // handle it here before the op dispatch so it needs neither the `add`
+    // call nor a second integer check.
+    if op == OP_ADD {
+        if let (Some(left), Some(right)) = (value::plain_str_view(a), value::plain_str_view(b)) {
+            return concat_plain_strs(left, right);
+        }
+    }
     // Plain float arithmetic and comparisons dominate numeric loops (including
     // complex Mandelbrot iteration). Handle non-instance `KIND_FLOAT` pairs
     // here, after the int path; scalar float subclass instances are
@@ -1456,6 +1464,22 @@ pub(crate) fn byte_like_payload(v: i64) -> Option<Vec<u8>> {
     crate::modules::array_mod::buffer_snapshot(v)
 }
 
+#[inline]
+fn concat_plain_strs(left: value::PlainStrView, right: value::PlainStrView) -> i64 {
+    match left.bytes.len().checked_add(right.bytes.len()) {
+        Some(n) if n <= isize::MAX as usize => {
+            let ascii = left.ascii && right.ascii;
+            let char_len = if ascii {
+                n
+            } else {
+                left.char_len.saturating_add(right.char_len)
+            };
+            value::str_alloc_concat_bytes(left.bytes, right.bytes, ascii, char_len)
+        }
+        _ => overflow(),
+    }
+}
+
 pub(crate) fn add(a: i64, b: i64) -> i64 {
     if value::is_int(a) && value::is_int(b) {
         let x = a >> 3;
@@ -1463,6 +1487,12 @@ pub(crate) fn add(a: i64, b: i64) -> i64 {
         if let Some(sum) = x.checked_add(y) {
             return int_result(sum);
         }
+    }
+    // Plain `str + str` dominates string concatenation. Only KIND_STR values
+    // take this path; `str` subclasses wrap instances and keep the dunder
+    // protocol below.
+    if let (Some(left), Some(right)) = (value::plain_str_view(a), value::plain_str_view(b)) {
+        return concat_plain_strs(left, right);
     }
     // Only heap instances can define `__add__`/`__radd__`; skip the method
     // lookup for the scalar/container fast paths entirely.
@@ -3010,10 +3040,11 @@ fn sequence_order(a: &[i64], b: &[i64]) -> Option<Ordering> {
     let _guard = OrderDepthGuard;
     let common = a.len().min(b.len());
     for index in 0..common {
-        if container::equals(a[index], b[index]) {
-            if exc::pending() {
-                return None;
-            }
+        let equal = container::equals(a[index], b[index]);
+        if exc::pending() {
+            return None;
+        }
+        if equal {
             continue;
         }
         let result = binop(OP_LT, a[index], b[index]);

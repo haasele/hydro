@@ -2785,6 +2785,7 @@ fn signature_of_callable(obj: i64, follow_wrapped: bool) -> i64 {
             return signature;
         }
     }
+    let was_bound = is_method(obj);
     let obj = if follow_wrapped {
         unwrap_impl(obj)
     } else {
@@ -2805,7 +2806,7 @@ fn signature_of_callable(obj: i64, follow_wrapped: bool) -> i64 {
         }
     }
     if value::as_function(obj).is_some() {
-        if let Some(signature) = signature_of_function(obj, is_method(obj)) {
+        if let Some(signature) = signature_of_function(obj, is_method(obj) || was_bound) {
             return signature;
         }
         if exc::pending() {

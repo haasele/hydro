@@ -1,6 +1,29 @@
 --- a/asyncio/events.py
 +++ b/asyncio/events.py
-@@ -78,7 +78,8 @@
+@@ -30,7 +30,22 @@
+ 
+ from . import format_helpers
+ 
++try:
++    import _contextvars as _cv
++    _run_context0 = _cv._hydro_run_context0
++    _run_context1 = _cv._hydro_run_context1
++    _run_context_args = _cv._hydro_run_context_args
++except AttributeError:
++    def _run_context0(context, callback):
++        return context.run(callback)
+ 
++    def _run_context1(context, callback, arg):
++        return context.run(callback, arg)
++
++    def _run_context_args(context, callback, args):
++        return context.run(callback, *args)
++
++
+ class Handle:
+     """Object returned by callback registration methods."""
+ 
+@@ -78,7 +93,8 @@
      def cancel(self):
          if not self._cancelled:
              self._cancelled = True
@@ -10,7 +33,21 @@
                  # Keep a representation in debug mode to keep callback and
                  # parameters. For example, to log the warning
                  # "Executing <Handle...> took 2.5 second"
-@@ -95,18 +96,25 @@
+@@ -91,24 +107,41 @@
+ 
+     def _run(self):
+         try:
+-            self._context.run(self._callback, *self._args)
++            context = self._context
++            callback = self._callback
++            args = self._args
++            argc = len(args)
++            if argc == 0:
++                _run_context0(context, callback)
++            elif argc == 1:
++                _run_context1(context, callback, args[0])
++            else:
++                _run_context_args(context, callback, args)
          except (SystemExit, KeyboardInterrupt):
              raise
          except BaseException as exc:
@@ -27,8 +64,9 @@
 -                context['source_traceback'] = self._source_traceback
 -            self._loop.call_exception_handler(context)
 +            self._run_exception(exc)
-+        self = None  # Needed to break cycles when an exception occurs.
-+
++        context = callback = args = None
+         self = None  # Needed to break cycles when an exception occurs.
+ 
 +    def _run_exception(self, exc):
 +        # Report an exception raised by the callback without running it again.
 +        # Split out so BaseEventLoop._run_once can invoke stock handles
@@ -45,6 +83,8 @@
 +        if self._source_traceback:
 +            context['source_traceback'] = self._source_traceback
 +        self._loop.call_exception_handler(context)
-         self = None  # Needed to break cycles when an exception occurs.
- 
++        self = None  # Needed to break cycles when an exception occurs.
++
  # _ThreadSafeHandle is used for callbacks scheduled with call_soon_threadsafe
+ # and is thread safe unlike Handle which is not thread safe.
+ class _ThreadSafeHandle(Handle):

@@ -999,12 +999,29 @@ fn dir(args: &[i64]) -> i64 {
     let mut names: Vec<String> = Vec::new();
     if let Some(state) = value::as_instance(object) {
         names.push("__class__".to_string());
-        names.push("__dict__".to_string());
-        {
-            let attrs = state.lock_attrs();
-            names.extend(attrs.iter().map(|(name, _)| name.clone()));
+        if value::class_has_instance_dict(state.class) {
+            names.push("__dict__".to_string());
         }
+        names.extend(
+            state
+                .attrs
+                .snapshot()
+                .into_iter()
+                .filter(|(name, _)| !name.starts_with('\0'))
+                .map(|(name, _)| name),
+        );
         collect_class_names(state.class, &mut names);
+        for ancestor in value::class_mro(state.class) {
+            if let Some(class_state) = value::as_class(ancestor) {
+                names.extend(
+                    class_state
+                        .slots
+                        .iter()
+                        .filter(|slot| slot.as_str() != "__dict__" && slot.as_str() != "__weakref__")
+                        .cloned(),
+                );
+            }
+        }
     } else if value::as_class(object).is_some() {
         names.push("__name__".to_string());
         names.push("__class__".to_string());

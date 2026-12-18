@@ -43,7 +43,10 @@ use std::ptr;
 use std::sync::atomic::AtomicU8;
 
 use crate::gc::heap::WHITE;
-use crate::value::{drop_payload, payload_layout, write_payload, HydroObj, ObjData};
+use crate::value::{
+    drop_payload, payload_layout, write_payload, HydroObj, ObjData, StrFastFields, KIND_LIST,
+    KIND_STR, KIND_TUPLE,
+};
 
 /// Small payload size classes in bytes; index `i` is class id `i + 1`.
 ///
@@ -93,22 +96,54 @@ fn slab_objects_for(size: usize) -> usize {
     (SLAB_TARGET_BYTES / size.max(1)).clamp(MIN_SLAB_OBJECTS, MAX_SLAB_OBJECTS)
 }
 
-/// The size class serving `layout`, or [`LARGE_CLASS`].
+/// The size class serving `size`/`align`, or [`LARGE_CLASS`].
 ///
 /// Selection is deterministic: the first class whose size covers the payload.
 /// Over-aligned payloads (> 16) use the exact system fallback so their
-/// alignment is never reduced by a slab.
-fn class_for(layout: Layout) -> u8 {
-    if layout.size() > MAX_CLASS_SIZE || layout.align() > CLASS_ALIGN {
+/// alignment is never reduced by a slab. Written as a const range match so
+/// common small payloads resolve to a class without walking the table.
+const fn class_for_layout(size: usize, align: usize) -> u8 {
+    if size > MAX_CLASS_SIZE || align > CLASS_ALIGN {
         return LARGE_CLASS;
     }
-    for (index, &size) in SIZE_CLASSES.iter().enumerate() {
-        if layout.size() <= size {
-            return (index + 1) as u8;
-        }
+    match size {
+        0..=8 => 1,
+        9..=16 => 2,
+        17..=24 => 3,
+        25..=32 => 4,
+        33..=48 => 5,
+        49..=64 => 6,
+        65..=96 => 7,
+        97..=128 => 8,
+        129..=192 => 9,
+        193..=256 => 10,
+        257..=384 => 11,
+        385..=512 => 12,
+        513..=768 => 13,
+        769..=1024 => 14,
+        1025..=1536 => 15,
+        1537..=2048 => 16,
+        2049..=3072 => 17,
+        3073..=4096 => 18,
+        _ => LARGE_CLASS,
     }
-    LARGE_CLASS
 }
+
+/// The size class serving `layout`, or [`LARGE_CLASS`].
+#[inline]
+fn class_for(layout: Layout) -> u8 {
+    class_for_layout(layout.size(), layout.align())
+}
+
+/// Payload layout/class of a `StrData`, resolved at compile time so the
+/// string fast path never walks the class table.
+const STR_DATA_SIZE: usize = std::mem::size_of::<crate::value::StrData>();
+const STR_DATA_ALIGN: usize = std::mem::align_of::<crate::value::StrData>();
+const STR_SIZE_CLASS: u8 = class_for_layout(STR_DATA_SIZE, STR_DATA_ALIGN);
+const _: () = assert!(
+    STR_SIZE_CLASS != LARGE_CLASS,
+    "StrData must fit in a small payload size class"
+);
 
 /// Exact layout used by the large fallback (size 0 becomes 1).
 fn large_layout(layout: Layout) -> Layout {
@@ -164,15 +199,13 @@ impl ClassPool {
     /// Hands out one uninitialised cell.
     #[inline(always)]
     fn take(&mut self) -> *mut u8 {
-        let block = match self.free.pop() {
-            Some(block) => {
-                self.reused += 1;
-                block
-            }
-            None => match self.fresh.pop() {
-                Some(block) => block,
-                None => self.grow(),
-            },
+        let block = if let Some(block) = self.free.pop() {
+            self.reused += 1;
+            block
+        } else if let Some(block) = self.fresh.pop() {
+            block
+        } else {
+            self.grow()
         };
         self.live += 1;
         block
@@ -646,6 +679,113 @@ impl ObjectPool {
         header
     }
 
+    /// Allocates a `KIND_STR` object whose payload is an inline string.
+    ///
+    /// The payload block is taken from the compile-time string size class and
+    /// initialised in place, so no stack `StrData` is built or moved and the
+    /// header's fast-view fields are written directly. Accounting, registry
+    /// ordering and header initialisation match [`ObjectPool::allocate`].
+    ///
+    /// # Safety
+    ///
+    /// `bytes.len()` must be at most the inline string capacity and the caller
+    /// must keep the bytes valid until this returns.
+    #[inline(always)]
+    pub(crate) unsafe fn allocate_str_inline(
+        &mut self,
+        bytes: &[u8],
+        ascii: bool,
+        char_len: usize,
+    ) -> *mut HydroObj {
+        let payload = self.take_str_block();
+        let fields = unsafe { crate::value::str_init_inline(payload, bytes, ascii, char_len) };
+        self.finish_str_header(payload, fields)
+    }
+
+    /// Allocates a `KIND_STR` inline payload from two byte slices.
+    ///
+    /// # Safety
+    ///
+    /// As [`ObjectPool::allocate_str_inline`], with `first.len() +
+    /// second.len()` at most the inline capacity.
+    #[inline(always)]
+    pub(crate) unsafe fn allocate_str_inline_parts(
+        &mut self,
+        first: &[u8],
+        second: &[u8],
+        ascii: bool,
+        char_len: usize,
+    ) -> *mut HydroObj {
+        let payload = self.take_str_block();
+        let fields =
+            unsafe { crate::value::str_init_inline_parts(payload, first, second, ascii, char_len) };
+        self.finish_str_header(payload, fields)
+    }
+
+    /// Allocates a `KIND_STR` object whose payload owns `text`.
+    #[inline(always)]
+    pub(crate) fn allocate_str_heap(
+        &mut self,
+        text: String,
+        ascii: bool,
+        char_len: usize,
+    ) -> *mut HydroObj {
+        let payload = self.take_str_block();
+        let fields = unsafe { crate::value::str_init_heap(payload, text, ascii, char_len) };
+        self.finish_str_header(payload, fields)
+    }
+
+    /// Takes one payload cell of the fixed string class and accounts it like
+    /// [`ObjectPool::take_block`].
+    #[inline(always)]
+    fn take_str_block(&mut self) -> *mut u8 {
+        let pool = &mut self.classes[usize::from(STR_SIZE_CLASS - 1)];
+        let bytes = pool.size;
+        let block = pool.take();
+        self.live_bytes += bytes;
+        if self.live_bytes > self.peak_live_bytes {
+            self.peak_live_bytes = self.live_bytes;
+        }
+        block
+    }
+
+    /// Installs a fresh white `KIND_STR` header with the payload fast-view
+    /// fields already computed by the in-place initialiser.
+    #[inline(always)]
+    fn finish_str_header(&mut self, payload: *mut u8, fields: StrFastFields) -> *mut HydroObj {
+        let header = self.headers.take() as *mut HydroObj;
+        debug_assert_eq!(
+            header as usize % MIN_ALIGN,
+            0,
+            "header cell is not aligned for HydroObj"
+        );
+        debug_assert_eq!(
+            payload as usize % STR_DATA_ALIGN,
+            0,
+            "payload block does not satisfy the StrData alignment"
+        );
+        // SAFETY: `header` is an uninitialised header cell owned by this
+        // pool; all fields are written explicitly.
+        unsafe {
+            ptr::write(
+                header,
+                HydroObj {
+                    kind: crate::value::KIND_STR,
+                    marked: AtomicU8::new(WHITE),
+                    class: STR_SIZE_CLASS,
+                    fast_flags: fields.flags,
+                    _pad: 0,
+                    data: payload,
+                    fast_ptr: fields.ptr,
+                    fast_len: fields.len,
+                    fast_aux: fields.aux,
+                },
+            );
+        }
+        self.live += 1;
+        header
+    }
+
     #[inline(always)]
     fn allocate_with(
         &mut self,
@@ -686,7 +826,12 @@ impl ObjectPool {
                     fast_aux: 0,
                 },
             );
-            (*header).refresh_fast_fields();
+            // Only strings, lists and tuples advertise a codegen fast view;
+            // every other kind already has its fields zeroed by the literal
+            // above.
+            if matches!(kind, KIND_STR | KIND_LIST | KIND_TUPLE) {
+                (*header).refresh_fast_fields();
+            }
         }
         self.live += 1;
         header
@@ -818,6 +963,7 @@ impl ObjectPool {
     }
 
     /// Takes a payload block and accounts its live bytes.
+    #[inline]
     fn take_block(&mut self, layout: Layout) -> (*mut u8, u8) {
         let class = class_for(layout);
         let (block, bytes) = if class == LARGE_CLASS {

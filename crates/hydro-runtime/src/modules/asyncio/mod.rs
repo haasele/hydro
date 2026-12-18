@@ -65,6 +65,7 @@ use crate::exc::{
     TYPE_ERROR, VALUE_ERROR,
 };
 use crate::fiber::{self, FiberKind, WaitRequest};
+use crate::heap;
 use crate::iter;
 use crate::value::{self, FALSE, NONE, TRUE};
 use hydro_ir::MethodKind;
@@ -92,9 +93,13 @@ struct LoopFastCache {
     loop_class: i64,
     call_soon_ok: bool,
     get_debug_ok: bool,
+    create_task_ok: bool,
+    check_closed_ok: bool,
     base_class: i64,
     stock_call_soon: i64,
     stock_get_debug: i64,
+    stock_create_task: i64,
+    stock_check_closed: i64,
     handle_class: i64,
     empty_tuple: i64,
 }
@@ -105,9 +110,13 @@ const LOOP_FAST_EMPTY: LoopFastCache = LoopFastCache {
     loop_class: NONE,
     call_soon_ok: false,
     get_debug_ok: false,
+    create_task_ok: false,
+    check_closed_ok: false,
     base_class: NONE,
     stock_call_soon: NONE,
     stock_get_debug: NONE,
+    stock_create_task: NONE,
+    stock_check_closed: NONE,
     handle_class: NONE,
     empty_tuple: NONE,
 };
@@ -115,6 +124,186 @@ const LOOP_FAST_EMPTY: LoopFastCache = LoopFastCache {
 thread_local! {
     static LOOP_FAST: Cell<LoopFastCache> = const { Cell::new(LOOP_FAST_EMPTY) };
     static CONTEXT_KEYWORD_CACHE: Cell<(u64, i64)> = const { Cell::new((u64::MAX, NONE)) };
+    static LOOP_STATE_CACHE: Cell<LoopStateCacheEntry> =
+        const { Cell::new(LOOP_STATE_CACHE_EMPTY) };
+}
+
+/// Cached fast-path facts about a stock loop instance's `_closed`/`_debug`/
+/// `_ready` attributes. Cleared whenever the heap generation, class epoch,
+/// loop identity or per-instance attribute version changes, and never cached
+/// for a loop with a live `__dict__` (whose direct mutations do not bump the
+/// attribute version).
+#[derive(Clone, Copy)]
+struct LoopStateValues {
+    closed_false: bool,
+    debug_present: bool,
+    debug_false: bool,
+    debug_value: i64,
+    ready: i64,
+    ready_kind: u8,
+}
+
+#[derive(Clone, Copy)]
+struct LoopStateCacheEntry {
+    valid: bool,
+    generation: u64,
+    class_epoch: u64,
+    attr_version: u64,
+    loop_obj: i64,
+    loop_class: i64,
+    values: LoopStateValues,
+}
+
+const LOOP_STATE_CACHE_EMPTY: LoopStateCacheEntry = LoopStateCacheEntry {
+    valid: false,
+    generation: u64::MAX,
+    class_epoch: u64::MAX,
+    attr_version: u64::MAX,
+    loop_obj: NONE,
+    loop_class: NONE,
+    values: LoopStateValues {
+        closed_false: false,
+        debug_present: false,
+        debug_false: false,
+        debug_value: NONE,
+        ready: NONE,
+        ready_kind: 0,
+    },
+};
+
+/// Reads the loop state under the attribute-table lock. Used on cache misses
+/// and for loops with a live `__dict__`.
+fn loop_state_read_locked(loop_obj: i64) -> LoopStateValues {
+    let mut out = [None, None, None];
+    value::instance_get_attrs(loop_obj, &["_closed", "_debug", "_ready"], &mut out);
+    let debug_value = out[1].unwrap_or(NONE);
+    let ready = match out[2] {
+        Some(ready) if ready != NONE => ready,
+        _ => NONE,
+    };
+    // `BaseEventLoop._ready` is a `collections.deque`; accept a plain list or
+    // an exact deque whose `append` is the stock method so the direct append
+    // below keeps Python semantics for custom containers.
+    let ready_kind = if ready == NONE {
+        0
+    } else if value::as_list(ready).is_some() && value::as_instance(ready).is_none() {
+        1
+    } else if crate::modules::collections::deque_instance(ready)
+        && crate::modules::collections::deque_plain_method(ready, "append")
+    {
+        2
+    } else {
+        0
+    };
+    LoopStateValues {
+        closed_false: out[0] == Some(FALSE),
+        debug_present: out[1].is_some(),
+        debug_false: out[1] == Some(FALSE),
+        debug_value,
+        ready,
+        ready_kind,
+    }
+}
+
+/// Returns the cached loop state for `loop_obj` when the heap generation,
+/// class epoch, loop class and attribute version still match; otherwise
+/// re-reads the attributes under the table lock and refreshes the cache.
+fn loop_state_values(
+    loop_obj: i64,
+    class: i64,
+    attrs: &value::Attributes,
+) -> LoopStateValues {
+    let generation = crate::heap::generation();
+    let epoch = value::class_epoch();
+    let version = attrs.generation();
+    let cached = LOOP_STATE_CACHE.with(Cell::get);
+    if cached.valid
+        && cached.generation == generation
+        && cached.class_epoch == epoch
+        && cached.loop_obj == loop_obj
+        && cached.loop_class == class
+        && cached.attr_version == version
+    {
+        return cached.values;
+    }
+    let values = loop_state_read_locked(loop_obj);
+    // A loop with a live `__dict__` can change its visible attributes without
+    // bumping the attribute-table version, so only cache the ordinary case.
+    // Creating the live dictionary bumps the version and invalidates any
+    // earlier entry.
+    if attrs.live_dict().is_none()
+        && value::class_epoch() == epoch
+        && crate::heap::generation() == generation
+        && attrs.generation() == version
+    {
+        LOOP_STATE_CACHE.with(|cell| {
+            cell.set(LoopStateCacheEntry {
+                valid: true,
+                generation,
+                class_epoch: epoch,
+                attr_version: version,
+                loop_obj,
+                loop_class: class,
+                values,
+            })
+        });
+    }
+    values
+}
+
+/// Resolves the stock loop state needed by the fast schedulers. Returns `None`
+/// for custom loops/subclasses, debug loops, closed loops or non-container
+/// `_ready` values so the Python `call_soon` path runs instead.
+fn loop_prepare_fast_schedule(
+    loop_obj: i64,
+    cache: &mut LoopFastCache,
+) -> Option<LoopStateValues> {
+    let state = value::as_instance(loop_obj)?;
+    let class = state.class;
+    let (call_soon_ok, get_debug_ok, create_task_ok, check_closed_ok) =
+        loop_class_capabilities(cache, class);
+    let _ = (create_task_ok, check_closed_ok);
+    if !(call_soon_ok && get_debug_ok) {
+        return None;
+    }
+    let values = loop_state_values(loop_obj, class, &state.attrs);
+    if !(values.closed_false && values.debug_false && values.ready_kind != 0) {
+        return None;
+    }
+    Some(values)
+}
+
+/// Generation-keyed `asyncio.events.Handle` class for the direct fast path.
+fn loop_handle_class(cache: &mut LoopFastCache) -> i64 {
+    if cache.handle_class == NONE {
+        if let Some(class) = globals::lookup("asyncio.events", "Handle") {
+            if class != NONE && value::as_class(class).is_some() {
+                cache.handle_class = class;
+                crate::heap::add_thread_root(class);
+            }
+        }
+    }
+    cache.handle_class
+}
+
+/// Shared cached empty `_args` tuple for zero-argument fast handles.
+fn loop_empty_args_tuple(cache: &mut LoopFastCache) -> i64 {
+    if cache.empty_tuple != NONE {
+        return cache.empty_tuple;
+    }
+    const EMPTY_ARGS_KEY: &str = "asyncio._asyncio.empty_args_tuple";
+    let existing = match globals::registry_get(EMPTY_ARGS_KEY) {
+        Some(existing) if existing != NONE => existing,
+        _ => {
+            let created = value::tuple_new(Vec::new());
+            crate::heap::add_thread_root(created);
+            globals::registry_set(EMPTY_ARGS_KEY, created);
+            created
+        }
+    };
+    cache.empty_tuple = existing;
+    loop_fast_store(*cache);
+    existing
 }
 
 fn loop_fast_load() -> LoopFastCache {
@@ -167,16 +356,51 @@ fn resolve_loop_fast_stock(cache: &mut LoopFastCache) -> bool {
             }
         }
     }
-    cache.stock_call_soon != NONE && cache.stock_get_debug != NONE
+    if cache.stock_create_task == NONE {
+        if let Some(function) = value::class_own_function(cache.base_class, "create_task") {
+            if value::as_function(function).is_some() {
+                cache.stock_create_task = function;
+                crate::heap::add_thread_root(function);
+            }
+        }
+    }
+    if cache.stock_check_closed == NONE {
+        if let Some(function) = value::class_own_function(cache.base_class, "_check_closed") {
+            if value::as_function(function).is_some() {
+                cache.stock_check_closed = function;
+                crate::heap::add_thread_root(function);
+            }
+        }
+    }
+    cache.stock_call_soon != NONE
+        && cache.stock_get_debug != NONE
+        && cache.stock_create_task != NONE
+        && cache.stock_check_closed != NONE
 }
 
-fn loop_class_capabilities(cache: &mut LoopFastCache, class: i64) -> (bool, bool) {
+/// Looks up a bound class method as a function value, including an ordinary
+/// function stored through `Cls.name = fn` (`ClassEntry::Attr`).
+fn class_callable(class: i64, name: &str) -> Option<i64> {
+    match value::class_lookup(class, name)? {
+        value::ClassEntry::Method(kind, function) if kind != MethodKind::Property => Some(function),
+        value::ClassEntry::Method(_, function) => Some(function),
+        value::ClassEntry::Attr(item) if value::as_function(item).is_some() => Some(item),
+        value::ClassEntry::Attr(_) => None,
+    }
+}
+
+fn loop_class_capabilities(cache: &mut LoopFastCache, class: i64) -> (bool, bool, bool, bool) {
     let epoch = value::class_epoch();
     if cache.loop_class == class && cache.class_epoch == epoch {
-        return (cache.call_soon_ok, cache.get_debug_ok);
+        return (
+            cache.call_soon_ok,
+            cache.get_debug_ok,
+            cache.create_task_ok,
+            cache.check_closed_ok,
+        );
     }
     if !resolve_loop_fast_stock(cache) {
-        return (false, false);
+        return (false, false, false, false);
     }
     let subclass = value::is_subclass_of(class, cache.base_class);
     let call_soon_ok = subclass
@@ -191,11 +415,33 @@ fn loop_class_capabilities(cache: &mut LoopFastCache, class: i64) -> (bool, bool
             Some(value::ClassEntry::Method(MethodKind::Normal, function))
                 if function == cache.stock_get_debug
         );
+    let create_task_ok =
+        subclass && class_callable(class, "create_task") == Some(cache.stock_create_task);
+    let check_closed_ok =
+        subclass && class_callable(class, "_check_closed") == Some(cache.stock_check_closed);
     cache.loop_class = class;
     cache.class_epoch = value::class_epoch();
     cache.call_soon_ok = call_soon_ok;
     cache.get_debug_ok = get_debug_ok;
-    (call_soon_ok, get_debug_ok)
+    cache.create_task_ok = create_task_ok;
+    cache.check_closed_ok = check_closed_ok;
+    (call_soon_ok, get_debug_ok, create_task_ok, check_closed_ok)
+}
+
+/// Whether `loop_obj` is a stock, open, non-debug loop whose
+/// `create_task`/`_check_closed` are the shipped implementations. The native
+/// create-task helper still checks `_task_factory` and the current Task class
+/// itself before bypassing the Python path.
+pub(crate) fn loop_create_task_fast_ready(loop_obj: i64) -> bool {
+    let mut cache = loop_fast_load();
+    let Some(state) = loop_prepare_fast_schedule(loop_obj, &mut cache) else {
+        loop_fast_store(cache);
+        return false;
+    };
+    let class = value::as_instance(loop_obj).map(|s| s.class).unwrap_or(NONE);
+    let (_, _, create_task_ok, check_closed_ok) = loop_class_capabilities(&mut cache, class);
+    loop_fast_store(cache);
+    create_task_ok && check_closed_ok && state.closed_false && state.debug_false
 }
 
 /// Cached Hydro string value for the `context` keyword name used by the
@@ -230,89 +476,50 @@ fn fast_schedule_handle(
     context: i64,
 ) -> Option<i64> {
     let mut cache = loop_fast_load();
-    let state = value::as_instance(loop_obj)?;
-    let class = state.class;
-    let (call_soon_ok, get_debug_ok) = loop_class_capabilities(&mut cache, class);
-    if !(call_soon_ok && get_debug_ok) {
-        loop_fast_store(cache);
-        return None;
-    }
-    let mut out = [None, None, None];
-    value::instance_get_attrs(loop_obj, &["_closed", "_debug", "_ready"], &mut out);
-    if out[0] != Some(FALSE) || out[1] != Some(FALSE) {
-        loop_fast_store(cache);
-        return None;
-    }
-    let Some(ready) = out[2].filter(|&item| item != NONE) else {
+    let Some(state) = loop_prepare_fast_schedule(loop_obj, &mut cache) else {
         loop_fast_store(cache);
         return None;
     };
-    // `BaseEventLoop._ready` is a `collections.deque`; accept a plain list or
-    // an exact deque whose `append` is the stock method so the direct append
-    // below keeps Python semantics for custom containers.
-    let ready_is_list = value::as_list(ready).is_some() && value::as_instance(ready).is_none();
-    let ready_is_deque = !ready_is_list
-        && crate::modules::collections::deque_instance(ready)
-        && crate::modules::collections::deque_plain_method(ready, "append");
-    if !ready_is_list && !ready_is_deque {
+    let ready = state.ready;
+    let ready_is_list = state.ready_kind == 1;
+    let handle_class = loop_handle_class(&mut cache);
+    if handle_class == NONE {
         loop_fast_store(cache);
         return None;
     }
-    if cache.handle_class == NONE {
-        if let Some(class) = globals::lookup("asyncio.events", "Handle") {
-            if class != NONE && value::as_class(class).is_some() {
-                cache.handle_class = class;
-                crate::heap::add_thread_root(class);
-            }
-        }
-    }
-    if cache.handle_class == NONE {
-        loop_fast_store(cache);
-        return None;
-    }
+    let empty_tuple = cache.empty_tuple;
     loop_fast_store(cache);
 
-    let mark = crate::heap::root_values(&[loop_obj, callback, context, ready]);
-    if !args.is_empty() {
-        crate::heap::root_values(args);
-    }
+    let mut slots = [NONE; 7];
+    slots[0] = loop_obj;
+    slots[1] = callback;
+    slots[2] = context;
+    slots[3] = ready;
+    let _root = future::StackRootGuard::push(&slots);
+    let _args_root = (!args.is_empty()).then(|| future::StackRootGuard::push(args));
     let context_value = if context == NONE {
-        let copied = crate::modules::contextvars::call("copy_context", &[]);
+        let copied = crate::modules::contextvars::copy_context_internal();
         if exc::pending() {
-            crate::heap::release_roots(mark);
             return Some(NONE);
         }
-        crate::heap::push_scoped_root(copied);
+        _root.put(4, copied);
         copied
     } else {
+        _root.put(4, context);
         context
     };
-    let handle = value::instance_new(cache.handle_class);
-    crate::heap::push_scoped_root(handle);
+    let handle = value::instance_new(handle_class);
+    _root.put(5, handle);
     let args_value = if args.is_empty() {
-        let cached = cache.empty_tuple;
-        if cached != NONE {
-            cached
+        if empty_tuple != NONE {
+            empty_tuple
         } else {
-            const EMPTY_ARGS_KEY: &str = "asyncio._asyncio.empty_args_tuple";
-            let existing = match globals::registry_get(EMPTY_ARGS_KEY) {
-                Some(existing) if existing != NONE => existing,
-                _ => {
-                    let created = value::tuple_new(Vec::new());
-                    crate::heap::add_thread_root(created);
-                    globals::registry_set(EMPTY_ARGS_KEY, created);
-                    created
-                }
-            };
-            cache.empty_tuple = existing;
-            loop_fast_store(cache);
-            existing
+            loop_empty_args_tuple(&mut cache)
         }
     } else {
-        let created = value::tuple_new(args.to_vec());
-        crate::heap::push_scoped_root(created);
-        created
+        value::tuple_new(args.to_vec())
     };
+    _root.put(6, args_value);
     value::instance_set_attrs_str(
         handle,
         &[
@@ -325,16 +532,7 @@ fn fast_schedule_handle(
             ("_repr", NONE),
         ],
     );
-    let result = if ready_is_list {
-        crate::container::list_append(ready, handle)
-    } else if let Some(appended) =
-        crate::modules::collections::deque_try_call(ready, "append", 1, &handle)
-    {
-        appended
-    } else {
-        methods::call(ready, b"append".as_ptr(), 6, 1, &handle)
-    };
-    crate::heap::release_roots(mark);
+    let result = append_ready_item(ready, ready_is_list, handle);
     if exc::pending() {
         let _ = result;
         Some(NONE)
@@ -369,86 +567,56 @@ pub(crate) fn schedule_cached_task_step(
         return None;
     }
     let mut cache = loop_fast_load();
-    let state = value::as_instance(loop_obj)?;
-    let class = state.class;
-    let (call_soon_ok, get_debug_ok) = loop_class_capabilities(&mut cache, class);
-    if !(call_soon_ok && get_debug_ok) {
-        loop_fast_store(cache);
-        return None;
-    }
-    let mut out = [None, None, None];
-    value::instance_get_attrs(loop_obj, &["_closed", "_debug", "_ready"], &mut out);
-    if out[0] != Some(FALSE) || out[1] != Some(FALSE) {
-        loop_fast_store(cache);
-        return None;
-    }
-    let Some(ready) = out[2].filter(|&item| item != NONE) else {
+    let Some(state) = loop_prepare_fast_schedule(loop_obj, &mut cache) else {
         loop_fast_store(cache);
         return None;
     };
-    let ready_is_list = value::as_list(ready).is_some() && value::as_instance(ready).is_none();
-    let ready_is_deque = !ready_is_list
-        && crate::modules::collections::deque_instance(ready)
-        && crate::modules::collections::deque_plain_method(ready, "append");
-    if !ready_is_list && !ready_is_deque {
-        loop_fast_store(cache);
-        return None;
-    }
+    let ready = state.ready;
+    let ready_is_list = state.ready_kind == 1;
     let cached = value::instance_attr(task, task::TASK_STEP_HANDLE).unwrap_or(NONE);
     if cached != NONE {
         loop_fast_store(cache);
-        let mark = crate::heap::root_values(&[loop_obj, task, ready, cached]);
+        let slots = [loop_obj, task, ready, cached];
+        let _root = future::StackRootGuard::push(&slots);
         let _ = append_ready_item(ready, ready_is_list, cached);
-        crate::heap::release_roots(mark);
         if exc::pending() {
             return Some(NONE);
         }
         return Some(cached);
     }
-    if cache.handle_class == NONE {
-        if let Some(class) = globals::lookup("asyncio.events", "Handle") {
-            if class != NONE && value::as_class(class).is_some() {
-                cache.handle_class = class;
-                crate::heap::add_thread_root(class);
-            }
-        }
-    }
-    if cache.handle_class == NONE {
+    let handle_class = loop_handle_class(&mut cache);
+    if handle_class == NONE {
         loop_fast_store(cache);
         return None;
     }
+    let empty_tuple = cache.empty_tuple;
     loop_fast_store(cache);
-    let mark = crate::heap::root_values(&[loop_obj, task, callback, context, ready]);
+    let mut slots = [NONE; 8];
+    slots[0] = loop_obj;
+    slots[1] = task;
+    slots[2] = callback;
+    slots[3] = context;
+    slots[4] = ready;
+    let _root = future::StackRootGuard::push(&slots);
     let context_value = if context == NONE {
-        let copied = crate::modules::contextvars::call("copy_context", &[]);
+        let copied = crate::modules::contextvars::copy_context_internal();
         if exc::pending() {
-            crate::heap::release_roots(mark);
             return Some(NONE);
         }
-        crate::heap::push_scoped_root(copied);
+        _root.put(5, copied);
         copied
     } else {
+        _root.put(5, context);
         context
     };
-    let args_value = if cache.empty_tuple != NONE {
-        cache.empty_tuple
+    let args_value = if empty_tuple != NONE {
+        empty_tuple
     } else {
-        const EMPTY_ARGS_KEY: &str = "asyncio._asyncio.empty_args_tuple";
-        let existing = match globals::registry_get(EMPTY_ARGS_KEY) {
-            Some(existing) if existing != NONE => existing,
-            _ => {
-                let created = value::tuple_new(Vec::new());
-                crate::heap::add_thread_root(created);
-                globals::registry_set(EMPTY_ARGS_KEY, created);
-                created
-            }
-        };
-        cache.empty_tuple = existing;
-        loop_fast_store(cache);
-        existing
+        loop_empty_args_tuple(&mut cache)
     };
-    let handle = value::instance_new(cache.handle_class);
-    crate::heap::push_scoped_root(handle);
+    _root.put(7, args_value);
+    let handle = value::instance_new(handle_class);
+    _root.put(6, handle);
     value::instance_set_attrs_str(
         handle,
         &[
@@ -463,128 +631,97 @@ pub(crate) fn schedule_cached_task_step(
     );
     value::instance_setattr_str(task, task::TASK_STEP_HANDLE, handle);
     let _ = append_ready_item(ready, ready_is_list, handle);
-    crate::heap::release_roots(mark);
     if exc::pending() {
         return Some(NONE);
     }
     Some(handle)
 }
 
-/// Schedules a Task's `__wakeup` callback for a completed Future on stock
-/// non-debug loops, reusing one cached `Handle` per Task. The handle's `_args`
-/// tuple is refreshed for the resolved Future.
+/// Schedules a Task's wakeup turn for a completed Future on stock non-debug
+/// loops. Exact Tasks share one cached `Handle` and zero-argument dispatcher
+/// callback for both step and wakeup turns; the native dispatcher reads the
+/// Task's `_fut_waiter`, so no per-wakeup argument list is allocated.
 pub(crate) fn schedule_cached_wakeup_handle(
     loop_obj: i64,
     task: i64,
     callback: i64,
-    future_value: i64,
     context: i64,
 ) -> Option<i64> {
     if !task::is_exact_task(task) {
         return None;
     }
     let mut cache = loop_fast_load();
-    let state = value::as_instance(loop_obj)?;
-    let class = state.class;
-    let (call_soon_ok, get_debug_ok) = loop_class_capabilities(&mut cache, class);
-    if !(call_soon_ok && get_debug_ok) {
-        loop_fast_store(cache);
-        return None;
-    }
-    let mut out = [None, None, None];
-    value::instance_get_attrs(loop_obj, &["_closed", "_debug", "_ready"], &mut out);
-    if out[0] != Some(FALSE) || out[1] != Some(FALSE) {
-        loop_fast_store(cache);
-        return None;
-    }
-    let Some(ready) = out[2].filter(|&item| item != NONE) else {
+    let Some(state) = loop_prepare_fast_schedule(loop_obj, &mut cache) else {
         loop_fast_store(cache);
         return None;
     };
-    let ready_is_list = value::as_list(ready).is_some() && value::as_instance(ready).is_none();
-    let ready_is_deque = !ready_is_list
-        && crate::modules::collections::deque_instance(ready)
-        && crate::modules::collections::deque_plain_method(ready, "append");
-    if !ready_is_list && !ready_is_deque {
-        loop_fast_store(cache);
-        return None;
-    }
-    let cached = value::instance_attr(task, task::TASK_WAKEUP_HANDLE)
-        .unwrap_or(NONE);
+    let ready = state.ready;
+    let ready_is_list = state.ready_kind == 1;
+    let cached = value::instance_attr(task, task::TASK_STEP_HANDLE).unwrap_or(NONE);
     if cached != NONE {
         loop_fast_store(cache);
-        let mark = crate::heap::root_values(&[loop_obj, task, ready, cached, future_value]);
-        if exc::pending() {
-            crate::heap::release_roots(mark);
-            return Some(NONE);
-        }
-        let args = value::tuple_new(vec![future_value]);
-        if args == NONE || exc::pending() {
-            crate::heap::release_roots(mark);
-            return Some(NONE);
-        }
-        crate::heap::push_scoped_root(args);
-        value::instance_setattr_str(cached, "_args", args);
+        let slots = [loop_obj, task, ready, cached];
+        let _root = future::StackRootGuard::push(&slots);
         let _ = append_ready_item(ready, ready_is_list, cached);
-        crate::heap::release_roots(mark);
         if exc::pending() {
             return Some(NONE);
         }
         return Some(cached);
     }
-    if cache.handle_class == NONE {
-        if let Some(class) = globals::lookup("asyncio.events", "Handle") {
-            if class != NONE && value::as_class(class).is_some() {
-                cache.handle_class = class;
-                crate::heap::add_thread_root(class);
-            }
-        }
-    }
-    if cache.handle_class == NONE {
+    let handle_class = loop_handle_class(&mut cache);
+    if handle_class == NONE {
         loop_fast_store(cache);
         return None;
     }
+    if cache.empty_tuple == NONE && loop_empty_args_tuple(&mut cache) == NONE {
+        loop_fast_store(cache);
+        return None;
+    }
+    let empty_tuple = cache.empty_tuple;
     loop_fast_store(cache);
-    let mark =
-        crate::heap::root_values(&[loop_obj, task, callback, future_value, context, ready]);
+    let mut slots = [NONE; 8];
+    slots[0] = loop_obj;
+    slots[1] = task;
+    slots[2] = callback;
+    slots[3] = context;
+    slots[4] = ready;
+    let _root = future::StackRootGuard::push(&slots);
     let context_value = if context == NONE {
-        let copied = crate::modules::contextvars::call("copy_context", &[]);
+        let copied = crate::modules::contextvars::copy_context_internal();
         if exc::pending() {
-            crate::heap::release_roots(mark);
             return Some(NONE);
         }
-        crate::heap::push_scoped_root(copied);
+        _root.put(5, copied);
         copied
     } else {
+        _root.put(5, context);
         context
     };
-    let args = value::tuple_new(vec![future_value]);
-    if args == NONE || exc::pending() {
-        crate::heap::release_roots(mark);
-        return Some(NONE);
-    }
-    crate::heap::push_scoped_root(args);
-    let handle = value::instance_new(cache.handle_class);
+    let args_value = if empty_tuple != NONE {
+        empty_tuple
+    } else {
+        loop_empty_args_tuple(&mut cache)
+    };
+    _root.put(7, args_value);
+    let handle = value::instance_new(handle_class);
     if handle == NONE || exc::pending() {
-        crate::heap::release_roots(mark);
         return Some(NONE);
     }
-    crate::heap::push_scoped_root(handle);
+    _root.put(6, handle);
     value::instance_set_attrs_str(
         handle,
         &[
             ("_context", context_value),
             ("_loop", loop_obj),
             ("_callback", callback),
-            ("_args", args),
+            ("_args", args_value),
             ("_cancelled", FALSE),
             ("_source_traceback", NONE),
             ("_repr", NONE),
         ],
     );
-    value::instance_setattr_str(task, task::TASK_WAKEUP_HANDLE, handle);
+    value::instance_setattr_str(task, task::TASK_STEP_HANDLE, handle);
     let _ = append_ready_item(ready, ready_is_list, handle);
-    crate::heap::release_roots(mark);
     if exc::pending() {
         return Some(NONE);
     }
@@ -659,16 +796,15 @@ pub(crate) fn schedule_soon_empty(loop_obj: i64, callback: i64, context: i64) ->
 /// loop's resolved `get_debug` is `BaseEventLoop.get_debug`.
 pub(crate) fn loop_get_debug(loop_obj: i64) -> i64 {
     let mut cache = loop_fast_load();
-    if let Some(state) = value::as_instance(loop_obj) {
-        let class = state.class;
-        let (_, get_debug_ok) = loop_class_capabilities(&mut cache, class);
-        loop_fast_store(cache);
-        if get_debug_ok {
-            let mut out = [None];
-            value::instance_get_attrs(loop_obj, &["_debug"], &mut out);
-            if let Some(debug) = out[0] {
-                return debug;
-            }
+    let state = value::as_instance(loop_obj).and_then(|instance| {
+        let class = instance.class;
+        let (_, get_debug_ok, _, _) = loop_class_capabilities(&mut cache, class);
+        get_debug_ok.then(|| loop_state_values(loop_obj, class, &instance.attrs))
+    });
+    loop_fast_store(cache);
+    if let Some(values) = state {
+        if values.debug_present {
+            return values.debug_value;
         }
     }
     methods::call(loop_obj, b"get_debug".as_ptr(), 9, 0, std::ptr::null())
@@ -1156,6 +1292,7 @@ fn loop_running() -> bool {
 pub(crate) fn reset() {
     LOOP.with(|cell| *cell.borrow_mut() = None);
     LOOP_FAST.with(|cell| cell.set(LOOP_FAST_EMPTY));
+    LOOP_STATE_CACHE.with(|cell| cell.set(LOOP_STATE_CACHE_EMPTY));
     CONTEXT_KEYWORD_CACHE.with(|cell| cell.set((u64::MAX, NONE)));
     task::reset();
 }
@@ -1650,6 +1787,44 @@ const HYDRO_SLEEP_FN_KEY: &str = "asyncio._asyncio.fn._hydro_sleep";
 thread_local! {
     static HYDRO_SLEEP_CLASS_CACHE: Cell<(u64, i64)> = const { Cell::new((u64::MAX, NONE)) };
     static SLEEP_RESULT_CALLBACK_CACHE: Cell<(u64, i64)> = const { Cell::new((u64::MAX, NONE)) };
+    static ZERO_SLEEP_AWAITABLE: Cell<(u64, i64)> = const { Cell::new((u64::MAX, NONE)) };
+}
+
+/// Shared immutable awaitable returned by `asyncio.sleep(0)` with the default
+/// result. The native await path recognizes it by identity and yields without
+/// mutating any per-await state, so a sleep(0) round trip allocates no heap
+/// object. Other delays, explicit results and non-zero invalid values keep the
+/// ordinary stateful `_HydroSleepAwaitable` instance.
+fn zero_sleep_awaitable() -> Option<i64> {
+    let generation = crate::heap::generation();
+    let (cached_generation, cached) = ZERO_SLEEP_AWAITABLE.with(Cell::get);
+    if cached_generation == generation && cached != NONE {
+        return Some(cached);
+    }
+    let class = hydro_sleep_class()?;
+    let obj = value::instance_new(class);
+    if obj == NONE || exc::pending() {
+        return None;
+    }
+    let roots = crate::heap::root_values(&[obj]);
+    value::instance_set_attrs_str(
+        obj,
+        &[("delay", crate::ops::int_result(0)), ("result", NONE)],
+    );
+    if exc::pending() {
+        crate::heap::release_roots(roots);
+        return None;
+    }
+    crate::heap::add_thread_root(obj);
+    ZERO_SLEEP_AWAITABLE.with(|cell| cell.set((generation, obj)));
+    crate::heap::release_roots(roots);
+    Some(obj)
+}
+
+fn is_zero_sleep_awaitable(obj: i64) -> bool {
+    let generation = crate::heap::generation();
+    let (cached_generation, cached) = ZERO_SLEEP_AWAITABLE.with(Cell::get);
+    cached_generation == generation && cached != NONE && cached == obj
 }
 
 fn hydro_sleep_class() -> Option<i64> {
@@ -1719,6 +1894,17 @@ extern "C" fn hydro_sleep_new_entry(argv: *const i64) -> i64 {
 }
 
 fn hydro_sleep_new(delay: i64, result: i64) -> i64 {
+    if result == NONE {
+        let is_zero = match value::as_integer(delay) {
+            Some(0) => true,
+            _ => value::as_float(delay).is_some_and(|seconds| seconds == 0.0),
+        };
+        if is_zero {
+            if let Some(singleton) = zero_sleep_awaitable() {
+                return singleton;
+            }
+        }
+    }
     let mark = crate::heap::root_values(&[delay, result]);
     let Some(class) = hydro_sleep_class() else {
         crate::heap::release_roots(mark);
@@ -1948,9 +2134,645 @@ fn await_hydro_sleep_inner(obj: i64) -> i64 {
     }
 }
 
+const DEQUE_POPLEFT_FN_KEY: &str = "asyncio._asyncio.fn._hydro_deque_popleft";
+const RUN_READY_BATCH_FN_KEY: &str = "asyncio._asyncio.fn._hydro_run_ready_batch";
+const GATHER_SCHEDULE_FN_KEY: &str = "asyncio._asyncio.fn._hydro_gather_schedule";
+const GATHER_COLLECT_FN_KEY: &str = "asyncio._asyncio.fn._hydro_gather_collect";
+const GATHER_STATE_FN_KEY: &str = "asyncio._asyncio.fn._hydro_gather_state";
+const GATHER_STATE_CLASS_KEY: &str = "asyncio._asyncio.gather_state_class";
+
+fn gather_state_function() -> i64 {
+    if let Some(cached) = globals::registry_get(GATHER_STATE_FN_KEY) {
+        return cached;
+    }
+    let function = value::native_function_new("_asyncio", "_hydro_gather_state", 3);
+    value::function_set_signature(
+        function,
+        vec![
+            positional_parameter("children"),
+            positional_parameter("cur_task"),
+            positional_parameter("return_exceptions"),
+        ],
+    );
+    value::function_set_full_entry(function, gather_state_entry as *const () as usize);
+    heap::add_thread_root(function);
+    globals::registry_set(GATHER_STATE_FN_KEY, function);
+    function
+}
+
+fn gather_state_class() -> i64 {
+    if let Some(cached) = globals::registry_get(GATHER_STATE_CLASS_KEY) {
+        return cached;
+    }
+    let methods = vec![native_method(
+        "_done",
+        "_asyncio_gather_done",
+        gather_done_entry,
+        vec![self_parameter(), positional_parameter("fut")],
+    )];
+    let class = value::class_new_full("_GatherState".to_string(), NONE, methods, Vec::new());
+    heap::add_thread_root(class);
+    globals::registry_set(GATHER_STATE_CLASS_KEY, class);
+    class
+}
+
+extern "C" fn gather_state_entry(argv: *const i64) -> i64 {
+    // SAFETY: the declared signature has three positional slots.
+    let children = unsafe { *argv };
+    let cur_task = unsafe { *argv.add(1) };
+    let return_exceptions = unsafe { *argv.add(2) };
+    let class = gather_state_class();
+    let state = value::instance_new(class);
+    if state == NONE || exc::pending() {
+        return NONE;
+    }
+    let slots = [state, children, cur_task, return_exceptions];
+    let _roots = future::StackRootGuard::push(&slots);
+    value::instance_set_attrs_str(
+        state,
+        &[
+            ("children", children),
+            ("cur_task", cur_task),
+            ("return_exceptions", value::bool_value(value::truthy(return_exceptions))),
+            ("nfinished", crate::ops::int_result(0)),
+            ("nfuts", NONE),
+            ("outer", NONE),
+        ],
+    );
+    if exc::pending() {
+        return NONE;
+    }
+    state
+}
+
+extern "C" fn gather_done_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self, fut]`.
+    let state = unsafe { *argv };
+    let child = unsafe { *argv.add(1) };
+    gather_done(state, child)
+}
+
+fn gather_discard_awaited(children: i64, cur_task: i64) -> bool {
+    if cur_task == NONE {
+        return true;
+    }
+    let Some(items) = value::as_list(children) else {
+        return false;
+    };
+    for &item in items.iter() {
+        let _ = future::future_awaited_by_discard_internal(item, cur_task);
+        if exc::pending() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Native completion callback for gather's all-coroutine fast path. Mirrors
+/// the Python `_done_callback`: records completion progress, propagates the
+/// first failure/cancellation to `outer`, and on the last child builds the
+/// input-ordered result list natively.
+fn gather_done(state: i64, child: i64) -> i64 {
+    let slots = [state, child, NONE, NONE, NONE, NONE, NONE, NONE];
+    let roots = future::StackRootGuard::push(&slots);
+    let mut out = [None, None, None, None, None, None];
+    value::instance_get_attrs(
+        state,
+        &[
+            "outer",
+            "children",
+            "nfuts",
+            "nfinished",
+            "return_exceptions",
+            "cur_task",
+        ],
+        &mut out,
+    );
+    let outer = out[0].unwrap_or(NONE);
+    let children = out[1].unwrap_or(NONE);
+    let nfuts = out[2].and_then(value::as_integer).unwrap_or(0);
+    let nfinished = out[3].and_then(value::as_integer).unwrap_or(0) + 1;
+    let return_exceptions = out[4].is_some_and(value::truthy);
+    let cur_task = out[5].unwrap_or(NONE);
+    if outer == NONE || children == NONE {
+        return NONE;
+    }
+    roots.put(2, outer);
+    roots.put(3, children);
+    roots.put(4, cur_task);
+    if future::future_state(outer) != future::FUTURE_PENDING {
+        if future::future_state(child) == future::FUTURE_FINISHED {
+            let _ = future::future_get_exception_internal(child);
+            if exc::pending() {
+                return NONE;
+            }
+        }
+        return NONE;
+    }
+    value::instance_setattr_str(state, "nfinished", crate::ops::int_result(nfinished));
+    if exc::pending() {
+        return NONE;
+    }
+    if !gather_discard_awaited_for(child, cur_task) {
+        return NONE;
+    }
+    let child_state = future::future_state(child);
+    if !return_exceptions {
+        if child_state == future::FUTURE_CANCELLED {
+            let error = future::future_make_cancelled_error_internal(child);
+            if exc::pending() || error == NONE {
+                return NONE;
+            }
+            roots.put(5, error);
+            if exc::pending() || !gather_discard_awaited(children, cur_task) {
+                return NONE;
+            }
+            let value = future::future_set_exception_internal(outer, error);
+            if exc::pending() {
+                return NONE;
+            }
+            let _ = value;
+            return NONE;
+        }
+        if child_state == future::FUTURE_FINISHED {
+            let error = future::future_get_exception_internal(child);
+            if exc::pending() {
+                return NONE;
+            }
+            if error != NONE {
+                roots.put(5, error);
+                if !gather_discard_awaited(children, cur_task) {
+                    return NONE;
+                }
+                let _ = future::future_set_exception_internal(outer, error);
+                if exc::pending() {
+                    return NONE;
+                }
+                return NONE;
+            }
+        }
+    }
+    if nfinished == nfuts {
+        let Some(items) = value::as_list(children) else {
+            return NONE;
+        };
+        let results = value::list_new(Vec::new());
+        if results == NONE || exc::pending() {
+            return NONE;
+        }
+        roots.put(6, results);
+        let cancelled_class = globals::lookup("asyncio.exceptions", "CancelledError").unwrap_or(NONE);
+        for &item in items.iter() {
+            if return_exceptions && future::future_state(item) == future::FUTURE_CANCELLED {
+                let msg = future::future_cancel_message(item);
+                let msg = if msg == NONE {
+                    value::str_alloc(String::new())
+                } else {
+                    msg
+                };
+                roots.put(7, msg);
+                if exc::pending() {
+                    return NONE;
+                }
+                let args = [msg];
+                let error = if cancelled_class != NONE {
+                    crate::builtins::call(cancelled_class, 1, args.as_ptr())
+                } else {
+                    exc::exception_value_from_call(CANCELLED_ERROR, &args, &[])
+                };
+                if error == NONE || exc::pending() {
+                    return NONE;
+                }
+                roots.put(7, error);
+                let _ = crate::core::container::list_append(results, error);
+            } else {
+                let error = future::future_get_exception_internal(item);
+                if exc::pending() {
+                    return NONE;
+                }
+                let value = if error == NONE {
+                    future::future_result_value(item)
+                } else {
+                    error
+                };
+                roots.put(7, value);
+                let _ = crate::core::container::list_append(results, value);
+            }
+            if exc::pending() {
+                return NONE;
+            }
+        }
+        let cancelled_outer = value::instance_attr(outer, "_cancel_requested").unwrap_or(NONE);
+        if value::truthy(cancelled_outer) {
+            let last = items.last().copied().unwrap_or(child);
+            let error = future::future_make_cancelled_error_internal(last);
+            if error == NONE || exc::pending() {
+                return NONE;
+            }
+            roots.put(5, error);
+            let _ = future::future_set_exception_internal(outer, error);
+        } else {
+            let _ = future::future_set_result_internal(outer, results);
+        }
+        if exc::pending() {
+            return NONE;
+        }
+    }
+    NONE
+}
+
+fn gather_discard_awaited_for(child: i64, cur_task: i64) -> bool {
+    if cur_task == NONE {
+        return true;
+    }
+    let _ = future::future_awaited_by_discard_internal(child, cur_task);
+    !exc::pending()
+}
+
+fn gather_collect_function() -> i64 {
+    if let Some(cached) = globals::registry_get(GATHER_COLLECT_FN_KEY) {
+        return cached;
+    }
+    let function = value::native_function_new("_asyncio", "_hydro_gather_collect", 3);
+    value::function_set_signature(
+        function,
+        vec![
+            positional_parameter("children"),
+            positional_parameter("task_class"),
+            positional_parameter("future_class"),
+        ],
+    );
+    value::function_set_full_entry(function, gather_collect_entry as *const () as usize);
+    heap::add_thread_root(function);
+    globals::registry_set(GATHER_COLLECT_FN_KEY, function);
+    function
+}
+
+extern "C" fn gather_collect_entry(argv: *const i64) -> i64 {
+    // SAFETY: the declared signature has three positional slots.
+    let children = unsafe { *argv };
+    let task_class = unsafe { *argv.add(1) };
+    let future_class = unsafe { *argv.add(2) };
+    gather_collect(children, task_class, future_class)
+}
+
+/// Collects results for an all-successful exact Task/Future gather. Returns
+/// `None` when any child is not an exact Task/Future or is not finished, so
+/// the Python fallback handles cancellation/exception reporting.
+fn gather_collect(children: i64, task_class: i64, future_class: i64) -> i64 {
+    let Some(items) = value::as_list(children) else {
+        return NONE;
+    };
+    let slots = [children, NONE];
+    let roots = future::StackRootGuard::push(&slots);
+    let result = value::list_new(Vec::new());
+    if result == NONE || exc::pending() {
+        return NONE;
+    }
+    roots.put(1, result);
+    for &child in items.iter() {
+        let Some(class) = value::instance_class_value(child) else {
+            return NONE;
+        };
+        if class != task_class && class != future_class {
+            return NONE;
+        }
+        if future::future_state(child) != future::FUTURE_FINISHED {
+            return NONE;
+        }
+        let item = future::future_get_result_internal(child);
+        if exc::pending() {
+            return NONE;
+        }
+        let _ = crate::core::container::list_append(result, item);
+        if exc::pending() {
+            return NONE;
+        }
+    }
+    result
+}
+
+fn gather_schedule_function() -> i64 {
+    if let Some(cached) = globals::registry_get(GATHER_SCHEDULE_FN_KEY) {
+        return cached;
+    }
+    let function = value::native_function_new("_asyncio", "_hydro_gather_schedule", 6);
+    value::function_set_signature(
+        function,
+        vec![
+            positional_parameter("coros"),
+            positional_parameter("children"),
+            positional_parameter("loop"),
+            positional_parameter("cur_task"),
+            positional_parameter("callback"),
+            positional_parameter("context"),
+        ],
+    );
+    value::function_set_full_entry(function, gather_schedule_entry as *const () as usize);
+    heap::add_thread_root(function);
+    globals::registry_set(GATHER_SCHEDULE_FN_KEY, function);
+    function
+}
+
+extern "C" fn gather_schedule_entry(argv: *const i64) -> i64 {
+    // SAFETY: the declared signature has six positional slots.
+    let coros = unsafe { *argv };
+    let children = unsafe { *argv.add(1) };
+    let loop_obj = unsafe { *argv.add(2) };
+    let cur_task = unsafe { *argv.add(3) };
+    let callback = unsafe { *argv.add(4) };
+    let context = unsafe { *argv.add(5) };
+    gather_schedule(coros, children, loop_obj, cur_task, callback, context)
+}
+
+/// Schedules `gather(*coroutines)` on the stock running loop without a Python
+/// loop over every coroutine. Returns the number of unique tasks scheduled, or
+/// `None` (leaving `children` untouched) when any argument or loop shape needs
+/// the generic Python path.
+fn gather_schedule(
+    coros: i64,
+    children: i64,
+    loop_obj: i64,
+    cur_task: i64,
+    callback: i64,
+    context: i64,
+) -> i64 {
+    let Some(items) = value::as_tuple(coros) else {
+        return NONE;
+    };
+    if items.is_empty()
+        || loop_obj == NONE
+        || callback == NONE
+        || context == NONE
+        || value::as_list(children).is_none()
+    {
+        return NONE;
+    }
+    if !task::gather_loop_supported(loop_obj) {
+        return NONE;
+    }
+    if !items
+        .iter()
+        .all(|&coro| task::gather_coro_supported(coro))
+    {
+        return NONE;
+    }
+    let slots = [coros, children, loop_obj, cur_task, callback, context, NONE, NONE];
+    let roots = future::StackRootGuard::push(&slots);
+    let mut seen: HashMap<i64, i64> = HashMap::with_capacity(items.len());
+    let mut nfuts: i64 = 0;
+    for &coro in items {
+        let fut = if let Some(&existing) = seen.get(&coro) {
+            existing
+        } else {
+            let Some(created) = task::gather_create_coro_task(coro, loop_obj) else {
+                return NONE;
+            };
+            if created == NONE || exc::pending() {
+                return NONE;
+            }
+            roots.put(6, created);
+            value::instance_setattr_str(created, task::TASK_LOG_DESTROY_PENDING, FALSE);
+            if exc::pending() {
+                return NONE;
+            }
+            if cur_task != NONE {
+                let _ = future::future_awaited_by_add_internal(created, cur_task);
+                if exc::pending() {
+                    return NONE;
+                }
+            }
+            let _ = future::future_add_done_callback_internal(created, callback, context);
+            if exc::pending() {
+                return NONE;
+            }
+            seen.insert(coro, created);
+            nfuts += 1;
+            created
+        };
+        roots.put(7, fut);
+        let _ = crate::core::container::list_append(children, fut);
+        if exc::pending() {
+            return NONE;
+        }
+    }
+    crate::ops::int_result(nfuts)
+}
+
+fn run_ready_batch_function() -> i64 {
+    if let Some(cached) = globals::registry_get(RUN_READY_BATCH_FN_KEY) {
+        return cached;
+    }
+    let function = value::native_function_new("_asyncio", "_hydro_run_ready_batch", 3);
+    value::function_set_signature(
+        function,
+        vec![
+            positional_parameter("ready"),
+            positional_parameter("handle_class"),
+            positional_parameter("timer_handle_class"),
+        ],
+    );
+    value::function_set_full_entry(function, run_ready_batch_entry as *const () as usize);
+    heap::add_thread_root(function);
+    globals::registry_set(RUN_READY_BATCH_FN_KEY, function);
+    function
+}
+
+extern "C" fn run_ready_batch_entry(argv: *const i64) -> i64 {
+    // SAFETY: the declared signature has three positional slots.
+    let ready = unsafe { *argv };
+    let handle_class = unsafe { *argv.add(1) };
+    let timer_class = unsafe { *argv.add(2) };
+    run_ready_batch(ready, handle_class, timer_class)
+}
+
+fn is_fatal_callback_exception(error: i64) -> bool {
+    value::exception_data(error).is_some_and(|data| {
+        data.tag == exc::KEYBOARD_INTERRUPT || data.tag == exc::SYSTEM_EXIT
+    })
+}
+
+/// Pops and runs one ready batch for the stock non-debug event loop without
+/// entering Python bytecode per Handle. Mirrors ``BaseEventLoop._run_once``:
+/// snapshot the current ready count, skip cancelled handles, execute exact
+/// Handle/TimerHandle callbacks inside their Context, and report ordinary
+/// exceptions through Handle._run_exception while propagating SystemExit and
+/// KeyboardInterrupt.
+fn run_ready_batch(ready: i64, handle_class: i64, timer_class: i64) -> i64 {
+    let len_value = crate::builtins::len(ready);
+    if exc::pending() {
+        return NONE;
+    }
+    let Some(ntodo) = value::as_integer(len_value) else {
+        return exc::raise_with_message(TYPE_ERROR, "ready queue length is not an integer");
+    };
+    let slots = [
+        ready,
+        handle_class,
+        timer_class,
+        NONE,
+        NONE,
+        NONE,
+        NONE,
+        NONE,
+    ];
+    let roots = future::StackRootGuard::push(&slots);
+    let mut executed = 0;
+    while executed < ntodo {
+        executed += 1;
+        let handle = match crate::modules::collections::deque_try_call(
+            ready,
+            "popleft",
+            0,
+            std::ptr::null(),
+        ) {
+            Some(item) => item,
+            None => methods::call(ready, b"popleft".as_ptr(), 7, 0, std::ptr::null()),
+        };
+        if exc::pending() {
+            return NONE;
+        }
+        roots.put(3, handle);
+        roots.put(4, NONE);
+        roots.put(5, NONE);
+        roots.put(6, NONE);
+        let mut out = [None, None, None, None];
+        value::instance_get_attrs(
+            handle,
+            &["_cancelled", "_context", "_callback", "_args"],
+            &mut out,
+        );
+        if exc::pending() {
+            return NONE;
+        }
+        if out[0].is_some_and(value::truthy) {
+            continue;
+        }
+        let context = out[1].unwrap_or(NONE);
+        let callback = out[2].unwrap_or(NONE);
+        let args = out[3].unwrap_or(NONE);
+        roots.put(4, context);
+        roots.put(5, callback);
+        roots.put(6, args);
+        let exact = value::instance_class_value(handle).is_some_and(|class| {
+            class == handle_class || class == timer_class
+        });
+        if !exact {
+            let _ = methods::call(handle, b"_run".as_ptr(), 4, 0, std::ptr::null());
+            if exc::pending() {
+                return NONE;
+            }
+            continue;
+        }
+        let Some(items) = value::as_list(args).or_else(|| value::as_tuple(args)) else {
+            // Preserve generic Handle._run's iterable *args fallback.
+            let _ = methods::call(handle, b"_run".as_ptr(), 4, 0, std::ptr::null());
+            if exc::pending() {
+                return NONE;
+            }
+            continue;
+        };
+        if callback == NONE {
+            let _ = methods::call(handle, b"_run".as_ptr(), 4, 0, std::ptr::null());
+            if exc::pending() {
+                return NONE;
+            }
+            continue;
+        }
+        let mut task_callback = None;
+        let mut gather_callback = None;
+        if let Some(func) = value::as_function(callback) {
+            if let value::FunctionBody::BoundMethod {
+                receiver,
+                function,
+                ..
+            } = &func.body
+            {
+                if *function != NONE {
+                    match value::function_native_name(*function) {
+                        Some("_asyncio_task_dispatch") => task_callback = Some(*receiver),
+                        Some("_asyncio_gather_done") if items.len() == 1 => {
+                            gather_callback = Some(*receiver)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if crate::modules::contextvars::is_context(context)
+            && (task_callback.is_some() || gather_callback.is_some())
+        {
+            if let Some(task) = task_callback {
+                let future = items.first().copied().unwrap_or(NONE);
+                let _ = crate::modules::contextvars::run_in_context_direct(context, || {
+                    task::dispatch_task(task, future)
+                });
+            } else if let Some(state) = gather_callback {
+                let child = items[0];
+                let _ = crate::modules::contextvars::run_in_context_direct(context, || {
+                    gather_done(state, child)
+                });
+            }
+        } else {
+            let _ = crate::modules::contextvars::run_with_context(context, callback, items);
+        }
+        if exc::pending() {
+            let error = exc::take_pending_value();
+            if is_fatal_callback_exception(error) {
+                exc::restore_pending_value(error);
+                return NONE;
+            }
+            roots.put(7, error);
+            let args = [error];
+            let _ = methods::call(
+                handle,
+                b"_run_exception".as_ptr(),
+                14,
+                1,
+                args.as_ptr(),
+            );
+            if exc::pending() {
+                return NONE;
+            }
+            roots.put(7, NONE);
+        }
+    }
+    NONE
+}
+
+fn deque_popleft_function() -> i64 {
+    if let Some(cached) = globals::registry_get(DEQUE_POPLEFT_FN_KEY) {
+        return cached;
+    }
+    let function = value::native_function_new("_asyncio", "_hydro_deque_popleft", 1);
+    value::function_set_signature(function, vec![positional_parameter("deque")]);
+    value::function_set_full_entry(function, deque_popleft_entry as *const () as usize);
+    heap::add_thread_root(function);
+    globals::registry_set(DEQUE_POPLEFT_FN_KEY, function);
+    function
+}
+
+extern "C" fn deque_popleft_entry(argv: *const i64) -> i64 {
+    // SAFETY: the declared signature has one positional slot.
+    let ready = unsafe { *argv };
+    if let Some(item) = crate::modules::collections::deque_try_call(
+        ready,
+        "popleft",
+        0,
+        std::ptr::null(),
+    ) {
+        return item;
+    }
+    methods::call(ready, b"popleft".as_ptr(), 7, 0, std::ptr::null())
+}
+
 /// Natively awaits a `_HydroSleepAwaitable` without entering its Python
 /// `__await__`/`send` protocol.
 pub(crate) fn await_hydro_sleep(obj: i64) -> i64 {
+    if is_zero_sleep_awaitable(obj) {
+        let _ = fiber::await_yield(NONE);
+        return NONE;
+    }
     let start = crate::heap::root_values(&[obj]);
     let outcome = await_hydro_sleep_inner(obj);
     crate::heap::release_roots(start);
@@ -3071,6 +3893,31 @@ fn is_coroutine(args: &[i64]) -> i64 {
 ///
 /// `asyncio.events` owns the policy hook (`_set_event_loop_policy`); every
 /// other name belongs to the top-level `asyncio` surface.
+/// Keyword-aware dispatch for directory-owned `_asyncio` helpers. The
+/// stock-task create helpers accept arbitrary task-factory keywords and
+/// delegate non-fast calls to their Python fallback bodies; every other
+/// keyword call has already had its declared parameters bound by the central
+/// dispatcher, so an empty remainder simply forwards to `call_module`.
+pub(crate) fn call_kw_module(
+    module: &str,
+    function: &str,
+    args: &[i64],
+    keywords: &[(String, i64)],
+) -> i64 {
+    if module == "_asyncio" {
+        if let Some(result) = task::call_kw(function, args, keywords) {
+            return result;
+        }
+    }
+    if keywords.is_empty() {
+        return call_module(module, function, args);
+    }
+    exc::raise_with_message(
+        TYPE_ERROR,
+        &format!("{module}.{function}() does not accept keyword arguments"),
+    )
+}
+
 pub(crate) fn call_module(module: &str, function: &str, args: &[i64]) -> i64 {
     if module == "_asyncio" {
         if let Some(result) = task::call(function, args) {
@@ -3156,6 +4003,21 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
         if name == "_hydro_sleep" {
             return Some(hydro_sleep_function());
         }
+        if name == "_hydro_deque_popleft" {
+            return Some(deque_popleft_function());
+        }
+        if name == "_hydro_run_ready_batch" {
+            return Some(run_ready_batch_function());
+        }
+        if name == "_hydro_gather_schedule" {
+            return Some(gather_schedule_function());
+        }
+        if name == "_hydro_gather_collect" {
+            return Some(gather_collect_function());
+        }
+        if name == "_hydro_gather_state" {
+            return Some(gather_state_function());
+        }
         return future::module_value(name).or_else(|| task::module_value(name));
     }
     if module == "asyncio.events" && name == "_event_loop_policy" {
@@ -3186,6 +4048,21 @@ fn getattr_module(module: &str, name: &str) -> Option<i64> {
     if module == "_asyncio" {
         if name == "_hydro_sleep" {
             return Some(hydro_sleep_function());
+        }
+        if name == "_hydro_deque_popleft" {
+            return Some(deque_popleft_function());
+        }
+        if name == "_hydro_run_ready_batch" {
+            return Some(run_ready_batch_function());
+        }
+        if name == "_hydro_gather_schedule" {
+            return Some(gather_schedule_function());
+        }
+        if name == "_hydro_gather_collect" {
+            return Some(gather_collect_function());
+        }
+        if name == "_hydro_gather_state" {
+            return Some(gather_state_function());
         }
         if name == "_HydroLock" {
             return Some(sync::lock_class());
@@ -3248,6 +4125,7 @@ pub(crate) fn accelerator_names() -> &'static [&'static str] {
 /// registry (`crate::modules::registry`).
 pub(crate) static DEF: ModuleDef = ModuleDef {
     call_module: Some(call_module),
+    call_kw_module: Some(call_kw_module),
     constant_module: Some(constant_module),
     getattr_module: Some(getattr_module),
     ..ModuleDef::EMPTY

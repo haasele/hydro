@@ -2061,10 +2061,11 @@ fn get_original_bases(class: i64) -> i64 {
         return original;
     }
     let original = state
-        .lock_overlay()
-        .iter()
+        .overlay
+        .snapshot()
+        .into_iter()
         .find(|(name, _)| name.as_str() == "__orig_bases__")
-        .map(|(_, value)| *value);
+        .map(|(_, value)| value);
     if let Some(original) = original {
         return original;
     }

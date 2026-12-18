@@ -78,22 +78,56 @@ _heappush = heapq.heappush
 _heappop = heapq.heappop
 _heapify = heapq.heapify
 
+try:
+    import _contextvars as _cv
+    _run_context0 = _cv._hydro_run_context0
+    _run_context1 = _cv._hydro_run_context1
+    _run_context_args = _cv._hydro_run_context_args
+except AttributeError:
+    def _run_context0(context, callback):
+        return context.run(callback)
+
+    def _run_context1(context, callback, arg):
+        return context.run(callback, arg)
+
+    def _run_context_args(context, callback, args):
+        return context.run(callback, *args)
+
 # Canonical selector-event-loop _process_events implementation is a no-op for
-# an empty event list; resolved lazily to keep imports cyclic-free.
+# an empty event list; resolved lazily to keep imports cyclic-free. The class
+# identity fast path avoids binding `loop._process_events` on every iteration.
 _NOOP_PROCESS_EVENTS = None
+_NOOP_PROCESS_EVENTS_CLASS = None
+
+try:
+    import _asyncio as _aio_helpers
+    _deque_popleft = _aio_helpers._hydro_deque_popleft
+    _run_ready_batch = _aio_helpers._hydro_run_ready_batch
+except (ImportError, AttributeError):
+    def _deque_popleft(ready):
+        return ready.popleft()
+    _run_ready_batch = None
 
 
 def _process_events_is_noop(loop):
-    global _NOOP_PROCESS_EVENTS
-    method = loop._process_events
-    fn = getattr(method, '__func__', method)
+    global _NOOP_PROCESS_EVENTS, _NOOP_PROCESS_EVENTS_CLASS
+    if getattr(loop, '_hydro_process_events_overridden', False):
+        return False
+    cls = type(loop)
+    if cls is _NOOP_PROCESS_EVENTS_CLASS:
+        return True
+    fn = getattr(cls, '_process_events', None)
+    if fn is None:
+        return False
     if fn is _NOOP_PROCESS_EVENTS:
+        _NOOP_PROCESS_EVENTS_CLASS = cls
         return True
     module = sys.modules.get(getattr(fn, '__module__', None))
     if module is not None:
-        cls = getattr(module, 'BaseSelectorEventLoop', None)
-        if cls is not None and fn is getattr(cls, '_process_events', None):
+        base_cls = getattr(module, 'BaseSelectorEventLoop', None)
+        if base_cls is not None and fn is getattr(base_cls, '_process_events', None):
             _NOOP_PROCESS_EVENTS = fn
+            _NOOP_PROCESS_EVENTS_CLASS = cls
             return True
     return False
 
@@ -448,6 +482,8 @@ class Server(events.AbstractServer):
 class BaseEventLoop(events.AbstractEventLoop):
 
     def __init__(self):
+        self._hydro_fast_poll = False
+        self._hydro_process_events_overridden = False
         self._timer_cancelled_count = 0
         self._closed = False
         self._stopping = False
@@ -479,6 +515,12 @@ class BaseEventLoop(events.AbstractEventLoop):
         # Set to True when `loop.shutdown_default_executor` is called.
         self._executor_shutdown_called = False
 
+    def __setattr__(self, name, value):
+        if name == '_process_events':
+            object.__setattr__(self, '_hydro_process_events_overridden', True)
+            object.__setattr__(self, '_hydro_fast_poll', False)
+        object.__setattr__(self, name, value)
+
     def __repr__(self):
         return (
             f'<{self.__class__.__name__} running={self.is_running()} '
@@ -489,7 +531,7 @@ class BaseEventLoop(events.AbstractEventLoop):
         """Create a Future object attached to the loop."""
         return _Future(loop=self)
 
-    def create_task(self, coro, **kwargs):
+    def _create_task_impl(self, coro, **kwargs):
         """Schedule or begin executing a coroutine object.
 
         Return a task object.
@@ -703,9 +745,10 @@ class BaseEventLoop(events.AbstractEventLoop):
     def run_forever(self):
         """Run until stop() is called."""
         self._run_forever_setup()
+        run_once = self._run_once
         try:
             while True:
-                self._run_once()
+                run_once()
                 if self._stopping:
                     break
         finally:
@@ -2026,13 +2069,32 @@ class BaseEventLoop(events.AbstractEventLoop):
         ready = self._ready
         scheduled = self._scheduled
         debug = self._debug
-        selector = self._selector
 
+        # Hydro fast path: ready work, no timers, non-debug and an idle
+        # canonical selector. Run the batch natively and return without the
+        # selector/timer bookkeeping below.
+        if (_run_ready_batch is not None and not debug and ready and
+                not scheduled and getattr(self, '_hydro_fast_poll', False)):
+            _run_ready_batch(ready, _Handle, _TimerHandle)
+            return
+
+        selector = self._selector
         selector_empty = False
-        if not debug and selector is not None:
+        if not debug and getattr(self, '_hydro_fast_poll', False):
+            selector_empty = True
+        elif not debug and selector is not None:
             fd_to_key = getattr(selector, '_fd_to_key', None)
-            if fd_to_key is not None and not fd_to_key:
-                selector_empty = _process_events_is_noop(self)
+            if fd_to_key is not None:
+                if not fd_to_key:
+                    selector_empty = _process_events_is_noop(self)
+                elif (len(fd_to_key) == 1 and
+                      getattr(self, '_hydro_selfpipe_fd', None) in fd_to_key and
+                      not getattr(self, '_hydro_wakeup_pending', False) and
+                      not getattr(self, '_signal_handlers', None)):
+                    # The only registered descriptor is the loop's own
+                    # self-pipe and it has no pending wakeup, so polling it
+                    # cannot produce I/O events this turn.
+                    selector_empty = _process_events_is_noop(self)
 
         # Hydro fast path: with debug off, no registered I/O descriptors and a
         # canonical no-op _process_events, polling an empty selector yields no
@@ -2102,10 +2164,9 @@ class BaseEventLoop(events.AbstractEventLoop):
         # they will be run the next time (after another I/O poll).
         # Use an idiom that is thread-safe without using locks.
         ntodo = len(ready)
-        popleft = ready.popleft
         if debug:
             for i in range(ntodo):
-                handle = popleft()
+                handle = _deque_popleft(ready)
                 if handle._cancelled:
                     continue
                 if self._debug:
@@ -2122,34 +2183,37 @@ class BaseEventLoop(events.AbstractEventLoop):
                 else:
                     handle._run()
         else:
-            tp = type
-            Handle = _Handle
-            TimerHandle = _TimerHandle
-            context = callback = args = None
-            for i in range(ntodo):
-                handle = popleft()
-                if handle._cancelled:
-                    continue
-                handle_type = tp(handle)
-                if handle_type is Handle or handle_type is TimerHandle:
-                    context = handle._context
-                    callback = handle._callback
-                    args = handle._args
-                    try:
-                        argc = len(args)
-                        if argc == 0:
-                            context.run(callback)
-                        elif argc == 1:
-                            context.run(callback, args[0])
-                        else:
-                            context.run(callback, *args)
-                    except (SystemExit, KeyboardInterrupt):
-                        raise
-                    except BaseException as exc:
-                        handle._run_exception(exc)
-                else:
-                    handle._run()
-            context = callback = args = None
+            if _run_ready_batch is not None:
+                _run_ready_batch(ready, _Handle, _TimerHandle)
+            else:
+                tp = type
+                Handle = _Handle
+                TimerHandle = _TimerHandle
+                context = callback = args = None
+                for i in range(ntodo):
+                    handle = _deque_popleft(ready)
+                    if handle._cancelled:
+                        continue
+                    handle_type = tp(handle)
+                    if handle_type is Handle or handle_type is TimerHandle:
+                        context = handle._context
+                        callback = handle._callback
+                        args = handle._args
+                        try:
+                            argc = len(args)
+                            if argc == 0:
+                                _run_context0(context, callback)
+                            elif argc == 1:
+                                _run_context1(context, callback, args[0])
+                            else:
+                                _run_context_args(context, callback, args)
+                        except (SystemExit, KeyboardInterrupt):
+                            raise
+                        except BaseException as exc:
+                            handle._run_exception(exc)
+                    else:
+                        handle._run()
+                context = callback = args = None
         handle = None  # Needed to break cycles when an exception occurs.
 
     def _set_coroutine_origin_tracking(self, enabled):
@@ -2175,3 +2239,10 @@ class BaseEventLoop(events.AbstractEventLoop):
 
         if self.is_running():
             self.call_soon_threadsafe(self._set_coroutine_origin_tracking, enabled)
+
+
+try:
+    import _asyncio as _aio
+    BaseEventLoop.create_task = _aio._hydro_loop_create_task
+except (ImportError, AttributeError):
+    BaseEventLoop.create_task = BaseEventLoop._create_task_impl
