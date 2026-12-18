@@ -4611,7 +4611,7 @@ pub(crate) fn call_kw(
         // class tables.
         if let Some(state) = value::as_instance(obj) {
             let class_entry = match get_plan(state.class, method, raw_name_ptr) {
-                GetPlan::Missing => None,
+                GetPlan::Missing | GetPlan::Slot => None,
                 GetPlan::DataDescriptor(entry) | GetPlan::NonData(entry) => Some(entry),
             };
             if let Some(value::ClassEntry::Method(kind, function)) = class_entry {
@@ -5910,6 +5910,7 @@ const INLINE_NAME: usize = 24;
 #[derive(Clone, Copy)]
 enum GetPlan {
     Missing,
+    Slot,
     DataDescriptor(value::ClassEntry),
     NonData(value::ClassEntry),
 }
@@ -5919,6 +5920,7 @@ enum SetPlan {
     DataDescriptor,
     Slow,
     Write,
+    SlotWrite,
     Denied,
     ReadOnly,
 }
@@ -6330,16 +6332,17 @@ fn plain_instance_class_of(obj: i64) -> Option<i64> {
 #[inline]
 fn plan_for_class(class: i64, attr: &str) -> GetPlan {
     match value::class_lookup(class, attr) {
-        None => GetPlan::Missing,
         Some(entry) if is_data_descriptor(&entry) => GetPlan::DataDescriptor(entry),
         Some(entry) => GetPlan::NonData(entry),
+        None if value::class_defines_slot(class, attr) => GetPlan::Slot,
+        None => GetPlan::Missing,
     }
 }
 
 #[inline]
 fn entry_for_plan(plan: GetPlan) -> Option<value::ClassEntry> {
     match plan {
-        GetPlan::Missing => None,
+        GetPlan::Missing | GetPlan::Slot => None,
         GetPlan::DataDescriptor(entry) | GetPlan::NonData(entry) => Some(entry),
     }
 }
@@ -6366,7 +6369,7 @@ fn method_defining_for_plan(class: i64, attr: &str, plan: GetPlan) -> Option<i64
 fn property_getter_for_plan(plan: GetPlan) -> (i64, usize) {
     match plan {
         GetPlan::DataDescriptor(entry) => direct_property_getter(entry).unwrap_or((0, 0)),
-        GetPlan::Missing | GetPlan::NonData(_) => (0, 0),
+        GetPlan::Missing | GetPlan::Slot | GetPlan::NonData(_) => (0, 0),
     }
 }
 
@@ -7117,7 +7120,10 @@ fn compute_set_plan(class: i64, attr: &str) -> (SetPlan, i64, usize) {
     if !class_allows_instance_attr(class, attr) {
         return (SetPlan::Denied, 0, 0);
     }
-    if !class_has_instance_dict(class) && !class_defines_slot(class, attr) {
+    if value::class_defines_slot(class, attr) {
+        return (SetPlan::SlotWrite, 0, 0);
+    }
+    if !value::class_has_instance_dict(class) {
         if class_defines_attribute(class, attr) {
             return (SetPlan::ReadOnly, 0, 0);
         }
@@ -7161,7 +7167,7 @@ fn set_plan_cache_store(
 /// entry is only stored after its name decoded as UTF-8.
 fn dispatch_set_plan(
     obj: i64,
-    class: i64,
+    state: &value::InstanceState,
     bytes: &[u8],
     plan: SetPlan,
     setter: i64,
@@ -7186,7 +7192,7 @@ fn dispatch_set_plan(
             // SAFETY: plain entries only store names that decoded as UTF-8,
             // and a hit compares the raw bytes by content.
             let attr = unsafe { std::str::from_utf8_unchecked(bytes) };
-            Some(instance_setattr_missing(obj, class, attr))
+            Some(instance_setattr_missing(obj, state.class, attr))
         }
         SetPlan::ReadOnly => {
             // SAFETY: see the `Denied` arm.
@@ -7196,7 +7202,13 @@ fn dispatch_set_plan(
         SetPlan::Write => {
             // SAFETY: see the `Denied` arm.
             let attr = unsafe { std::str::from_utf8_unchecked(bytes) };
-            value::instance_setattr_str(obj, attr, new_value);
+            state.attrs.set_str(obj, attr, new_value);
+            Some(NONE)
+        }
+        SetPlan::SlotWrite => {
+            // SAFETY: see the `Denied` arm.
+            let attr = unsafe { std::str::from_utf8_unchecked(bytes) };
+            value::instance_setattr_slot_str(obj, attr, new_value);
             Some(NONE)
         }
     }
@@ -7246,6 +7258,9 @@ fn instance_attr_fast_in(
     bytes: &[u8],
     raw_name_ptr: usize,
 ) -> Option<i64> {
+    if attrs.is_inline() {
+        return attrs.inline_get_bytes(bytes, raw_name_ptr);
+    }
     if attrs.live_dict().is_some() {
         let attr = std::str::from_utf8(bytes).ok()?;
         return attrs.get(attr);
@@ -7516,6 +7531,13 @@ fn plain_instance_getattr_bytes(obj: i64, bytes: &[u8], raw_name_ptr: usize) -> 
             return Some(result);
         }
     }
+    if matches!(plan, GetPlan::Slot) {
+        // SAFETY: `get_plan_plain_bytes` returns `None` for a non-UTF-8 name.
+        let attr = unsafe { std::str::from_utf8_unchecked(bytes) };
+        return Some(
+            value::instance_slot_attr(obj, attr).unwrap_or_else(|| attribute_error(obj, attr)),
+        );
+    }
     let attrs_generation = attrs.generation();
     if let Some(attribute) = instance_attr_fast_in(obj, attrs, bytes, raw_name_ptr) {
         if matches!(plan, GetPlan::Missing | GetPlan::NonData(_)) {
@@ -7538,7 +7560,7 @@ fn plain_instance_getattr_bytes(obj: i64, bytes: &[u8], raw_name_ptr: usize) -> 
     // cache hit compared against a name stored from a valid `&str`.
     let attr = unsafe { std::str::from_utf8_unchecked(bytes) };
     match plan {
-        GetPlan::Missing => {
+        GetPlan::Missing | GetPlan::Slot => {
             if bytes == b"__doc__" {
                 return Some(getattr_named(class, "__doc__"));
             }
@@ -7630,7 +7652,7 @@ fn plain_instance_setattr_bytes(
             // this heap generation, so the cached plan can return directly.
             return dispatch_set_plan(
                 obj,
-                class,
+                state,
                 bytes,
                 slot.plan,
                 slot.setter,
@@ -7682,7 +7704,7 @@ fn plain_instance_setattr_bytes(
             setter_entry,
         );
     }
-    dispatch_set_plan(obj, class, bytes, plan, setter, setter_entry, new_value)
+    dispatch_set_plan(obj, state, bytes, plan, setter, setter_entry, new_value)
 }
 
 fn plain_instance_method_call(
@@ -8105,7 +8127,7 @@ fn default_reduce_state(obj: i64) -> i64 {
 
 /// Builds the `(callable, args)` constructor pair of the protocol-2 reduction
 /// shape, honoring `__getnewargs_ex__`/`__getnewargs__`.
-fn reduce_newobj(self_value: i64, class: i64) -> i64 {
+fn reduce_newobj(self_value: i64, class: i64, scalar_payload: Option<i64>) -> i64 {
     if let Some(hook) = optional_attribute(self_value, "__getnewargs_ex__") {
         let pair = call_reduction_hook(hook);
         if exc::pending() {
@@ -8150,7 +8172,23 @@ fn reduce_newobj(self_value: i64, class: i64) -> i64 {
         newobj
     };
     let mut call_args = vec![class];
-    if let Some(hook) = optional_attribute(self_value, "__getnewargs__") {
+    // A scalar subclass carries its payload outside the instance dictionary;
+    // its constructor pair must include that payload after the class. Builtin
+    // scalar `__getnewargs__` implementations (notably complex's) describe the
+    // payload differently, so only a user-defined override replaces the
+    // payload argument.
+    let scalar_custom_getnewargs = scalar_payload.is_some()
+        && value::class_lookup_owner(class, "__getnewargs__")
+            .is_some_and(|owner| !value::is_cached_type_class(owner));
+    if let Some(payload) = scalar_payload.filter(|_| !scalar_custom_getnewargs) {
+        call_args.push(payload);
+    }
+    let getnewargs = if scalar_payload.is_some() && !scalar_custom_getnewargs {
+        None
+    } else {
+        optional_attribute(self_value, "__getnewargs__")
+    };
+    if let Some(hook) = getnewargs {
         let args = call_reduction_hook(hook);
         if exc::pending() {
             return NONE;
@@ -8266,6 +8304,18 @@ fn default_reduce(obj: i64, protocol: i64) -> i64 {
         crate::heap::release_roots(roots);
         return result;
     }
+    // A scalar subclass carries its payload outside the instance dictionary.
+    // The reduction constructor pair (protocol 2+) and the protocol-0/1
+    // reconstructor's base/contents both have to carry that payload.
+    let scalar = match native_builtin_base_name(obj) {
+        Some(base @ ("int" | "float" | "str" | "complex")) => {
+            value::scalar_payload(obj).map(|payload| (base, payload))
+        }
+        Some(_) => None,
+        None => value::native_scalar_base(class)
+            .filter(|entry| matches!(entry.0, "int" | "float" | "str" | "complex"))
+            .and_then(|(base, _)| value::scalar_payload(obj).map(|payload| (base, payload))),
+    };
     if protocol < 2 {
         // Use `copyreg._reconstructor` when available so pickle can save it as
         // a module global; the runtime entry point is only the fallback.
@@ -8280,7 +8330,9 @@ fn default_reduce(obj: i64, protocol: i64) -> i64 {
         } else {
             reconstructor
         };
-        let (base, contents) = if value::as_list(obj).is_some() {
+        let (base, contents) = if let Some((base_name, payload)) = scalar {
+            (value::native_class(base_name), payload)
+        } else if value::as_list(obj).is_some() {
             let items = value::as_list(obj).unwrap_or_default().to_vec();
             let contents = value::list_new(items);
             (value::native_class("list"), contents)
@@ -8297,7 +8349,7 @@ fn default_reduce(obj: i64, protocol: i64) -> i64 {
         crate::heap::release_roots(roots);
         return result;
     }
-    let pair = reduce_newobj(obj, class);
+    let pair = reduce_newobj(obj, class, scalar.map(|(_, payload)| payload));
     if exc::pending() {
         return NONE;
     }
@@ -8515,7 +8567,7 @@ pub(crate) extern "C" fn object_getstate_entry(argv: *const i64) -> i64 {
     // dictionary entries, so a slots-only class must not be materialised as a
     // live `__dict__` (CPython has no instance dictionary there), and a class
     // with both must report the slot values only in the slots mapping.
-    let dictionary = if class_has_instance_dict(class) {
+    let dictionary = if value::class_has_instance_dict(class) {
         value::instance_dict(receiver).and_then(|dictionary| {
             let pairs = value::as_dict(dictionary)?;
             if slot_names.is_empty() {
@@ -10103,7 +10155,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                     }
                 }
             }
-            if !class_has_instance_dict(class) {
+            if !value::class_has_instance_dict(class) {
                 return attribute_error(obj, attr);
             }
             // The live mapping is materialised on first access: the attribute
@@ -10154,6 +10206,11 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             if let Some(result) = data_descriptor_get(obj, class, entry) {
                 return result;
             }
+        }
+        // A slot data descriptor wins over a shadowing dictionary entry.
+        if value::class_defines_slot(class, attr) {
+            return value::instance_slot_attr(obj, attr)
+                .unwrap_or_else(|| attribute_error(obj, attr));
         }
         // 2. The instance dictionary.
         if let Some(attribute) = value::instance_attr(obj, attr) {
@@ -11338,7 +11395,11 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
         if !class_allows_instance_attr(class, attr) {
             return instance_setattr_missing(obj, class, attr);
         }
-        if !class_has_instance_dict(class) && !class_defines_slot(class, attr) {
+        if value::class_defines_slot(class, attr) {
+            value::instance_setattr_slot_str(obj, attr, new_value);
+            return NONE;
+        }
+        if !value::class_has_instance_dict(class) {
             // A slots-only class cannot shadow a class-body attribute: there
             // is no instance dictionary to hold the value, so CPython reports
             // the existing class attribute as read-only.
@@ -11404,7 +11465,7 @@ fn class_flags(class: i64) -> i64 {
     } else {
         PY_TPFLAGS_HEAPTYPE
     };
-    if class_has_instance_dict(class) {
+    if value::class_has_instance_dict(class) {
         flags |= PY_TPFLAGS_MANAGED_DICT;
         if !class_has_variable_size_base(class) {
             flags |= PY_TPFLAGS_INLINE_VALUES;
@@ -11456,13 +11517,6 @@ fn class_namespace_attribute(class: i64, name: &str) -> Option<i64> {
     None
 }
 
-/// Whether `class` or an ancestor declares `name` in `__slots__`.
-fn class_defines_slot(class: i64, name: &str) -> bool {
-    value::class_mro_iter(class, |ancestor| {
-        value::as_class(ancestor).is_some_and(|state| state.slots.iter().any(|slot| slot == name))
-    })
-}
-
 /// Whether a class-body attribute or method of a slots-only class owns `name`.
 ///
 /// Such a name is a read-only class attribute for instances: without an
@@ -11473,27 +11527,11 @@ fn class_defines_attribute(class: i64, name: &str) -> bool {
     })
 }
 
-/// Whether `class` or a non-`object` ancestor gives instances an attribute
-/// table (`__dict__`).
-///
-/// Hydro builds the cached native `object` class without a `__slots__`
-/// declaration, so its `has_dict` bit is set even though CPython's `object`
-/// has no instance dictionary. Ignoring that ancestor keeps a slots-only
-/// subclass of `object` (every class, via the implicit base) dictionary-free.
-fn class_has_instance_dict(class: i64) -> bool {
-    value::class_mro_iter(class, |ancestor| {
-        !value::is_object_class(ancestor)
-            && value::as_class(ancestor)
-                .map(|state| state.has_dict)
-                .unwrap_or(true)
-    })
-}
-
 /// Whether a class instance accepts `name` as an attribute.
 ///
 /// Mirrors [`value::class_allows_attr`], but ignores the cached native
-/// `object` ancestor for the same reason as [`class_has_instance_dict`]: its
-/// `has_dict` bit is not a CPython instance dictionary.
+/// `object` ancestor for the same reason as [`value::class_has_instance_dict`]:
+/// its `has_dict` bit is not a CPython instance dictionary.
 fn class_allows_instance_attr(class: i64, name: &str) -> bool {
     if value::as_class(class).is_none() {
         return true;
@@ -11630,9 +11668,10 @@ fn assign_instance_class(obj: i64, old: i64, new_value: i64) -> i64 {
 
 /// Rebinds the class edge of a live instance-like value.
 ///
-/// The collector marks the class edge while holding the attribute lock, so the
-/// write takes the same lock to keep a concurrent marker from observing a
-/// half-published switch.
+/// Any inline attribute storage is spilled to the generic table first so a
+/// concurrent marker observes a consistent attribute snapshot before the class
+/// edge switches; the barrier then publishes the new class to a grey/black
+/// parent.
 fn rebind_instance_class(obj: i64, class: i64) -> bool {
     if !value::is_heap(obj) {
         return false;
@@ -11649,15 +11688,21 @@ fn rebind_instance_class(obj: i64, class: i64) -> bool {
         value::ObjDataMut::Instance(state) => {
             let state = state as *mut value::InstanceState;
             // SAFETY: `state` points into the payload borrowed above.
-            let _guard = unsafe { (*state).lock_attrs() };
-            unsafe { (*state).class = class };
+            unsafe {
+                (*state).attrs.spill_to_generic(obj);
+                (*state).class = class;
+            }
+            crate::heap::write_barrier_edge(obj, class);
             true
         }
         value::ObjDataMut::ExcInstance(state) => {
             let state = state as *mut value::ExcInstanceState;
             // SAFETY: as above.
-            let _guard = unsafe { (*state).lock_attrs() };
-            unsafe { (*state).class = class };
+            unsafe {
+                (*state).attrs.spill_to_generic(obj);
+                (*state).class = class;
+            }
+            crate::heap::write_barrier_edge(obj, class);
             true
         }
         _ => false,
@@ -11825,7 +11870,7 @@ fn delete_attr_named(obj: i64, attr: &str) -> i64 {
         // attributes are discarded and a later access materialises a fresh
         // empty mapping (CPython's lookup then misses every prior name).
         if attr == "__dict__" {
-            if !class_has_instance_dict(class) || !value::instance_delete_dict(obj) {
+            if !value::class_has_instance_dict(class) || !value::instance_delete_dict(obj) {
                 return attribute_error(obj, attr);
             }
             return NONE;
@@ -11875,8 +11920,8 @@ fn delete_attr_named(obj: i64, attr: &str) -> i64 {
         }
         // A class-body name on a slots-only class has no instance storage to
         // delete: CPython reports it as a read-only class attribute.
-        if !class_has_instance_dict(class)
-            && !class_defines_slot(class, attr)
+        if !value::class_has_instance_dict(class)
+            && !value::class_defines_slot(class, attr)
             && class_defines_attribute(class, attr)
         {
             return instance_read_only_attribute(obj, attr);
@@ -12322,7 +12367,7 @@ fn instance_setattr_missing(obj: i64, class: i64, attr: &str) -> i64 {
     let name = value::instance_class_name(obj).unwrap_or("object");
     let generic_setattr =
         value::class_lookup_owner(class, "__setattr__").is_none_or(value::is_object_class);
-    if !class_has_instance_dict(class) && generic_setattr {
+    if !value::class_has_instance_dict(class) && generic_setattr {
         return exc::raise_with_message(
             ATTRIBUTE_ERROR,
             &format!(
