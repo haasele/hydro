@@ -2233,12 +2233,6 @@ fn temporary_file_wrapper_class() -> i64 {
 // SpooledTemporaryFile
 // -------------------------------------------------------------------------
 
-/// Data/cursor attributes of the runtime's in-memory `io` streams. The
-/// spooled file rewrites them directly because those streams do not expose
-/// `truncate`.
-const SPOOLED_IO_DATA: &str = "_hydro_io_data";
-const SPOOLED_IO_POS: &str = "_hydro_io_pos";
-
 /// `os.linesep` the text-mode `newlines` property reports.
 const SPOOLED_LINESEP: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
@@ -2689,7 +2683,7 @@ fn spooled_truncate(instance: i64, size: i64) -> i64 {
         return spooled_truncate(instance, size);
     }
     let binary = spooled_binary(instance);
-    let data = value::instance_attr(file, SPOOLED_IO_DATA).unwrap_or(NONE);
+    let data = crate::modules::io::io_data(file);
     let roots = heap::root_values(&[instance, file, data]);
     let target = usize::try_from(current).unwrap_or(0);
     if binary {
@@ -2699,7 +2693,7 @@ fn spooled_truncate(instance: i64, size: i64) -> i64 {
         bytes.resize(target, 0);
         let replacement = value::bytes_new(bytes);
         let replacement_roots = heap::root_values(&[replacement]);
-        value::instance_setattr(file, SPOOLED_IO_DATA.to_string(), replacement);
+        let _ = crate::modules::io::io_replace_data(file, replacement);
         heap::release_roots(replacement_roots);
     } else {
         let text = value::as_str(data).unwrap_or_default().to_string();
@@ -2707,17 +2701,12 @@ fn spooled_truncate(instance: i64, size: i64) -> i64 {
         chars.resize(target, '\0');
         let replacement = value::str_alloc(chars.into_iter().collect());
         let replacement_roots = heap::root_values(&[replacement]);
-        value::instance_setattr(file, SPOOLED_IO_DATA.to_string(), replacement);
+        let _ = crate::modules::io::io_replace_data(file, replacement);
         heap::release_roots(replacement_roots);
     }
-    let position = value::instance_attr(file, SPOOLED_IO_POS)
-        .and_then(value::as_integer)
-        .unwrap_or(0);
-    if position > current {
-        let clamped = value::encode_int(current).unwrap_or(NONE);
-        let clamped_roots = heap::root_values(&[clamped]);
-        value::instance_setattr(file, SPOOLED_IO_POS.to_string(), clamped);
-        heap::release_roots(clamped_roots);
+    let position = crate::modules::io::io_pos(file);
+    if position > target {
+        crate::modules::io::io_set_pos(file, target);
     }
     heap::release_roots(roots);
     value::encode_int(current).unwrap_or(NONE)

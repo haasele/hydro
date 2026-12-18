@@ -127,6 +127,9 @@ pub(crate) fn call(
         if let Some(result) = crate::modules::collections::deque_try_call(obj, method, argc, argv) {
             return result;
         }
+        if let Some(result) = crate::modules::io::memio_try_call(obj, method, argc, argv) {
+            return result;
+        }
         if let Some(result) = fast_bytes_method(obj, name, name_len, argc, argv) {
             return result;
         }
@@ -5737,6 +5740,9 @@ pub(crate) fn plain_method_receiver(obj: i64, name: &str) -> bool {
         return false;
     }
     if crate::modules::collections::deque_plain_method(obj, name) {
+        return true;
+    }
+    if crate::modules::io::memio_plain_method(obj, name) {
         return true;
     }
     let Some(class) = plain_instance_class_of(obj) else {

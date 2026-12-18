@@ -45,12 +45,10 @@ fn bytes_from_result(result: i64) -> Result<Vec<u8>, ()> {
     )
 }
 
-const IO_DATA_FIELD: &str = "_hydro_io_data";
-
 enum Input<'a> {
     Bytes { data: &'a [u8], pos: usize },
     Native(i64),
-    BytesIo(i64),
+    BytesIo { instance: i64, data: Vec<u8> },
     Generic(i64),
 }
 
@@ -69,8 +67,12 @@ impl<'a> Input<'a> {
             }
             return Ok(Input::Native(file));
         }
-        if value::instance_attr(file, IO_DATA_FIELD).is_some() {
-            return Ok(Input::BytesIo(file));
+        if crate::modules::io::memio_bytes_instance(file) {
+            if crate::modules::io::io_open_check(file).is_some() {
+                return Err(());
+            }
+            let data = crate::modules::io::memio_export_snapshot(file).unwrap_or_default();
+            return Ok(Input::BytesIo { instance: file, data });
         }
         Ok(Input::Generic(file))
     }
@@ -97,32 +99,15 @@ impl<'a> Input<'a> {
                     }
                 }
             }
-            Input::BytesIo(instance) => {
+            Input::BytesIo { instance, data } => {
                 if crate::modules::io::io_open_check(*instance).is_some() {
                     return Err(());
                 }
-                let data = crate::modules::io::io_data(*instance);
-                let bytes = match value::as_bytes(data) {
-                    Some(bytes) => bytes,
-                    None => {
-                        if value::as_str(data).is_some() {
-                            return fail_msg(
-                                crate::exc::TYPE_ERROR,
-                                "a bytes-like object is required, not 'str'",
-                            );
-                        }
-                        let ty = value::type_name(data);
-                        return fail_msg(
-                            crate::exc::TYPE_ERROR,
-                            &format!("a bytes-like object is required, not '{ty}'"),
-                        );
-                    }
-                };
                 let pos = crate::modules::io::io_pos(*instance);
-                if pos >= bytes.len() {
+                if pos >= data.len() {
                     return Ok(None);
                 }
-                let byte = bytes[pos];
+                let byte = data[pos];
                 crate::modules::io::io_set_pos(*instance, pos + 1);
                 Ok(Some(byte))
             }
@@ -181,33 +166,16 @@ impl<'a> Input<'a> {
                     }
                 }
             }
-            Input::BytesIo(instance) => {
+            Input::BytesIo { instance, data } => {
                 if crate::modules::io::io_open_check(*instance).is_some() {
                     return Err(());
                 }
-                let data = crate::modules::io::io_data(*instance);
-                let bytes = match value::as_bytes(data) {
-                    Some(bytes) => bytes,
-                    None => {
-                        if value::as_str(data).is_some() {
-                            return fail_msg(
-                                crate::exc::TYPE_ERROR,
-                                "a bytes-like object is required, not 'str'",
-                            );
-                        }
-                        let ty = value::type_name(data);
-                        return fail_msg(
-                            crate::exc::TYPE_ERROR,
-                            &format!("a bytes-like object is required, not '{ty}'"),
-                        );
-                    }
-                };
                 let pos = crate::modules::io::io_pos(*instance);
                 let end = match pos.checked_add(n) {
-                    Some(end) if end <= bytes.len() => end,
+                    Some(end) if end <= data.len() => end,
                     _ => return truncated(),
                 };
-                let out = bytes[pos..end].to_vec();
+                let out = data[pos..end].to_vec();
                 crate::modules::io::io_set_pos(*instance, end);
                 Ok(out)
             }
@@ -272,36 +240,19 @@ impl<'a> Input<'a> {
                     }
                 }
             }
-            Input::BytesIo(instance) => {
+            Input::BytesIo { instance, data } => {
                 if crate::modules::io::io_open_check(*instance).is_some() {
                     return Err(());
                 }
-                let data = crate::modules::io::io_data(*instance);
-                let bytes = match value::as_bytes(data) {
-                    Some(bytes) => bytes,
-                    None => {
-                        if value::as_str(data).is_some() {
-                            return fail_msg(
-                                crate::exc::TYPE_ERROR,
-                                "a bytes-like object is required, not 'str'",
-                            );
-                        }
-                        let ty = value::type_name(data);
-                        return fail_msg(
-                            crate::exc::TYPE_ERROR,
-                            &format!("a bytes-like object is required, not '{ty}'"),
-                        );
-                    }
-                };
                 let pos = crate::modules::io::io_pos(*instance);
-                if pos >= bytes.len() {
+                if pos >= data.len() {
                     return truncated();
                 }
-                let Some(index) = bytes[pos..].iter().position(|&byte| byte == b'\n') else {
+                let Some(index) = data[pos..].iter().position(|&byte| byte == b'\n') else {
                     return truncated();
                 };
                 let end = pos + index + 1;
-                let line = bytes[pos..end].to_vec();
+                let line = data[pos..end].to_vec();
                 crate::modules::io::io_set_pos(*instance, end);
                 Ok(line)
             }

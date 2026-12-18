@@ -195,6 +195,9 @@ pub(crate) const KIND_DEQUE: u32 = 51;
 /// and counters. The state is a graph-locked mutable object and traces its
 /// cached keys, values and wrapped callable.
 pub(crate) const KIND_LRU_CACHE: u32 = 52;
+/// `io.BytesIO`/`io.StringIO` native buffer state; holds only native bytes or
+/// text and the cursor, with no Hydro GC edges.
+pub(crate) const KIND_MEMIO: u32 = 53;
 
 /// Function flag: created by `async def`, a call produces a coroutine.
 pub(crate) const FUNCTION_FLAG_ASYNC: u32 = 1;
@@ -6628,6 +6631,9 @@ thread_local! {
 /// Object identity that owns a bytearray's storage (the instance itself or
 /// the container payload of a subclass).
 fn bytearray_storage_key(v: i64) -> i64 {
+    if crate::modules::io::memio_bytes_instance(v) {
+        return v;
+    }
     container_payload_of(v, KIND_BYTEARRAY).unwrap_or(v)
 }
 
@@ -6647,7 +6653,10 @@ pub(crate) fn buffer_has_exports(v: i64) -> bool {
 }
 
 fn register_buffer_export(exporter: i64) -> i64 {
-    if as_bytearray(exporter).is_none() && !crate::modules::array_mod::is_array(exporter) {
+    if as_bytearray(exporter).is_none()
+        && !crate::modules::array_mod::is_array(exporter)
+        && !crate::modules::io::memio_bytes_instance(exporter)
+    {
         return 0;
     }
     let key = bytearray_storage_key(exporter);
@@ -6658,7 +6667,10 @@ fn register_buffer_export(exporter: i64) -> i64 {
 /// Temporarily pins a writable buffer against resizing while a native view
 /// operation reads user code (re-entrant `__len__`/`__hash__` hooks).
 pub(crate) fn hold_buffer_export(exporter: i64) -> i64 {
-    if as_bytearray(exporter).is_none() && !crate::modules::array_mod::is_array(exporter) {
+    if as_bytearray(exporter).is_none()
+        && !crate::modules::array_mod::is_array(exporter)
+        && !crate::modules::io::memio_bytes_instance(exporter)
+    {
         return 0;
     }
     let key = bytearray_storage_key(exporter);
@@ -7211,6 +7223,8 @@ pub(crate) enum ObjData {
     Deque(crate::modules::collections::DequeState),
     /// `functools._lru_cache_wrapper`; traces its cache and linked nodes.
     LruCache(crate::modules::functools::LruCacheState),
+    /// `io.BytesIO`/`io.StringIO` native buffer state; no Hydro children.
+    MemIo(crate::modules::io::MemIoState),
     /// Compiled `re.Pattern`; no Hydro children.
     Pattern(crate::modules::re::PatternState),
     /// `re.Match`; no Hydro children.
@@ -7590,6 +7604,7 @@ pub(crate) enum ObjDataRef<'a> {
     DefaultDict(&'a crate::modules::collections::DefaultDictState),
     Deque(&'a crate::modules::collections::DequeState),
     LruCache(&'a crate::modules::functools::LruCacheState),
+    MemIo(&'a crate::modules::io::MemIoState),
     Pattern(&'a crate::modules::re::PatternState),
     Match(&'a crate::modules::re::MatchState),
     Socket(&'a crate::modules::socket::SocketState),
@@ -7654,6 +7669,7 @@ pub(crate) enum ObjDataMut<'a> {
     DefaultDict(&'a mut crate::modules::collections::DefaultDictState),
     Deque(&'a mut crate::modules::collections::DequeState),
     LruCache(&'a mut crate::modules::functools::LruCacheState),
+    MemIo(&'a mut crate::modules::io::MemIoState),
     Pattern(&'a mut crate::modules::re::PatternState),
     Match(&'a mut crate::modules::re::MatchState),
     Socket(&'a mut crate::modules::socket::SocketState),
@@ -7771,6 +7787,9 @@ impl HydroObj {
                 KIND_LRU_CACHE => ObjDataRef::LruCache(
                     &*(payload as *const crate::modules::functools::LruCacheState),
                 ),
+                KIND_MEMIO => {
+                    ObjDataRef::MemIo(&*(payload as *const crate::modules::io::MemIoState))
+                }
                 KIND_PATTERN => {
                     ObjDataRef::Pattern(&*(payload as *const crate::modules::re::PatternState))
                 }
@@ -7873,6 +7892,9 @@ impl HydroObj {
                 KIND_LRU_CACHE => ObjDataMut::LruCache(
                     &mut *(payload as *mut crate::modules::functools::LruCacheState),
                 ),
+                KIND_MEMIO => {
+                    ObjDataMut::MemIo(&mut *(payload as *mut crate::modules::io::MemIoState))
+                }
                 KIND_PATTERN => {
                     ObjDataMut::Pattern(&mut *(payload as *mut crate::modules::re::PatternState))
                 }
@@ -7971,6 +7993,7 @@ macro_rules! for_each_payload_type {
             LruCache,
             crate::modules::functools::LruCacheState
         );
+        $m!(KIND_MEMIO, MemIo, crate::modules::io::MemIoState);
         $m!(KIND_PATTERN, Pattern, crate::modules::re::PatternState);
         $m!(KIND_MATCH, Match, crate::modules::re::MatchState);
         $m!(KIND_SOCKET, Socket, crate::modules::socket::SocketState);
@@ -8109,6 +8132,7 @@ pub(crate) unsafe fn write_payload(kind: u32, data: ObjData, dst: *mut u8) {
         KIND_DEFAULTDICT, DefaultDict, crate::modules::collections::DefaultDictState,
         KIND_DEQUE, Deque, crate::modules::collections::DequeState,
         KIND_LRU_CACHE, LruCache, crate::modules::functools::LruCacheState,
+        KIND_MEMIO, MemIo, crate::modules::io::MemIoState,
         KIND_PATTERN, Pattern, crate::modules::re::PatternState,
         KIND_MATCH, Match, crate::modules::re::MatchState,
         KIND_SOCKET, Socket, crate::modules::socket::SocketState,
@@ -9163,6 +9187,11 @@ pub(crate) fn deque_state_new(state: crate::modules::collections::DequeState) ->
 /// Allocates a `functools._lru_cache_wrapper` state object.
 pub(crate) fn lru_cache_state_new(state: crate::modules::functools::LruCacheState) -> i64 {
     alloc(KIND_LRU_CACHE, ObjData::LruCache(state))
+}
+
+/// Allocates an `io.BytesIO`/`io.StringIO` native state object.
+pub(crate) fn memio_state_new(state: crate::modules::io::MemIoState) -> i64 {
+    alloc(KIND_MEMIO, ObjData::MemIo(state))
 }
 
 /// CPython `code.co_flags` bits (`Include/cpython/code.h`). Codegen already
@@ -11373,6 +11402,17 @@ pub(crate) fn lru_cache_state_mut(
     }
 }
 
+/// Returns exclusive access to an `io.BytesIO`/`io.StringIO` native state.
+pub(crate) fn memio_state_mut(v: i64) -> Option<ContainerGuard<crate::modules::io::MemIoState>> {
+    let graph = lock_container(v, KIND_MEMIO)?;
+    // SAFETY: see `list_items_mut`.
+    let obj: &'static mut HydroObj = unsafe { &mut *((v & !TAG_MASK) as *mut HydroObj) };
+    match obj.data_mut() {
+        ObjDataMut::MemIo(state) => Some(ContainerGuard::new(state, graph)),
+        _ => None,
+    }
+}
+
 /// Returns exclusive access to iterator state. See [`list_items_mut`].
 pub(crate) fn iter_state_mut(v: i64) -> Option<&'static mut IterState> {
     if !is_heap(v) || (v & !TAG_MASK) == 0 {
@@ -11623,7 +11663,9 @@ fn memoryview_exporter(buffer: i64) -> Option<bool> {
         Some(true)
     } else if as_bytes(buffer).is_some() {
         Some(false)
-    } else if crate::modules::array_mod::is_array(buffer) {
+    } else if crate::modules::io::memio_bytes_instance(buffer)
+        || crate::modules::array_mod::is_array(buffer)
+    {
         Some(true)
     } else {
         None
@@ -11641,7 +11683,9 @@ fn memoryview_exporter_format(buffer: i64) -> (char, usize) {
 
 /// Byte length of a `memoryview` exporter, if `buffer` exports a buffer.
 fn memoryview_exporter_len(buffer: i64) -> Option<usize> {
-    if let Some(bytes) = as_bytes(buffer) {
+    if crate::modules::io::memio_bytes_instance(buffer) {
+        crate::modules::io::memio_export_len(buffer)
+    } else if let Some(bytes) = as_bytes(buffer) {
         Some(bytes.len())
     } else {
         crate::modules::array_mod::buffer_length(buffer)
@@ -11686,6 +11730,15 @@ pub(crate) fn memoryview_abi(buffer: i64) -> i64 {
             }),
         );
     }
+    if crate::modules::io::memio_bytes_instance(buffer) {
+        return crate::exc::raise_with_message(
+            crate::exc::TYPE_ERROR,
+            &format!(
+                "memoryview: a bytes-like object is required, not '{}'",
+                type_name(buffer)
+            ),
+        );
+    }
     let Some(writable) = memoryview_exporter(buffer) else {
         return memoryview_from_python_buffer(buffer);
     };
@@ -11706,6 +11759,33 @@ pub(crate) fn memoryview_abi(buffer: i64) -> i64 {
             format,
             itemsize,
             readonly: !writable,
+            released: false,
+            whole: true,
+            ndim: 1,
+            shape: Vec::new(),
+            cached_hash: None,
+            owner: NONE,
+            owned_view: NONE,
+            export_key,
+        }),
+    )
+}
+
+/// Allocates a writable whole-buffer `memoryview` over an `io.BytesIO`
+/// instance's native buffer.
+pub(crate) fn memio_memoryview_new(instance: i64) -> i64 {
+    let length = crate::modules::io::memio_export_len(instance).unwrap_or(0);
+    let export_key = register_buffer_export(instance);
+    alloc(
+        KIND_MEMORYVIEW,
+        ObjData::MemoryView(MemoryViewState {
+            buffer: instance,
+            offset: 0,
+            length,
+            stride: 1,
+            format: 'B',
+            itemsize: 1,
+            readonly: false,
             released: false,
             whole: true,
             ndim: 1,
@@ -12064,7 +12144,11 @@ pub(crate) fn memoryview_bytes(state: &MemoryViewState) -> Result<Vec<u8>, &'sta
         return Err(MEMORYVIEW_RELEASED);
     }
     let snapshot;
-    let source: &[u8] = if let Some(bytes) = as_bytes(state.buffer) {
+    let source: &[u8] = if crate::modules::io::memio_bytes_instance(state.buffer) {
+        snapshot =
+            crate::modules::io::memio_export_snapshot(state.buffer).ok_or(MEMORYVIEW_RELEASED)?;
+        &snapshot
+    } else if let Some(bytes) = as_bytes(state.buffer) {
         bytes
     } else if let Some(bytes) = crate::modules::array_mod::buffer_snapshot(state.buffer) {
         snapshot = bytes;
@@ -12095,7 +12179,11 @@ pub(crate) fn memoryview_get(state: &MemoryViewState, index: usize) -> Result<i6
         return Err(MEMORYVIEW_RELEASED);
     }
     let snapshot;
-    let source: &[u8] = if let Some(bytes) = as_bytes(state.buffer) {
+    let source: &[u8] = if crate::modules::io::memio_bytes_instance(state.buffer) {
+        snapshot =
+            crate::modules::io::memio_export_snapshot(state.buffer).ok_or(MEMORYVIEW_RELEASED)?;
+        &snapshot
+    } else if let Some(bytes) = as_bytes(state.buffer) {
         bytes
     } else if let Some(bytes) = crate::modules::array_mod::buffer_snapshot(state.buffer) {
         snapshot = bytes;
@@ -12153,6 +12241,13 @@ pub(crate) fn memoryview_write_bytes(
     }
     if crate::modules::array_mod::is_array(state.buffer) {
         return if crate::modules::array_mod::buffer_write(state.buffer, offset, bytes) {
+            Ok(())
+        } else {
+            Err(MEMORYVIEW_OUT_OF_RANGE)
+        };
+    }
+    if crate::modules::io::memio_bytes_instance(state.buffer) {
+        return if crate::modules::io::memio_export_write(state.buffer, offset, bytes) {
             Ok(())
         } else {
             Err(MEMORYVIEW_OUT_OF_RANGE)
@@ -17516,6 +17611,8 @@ pub(crate) fn type_name(v: i64) -> &'static str {
             Some(ObjDataRef::Deque(_)) => "deque",
             // Internal lru_cache state is never user-exposed either.
             Some(ObjDataRef::LruCache(_)) => "object",
+            // Internal memio stream state is never user-exposed either.
+            Some(ObjDataRef::MemIo(_)) => "object",
             Some(ObjDataRef::Pattern(_)) => "Pattern",
             Some(ObjDataRef::Match(_)) => "Match",
             Some(ObjDataRef::Socket(_)) => "socket",
@@ -19584,6 +19681,8 @@ pub(crate) fn truthy(v: i64) -> bool {
             Some(ObjDataRef::Deque(state)) => state.live_len() != 0,
             // Internal lru_cache state is always truthy.
             Some(ObjDataRef::LruCache(_)) => true,
+            // Internal memio stream state is empty exactly when its buffer is.
+            Some(ObjDataRef::MemIo(state)) => !state.is_empty(),
             Some(ObjDataRef::Pattern(_)) | Some(ObjDataRef::Match(_)) => true,
             // A socket object is always truthy.
             Some(ObjDataRef::Socket(_)) => true,
@@ -20354,6 +20453,7 @@ pub(crate) fn to_string(v: i64) -> String {
                     format!("<collections.deque object at 0x{:x}>", v as usize)
                 }
                 ObjDataRef::LruCache(_) => "<lru_cache state>".to_string(),
+                ObjDataRef::MemIo(_) => "<memio state>".to_string(),
             };
         }
     }

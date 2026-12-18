@@ -274,6 +274,39 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         },
     ),
     (
+        "StringIO.__getstate__",
+        stdlib::FunctionSpec {
+            name: "StringIO.__getstate__",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Tuple,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "StringIO.__setstate__",
+        stdlib::FunctionSpec {
+            name: "StringIO.__setstate__",
+            min_args: 2,
+            max_args: 2,
+            ret: hydro_ir::Type::None,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "StringIO.newlines",
+        stdlib::FunctionSpec {
+            name: "StringIO.newlines",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
         "StringIO.__enter__",
         stdlib::FunctionSpec {
             name: "StringIO.__enter__",
@@ -389,7 +422,29 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
             name: "BytesIO.getbuffer",
             min_args: 1,
             max_args: 1,
-            ret: hydro_ir::Type::Bytes,
+            ret: hydro_ir::Type::Any,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BytesIO.__getstate__",
+        stdlib::FunctionSpec {
+            name: "BytesIO.__getstate__",
+            min_args: 1,
+            max_args: 1,
+            ret: hydro_ir::Type::Tuple,
+            params: &[],
+            dynamic_keywords: false,
+        },
+    ),
+    (
+        "BytesIO.__setstate__",
+        stdlib::FunctionSpec {
+            name: "BytesIO.__setstate__",
+            min_args: 2,
+            max_args: 2,
+            ret: hydro_ir::Type::None,
             params: &[],
             dynamic_keywords: false,
         },

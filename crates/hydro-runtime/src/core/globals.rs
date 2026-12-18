@@ -344,6 +344,7 @@ pub(crate) fn reset() {
     // Deque class/epoch caches point at the program's class objects; drop them
     // before the roots below disappear.
     crate::modules::collections::clear_deque_cache();
+    crate::modules::io::clear_memio_cache();
     // The lru_cache wrapper class cache is likewise generation-guarded; clear
     // it before the old heap disappears.
     crate::modules::functools::clear_lru_cache();
