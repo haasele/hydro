@@ -405,11 +405,11 @@ fn lookup_in_globals(globals: &GlobalMap, module: &str, name: &str) -> Option<i6
             std::ptr::copy_nonoverlapping(name.as_ptr(), dst.add(module.len() + 1), name.len());
             let bytes = std::slice::from_raw_parts(dst, total);
             let store_key = std::str::from_utf8_unchecked(bytes);
-            globals.get(store_key).copied()
+            globals.get(store_key).copied().and_then(GlobalSlot::get)
         }
     } else {
         let store_key = key(module, name);
-        globals.get(&store_key).copied()
+        globals.get(&store_key).copied().and_then(GlobalSlot::get)
     }
 }
 
