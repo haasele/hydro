@@ -6896,15 +6896,16 @@ fn deque_method_valid(op: DequeOp) -> bool {
 fn deque_cached_class() -> Option<i64> {
     let generation = heap::generation();
     if DEQUE_CLASS_GEN.load(AtomicOrdering::Acquire) == generation {
+        // A zero pointer is a cached miss: a program that never created a
+        // deque must not probe the registry on every method call. Creating
+        // the class stores the pointer and generation (see `deque_class`).
         let class = DEQUE_CLASS_PTR.load(AtomicOrdering::Acquire);
-        if class != 0 {
-            return Some(class);
-        }
+        return (class != 0).then_some(class);
     }
-    let cached = globals::registry_get("collections.deque.class")?;
-    DEQUE_CLASS_PTR.store(cached, AtomicOrdering::Relaxed);
-    DEQUE_CLASS_GEN.store(heap::generation(), AtomicOrdering::Release);
-    Some(cached)
+    let cached = globals::registry_get("collections.deque.class");
+    DEQUE_CLASS_PTR.store(cached.unwrap_or(0), AtomicOrdering::Relaxed);
+    DEQUE_CLASS_GEN.store(generation, AtomicOrdering::Release);
+    cached
 }
 
 fn deque_exact_class(obj: i64) -> bool {
