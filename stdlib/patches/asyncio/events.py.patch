@@ -1,0 +1,50 @@
+--- a/asyncio/events.py
++++ b/asyncio/events.py
+@@ -78,7 +78,8 @@
+     def cancel(self):
+         if not self._cancelled:
+             self._cancelled = True
+-            if self._loop.get_debug():
++            loop = self._loop
++            if loop.get_debug():
+                 # Keep a representation in debug mode to keep callback and
+                 # parameters. For example, to log the warning
+                 # "Executing <Handle...> took 2.5 second"
+@@ -95,18 +96,25 @@
+         except (SystemExit, KeyboardInterrupt):
+             raise
+         except BaseException as exc:
+-            cb = format_helpers._format_callback_source(
+-                self._callback, self._args,
+-                debug=self._loop.get_debug())
+-            msg = f'Exception in callback {cb}'
+-            context = {
+-                'message': msg,
+-                'exception': exc,
+-                'handle': self,
+-            }
+-            if self._source_traceback:
+-                context['source_traceback'] = self._source_traceback
+-            self._loop.call_exception_handler(context)
++            self._run_exception(exc)
++        self = None  # Needed to break cycles when an exception occurs.
++
++    def _run_exception(self, exc):
++        # Report an exception raised by the callback without running it again.
++        # Split out so BaseEventLoop._run_once can invoke stock handles
++        # inline and still reproduce Handle._run's error reporting exactly.
++        cb = format_helpers._format_callback_source(
++            self._callback, self._args,
++            debug=self._loop.get_debug())
++        msg = f'Exception in callback {cb}'
++        context = {
++            'message': msg,
++            'exception': exc,
++            'handle': self,
++        }
++        if self._source_traceback:
++            context['source_traceback'] = self._source_traceback
++        self._loop.call_exception_handler(context)
+         self = None  # Needed to break cycles when an exception occurs.
+ 
+ # _ThreadSafeHandle is used for callbacks scheduled with call_soon_threadsafe

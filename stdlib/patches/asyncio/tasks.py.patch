@@ -1,0 +1,242 @@
+--- a/asyncio/tasks.py
++++ b/asyncio/tasks.py
+@@ -10,6 +10,7 @@
+     '_register_task', '_unregister_task', '_enter_task', '_leave_task',
+ )
+ 
++import collections.abc
+ import concurrent.futures
+ import contextvars
+ import functools
+@@ -698,25 +699,124 @@
+     yield
+ 
+ 
+-async def sleep(delay, result=None):
+-    """Coroutine that completes after a given time (in seconds)."""
+-    if delay <= 0:
+-        await __sleep0()
+-        return result
++class _HydroSleepAwaitable(collections.abc.Coroutine):
++    """Awaitable returned by asyncio.sleep().
+ 
+-    if math.isnan(delay):
+-        raise ValueError("Invalid delay: NaN (not a number)")
++    It implements the generator/coroutine protocol directly so the runtime can
++    drive it without allocating a coroutine fiber, while remaining a
++    collections.abc.Coroutine instance for asyncio.iscoroutine().
++    """
+ 
+-    loop = events.get_running_loop()
+-    future = loop.create_future()
+-    h = loop.call_later(delay,
+-                        futures._set_result_unless_cancelled,
+-                        future, result)
+-    try:
+-        return await future
+-    finally:
+-        h.cancel()
++    _state = 0
++    _future = None
++    _timer = None
++
++    def __init__(self, delay, result=None):
++        self.delay = delay
++        self.result = result
++        self._state = 0
++        self._future = None
++        self._timer = None
++
++    def _cancel_timer(self):
++        timer = self._timer
++        if timer is not None:
++            self._timer = None
++            timer.cancel()
++
++    def send(self, value=None):
++        state = self._state
++        if state == 0:
++            if value is not None:
++                raise TypeError(
++                    "can't send non-None value to a just-started coroutine")
++            try:
++                delay = self.delay
++                if delay <= 0:
++                    self._state = 1
++                    return None
++                if math.isnan(delay):
++                    self._state = 2
++                    raise ValueError("Invalid delay: NaN (not a number)")
++                loop = events.get_running_loop()
++                future = loop.create_future()
++                timer = loop.call_later(
++                    delay, futures._set_result_unless_cancelled,
++                    future, self.result)
++                self._future = future
++                self._timer = timer
++                self._state = 1
++                future._asyncio_future_blocking = True
++                return future
++            except BaseException:
++                if self._state == 0:
++                    self._state = 2
++                raise
++        if state == 1:
++            future = self._future
++            try:
++                if future is not None:
++                    future.result()
++            finally:
++                self._cancel_timer()
++                self._state = 2
++            raise StopIteration(self.result)
++        raise RuntimeError('cannot reuse already awaited coroutine')
++
++    def throw(self, typ, val=None, tb=None):
++        self._cancel_timer()
++        self._state = 2
++        if isinstance(typ, BaseException):
++            if val is not None:
++                raise TypeError(
++                    "instance exception may not have a separate value")
++            exc = typ
++        elif val is None:
++            exc = typ()
++        elif isinstance(val, tuple):
++            exc = typ(*val)
++        else:
++            exc = typ(val)
++        if tb is not None:
++            exc = exc.with_traceback(tb)
++        raise exc
++
++    def close(self):
++        self._cancel_timer()
++        self._state = 2
+ 
++    def __next__(self):
++        return self.send(None)
++
++    def __iter__(self):
++        return self
++
++    def __await__(self):
++        return self
++
++
++try:
++    import _asyncio as _aio
++    _hydro_sleep = _aio._hydro_sleep
++except (ImportError, AttributeError):
++    _hydro_sleep = None
++
++
++if _hydro_sleep is not None:
++    sleep = _hydro_sleep
++else:
++    def sleep(delay, result=None):
++        """Coroutine that completes after a given time (in seconds)."""
++        return _HydroSleepAwaitable(delay, result)
++
++try:
++    inspect.markcoroutinefunction(sleep)
++except (AttributeError, TypeError):
++    pass
++try:
++    sleep._is_coroutine = coroutines._is_coroutine
++except (AttributeError, TypeError):
++    pass
+ 
+ def ensure_future(coro_or_future, *, loop=None):
+     """Wrap a coroutine or an awaitable in a future.
+@@ -823,15 +923,33 @@
+     loop = events._get_running_loop()
+     if loop is not None:
+         cur_task = current_task(loop)
++        create_task = loop.create_task
+     else:
+         cur_task = None
++        create_task = None
++
++    arg_to_fut = {}
++    children = []
++    nfuts = 0
++    nfinished = 0
++    done_futs = []
++    outer = None  # bpo-46672
+ 
+-    def _done_callback(fut, cur_task=cur_task):
++    iscoroutine = coroutines.iscoroutine
++    coroutine_types = coroutines._iscoroutine_typecache
++    get_loop = futures._get_loop
++    ensure = ensure_future
++    add_awaited = futures.future_add_to_awaited_by
++    discard_awaited = futures.future_discard_from_awaited_by
++
++    def _done_callback(fut, cur_task=cur_task, children=children,
++                       return_exceptions=return_exceptions,
++                       discard_awaited=discard_awaited):
+         nonlocal nfinished
+         nfinished += 1
+ 
+         if cur_task is not None:
+-            futures.future_discard_from_awaited_by(fut, cur_task)
++            discard_awaited(fut, cur_task)
+ 
+         if outer is None or outer.done():
+             if not fut.cancelled():
+@@ -887,17 +1005,30 @@
+             else:
+                 outer.set_result(results)
+ 
+-    arg_to_fut = {}
+-    children = []
+-    nfuts = 0
+-    nfinished = 0
+-    done_futs = []
+-    outer = None  # bpo-46672
+     for arg in coros_or_futures:
+-        if arg not in arg_to_fut:
+-            fut = ensure_future(arg, loop=loop)
++        fut = arg_to_fut.get(arg)
++        if fut is None:
++            cls = arg.__class__
++            if (hasattr(cls, '_asyncio_future_blocking') and
++                    arg._asyncio_future_blocking is not None):
++                if loop is not None and loop is not get_loop(arg):
++                    raise ValueError('The future belongs to a different loop '
++                                     'than the one specified as the loop '
++                                     'argument')
++                fut = arg
++            elif type(arg) in coroutine_types or iscoroutine(arg):
++                if create_task is None:
++                    create_task = events.get_event_loop().create_task
++                try:
++                    fut = create_task(arg)
++                except RuntimeError:
++                    arg.close()
++                    raise
++            else:
++                fut = ensure(arg, loop=loop)
+             if loop is None:
+-                loop = futures._get_loop(fut)
++                loop = get_loop(fut)
++                create_task = loop.create_task
+             if fut is not arg:
+                 # 'arg' was not a Future, therefore, 'fut' is a new
+                 # Future created specifically for 'arg'.  Since the caller
+@@ -910,13 +1041,9 @@
+                 done_futs.append(fut)
+             else:
+                 if cur_task is not None:
+-                    futures.future_add_to_awaited_by(fut, cur_task)
++                    add_awaited(fut, cur_task)
+                 fut.add_done_callback(_done_callback)
+ 
+-        else:
+-            # There's a duplicate Future object in coros_or_futures.
+-            fut = arg_to_fut[arg]
+-
+         children.append(fut)
+ 
+     outer = _GatheringFuture(children, loop=loop)

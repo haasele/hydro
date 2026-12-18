@@ -615,3 +615,10 @@ class Barrier(mixins._LoopBoundMixin):
     def broken(self):
         """Return True if the barrier is in a broken state."""
         return self._state is _BarrierState.BROKEN
+
+try:
+    import _asyncio as _aio
+    Lock = _aio._HydroLock
+    Event = _aio._HydroEvent
+except (ImportError, AttributeError):
+    pass

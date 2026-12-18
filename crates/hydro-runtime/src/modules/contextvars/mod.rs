@@ -608,9 +608,6 @@ fn current_context() -> i64 {
 /// Makes `context` current for this thread and returns the previous state.
 fn enter_current(context: i64) -> CurrentContext {
     let previous = current_state();
-    if previous.slot != usize::MAX {
-        heap::set_persistent_root(previous.slot, context);
-    }
     CURRENT.with(|cell| {
         *cell.borrow_mut() = Some(CurrentContext {
             generation: previous.generation,
@@ -622,15 +619,16 @@ fn enter_current(context: i64) -> CurrentContext {
 }
 
 /// Restores the state [`enter_current`] replaced.
+///
+/// The persistent-root slot keeps the thread's idle context alive; a context
+/// entered for the duration of a `Context.run` callback is rooted by that
+/// callback's scoped root instead. This keeps the TLS swap lock-free.
 fn leave_current(previous: CurrentContext) {
     if previous.generation != heap::generation() {
         // A runtime reset invalidated the slot; a later read creates a fresh
         // empty context for this thread.
         CURRENT.with(|cell| *cell.borrow_mut() = None);
         return;
-    }
-    if previous.slot != usize::MAX {
-        heap::set_persistent_root(previous.slot, previous.context);
     }
     CURRENT.with(|cell| *cell.borrow_mut() = Some(previous));
 }
@@ -1094,6 +1092,28 @@ extern "C" fn ctx_run_entry(argv: *const i64) -> i64 {
     // a variadic positional parameter (the callable is parsed out here so the
     // no-argument error keeps CPython's wording instead of the binder's).
     let (context, rest, keywords) = unsafe { (*argv, *argv.add(1), *argv.add(2)) };
+    let no_keywords = keywords == NONE
+        || value::as_dict(keywords).is_some_and(|pairs| pairs.is_empty());
+    if no_keywords {
+        if let Some(items) = value::as_list(rest) {
+            let Some((&callable, forwarded)) = items.split_first() else {
+                return missing_run_callable();
+            };
+            let roots = heap::root_values(&[context, rest, keywords]);
+            let result = ctx_run_slots(context, callable, forwarded, &[]);
+            heap::release_roots(roots);
+            return result;
+        }
+        if let Some(items) = value::as_tuple(rest) {
+            let Some((&callable, forwarded)) = items.split_first() else {
+                return missing_run_callable();
+            };
+            let roots = heap::root_values(&[context, rest, keywords]);
+            let result = ctx_run_slots(context, callable, forwarded, &[]);
+            heap::release_roots(roots);
+            return result;
+        }
+    }
     let positional: Vec<i64> = value::as_list(rest)
         .map(|items| items.to_vec())
         .unwrap_or_default();
@@ -1137,8 +1157,9 @@ fn ctx_run_slots(context: i64, callable: i64, args: &[i64], keywords: &[(String,
                 "cannot enter context: Context is already entered",
             );
         }
-        value::instance_setattr(context, CTX_ENTERED.to_string(), TRUE);
+        value::instance_setattr_str(context, CTX_ENTERED, TRUE);
     }
+    let roots = heap::root_values(&[context, callable]);
     let previous = enter_current(context);
     let result = if keywords.is_empty() {
         crate::builtins::call(callable, args.len(), args.as_ptr())
@@ -1162,8 +1183,9 @@ fn ctx_run_slots(context: i64, callable: i64, args: &[i64], keywords: &[(String,
     leave_current(previous);
     {
         let _guard = context_lock();
-        value::instance_setattr(context, CTX_ENTERED.to_string(), FALSE);
+        value::instance_setattr_str(context, CTX_ENTERED, FALSE);
     }
+    heap::release_roots(roots);
     result
 }
 

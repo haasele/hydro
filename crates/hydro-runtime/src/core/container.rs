@@ -1320,6 +1320,52 @@ fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Heap object kind of `v`, or `None` for immediate / malformed values.
+#[inline]
+fn heap_kind(v: i64) -> Option<u32> {
+    if !value::is_heap(v) {
+        return None;
+    }
+    // SAFETY: the heap tag was checked; the object is rooted by the caller.
+    unsafe { value::as_obj(v) }.map(|object| object.kind)
+}
+
+fn tuple_key_hash(items: &[i64]) -> u64 {
+    let mut hash = fnv_mix(HASH_TUPLE, items.len() as u64);
+    for &item in items {
+        hash = fnv_mix(hash, key_hash(item));
+    }
+    hash
+}
+
+fn frozenset_key_hash(items: &[i64]) -> u64 {
+    let mut hash = fnv_mix(HASH_FROZENSET, items.len() as u64);
+    for &item in items {
+        hash ^= fnv_mix(HASH_FROZENSET ^ 0x1f, key_hash(item));
+    }
+    hash
+}
+
+fn range_key_hash(bounds: &value::RangeBounds) -> u64 {
+    // CPython hashes the canonical key `(len, start, step)`: the length of
+    // a range is hashed always, the start only for a non-empty range and
+    // the step only when there are at least two members. Equal ranges
+    // therefore share a bucket even when their raw bounds differ
+    // (`range(0, 5, 2)`/`range(0, 6, 2)`, `range(5, 6)`/`range(5, 6, 2)`).
+    // The `i64` and arbitrary-precision payloads hash the same key here, so
+    // `range(-2, 10, 2**100) == range(-2, -1)` (both one member) also
+    // lands in one bucket.
+    let len = bounds.length();
+    let mut hash = fnv_mix(HASH_RANGE, py_hash_bigint(&len) as u64);
+    if len.sign() != Sign::NoSign {
+        hash = fnv_mix(hash, py_hash_bigint(&bounds.start()) as u64);
+        if len != BigInt::from(1) {
+            hash = fnv_mix(hash, py_hash_bigint(&bounds.step()) as u64);
+        }
+    }
+    hash
+}
+
 /// Hash of a dict key, consistent with [`equals`]: equal values always hash
 /// equally, so every Python-equal int/float/bool lands in the same bucket.
 ///
@@ -1334,117 +1380,173 @@ pub(crate) fn key_hash(v: i64) -> u64 {
     // key class hashing its string, e.g. tomlkit's `SingleKey`), and the
     // probe reaches this path as the plain builtin; both sides must therefore
     // agree with `hash()`.
-    if let Some(hash) = py_numeric_hash(v) {
-        return hash as u64;
+    if value::is_int(v) {
+        return py_hash_int(v >> 3) as u64;
     }
-    if let Some(s) = value::as_str(v) {
-        return py_hash_bytes(s.as_bytes()) as u64;
-    }
-    if let Some(bytes) = value::as_bytes(v) {
-        return py_hash_bytes(bytes) as u64;
-    }
-    if let Some(view) = value::as_memoryview(v) {
-        if view.readonly && !view.released {
-            if let Ok(bytes) = value::memoryview_bytes(view) {
-                return py_hash_bytes(&bytes) as u64;
-            }
-        }
-    }
-    // Paths hash by their stored text, the same rule as `equals`.
-    if let Some(path) = value::as_path(v) {
-        return fnv_bytes(HASH_PATH, path.path().as_bytes());
-    }
-    if let Some(items) = value::as_tuple(v) {
-        let mut hash = fnv_mix(HASH_TUPLE, items.len() as u64);
-        for &item in items {
-            hash = fnv_mix(hash, key_hash(item));
-        }
-        return hash;
-    }
-    // A frozenset hashes by its elements, independent of insertion order, so
-    // two equal frozen sets always share a bucket. Its elements are hashable
-    // by construction (`unhashable_name` rejects the others).
-    if let Some(items) = value::as_frozenset(v) {
-        let mut hash = fnv_mix(HASH_FROZENSET, items.len() as u64);
-        for &item in items {
-            hash ^= fnv_mix(HASH_FROZENSET ^ 0x1f, key_hash(item));
-        }
-        return hash;
-    }
-    if let Some(bounds) = value::range_bounds(v) {
-        // CPython hashes the canonical key `(len, start, step)`: the length of
-        // a range is hashed always, the start only for a non-empty range and
-        // the step only when there are at least two members. Equal ranges
-        // therefore share a bucket even when their raw bounds differ
-        // (`range(0, 5, 2)`/`range(0, 6, 2)`, `range(5, 6)`/`range(5, 6, 2)`).
-        // The `i64` and arbitrary-precision payloads hash the same key here, so
-        // `range(-2, 10, 2**100) == range(-2, -1)` (both one member) also
-        // lands in one bucket.
-        let len = bounds.length();
-        let mut hash = fnv_mix(HASH_RANGE, py_hash_bigint(&len) as u64);
-        if len.sign() != Sign::NoSign {
-            hash = fnv_mix(hash, py_hash_bigint(&bounds.start()) as u64);
-            if len != BigInt::from(1) {
-                hash = fnv_mix(hash, py_hash_bigint(&bounds.step()) as u64);
-            }
-        }
-        return hash;
-    }
-    if v == NONE {
-        return HASH_NONE;
-    }
-    // A builtin type has two runtime spellings (the cached native class
-    // `type(x)` returns and the builtin function value source code names).
-    // Both hash by the type name so dict lookup and [`equals`] agree.
-    if let Some(token) = value::builtin_type_token(v) {
-        return fnv_bytes(HASH_BUILTIN_TYPE, token.as_bytes());
-    }
-    // `complex` values are native instances of the cached `complex` class,
-    // whose implicit `__hash__` is `None`. They must not reach the generic
-    // instance arm (which would call that slot and raise `TypeError`): CPython
-    // hashes them numerically. `complex_hash` keeps a real value
-    // (`imag == 0.0`) in the same bucket as its real part, so a dict keyed by
-    // `1` is found by `1+0j`, and a nonzero imaginary part stays clear of
-    // reals.
-    if crate::builtins::is_complex_instance(v) {
-        let (real, imag) = crate::builtins::complex_components(v).unwrap_or((0.0, 0.0));
-        return py_hash_complex(real, imag, identity_hash(v)) as u64;
-    }
-    // A user instance participates through its class's `__hash__` slot.
-    // Dict/set lookup must use that value or equal keys with a shared hash
-    // never meet in the same bucket (and their `__eq__` is never consulted).
-    if let Some(instance) = value::as_instance(v) {
-        if value::class_lookup(instance.class, "__hash__").is_some() {
-            let result = crate::core::methods::call(
-                v,
-                b"__hash__".as_ptr(),
-                "__hash__".len(),
-                0,
-                std::ptr::null(),
-            );
-            if exc::pending() {
-                return 0;
-            }
-            if let Some(hash) = value::as_integer(result) {
-                return hash as u64;
-            }
-        }
-    }
-    // A bound method hashes by receiver and underlying callable, matching the
-    // structural equality in `ops::compare`: two accesses of `a.f` share a
-    // bucket, as do two class names that resolve to one function, while
-    // methods of different receivers or names do not.
-    if let Some((receiver, target)) = crate::ops::bound_method_parts(v) {
-        let hash = fnv_mix(HASH_BOUND_METHOD, identity_hash(receiver));
-        return match target {
-            crate::ops::BoundTarget::Function(function) => fnv_mix(
-                fnv_mix(hash, HASH_BOUND_METHOD_FUNCTION),
-                identity_hash(function),
-            ),
-            crate::ops::BoundTarget::Name(name) => {
-                fnv_bytes(fnv_mix(hash, HASH_BOUND_METHOD_NAME), name.as_bytes())
-            }
+    if value::is_special(v) {
+        return match v >> 3 {
+            1 => 0, // False
+            2 => 1, // True
+            _ if v == NONE => HASH_NONE,
+            _ => identity_hash(v),
         };
+    }
+    let kind = heap_kind(v);
+    match kind {
+        Some(value::KIND_STR) => {
+            if let Some(s) = value::as_str(v) {
+                return py_hash_bytes(s.as_bytes()) as u64;
+            }
+        }
+        Some(value::KIND_FLOAT) => {
+            if let Some(f) = value::as_float(v) {
+                return py_hash_f64(f, identity_hash(v)) as u64;
+            }
+        }
+        Some(value::KIND_BIGINT) => {
+            if let Some(n) = value::as_bigint(v) {
+                return py_hash_bigint(n) as u64;
+            }
+        }
+        Some(value::KIND_BYTES) | Some(value::KIND_BYTEARRAY) => {
+            if let Some(bytes) = value::as_bytes(v) {
+                return py_hash_bytes(bytes) as u64;
+            }
+        }
+        Some(value::KIND_MEMORYVIEW) => {
+            if let Some(view) = value::as_memoryview(v) {
+                if view.readonly && !view.released {
+                    if let Ok(bytes) = value::memoryview_bytes(view) {
+                        return py_hash_bytes(&bytes) as u64;
+                    }
+                }
+            }
+        }
+        Some(value::KIND_PATH) => {
+            if let Some(path) = value::as_path(v) {
+                return fnv_bytes(HASH_PATH, path.path().as_bytes());
+            }
+        }
+        Some(value::KIND_TUPLE) => {
+            if let Some(items) = value::as_tuple(v) {
+                return tuple_key_hash(items);
+            }
+        }
+        Some(value::KIND_RANGE) => {
+            if let Some(bounds) = value::range_bounds(v) {
+                return range_key_hash(&bounds);
+            }
+        }
+        Some(value::KIND_INSTANCE) | Some(value::KIND_EXC_INSTANCE) => {
+            // Plain instances without a reserved payload cannot be scalar,
+            // path, tuple or frozenset subclasses: skip those attribute
+            // probes entirely. The class marker checks below stay cached.
+            if kind == Some(value::KIND_INSTANCE) && value::instance_has_reserved_attrs(v) {
+                if let Some(payload) = value::scalar_payload(v) {
+                    if let Some(n) = value::as_integer(payload) {
+                        return py_hash_int(n) as u64;
+                    }
+                    if let Some(n) = value::as_bigint(payload) {
+                        return py_hash_bigint(n) as u64;
+                    }
+                    if let Some(f) = value::as_float(payload) {
+                        return py_hash_f64(f, identity_hash(v)) as u64;
+                    }
+                    if let Some(s) = value::as_str(payload) {
+                        return py_hash_bytes(s.as_bytes()) as u64;
+                    }
+                    if let Some(bytes) = value::as_bytes(payload) {
+                        return py_hash_bytes(bytes) as u64;
+                    }
+                }
+                // Paths hash by their stored text, the same rule as `equals`.
+                if let Some(path) = value::as_path(v) {
+                    return fnv_bytes(HASH_PATH, path.path().as_bytes());
+                }
+                if let Some(items) = value::as_tuple(v) {
+                    return tuple_key_hash(items);
+                }
+                // A frozenset hashes by its elements, independent of insertion
+                // order, so two equal frozen sets always share a bucket.
+                if let Some(items) = value::as_frozenset(v) {
+                    return frozenset_key_hash(items);
+                }
+            }
+            // `complex` values are native instances of the cached `complex`
+            // class, whose implicit `__hash__` is `None`. They must not reach
+            // the generic instance arm (which would call that slot and raise
+            // `TypeError`): CPython hashes them numerically.
+            if crate::builtins::is_complex_instance(v) {
+                let (real, imag) = crate::builtins::complex_components(v).unwrap_or((0.0, 0.0));
+                return py_hash_complex(real, imag, identity_hash(v)) as u64;
+            }
+            // Default `object.__hash__` / native `__object_hash__`: skip the
+            // full method dispatch and return the same shifted identity value
+            // `__object_hash__` exposes (consistent with `builtins::hash`).
+            let class = if kind == Some(value::KIND_INSTANCE) {
+                value::as_instance(v).map(|instance| instance.class)
+            } else {
+                value::as_exc_instance(v).map(|instance| instance.class)
+            };
+            if let Some(class) = class {
+                if value::class_hash_is_identity(class) {
+                    return identity_hash(v) >> 4;
+                }
+            }
+            // A user instance participates through its class's `__hash__` slot.
+            // Dict/set lookup must use that value or equal keys with a shared
+            // hash never meet in the same bucket (and their `__eq__` is never
+            // consulted).
+            if let Some(instance) = value::as_instance(v) {
+                if value::class_lookup(instance.class, "__hash__").is_some() {
+                    let result = crate::core::methods::call(
+                        v,
+                        b"__hash__".as_ptr(),
+                        "__hash__".len(),
+                        0,
+                        std::ptr::null(),
+                    );
+                    if exc::pending() {
+                        return 0;
+                    }
+                    if let Some(hash) = value::as_integer(result) {
+                        return hash as u64;
+                    }
+                }
+            }
+            return identity_hash(v);
+        }
+        Some(value::KIND_FUNCTION) => {
+            // A builtin type has two runtime spellings (the cached native
+            // class `type(x)` returns and the builtin function value source
+            // code names). Both hash by the type name so dict lookup and
+            // [`equals`] agree.
+            if let Some(token) = value::builtin_type_token(v) {
+                return fnv_bytes(HASH_BUILTIN_TYPE, token.as_bytes());
+            }
+            // A bound method hashes by receiver and underlying callable,
+            // matching the structural equality in `ops::compare`.
+            if let Some((receiver, target)) = crate::ops::bound_method_parts(v) {
+                let hash = fnv_mix(HASH_BOUND_METHOD, identity_hash(receiver));
+                return match target {
+                    crate::ops::BoundTarget::Function(function) => fnv_mix(
+                        fnv_mix(hash, HASH_BOUND_METHOD_FUNCTION),
+                        identity_hash(function),
+                    ),
+                    crate::ops::BoundTarget::Name(name) => {
+                        fnv_bytes(fnv_mix(hash, HASH_BOUND_METHOD_NAME), name.as_bytes())
+                    }
+                };
+            }
+            return identity_hash(v);
+        }
+        Some(value::KIND_CLASS) => {
+            if let Some(token) = value::builtin_type_token(v) {
+                return fnv_bytes(HASH_BUILTIN_TYPE, token.as_bytes());
+            }
+            return identity_hash(v);
+        }
+        _ => {}
     }
     identity_hash(v)
 }
@@ -1633,16 +1735,37 @@ pub(crate) fn py_hash_int(n: i64) -> i64 {
 
 /// The numeric hash of a tagged value when it is an int/bool/bigint/float.
 pub(crate) fn py_numeric_hash(v: i64) -> Option<i64> {
-    if let Some(n) = value::as_integer(v) {
-        return Some(py_hash_int(n));
+    if value::is_int(v) {
+        return Some(py_hash_int(v >> 3));
     }
-    if let Some(n) = value::as_bigint(v) {
-        return Some(py_hash_bigint(n));
+    if value::is_special(v) {
+        return match v >> 3 {
+            1 => Some(0), // False
+            2 => Some(1), // True
+            _ => None,
+        };
     }
-    if let Some(f) = value::as_float(v) {
-        return Some(py_hash_f64(f, identity_hash(v)));
+    match heap_kind(v) {
+        Some(value::KIND_FLOAT) => value::as_float(v).map(|f| py_hash_f64(f, identity_hash(v))),
+        Some(value::KIND_BIGINT) => value::as_bigint(v).map(py_hash_bigint),
+        Some(value::KIND_INSTANCE) => {
+            if !value::instance_has_reserved_attrs(v) {
+                return None;
+            }
+            let payload = value::scalar_payload(v)?;
+            if let Some(n) = value::as_integer(payload) {
+                return Some(py_hash_int(n));
+            }
+            if let Some(n) = value::as_bigint(payload) {
+                return Some(py_hash_bigint(n));
+            }
+            if let Some(f) = value::as_float(payload) {
+                return Some(py_hash_f64(f, identity_hash(v)));
+            }
+            None
+        }
+        _ => None,
     }
-    None
 }
 
 /// CPython's `complex_hash`: the real and imaginary hashes combined with
@@ -1700,31 +1823,55 @@ pub(crate) fn py_hash_ratio(numerator: &BigInt, denominator: &BigInt) -> i64 {
 /// mutable/view value, or a tuple containing one), if any. Tuples are hashable
 /// exactly when every element is.
 pub(crate) fn unhashable_name(v: i64) -> Option<&'static str> {
-    if value::as_list(v).is_some() {
-        Some("list")
-    } else if value::dict_data(v).is_some() || value::as_defaultdict(v).is_some() {
-        Some("dict")
-    } else if value::is_plain_set(v) {
-        Some("set")
-    } else if value::as_iter(v).is_some() {
-        Some("iterator")
-    } else if value::as_bytearray(v).is_some() {
-        Some("bytearray")
-    } else if let Some(view) = value::as_memoryview(v) {
-        if view.readonly && !view.released {
-            None
-        } else {
-            Some("memoryview")
+    match heap_kind(v)? {
+        value::KIND_LIST => Some("list"),
+        value::KIND_DICT | value::KIND_DEFAULTDICT => Some("dict"),
+        value::KIND_SET => value::is_plain_set(v).then_some("set"),
+        value::KIND_ITER => Some("iterator"),
+        value::KIND_BYTEARRAY => Some("bytearray"),
+        value::KIND_MEMORYVIEW => match value::as_memoryview(v) {
+            Some(view) if view.readonly && !view.released => None,
+            Some(_) => Some("memoryview"),
+            None => None,
+        },
+        value::KIND_DICT_VIEW => value::as_dict_view(v).map(|view| view.kind.type_name()),
+        value::KIND_TUPLE => match value::as_tuple(v) {
+            Some(items) => items.iter().find_map(|item| unhashable_name(*item)),
+            None => None,
+        },
+        value::KIND_INSTANCE => {
+            if value::instance_has_reserved_attrs(v) {
+                if value::as_list(v).is_some() {
+                    return Some("list");
+                }
+                if value::dict_data(v).is_some() || value::as_defaultdict(v).is_some() {
+                    return Some("dict");
+                }
+                if value::is_plain_set(v) {
+                    return Some("set");
+                }
+                if value::as_iter(v).is_some() {
+                    return Some("iterator");
+                }
+                if value::as_bytearray(v).is_some() {
+                    return Some("bytearray");
+                }
+                if let Some(view) = value::as_dict_view(v) {
+                    return Some(view.kind.type_name());
+                }
+                if let Some(items) = value::as_tuple(v) {
+                    return items.iter().find_map(|item| unhashable_name(*item));
+                }
+            }
+            // A `class D(dict)` instance inherits `dict`'s `__hash__ = None`;
+            // the class-marker probe is cached in value.rs.
+            if value::dict_subclass_unhashable(v) {
+                Some("dict")
+            } else {
+                None
+            }
         }
-    } else if let Some(view) = value::as_dict_view(v) {
-        Some(view.kind.type_name())
-    } else if let Some(items) = value::as_tuple(v) {
-        items.iter().find_map(|item| unhashable_name(*item))
-    } else if value::dict_subclass_unhashable(v) {
-        // A `class D(dict)` instance inherits `dict`'s `__hash__ = None`.
-        Some("dict")
-    } else {
-        None
+        _ => None,
     }
 }
 
@@ -4076,16 +4223,35 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
     if a == b {
         return true;
     }
+    let kind_a = heap_kind(a);
+    let kind_b = heap_kind(b);
+    // Both operands immediate (int/bool/None/Ellipsis): identity already
+    // failed, so only the numeric cross-type pairs (int/bool) can be equal.
+    if !value::is_heap(a) && !value::is_heap(b) {
+        return match (value::num_of(a), value::num_of(b)) {
+            (Some(x), Some(y)) => num_eq(x, y),
+            _ => false,
+        };
+    }
+    let a_reserved = kind_a == Some(value::KIND_INSTANCE) && value::instance_has_reserved_attrs(a);
+    let b_reserved = kind_b == Some(value::KIND_INSTANCE) && value::instance_has_reserved_attrs(b);
     // A builtin type spelling (`bytes`) and the cached type class returned by
     // `type(b'')` denote one Python type object; container membership and
     // structural comparison use the same identity rule as `is`.
-    if let (Some(left), Some(right)) = (value::builtin_type_token(a), value::builtin_type_token(b))
+    if kind_a == Some(value::KIND_FUNCTION)
+        || kind_a == Some(value::KIND_CLASS)
+        || kind_b == Some(value::KIND_FUNCTION)
+        || kind_b == Some(value::KIND_CLASS)
     {
-        return left == right;
+        if let (Some(left), Some(right)) =
+            (value::builtin_type_token(a), value::builtin_type_token(b))
+        {
+            return left == right;
+        }
     }
     // Opaque extension handles own their equality: `tp_richcompare` when the
     // type implements one, identity otherwise.
-    if value::is_ext_object(a) || value::is_ext_object(b) {
+    if kind_a == Some(value::KIND_EXT_OBJECT) || kind_b == Some(value::KIND_EXT_OBJECT) {
         return value::ext_object_equals(a, b);
     }
     // A builtin-subclass instance whose class overrides `__eq__` decides the
@@ -4094,18 +4260,57 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
     // asks the subclass first (`C3(11) in list(range(10))` with
     // `class C3(int): __eq__ = lambda self, other: True` must be True). A
     // subclass that inherits `object.__eq__` keeps the payload comparison.
-    if instance_overrides_eq(a) || instance_overrides_eq(b) {
+    if (kind_a == Some(value::KIND_INSTANCE) || kind_b == Some(value::KIND_INSTANCE))
+        && (instance_overrides_eq(a) || instance_overrides_eq(b))
+    {
         if let Some(equal) = instance_equality(a, b) {
             return equal;
         }
     }
     // Exact-integer view. A heap `BigInt` is still an integer: inside the
     // tagged range `as_integer` unwraps it into `num_of`, beyond `i64` only
-    // `as_bigint` sees it.
-    let a_num = value::num_of(a);
-    let b_num = value::num_of(b);
-    let a_big = value::as_bigint(a);
-    let b_big = value::as_bigint(b);
+    // `as_bigint` sees it. Plain values of other kinds skip the scalar-payload
+    // probes entirely.
+    let a_can_number = match kind_a {
+        None => !value::is_heap(a),
+        Some(value::KIND_FLOAT | value::KIND_BIGINT) => true,
+        Some(value::KIND_INSTANCE) => a_reserved,
+        _ => false,
+    };
+    let b_can_number = match kind_b {
+        None => !value::is_heap(b),
+        Some(value::KIND_FLOAT | value::KIND_BIGINT) => true,
+        Some(value::KIND_INSTANCE) => b_reserved,
+        _ => false,
+    };
+    let a_num = if a_can_number {
+        if kind_a == Some(value::KIND_FLOAT) {
+            value::as_float(a).map(Num::Float)
+        } else {
+            value::num_of(a)
+        }
+    } else {
+        None
+    };
+    let b_num = if b_can_number {
+        if kind_b == Some(value::KIND_FLOAT) {
+            value::as_float(b).map(Num::Float)
+        } else {
+            value::num_of(b)
+        }
+    } else {
+        None
+    };
+    let a_big = if a_can_number && kind_a != Some(value::KIND_FLOAT) {
+        value::as_bigint(a)
+    } else {
+        None
+    };
+    let b_big = if b_can_number && kind_b != Some(value::KIND_FLOAT) {
+        value::as_bigint(b)
+    } else {
+        None
+    };
     match (
         a_num.is_some() || a_big.is_some(),
         b_num.is_some() || b_big.is_some(),
@@ -4148,125 +4353,164 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
         }
         (false, false) => {}
     }
-    if let (Some(s), Some(t)) = (value::as_str(a), value::as_str(b)) {
-        return s == t;
+    // Plain strings/bytes skip every scalar-instance probe; only reserved
+    // instances (builtin subclasses) can carry a scalar payload.
+    if (kind_a == Some(value::KIND_STR) || a_reserved)
+        && (kind_b == Some(value::KIND_STR) || b_reserved)
+    {
+        if let (Some(s), Some(t)) = (value::as_str(a), value::as_str(b)) {
+            return s == t;
+        }
     }
-    if let (Some(s), Some(t)) = (value::as_bytes(a), value::as_bytes(b)) {
-        return s == t;
+    if (matches!(kind_a, Some(value::KIND_BYTES | value::KIND_BYTEARRAY)) || a_reserved)
+        && (matches!(kind_b, Some(value::KIND_BYTES | value::KIND_BYTEARRAY)) || b_reserved)
+    {
+        if let (Some(s), Some(t)) = (value::as_bytes(a), value::as_bytes(b)) {
+            return s == t;
+        }
     }
     // Ranges compare as sequences without materialising their members
     // (CPython's `range_equals`): equal exact length, then the start of a
     // non-empty range, then the step unless the range has one member.
-    if let (Some(left), Some(right)) = (value::range_bounds(a), value::range_bounds(b)) {
-        return range_equals(&left, &right);
+    if kind_a == Some(value::KIND_RANGE) && kind_b == Some(value::KIND_RANGE) {
+        if let (Some(left), Some(right)) = (value::range_bounds(a), value::range_bounds(b)) {
+            return range_equals(&left, &right);
+        }
     }
     // `pathlib` values compare by their stored text, so paths nested in
     // tuples/lists/dicts follow the same equality rule as `==`.
-    if let (Some(s), Some(t)) = (value::as_path(a), value::as_path(b)) {
-        return s.path() == t.path();
+    if (kind_a == Some(value::KIND_PATH) || a_reserved)
+        && (kind_b == Some(value::KIND_PATH) || b_reserved)
+    {
+        if let (Some(s), Some(t)) = (value::as_path(a), value::as_path(b)) {
+            return s.path() == t.path();
+        }
     }
     // `memoryview` compares by format, shape and content; a view also compares
-    // equal to the bytes it exposes.
-    if let (Some(x), Some(y)) = (value::as_memoryview(a), value::as_memoryview(b)) {
-        if x.format != y.format || x.len() != y.len() {
-            return false;
+    // equal to the bytes it exposes. Objects of other kinds never reach the
+    // memoryview/array probes.
+    if kind_a == Some(value::KIND_MEMORYVIEW) || kind_b == Some(value::KIND_MEMORYVIEW) {
+        if let (Some(x), Some(y)) = (value::as_memoryview(a), value::as_memoryview(b)) {
+            if x.format != y.format || x.len() != y.len() {
+                return false;
+            }
+            return match (value::memoryview_bytes(x), value::memoryview_bytes(y)) {
+                (Ok(xs), Ok(ys)) => {
+                    if x.format == '?' {
+                        xs.iter().map(|&b| b != 0).eq(ys.iter().map(|&b| b != 0))
+                    } else {
+                        xs == ys
+                    }
+                }
+                _ => false,
+            };
         }
-        return match (value::memoryview_bytes(x), value::memoryview_bytes(y)) {
-            (Ok(xs), Ok(ys)) => {
-                if x.format == '?' {
-                    xs.iter().map(|&b| b != 0).eq(ys.iter().map(|&b| b != 0))
-                } else {
-                    xs == ys
+        if let Some(view) = value::as_memoryview(a) {
+            if matches!(kind_b, Some(value::KIND_BYTES | value::KIND_BYTEARRAY)) || b_reserved {
+                if let Some(bytes) = value::as_bytes(b) {
+                    return value::memoryview_bytes(view)
+                        .map(|seen| seen == bytes)
+                        .unwrap_or(false);
                 }
             }
-            _ => false,
-        };
-    }
-    if let (Some(view), Some(bytes)) = (value::as_memoryview(a), value::as_bytes(b)) {
-        return value::memoryview_bytes(view)
-            .map(|seen| seen == bytes)
-            .unwrap_or(false);
-    }
-    if let (Some(view), Some(bytes)) = (value::as_memoryview(b), value::as_bytes(a)) {
-        return value::memoryview_bytes(view)
-            .map(|seen| seen == bytes)
-            .unwrap_or(false);
-    }
-    if let (Some(view), Some((format, itemsize)), Some(snapshot)) = (
-        value::as_memoryview(a),
-        if crate::modules::array_mod::is_array(b) {
-            crate::modules::array_mod::buffer_format(b)
-        } else {
-            None
-        },
-        crate::modules::array_mod::buffer_snapshot(b),
-    ) {
-        if view.format == format
-            && view.itemsize == itemsize
-            && view.len() == snapshot.len() / itemsize.max(1)
-        {
-            return value::memoryview_bytes(view)
-                .map(|seen| seen == snapshot)
-                .unwrap_or(false);
+            if matches!(
+                kind_b,
+                Some(value::KIND_INSTANCE) | Some(value::KIND_EXC_INSTANCE)
+            ) && crate::modules::array_mod::is_array(b)
+            {
+                if let (Some((format, itemsize)), Some(snapshot)) = (
+                    crate::modules::array_mod::buffer_format(b),
+                    crate::modules::array_mod::buffer_snapshot(b),
+                ) {
+                    if view.format == format
+                        && view.itemsize == itemsize
+                        && view.len() == snapshot.len() / itemsize.max(1)
+                    {
+                        return value::memoryview_bytes(view)
+                            .map(|seen| seen == snapshot)
+                            .unwrap_or(false);
+                    }
+                    return false;
+                }
+            }
         }
-        return false;
-    }
-    if let (Some(view), Some((format, itemsize)), Some(snapshot)) = (
-        value::as_memoryview(b),
-        if crate::modules::array_mod::is_array(a) {
-            crate::modules::array_mod::buffer_format(a)
-        } else {
-            None
-        },
-        crate::modules::array_mod::buffer_snapshot(a),
-    ) {
-        if view.format == format
-            && view.itemsize == itemsize
-            && view.len() == snapshot.len() / itemsize.max(1)
-        {
-            return value::memoryview_bytes(view)
-                .map(|seen| seen == snapshot)
-                .unwrap_or(false);
+        if let Some(view) = value::as_memoryview(b) {
+            if matches!(kind_a, Some(value::KIND_BYTES | value::KIND_BYTEARRAY)) || a_reserved {
+                if let Some(bytes) = value::as_bytes(a) {
+                    return value::memoryview_bytes(view)
+                        .map(|seen| seen == bytes)
+                        .unwrap_or(false);
+                }
+            }
+            if matches!(
+                kind_a,
+                Some(value::KIND_INSTANCE) | Some(value::KIND_EXC_INSTANCE)
+            ) && crate::modules::array_mod::is_array(a)
+            {
+                if let (Some((format, itemsize)), Some(snapshot)) = (
+                    crate::modules::array_mod::buffer_format(a),
+                    crate::modules::array_mod::buffer_snapshot(a),
+                ) {
+                    if view.format == format
+                        && view.itemsize == itemsize
+                        && view.len() == snapshot.len() / itemsize.max(1)
+                    {
+                        return value::memoryview_bytes(view)
+                            .map(|seen| seen == snapshot)
+                            .unwrap_or(false);
+                    }
+                    return false;
+                }
+            }
         }
-        return false;
     }
     // `dict_keys`/`dict_items` compare as sets, including against each other
     // when their elements agree; `dict_values` has no content equality (only
     // the identity shortcut below).
-    if let (Some(x), Some(y)) = (value::as_dict_view(a), value::as_dict_view(b)) {
-        if x.kind == value::DictViewKind::Values || y.kind == value::DictViewKind::Values {
-            return false;
+    if kind_a == Some(value::KIND_DICT_VIEW) || kind_b == Some(value::KIND_DICT_VIEW) {
+        if let (Some(x), Some(y)) = (value::as_dict_view(a), value::as_dict_view(b)) {
+            if x.kind == value::DictViewKind::Values || y.kind == value::DictViewKind::Values {
+                return false;
+            }
+            let (Some(xs), Some(ys)) = (dict_view_elements(x), dict_view_elements(y)) else {
+                return false;
+            };
+            return set_like_equal(&xs, &ys);
         }
-        let (Some(xs), Some(ys)) = (dict_view_elements(x), dict_view_elements(y)) else {
-            return false;
-        };
-        return set_like_equal(&xs, &ys);
-    }
-    if let (Some(view), Some(data)) = (value::as_dict_view(a), value::set_data(b)) {
-        return match dict_view_elements(view) {
-            Some(elements) => {
-                if data.has_tombstones() {
-                    let items: Vec<i64> = data.live_items().collect();
-                    set_like_equal(&elements, &items)
-                } else {
-                    set_like_equal(&elements, data.items())
+        if let Some(view) = value::as_dict_view(a) {
+            if kind_b == Some(value::KIND_SET) || b_reserved {
+                if let Some(data) = value::set_data(b) {
+                    return match dict_view_elements(view) {
+                        Some(elements) => {
+                            if data.has_tombstones() {
+                                let items: Vec<i64> = data.live_items().collect();
+                                set_like_equal(&elements, &items)
+                            } else {
+                                set_like_equal(&elements, data.items())
+                            }
+                        }
+                        None => false,
+                    };
                 }
             }
-            None => false,
-        };
-    }
-    if let (Some(view), Some(data)) = (value::as_dict_view(b), value::set_data(a)) {
-        return match dict_view_elements(view) {
-            Some(elements) => {
-                if data.has_tombstones() {
-                    let items: Vec<i64> = data.live_items().collect();
-                    set_like_equal(&items, &elements)
-                } else {
-                    set_like_equal(data.items(), &elements)
+        }
+        if let Some(view) = value::as_dict_view(b) {
+            if kind_a == Some(value::KIND_SET) || a_reserved {
+                if let Some(data) = value::set_data(a) {
+                    return match dict_view_elements(view) {
+                        Some(elements) => {
+                            if data.has_tombstones() {
+                                let items: Vec<i64> = data.live_items().collect();
+                                set_like_equal(&items, &elements)
+                            } else {
+                                set_like_equal(data.items(), &elements)
+                            }
+                        }
+                        None => false,
+                    };
                 }
             }
-            None => false,
-        };
+        }
     }
     if depth >= crate::modules::recursion_limit().min(128) {
         // CPython follows nested containers to its recursion limit and raises
@@ -4281,15 +4525,11 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
         }
         return false;
     }
-    // A builtin type's two runtime spellings — the cached native class
-    // `type(x)` returns and the builtin function value source code names
-    // (`type(1) in (int, float)`) — denote the same Python type. `copy` and
-    // pydantic dispatch on exactly such membership tests.
-    if let (Some(left), Some(right)) = (value::builtin_type_token(a), value::builtin_type_token(b))
+    if (kind_a == Some(value::KIND_LIST) || a_reserved)
+        && (kind_b == Some(value::KIND_LIST) || b_reserved)
+        && value::as_list(a).is_some()
+        && value::as_list(b).is_some()
     {
-        return left == right;
-    }
-    if value::as_list(a).is_some() && value::as_list(b).is_some() {
         // CPython checks unequal lengths up front for `==`/`!=`, so two
         // recursive lists with different sizes compare unequal without
         // descending into their cycles (`test_richcmp.test_recursion`).
@@ -4335,56 +4575,82 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
         }
         return false;
     }
-    if let (Some(xs), Some(ys)) = (value::as_tuple(a), value::as_tuple(b)) {
-        return xs.len() == ys.len()
-            && xs
-                .iter()
-                .zip(ys.iter())
-                .all(|(x, y)| equals_depth(*x, *y, depth + 1));
+    if (kind_a == Some(value::KIND_TUPLE) || a_reserved)
+        && (kind_b == Some(value::KIND_TUPLE) || b_reserved)
+    {
+        if let (Some(xs), Some(ys)) = (value::as_tuple(a), value::as_tuple(b)) {
+            return xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| equals_depth(*x, *y, depth + 1));
+        }
     }
-    if let (Some(xs), Some(ys)) = (value::set_data(a), value::set_data(b)) {
-        // Sets compare equal when they have the same size and every element
-        // is present, regardless of insertion order.
-        return xs.len() == ys.len()
-            && xs
-                .live_items()
-                .all(|x| ys.live_items().any(|y| equals_depth(x, y, depth + 1)));
+    if (kind_a == Some(value::KIND_SET) || a_reserved)
+        && (kind_b == Some(value::KIND_SET) || b_reserved)
+    {
+        if let (Some(xs), Some(ys)) = (value::set_data(a), value::set_data(b)) {
+            // Sets compare equal when they have the same size and every element
+            // is present, regardless of insertion order.
+            return xs.len() == ys.len()
+                && xs
+                    .live_items()
+                    .all(|x| ys.live_items().any(|y| equals_depth(x, y, depth + 1)));
+        }
     }
     // Plain dicts carry a hash index: compare through it so equality of two
     // large dicts is O(n), not one linear scan per key.
-    if let (Some(xs), Some(ys)) = (value::dict_data(a), value::dict_data(b)) {
-        return xs.len() == ys.len()
-            && xs.live_entries().all(|(key, val)| {
-                ys.find(key)
-                    .map(|pos| equals_depth(val, ys.entries()[pos].1, depth + 1))
-                    .unwrap_or(false)
-            });
+    if (kind_a == Some(value::KIND_DICT) || a_reserved)
+        && (kind_b == Some(value::KIND_DICT) || b_reserved)
+    {
+        if let (Some(xs), Some(ys)) = (value::dict_data(a), value::dict_data(b)) {
+            return xs.len() == ys.len()
+                && xs.live_entries().all(|(key, val)| {
+                    ys.find(key)
+                        .map(|pos| equals_depth(val, ys.entries()[pos].1, depth + 1))
+                        .unwrap_or(false)
+                });
+        }
     }
     // A mapping-like value (`defaultdict`, an OrderedDict, a native dict
     // subclass such as `http.cookies.Morsel`) compares by content like a dict,
     // including against a plain dict.
-    let left_pairs = value::mapping_pairs(a);
-    let right_pairs = value::mapping_pairs(b);
-    if let (Some(xs), Some(ys)) = (left_pairs, right_pairs) {
-        return xs.len() == ys.len()
-            && xs.iter().all(|(key, val)| {
-                dict_find(ys, *key)
-                    .map(|pos| equals_depth(*val, ys[pos].1, depth + 1))
-                    .unwrap_or(false)
-            });
+    let a_mapping = matches!(
+        kind_a,
+        Some(value::KIND_DICT) | Some(value::KIND_DEFAULTDICT)
+    ) || a_reserved;
+    let b_mapping = matches!(
+        kind_b,
+        Some(value::KIND_DICT) | Some(value::KIND_DEFAULTDICT)
+    ) || b_reserved;
+    if a_mapping && b_mapping {
+        let left_pairs = value::mapping_pairs(a);
+        let right_pairs = value::mapping_pairs(b);
+        if let (Some(xs), Some(ys)) = (left_pairs, right_pairs) {
+            return xs.len() == ys.len()
+                && xs.iter().all(|(key, val)| {
+                    dict_find(ys, *key)
+                        .map(|pos| equals_depth(*val, ys[pos].1, depth + 1))
+                        .unwrap_or(false)
+                });
+        }
     }
     // A user class owns its instances' equality (`pydantic` generates `==` on
     // the model class). Two distinct instances cannot be compared by content
     // here, so dispatch the same `__eq__` a direct `==` would; without one,
     // Python's identity fallback has already failed above.
-    if let Some(equal) = instance_equality(a, b) {
-        return equal;
+    if kind_a == Some(value::KIND_INSTANCE) || kind_b == Some(value::KIND_INSTANCE) {
+        if let Some(equal) = instance_equality(a, b) {
+            return equal;
+        }
     }
     // Bound methods have structural equality (receiver identity plus the
     // underlying callable), so dict/set membership agrees with `==` and with
     // the bound-method hash in [`key_hash`].
-    if let Some(equal) = crate::ops::bound_method_parts_equal(a, b) {
-        return equal;
+    if kind_a == Some(value::KIND_FUNCTION) && kind_b == Some(value::KIND_FUNCTION) {
+        if let Some(equal) = crate::ops::bound_method_parts_equal(a, b) {
+            return equal;
+        }
     }
     false
 }

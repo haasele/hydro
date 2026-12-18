@@ -1,0 +1,328 @@
+--- a/asyncio/base_events.py
++++ b/asyncio/base_events.py
+@@ -67,6 +67,36 @@
+ # Maximum timeout passed to select to avoid OS limitations
+ MAXIMUM_SELECT_TIMEOUT = 24 * 3600
+ 
++# Hot-path class and heap aliases; resolved once at import time.
++_Handle = events.Handle
++_TimerHandle = events.TimerHandle
++_ThreadSafeHandle = events._ThreadSafeHandle
++_Future = futures.Future
++_isfuture = futures.isfuture
++_ensure_future = tasks.ensure_future
++_heappush = heapq.heappush
++_heappop = heapq.heappop
++_heapify = heapq.heapify
++
++# Canonical selector-event-loop _process_events implementation is a no-op for
++# an empty event list; resolved lazily to keep imports cyclic-free.
++_NOOP_PROCESS_EVENTS = None
++
++
++def _process_events_is_noop(loop):
++    global _NOOP_PROCESS_EVENTS
++    method = loop._process_events
++    fn = getattr(method, '__func__', method)
++    if fn is _NOOP_PROCESS_EVENTS:
++        return True
++    module = sys.modules.get(getattr(fn, '__module__', None))
++    if module is not None:
++        cls = getattr(module, 'BaseSelectorEventLoop', None)
++        if cls is not None and fn is getattr(cls, '_process_events', None):
++            _NOOP_PROCESS_EVENTS = fn
++            return True
++    return False
++
+ 
+ def _format_handle(handle):
+     cb = handle._callback
+@@ -457,7 +487,7 @@
+ 
+     def create_future(self):
+         """Create a Future object attached to the loop."""
+-        return futures.Future(loop=self)
++        return _Future(loop=self)
+ 
+     def create_task(self, coro, **kwargs):
+         """Schedule or begin executing a coroutine object.
+@@ -695,8 +725,8 @@
+         self._check_closed()
+         self._check_running()
+ 
+-        new_task = not futures.isfuture(future)
+-        future = tasks.ensure_future(future, loop=self)
++        new_task = not _isfuture(future)
++        future = _ensure_future(future, loop=self)
+         if new_task:
+             # An exception is raised if the future didn't complete, so there
+             # is no need to log the "destroy pending task" message
+@@ -793,8 +823,9 @@
+             raise TypeError('delay must not be None')
+         timer = self.call_at(self.time() + delay, callback, *args,
+                              context=context)
+-        if timer._source_traceback:
+-            del timer._source_traceback[-1]
++        source_traceback = timer._source_traceback
++        if source_traceback:
++            del source_traceback[-1]
+         return timer
+ 
+     def call_at(self, when, callback, *args, context=None):
+@@ -808,10 +839,11 @@
+         if self._debug:
+             self._check_thread()
+             self._check_callback(callback, 'call_at')
+-        timer = events.TimerHandle(when, callback, args, self, context)
+-        if timer._source_traceback:
+-            del timer._source_traceback[-1]
+-        heapq.heappush(self._scheduled, timer)
++        timer = _TimerHandle(when, callback, args, self, context)
++        source_traceback = timer._source_traceback
++        if source_traceback:
++            del source_traceback[-1]
++        _heappush(self._scheduled, timer)
+         timer._scheduled = True
+         return timer
+ 
+@@ -830,8 +862,9 @@
+             self._check_thread()
+             self._check_callback(callback, 'call_soon')
+         handle = self._call_soon(callback, args, context)
+-        if handle._source_traceback:
+-            del handle._source_traceback[-1]
++        source_traceback = handle._source_traceback
++        if source_traceback:
++            del source_traceback[-1]
+         return handle
+ 
+     def _check_callback(self, callback, method):
+@@ -845,9 +878,10 @@
+                 f'got {callback!r}')
+ 
+     def _call_soon(self, callback, args, context):
+-        handle = events.Handle(callback, args, self, context)
+-        if handle._source_traceback:
+-            del handle._source_traceback[-1]
++        handle = _Handle(callback, args, self, context)
++        source_traceback = handle._source_traceback
++        if source_traceback:
++            del source_traceback[-1]
+         self._ready.append(handle)
+         return handle
+ 
+@@ -873,12 +907,13 @@
+         self._check_closed()
+         if self._debug:
+             self._check_callback(callback, 'call_soon_threadsafe')
+-        handle = events._ThreadSafeHandle(callback, args, self, context)
++        handle = _ThreadSafeHandle(callback, args, self, context)
+         self._ready.append(handle)
+-        if handle._source_traceback:
+-            del handle._source_traceback[-1]
+-        if handle._source_traceback:
+-            del handle._source_traceback[-1]
++        source_traceback = handle._source_traceback
++        if source_traceback:
++            del source_traceback[-1]
++        if source_traceback:
++            del source_traceback[-1]
+         self._write_to_self()
+         return handle
+ 
+@@ -1988,55 +2023,77 @@
+         schedules the resulting callbacks, and finally schedules
+         'call_later' callbacks.
+         """
++        ready = self._ready
++        scheduled = self._scheduled
++        debug = self._debug
++        selector = self._selector
++
++        selector_empty = False
++        if not debug and selector is not None:
++            fd_to_key = getattr(selector, '_fd_to_key', None)
++            if fd_to_key is not None and not fd_to_key:
++                selector_empty = _process_events_is_noop(self)
++
++        # Hydro fast path: with debug off, no registered I/O descriptors and a
++        # canonical no-op _process_events, polling an empty selector yields no
++        # events. If there are no timers either, run the ready batch directly
++        # without the timer/select/time bookkeeping.
++        if not (selector_empty and ready and not scheduled):
++            sched_count = len(scheduled)
++            if (sched_count > _MIN_SCHEDULED_TIMER_HANDLES and
++                self._timer_cancelled_count / sched_count >
++                    _MIN_CANCELLED_TIMER_HANDLES_FRACTION):
++                # Remove delayed calls that were cancelled if their number
++                # is too high
++                new_scheduled = []
++                for handle in scheduled:
++                    if handle._cancelled:
++                        handle._scheduled = False
++                    else:
++                        new_scheduled.append(handle)
+ 
+-        sched_count = len(self._scheduled)
+-        if (sched_count > _MIN_SCHEDULED_TIMER_HANDLES and
+-            self._timer_cancelled_count / sched_count >
+-                _MIN_CANCELLED_TIMER_HANDLES_FRACTION):
+-            # Remove delayed calls that were cancelled if their number
+-            # is too high
+-            new_scheduled = []
+-            for handle in self._scheduled:
+-                if handle._cancelled:
++                _heapify(new_scheduled)
++                self._scheduled = scheduled = new_scheduled
++                self._timer_cancelled_count = 0
++            elif scheduled and scheduled[0]._cancelled:
++                # Remove delayed calls that were cancelled from head of queue.
++                timer_cancelled_count = self._timer_cancelled_count
++                heappop = _heappop
++                while scheduled and scheduled[0]._cancelled:
++                    timer_cancelled_count -= 1
++                    handle = heappop(scheduled)
+                     handle._scheduled = False
+-                else:
+-                    new_scheduled.append(handle)
+-
+-            heapq.heapify(new_scheduled)
+-            self._scheduled = new_scheduled
+-            self._timer_cancelled_count = 0
+-        else:
+-            # Remove delayed calls that were cancelled from head of queue.
+-            while self._scheduled and self._scheduled[0]._cancelled:
+-                self._timer_cancelled_count -= 1
+-                handle = heapq.heappop(self._scheduled)
+-                handle._scheduled = False
++                self._timer_cancelled_count = timer_cancelled_count
+ 
+-        timeout = None
+-        if self._ready or self._stopping:
+-            timeout = 0
+-        elif self._scheduled:
+-            # Compute the desired timeout.
+-            timeout = self._scheduled[0]._when - self.time()
+-            if timeout > MAXIMUM_SELECT_TIMEOUT:
+-                timeout = MAXIMUM_SELECT_TIMEOUT
+-            elif timeout < 0:
++            loop_time = self.time
++            timeout = None
++            if ready or self._stopping:
+                 timeout = 0
+-
+-        event_list = self._selector.select(timeout)
+-        self._process_events(event_list)
+-        # Needed to break cycles when an exception occurs.
+-        event_list = None
+-
+-        # Handle 'later' callbacks that are ready.
+-        end_time = self.time() + self._clock_resolution
+-        while self._scheduled:
+-            handle = self._scheduled[0]
+-            if handle._when >= end_time:
+-                break
+-            handle = heapq.heappop(self._scheduled)
+-            handle._scheduled = False
+-            self._ready.append(handle)
++            elif scheduled:
++                # Compute the desired timeout.
++                timeout = scheduled[0]._when - loop_time()
++                if timeout > MAXIMUM_SELECT_TIMEOUT:
++                    timeout = MAXIMUM_SELECT_TIMEOUT
++                elif timeout < 0:
++                    timeout = 0
++
++            if not (selector_empty and timeout == 0):
++                event_list = selector.select(timeout)
++                self._process_events(event_list)
++                # Needed to break cycles when an exception occurs.
++                event_list = None
++
++            # Handle 'later' callbacks that are ready.
++            end_time = loop_time() + self._clock_resolution
++            heappop = _heappop
++            append = ready.append
++            while scheduled:
++                handle = scheduled[0]
++                if handle._when >= end_time:
++                    break
++                handle = heappop(scheduled)
++                handle._scheduled = False
++                append(handle)
+ 
+         # This is the only place where callbacks are actually *called*.
+         # All other places just add them to ready.
+@@ -2044,24 +2101,55 @@
+         # callbacks scheduled by callbacks run this time around --
+         # they will be run the next time (after another I/O poll).
+         # Use an idiom that is thread-safe without using locks.
+-        ntodo = len(self._ready)
+-        for i in range(ntodo):
+-            handle = self._ready.popleft()
+-            if handle._cancelled:
+-                continue
+-            if self._debug:
+-                try:
+-                    self._current_handle = handle
+-                    t0 = self.time()
++        ntodo = len(ready)
++        popleft = ready.popleft
++        if debug:
++            for i in range(ntodo):
++                handle = popleft()
++                if handle._cancelled:
++                    continue
++                if self._debug:
++                    try:
++                        self._current_handle = handle
++                        t0 = self.time()
++                        handle._run()
++                        dt = self.time() - t0
++                        if dt >= self.slow_callback_duration:
++                            logger.warning('Executing %s took %.3f seconds',
++                                           _format_handle(handle), dt)
++                    finally:
++                        self._current_handle = None
++                else:
+                     handle._run()
+-                    dt = self.time() - t0
+-                    if dt >= self.slow_callback_duration:
+-                        logger.warning('Executing %s took %.3f seconds',
+-                                       _format_handle(handle), dt)
+-                finally:
+-                    self._current_handle = None
+-            else:
+-                handle._run()
++        else:
++            tp = type
++            Handle = _Handle
++            TimerHandle = _TimerHandle
++            context = callback = args = None
++            for i in range(ntodo):
++                handle = popleft()
++                if handle._cancelled:
++                    continue
++                handle_type = tp(handle)
++                if handle_type is Handle or handle_type is TimerHandle:
++                    context = handle._context
++                    callback = handle._callback
++                    args = handle._args
++                    try:
++                        argc = len(args)
++                        if argc == 0:
++                            context.run(callback)
++                        elif argc == 1:
++                            context.run(callback, args[0])
++                        else:
++                            context.run(callback, *args)
++                    except (SystemExit, KeyboardInterrupt):
++                        raise
++                    except BaseException as exc:
++                        handle._run_exception(exc)
++                else:
++                    handle._run()
++            context = callback = args = None
+         handle = None  # Needed to break cycles when an exception occurs.
+ 
+     def _set_coroutine_origin_tracking(self, enabled):
