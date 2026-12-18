@@ -1760,6 +1760,7 @@ pub(crate) fn weakrefs_unpin(refs: &[i64]) {
 }
 
 /// Whether any weakref callback is queued.
+#[inline(always)]
 pub(crate) fn weakref_callbacks_pending() -> bool {
     PENDING_WEAK_CALLBACKS.load(Ordering::Acquire) != 0
 }
@@ -1944,6 +1945,7 @@ fn lock_finalizers() -> MutexGuard<'static, FinalizerState> {
 }
 
 /// Whether any finalizer (`__del__` call or generator close) is queued.
+#[inline(always)]
 pub(crate) fn finalizers_pending() -> bool {
     PENDING_FINALIZERS.load(Ordering::Acquire) != 0
 }
@@ -3285,29 +3287,61 @@ fn save_context(gc: &ThreadGc) {
 
 /// Cooperative safepoint (ABI `hydro_safepoint`).
 ///
-/// The fast path is a single relaxed load (the slow path re-checks under the
-/// registry lock, which supplies the ordering). If a collection is requested,
-/// the calling thread saves its context, parks, and waits until the collector
-/// has swept and cleared the request. Generated code calls this at every
-/// function entry and loop backedge; every allocation and blocking operation
-/// calls it too.
-#[inline]
+/// The fast path is a relaxed GC-request load plus the two pending-work
+/// counters; only a pending callback/finalizer or a requested collection
+/// leaves the inline code. If a collection is requested, the calling thread
+/// saves its context, parks, and waits until the collector has swept and
+/// cleared the request. Generated code calls this at every function entry and
+/// loop backedge; every allocation and blocking operation calls it too.
+#[inline(always)]
 pub(crate) fn safepoint() {
     // Callbacks queued by an earlier collection run here: a safepoint is
     // outside every GC lock and generated code's live values are described by
     // the precise shadow stack. Never run them while a collection is trying
     // to stop this thread.
-    if !GC_REQUESTED.load(Ordering::Relaxed) {
-        if weakref_callbacks_pending() {
-            run_pending_weakref_callbacks();
-        }
-        if finalizers_pending() {
-            let _ = run_pending_finalizers();
-        }
-    }
-    if !GC_REQUESTED.load(Ordering::Relaxed) {
+    if GC_REQUESTED.load(Ordering::Relaxed) {
+        safepoint_slow();
         return;
     }
+    if !weakref_callbacks_pending() && !finalizers_pending() {
+        return;
+    }
+    safepoint_callbacks();
+}
+
+/// Runs queued weakref callbacks and finalizers off the safepoint fast path,
+/// then parks if a collection was requested while they ran.
+#[cold]
+#[inline(never)]
+fn safepoint_callbacks() {
+    if weakref_callbacks_pending() {
+        if GC_REQUESTED.load(Ordering::Relaxed) {
+            safepoint_slow();
+            return;
+        }
+        run_pending_weakref_callbacks();
+        if GC_REQUESTED.load(Ordering::Relaxed) {
+            safepoint_slow();
+            return;
+        }
+    }
+    if finalizers_pending() {
+        if GC_REQUESTED.load(Ordering::Relaxed) {
+            safepoint_slow();
+            return;
+        }
+        let _ = run_pending_finalizers();
+        if GC_REQUESTED.load(Ordering::Relaxed) {
+            safepoint_slow();
+        }
+    }
+}
+
+/// Slow safepoint: save this thread's context, publish roots and park until
+/// the requested collection clears the request.
+#[cold]
+#[inline(never)]
+fn safepoint_slow() {
     let Some(gc) = current_gc() else {
         return;
     };

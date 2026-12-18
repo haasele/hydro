@@ -31,7 +31,7 @@
 //! `byteorder`, sign-extension and overflow rules; `from_bytes` keeps arbitrary
 //! precision through the heap `BigInt` path.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::io::{BufRead as _, IsTerminal, Read as _, Write as _};
 use std::sync::atomic::Ordering;
@@ -127,6 +127,41 @@ pub(crate) fn call(
     argc: usize,
     argv: *const i64,
 ) -> i64 {
+    let instance_state = value::as_instance(obj);
+    if let Some(state) = instance_state {
+        if !name.is_null() && name_len > 0 && name_len <= isize::MAX as usize {
+            // SAFETY: the ABI contract guarantees `name..name+name_len` readable.
+            let bytes = unsafe { std::slice::from_raw_parts(name, name_len) };
+            return match try_cached_plain_method_call(obj, state, bytes, name as usize, argc, argv)
+            {
+                Ok(result) => result,
+                Err(probe) => call_slow(obj, name, name_len, argc, argv, instance_state, probe),
+            };
+        }
+    }
+    call_slow(obj, name, name_len, argc, argv, instance_state, 0)
+}
+
+/// `plain_probe` records what the cached plain-instance prelude observed:
+/// `0` no probe ran (non-instance or unusable name), `1` the cache missed and
+/// the direct-plan fallback still runs, `2` the cached shape handled the call
+/// but could not bind the arguments so the generic methods continue.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn call_slow(
+    obj: i64,
+    name: *const u8,
+    name_len: usize,
+    argc: usize,
+    argv: *const i64,
+    instance_state: Option<&'static value::InstanceState>,
+    plain_probe: u8,
+) -> i64 {
+    // Direct plain generated wrapper hits above rely on the generated frame's
+    // own `hydro_frame_enter` recursion check. Every other path (file/native/
+    // builtin/fallback calls, cache misses, binding failures and shadowed
+    // attributes) charges the call budget here exactly as before.
     let Some(_recursion) = crate::fiber::enter_python_call() else {
         return crate::fiber::recursion_error();
     };
@@ -142,35 +177,15 @@ pub(crate) fn call(
             }
         }
     }
-    let instance_state = value::as_instance(obj);
     let is_instance = instance_state.is_some();
     if let Some(state) = instance_state {
         if !name.is_null() && name_len > 0 && name_len <= isize::MAX as usize {
             // SAFETY: the ABI contract guarantees `name..name+name_len` readable.
             let bytes = unsafe { std::slice::from_raw_parts(name, name_len) };
-            let class = state.class;
-            let heap_generation = crate::heap::generation();
-            let epoch = value::class_epoch();
-            let instance_generation = state.attrs.generation();
-            let mut cache_handled = false;
-            if let Some(result) = try_cached_plain_method_call(
-                obj,
-                class,
-                &state.attrs,
-                bytes,
-                name as usize,
-                heap_generation,
-                epoch,
-                instance_generation,
-                argc,
-                argv,
-            ) {
-                cache_handled = true;
-                if let Some(result) = result {
-                    return result;
-                }
-            }
-            if !cache_handled {
+            if plain_probe == 1 {
+                let class = state.class;
+                let heap_generation = crate::heap::generation();
+                let epoch = value::class_epoch();
                 let plan = method_dispatch_plan_for_bytes(class, name as usize, bytes);
                 if plan.plain
                     && plan.direct_entry != 0
@@ -1042,6 +1057,7 @@ pub(crate) struct DefiningClassGuard {
 
 impl DefiningClassGuard {
     /// Makes `class` the defining class until the guard is dropped.
+    #[inline(always)]
     pub(crate) fn enter(class: i64) -> Self {
         let previous = if class == NONE {
             None
@@ -1053,6 +1069,7 @@ impl DefiningClassGuard {
 }
 
 impl Drop for DefiningClassGuard {
+    #[inline(always)]
     fn drop(&mut self) {
         if let Some(previous) = self.previous {
             DEFINING_CLASS.with(|slot| slot.set(previous));
@@ -5902,6 +5919,7 @@ const METHOD_PLAN_SLOTS: usize = 1024;
 const INSTANCE_ATTR_SLOTS: usize = 2048;
 const PLAIN_GET_SLOTS: usize = 1024;
 const PLAIN_METHOD_CALL_SLOTS: usize = 1024;
+const PLAIN_RECEIVER_SLOTS: usize = 1024;
 
 /// Attribute names up to this length live inline in a cache slot, so
 /// replacing a slot never allocates for the common identifiers.
@@ -6099,7 +6117,9 @@ const PLAIN_GET_PROPERTY: u8 = 1;
 /// live `__dict__`/reserved payload exists; `PLAIN_GET_PROPERTY` entries cache
 /// the validated direct getter wrapper of a data-descriptor property. Both
 /// tags share one direct-mapped slot so repeated `self.x` reads and property
-/// reads each cost one TLS probe.
+/// reads each cost one TLS probe. The value entry's generation alone proves
+/// the absence of a live `__dict__` and reserved attributes: every mutation
+/// of either bumps the table generation.
 #[derive(Clone, Copy)]
 struct PlainGetSlot {
     heap_generation: u64,
@@ -6113,7 +6133,6 @@ struct PlainGetSlot {
     name_bytes: [u8; INLINE_NAME],
     name_len: u8,
     kind: u8,
-    valid: bool,
 }
 
 const EMPTY_PLAIN_GET_SLOT: PlainGetSlot = PlainGetSlot {
@@ -6127,15 +6146,20 @@ const EMPTY_PLAIN_GET_SLOT: PlainGetSlot = PlainGetSlot {
     name_bytes: [0; INLINE_NAME],
     name_len: 0,
     kind: PLAIN_GET_VALUE,
-    valid: false,
 };
+
+const PLAIN_CALL_SHADOW: u8 = 1 << 0;
+const PLAIN_CALL_ZERO_ARG: u8 = 1 << 1;
 
 /// Combined plain-method call cache for `a.m()` keyed by
 /// `(heap generation, class epoch, class, instance, instance generation,
-/// raw name pointer + bytes)`. Stores the resolved direct method plan plus
+/// raw name pointer + bytes)`. Stores the resolved direct method plan plus,
+/// in the hot prefix, the zero-argument wrapper entry and defining class,
 /// whether an instance attribute currently shadows the method and, if so, the
 /// shadow value for that instance generation. Only populated for direct plain
-/// plans with no live `__dict__` and no reserved payload.
+/// plans with no live `__dict__`, no reserved payload and a validated direct
+/// wrapper entry; the caller's instance-generation and class-epoch checks
+/// cover both the shadow value and the plan shape.
 #[derive(Clone, Copy)]
 struct PlainMethodCallSlot {
     heap_generation: u64,
@@ -6143,12 +6167,15 @@ struct PlainMethodCallSlot {
     class: i64,
     instance: i64,
     instance_generation: u64,
-    plan: MethodDispatchPlan,
-    shadow_value: i64,
+    function: i64,
+    direct_entry: usize,
+    /// Defining class for zero-argument `super()`, or `0` when none.
+    defining: i64,
     name_bytes: [u8; INLINE_NAME],
     name_len: u8,
-    valid: bool,
-    shadow: bool,
+    flags: u8,
+    plan: MethodDispatchPlan,
+    shadow_value: i64,
 }
 
 const EMPTY_PLAIN_METHOD_CALL_SLOT: PlainMethodCallSlot = PlainMethodCallSlot {
@@ -6157,12 +6184,47 @@ const EMPTY_PLAIN_METHOD_CALL_SLOT: PlainMethodCallSlot = PlainMethodCallSlot {
     class: 0,
     instance: 0,
     instance_generation: 0,
-    plan: EMPTY_METHOD_DISPATCH_PLAN,
-    shadow_value: NONE,
+    function: 0,
+    direct_entry: 0,
+    defining: 0,
     name_bytes: [0; INLINE_NAME],
     name_len: 0,
-    valid: false,
-    shadow: false,
+    flags: 0,
+    plan: EMPTY_METHOD_DISPATCH_PLAN,
+    shadow_value: NONE,
+};
+
+/// Compact method-receiver predicate cache keyed by
+/// `(heap generation, class epoch, class, raw name pointer + bytes)`. For a
+/// generated method it validates the cached function shape through the
+/// function's `full_entry` and call-shape `flags` (the class epoch covers
+/// namespace changes and `__code__`/default reassignment; `flags` covers the
+/// definition-time metadata C-API path that does not bump the epoch). Entries
+/// with no callable method (`func_ptr == 0`) are answered solely by the
+/// generation, class-epoch and class keys.
+#[derive(Clone, Copy)]
+struct PlainReceiverSlot {
+    heap_generation: u64,
+    epoch: u64,
+    class: i64,
+    func_ptr: usize,
+    full_entry: usize,
+    flags: u32,
+    name_bytes: [u8; INLINE_NAME],
+    name_len: u8,
+    receiver_plain: bool,
+}
+
+const EMPTY_PLAIN_RECEIVER_SLOT: PlainReceiverSlot = PlainReceiverSlot {
+    heap_generation: 0,
+    epoch: 0,
+    class: 0,
+    func_ptr: 0,
+    full_entry: 0,
+    flags: 0,
+    name_bytes: [0; INLINE_NAME],
+    name_len: 0,
+    receiver_plain: false,
 };
 
 thread_local! {
@@ -6176,15 +6238,17 @@ thread_local! {
         const { [const { Cell::new(EMPTY_INSTANCE_ATTR_SLOT) }; INSTANCE_ATTR_SLOTS] };
     static METHOD_PLANS: [Cell<MethodPlanSlot>; METHOD_PLAN_SLOTS] =
         const { [const { Cell::new(EMPTY_METHOD_PLAN_SLOT) }; METHOD_PLAN_SLOTS] };
-    static PLAIN_GET: [Cell<PlainGetSlot>; PLAIN_GET_SLOTS] =
-        const { [const { Cell::new(EMPTY_PLAIN_GET_SLOT) }; PLAIN_GET_SLOTS] };
-    static PLAIN_METHOD_CALLS: [Cell<PlainMethodCallSlot>; PLAIN_METHOD_CALL_SLOTS] =
-        const { [const { Cell::new(EMPTY_PLAIN_METHOD_CALL_SLOT) }; PLAIN_METHOD_CALL_SLOTS] };
+    static PLAIN_GET: UnsafeCell<[PlainGetSlot; PLAIN_GET_SLOTS]> =
+        const { UnsafeCell::new([EMPTY_PLAIN_GET_SLOT; PLAIN_GET_SLOTS]) };
+    static PLAIN_METHOD_CALLS: UnsafeCell<[PlainMethodCallSlot; PLAIN_METHOD_CALL_SLOTS]> =
+        const { UnsafeCell::new([EMPTY_PLAIN_METHOD_CALL_SLOT; PLAIN_METHOD_CALL_SLOTS]) };
+    static PLAIN_RECEIVERS: UnsafeCell<[PlainReceiverSlot; PLAIN_RECEIVER_SLOTS]> =
+        const { UnsafeCell::new([EMPTY_PLAIN_RECEIVER_SLOT; PLAIN_RECEIVER_SLOTS]) };
 }
 
 /// Direct-mapped inline-cache index from raw name-pointer bits and an integer
 /// key. No string hashing: stored names are validated by content on hit.
-#[inline]
+#[inline(always)]
 fn inline_slot_index(ptr_bits: usize, key: u64, slots: usize) -> usize {
     let mut hash = (ptr_bits as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ key.wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -6192,6 +6256,28 @@ fn inline_slot_index(ptr_bits: usize, key: u64, slots: usize) -> usize {
     hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
     hash ^= hash >> 32;
     (hash as usize) & (slots - 1)
+}
+
+/// Compares a cached inline attribute name against raw ABI bytes without an
+/// out-of-line `bcmp` call for the common short identifiers.
+#[inline(always)]
+fn inline_name_matches(stored: &[u8; INLINE_NAME], stored_len: u8, bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if usize::from(stored_len) != len {
+        return false;
+    }
+    match len {
+        0 => true,
+        1 => stored[0] == bytes[0],
+        2 => stored[0..2] == bytes[0..2],
+        3 => stored[0..3] == bytes[0..3],
+        4 => stored[0..4] == bytes[0..4],
+        5 => stored[0..5] == bytes[0..5],
+        6 => stored[0..6] == bytes[0..6],
+        7 => stored[0..7] == bytes[0..7],
+        8 => stored[0..8] == bytes[0..8],
+        _ => &stored[..len] == bytes,
+    }
 }
 
 /// Whether `class` is a plain user class: it exists, is not a cached native
@@ -6298,15 +6384,22 @@ fn plain_hooks_defined(class: i64, mro: &[i64]) -> bool {
 /// Whether an instance carries a reserved native payload (scalar, container
 /// or path). A table that never stored one answers all three probes with a
 /// single atomic load instead of locking/scanning for each.
-#[inline]
+#[inline(always)]
 fn instance_has_special_payload_attrs(obj: i64, attrs: &value::Attributes) -> bool {
     if !attrs.may_have_reserved_attrs() {
         return false;
     }
-    if value::scalar_payload(obj).is_some() || value::container_payload(obj).is_some() {
-        return true;
-    }
-    value::as_path(obj).is_some()
+    instance_native_payload_present(obj)
+}
+
+/// Cold payload probes for [`instance_has_special_payload_attrs`] once the
+/// table has stored at least one reserved entry.
+#[cold]
+#[inline(never)]
+fn instance_native_payload_present(obj: i64) -> bool {
+    value::scalar_payload(obj).is_some()
+        || value::container_payload(obj).is_some()
+        || value::as_path(obj).is_some()
 }
 
 #[inline]
@@ -6315,18 +6408,6 @@ fn plain_instance_has_special_payload(obj: i64) -> bool {
         Some(attrs) => instance_has_special_payload_attrs(obj, attrs),
         None => false,
     }
-}
-
-/// The class of a real instance with no scalar/container payload when it is a
-/// plain class; `None` keeps receivers with special native branches on the
-/// slow path.
-fn plain_instance_class_of(obj: i64) -> Option<i64> {
-    let state = value::as_instance(obj)?;
-    let class = state.class;
-    if !plain_class(class) || instance_has_special_payload_attrs(obj, &state.attrs) {
-        return None;
-    }
-    Some(class)
 }
 
 #[inline]
@@ -6868,7 +6949,7 @@ fn fill_direct_method_args(
     bound: Option<i64>,
     prefix: usize,
     supplied: usize,
-    plan: MethodDispatchPlan,
+    plan: &MethodDispatchPlan,
     args: &[i64],
 ) -> Option<()> {
     if let Some(receiver) = bound {
@@ -6888,87 +6969,170 @@ fn fill_direct_method_args(
     Some(())
 }
 
-#[inline]
+#[inline(always)]
 fn plain_method_buffer_error(obj: i64, attr: &str, argc: usize, argv: *const i64) -> Option<i64> {
-    if argc > 0 && (argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>()) {
-        Some(type_error(format!(
-            "{}.{}() received {} argument(s) without an argument buffer",
-            value::type_name_of(obj),
-            attr,
-            argc
-        )))
-    } else {
-        None
+    if argc == 0 || (!argv.is_null() && argc <= isize::MAX as usize / std::mem::size_of::<i64>()) {
+        return None;
+    }
+    Some(type_error(format!(
+        "{}.{}() received {} argument(s) without an argument buffer",
+        value::type_name_of(obj),
+        attr,
+        argc
+    )))
+}
+
+enum CachedPlainCall {
+    Shadow(i64),
+    ZeroArg {
+        function: i64,
+        entry: usize,
+        defining: i64,
+    },
+    General(usize),
+}
+
+/// Result of the combined plain-method call cache. `Ok` carries the call
+/// result; `Err(1)` means the cache missed and the direct-plan fallback still
+/// runs; `Err(2)` means the cached shape handled the call but could not bind
+/// the arguments so the generic methods continue.
+#[inline(always)]
+fn try_cached_plain_method_call(
+    obj: i64,
+    state: &'static value::InstanceState,
+    bytes: &[u8],
+    raw_name_ptr: usize,
+    argc: usize,
+    argv: *const i64,
+) -> Result<i64, u8> {
+    if bytes.len() > INLINE_NAME {
+        return Err(1);
+    }
+    let class = state.class;
+    let attrs = &state.attrs;
+    let heap_generation = crate::heap::generation();
+    let epoch = value::class_epoch();
+    let instance_generation = attrs.generation();
+    let index = inline_slot_index(raw_name_ptr, obj as u64, PLAIN_METHOD_CALL_SLOTS);
+    let slot_ptr = PLAIN_METHOD_CALLS.with(|cache| unsafe {
+        // SAFETY: the thread-local slot array lives for the thread; the
+        // reference below is read before any user code runs.
+        (&(*cache.get())[index]) as *const PlainMethodCallSlot
+    });
+    let hit = {
+        // SAFETY: single-threaded thread-local slot array; the reference is
+        // used only before any user code runs.
+        let slot = unsafe { &*slot_ptr };
+        let flags = slot.flags;
+        if slot.heap_generation != heap_generation
+            || slot.epoch != epoch
+            || slot.class != class
+            || slot.instance != obj
+            || slot.instance_generation != instance_generation
+            || !inline_name_matches(&slot.name_bytes, slot.name_len, bytes)
+        {
+            return Err(1);
+        }
+        // The slot is only stored after its direct entry validated, and
+        // `function.__code__` reassignment bumps the class epoch (see
+        // `setattr`), so a hit under the validated epoch stays valid without
+        // repeating `direct_entry_valid`. The instance generation check
+        // covers shadow changes and live-dict/reserved-attribute changes.
+        if flags & PLAIN_CALL_SHADOW != 0 {
+            CachedPlainCall::Shadow(slot.shadow_value)
+        } else if argc == 0 && flags & PLAIN_CALL_ZERO_ARG != 0 {
+            CachedPlainCall::ZeroArg {
+                function: slot.function,
+                entry: slot.direct_entry,
+                defining: slot.defining,
+            }
+        } else {
+            CachedPlainCall::General(index)
+        }
+    };
+    match hit {
+        CachedPlainCall::Shadow(value) => {
+            Ok(plain_method_shadow_call(obj, value, bytes, argc, argv))
+        }
+        CachedPlainCall::ZeroArg {
+            function,
+            entry,
+            defining,
+        } => {
+            let _defining_guard = if defining != 0 {
+                Some(DefiningClassGuard::enter(defining))
+            } else {
+                None
+            };
+            let args = [obj];
+            Ok(builtins::call_generated_plain_entry_unguarded_argv(
+                function,
+                entry,
+                args.as_ptr(),
+            ))
+        }
+        CachedPlainCall::General(index) => {
+            match plain_method_general_cache_call(obj, class, index, bytes, argc, argv) {
+                Some(result) => Ok(result),
+                None => Err(2),
+            }
+        }
     }
 }
 
-/// `Some(outcome)` on a combined-cache hit, where `outcome` is `None` when the
-/// resolved direct plan cannot bind the supplied arguments and the caller must
-/// fall through to the slow paths. `None` means the cache missed.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn try_cached_plain_method_call(
+/// Cached shadowed method call: the instance attribute shadows the method, so
+/// the call budget is charged and the attribute's callable is invoked with the
+/// original argument buffer.
+#[cold]
+#[inline(never)]
+fn plain_method_shadow_call(
     obj: i64,
-    class: i64,
-    attrs: &value::Attributes,
+    attribute: i64,
     bytes: &[u8],
-    raw_name_ptr: usize,
-    heap_generation: u64,
-    epoch: u64,
-    instance_generation: u64,
     argc: usize,
     argv: *const i64,
-) -> Option<Option<i64>> {
-    if bytes.len() > INLINE_NAME {
-        return None;
-    }
-    let index = inline_slot_index(raw_name_ptr, obj as u64, PLAIN_METHOD_CALL_SLOTS);
-    let slot = PLAIN_METHOD_CALLS.with(|cache| cache[index].get());
-    if !(slot.valid
-        && slot.heap_generation == heap_generation
-        && slot.epoch == epoch
-        && slot.class == class
-        && slot.instance == obj
-        && slot.instance_generation == instance_generation
-        && usize::from(slot.name_len) == bytes.len()
-        && &slot.name_bytes[..bytes.len()] == bytes
-        && slot.plan.plain
-        && slot.plan.direct_entry != 0)
-    {
-        return None;
-    }
-    if attrs.live_dict().is_some() || attrs.may_have_reserved_attrs() {
-        return None;
-    }
-    // SAFETY: the slot content was validated as UTF-8 before storage, and a
-    // hit compares the raw bytes by content.
+) -> i64 {
+    let Some(_recursion) = crate::fiber::enter_python_call() else {
+        return crate::fiber::recursion_error();
+    };
+    // SAFETY: the slot content was validated as UTF-8 before storage, and
+    // a hit compares the raw bytes by content.
     let attr = unsafe { std::str::from_utf8_unchecked(bytes) };
     if let Some(error) = plain_method_buffer_error(obj, attr, argc, argv) {
-        return Some(Some(error));
+        return error;
     }
-    if !direct_entry_valid(slot.plan.function, slot.plan.direct_entry, slot.plan.arity) {
-        return None;
+    builtins::call(attribute, argc, argv)
+}
+
+/// Cached plain-method call that supplies arguments or cannot use the
+/// zero-argument wrapper shortcut. Re-reads the cached plan only after the
+/// cache hit validated the slot, so the zero-argument path never copies it.
+#[inline(never)]
+fn plain_method_general_cache_call(
+    obj: i64,
+    class: i64,
+    index: usize,
+    bytes: &[u8],
+    argc: usize,
+    argv: *const i64,
+) -> Option<i64> {
+    let plan = PLAIN_METHOD_CALLS.with(|cache| unsafe {
+        // SAFETY: single-threaded thread-local slot array; read only.
+        (*cache.get())[index].plan
+    });
+    if argc > 0 && (argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>()) {
+        // Preserve `methods::call`'s guard precedence for malformed argument
+        // buffers on the general path.
+        let Some(_recursion) = crate::fiber::enter_python_call() else {
+            return Some(crate::fiber::recursion_error());
+        };
+        // SAFETY: see `plain_method_shadow_call` for the UTF-8 invariant.
+        let attr = unsafe { std::str::from_utf8_unchecked(bytes) };
+        if let Some(error) = plain_method_buffer_error(obj, attr, argc, argv) {
+            return Some(error);
+        }
     }
-    if slot.shadow {
-        return Some(Some(builtins::call(slot.shadow_value, argc, argv)));
-    }
-    if argc == 0
-        && slot.plan.kind == MethodKind::Normal
-        && slot.plan.arity == 1
-        && slot.plan.required <= 1
-    {
-        let _defining_guard = slot.plan.defining.map(DefiningClassGuard::enter);
-        let args = [obj];
-        return Some(Some(builtins::call_generated_plain_entry_unguarded(
-            slot.plan.function,
-            slot.plan.direct_entry,
-            1,
-            args.as_ptr(),
-        )));
-    }
-    Some(invoke_plain_direct_method(
-        obj, class, slot.plan, argc, argv,
-    ))
+    invoke_plain_direct_method(obj, class, &plan, argc, argv)
 }
 
 /// Invokes a direct plain method plan whose function and generated wrapper
@@ -6977,7 +7141,7 @@ fn try_cached_plain_method_call(
 fn invoke_plain_direct_method(
     obj: i64,
     class: i64,
-    plan: MethodDispatchPlan,
+    plan: &MethodDispatchPlan,
     argc: usize,
     argv: *const i64,
 ) -> Option<i64> {
@@ -7054,13 +7218,26 @@ fn plain_method_call_cache_store(
     slot.class = class;
     slot.instance = obj;
     slot.instance_generation = instance_generation;
+    slot.function = plan.function;
+    slot.direct_entry = plan.direct_entry;
+    slot.defining = plan.defining.unwrap_or(0);
     slot.name_len = bytes.len() as u8;
     slot.name_bytes[..bytes.len()].copy_from_slice(bytes);
-    slot.valid = true;
+    let mut flags = 0u8;
+    if shadow.is_some() {
+        flags |= PLAIN_CALL_SHADOW;
+    }
+    if plan.kind == MethodKind::Normal && plan.arity == 1 && plan.required <= 1 {
+        flags |= PLAIN_CALL_ZERO_ARG;
+    }
+    slot.flags = flags;
     slot.plan = plan;
-    slot.shadow = shadow.is_some();
     slot.shadow_value = shadow.unwrap_or(NONE);
-    PLAIN_METHOD_CALLS.with(|cache| cache[index].set(slot));
+    // SAFETY: single-threaded thread-local slot array; the reference is used
+    // only to store the freshly built slot without user code in between.
+    PLAIN_METHOD_CALLS.with(|cache| unsafe {
+        (*cache.get())[index] = slot;
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7099,7 +7276,7 @@ fn direct_plain_method_call(
     if let Some(attribute) = shadow {
         return Some(builtins::call(attribute, argc, argv));
     }
-    invoke_plain_direct_method(obj, class, plan, argc, argv)
+    invoke_plain_direct_method(obj, class, &plan, argc, argv)
 }
 
 fn direct_property_accessor(function: i64, expected_arity: usize) -> Option<(i64, usize)> {
@@ -7342,9 +7519,10 @@ enum PlainGetHit {
 }
 
 /// Check the combined plain-instance attribute read cache. Value entries
-/// validate the instance generation plus live-dict/reserved absence; property
-/// entries validate the payload absence and return the cached getter wrapper.
-#[inline]
+/// validate the instance generation, which also covers live-dict and reserved
+/// attribute changes because every such mutation bumps it; property entries
+/// validate the payload absence and return the cached getter wrapper.
+#[inline(always)]
 fn plain_get_cache_hit(
     obj: i64,
     class: i64,
@@ -7358,23 +7536,28 @@ fn plain_get_cache_hit(
         return None;
     }
     let index = inline_slot_index(raw_name_ptr, obj as u64, PLAIN_GET_SLOTS);
-    let slot = PLAIN_GET.with(|cache| cache[index].get());
-    if !(slot.valid
-        && slot.heap_generation == heap_generation
+    let slot_ptr = PLAIN_GET.with(|cache| unsafe {
+        // SAFETY: single-threaded thread-local slot array; the reference is
+        // read in place before any user code runs.
+        (&(*cache.get())[index]) as *const PlainGetSlot
+    });
+    // SAFETY: single-threaded thread-local slot array; no user code or
+    // callback runs while this reference is alive.
+    let slot = unsafe { &*slot_ptr };
+    if !(slot.heap_generation == heap_generation
         && slot.epoch == epoch
         && slot.class == class
         && slot.instance == obj
-        && usize::from(slot.name_len) == bytes.len()
-        && &slot.name_bytes[..bytes.len()] == bytes)
+        && inline_name_matches(&slot.name_bytes, slot.name_len, bytes))
     {
         return None;
     }
     match slot.kind {
         PLAIN_GET_VALUE => {
-            if slot.attrs_generation == attrs.generation()
-                && attrs.live_dict().is_none()
-                && !attrs.may_have_reserved_attrs()
-            {
+            // The entry was stored while no live `__dict__` or reserved
+            // payload existed, and an unchanged generation proves both still
+            // hold: every insertion of either bumps `version`.
+            if slot.attrs_generation == attrs.generation() {
                 Some(PlainGetHit::Value(slot.payload))
             } else {
                 None
@@ -7430,8 +7613,11 @@ fn plain_get_cache_store_value(
     slot.name_len = bytes.len() as u8;
     slot.name_bytes[..bytes.len()].copy_from_slice(bytes);
     slot.kind = PLAIN_GET_VALUE;
-    slot.valid = true;
-    PLAIN_GET.with(|cache| cache[index].set(slot));
+    // SAFETY: single-threaded thread-local slot array; the reference is used
+    // only to store the freshly built slot without user code in between.
+    PLAIN_GET.with(|cache| unsafe {
+        (*cache.get())[index] = slot;
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7467,8 +7653,11 @@ fn plain_get_cache_store_property(
     slot.name_len = bytes.len() as u8;
     slot.name_bytes[..bytes.len()].copy_from_slice(bytes);
     slot.kind = PLAIN_GET_PROPERTY;
-    slot.valid = true;
-    PLAIN_GET.with(|cache| cache[index].set(slot));
+    // SAFETY: single-threaded thread-local slot array; the reference is used
+    // only to store the freshly built slot without user code in between.
+    PLAIN_GET.with(|cache| unsafe {
+        (*cache.get())[index] = slot;
+    });
 }
 
 /// Invokes a validated direct property getter wrapper entry.
@@ -7478,6 +7667,7 @@ fn invoke_plain_property_getter(getter: i64, getter_entry: usize, obj: i64) -> i
     builtins::call_generated_plain_entry(getter, getter_entry, 1, args.as_ptr())
 }
 
+#[inline(always)]
 fn plain_instance_getattr_bytes(obj: i64, bytes: &[u8], raw_name_ptr: usize) -> Option<i64> {
     let state = value::as_instance(obj)?;
     let class = state.class;
@@ -7502,6 +7692,18 @@ fn plain_instance_getattr_bytes(obj: i64, bytes: &[u8], raw_name_ptr: usize) -> 
             }
         });
     }
+    plain_instance_getattr_miss(obj, class, attrs, bytes, raw_name_ptr)
+}
+
+#[cold]
+#[inline(never)]
+fn plain_instance_getattr_miss(
+    obj: i64,
+    class: i64,
+    attrs: &value::Attributes,
+    bytes: &[u8],
+    raw_name_ptr: usize,
+) -> Option<i64> {
     if bytes == b"__class__" || bytes == b"__dict__" || bytes == b"__flags__" {
         return None;
     }
@@ -7771,6 +7973,208 @@ fn plain_instance_method_call(
     ))
 }
 
+/// Whether a generated wrapper function still has the positional wrapper
+/// shape `build_method_dispatch_plan` records as `receiver_plain`.
+#[inline]
+fn receiver_plain_function_shape(func: &value::FunctionObj) -> bool {
+    if func.signature.is_empty() || func.full_entry == 0 {
+        return false;
+    }
+    matches!(&func.body, value::FunctionBody::Wrapper { .. })
+        && func
+            .signature
+            .iter()
+            .all(|param| param.kind != ParamKind::KwOnly)
+}
+
+/// Compact predicate-cache probe for `plain_method_receiver_bytes`. The slot
+/// is keyed by `(heap generation, class epoch, class, name bytes)`. A hit
+/// revalidates the cached function's `full_entry` and call-shape flags through
+/// the cached function pointer, covering definition-time metadata C-API
+/// mutations; class epoch changes already invalidate namespace and
+/// `__code__`/defaults reassignment. A shape-token mismatch is rare and
+/// recomputes the answer out of line.
+#[inline(always)]
+fn plain_receiver_cache_get(
+    class: i64,
+    bytes: &[u8],
+    raw_name_ptr: usize,
+    heap_generation: u64,
+    epoch: u64,
+) -> Option<bool> {
+    if bytes.len() > INLINE_NAME {
+        return None;
+    }
+    let index = inline_slot_index(raw_name_ptr, class as u64, PLAIN_RECEIVER_SLOTS);
+    let slot_ptr = PLAIN_RECEIVERS.with(|cache| unsafe {
+        // SAFETY: the thread-local slot array lives for the thread; the
+        // references below are read before any user code runs.
+        (&mut (*cache.get())[index]) as *mut PlainReceiverSlot
+    });
+    // SAFETY: single-threaded thread-local slot array; no user code runs
+    // while this reference is alive.
+    let slot = unsafe { &*slot_ptr };
+    if !(slot.heap_generation == heap_generation
+        && slot.epoch == epoch
+        && slot.class == class
+        && inline_name_matches(&slot.name_bytes, slot.name_len, bytes))
+    {
+        return None;
+    }
+    let func_ptr = slot.func_ptr;
+    if func_ptr == 0 {
+        return Some(slot.receiver_plain);
+    }
+    // SAFETY: the slot is stored with a live function pointer, and the heap
+    // generation and class epoch checks above prove no collection or reload
+    // invalidated it. The pointer stays alive while the class owns the
+    // function.
+    let func = unsafe { &*(func_ptr as *const value::FunctionObj) };
+    if func.full_entry == slot.full_entry && func.flags == slot.flags {
+        return Some(slot.receiver_plain);
+    }
+    Some(plain_receiver_revalidate(
+        func,
+        index,
+        heap_generation,
+        epoch,
+    ))
+}
+
+/// Recomputes a plain-receiver answer after a definition-time C-API metadata
+/// mutation changed the cached function's call shape without bumping the
+/// class epoch.
+#[cold]
+#[inline(never)]
+fn plain_receiver_revalidate(
+    func: &value::FunctionObj,
+    index: usize,
+    heap_generation: u64,
+    epoch: u64,
+) -> bool {
+    let answer = receiver_plain_function_shape(func);
+    if value::class_epoch() == epoch && crate::heap::generation() == heap_generation {
+        PLAIN_RECEIVERS.with(|cache| {
+            // SAFETY: single-threaded thread-local slot array; no user code
+            // runs here and the caller validated the slot at `index`.
+            let slot = unsafe { &mut (*cache.get())[index] };
+            slot.receiver_plain = answer;
+            slot.full_entry = func.full_entry;
+            slot.flags = func.flags;
+        });
+    }
+    answer
+}
+
+fn plain_receiver_cache_store(
+    class: i64,
+    bytes: &[u8],
+    raw_name_ptr: usize,
+    heap_generation: u64,
+    epoch: u64,
+    plan: MethodDispatchPlan,
+) {
+    if bytes.len() > INLINE_NAME {
+        return;
+    }
+    let index = inline_slot_index(raw_name_ptr, class as u64, PLAIN_RECEIVER_SLOTS);
+    let mut slot = EMPTY_PLAIN_RECEIVER_SLOT;
+    slot.heap_generation = heap_generation;
+    slot.epoch = epoch;
+    slot.class = class;
+    slot.name_len = bytes.len() as u8;
+    slot.name_bytes[..bytes.len()].copy_from_slice(bytes);
+    let property = plan.kind == MethodKind::Property;
+    slot.receiver_plain = plan.plain && plan.receiver_plain;
+    if !property && plan.function != 0 {
+        if let Some(func) = value::as_function(plan.function) {
+            slot.func_ptr = func as *const value::FunctionObj as usize;
+            slot.full_entry = func.full_entry;
+            slot.flags = func.flags;
+        } else {
+            slot.receiver_plain = false;
+        }
+    } else {
+        slot.receiver_plain = false;
+    }
+    // SAFETY: single-threaded thread-local slot array; the reference is used
+    // only to store the freshly built slot without user code in between.
+    PLAIN_RECEIVERS.with(|cache| unsafe {
+        (*cache.get())[index] = slot;
+    });
+}
+
+/// Special attribute names whose read semantics a direct method dispatch must
+/// preserve rather than treat as plain method names.
+#[inline(always)]
+fn is_special_receiver_name(bytes: &[u8]) -> bool {
+    bytes.is_empty() || bytes == b"__class__" || bytes == b"__dict__" || bytes == b"__flags__"
+}
+
+/// Non-instance receiver arm of `plain_method_receiver_bytes`: file objects,
+/// plain native builtins, special attribute names and native deque/memory-io
+/// method surfaces.
+#[cold]
+#[inline(never)]
+fn plain_method_receiver_non_instance(obj: i64, bytes: &[u8]) -> bool {
+    if let Some(file) = value::as_file(obj) {
+        return file_plain_method_bytes(file, bytes);
+    }
+    if value::is_plain_builtin(obj) {
+        let receiver_type = value::type_name(obj);
+        return builtin_type_method_names(receiver_type)
+            .is_some_and(|methods| methods.iter().any(|method| method.as_bytes() == bytes));
+    }
+    if is_special_receiver_name(bytes) {
+        return false;
+    }
+    plain_method_receiver_tail(obj, bytes)
+}
+
+/// Native `deque`/`BytesIO`/`StringIO` method surfaces are not generated
+/// wrappers, so they are only consulted after the plain-plan miss. A non-UTF-8
+/// name can never name one of those methods.
+#[cold]
+#[inline(never)]
+fn plain_method_receiver_tail(obj: i64, bytes: &[u8]) -> bool {
+    let Ok(name) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    if crate::modules::collections::deque_plain_method(obj, name) {
+        return true;
+    }
+    crate::modules::io::memio_plain_method(obj, name)
+}
+
+/// Plain-instance cache miss for `plain_method_receiver_bytes`.
+#[cold]
+#[inline(never)]
+fn plain_method_receiver_instance_miss(
+    obj: i64,
+    class: i64,
+    bytes: &[u8],
+    heap_generation: u64,
+    epoch: u64,
+) -> bool {
+    if is_special_receiver_name(bytes) {
+        // `__class__`, `__dict__` and `__flags__` have special attribute
+        // semantics in getattr that a direct method dispatch must preserve.
+        return false;
+    }
+    if plain_class_epoch(class, epoch) {
+        let raw_name_ptr = bytes.as_ptr() as usize;
+        let plan = method_dispatch_plan_for_bytes(class, raw_name_ptr, bytes);
+        let answer = plan.plain && plan.receiver_plain;
+        if crate::heap::generation() == heap_generation && value::class_epoch() == epoch {
+            plain_receiver_cache_store(class, bytes, raw_name_ptr, heap_generation, epoch, plan);
+        }
+        if answer {
+            return true;
+        }
+    }
+    plain_method_receiver_tail(obj, bytes)
+}
+
 /// Dispatches `obj.<name>` for data attributes of native objects, class
 /// instances, class objects and built-in exception objects.
 ///
@@ -7794,38 +8198,29 @@ fn plain_instance_method_call(
 /// user code ahead of the call, so evaluating arguments after the lookup is
 /// observably identical to evaluating them before the method call.
 pub(crate) fn plain_method_receiver_bytes(obj: i64, bytes: &[u8]) -> bool {
-    if let Some(file) = value::as_file(obj) {
-        return file_plain_method_bytes(file, bytes);
-    }
-    if value::is_plain_builtin(obj) {
-        let receiver_type = value::type_name(obj);
-        return builtin_type_method_names(receiver_type)
-            .is_some_and(|methods| methods.iter().any(|method| method.as_bytes() == bytes));
-    }
-    // `__class__`, `__dict__` and `__flags__` have special attribute semantics
-    // in getattr that a direct method dispatch must preserve.
-    if bytes.is_empty() || bytes == b"__class__" || bytes == b"__dict__" || bytes == b"__flags__" {
-        return false;
-    }
-    if let Some(class) = plain_instance_class_of(obj) {
-        let plan = method_dispatch_plan_for_bytes(class, bytes.as_ptr() as usize, bytes);
-        if plan.plain && plan.receiver_plain {
-            return true;
-        }
-    }
-    // Native `deque`/`BytesIO`/`StringIO` method surfaces are not generated
-    // wrappers, so they are only consulted after the plain-plan miss. A
-    // non-UTF-8 name can never name one of those methods.
-    let Ok(name) = std::str::from_utf8(bytes) else {
-        return false;
+    let Some(state) = value::as_instance(obj) else {
+        return plain_method_receiver_non_instance(obj, bytes);
     };
-    if crate::modules::collections::deque_plain_method(obj, name) {
-        return true;
+    if instance_has_special_payload_attrs(obj, &state.attrs) {
+        if is_special_receiver_name(bytes) {
+            return false;
+        }
+        return plain_method_receiver_tail(obj, bytes);
     }
-    if crate::modules::io::memio_plain_method(obj, name) {
-        return true;
+    let class = state.class;
+    let heap_generation = crate::heap::generation();
+    let epoch = value::class_epoch();
+    match plain_receiver_cache_get(
+        class,
+        bytes,
+        bytes.as_ptr() as usize,
+        heap_generation,
+        epoch,
+    ) {
+        Some(true) => true,
+        Some(false) => plain_method_receiver_tail(obj, bytes),
+        None => plain_method_receiver_instance_miss(obj, class, bytes, heap_generation, epoch),
     }
-    false
 }
 
 pub(crate) fn getattr(obj: i64, name: *const u8, name_len: usize) -> i64 {
@@ -7836,6 +8231,12 @@ pub(crate) fn getattr(obj: i64, name: *const u8, name_len: usize) -> i64 {
             return result;
         }
     }
+    getattr_slow_entry(obj, name, name_len)
+}
+
+#[cold]
+#[inline(never)]
+fn getattr_slow_entry(obj: i64, name: *const u8, name_len: usize) -> i64 {
     let Some(attr) = decode_name_borrowed(name, name_len) else {
         return attribute_error(obj, "");
     };
@@ -11200,6 +11601,9 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
         match attr {
             "__defaults__" => {
                 if value::function_set_defaults(obj, new_value) {
+                    // Default changes alter the required-argument boundary and
+                    // call-shape flags cached in method plans.
+                    value::bump_class_epoch();
                     crate::modules::testinternalcapi::note_rare_func_modification();
                     return NONE;
                 }
@@ -11207,6 +11611,7 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
             }
             "__kwdefaults__" => {
                 if value::function_set_kwdefaults(obj, new_value) {
+                    value::bump_class_epoch();
                     crate::modules::testinternalcapi::note_rare_func_modification();
                     return NONE;
                 }
@@ -11244,6 +11649,11 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
                     }
                 }
                 if value::function_set_code(obj, new_value) {
+                    // `__code__` reassignment swaps the body, arity, entry and
+                    // signature without a class mutation; invalidate cached
+                    // method plans/getters that key on the class epoch instead
+                    // of validating every function shape on the hot path.
+                    value::bump_class_epoch();
                     crate::modules::testinternalcapi::note_rare_func_modification();
                     return NONE;
                 }

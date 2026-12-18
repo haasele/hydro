@@ -665,6 +665,11 @@ pub(crate) struct FiberState {
     /// generator may be awaited; a plain generator is an iterator, not an
     /// awaitable.
     pub(crate) iterable_coroutine: bool,
+    /// Source file and definition line captured when this fiber was created,
+    /// so the never-started frame reports the real `f_code` filename and
+    /// `co_firstlineno` instead of the runtime pseudo-file.
+    unstarted_file: Option<String>,
+    unstarted_line: u32,
     /// Frame object reported by `gi_frame`/`cr_frame`/`ag_frame` before the
     /// first resume, or `NONE`.
     ///
@@ -861,6 +866,8 @@ impl FiberState {
             error: NONE,
             started: false,
             iterable_coroutine: false,
+            unstarted_file: None,
+            unstarted_line: 0,
             unstarted_frame: NONE,
             sent: NONE,
             injected: None,
@@ -1034,15 +1041,22 @@ impl FiberState {
         if self.unstarted_frame != NONE {
             return self.unstarted_frame;
         }
+        let kind_flag = match self.kind {
+            FiberKind::Generator => CO_GENERATOR,
+            FiberKind::Coroutine => CO_COROUTINE,
+            FiberKind::AsyncGenerator => CO_ASYNC_GENERATOR,
+        };
+        let first_line = self.unstarted_line;
         let data = std::sync::Arc::new(exc::FrameData {
             name: self.name.clone(),
             module: std::sync::Mutex::new(String::new()),
-            // The fiber keeps no source-file pointer; every generated body
-            // reports the runtime's conventional pseudo-file.
-            file: "<hydro>".to_string(),
-            first_line: std::sync::atomic::AtomicU32::new(0),
-            line: std::sync::atomic::AtomicU32::new(0),
-            flags: std::sync::atomic::AtomicU32::new(0),
+            file: self
+                .unstarted_file
+                .clone()
+                .unwrap_or_else(|| "<hydro>".to_string()),
+            first_line: std::sync::atomic::AtomicU32::new(first_line),
+            line: std::sync::atomic::AtomicU32::new(first_line),
+            flags: std::sync::atomic::AtomicU32::new(CO_OPTIMIZED | CO_NEWLOCALS | kind_flag),
             argcount: std::sync::atomic::AtomicUsize::new(0),
             trace: std::sync::Mutex::new(NONE),
             trace_lines: std::sync::atomic::AtomicBool::new(true),
@@ -1086,6 +1100,8 @@ impl FiberState {
         self.pending_raise = None;
         self.request = None;
         self.unstarted_frame = NONE;
+        self.unstarted_file = None;
+        self.unstarted_line = 0;
         self.clear_exposed_frames();
         self.saved_frames.clear();
         // The fiber's own precise roots point at the stack that is about to
@@ -1747,6 +1763,9 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
         }
         let previous_bounds = enter_fiber_bounds(ptr);
         CURRENT.with(|cell| cell.set(Some(CurrentFiber { ptr, value })));
+        // Select the fiber's activation stack for the duration of the resume
+        // (one TLS write, restored below), matching `CURRENT`'s lifetime.
+        let previous_frames = exc::switch_frame_stack(&mut (*ptr).saved_frames);
         // CPython swaps `tstate->exc_info` to the fiber's own exception state
         // for the duration of a resume (`gi_exc_state`/`cr_exc_state`), and
         // parks the caller's stack behind it. Restore ours, park theirs. When
@@ -1772,6 +1791,7 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
             crate::heap::set_aux_stack(0, 0, 0, 0);
         }
         CURRENT.with(|cell| cell.set(outer));
+        exc::restore_frame_stack(previous_frames);
         restore_stack_bounds(previous_bounds);
         // The fiber suspended or finished: park its handler stack again and
         // make the caller's current.
@@ -2020,6 +2040,21 @@ pub(crate) fn set_code(value: i64, code: i64) {
     unsafe { (*ptr).code = code };
 }
 
+/// Records the source file and definition line of the function that created
+/// a generator/coroutine, so its pre-start `gi_frame`/`cr_frame` reports the
+/// actual `f_code` metadata before the first resume.
+pub(crate) fn set_unstarted_location(value: i64, file: String, first_line: u32) {
+    let Some(ptr) = value::fiber_raw(value) else {
+        return;
+    };
+    // SAFETY: `fiber_raw` returned a live fiber payload reachable through
+    // `value`; this runs before the fiber is resumed.
+    unsafe {
+        (*ptr).unstarted_file = Some(file);
+        (*ptr).unstarted_line = first_line;
+    }
+}
+
 /// The code object attached to a fiber, or [`NONE`] when none was recorded
 /// yet (see [`set_code`]; [`code_value`] materialises a default on demand).
 pub(crate) fn code(value: i64) -> i64 {
@@ -2082,9 +2117,11 @@ unsafe fn suspended_frame(ptr: *mut FiberState) -> Option<std::sync::Arc<exc::Fr
     }
     let previous = CURRENT.with(Cell::get);
     let previous_bounds = enter_fiber_bounds(ptr);
+    let previous_frames = exc::switch_frame_stack(&mut (*ptr).saved_frames);
     CURRENT.with(|cell| cell.set(Some(CurrentFiber { ptr, value: NONE })));
     let data = exc::frame_at(length - 1);
     CURRENT.with(|cell| cell.set(previous));
+    exc::restore_frame_stack(previous_frames);
     restore_stack_bounds(previous_bounds);
     data
 }

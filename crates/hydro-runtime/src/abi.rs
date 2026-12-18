@@ -13,21 +13,26 @@ use crate::{builtins, container, exc, fiber, format, heap, iter, methods, module
 #[doc(hidden)]
 pub use crate::value::HYDRO_CHAR_CACHE;
 
-/// Non-zero while any thread has a `sys.settrace` callback installed.
+/// Non-zero while any thread has a `sys.settrace` or `sys.setprofile`
+/// callback installed.
 ///
 /// Generated code checks this inline before emitting a `line` event through
-/// [`hydro_set_line`]; with tracing off, pure fast-path statements do not pay
-/// a runtime call. The runtime still updates source lines lazily before calls
-/// that can raise or observe `f_lineno`.
+/// [`hydro_set_line`]; with neither hook installed, pure fast-path statements
+/// and return paths can skip line publishing without a runtime call, while
+/// profile `return` events still observe an exact `f_lineno` whenever either
+/// hook is installed. The runtime still updates source lines lazily before
+/// calls that can raise or observe `f_lineno`.
 #[no_mangle]
 pub static HYDRO_TRACE_LINE_ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 /// Returns whether any thread has a line trace active (used by tests/diagnostics).
+#[inline]
 pub(crate) fn trace_line_active() -> bool {
     HYDRO_TRACE_LINE_ACTIVE.load(Ordering::Relaxed) != 0
 }
 
-/// Adjusts the global line-trace-active counter by one install/uninstall.
+/// Adjusts the global line-trace-active counter by the number of hooks
+/// installed (`delta > 0`) or uninstalled (`delta < 0`).
 pub(crate) fn adjust_trace_line_active(delta: i64) {
     if delta > 0 {
         HYDRO_TRACE_LINE_ACTIVE.fetch_add(delta as u64, Ordering::Relaxed);
@@ -1116,7 +1121,11 @@ fn fiber_new(entry: *const c_uchar, argc: usize, argv: *const i64, kind: fiber::
         }
     };
     match created {
-        Some(fiber) => fiber,
+        Some(fiber) => {
+            let (file, line) = exc::current_source_location();
+            fiber::set_unstarted_location(fiber, file, line);
+            fiber
+        }
         None => exc::raise_with_message(
             exc::RUNTIME_ERROR,
             "cannot allocate a generator/coroutine stack",
@@ -2208,6 +2217,32 @@ pub extern "C" fn hydro_frame_enter(name: *const c_uchar, len: usize) {
 #[no_mangle]
 pub extern "C" fn hydro_frame_leave() {
     exc::frame_leave();
+}
+
+/// Fused generated-code frame entry: the generated function has already
+/// initialised every slot of `base` and stored its parameters there, so this
+/// registers the already-initialised precise shadow frame (without clearing
+/// the slots) and pushes/binds the activation from the static frame metadata
+/// blob in one runtime call. Returns the root token; bit 63 is set when the
+/// recursion limit was hit and the caller must still unwind through
+/// [`hydro_frame_leave_pop`] with the same token.
+#[no_mangle]
+pub extern "C" fn hydro_frame_enter_full(
+    meta: *const c_uchar,
+    base: *mut i64,
+    capacity: usize,
+    sp: usize,
+    stack_high: usize,
+) -> usize {
+    exc::frame_enter_full(meta, base, capacity, sp, stack_high)
+}
+
+/// Fused generated-code frame exit: runs the activation leave semantics and
+/// unregisters the precise shadow frame identified by `token` (ignoring the
+/// high recursion-limit bit). Must match [`hydro_frame_enter_full`].
+#[no_mangle]
+pub extern "C" fn hydro_frame_leave_pop(token: usize) {
+    exc::frame_leave_pop(token);
 }
 
 /// Binds the innermost activation to its live locals and code metadata.

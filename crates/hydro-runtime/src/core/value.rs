@@ -20336,6 +20336,13 @@ pub(crate) fn function_from_code(code: i64, globals: i64, name: Option<String>) 
     Some(function)
 }
 
+/// Source line of the statement that created `function` (CPython's
+/// `co_firstlineno` for a generated wrapper), or `0` for native and derived
+/// callables with no source position.
+pub(crate) fn function_definition_line(function: i64) -> u32 {
+    as_function(function).map_or(0, |func| func.def_line)
+}
+
 /// `function.__code__`: the assigned code object, or the metadata
 /// materialised from the attached signature (created once and rooted, so
 /// repeated reads are identical and the untouched metadata slot stays safe).
