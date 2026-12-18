@@ -1315,6 +1315,7 @@ fn memio_state_handle(instance: i64) -> Option<i64> {
 /// Creates and stores the hidden state attribute, rooting `instance` across
 /// the allocation and the attribute write.
 fn memio_create_state(instance: i64, state: MemIoState) -> Option<i64> {
+    value::forget_buffer_exports(instance);
     let roots = heap::root_values(&[instance]);
     let handle = value::memio_state_new(state);
     heap::push_scoped_root(handle);

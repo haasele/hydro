@@ -6637,6 +6637,20 @@ fn bytearray_storage_key(v: i64) -> i64 {
     container_payload_of(v, KIND_BYTEARRAY).unwrap_or(v)
 }
 
+/// Forgets every export/pin recorded for the address `v`. A freshly created
+/// `BytesIO` calls this: the address may have belonged to a dead object whose
+/// exporting `memoryview` the collector has not finalised yet (for example the
+/// view `ForkingPickler.dumps` returns from `getbuffer()`), and the new object
+/// must not inherit that count.
+pub(crate) fn forget_buffer_exports(v: i64) {
+    BUFFER_EXPORTS.with(|exports| {
+        exports.borrow_mut().remove(&v);
+    });
+    BUFFER_PINS.with(|pins| {
+        pins.borrow_mut().remove(&v);
+    });
+}
+
 /// Whether a native operation currently pins `v`'s buffer.
 pub(crate) fn buffer_has_pin(v: i64) -> bool {
     let key = bytearray_storage_key(v);
