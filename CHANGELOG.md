@@ -6,6 +6,25 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (P26 asyncio core overhead)
+### Performance
+- Native asyncio core fast paths cut event-loop overhead across the
+  Pybench asyncio scenarios. Before (Pybench, JIT) / after (release AOT
+  binary, pinned core, `taskset -c 3`, median of two runs):
+  `gather` 10k tasks 1000 ms / 341 ms; `Lock` 100x200 3500 ms / 112 ms;
+  `sleep(0)` 100k 2350 ms / 414 ms; `Event` ping-pong 10k 507 ms / 237 ms;
+  timers 2000 423 ms / 126 ms.
+- Task steps and Future wakeups reuse per-Task cached `Handle` objects on
+  stock non-debug loops; exact `Future`s awaited by a Task store the waiter
+  directly instead of allocating callback lists, and the native `Lock`
+  uncontended acquire/release path reuses completed futures without rescanning
+  waiters. `Context.run` avoids per-callback string/Vec allocations and
+  persistent-root mutex traffic, and native class methods with positional
+  signatures bind through the stack fast path. `tests/modules/asyncio_fast.py`
+  covers the five scenarios plus fairness, cancellation and event FIFO order;
+  it matches CPython 3.14.9 output under default GC, `HYDRO_GC_THRESHOLD=50`
+  and `HYDRO_GC_STRESS=1`.
+
 ## Unreleased (P24 lru_cache and async generators)
 
 ### Performance

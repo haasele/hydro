@@ -6,7 +6,7 @@
 //! queue. All state lives in hidden instance attributes (prefixed with `\0`)
 //! so the collector traces it through the ordinary attribute table.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hydro_ir::{MethodKind, ParamKind};
@@ -36,6 +36,11 @@ pub(crate) const TASK_FUT_WAITER: &str = "\0aio_fut_waiter";
 pub(crate) const TASK_CORO: &str = "\0aio_coro";
 pub(crate) const TASK_NAME: &str = "\0aio_name";
 pub(crate) const TASK_CONTEXT: &str = "\0aio_context";
+const TASK_STEP_CB: &str = "\0aio_step_cb";
+pub(crate) const TASK_STEP_HANDLE: &str = "\0aio_step_handle";
+pub(crate) const TASK_WAKEUP_HANDLE: &str = "\0aio_wakeup_handle";
+pub(crate) const TASK_REUSABLE_FUTURE: &str = "\0aio_reusable_future";
+const TASK_WAKEUP_CB: &str = "\0aio_wakeup_cb";
 
 const TASK_CLASS_KEY: &str = "asyncio._asyncio.Task";
 const SCHEDULED_TASKS_KEY: &str = "asyncio._asyncio.scheduled_tasks";
@@ -153,11 +158,19 @@ pub(crate) fn running_task_state() -> i64 {
     STATE.with(|cell| cell.borrow().as_ref().map_or(NONE, |state| state.task))
 }
 
-fn set_running_task_state(task: i64) {
+fn set_running_task_state(task: i64, persistent: bool) {
     state_ensure();
     STATE.with(|cell| {
         if let Some(state) = cell.borrow_mut().as_mut() {
             state.task = task;
+            // Internal task steps keep `task` rooted on the caller's scoped
+            // root stack for the whole enter/leave span, so they skip the
+            // persistent-root lock and add/remove churn. External
+            // `_enter_task`/`_swap_current_task` callers do not hold a root
+            // past the call, so they manage the persistent slot.
+            if !persistent && state.task_slot == usize::MAX {
+                return;
+            }
             if task == NONE {
                 if state.task_slot != usize::MAX {
                     heap::remove_persistent_root(state.task_slot);
@@ -213,7 +226,7 @@ fn attr_true(obj: i64, name: &str) -> bool {
 }
 
 fn set_attr(obj: i64, name: &str, item: i64) {
-    value::instance_setattr(obj, name.to_string(), item);
+    value::instance_setattr_str(obj, name, item);
 }
 
 fn int_value(n: i64) -> i64 {
@@ -294,11 +307,6 @@ fn safe_repr(item: i64) -> String {
     text
 }
 
-/// The shared `_context` of a Task, or `None` when unavailable.
-fn task_context(task: i64) -> i64 {
-    attr_or(task, TASK_CONTEXT, NONE)
-}
-
 /// Look up a cache-backed native bound method (`receiver.method`) rooted for
 /// the duration of an enclosing scoped-root marker.
 fn bound_self_method(receiver: i64, method: &str) -> i64 {
@@ -307,22 +315,83 @@ fn bound_self_method(receiver: i64, method: &str) -> i64 {
     value
 }
 
-/// `loop.call_soon(callback, arg, context=context)` with the keyword name
-/// rooted while the call allocates.
+/// Bound `__step`/`__wakeup` callback of a Task. Exact Task instances cache
+/// the bound method in a hidden traced attribute; subclasses keep dynamic
+/// binding so overridden methods stay observable.
+/// Schedules a resolved Future's Task wakeup through the Task's cached handle
+/// when the callback is that exact Task's bound `__wakeup`.
+pub(crate) fn wakeup_callback_task(callback: i64) -> Option<i64> {
+    let func = value::as_function(callback)?;
+    let receiver = match &func.body {
+        value::FunctionBody::BoundMethod { receiver, .. } => *receiver,
+        _ => return None,
+    };
+    if !is_exact_task(receiver) {
+        return None;
+    }
+    let cached_cb = value::instance_attr(receiver, TASK_WAKEUP_CB).unwrap_or(NONE);
+    if cached_cb == NONE || !ops::identical(cached_cb, callback) {
+        return None;
+    }
+    Some(receiver)
+}
+
+pub(crate) fn try_schedule_cached_wakeup(
+    loop_value: i64,
+    callback: i64,
+    future_value: i64,
+    context: i64,
+) -> Option<i64> {
+    let receiver = wakeup_callback_task(callback)?;
+    super::schedule_cached_wakeup_handle(loop_value, receiver, callback, future_value, context)
+}
+
+/// Wakes an exact Task for a completed Future owner through its cached
+/// wakeup path, without materialising a bound method or callback list.
+pub(crate) fn schedule_task_wakeup(loop_value: i64, task: i64, future_value: i64) -> i64 {
+    if is_exact_task(task) {
+        let callback = task_cached_callback(task, TASK_WAKEUP_CB, "__wakeup");
+        let context = value::instance_attr(task, TASK_CONTEXT).unwrap_or(NONE);
+        if let Some(result) =
+            super::schedule_cached_wakeup_handle(loop_value, task, callback, future_value, context)
+        {
+            return result;
+        }
+        let mark = heap::root_values(&[loop_value, task, callback, future_value, context]);
+        let result = super::schedule_soon(loop_value, callback, future_value, context);
+        heap::release_roots(mark);
+        return result;
+    }
+    let mark = heap::root_values(&[task, future_value]);
+    let callback = methods::getattr(task, b"__wakeup".as_ptr(), b"__wakeup".len());
+    let result = if exc::pending() {
+        NONE
+    } else {
+        heap::push_scoped_root(callback);
+        super::schedule_soon(loop_value, callback, future_value, NONE)
+    };
+    heap::release_roots(mark);
+    result
+}
+
+fn task_cached_callback(task: i64, key: &str, method: &str) -> i64 {
+    if is_exact_task(task) {
+        if let Some(callback) = value::instance_attr(task, key) {
+            if callback != NONE {
+                return callback;
+            }
+        }
+        let callback = bound_self_method(task, method);
+        value::instance_setattr_str(task, key, callback);
+        callback
+    } else {
+        bound_self_method(task, method)
+    }
+}
+
+/// `loop.call_soon(callback, arg, context=context)`.
 fn call_soon(loop_obj: i64, callback: i64, arg: i64, context: i64) -> i64 {
-    let kw_name = value::str_alloc("context".to_string());
-    heap::push_scoped_root(kw_name);
-    let args = [callback, arg];
-    let keyword = [kw_name, context];
-    methods::call_kw(
-        loop_obj,
-        b"call_soon".as_ptr(),
-        b"call_soon".len(),
-        2,
-        args.as_ptr(),
-        1,
-        keyword.as_ptr(),
-    )
+    super::schedule_soon(loop_obj, callback, arg, context)
 }
 
 /// Optional module attribute; missing names report `AttributeError`, which is
@@ -340,8 +409,23 @@ fn optional_module_attr(module: &str, name: &str) -> Option<i64> {
 
 const PURE_CURRENT_TASKS_KEY: &str = "asyncio._asyncio.pure_current_tasks";
 
+thread_local! {
+    static PURE_CURRENT_TASKS_CACHE: Cell<(u64, i64)> = const { Cell::new((u64::MAX, NONE)) };
+}
+
 fn pure_current_tasks() -> Option<i64> {
-    cached_pure_module_attr(PURE_CURRENT_TASKS_KEY, "asyncio.tasks", "_current_tasks")
+    let generation = heap::generation();
+    let (cached_generation, cached) = PURE_CURRENT_TASKS_CACHE.with(Cell::get);
+    if cached_generation == generation && cached != NONE {
+        return Some(cached);
+    }
+    let dict = cached_pure_module_attr(PURE_CURRENT_TASKS_KEY, "asyncio.tasks", "_current_tasks")?;
+    if dict == NONE {
+        return None;
+    }
+    let generation = heap::generation();
+    PURE_CURRENT_TASKS_CACHE.with(|cell| cell.set((generation, dict)));
+    Some(dict)
 }
 
 /// Keep the pristine pure-Python `asyncio.tasks._current_tasks` mapping in
@@ -524,37 +608,175 @@ fn weakset_container(key: &str) -> i64 {
     container
 }
 
+#[derive(Clone, Copy)]
+struct WeakSetCacheState {
+    generation: u64,
+    epoch: u64,
+    container: i64,
+    add_fn: i64,
+    discard_fn: i64,
+    pure_loaded: bool,
+    resolved: bool,
+}
+
+const WEAKSET_EMPTY: WeakSetCacheState = WeakSetCacheState {
+    generation: u64::MAX,
+    epoch: u64::MAX,
+    container: NONE,
+    add_fn: NONE,
+    discard_fn: NONE,
+    pure_loaded: false,
+    resolved: false,
+};
+
+thread_local! {
+    static SCHEDULED_WEAKSET_CACHE: Cell<WeakSetCacheState> = const { Cell::new(WEAKSET_EMPTY) };
+    static EAGER_WEAKSET_CACHE: Cell<WeakSetCacheState> = const { Cell::new(WEAKSET_EMPTY) };
+}
+
+fn load_weakset_state(key: &str) -> WeakSetCacheState {
+    let generation = heap::generation();
+    let state = if key == SCHEDULED_TASKS_KEY {
+        SCHEDULED_WEAKSET_CACHE.with(Cell::get)
+    } else {
+        EAGER_WEAKSET_CACHE.with(Cell::get)
+    };
+    if state.generation == generation {
+        state
+    } else {
+        WeakSetCacheState {
+            generation,
+            ..WEAKSET_EMPTY
+        }
+    }
+}
+
+fn store_weakset_state(key: &str, state: WeakSetCacheState) {
+    if key == SCHEDULED_TASKS_KEY {
+        SCHEDULED_WEAKSET_CACHE.with(|cell| cell.set(state));
+    } else {
+        EAGER_WEAKSET_CACHE.with(|cell| cell.set(state));
+    }
+}
+
+fn cached_weakset_state(key: &str) -> WeakSetCacheState {
+    let mut state = load_weakset_state(key);
+    let member = match key {
+        SCHEDULED_TASKS_KEY => Some("_scheduled_tasks"),
+        EAGER_TASKS_KEY => Some("_eager_tasks"),
+        _ => None,
+    };
+    let mut changed = false;
+    if !state.pure_loaded {
+        if let Some(member) = member {
+            if let Some(pure) = globals::lookup("asyncio.tasks", member) {
+                if pure != NONE {
+                    globals::registry_set(key, pure);
+                    if state.container != pure {
+                        state.container = pure;
+                        state.add_fn = NONE;
+                        state.discard_fn = NONE;
+                        state.resolved = false;
+                    }
+                    state.pure_loaded = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if state.container == NONE {
+        let container = weakset_container(key);
+        if state.container != container {
+            state.container = container;
+            state.add_fn = NONE;
+            state.discard_fn = NONE;
+            state.resolved = false;
+        }
+        changed = true;
+    }
+    let epoch = value::class_epoch();
+    if !state.resolved || state.epoch != epoch {
+        let class = value::instance_class_value(state.container).unwrap_or(NONE);
+        let add_fn = match value::class_lookup(class, "add") {
+            Some(value::ClassEntry::Method(MethodKind::Normal, function)) => function,
+            _ => NONE,
+        };
+        let discard_fn = match value::class_lookup(class, "discard") {
+            Some(value::ClassEntry::Method(MethodKind::Normal, function)) => function,
+            _ => NONE,
+        };
+        if add_fn != NONE && discard_fn != NONE {
+            state.add_fn = add_fn;
+            state.discard_fn = discard_fn;
+        } else {
+            state.add_fn = NONE;
+            state.discard_fn = NONE;
+        }
+        state.epoch = epoch;
+        state.resolved = true;
+        changed = true;
+    }
+    if changed {
+        state.generation = heap::generation();
+        store_weakset_state(key, state);
+    }
+    state
+}
+
 fn container_add(key: &str, item: i64) -> i64 {
     let start = heap::root_values(&[item]);
-    let container = weakset_container(key);
-    heap::push_scoped_root(container);
-    let result = methods::call(container, b"add".as_ptr(), b"add".len(), 1, &item as *const i64);
-    heap::release_roots(start);
-    if exc::pending() {
-        NONE
-    } else {
+    let state = cached_weakset_state(key);
+    heap::push_scoped_root(state.container);
+    if state.add_fn != NONE {
+        let args = [state.container, item];
+        let result = crate::builtins::call(state.add_fn, 2, args.as_ptr());
+        heap::release_roots(start);
+        if exc::pending() {
+            return NONE;
+        }
         let _ = result;
         NONE
+    } else {
+        let result =
+            methods::call(state.container, b"add".as_ptr(), b"add".len(), 1, &item as *const i64);
+        heap::release_roots(start);
+        if exc::pending() {
+            NONE
+        } else {
+            let _ = result;
+            NONE
+        }
     }
 }
 
 fn container_discard(key: &str, item: i64) -> i64 {
     let start = heap::root_values(&[item]);
-    let container = weakset_container(key);
-    heap::push_scoped_root(container);
-    let result = methods::call(
-        container,
-        b"discard".as_ptr(),
-        b"discard".len(),
-        1,
-        &item as *const i64,
-    );
-    heap::release_roots(start);
-    if exc::pending() {
-        NONE
-    } else {
+    let state = cached_weakset_state(key);
+    heap::push_scoped_root(state.container);
+    if state.discard_fn != NONE {
+        let args = [state.container, item];
+        let result = crate::builtins::call(state.discard_fn, 2, args.as_ptr());
+        heap::release_roots(start);
+        if exc::pending() {
+            return NONE;
+        }
         let _ = result;
         NONE
+    } else {
+        let result = methods::call(
+            state.container,
+            b"discard".as_ptr(),
+            b"discard".len(),
+            1,
+            &item as *const i64,
+        );
+        heap::release_roots(start);
+        if exc::pending() {
+            NONE
+        } else {
+            let _ = result;
+            NONE
+        }
     }
 }
 
@@ -592,8 +814,22 @@ pub(crate) fn task_unregister_if_task(obj: i64) {
 // Class predicates
 // -------------------------------------------------------------------------
 
+thread_local! {
+    static TASK_CLASS_CACHE: Cell<(u64, i64)> = const { Cell::new((u64::MAX, NONE)) };
+}
+
 fn cached_task_class() -> Option<i64> {
-    globals::registry_get(TASK_CLASS_KEY)
+    let generation = heap::generation();
+    let (cached_generation, cached) = TASK_CLASS_CACHE.with(Cell::get);
+    if cached_generation == generation && cached != NONE {
+        return Some(cached);
+    }
+    let class = globals::registry_get(TASK_CLASS_KEY)?;
+    if class == NONE {
+        return None;
+    }
+    TASK_CLASS_CACHE.with(|cell| cell.set((generation, class)));
+    Some(class)
 }
 
 pub(crate) fn task_class_is(class: i64) -> bool {
@@ -616,6 +852,12 @@ pub(crate) fn is_exact_task(obj: i64) -> bool {
     value::as_instance(obj).is_some_and(|state| {
         cached_task_class().is_some_and(|task_class| state.class == task_class)
     })
+}
+
+/// Whether `obj` is the stdlib asyncio.tasks._HydroSleepAwaitable instance
+/// accepted by Task.__init__ in addition to true coroutine fibers.
+fn is_hydro_sleep_awaitable(obj: i64) -> bool {
+    super::is_hydro_sleep_awaitable_subclass(obj)
 }
 
 // -------------------------------------------------------------------------
@@ -696,16 +938,8 @@ pub(crate) fn get_event_loop_internal() -> i64 {
     )
 }
 
-pub(crate) fn enter_task_internal(loop_obj: i64, task: i64) -> i64 {
+fn enter_task_state(loop_obj: i64, task: i64, persistent: bool) -> i64 {
     let root = heap::root_values(&[loop_obj, task]);
-    let current_loop = running_loop_state();
-    if !ops::identical(current_loop, loop_obj) {
-        heap::release_roots(root);
-        return exc::raise_with_message(
-            RUNTIME_ERROR,
-            &format!("loop {} is not the running loop", safe_repr(loop_obj)),
-        );
-    }
     let current_task = running_task_state();
     if current_task != NONE {
         let message = format!(
@@ -716,9 +950,9 @@ pub(crate) fn enter_task_internal(loop_obj: i64, task: i64) -> i64 {
         heap::release_roots(root);
         return exc::raise_with_message(RUNTIME_ERROR, &message);
     }
-    set_running_task_state(task);
+    set_running_task_state(task, persistent);
     if !mirror_pure_enter(loop_obj, task) {
-        set_running_task_state(NONE);
+        set_running_task_state(NONE, persistent);
         heap::release_roots(root);
         return NONE;
     }
@@ -726,14 +960,12 @@ pub(crate) fn enter_task_internal(loop_obj: i64, task: i64) -> i64 {
     NONE
 }
 
-pub(crate) fn leave_task_internal(loop_obj: i64, task: i64) -> i64 {
+pub(crate) fn enter_task_internal(loop_obj: i64, task: i64) -> i64 {
+    enter_task_state(loop_obj, task, true)
+}
+
+fn leave_task_state(loop_obj: i64, task: i64, persistent: bool) -> i64 {
     let root = heap::root_values(&[loop_obj, task]);
-    let current_loop = running_loop_state();
-    if !ops::identical(current_loop, loop_obj) {
-        let message = format!("loop {} is not the running loop", safe_repr(loop_obj));
-        heap::release_roots(root);
-        return exc::raise_with_message(RUNTIME_ERROR, &message);
-    }
     let current_task = running_task_state();
     if !ops::identical(current_task, task) {
         let message = format!(
@@ -748,7 +980,7 @@ pub(crate) fn leave_task_internal(loop_obj: i64, task: i64) -> i64 {
         heap::release_roots(root);
         return exc::raise_with_message(RUNTIME_ERROR, &message);
     }
-    set_running_task_state(NONE);
+    set_running_task_state(NONE, persistent);
     if !mirror_pure_leave(loop_obj) {
         heap::release_roots(root);
         return NONE;
@@ -757,27 +989,30 @@ pub(crate) fn leave_task_internal(loop_obj: i64, task: i64) -> i64 {
     NONE
 }
 
-pub(crate) fn swap_current_task_internal(loop_obj: i64, task: i64) -> i64 {
+pub(crate) fn leave_task_internal(loop_obj: i64, task: i64) -> i64 {
+    leave_task_state(loop_obj, task, true)
+}
+
+fn swap_current_task_state(loop_obj: i64, task: i64, persistent: bool) -> i64 {
     let root = heap::root_values(&[loop_obj, task]);
-    let current_loop = running_loop_state();
-    if !ops::identical(current_loop, loop_obj) {
-        let message = format!("loop {} is not the running loop", safe_repr(loop_obj));
-        heap::release_roots(root);
-        return exc::raise_with_message(RUNTIME_ERROR, &message);
-    }
     let previous = running_task_state();
+    heap::push_scoped_root(previous);
     if task == NONE {
-        set_running_task_state(NONE);
+        set_running_task_state(NONE, persistent);
     } else {
-        set_running_task_state(task);
+        set_running_task_state(task, persistent);
     }
     if !mirror_pure_swap(loop_obj, task) {
-        set_running_task_state(previous);
+        set_running_task_state(previous, persistent);
         heap::release_roots(root);
         return NONE;
     }
     heap::release_roots(root);
     previous
+}
+
+pub(crate) fn swap_current_task_internal(loop_obj: i64, task: i64) -> i64 {
+    swap_current_task_state(loop_obj, task, true)
 }
 
 pub(crate) fn current_task_internal(loop_obj: i64) -> i64 {
@@ -837,8 +1072,8 @@ pub(crate) fn all_tasks_internal(loop_obj: i64) -> i64 {
             }
             let item_root = heap::root_values(&[item]);
             let belongs = if is_exact_task(item) {
-                future::future_state(item) == 0
-                    && ops::identical(future::future_loop_value(item), loop_value)
+                let (item_loop, item_state) = future::future_state_and_loop(item);
+                item_state == 0 && ops::identical(item_loop, loop_value)
             } else {
                 let done = methods::call(item, b"done".as_ptr(), b"done".len(), 0, std::ptr::null());
                 if exc::pending() {
@@ -1068,6 +1303,7 @@ pub(crate) fn task_class() -> i64 {
     let class = value::class_new_full("Task".to_string(), base, methods, attrs);
     heap::add_thread_root(class);
     globals::registry_set(TASK_CLASS_KEY, class);
+    TASK_CLASS_CACHE.with(|cell| cell.set((heap::generation(), class)));
     class
 }
 
@@ -1101,7 +1337,7 @@ fn task_init_impl(
     let start = heap::root_values(&[task, coro, loop_arg, name_arg, context_arg]);
     // A second `__init__` starts from a clean task; a first one stores only
     // the non-default fields below (absent reads as `False`/`0`/`None`).
-    if value::instance_attr(task, TASK_CORO).is_some() {
+    if value::instance_has_reserved_attrs(task) {
         for name in [
             TASK_MUST_CANCEL,
             TASK_LOG_DESTROY_PENDING,
@@ -1110,6 +1346,11 @@ fn task_init_impl(
             TASK_CORO,
             TASK_CONTEXT,
             TASK_NAME,
+            TASK_STEP_CB,
+            TASK_STEP_HANDLE,
+            TASK_WAKEUP_CB,
+            TASK_WAKEUP_HANDLE,
+            TASK_REUSABLE_FUTURE,
         ] {
             value::instance_remove_attr(task, name);
         }
@@ -1130,7 +1371,7 @@ fn task_init_impl(
             heap::release_roots(start);
             return NONE;
         }
-        value::truthy(result)
+        value::truthy(result) || is_hydro_sleep_awaitable(coro)
     };
     if !is_coroutine {
         let message = format!("a coroutine was expected, got {}", value::repr(coro));
@@ -1153,9 +1394,6 @@ fn task_init_impl(
         context_arg
     };
     heap::push_scoped_root(context_value);
-    set_attr(task, TASK_CONTEXT, context_value);
-    set_attr(task, TASK_LOG_DESTROY_PENDING, TRUE);
-    set_attr(task, TASK_CORO, coro);
 
     let name_value = if name_arg == NONE {
         let counter = TASK_NAME_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1171,10 +1409,20 @@ fn task_init_impl(
         value::str_alloc(text)
     };
     heap::push_scoped_root(name_value);
-    set_attr(task, TASK_NAME, name_value);
+    value::instance_set_attrs_str(
+        task,
+        &[
+            (TASK_CONTEXT, context_value),
+            (TASK_LOG_DESTROY_PENDING, TRUE),
+            (TASK_CORO, coro),
+            (TASK_NAME, name_value),
+        ],
+    );
 
     if value::truthy(eager_start) {
-        let loop_value = future::future_loop_value(task);
+        let mut out = [None, None];
+        value::instance_get_attrs(task, &[future::FUT_LOOP, TASK_CONTEXT], &mut out);
+        let loop_value = out[0].unwrap_or(NONE);
         if loop_value != NONE {
             let running = methods::call(
                 loop_value,
@@ -1206,20 +1454,37 @@ fn task_init_impl(
     registered
 }
 
-fn task_call_step_soon(task: i64, arg: i64) -> i64 {
-    let loop_value = future::future_loop_value(task);
+fn task_call_step_soon_with(task: i64, arg: i64, loop_value: i64, context: i64) -> i64 {
     if loop_value == NONE {
         return exc::raise_with_message(RUNTIME_ERROR, "uninitialized Task object");
     }
-    let callback = bound_self_method(task, "__step");
-    let context = task_context(task);
-    call_soon(loop_value, callback, arg, context)
+    let callback = task_cached_callback(task, TASK_STEP_CB, "__step");
+    if arg == NONE {
+        if let Some(result) =
+            super::schedule_cached_task_step(loop_value, task, callback, context)
+        {
+            return result;
+        }
+        super::schedule_soon_empty(loop_value, callback, context)
+    } else {
+        call_soon(loop_value, callback, arg, context)
+    }
+}
+
+fn task_call_step_soon(task: i64, arg: i64) -> i64 {
+    let mut out = [None, None];
+    value::instance_get_attrs(task, &[future::FUT_LOOP, TASK_CONTEXT], &mut out);
+    let loop_value = out[0].unwrap_or(NONE);
+    let context = out[1].unwrap_or(NONE);
+    task_call_step_soon_with(task, arg, loop_value, context)
 }
 
 fn task_eager_start(task: i64) -> i64 {
-    let loop_value = future::future_loop_value(task);
+    let mut out = [None, None];
+    value::instance_get_attrs(task, &[future::FUT_LOOP, TASK_CONTEXT], &mut out);
+    let loop_value = out[0].unwrap_or(NONE);
     let start = heap::root_values(&[task, loop_value]);
-    let previous = swap_current_task_internal(loop_value, task);
+    let previous = swap_current_task_state(loop_value, task, false);
     if exc::pending() {
         heap::release_roots(start);
         return NONE;
@@ -1227,7 +1492,7 @@ fn task_eager_start(task: i64) -> i64 {
     heap::push_scoped_root(previous);
     let _ = register_eager_task_internal(task);
     if exc::pending() {
-        let _ = swap_current_task_internal(loop_value, previous);
+        let _ = swap_current_task_state(loop_value, previous, false);
         if exc::pending() {
             exc::clear();
         }
@@ -1235,7 +1500,7 @@ fn task_eager_start(task: i64) -> i64 {
         return NONE;
     }
     let callback = bound_self_method(task, "_asyncio_eager_step");
-    let context = task_context(task);
+    let context = out[1].unwrap_or(NONE);
     let outcome = if context != NONE {
         let args = [callback];
         methods::call(
@@ -1257,7 +1522,7 @@ fn task_eager_start(task: i64) -> i64 {
         None
     };
     let _ = outcome;
-    let swapped = swap_current_task_internal(loop_value, previous);
+    let swapped = swap_current_task_state(loop_value, previous, false);
     let _ = swapped;
     if exc::pending() {
         exc::clear();
@@ -1291,7 +1556,8 @@ extern "C" fn task_eager_step_entry(argv: *const i64) -> i64 {
 
 fn task_step_public(task: i64, exc_value: i64) -> i64 {
     let start = heap::root_values(&[task, exc_value]);
-    if future::future_state(task) != 0 {
+    let (loop_value, state) = future::future_state_and_loop(task);
+    if state != 0 {
         let exc_repr = if exc_value == NONE {
             "None".to_string()
         } else {
@@ -1306,8 +1572,7 @@ fn task_step_public(task: i64, exc_value: i64) -> i64 {
         heap::release_roots(start);
         return result;
     }
-    let loop_value = future::future_loop_value(task);
-    let entered = enter_task_internal(loop_value, task);
+    let entered = enter_task_state(loop_value, task, false);
     let _ = entered;
     if exc::pending() {
         heap::release_roots(start);
@@ -1317,7 +1582,7 @@ fn task_step_public(task: i64, exc_value: i64) -> i64 {
     if exc::pending() {
         let original = exc::take_pending_value();
         heap::push_scoped_root(original);
-        let _ = leave_task_internal(loop_value, task);
+        let _ = leave_task_state(loop_value, task, false);
         if exc::pending() {
             exc::clear();
         }
@@ -1325,7 +1590,7 @@ fn task_step_public(task: i64, exc_value: i64) -> i64 {
         heap::release_roots(start);
         return NONE;
     }
-    let left = leave_task_internal(loop_value, task);
+    let left = leave_task_state(loop_value, task, false);
     let _ = left;
     heap::release_roots(start);
     if exc::pending() {
@@ -1343,7 +1608,27 @@ fn task_step_impl(task: i64, exc_value: i64) -> i64 {
 }
 
 fn task_step_impl_inner(task: i64, exc_value: i64) -> i64 {
-    let state = future::future_state(task);
+    let mut attrs = [None, None, None, None, None, None];
+    value::instance_get_attrs(
+        task,
+        &[
+            future::FUT_LOOP,
+            future::FUT_STATE,
+            TASK_MUST_CANCEL,
+            TASK_FUT_WAITER,
+            TASK_CORO,
+            TASK_CONTEXT,
+        ],
+        &mut attrs,
+    );
+    let loop_value = attrs[0].unwrap_or(NONE);
+    let state = if loop_value == NONE {
+        -1
+    } else {
+        attrs[1]
+            .and_then(value::as_integer)
+            .unwrap_or(future::FUTURE_PENDING)
+    };
     if state != 0 {
         let exc_repr = if exc_value == NONE {
             "None".to_string()
@@ -1359,7 +1644,11 @@ fn task_step_impl_inner(task: i64, exc_value: i64) -> i64 {
     }
 
     let mut exc_value = exc_value;
-    if attr_true(task, TASK_MUST_CANCEL) {
+    let must_cancel = attrs[2] == Some(TRUE);
+    let waiter_dirty = attrs[3].is_some_and(|item| item != NONE);
+    let coro = attrs[4].unwrap_or(NONE);
+    let context = attrs[5].unwrap_or(NONE);
+    if must_cancel {
         let already_cancelled =
             exc_value != NONE && is_cancelled_error_value(exc_value);
         if !already_cancelled {
@@ -1370,31 +1659,43 @@ fn task_step_impl_inner(task: i64, exc_value: i64) -> i64 {
             heap::push_scoped_root(new_exception);
             exc_value = new_exception;
         }
-        set_attr(task, TASK_MUST_CANCEL, FALSE);
+        if waiter_dirty {
+            value::instance_set_attrs_str(
+                task,
+                &[(TASK_MUST_CANCEL, FALSE), (TASK_FUT_WAITER, NONE)],
+            );
+        } else {
+            set_attr(task, TASK_MUST_CANCEL, FALSE);
+        }
+    } else if waiter_dirty {
+        set_attr(task, TASK_FUT_WAITER, NONE);
     }
 
-    set_attr(task, TASK_FUT_WAITER, NONE);
-    let coro = attr_or(task, TASK_CORO, NONE);
     if coro == NONE {
         return exc::raise_with_message(RUNTIME_ERROR, "uninitialized Task object");
     }
     heap::push_scoped_root(coro);
 
-    let step_result = if exc_value == NONE {
-        if fiber::kind(coro) == Some(FiberKind::Coroutine) {
-            fiber::send_value(coro, NONE)
-        } else {
-            let args = [NONE];
-            methods::call(
-                coro,
-                b"send".as_ptr(),
-                b"send".len(),
-                1,
-                args.as_ptr(),
-            )
+    let is_coroutine = fiber::kind(coro) == Some(FiberKind::Coroutine);
+    let step_result = if is_coroutine {
+        match fiber::resume_coroutine_step(coro, exc_value) {
+            fiber::CoroutineStep::Yielded(item) => {
+                return task_step_handle_result(task, item, loop_value, context);
+            }
+            fiber::CoroutineStep::Finished(item) => {
+                return finish_task_result(task, item);
+            }
+            fiber::CoroutineStep::Raised => NONE,
         }
-    } else if fiber::kind(coro) == Some(FiberKind::Coroutine) {
-        fiber::throw_value(coro, exc_value)
+    } else if exc_value == NONE {
+        let args = [NONE];
+        methods::call(
+            coro,
+            b"send".as_ptr(),
+            b"send".len(),
+            1,
+            args.as_ptr(),
+        )
     } else {
         let args = [exc_value];
         methods::call(
@@ -1406,61 +1707,77 @@ fn task_step_impl_inner(task: i64, exc_value: i64) -> i64 {
         )
     };
 
-    if exc::pending() {
-        let tag = exc::pending_tag();
-        if tag == i64::from(STOP_ITERATION) {
-            let stop = exc::take_pending_value();
-            heap::push_scoped_root(stop);
-            let result_value = exc::exception_attr(stop, "value").unwrap_or(NONE);
-            heap::push_scoped_root(result_value);
-            let outcome = if attr_true(task, TASK_MUST_CANCEL) {
-                set_attr(task, TASK_MUST_CANCEL, FALSE);
-                let msg = future::future_cancel_message(task);
-                future::future_cancel_internal(task, msg)
-            } else {
-                future::future_set_result_internal(task, result_value)
-            };
-            return if exc::pending() { NONE } else { outcome };
-        }
-        let error = exc::take_pending_value();
-        heap::push_scoped_root(error);
-        if is_cancelled_error_value(error) {
-            value::instance_setattr(
-                task,
-                future::FUT_CANCELLED_EXC.to_string(),
-                error,
-            );
-            let outcome = future::future_cancel_internal(task, NONE);
-            return if exc::pending() { NONE } else { outcome };
-        }
-        let outcome = future::future_set_exception_internal(task, error);
+    if is_coroutine || exc::pending() {
         if exc::pending() {
-            return NONE;
+            let tag = exc::pending_tag();
+            if tag == i64::from(STOP_ITERATION) {
+                let stop = exc::take_pending_value();
+                heap::push_scoped_root(stop);
+                let result_value = exc::exception_attr(stop, "value").unwrap_or(NONE);
+                return finish_task_result(task, result_value);
+            }
+            let error = exc::take_pending_value();
+            heap::push_scoped_root(error);
+            if is_cancelled_error_value(error) {
+                value::instance_setattr_str(task, future::FUT_CANCELLED_EXC, error);
+                let outcome = future::future_cancel_internal(task, NONE);
+                return if exc::pending() { NONE } else { outcome };
+            }
+            let outcome = future::future_set_exception_internal(task, error);
+            if exc::pending() {
+                return NONE;
+            }
+            if is_fatal_exception(error) {
+                return exc::raise_value_unchained(error);
+            }
+            return outcome;
         }
-        if is_fatal_exception(error) {
-            return exc::raise_value_unchained(error);
-        }
-        return outcome;
+        return NONE;
     }
 
-    task_step_handle_result(task, step_result)
+    task_step_handle_result(task, step_result, loop_value, context)
 }
 
-fn task_step_handle_result(task: i64, result: i64) -> i64 {
+fn finish_task_result(task: i64, result_value: i64) -> i64 {
+    heap::push_scoped_root(result_value);
+    let outcome = if attr_true(task, TASK_MUST_CANCEL) {
+        set_attr(task, TASK_MUST_CANCEL, FALSE);
+        let msg = future::future_cancel_message(task);
+        future::future_cancel_internal(task, msg)
+    } else {
+        future::future_set_result_internal(task, result_value)
+    };
+    if exc::pending() {
+        NONE
+    } else {
+        outcome
+    }
+}
+
+fn task_step_handle_result(
+    task: i64,
+    result: i64,
+    task_loop: i64,
+    context: i64,
+) -> i64 {
     let start = heap::root_values(&[task, result]);
-    let outcome = task_step_handle_result_inner(task, result);
+    let outcome = task_step_handle_result_inner(task, result, task_loop, context);
     heap::release_roots(start);
     outcome
 }
 
-fn task_step_handle_result_inner(task: i64, result: i64) -> i64 {
+fn task_step_handle_result_inner(
+    task: i64,
+    result: i64,
+    task_loop: i64,
+    context: i64,
+) -> i64 {
     if ops::identical(result, task) {
         let message = format!("Task cannot await on itself: {}", safe_repr(task));
         return task_set_error_soon(task, &message);
     }
-    let task_loop = future::future_loop_value(task);
     if future::is_exact_future(result) || is_exact_task(result) {
-        let future_loop = future::future_loop_value(result);
+        let (future_loop, blocking) = future::future_loop_and_blocking(result);
         if !ops::identical(future_loop, task_loop) {
             let message = format!(
                 "Task {} got Future {} attached to a different loop",
@@ -1469,7 +1786,7 @@ fn task_step_handle_result_inner(task: i64, result: i64) -> i64 {
             );
             return task_set_error_soon(task, &message);
         }
-        if future::future_blocking_get(result) != TRUE {
+        if !blocking {
             let message = format!(
                 "yield was used instead of yield from in task {} with {}",
                 safe_repr(task),
@@ -1482,22 +1799,24 @@ fn task_step_handle_result_inner(task: i64, result: i64) -> i64 {
             return NONE;
         }
         let _ = added;
-        let _ = future::future_blocking_set(result, FALSE);
+        value::instance_setattr_str(result, future::FUT_BLOCKING, FALSE);
+        let attached = future::future_add_task_waiter_internal(result, task);
         if exc::pending() {
             return NONE;
         }
-        let wakeup = bound_self_method(task, "__wakeup");
-        let context = task_context(task);
-        let callback = future::future_add_done_callback_internal(result, wakeup, context);
-        if exc::pending() {
-            return NONE;
+        if attached != TRUE {
+            let wakeup = task_cached_callback(task, TASK_WAKEUP_CB, "__wakeup");
+            let callback = future::future_add_done_callback_internal(result, wakeup, context);
+            if exc::pending() {
+                return NONE;
+            }
+            let _ = callback;
         }
-        let _ = callback;
         set_attr(task, TASK_FUT_WAITER, result);
         return maybe_cancel_waiter(task, result);
     }
     if result == NONE {
-        return task_call_step_soon(task, NONE);
+        return task_call_step_soon_with(task, NONE, task_loop, context);
     }
 
     let attr = methods::getattr(
@@ -1553,10 +1872,8 @@ fn task_step_handle_result_inner(task: i64, result: i64) -> i64 {
         if exc::pending() {
             return NONE;
         }
-        let wakeup = bound_self_method(task, "__wakeup");
-        let context = task_context(task);
-        let kw_name = value::str_alloc("context".to_string());
-        heap::push_scoped_root(kw_name);
+        let wakeup = task_cached_callback(task, TASK_WAKEUP_CB, "__wakeup");
+        let kw_name = super::context_keyword_value();
         let args = [wakeup];
         let keyword = [kw_name, context];
         let _ = methods::call_kw(
@@ -1706,16 +2023,35 @@ extern "C" fn task_cancel_entry(argv: *const i64) -> i64 {
 fn task_cancel_impl(task: i64, msg: i64) -> i64 {
     let start = heap::root_values(&[task, msg]);
     let _ = future::future_log_traceback_set(task, FALSE);
-    if future::future_state(task) != 0 {
+    let mut out = [None, None, None, None];
+    value::instance_get_attrs(
+        task,
+        &[
+            future::FUT_LOOP,
+            future::FUT_STATE,
+            TASK_NUM_CANCELS,
+            TASK_FUT_WAITER,
+        ],
+        &mut out,
+    );
+    let loop_value = out[0].unwrap_or(NONE);
+    let state = if loop_value == NONE {
+        -1
+    } else {
+        out[1]
+            .and_then(value::as_integer)
+            .unwrap_or(future::FUTURE_PENDING)
+    };
+    if state != 0 {
         heap::release_roots(start);
         return FALSE;
     }
-    let count = value::instance_attr(task, TASK_NUM_CANCELS)
+    let count = out[2]
         .and_then(value::as_integer)
         .unwrap_or(0)
         .saturating_add(1);
     set_attr(task, TASK_NUM_CANCELS, int_value(count));
-    let waiter = attr_or(task, TASK_FUT_WAITER, NONE);
+    let waiter = out[3].unwrap_or(NONE);
     if waiter != NONE {
         heap::push_scoped_root(waiter);
         let args = [msg];
@@ -1735,8 +2071,13 @@ fn task_cancel_impl(task: i64, msg: i64) -> i64 {
             return TRUE;
         }
     }
-    set_attr(task, TASK_MUST_CANCEL, TRUE);
-    let _ = future::future_set_cancel_message(task, msg);
+    value::instance_set_attrs_str(
+        task,
+        &[
+            (TASK_MUST_CANCEL, TRUE),
+            (future::FUT_CANCEL_MSG, msg),
+        ],
+    );
     heap::release_roots(start);
     if exc::pending() {
         NONE
@@ -1760,11 +2101,18 @@ extern "C" fn task_uncancel_entry(argv: *const i64) -> i64 {
     let mut count = value::instance_attr(task, TASK_NUM_CANCELS)
         .and_then(value::as_integer)
         .unwrap_or(0);
+    if count > 0 && count - 1 == 0 {
+        value::instance_set_attrs_str(
+            task,
+            &[
+                (TASK_MUST_CANCEL, FALSE),
+                (TASK_NUM_CANCELS, int_value(0)),
+            ],
+        );
+        return int_value(0);
+    }
     if count > 0 {
         count -= 1;
-        if count == 0 {
-            set_attr(task, TASK_MUST_CANCEL, FALSE);
-        }
     }
     set_attr(task, TASK_NUM_CANCELS, int_value(count));
     int_value(count)
@@ -1938,9 +2286,23 @@ extern "C" fn task_del_entry(argv: *const i64) -> i64 {
 
 fn task_finalize_impl(task: i64) -> i64 {
     let start = heap::root_values(&[task]);
-    if future::future_state(task) == 0 && attr_true(task, TASK_LOG_DESTROY_PENDING) {
-        let loop_value = future::future_loop_value(task);
-        if loop_value != NONE {
+    let mut out = [None, None, None];
+    value::instance_get_attrs(
+        task,
+        &[future::FUT_LOOP, future::FUT_STATE, TASK_LOG_DESTROY_PENDING],
+        &mut out,
+    );
+    let loop_value = out[0].unwrap_or(NONE);
+    let alive = out[0].is_some_and(|item| item != NONE);
+    let state = if alive {
+        out[1]
+            .and_then(value::as_integer)
+            .unwrap_or(future::FUTURE_PENDING)
+    } else {
+        -1
+    };
+    if state == 0 && out[2] == Some(TRUE)
+        && loop_value != NONE {
             let message_key = value::str_alloc("message".to_string());
             heap::push_scoped_root(message_key);
             let message = value::str_alloc("Task was destroyed but it is pending!".to_string());
@@ -1969,7 +2331,6 @@ fn task_finalize_impl(task: i64) -> i64 {
                 exc::clear();
             }
         }
-    }
     let _ = future::future_finalize_internal(task);
     if exc::pending() {
         exc::clear();
@@ -2206,6 +2567,10 @@ pub(crate) fn call(function: &str, args: &[i64]) -> Option<i64> {
 pub(crate) fn reset() {
     TASK_NAME_COUNTER.store(0, Ordering::Relaxed);
     STATE.with(|cell| *cell.borrow_mut() = None);
+    TASK_CLASS_CACHE.with(|cell| cell.set((u64::MAX, NONE)));
+    PURE_CURRENT_TASKS_CACHE.with(|cell| cell.set((u64::MAX, NONE)));
+    SCHEDULED_WEAKSET_CACHE.with(|cell| cell.set(WEAKSET_EMPTY));
+    EAGER_WEAKSET_CACHE.with(|cell| cell.set(WEAKSET_EMPTY));
     globals::registry_set(SCHEDULED_TASKS_KEY, NONE);
     globals::registry_set(EAGER_TASKS_KEY, NONE);
 }

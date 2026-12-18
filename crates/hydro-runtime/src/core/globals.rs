@@ -19,7 +19,9 @@
 //! same map (see [`MODULE_ATTR_MODULE`]); [`reset`] clears it with the rest of
 //! a program run.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -34,6 +36,75 @@ use crate::value::NONE;
 /// module invisible to every other thread. `RwLock` keeps reads (the common
 /// case: name resolution) parallel while a write serialises.
 static GLOBALS: LazyLock<RwLock<GlobalMap>> = LazyLock::new(|| RwLock::new(GlobalMap::default()));
+
+/// Version of the global store, bumped inside the write lock after every
+/// mutation. The per-thread lookup cache in [`try_get`] compares against it so
+/// a cached value is only reused while the store still owns that binding.
+static GLOBAL_VERSION: AtomicU64 = AtomicU64::new(1);
+
+/// Current version of the global store (also changes on [`reset`]).
+pub(crate) fn version() -> u64 {
+    GLOBAL_VERSION.load(Ordering::Acquire)
+}
+
+#[inline]
+fn bump_version() {
+    GLOBAL_VERSION.fetch_add(1, Ordering::Release);
+}
+
+/// Bounded 4-way set-associative per-thread cache of `try_get` results.
+///
+/// Entries carry the exact `module` and `name` bytes, the hash they were
+/// indexed by, and the store version they were read at; values remain
+/// owned/rooted by the global store while the version matches, so a cached
+/// pointer can never outlive a reset or removal. Four ways per set and 256
+/// entries overall keep distinct `(module, name)` pairs from evicting each
+/// other under the constant stream of lookups in hot code.
+const LOOKUP_CACHE_SETS: usize = 64;
+const LOOKUP_CACHE_WAYS: usize = 4;
+const LOOKUP_CACHE_KEY_MAX: usize = 96;
+
+#[derive(Clone, Copy)]
+struct LookupCacheEntry {
+    version: u64,
+    hash: u64,
+    module_len: u16,
+    total_len: u16,
+    found: bool,
+    value: i64,
+    key: [u8; LOOKUP_CACHE_KEY_MAX],
+}
+
+const LOOKUP_CACHE_EMPTY: LookupCacheEntry = LookupCacheEntry {
+    version: 0,
+    hash: 0,
+    module_len: 0,
+    total_len: 0,
+    found: false,
+    value: 0,
+    key: [0; LOOKUP_CACHE_KEY_MAX],
+};
+
+thread_local! {
+    static LOOKUP_CACHE: RefCell<[[LookupCacheEntry; LOOKUP_CACHE_WAYS]; LOOKUP_CACHE_SETS]> =
+        const { RefCell::new([[LOOKUP_CACHE_EMPTY; LOOKUP_CACHE_WAYS]; LOOKUP_CACHE_SETS]) };
+}
+
+#[inline]
+fn lookup_cache_hash(module: &str, name: &str) -> u64 {
+    use std::hash::Hasher as _;
+    let mut hasher = crate::value::NameHasher::default();
+    hasher.write(module.as_bytes());
+    hasher.write(b"\0");
+    hasher.write(name.as_bytes());
+    hasher.finish()
+}
+
+#[inline]
+fn lookup_cache_total(module: &str, name: &str) -> Option<usize> {
+    let total = module.len().checked_add(1)?.checked_add(name.len())?;
+    (total <= LOOKUP_CACHE_KEY_MAX).then_some(total)
+}
 
 /// Store map keyed by `module\0name`, hashed with the cheap identifier hasher
 /// (every global read goes through it).
@@ -228,6 +299,7 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
         let mut globals = write_globals();
         let is_new = !globals.contains_key(&store_key);
         globals.insert(store_key, value);
+        bump_version();
         is_new
     };
     // Reserved pseudo-modules carry runtime caches, not user modules, so they
@@ -254,24 +326,106 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
     }
 }
 
+/// Looks `module.name` up in `globals`, building the key into an
+/// uninitialised stack buffer and writing only the bytes actually used.
+fn lookup_in_globals(globals: &GlobalMap, module: &str, name: &str) -> Option<i64> {
+    let total = module
+        .len()
+        .checked_add(1)
+        .and_then(|length| length.checked_add(name.len()))?;
+    if total <= 256 {
+        let mut buffer = MaybeUninit::<[u8; 256]>::uninit();
+        // SAFETY: the writer fills exactly `total` bytes (module, NUL, name)
+        // before reading that initialized prefix as UTF-8.
+        unsafe {
+            let dst = buffer.as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(module.as_ptr(), dst, module.len());
+            *dst.add(module.len()) = 0;
+            std::ptr::copy_nonoverlapping(name.as_ptr(), dst.add(module.len() + 1), name.len());
+            let bytes = std::slice::from_raw_parts(dst, total);
+            let store_key = std::str::from_utf8_unchecked(bytes);
+            globals.get(store_key).copied()
+        }
+    } else {
+        let store_key = key(module, name);
+        globals.get(&store_key).copied()
+    }
+}
+
 /// Reads `module.name` from the store only, without raising; used by runtime
 /// import internals and by [`sync_view`], which must not observe view-only
 /// bindings. Public reads use [`get`]/[`lookup`], which also consult the
 /// cached `globals()` view.
 pub(crate) fn try_get(module: &str, name: &str) -> Option<i64> {
-    // Build the key on the stack: a global read must not allocate.
-    let total = module.len() + 1 + name.len();
-    if total <= 256 {
-        let mut buffer = [0u8; 256];
-        buffer[..module.len()].copy_from_slice(module.as_bytes());
-        buffer[module.len()] = 0;
-        buffer[module.len() + 1..total].copy_from_slice(name.as_bytes());
-        // SAFETY: both parts are valid UTF-8 and NUL is ASCII.
-        let store_key = unsafe { std::str::from_utf8_unchecked(&buffer[..total]) };
-        return read_globals().get(store_key).copied();
+    // Attribute overrides change module resolution semantics; bypass the
+    // lookup cache while any override is installed.
+    if !HAS_ATTRIBUTE_OVERRIDES.load(Ordering::Acquire) {
+        if let Some(total) = lookup_cache_total(module, name) {
+            // Hash once for both the set index and the entry tag.
+            let hash = lookup_cache_hash(module, name);
+            let set = (hash as usize) & (LOOKUP_CACHE_SETS - 1);
+            let version = GLOBAL_VERSION.load(Ordering::Acquire);
+            let hit = LOOKUP_CACHE.with(|cache| {
+                let cache = cache.borrow();
+                for entry in &cache[set] {
+                    if entry.version == version
+                        && entry.hash == hash
+                        && entry.module_len as usize == module.len()
+                        && entry.total_len as usize == total
+                        && &entry.key[..module.len()] == module.as_bytes()
+                        && entry.key[module.len()] == 0
+                        && &entry.key[module.len() + 1..total] == name.as_bytes()
+                    {
+                        return Some(if entry.found { Some(entry.value) } else { None });
+                    }
+                }
+                None
+            });
+            if let Some(cached) = hit {
+                return cached;
+            }
+            // Read the store and the version under the same read lock: writers
+            // mutate and bump under the write lock, so the recorded version
+            // always matches the value observed here.
+            let (current, found) = {
+                let globals = read_globals();
+                let found = lookup_in_globals(&globals, module, name);
+                (GLOBAL_VERSION.load(Ordering::Acquire), found)
+            };
+            LOOKUP_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                let set_entries = &mut cache[set];
+                // Prefer a slot invalidated by a store version change; only
+                // when all ways are current evict the oldest insertion (ways
+                // stay ordered from oldest to newest).
+                let mut target = LOOKUP_CACHE_WAYS - 1;
+                for (way, entry) in set_entries.iter().enumerate() {
+                    if entry.version != current {
+                        target = way;
+                        break;
+                    }
+                }
+                if set_entries[target].version == current {
+                    for way in 0..LOOKUP_CACHE_WAYS - 1 {
+                        set_entries[way] = set_entries[way + 1];
+                    }
+                }
+                let entry = &mut set_entries[target];
+                entry.version = current;
+                entry.hash = hash;
+                entry.module_len = module.len() as u16;
+                entry.total_len = total as u16;
+                entry.found = found.is_some();
+                entry.value = found.unwrap_or(0);
+                entry.key[..module.len()].copy_from_slice(module.as_bytes());
+                entry.key[module.len()] = 0;
+                entry.key[module.len() + 1..total].copy_from_slice(name.as_bytes());
+            });
+            return found;
+        }
     }
-    let store_key = key(module, name);
-    read_globals().get(&store_key).copied()
+    let globals = read_globals();
+    lookup_in_globals(&globals, module, name)
 }
 
 /// Reads `module.name`, consulting the store, the cached `globals()` view
@@ -327,7 +481,11 @@ pub(crate) fn reset() {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
     crate::value::forget_cell_empty_marker();
-    write_globals().clear();
+    {
+        let mut globals = write_globals();
+        globals.clear();
+        bump_version();
+    }
     write_order().clear();
     HAS_ATTRIBUTE_OVERRIDES.store(false, Ordering::Release);
     {
@@ -386,7 +544,28 @@ pub(crate) fn attribute_override(module: &str, name: &str) -> Option<i64> {
     if !HAS_ATTRIBUTE_OVERRIDES.load(Ordering::Acquire) {
         return None;
     }
-    try_get(MODULE_ATTR_MODULE, &key(module, name))
+    // The override's name in the reserved pseudo-module is `module\0name`;
+    // build it on the stack so an override read does not allocate.
+    let total = module
+        .len()
+        .checked_add(1)
+        .and_then(|length| length.checked_add(name.len()))?;
+    if total <= 256 {
+        let mut buffer = MaybeUninit::<[u8; 256]>::uninit();
+        // SAFETY: the writer fills exactly `total` bytes (module, NUL, name)
+        // before reading that initialized prefix as UTF-8.
+        unsafe {
+            let dst = buffer.as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(module.as_ptr(), dst, module.len());
+            *dst.add(module.len()) = 0;
+            std::ptr::copy_nonoverlapping(name.as_ptr(), dst.add(module.len() + 1), name.len());
+            let bytes = std::slice::from_raw_parts(dst, total);
+            let override_name = std::str::from_utf8_unchecked(bytes);
+            try_get(MODULE_ATTR_MODULE, override_name)
+        }
+    } else {
+        try_get(MODULE_ATTR_MODULE, &key(module, name))
+    }
 }
 
 /// `module.name = value`: records the override, keeping `value` rooted for as
@@ -432,7 +611,12 @@ pub(crate) fn attribute_overrides(module: &str) -> Vec<(String, i64)> {
 /// reporting a name the program deleted.
 pub(crate) fn remove(module: &str, name: &str) -> bool {
     let store_key = key(module, name);
-    let removed = write_globals().remove(&store_key).is_some();
+    let removed = {
+        let mut globals = write_globals();
+        let removed = globals.remove(&store_key).is_some();
+        bump_version();
+        removed
+    };
     if removed {
         if let Some(order) = write_order().get_mut(module) {
             order.retain(|bound| bound != name);
@@ -444,7 +628,7 @@ pub(crate) fn remove(module: &str, name: &str) -> bool {
 
 /// Drops `name` from the cached `globals()` view of `module`, if present.
 fn remove_from_view(module: &str, name: &str) {
-    let Some(dict) = registry_get(&view_key(module)) else {
+    let Some(dict) = registry_get_view(module) else {
         return;
     };
     let present = crate::value::as_dict(dict)
@@ -536,6 +720,30 @@ fn view_key(module: &str) -> String {
     format!("globals.view:{module}")
 }
 
+/// Reads the cached `globals()` dict for `module` without allocating its
+/// registry key on a miss.
+fn registry_get_view(module: &str) -> Option<i64> {
+    const PREFIX: &str = "globals.view:";
+    let Some(total) = PREFIX.len().checked_add(module.len()) else {
+        return registry_get(&view_key(module));
+    };
+    if total <= 256 {
+        let mut buffer = MaybeUninit::<[u8; 256]>::uninit();
+        // SAFETY: the writer fills exactly `total` bytes (prefix + module)
+        // before reading that initialized prefix as UTF-8.
+        unsafe {
+            let dst = buffer.as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(PREFIX.as_ptr(), dst, PREFIX.len());
+            std::ptr::copy_nonoverlapping(module.as_ptr(), dst.add(PREFIX.len()), module.len());
+            let bytes = std::slice::from_raw_parts(dst, total);
+            let key_name = std::str::from_utf8_unchecked(bytes);
+            registry_get(key_name)
+        }
+    } else {
+        registry_get(&view_key(module))
+    }
+}
+
 /// The live `globals()` mapping of `module`, created on first use.
 ///
 /// One `dict` is cached per module (CPython exposes a stable module
@@ -545,7 +753,7 @@ fn view_key(module: &str) -> String {
 /// into the store: `g = globals(); g["x"] = v` is therefore visible to later
 /// static reads and `getattr(module, "x")`.
 pub(crate) fn view(module: &str) -> i64 {
-    if let Some(cached) = registry_get(&view_key(module)) {
+    if let Some(cached) = registry_get_view(module) {
         sync_view(module, cached);
         return cached;
     }
@@ -563,6 +771,7 @@ pub(crate) fn view(module: &str) -> i64 {
             std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(dict);
+                bump_version();
                 dict
             }
         }
@@ -596,6 +805,7 @@ fn sync_view(module: &str, dict: i64) {
     for (name, value) in pending {
         set(module, &name, value);
     }
+    bump_version();
 }
 
 /// Reads `module.name` from the store, falling back to the cached
@@ -604,7 +814,7 @@ pub(crate) fn lookup(module: &str, name: &str) -> Option<i64> {
     if let Some(value) = try_get(module, name) {
         return Some(value);
     }
-    let cached = registry_get(&view_key(module))?;
+    let cached = registry_get_view(module)?;
     crate::value::as_dict(cached)?
         .iter()
         .find_map(|(key, value)| (crate::value::as_str(*key) == Some(name)).then_some(*value))
@@ -613,7 +823,7 @@ pub(crate) fn lookup(module: &str, name: &str) -> Option<i64> {
 /// Names currently held by the cached `globals()` view of `module` (empty
 /// when no view was materialised yet).
 pub(crate) fn view_names(module: &str) -> Vec<String> {
-    let Some(dict) = registry_get(&view_key(module)) else {
+    let Some(dict) = registry_get_view(module) else {
         return Vec::new();
     };
     let Some(entries) = crate::value::as_dict(dict) else {
@@ -631,7 +841,7 @@ pub(crate) fn view_names(module: &str) -> Vec<String> {
 /// `module.name = value` stores the binding in the side store first; this keeps
 /// a live `globals()` mapping in step without waiting for the next call.
 pub(crate) fn set_in_view(module: &str, name: &str, value: i64) {
-    let Some(dict) = registry_get(&view_key(module)) else {
+    let Some(dict) = registry_get_view(module) else {
         return;
     };
     let key = crate::value::str_alloc(name.to_string());

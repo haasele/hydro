@@ -1233,6 +1233,17 @@ pub(crate) fn instance_dunder_binop(a: i64, b: i64, op: &str, reflected: &str) -
 }
 
 /// Calls a normal user instance method with already-evaluated arguments.
+fn call_native_class_method(function: i64, args: &[i64]) -> i64 {
+    if value::as_function(function)
+        .is_some_and(|f| matches!(f.body, value::FunctionBody::Native { .. }))
+    {
+        let Some(_recursion) = crate::fiber::enter_python_call() else {
+            return crate::fiber::recursion_error();
+        };
+    }
+    builtins::call(function, args.len(), args.as_ptr())
+}
+
 pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> Option<i64> {
     // Builtin-payload subclasses (`class S(str)`, `class L(list)`, user
     // exception subclasses) carry their class on the object just like a plain
@@ -1261,7 +1272,7 @@ pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> O
                     &[],
                 ))
             } else {
-                Some(builtins::call(function, args.len(), args.as_ptr()))
+                Some(call_native_class_method(function, args))
             }
         }
         // A runtime class assignment (`C.__lt__ = fn`, which is how
@@ -1300,7 +1311,7 @@ pub(crate) fn instance_method_call(instance: i64, name: &str, args: &[i64]) -> O
                         &[],
                     ))
                 } else {
-                    Some(builtins::call(entry, args.len(), args.as_ptr()))
+                    Some(call_native_class_method(entry, args))
                 }
             } else {
                 None
