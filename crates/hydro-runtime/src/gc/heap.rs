@@ -2008,6 +2008,11 @@ unsafe fn push_white_children(addr: usize, addresses: &AddressSet, out: &mut Vec
                 push(value);
             }
         }
+        ObjDataRef::Deque(state) => {
+            for &item in state.live_items() {
+                push(item);
+            }
+        }
         ObjDataRef::DictView(state) => push(state.dict),
         ObjDataRef::MemoryView(state) => {
             push(state.buffer);
@@ -5147,6 +5152,7 @@ unsafe fn trace(addr: usize) {
         | crate::value::KIND_DICT
         | crate::value::KIND_SET
         | crate::value::KIND_DEFAULTDICT
+        | crate::value::KIND_DEQUE
         | crate::value::KIND_ARG_PARSER
         | crate::value::KIND_NAMESPACE
         | crate::value::KIND_STR_BUILDER
@@ -5182,6 +5188,14 @@ unsafe fn trace(addr: usize) {
                     }
                     for &(key, item) in &state.pairs {
                         mark_value(key);
+                        mark_value(item);
+                    }
+                }
+                ObjDataRef::Deque(state) => {
+                    // Dead front slots are ignored; only live items are GC
+                    // edges. The graph lock is held above, so the state
+                    // cannot change before the black transition.
+                    for &item in state.live_items() {
                         mark_value(item);
                     }
                 }
@@ -5643,6 +5657,7 @@ unsafe fn trace(addr: usize) {
                 | ObjDataRef::Dict(_)
                 | ObjDataRef::Set(_)
                 | ObjDataRef::DefaultDict(_)
+                | ObjDataRef::Deque(_)
                 | ObjDataRef::ArgParser(_)
                 | ObjDataRef::Namespace(_)
                 | ObjDataRef::Queue(_)

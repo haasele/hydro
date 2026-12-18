@@ -563,6 +563,9 @@ fn instance_len(v: i64) -> Option<i64> {
 /// `len(v)`: strings count Unicode scalar values, lists/tuples their elements
 /// and dicts their keys.
 pub(crate) fn len(v: i64) -> i64 {
+    if let Some(result) = crate::modules::collections::deque_exact_len(v) {
+        return result;
+    }
     if let Some(result) = instance_len(v) {
         if exc::pending() {
             return NONE;

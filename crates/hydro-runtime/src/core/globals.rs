@@ -341,6 +341,9 @@ pub(crate) fn reset() {
     // Function attribute dictionaries are keyed by generated wrapper; the
     // wrappers belong to the program being dropped.
     crate::value::clear_shared_function_attributes();
+    // Deque class/epoch caches point at the program's class objects; drop them
+    // before the roots below disappear.
+    crate::modules::collections::clear_deque_cache();
     // Only after the map is empty: no collection can find a value whose root
     // was already dropped.
     heap::clear_global_roots();

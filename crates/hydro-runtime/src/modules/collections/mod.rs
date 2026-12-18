@@ -5012,163 +5012,258 @@ pub(crate) extern "C" fn namedtuple_replace(argv: *const i64) -> i64 {
 // `collections.deque`
 // -------------------------------------------------------------------------
 
-/// Hidden instance attribute holding the deque's backing list. The leading
-/// NUL keeps the name out of every identifier a program can write.
-const DEQUE_DATA_ATTR: &str = "\u{0}deque_items";
-/// Public, read-only `maxlen` slot (CPython keeps it in the C struct).
-const DEQUE_MAXLEN_ATTR: &str = "maxlen";
-/// Hidden monotonic mutation counter, the analogue of CPython's
-/// `deque->state`. Every mutation that version counts bumps it, so live
-/// iterators detect mutations even when the length returns to its old value.
-const DEQUE_VERSION_ATTR: &str = "\u{0}deque_version";
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering as AtomicOrdering};
 
-fn deque_instance(obj: i64) -> bool {
-    value::instance_class_value(obj)
-        .is_some_and(|class| value::is_subclass_of(class, deque_class()))
+/// Native payload of a `collections.deque`. The leading dead slots
+/// `items[..head]` are ignored; `items[head..]` holds the logical deque in
+/// order. `maxlen` is either `NONE` or a tagged integer; `version` is the
+/// monotonic mutation counter exposed to tracked iterators.
+pub(crate) struct DequeState {
+    pub(crate) items: Vec<i64>,
+    pub(crate) head: usize,
+    pub(crate) maxlen: i64,
+    pub(crate) version: u64,
 }
 
-/// Hidden count of dead slots at the front of the backing list. `popleft`
-/// advances it instead of shifting the whole list (which made draining a
-/// queue quadratic); every other operation first folds it back through
-/// [`deque_data`].
-const DEQUE_HEAD_ATTR: &str = "\u{0}deque_head";
+impl DequeState {
+    pub(crate) fn live_len(&self) -> usize {
+        self.items.len().saturating_sub(self.head)
+    }
 
-fn deque_head(obj: i64) -> usize {
-    value::instance_attr(obj, DEQUE_HEAD_ATTR)
-        .and_then(value::as_integer)
-        .and_then(|head| usize::try_from(head).ok())
-        .unwrap_or(0)
-}
-
-fn deque_set_head(obj: i64, head: usize) {
-    if head == 0 {
-        // A flat deque carries no head attribute: iteration reads the head on
-        // every step, so omitting it keeps that lookup allocation-free.
-        value::instance_remove_attr(obj, DEQUE_HEAD_ATTR);
-    } else {
-        value::instance_setattr(
-            obj,
-            DEQUE_HEAD_ATTR.to_string(),
-            ops::int_result(head as i64),
-        );
+    pub(crate) fn live_items(&self) -> &[i64] {
+        if self.head >= self.items.len() {
+            &[]
+        } else {
+            &self.items[self.head..]
+        }
     }
 }
 
-/// The backing list without folding the dead front slots away.
-fn deque_data_raw(obj: i64) -> Option<i64> {
-    deque_instance(obj).then(|| value::instance_attr(obj, DEQUE_DATA_ATTR))?
+/// Hidden instance attribute holding the deque state object. The leading NUL
+/// keeps the name out of every identifier a program can write.
+const DEQUE_STATE_ATTR: &str = "\u{0}deque_state";
+
+/// Fast cached `collections.deque` class pointer, keyed by heap generation.
+/// The class is only reused while no collection could have reallocated it.
+static DEQUE_CLASS_GEN: AtomicU64 = AtomicU64::new(u64::MAX);
+static DEQUE_CLASS_PTR: AtomicI64 = AtomicI64::new(0);
+/// Per-epoch validation mask for the native deque method table.
+static DEQUE_VALID_EPOCH: AtomicU64 = AtomicU64::new(u64::MAX);
+static DEQUE_VALID_MASK: AtomicU64 = AtomicU64::new(0);
+
+fn deque_state_handle(obj: i64) -> Option<i64> {
+    value::instance_attr(obj, DEQUE_STATE_ATTR)
 }
 
-fn deque_items(obj: i64) -> Vec<i64> {
-    let Some(data) = deque_data_raw(obj) else {
-        return Vec::new();
-    };
-    let head = deque_head(obj);
-    value::as_list(data)
-        .map(|items| items.get(head.min(items.len())..).unwrap_or(&[]).to_vec())
+fn deque_state_items(handle: i64) -> Vec<i64> {
+    value::deque_state_mut(handle)
+        .map(|state| state.live_items().to_vec())
         .unwrap_or_default()
 }
 
-fn deque_len(obj: i64) -> usize {
-    let head = deque_head(obj);
-    deque_data_raw(obj)
-        .and_then(value::as_list)
-        .map_or(0, |items| items.len().saturating_sub(head))
+fn deque_state_maxlen(handle: i64) -> i64 {
+    value::deque_state_mut(handle)
+        .map(|state| state.maxlen)
+        .unwrap_or(NONE)
 }
 
-/// Mutation version of a deque, read by the tracked deque iterators in
-/// `core::iter`. A missing counter reads as zero, matching a fresh deque.
-pub(crate) fn deque_iter_version(obj: i64) -> usize {
-    value::instance_attr(obj, DEQUE_VERSION_ATTR)
-        .and_then(value::as_integer)
-        .and_then(|version| usize::try_from(version).ok())
+fn deque_state_len(handle: i64) -> usize {
+    value::deque_state_mut(handle)
+        .map(|state| state.live_len())
         .unwrap_or(0)
 }
 
-/// Backing list of a deque, read by the tracked deque iterators.
-pub(crate) fn deque_iter_data(obj: i64) -> Option<i64> {
-    // Iterators only target a deque whose storage was ensured when the
-    // iterator was created; skip the class walk and fold the head once so the
-    // iterator's index can address the backing list directly.
-    let data = value::instance_attr(obj, DEQUE_DATA_ATTR)?;
-    let head = deque_head(obj);
-    if head > 0 {
-        if let Some(mut items) = value::list_items_mut(data) {
-            let dead = head.min(items.len());
-            if dead > 0 {
-                items.drain(..dead);
-            }
-        }
-        deque_set_head(obj, 0);
+fn deque_state_version(handle: i64) -> usize {
+    value::deque_state_mut(handle)
+        .map(|state| usize::try_from(state.version).unwrap_or(usize::MAX))
+        .unwrap_or(0)
+}
+
+fn deque_state_snapshot(handle: i64) -> (Vec<i64>, i64, usize) {
+    match value::deque_state_mut(handle) {
+        Some(state) => (
+            state.live_items().to_vec(),
+            state.maxlen,
+            usize::try_from(state.version).unwrap_or(usize::MAX),
+        ),
+        None => (Vec::new(), NONE, 0),
     }
-    Some(data)
 }
 
-/// Bumps the deque's mutation version. Called at exactly the points CPython's
-/// `deque->state` increments, so a live iterator raises `RuntimeError` on any
-/// mutation it would have detected.
-fn deque_bump(obj: i64) {
-    let version = deque_iter_version(obj).wrapping_add(1);
-    value::instance_setattr(
-        obj,
-        DEQUE_VERSION_ATTR.to_string(),
-        ops::int_result(version as i64),
-    );
+/// Creates the hidden state attribute for `obj` without looking it up. The
+/// caller has already resolved that the attribute is missing when it needs a
+/// single-lookup operation; `incoming` values stay rooted across allocation.
+fn deque_create_state(obj: i64, incoming: &[i64]) -> Option<i64> {
+    if !deque_instance(obj) {
+        return None;
+    }
+    let mut root_values = Vec::with_capacity(incoming.len() + 1);
+    root_values.push(obj);
+    root_values.extend_from_slice(incoming);
+    let roots = heap::root_values(&root_values);
+    let state = value::deque_state_new(DequeState {
+        items: Vec::new(),
+        head: 0,
+        maxlen: NONE,
+        version: 0,
+    });
+    heap::push_scoped_root(state);
+    value::instance_setattr_str(obj, DEQUE_STATE_ATTR, state);
+    heap::release_roots(roots);
+    Some(state)
 }
 
+fn deque_ensure_state(obj: i64) -> Option<i64> {
+    if !deque_instance(obj) {
+        return None;
+    }
+    if let Some(state) = value::instance_attr(obj, DEQUE_STATE_ATTR) {
+        return Some(state);
+    }
+    deque_create_state(obj, &[])
+}
+
+#[cfg(test)]
+fn deque_items(obj: i64) -> Vec<i64> {
+    match deque_state_handle(obj) {
+        Some(handle) => deque_state_items(handle),
+        None => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+fn deque_len(obj: i64) -> usize {
+    match deque_state_handle(obj) {
+        Some(handle) => deque_state_len(handle),
+        None => 0,
+    }
+}
+
+#[cfg(test)]
 fn deque_maxlen(obj: i64) -> i64 {
-    value::instance_attr(obj, DEQUE_MAXLEN_ATTR).unwrap_or(NONE)
+    deque_maxlen_attr(obj)
 }
 
-fn deque_limit(obj: i64) -> Option<usize> {
-    match deque_maxlen(obj) {
+/// Public `maxlen` getter reading the native payload state.
+pub(crate) fn deque_maxlen_attr(obj: i64) -> i64 {
+    match deque_state_handle(obj) {
+        Some(handle) => deque_state_maxlen(handle),
+        None => NONE,
+    }
+}
+
+/// Raises CPython's read-only `maxlen` error for every deque instance.
+pub(crate) fn deque_maxlen_readonly() -> i64 {
+    exc::raise_with_message(
+        ATTRIBUTE_ERROR,
+        "attribute 'maxlen' of 'collections.deque' objects is not writable",
+    )
+}
+
+/// Mutation version of a deque, read by the tracked deque iterators in
+/// `core::iter`. A missing state reads as zero, matching a fresh deque.
+pub(crate) fn deque_iter_version(obj: i64) -> usize {
+    match deque_state_handle(obj) {
+        Some(handle) => deque_state_version(handle),
+        None => 0,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DequeIterStep {
+    Item(i64),
+    Done,
+    Mutated,
+}
+
+/// One deque-iterator step with a single state lookup. The state version and
+/// the requested item are read under the same graph guard.
+pub(crate) fn deque_iter_step(
+    obj: i64,
+    index: usize,
+    reversed: bool,
+    expected_version: usize,
+) -> DequeIterStep {
+    let Some(handle) = deque_state_handle(obj) else {
+        return if expected_version == 0 {
+            DequeIterStep::Done
+        } else {
+            DequeIterStep::Mutated
+        };
+    };
+    let Some(state) = value::deque_state_mut(handle) else {
+        return if expected_version == 0 {
+            DequeIterStep::Done
+        } else {
+            DequeIterStep::Mutated
+        };
+    };
+    if usize::try_from(state.version).unwrap_or(usize::MAX) != expected_version {
+        return DequeIterStep::Mutated;
+    }
+    let live = state.live_items();
+    let item = if reversed {
+        let len = live.len();
+        if index < len {
+            Some(live[len - 1 - index])
+        } else {
+            None
+        }
+    } else {
+        live.get(index).copied()
+    };
+    match item {
+        Some(item) => DequeIterStep::Item(item),
+        None => DequeIterStep::Done,
+    }
+}
+
+/// Remaining deque items for `__length_hint__`, using one state lookup.
+pub(crate) fn deque_iter_remaining(obj: i64, expected_version: usize, index: usize) -> usize {
+    let Some(handle) = deque_state_handle(obj) else {
+        return 0;
+    };
+    let Some(state) = value::deque_state_mut(handle) else {
+        return 0;
+    };
+    if usize::try_from(state.version).unwrap_or(usize::MAX) != expected_version {
+        return 0;
+    }
+    state.live_len().saturating_sub(index)
+}
+
+fn deque_limit(maxlen: i64) -> Option<usize> {
+    match maxlen {
         NONE => None,
         limit => value::as_integer(limit).and_then(|n| usize::try_from(n).ok()),
     }
 }
 
-/// Allocates an instance of `class` carrying `items` and `maxlen`.
+/// Allocates an instance of `class` carrying `items` and `maxlen` in its
+/// native payload state.
 fn deque_new(class: i64, items: Vec<i64>, maxlen: i64) -> i64 {
+    let mut root_values = Vec::with_capacity(items.len() + 2);
+    root_values.push(class);
+    root_values.push(maxlen);
+    root_values.extend_from_slice(&items);
+    let roots = heap::root_values(&root_values);
     let instance = value::instance_new(class);
-    let list = value::list_new(items);
-    let roots = heap::root_values(&[instance, list, maxlen]);
-    value::instance_setattr(instance, DEQUE_DATA_ATTR.to_string(), list);
-    value::instance_setattr(instance, DEQUE_MAXLEN_ATTR.to_string(), maxlen);
+    heap::push_scoped_root(instance);
+    let state = value::deque_state_new(DequeState {
+        items,
+        head: 0,
+        maxlen,
+        version: 0,
+    });
+    heap::push_scoped_root(state);
+    if let Some(state_ref) = value::deque_state_mut(state) {
+        for &item in state_ref.live_items() {
+            heap::write_barrier_edge(state, item);
+        }
+    }
+    value::instance_setattr_str(instance, DEQUE_STATE_ATTR, state);
     heap::release_roots(roots);
     instance
-}
-
-/// The backing list, creating it for an instance built through `__new__`.
-///
-/// Leaves the dead front slots in place; callers that need logical indices
-/// account for [`deque_head`] instead of compacting on every operation.
-fn deque_ensure_data(obj: i64) -> Option<i64> {
-    if !deque_instance(obj) {
-        return None;
-    }
-    if let Some(data) = value::instance_attr(obj, DEQUE_DATA_ATTR) {
-        return Some(data);
-    }
-    let list = value::list_new(Vec::new());
-    let roots = heap::root_values(std::slice::from_ref(&list));
-    value::instance_setattr(obj, DEQUE_DATA_ATTR.to_string(), list);
-    heap::release_roots(roots);
-    Some(list)
-}
-
-/// Replaces the backing list contents in place, so live iterators observe the
-/// mutation exactly like CPython's version counter.
-fn deque_store(obj: i64, items: Vec<i64>) {
-    if let Some(data) = deque_ensure_data(obj) {
-        if let Some(mut current) = value::list_items_mut(data) {
-            current.clear();
-            for item in items {
-                current.push(item);
-                heap::write_barrier_edge(data, item);
-            }
-        }
-        deque_set_head(obj, 0);
-    }
 }
 
 fn deque_trim(items: &mut Vec<i64>, limit: Option<usize>) {
@@ -5182,10 +5277,18 @@ fn deque_trim(items: &mut Vec<i64>, limit: Option<usize>) {
 
 /// Elements of any iterable, mirroring [`userlist_collect`]. A deque source is
 /// snapshotted first so `d.extend(d)` and `d.extendleft(d)` behave like
-/// CPython instead of tripping the mutation guard.
-fn deque_collect(source: i64) -> Result<Vec<i64>, i64> {
+/// CPython instead of tripping the mutation guard. The receiver's state
+/// handle, when already resolved, is reused so an operation performs only one
+/// hidden-attribute lookup.
+fn deque_collect(source: i64, self_obj: i64, self_state: Option<i64>) -> Result<Vec<i64>, i64> {
     if deque_instance(source) {
-        return Ok(deque_items(source));
+        if source == self_obj {
+            return Ok(self_state.map(deque_state_items).unwrap_or_default());
+        }
+        return Ok(match deque_state_handle(source) {
+            Some(handle) => deque_state_items(handle),
+            None => Vec::new(),
+        });
     }
     let iterator = iter::iter_of(source);
     if exc::pending() {
@@ -5201,260 +5304,323 @@ fn deque_collect(source: i64) -> Result<Vec<i64>, i64> {
         if status == 0 {
             return Ok(items);
         }
-        heap::root_values(&[item]);
+        heap::push_scoped_root(item);
         items.push(item);
     }
 }
 
-fn deque_push_right(obj: i64, item: i64) -> i64 {
-    let Some(data) = deque_ensure_data(obj) else {
-        return type_error("deque operation on a non-deque object");
+fn deque_push_right(state_handle: i64, item: i64) -> bool {
+    let Some(mut state) = value::deque_state_mut(state_handle) else {
+        return false;
     };
-    let limit = deque_limit(obj);
+    let limit = deque_limit(state.maxlen);
     if limit == Some(0) {
-        // CPython still advances its state through the trimming pop.
-        deque_bump(obj);
-        return NONE;
+        state.version = state.version.wrapping_add(1);
+        return true;
     }
-    let head = deque_head(obj);
-    let mut next_head = head;
-    if let Some(mut items) = value::list_items_mut(data) {
-        items.push(item);
-        heap::write_barrier_edge(data, item);
-        if let Some(limit) = limit {
-            let raw_len = items.len();
-            let live = raw_len.saturating_sub(next_head);
-            if live > limit {
-                let excess = live - limit;
-                let end = next_head.saturating_add(excess).min(raw_len);
-                for slot in &mut items[next_head..end] {
-                    *slot = NONE;
-                }
-                next_head = end;
-                if next_head >= raw_len {
-                    items.clear();
-                    next_head = 0;
-                } else if next_head >= 64 && next_head * 2 >= raw_len {
-                    items.drain(..next_head);
-                    next_head = 0;
-                }
+    let old_head = state.head;
+    let mut next_head = old_head;
+    state.items.push(item);
+    heap::write_barrier_edge(state_handle, item);
+    if let Some(limit) = limit {
+        let raw_len = state.items.len();
+        let live = raw_len.saturating_sub(next_head);
+        if live > limit {
+            let excess = live - limit;
+            let end = next_head.saturating_add(excess).min(raw_len);
+            for slot in &mut state.items[next_head..end] {
+                *slot = NONE;
+            }
+            next_head = end;
+            if next_head >= raw_len {
+                state.items.clear();
+                next_head = 0;
+            } else if next_head >= 64 && next_head * 2 >= raw_len {
+                state.items.drain(..next_head);
+                next_head = 0;
             }
         }
     }
-    if next_head != head {
-        deque_set_head(obj, next_head);
+    if next_head != old_head {
+        state.head = next_head;
     }
-    deque_bump(obj);
-    NONE
+    state.version = state.version.wrapping_add(1);
+    true
 }
 
-fn deque_push_left(obj: i64, item: i64) -> i64 {
-    let Some(data) = deque_ensure_data(obj) else {
-        return type_error("deque operation on a non-deque object");
+fn deque_push_left(state_handle: i64, item: i64) -> bool {
+    let Some(mut state) = value::deque_state_mut(state_handle) else {
+        return false;
     };
-    let limit = deque_limit(obj);
+    let limit = deque_limit(state.maxlen);
     if limit == Some(0) {
-        deque_bump(obj);
-        return NONE;
+        state.version = state.version.wrapping_add(1);
+        return true;
     }
-    let head = deque_head(obj);
-    let mut next_head = head;
-    if let Some(mut items) = value::list_items_mut(data) {
-        if next_head > items.len() {
-            next_head = items.len();
-        }
-        if next_head == 0 {
-            if items.is_empty() {
-                items.push(item);
-                heap::write_barrier_edge(data, item);
-            } else {
-                // Keep a block of dead front slots so repeated appendleft is
-                // amortised O(1) instead of shifting the whole deque.
-                let slack = items.len().max(64);
-                let mut grown = Vec::with_capacity(slack + items.len());
-                grown.resize(slack, NONE);
-                grown.extend(items.iter().copied());
-                *items = grown;
-                items[slack - 1] = item;
-                heap::write_barrier_edge(data, item);
-                next_head = slack - 1;
-            }
+    let old_head = state.head;
+    let mut next_head = old_head;
+    if next_head > state.items.len() {
+        next_head = state.items.len();
+    }
+    if next_head == 0 {
+        if state.items.is_empty() {
+            state.items.push(item);
+            heap::write_barrier_edge(state_handle, item);
         } else {
-            items[next_head - 1] = item;
-            heap::write_barrier_edge(data, item);
-            next_head -= 1;
+            let slack = state.items.len().max(64);
+            let mut grown = Vec::with_capacity(slack + state.items.len());
+            grown.resize(slack, NONE);
+            grown.extend(state.items.iter().copied());
+            state.items = grown;
+            state.items[slack - 1] = item;
+            heap::write_barrier_edge(state_handle, item);
+            next_head = slack - 1;
         }
-        if let Some(limit) = limit {
-            let raw_len = items.len();
-            let live = raw_len.saturating_sub(next_head);
-            if live > limit {
-                let excess = live - limit;
-                items.truncate(raw_len - excess);
-            }
+    } else {
+        state.items[next_head - 1] = item;
+        heap::write_barrier_edge(state_handle, item);
+        next_head -= 1;
+    }
+    if let Some(limit) = limit {
+        let raw_len = state.items.len();
+        let live = raw_len.saturating_sub(next_head);
+        if live > limit {
+            let excess = live - limit;
+            state.items.truncate(raw_len - excess);
         }
     }
-    if next_head != head {
-        deque_set_head(obj, next_head);
+    if next_head != old_head {
+        state.head = next_head;
     }
-    deque_bump(obj);
-    NONE
+    state.version = state.version.wrapping_add(1);
+    true
 }
 
-/// Appends `incoming` on the right, keeping the last `maxlen` elements.
-fn deque_extend_items(obj: i64, incoming: &[i64]) -> Result<(), i64> {
-    let Some(data) = deque_ensure_data(obj) else {
+fn deque_extend_items(state_handle: i64, incoming: &[i64]) -> Result<(), i64> {
+    let Some(mut state) = value::deque_state_mut(state_handle) else {
         return Err(type_error("deque instance has no storage"));
     };
     if incoming.is_empty() {
         return Ok(());
     }
-    let limit = deque_limit(obj);
-    let head = deque_head(obj);
-    let mut next_head = head;
-    if let Some(mut items) = value::list_items_mut(data) {
-        let raw_len = items.len();
-        if next_head > raw_len {
-            next_head = raw_len;
-        }
-        let old_live = raw_len.saturating_sub(next_head);
-        let (skip, take, keep_old) = match limit {
-            Some(0) => (incoming.len(), 0usize, 0usize),
-            Some(limit) => {
-                let take = incoming.len().min(limit);
-                let skip = incoming.len() - take;
-                let keep_old = old_live.min(limit - take);
-                (skip, take, keep_old)
-            }
-            None => (0, incoming.len(), old_live),
-        };
-        let drop_old = old_live - keep_old;
-        if drop_old > 0 {
-            let start = next_head;
-            let end = start.saturating_add(drop_old).min(items.len());
-            for slot in &mut items[start..end] {
-                *slot = NONE;
-            }
-            next_head = end;
-        }
-        for &item in &incoming[skip..skip + take] {
-            items.push(item);
-            heap::write_barrier_edge(data, item);
-        }
-        if next_head >= items.len() {
-            items.clear();
-            next_head = 0;
-        } else if next_head >= 64 && next_head * 2 >= items.len() {
-            items.drain(..next_head);
-            next_head = 0;
-        }
+    let limit = deque_limit(state.maxlen);
+    let old_head = state.head;
+    let mut next_head = old_head;
+    let raw_len = state.items.len();
+    if next_head > raw_len {
+        next_head = raw_len;
     }
-    if next_head != head {
-        deque_set_head(obj, next_head);
+    let head = next_head;
+    let old_live = raw_len.saturating_sub(head);
+    let (skip, take, keep_old) = match limit {
+        Some(0) => (incoming.len(), 0usize, 0usize),
+        Some(limit) => {
+            let take = incoming.len().min(limit);
+            let skip = incoming.len() - take;
+            let keep_old = old_live.min(limit - take);
+            (skip, take, keep_old)
+        }
+        None => (0, incoming.len(), old_live),
+    };
+    let drop_old = old_live - keep_old;
+    if drop_old > 0 {
+        let start = head;
+        let end = start.saturating_add(drop_old).min(state.items.len());
+        for slot in &mut state.items[start..end] {
+            *slot = NONE;
+        }
+        next_head = end;
     }
-    deque_bump(obj);
+    for &item in &incoming[skip..skip + take] {
+        state.items.push(item);
+        heap::write_barrier_edge(state_handle, item);
+    }
+    if next_head >= state.items.len() {
+        state.items.clear();
+        next_head = 0;
+    } else if next_head >= 64 && next_head * 2 >= state.items.len() {
+        state.items.drain(..next_head);
+        next_head = 0;
+    }
+    if next_head != old_head {
+        state.head = next_head;
+    }
+    state.version = state.version.wrapping_add(1);
     Ok(())
 }
 
 /// Prepends `incoming` one element at a time on the left, keeping the first
 /// `maxlen` elements: `reverse(incoming) + old`, trimmed on the right.
-fn deque_extend_left_items(obj: i64, incoming: &[i64]) -> Result<(), i64> {
-    let Some(data) = deque_ensure_data(obj) else {
+fn deque_extend_left_items(state_handle: i64, incoming: &[i64]) -> Result<(), i64> {
+    let Some(mut state) = value::deque_state_mut(state_handle) else {
         return Err(type_error("deque instance has no storage"));
     };
     if incoming.is_empty() {
         return Ok(());
     }
-    let limit = deque_limit(obj);
-    let old_head = deque_head(obj);
-    let mut next_head = old_head;
-    if let Some(mut items) = value::list_items_mut(data) {
-        let raw_len = items.len();
-        let head = old_head.min(raw_len);
-        let old_live = raw_len.saturating_sub(head);
-        let (prefix_len, keep_old) = match limit {
-            Some(0) => (0usize, 0usize),
-            Some(limit) => {
-                let prefix = incoming.len().min(limit);
-                let keep_old = old_live.min(limit - prefix);
-                (prefix, keep_old)
-            }
-            None => (incoming.len(), old_live),
-        };
-        let prefix_item = |position: usize| incoming[incoming.len() - 1 - position];
-        if prefix_len == 0 && keep_old == 0 {
-            items.clear();
-            next_head = 0;
-        } else if prefix_len <= head {
-            if keep_old < old_live {
-                items.truncate(head + keep_old);
-            }
-            let start = head - prefix_len;
-            for position in 0..prefix_len {
-                let item = prefix_item(position);
-                items[start + position] = item;
-                heap::write_barrier_edge(data, item);
-            }
-            next_head = start;
-        } else {
-            let additional = keep_old.max(64);
-            let mut grown = Vec::with_capacity(additional + prefix_len + keep_old);
-            grown.resize(additional, NONE);
-            for position in 0..prefix_len {
-                grown.push(prefix_item(position));
-            }
-            if keep_old > 0 {
-                grown.extend_from_slice(&items[head..head + keep_old]);
-            }
-            *items = grown;
-            for position in 0..prefix_len {
-                heap::write_barrier_edge(data, prefix_item(position));
-            }
-            next_head = additional;
+    let limit = deque_limit(state.maxlen);
+    let old_head = state.head;
+    let raw_len = state.items.len();
+    let head = old_head.min(raw_len);
+    let old_live = raw_len.saturating_sub(head);
+    let (prefix_len, keep_old) = match limit {
+        Some(0) => (0usize, 0usize),
+        Some(limit) => {
+            let prefix = incoming.len().min(limit);
+            let keep_old = old_live.min(limit - prefix);
+            (prefix, keep_old)
         }
-    }
+        None => (incoming.len(), old_live),
+    };
+    let prefix_item = |position: usize| incoming[incoming.len() - 1 - position];
+    let next_head: usize = if prefix_len == 0 && keep_old == 0 {
+        state.items.clear();
+        0
+    } else if prefix_len <= head {
+        if keep_old < old_live {
+            state.items.truncate(head + keep_old);
+        }
+        let start = head - prefix_len;
+        for position in 0..prefix_len {
+            let item = prefix_item(position);
+            state.items[start + position] = item;
+            heap::write_barrier_edge(state_handle, item);
+        }
+        start
+    } else {
+        let additional = keep_old.max(64);
+        let mut grown = Vec::with_capacity(additional + prefix_len + keep_old);
+        grown.resize(additional, NONE);
+        for position in 0..prefix_len {
+            grown.push(prefix_item(position));
+        }
+        if keep_old > 0 {
+            grown.extend_from_slice(&state.items[head..head + keep_old]);
+        }
+        state.items = grown;
+        for position in 0..prefix_len {
+            heap::write_barrier_edge(state_handle, prefix_item(position));
+        }
+        additional
+    };
     if next_head != old_head {
-        deque_set_head(obj, next_head);
+        state.head = next_head;
     }
-    deque_bump(obj);
+    state.version = state.version.wrapping_add(1);
     Ok(())
+}
+
+fn deque_extend_from_iterable(obj: i64, source: i64, left: bool) -> Result<(), i64> {
+    let same_source = source == obj;
+    let known_state = if same_source {
+        deque_state_handle(obj)
+    } else {
+        None
+    };
+    let roots = heap::root_values(&[obj, source]);
+    let incoming = match deque_collect(source, obj, known_state) {
+        Ok(items) => items,
+        Err(error) => {
+            heap::release_roots(roots);
+            return Err(error);
+        }
+    };
+    let incoming_roots = heap::root_values(&incoming);
+    let state_handle = if same_source {
+        match known_state {
+            Some(handle) => Some(handle),
+            None => deque_create_state(obj, &incoming),
+        }
+    } else {
+        deque_ensure_state(obj)
+    };
+    let result = match state_handle {
+        Some(handle) => {
+            if left {
+                deque_extend_left_items(handle, &incoming)
+            } else {
+                deque_extend_items(handle, &incoming)
+            }
+        }
+        None => Err(type_error("deque instance has no storage")),
+    };
+    heap::release_roots(incoming_roots);
+    heap::release_roots(roots);
+    result
+}
+
+fn deque_snapshot_pair(a: i64, b: i64) -> (Vec<i64>, Vec<i64>) {
+    if a == b {
+        let items = match deque_state_handle(a) {
+            Some(handle) => deque_state_items(handle),
+            None => Vec::new(),
+        };
+        (items.clone(), items)
+    } else {
+        let left = match deque_state_handle(a) {
+            Some(handle) => deque_state_items(handle),
+            None => Vec::new(),
+        };
+        let right = match deque_state_handle(b) {
+            Some(handle) => deque_state_items(handle),
+            None => Vec::new(),
+        };
+        (left, right)
+    }
 }
 
 fn deque_compare(a: i64, b: i64, op: u32) -> i64 {
     if !deque_instance(b) {
         return value::NOT_IMPLEMENTED;
     }
-    let left = deque_items(a);
-    let right = deque_items(b);
+    let (left, right) = deque_snapshot_pair(a, b);
+    let left_roots = heap::root_values(&left);
+    let right_roots = heap::root_values(&right);
     let mut index = 0;
     while index < left.len() && index < right.len() {
         let equal = ops::binop(ops::OP_EQ, left[index], right[index]);
         if exc::pending() {
+            heap::release_roots(right_roots);
+            heap::release_roots(left_roots);
             return NONE;
         }
         if equal != value::TRUE {
-            return ops::binop(op, left[index], right[index]);
+            let result = ops::binop(op, left[index], right[index]);
+            heap::release_roots(right_roots);
+            heap::release_roots(left_roots);
+            return result;
         }
         index += 1;
     }
     let l = ops::int_result(left.len() as i64);
     let r = ops::int_result(right.len() as i64);
-    ops::binop(op, l, r)
+    let result = ops::binop(op, l, r);
+    heap::release_roots(right_roots);
+    heap::release_roots(left_roots);
+    result
 }
 
 fn deque_equal(a: i64, b: i64) -> bool {
-    let left = deque_items(a);
-    let right = deque_items(b);
+    let (left, right) = deque_snapshot_pair(a, b);
     if left.len() != right.len() {
         return false;
     }
+    let left_roots = heap::root_values(&left);
+    let right_roots = heap::root_values(&right);
     for (x, y) in left.iter().zip(right.iter()) {
         if !container::equals(*x, *y) {
+            heap::release_roots(right_roots);
+            heap::release_roots(left_roots);
             return false;
         }
         if exc::pending() {
+            heap::release_roots(right_roots);
+            heap::release_roots(left_roots);
             return false;
         }
     }
+    heap::release_roots(right_roots);
+    heap::release_roots(left_roots);
     true
 }
 
@@ -5530,6 +5696,7 @@ enum DequeOp {
     Rotate,
     Reverse,
     SetAttr,
+    Reduce,
 }
 
 fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
@@ -5561,32 +5728,66 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                     }
                 },
             };
+            let same_source = iterable == obj;
+            let known_state = if same_source {
+                deque_state_handle(obj)
+            } else {
+                None
+            };
+            let roots = heap::root_values(&[obj, iterable, maxlen_arg]);
             let mut items = if iterable == NONE {
                 Vec::new()
             } else {
-                match deque_collect(iterable) {
+                match deque_collect(iterable, obj, known_state) {
                     Ok(items) => items,
-                    Err(error) => return error,
+                    Err(error) => {
+                        heap::release_roots(roots);
+                        return error;
+                    }
                 }
             };
+            let item_roots = heap::root_values(&items);
             deque_trim(&mut items, limit);
-            if deque_ensure_data(obj).is_none() {
+            let state_handle = if same_source {
+                match known_state {
+                    Some(handle) => Some(handle),
+                    None => deque_create_state(obj, &items),
+                }
+            } else {
+                deque_ensure_state(obj)
+            };
+            let Some(state_handle) = state_handle else {
+                heap::release_roots(item_roots);
+                heap::release_roots(roots);
                 return type_error("deque.__init__() called on a non-deque instance");
-            }
-            // CPython clears a non-empty deque and extends once per item.
-            if deque_len(obj) > 0 || !items.is_empty() {
-                deque_bump(obj);
-            }
-            deque_store(obj, items);
+            };
             let maxlen = match limit {
                 Some(limit) => ops::int_result(limit as i64),
                 None => NONE,
             };
-            value::instance_setattr(obj, DEQUE_MAXLEN_ATTR.to_string(), maxlen);
+            if let Some(mut state) = value::deque_state_mut(state_handle) {
+                if state.live_len() > 0 || !items.is_empty() {
+                    state.version = state.version.wrapping_add(1);
+                }
+                state.items = items;
+                state.head = 0;
+                state.maxlen = maxlen;
+                for &item in state.live_items() {
+                    heap::write_barrier_edge(state_handle, item);
+                }
+            }
+            heap::release_roots(item_roots);
+            heap::release_roots(roots);
             NONE
         }
         DequeOp::Repr => {
-            let items = deque_items(obj);
+            let handle = deque_state_handle(obj);
+            let items = match handle {
+                Some(handle) => deque_state_items(handle),
+                None => Vec::new(),
+            };
+            let obj_roots = heap::root_values(&[obj]);
+            let item_roots = heap::root_values(&items);
             let mut text = String::from("deque([");
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
@@ -5599,54 +5800,65 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                 }
             }
             text.push(']');
-            let maxlen = deque_maxlen(obj);
+            let maxlen = match handle {
+                Some(handle) => deque_state_maxlen(handle),
+                None => NONE,
+            };
+            heap::release_roots(item_roots);
+            heap::release_roots(obj_roots);
             if maxlen != NONE {
+                let maxlen_roots = heap::root_values(std::slice::from_ref(&maxlen));
                 text.push_str(", maxlen=");
                 text.push_str(&value::repr(maxlen));
+                heap::release_roots(maxlen_roots);
             }
             text.push(')');
             value::str_alloc(text)
         }
-        DequeOp::Len => ops::int_result(deque_len(obj) as i64),
-        DequeOp::Iter => match deque_ensure_data(obj) {
-            // The tracked iterator holds the deque itself so it can compare
-            // the mutation version before every step.
+        DequeOp::Len => {
+            let length = match deque_state_handle(obj) {
+                Some(handle) => deque_state_len(handle),
+                None => 0,
+            };
+            ops::int_result(length as i64)
+        }
+        DequeOp::Iter => match deque_ensure_state(obj) {
             Some(_) => iter::iter_new_deque(obj, false),
             None => type_error("deque instance has no storage"),
         },
-        DequeOp::Reversed => match deque_ensure_data(obj) {
+        DequeOp::Reversed => match deque_ensure_state(obj) {
             Some(_) => iter::iter_new_deque(obj, true),
             None => type_error("deque instance has no storage"),
         },
         DequeOp::Contains => {
             let Some(&needle) = args.get(1) else {
-                return FALSE;
-            };
-            let Some(data) = deque_data_raw(obj) else {
                 return value::FALSE;
             };
-            let head = deque_head(obj);
-            let length = value::as_list(data)
-                .map(|items| items.len().saturating_sub(head))
-                .unwrap_or(0);
-            let version = deque_iter_version(obj);
-            for position in 0..length {
-                let Some(item) = value::as_list(data)
-                    .and_then(|items| items.get(head + position))
-                    .copied()
-                else {
-                    break;
-                };
+            let Some(handle) = deque_state_handle(obj) else {
+                return value::FALSE;
+            };
+            let (items, _, expected_version) = deque_state_snapshot(handle);
+            let obj_roots = heap::root_values(&[obj, needle]);
+            let item_roots = heap::root_values(&items);
+            for item in items {
                 if container::equals(item, needle) {
+                    heap::release_roots(item_roots);
+                    heap::release_roots(obj_roots);
                     return value::TRUE;
                 }
                 if exc::pending() {
+                    heap::release_roots(item_roots);
+                    heap::release_roots(obj_roots);
                     return NONE;
                 }
-                if deque_iter_version(obj) != version {
+                if deque_state_version(handle) != expected_version {
+                    heap::release_roots(item_roots);
+                    heap::release_roots(obj_roots);
                     return deque_mutated();
                 }
             }
+            heap::release_roots(item_roots);
+            heap::release_roots(obj_roots);
             value::FALSE
         }
         DequeOp::GetItem => {
@@ -5662,20 +5874,22 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                     value::type_name(index)
                 ));
             };
-            let length = deque_len(obj);
-            match deque_normalize(length, raw) {
-                Some(position) => {
-                    let Some(data) = deque_data_raw(obj) else {
-                        return exc::raise_with_message(INDEX_ERROR, "deque index out of range");
-                    };
-                    let head = deque_head(obj);
-                    value::as_list(data)
-                        .and_then(|items| items.get(head + position))
-                        .copied()
-                        .unwrap_or_else(|| {
-                            exc::raise_with_message(INDEX_ERROR, "deque index out of range")
-                        })
-                }
+            let handle = deque_state_handle(obj);
+            let length = match handle {
+                Some(handle) => deque_state_len(handle),
+                None => 0,
+            };
+            let item = match deque_normalize(length, raw) {
+                Some(position) => match handle {
+                    Some(handle) => value::deque_state_mut(handle).and_then(|state| {
+                        state.live_items().get(position).copied()
+                    }),
+                    None => None,
+                },
+                None => None,
+            };
+            match item {
+                Some(item) => item,
                 None => exc::raise_with_message(INDEX_ERROR, "deque index out of range"),
             }
         }
@@ -5683,62 +5897,78 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let (Some(&index), Some(&item)) = (args.get(1), args.get(2)) else {
                 return type_error("deque.__setitem__() requires an index and a value");
             };
+            if value::instance_class_value(index) == Some(crate::builtins::slice_class()) {
+                return type_error("sequence index must be integer, not 'slice'");
+            }
             let Some(raw) = value::as_integer(index) else {
                 return type_error(&format!(
                     "sequence index must be integer, not '{}'",
                     value::type_name(index)
                 ));
             };
-            let Some(data) = deque_ensure_data(obj) else {
+            let roots = heap::root_values(&[obj, item]);
+            let Some(state_handle) = deque_ensure_state(obj) else {
+                heap::release_roots(roots);
                 return type_error("deque instance has no storage");
             };
-            let length = deque_len(obj);
-            let position = match deque_normalize(length, raw) {
-                Some(position) => position,
-                None => return exc::raise_with_message(INDEX_ERROR, "deque index out of range"),
+            let Some(mut state) = value::deque_state_mut(state_handle) else {
+                heap::release_roots(roots);
+                return type_error("deque instance has no storage");
             };
-            let head = deque_head(obj);
-            if let Some(mut items) = value::list_items_mut(data) {
-                items[head + position] = item;
-                heap::write_barrier_edge(data, item);
-            }
+            let length = state.live_len();
+            let Some(position) = deque_normalize(length, raw) else {
+                drop(state);
+                heap::release_roots(roots);
+                return exc::raise_with_message(INDEX_ERROR, "deque index out of range");
+            };
+            let head = state.head;
+            state.items[head + position] = item;
+            heap::write_barrier_edge(state_handle, item);
+            drop(state);
+            heap::release_roots(roots);
             NONE
         }
         DequeOp::DelItem => {
             let Some(&index) = args.get(1) else {
                 return type_error("deque.__delitem__() missing required argument 'index'");
             };
+            if value::instance_class_value(index) == Some(crate::builtins::slice_class()) {
+                return type_error("sequence index must be integer, not 'slice'");
+            }
             let Some(raw) = value::as_integer(index) else {
                 return type_error(&format!(
                     "sequence index must be integer, not '{}'",
                     value::type_name(index)
                 ));
             };
-            let Some(data) = deque_ensure_data(obj) else {
+            let Some(state_handle) = deque_ensure_state(obj) else {
                 return type_error("deque instance has no storage");
             };
-            let length = deque_len(obj);
-            let position = match deque_normalize(length, raw) {
-                Some(position) => position,
-                None => return exc::raise_with_message(INDEX_ERROR, "deque index out of range"),
+            let Some(mut state) = value::deque_state_mut(state_handle) else {
+                return type_error("deque instance has no storage");
             };
-            let head = deque_head(obj);
-            let mut next_head = head;
-            if let Some(mut items) = value::list_items_mut(data) {
-                items.remove(head + position);
-                let raw_len = items.len();
-                if next_head >= raw_len {
-                    items.clear();
-                    next_head = 0;
-                } else if next_head >= 64 && next_head * 2 >= raw_len {
-                    items.drain(..next_head);
-                    next_head = 0;
-                }
+            let length = state.live_len();
+            let Some(position) = deque_normalize(length, raw) else {
+                drop(state);
+                return exc::raise_with_message(INDEX_ERROR, "deque index out of range");
+            };
+            let old_head = state.head;
+            let raw_index = old_head + position;
+            state.items.remove(raw_index);
+            let raw_len = state.items.len();
+            let mut next_head = old_head;
+            if next_head >= raw_len {
+                state.items.clear();
+                next_head = 0;
+            } else if next_head >= 64 && next_head * 2 >= raw_len {
+                state.items.drain(..next_head);
+                next_head = 0;
             }
-            if next_head != head {
-                deque_set_head(obj, next_head);
+            if next_head != old_head {
+                state.head = next_head;
             }
-            deque_bump(obj);
+            state.version = state.version.wrapping_add(1);
+            drop(state);
             NONE
         }
         DequeOp::Eq | DequeOp::Ne => {
@@ -5773,10 +6003,23 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                 ));
             }
             let class = value::instance_class_value(obj).unwrap_or_else(deque_class);
-            let mut items = deque_items(obj);
-            items.extend(deque_items(other));
-            let maxlen = deque_maxlen(obj);
-            let limit = deque_limit(obj);
+            let (mut items, maxlen) = match deque_state_handle(obj) {
+                Some(handle) => {
+                    let (items, maxlen, _) = deque_state_snapshot(handle);
+                    (items, maxlen)
+                }
+                None => (Vec::new(), NONE),
+            };
+            let right = if other == obj {
+                items.clone()
+            } else {
+                match deque_state_handle(other) {
+                    Some(handle) => deque_state_items(handle),
+                    None => Vec::new(),
+                }
+            };
+            items.extend(right);
+            let limit = deque_limit(maxlen);
             deque_trim(&mut items, limit);
             deque_new(class, items, maxlen)
         }
@@ -5784,11 +6027,8 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let Some(&other) = args.get(1) else {
                 return type_error("deque.__iadd__() missing required argument 'other'");
             };
-            match deque_collect(other) {
-                Ok(incoming) => match deque_extend_items(obj, &incoming) {
-                    Ok(()) => obj,
-                    Err(error) => error,
-                },
+            match deque_extend_from_iterable(obj, other, false) {
+                Ok(()) => obj,
                 Err(error) => error,
             }
         }
@@ -5803,50 +6043,97 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                 ));
             };
             let count = usize::try_from(count).unwrap_or(0);
-            let items = deque_items(obj);
+            let handle = deque_state_handle(obj);
+            let (items, maxlen) = match handle {
+                Some(handle) => {
+                    let (items, maxlen, _) = deque_state_snapshot(handle);
+                    (items, maxlen)
+                }
+                None => (Vec::new(), NONE),
+            };
             let mut repeated = Vec::with_capacity(items.len().saturating_mul(count));
             for _ in 0..count {
                 repeated.extend_from_slice(&items);
             }
-            let limit = deque_limit(obj);
+            let limit = deque_limit(maxlen);
             deque_trim(&mut repeated, limit);
             if matches!(op, DequeOp::IMul) {
-                // CPython returns early for an empty deque or a factor of one;
-                // every other in-place repeat (including zero) bumps state.
-                if !items.is_empty() && count != 1 {
-                    deque_bump(obj);
+                let roots = heap::root_values(&[obj]);
+                let repeated_roots = heap::root_values(&repeated);
+                let state_handle = match handle {
+                    Some(handle) => Some(handle),
+                    None => deque_create_state(obj, &repeated),
+                };
+                if let Some(state_handle) = state_handle {
+                    if let Some(mut state) = value::deque_state_mut(state_handle) {
+                        if !items.is_empty() && count != 1 {
+                            state.version = state.version.wrapping_add(1);
+                        }
+                        state.items = repeated;
+                        state.head = 0;
+                        for &item in state.live_items() {
+                            heap::write_barrier_edge(state_handle, item);
+                        }
+                    }
                 }
-                deque_store(obj, repeated);
+                heap::release_roots(repeated_roots);
+                heap::release_roots(roots);
                 return obj;
             }
             let class = value::instance_class_value(obj).unwrap_or_else(deque_class);
-            deque_new(class, repeated, deque_maxlen(obj))
+            deque_new(class, repeated, maxlen)
         }
         DequeOp::Copy => {
             let class = value::instance_class_value(obj).unwrap_or_else(deque_class);
-            deque_new(class, deque_items(obj), deque_maxlen(obj))
+            let (items, maxlen) = match deque_state_handle(obj) {
+                Some(handle) => {
+                    let (items, maxlen, _) = deque_state_snapshot(handle);
+                    (items, maxlen)
+                }
+                None => (Vec::new(), NONE),
+            };
+            deque_new(class, items, maxlen)
         }
         DequeOp::Append => {
             let Some(&item) = args.get(1) else {
                 return type_error("deque.append() missing required argument 'item'");
             };
-            deque_push_right(obj, item)
+            let roots = heap::root_values(&[obj, item]);
+            let Some(state_handle) = deque_ensure_state(obj) else {
+                heap::release_roots(roots);
+                return type_error("deque operation on a non-deque object");
+            };
+            let ok = deque_push_right(state_handle, item);
+            heap::release_roots(roots);
+            if ok {
+                NONE
+            } else {
+                type_error("deque operation on a non-deque object")
+            }
         }
         DequeOp::AppendLeft => {
             let Some(&item) = args.get(1) else {
                 return type_error("deque.appendleft() missing required argument 'item'");
             };
-            deque_push_left(obj, item)
+            let roots = heap::root_values(&[obj, item]);
+            let Some(state_handle) = deque_ensure_state(obj) else {
+                heap::release_roots(roots);
+                return type_error("deque operation on a non-deque object");
+            };
+            let ok = deque_push_left(state_handle, item);
+            heap::release_roots(roots);
+            if ok {
+                NONE
+            } else {
+                type_error("deque operation on a non-deque object")
+            }
         }
         DequeOp::Extend => {
             let Some(&source) = args.get(1) else {
                 return type_error("deque.extend() missing required argument 'iterable'");
             };
-            match deque_collect(source) {
-                Ok(incoming) => match deque_extend_items(obj, &incoming) {
-                    Ok(()) => NONE,
-                    Err(error) => error,
-                },
+            match deque_extend_from_iterable(obj, source, false) {
+                Ok(()) => NONE,
                 Err(error) => error,
             }
         }
@@ -5854,51 +6141,50 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let Some(&source) = args.get(1) else {
                 return type_error("deque.extendleft() missing required argument 'iterable'");
             };
-            match deque_collect(source) {
-                Ok(incoming) => match deque_extend_left_items(obj, &incoming) {
-                    Ok(()) => NONE,
-                    Err(error) => error,
-                },
+            match deque_extend_from_iterable(obj, source, true) {
+                Ok(()) => NONE,
                 Err(error) => error,
             }
         }
         DequeOp::PopLeft => {
-            let Some(data) = deque_data_raw(obj) else {
-                return type_error("deque instance has no storage");
+            let Some(state_handle) = deque_state_handle(obj) else {
+                return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
             };
-            if deque_len(obj) == 0 {
+            let Some(mut state) = value::deque_state_mut(state_handle) else {
+                return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
+            };
+            if state.live_len() == 0 {
+                drop(state);
                 return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
             }
-            let head = deque_head(obj);
-            let mut popped = NONE;
-            let mut next_head = head + 1;
-            if let Some(mut items) = value::list_items_mut(data) {
-                popped = items[head];
-                // Drop the reference so the dead slot does not keep it alive.
-                items[head] = NONE;
-                // Fold the dead prefix away once it dominates the list, so
-                // memory stays proportional to the live length.
-                if next_head >= items.len() {
-                    items.clear();
-                    next_head = 0;
-                } else if next_head >= 64 && next_head * 2 >= items.len() {
-                    items.drain(..next_head);
-                    next_head = 0;
-                }
+            let old_head = state.head;
+            let mut next_head = old_head + 1;
+            let popped = state.items[old_head];
+            state.items[old_head] = NONE;
+            let raw_len = state.items.len();
+            if next_head >= raw_len {
+                state.items.clear();
+                next_head = 0;
+            } else if next_head >= 64 && next_head * 2 >= raw_len {
+                state.items.drain(..next_head);
+                next_head = 0;
             }
-            deque_set_head(obj, next_head);
-            deque_bump(obj);
+            if next_head != old_head {
+                state.head = next_head;
+            }
+            state.version = state.version.wrapping_add(1);
+            drop(state);
             popped
         }
         DequeOp::Pop => {
             let index = args.get(1).copied().unwrap_or(NONE);
-            let Some(data) = deque_ensure_data(obj) else {
+            let Some(state_handle) = deque_ensure_state(obj) else {
                 return type_error("deque instance has no storage");
             };
-            let head = deque_head(obj);
-            let length = value::as_list(data)
-                .map(|items| items.len().saturating_sub(head))
-                .unwrap_or(0);
+            let (head, length) = match value::deque_state_mut(state_handle) {
+                Some(state) => (state.head, state.live_len()),
+                None => return type_error("deque instance has no storage"),
+            };
             if length == 0 {
                 return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
             }
@@ -5916,42 +6202,42 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                     None => return exc::raise_with_message(INDEX_ERROR, "pop index out of range"),
                 }
             };
-            let mut popped = NONE;
+            let Some(mut state) = value::deque_state_mut(state_handle) else {
+                return type_error("deque instance has no storage");
+            };
             let mut next_head = head;
-            if let Some(mut items) = value::list_items_mut(data) {
-                popped = if position + 1 == length {
-                    items.pop().unwrap_or(NONE)
-                } else {
-                    items.remove(head + position)
-                };
-                let raw_len = items.len();
-                if next_head >= raw_len {
-                    items.clear();
-                    next_head = 0;
-                } else if next_head >= 64 && next_head * 2 >= raw_len {
-                    items.drain(..next_head);
-                    next_head = 0;
-                }
+            let popped = if position + 1 == length {
+                state.items.pop().unwrap_or(NONE)
+            } else {
+                state.items.remove(head + position)
+            };
+            let raw_len = state.items.len();
+            if next_head >= raw_len {
+                state.items.clear();
+                next_head = 0;
+            } else if next_head >= 64 && next_head * 2 >= raw_len {
+                state.items.drain(..next_head);
+                next_head = 0;
             }
             if next_head != head {
-                deque_set_head(obj, next_head);
+                state.head = next_head;
             }
-            deque_bump(obj);
+            state.version = state.version.wrapping_add(1);
+            drop(state);
             popped
         }
         DequeOp::Clear => {
-            if let Some(data) = deque_ensure_data(obj) {
-                // CPython's clear returns early on an already empty deque.
-                if deque_len(obj) > 0 {
-                    deque_bump(obj);
-                }
-                if let Some(mut items) = value::list_items_mut(data) {
-                    if !items.is_empty() {
-                        items.clear();
+            if let Some(state_handle) = deque_ensure_state(obj) {
+                if let Some(mut state) = value::deque_state_mut(state_handle) {
+                    if state.live_len() > 0 {
+                        state.version = state.version.wrapping_add(1);
                     }
-                }
-                if deque_head(obj) != 0 {
-                    deque_set_head(obj, 0);
+                    if !state.items.is_empty() {
+                        state.items.clear();
+                    }
+                    if state.head != 0 {
+                        state.head = 0;
+                    }
                 }
             }
             NONE
@@ -5960,44 +6246,45 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let Some(&needle) = args.get(1) else {
                 return type_error("deque.count() missing required argument 'value'");
             };
-            let Some(data) = deque_data_raw(obj) else {
+            let Some(handle) = deque_state_handle(obj) else {
                 return ops::int_result(0);
             };
-            let head = deque_head(obj);
-            let length = value::as_list(data)
-                .map(|items| items.len().saturating_sub(head))
-                .unwrap_or(0);
-            let version = deque_iter_version(obj);
+            let (items, _, expected_version) = deque_state_snapshot(handle);
+            let roots = heap::root_values(&[obj, needle]);
+            let item_roots = heap::root_values(&items);
             let mut count = 0usize;
-            for position in 0..length {
-                let Some(item) = value::as_list(data)
-                    .and_then(|items| items.get(head + position))
-                    .copied()
-                else {
-                    break;
-                };
+            for item in items {
                 if container::equals(item, needle) {
                     count += 1;
                 }
                 if exc::pending() {
+                    heap::release_roots(item_roots);
+                    heap::release_roots(roots);
                     return NONE;
                 }
-                if deque_iter_version(obj) != version {
+                if deque_state_version(handle) != expected_version {
+                    heap::release_roots(item_roots);
+                    heap::release_roots(roots);
                     return deque_mutated();
                 }
             }
+            heap::release_roots(item_roots);
+            heap::release_roots(roots);
             ops::int_result(count as i64)
         }
         DequeOp::Index => {
             let Some(&needle) = args.get(1) else {
                 return type_error("deque.index() missing required argument 'value'");
             };
-            let data = deque_data_raw(obj);
-            let head = deque_head(obj);
-            let length = data
-                .and_then(value::as_list)
-                .map(|items| items.len().saturating_sub(head))
-                .unwrap_or(0);
+            let handle = deque_state_handle(obj);
+            let (items, expected_version, length) = match handle {
+                Some(handle) => {
+                    let (items, _, version) = deque_state_snapshot(handle);
+                    let length = items.len();
+                    (items, version, length)
+                }
+                None => (Vec::new(), 0usize, 0usize),
+            };
             let start = match args.get(2).copied() {
                 None | Some(NONE) => 0,
                 Some(argument) => match deque_index_bound(argument, length) {
@@ -6012,27 +6299,33 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                     Err(error) => return error,
                 },
             };
-            let version = deque_iter_version(obj);
+            let roots = heap::root_values(&[obj, needle]);
+            let item_roots = heap::root_values(&items);
             let limit = stop.min(length);
-            if let Some(data) = data {
+            if let Some(handle) = handle {
                 for position in start..limit {
-                    let Some(item) = value::as_list(data)
-                        .and_then(|items| items.get(head + position))
-                        .copied()
-                    else {
+                    let Some(&item) = items.get(position) else {
                         break;
                     };
                     if container::equals(item, needle) {
+                        heap::release_roots(item_roots);
+                        heap::release_roots(roots);
                         return ops::int_result(position as i64);
                     }
                     if exc::pending() {
+                        heap::release_roots(item_roots);
+                        heap::release_roots(roots);
                         return NONE;
                     }
-                    if deque_iter_version(obj) != version {
+                    if deque_state_version(handle) != expected_version {
+                        heap::release_roots(item_roots);
+                        heap::release_roots(roots);
                         return deque_mutated();
                     }
                 }
             }
+            heap::release_roots(item_roots);
+            heap::release_roots(roots);
             exc::raise_with_message(VALUE_ERROR, "deque.index(x): x not in deque")
         }
         DequeOp::Insert => {
@@ -6045,12 +6338,21 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                     value::type_name(index)
                 ));
             };
-            let Some(data) = deque_ensure_data(obj) else {
+            let roots = heap::root_values(&[obj, item]);
+            let Some(state_handle) = deque_ensure_state(obj) else {
+                heap::release_roots(roots);
                 return type_error("deque instance has no storage");
             };
-            let length = deque_len(obj);
-            if let Some(limit) = deque_limit(obj) {
+            let (length, maxlen) = match value::deque_state_mut(state_handle) {
+                Some(state) => (state.live_len(), state.maxlen),
+                None => {
+                    heap::release_roots(roots);
+                    return type_error("deque instance has no storage");
+                }
+            };
+            if let Some(limit) = deque_limit(maxlen) {
                 if length >= limit {
+                    heap::release_roots(roots);
                     return exc::raise_with_message(
                         INDEX_ERROR,
                         "deque already at its maximum size",
@@ -6063,43 +6365,59 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             } else {
                 usize::try_from(raw).unwrap_or(length).min(length)
             };
-            deque_bump(obj);
-            let head = deque_head(obj);
-            if let Some(mut items) = value::list_items_mut(data) {
-                items.insert(head + position, item);
-                heap::write_barrier_edge(data, item);
+            let inserted = match value::deque_state_mut(state_handle) {
+                Some(mut state) => {
+                    state.version = state.version.wrapping_add(1);
+                    let head = state.head;
+                    state.items.insert(head + position, item);
+                    heap::write_barrier_edge(state_handle, item);
+                    true
+                }
+                None => false,
+            };
+            heap::release_roots(roots);
+            if inserted {
+                NONE
+            } else {
+                type_error("deque instance has no storage")
             }
-            NONE
         }
         DequeOp::Remove => {
             let Some(&needle) = args.get(1) else {
                 return type_error("deque.remove() missing required argument 'value'");
             };
-            let Some(data) = deque_ensure_data(obj) else {
+            let roots = heap::root_values(&[obj, needle]);
+            let Some(state_handle) = deque_ensure_state(obj) else {
+                heap::release_roots(roots);
                 return type_error("deque instance has no storage");
             };
-            let head = deque_head(obj);
-            let length = value::as_list(data)
-                .map(|items| items.len().saturating_sub(head))
-                .unwrap_or(0);
-            let version = deque_iter_version(obj);
+            let (items, expected_version) = match value::deque_state_mut(state_handle) {
+                Some(state) => {
+                    let version = usize::try_from(state.version).unwrap_or(usize::MAX);
+                    (state.live_items().to_vec(), version)
+                }
+                None => {
+                    heap::release_roots(roots);
+                    return type_error("deque instance has no storage");
+                }
+            };
+            let item_roots = heap::root_values(&items);
+            let length = items.len();
             let mut found = None;
             for position in 0..length {
-                let Some(item) = value::as_list(data)
-                    .and_then(|items| items.get(head + position))
-                    .copied()
-                else {
+                let Some(&item) = items.get(position) else {
                     break;
                 };
                 let equal = container::equals(item, needle);
                 if exc::pending() {
+                    heap::release_roots(item_roots);
+                    heap::release_roots(roots);
                     return NONE;
                 }
-                if deque_iter_version(obj) != version {
-                    return exc::raise_with_message(
-                        INDEX_ERROR,
-                        "deque mutated during iteration",
-                    );
+                if deque_state_version(state_handle) != expected_version {
+                    heap::release_roots(item_roots);
+                    heap::release_roots(roots);
+                    return exc::raise_with_message(INDEX_ERROR, "deque mutated during iteration");
                 }
                 if equal {
                     found = Some(position);
@@ -6108,32 +6426,45 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             }
             match found {
                 Some(position) => {
-                    deque_bump(obj);
-                    let mut next_head = head;
-                    if let Some(mut items) = value::list_items_mut(data) {
-                        let raw_index = head + position;
-                        if raw_index >= items.len() {
-                            return exc::raise_with_message(
-                                INDEX_ERROR,
-                                "deque mutated during iteration",
-                            );
+                    let mutated = match value::deque_state_mut(state_handle) {
+                        Some(mut state) => {
+                            state.version = state.version.wrapping_add(1);
+                            let head = state.head;
+                            let raw_index = head + position;
+                            if raw_index >= state.items.len() {
+                                true
+                            } else {
+                                state.items.remove(raw_index);
+                                let raw_len = state.items.len();
+                                let mut next_head = head;
+                                if next_head >= raw_len {
+                                    state.items.clear();
+                                    next_head = 0;
+                                } else if next_head >= 64 && next_head * 2 >= raw_len {
+                                    state.items.drain(..next_head);
+                                    next_head = 0;
+                                }
+                                if next_head != head {
+                                    state.head = next_head;
+                                }
+                                false
+                            }
                         }
-                        items.remove(raw_index);
-                        let raw_len = items.len();
-                        if next_head >= raw_len {
-                            items.clear();
-                            next_head = 0;
-                        } else if next_head >= 64 && next_head * 2 >= raw_len {
-                            items.drain(..next_head);
-                            next_head = 0;
-                        }
+                        None => true,
+                    };
+                    heap::release_roots(item_roots);
+                    heap::release_roots(roots);
+                    if mutated {
+                        exc::raise_with_message(INDEX_ERROR, "deque mutated during iteration")
+                    } else {
+                        NONE
                     }
-                    if next_head != head {
-                        deque_set_head(obj, next_head);
-                    }
-                    NONE
                 }
-                None => exc::raise_with_message(VALUE_ERROR, "deque.remove(x): x not in deque"),
+                None => {
+                    heap::release_roots(item_roots);
+                    heap::release_roots(roots);
+                    exc::raise_with_message(VALUE_ERROR, "deque.remove(x): x not in deque")
+                }
             }
         }
         DequeOp::Rotate => {
@@ -6143,49 +6474,51 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             } else {
                 match value::as_integer(argument) {
                     Some(number) => number,
-                    None => {
-                        return type_error("an integer is required for rotate()");
+                    None => return type_error("an integer is required for rotate()"),
+                }
+            };
+            let Some(state_handle) = deque_ensure_state(obj) else {
+                return type_error("deque instance has no storage");
+            };
+            match value::deque_state_mut(state_handle) {
+                Some(mut state) => {
+                    let length = state.live_len();
+                    if length == 0 {
+                        NONE
+                    } else {
+                        if length > 1 {
+                            state.version = state.version.wrapping_add(1);
+                        }
+                        match i64::try_from(length) {
+                            Ok(length_i) => {
+                                let normalized = shift.rem_euclid(length_i);
+                                if normalized != 0 {
+                                    let head = state.head;
+                                    if head < state.items.len() {
+                                        state.items[head..].rotate_right(normalized as usize);
+                                    }
+                                }
+                                NONE
+                            }
+                            Err(_) => NONE,
+                        }
                     }
                 }
-            };
-            let Some(data) = deque_ensure_data(obj) else {
-                return type_error("deque instance has no storage");
-            };
-            let length = deque_len(obj);
-            if length == 0 {
-                return NONE;
+                None => type_error("deque instance has no storage"),
             }
-            // CPython's `_deque_rotate` advances state for any deque with
-            // more than one element, even when the normalized shift is zero.
-            if length > 1 {
-                deque_bump(obj);
-            }
-            let length_i = match i64::try_from(length) {
-                Ok(length) => length,
-                Err(_) => return NONE,
-            };
-            let normalized = shift.rem_euclid(length_i);
-            if normalized == 0 {
-                return NONE;
-            }
-            let head = deque_head(obj);
-            if let Some(mut items) = value::list_items_mut(data) {
-                if head < items.len() {
-                    items[head..].rotate_right(normalized as usize);
-                }
-            }
-            NONE
         }
         DequeOp::Reverse => {
-            let Some(data) = deque_ensure_data(obj) else {
+            let Some(state_handle) = deque_ensure_state(obj) else {
                 return type_error("deque instance has no storage");
             };
-            let head = deque_head(obj);
-            if let Some(mut items) = value::list_items_mut(data) {
-                if head < items.len() {
-                    items[head..].reverse();
-                }
+            let Some(mut state) = value::deque_state_mut(state_handle) else {
+                return type_error("deque instance has no storage");
+            };
+            let head = state.head;
+            if head < state.items.len() {
+                state.items[head..].reverse();
             }
+            drop(state);
             NONE
         }
         DequeOp::SetAttr => {
@@ -6193,7 +6526,10 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
                 return type_error("deque.__setattr__() requires a name and a value");
             };
             let name = value::as_str(name).unwrap_or("<unknown>");
-            if value::instance_class_value(obj) == Some(deque_class()) {
+            if name == "maxlen" {
+                return deque_maxlen_readonly();
+            }
+            if deque_exact_class(obj) {
                 return exc::raise_with_message(
                     ATTRIBUTE_ERROR,
                     &format!("'deque' object has no attribute '{name}'"),
@@ -6201,6 +6537,28 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             }
             value::instance_setattr(obj, name.to_string(), item);
             NONE
+        }
+        DequeOp::Reduce => {
+            let class = value::instance_class_value(obj).unwrap_or_else(deque_class);
+            let maxlen = match deque_state_handle(obj) {
+                Some(handle) => deque_state_maxlen(handle),
+                None => NONE,
+            };
+            let roots = heap::root_values(&[obj, class, maxlen]);
+            let empty = value::tuple_new(Vec::new());
+            heap::push_scoped_root(empty);
+            let args = if maxlen == NONE {
+                empty
+            } else {
+                let args = value::tuple_new(vec![empty, maxlen]);
+                heap::push_scoped_root(args);
+                args
+            };
+            let iterator = iter::iter_new_deque(obj, false);
+            heap::push_scoped_root(iterator);
+            let result = value::tuple_new(vec![class, args, NONE, iterator]);
+            heap::release_roots(roots);
+            result
         }
     }
 }
@@ -6254,6 +6612,7 @@ deque_entry!(deque_remove_entry, DequeOp::Remove, 2);
 deque_entry!(deque_rotate_entry, DequeOp::Rotate, 2);
 deque_entry!(deque_reverse_entry, DequeOp::Reverse, 1);
 deque_entry!(deque_setattr_entry, DequeOp::SetAttr, 3);
+deque_entry!(deque_reduce_entry, DequeOp::Reduce, 1);
 
 /// Declares the `deque` module-level surface: the native bodies live in this
 /// file, so the central spec table has no entries for them. Core slots (`in`,
@@ -6265,6 +6624,10 @@ macro_rules! deque_surface {
     ($(($name:literal, $op:ident, $min:literal, $max:literal)),* $(,)?) => {
         static DEQUE_SPECS: &[stdlib::FunctionSpec] = &[
             $(native_member(concat!("deque.", $name), $min, $max)),*
+        ];
+
+        static DEQUE_METHOD_NAMES: &[(&'static str, DequeOp)] = &[
+            $(($name, DequeOp::$op)),*
         ];
 
         fn deque_op(method: &str) -> Option<DequeOp> {
@@ -6298,6 +6661,7 @@ deque_surface![
     ("__rmul__", RMul, 2, 2),
     ("__imul__", IMul, 2, 2),
     ("__copy__", Copy, 1, 1),
+    ("__reduce__", Reduce, 1, 1),
     ("__setattr__", SetAttr, 3, 3),
     ("append", Append, 2, 2),
     ("appendleft", AppendLeft, 2, 2),
@@ -6338,6 +6702,7 @@ fn deque_native_name(name: &str) -> &'static str {
         "__rmul__" => "deque.__rmul__",
         "__imul__" => "deque.__imul__",
         "__copy__" => "deque.__copy__",
+        "__reduce__" => "deque.__reduce__",
         "__setattr__" => "deque.__setattr__",
         "append" => "deque.append",
         "appendleft" => "deque.appendleft",
@@ -6376,12 +6741,258 @@ fn deque_method(
     (name.to_string(), function, MethodKind::Normal)
 }
 
+fn deque_op_bit(op: DequeOp) -> u64 {
+    match op {
+        DequeOp::Init => 1 << 0,
+        DequeOp::Repr => 1 << 1,
+        DequeOp::Len => 1 << 2,
+        DequeOp::Iter => 1 << 3,
+        DequeOp::Reversed => 1 << 4,
+        DequeOp::Contains => 1 << 5,
+        DequeOp::GetItem => 1 << 6,
+        DequeOp::SetItem => 1 << 7,
+        DequeOp::DelItem => 1 << 8,
+        DequeOp::Eq => 1 << 9,
+        DequeOp::Ne => 1 << 10,
+        DequeOp::Lt => 1 << 11,
+        DequeOp::Le => 1 << 12,
+        DequeOp::Gt => 1 << 13,
+        DequeOp::Ge => 1 << 14,
+        DequeOp::Add => 1 << 15,
+        DequeOp::IAdd => 1 << 16,
+        DequeOp::Mul => 1 << 17,
+        DequeOp::RMul => 1 << 18,
+        DequeOp::IMul => 1 << 19,
+        DequeOp::Copy => 1 << 20,
+        DequeOp::Append => 1 << 21,
+        DequeOp::AppendLeft => 1 << 22,
+        DequeOp::Extend => 1 << 23,
+        DequeOp::ExtendLeft => 1 << 24,
+        DequeOp::PopLeft => 1 << 25,
+        DequeOp::Pop => 1 << 26,
+        DequeOp::Clear => 1 << 27,
+        DequeOp::Count => 1 << 28,
+        DequeOp::Index => 1 << 29,
+        DequeOp::Insert => 1 << 30,
+        DequeOp::Remove => 1 << 31,
+        DequeOp::Rotate => 1 << 32,
+        DequeOp::Reverse => 1 << 33,
+        DequeOp::SetAttr => 1 << 34,
+        DequeOp::Reduce => 1 << 35,
+    }
+}
+
+fn deque_op_entry(op: DequeOp) -> usize {
+    match op {
+        DequeOp::Init => deque_init_entry as *const () as usize,
+        DequeOp::Repr => deque_repr_entry as *const () as usize,
+        DequeOp::Len => deque_len_entry as *const () as usize,
+        DequeOp::Iter => deque_iter_entry as *const () as usize,
+        DequeOp::Reversed => deque_reversed_entry as *const () as usize,
+        DequeOp::Contains => deque_contains_entry as *const () as usize,
+        DequeOp::GetItem => deque_getitem_entry as *const () as usize,
+        DequeOp::SetItem => deque_setitem_entry as *const () as usize,
+        DequeOp::DelItem => deque_delitem_entry as *const () as usize,
+        DequeOp::Eq => deque_eq_entry as *const () as usize,
+        DequeOp::Ne => deque_ne_entry as *const () as usize,
+        DequeOp::Lt => deque_lt_entry as *const () as usize,
+        DequeOp::Le => deque_le_entry as *const () as usize,
+        DequeOp::Gt => deque_gt_entry as *const () as usize,
+        DequeOp::Ge => deque_ge_entry as *const () as usize,
+        DequeOp::Add => deque_add_entry as *const () as usize,
+        DequeOp::IAdd => deque_iadd_entry as *const () as usize,
+        DequeOp::Mul => deque_mul_entry as *const () as usize,
+        DequeOp::RMul => deque_rmul_entry as *const () as usize,
+        DequeOp::IMul => deque_imul_entry as *const () as usize,
+        DequeOp::Copy => deque_copy_entry as *const () as usize,
+        DequeOp::Append => deque_append_entry as *const () as usize,
+        DequeOp::AppendLeft => deque_appendleft_entry as *const () as usize,
+        DequeOp::Extend => deque_extend_entry as *const () as usize,
+        DequeOp::ExtendLeft => deque_extendleft_entry as *const () as usize,
+        DequeOp::PopLeft => deque_popleft_entry as *const () as usize,
+        DequeOp::Pop => deque_pop_entry as *const () as usize,
+        DequeOp::Clear => deque_clear_entry as *const () as usize,
+        DequeOp::Count => deque_count_entry as *const () as usize,
+        DequeOp::Index => deque_index_entry as *const () as usize,
+        DequeOp::Insert => deque_insert_entry as *const () as usize,
+        DequeOp::Remove => deque_remove_entry as *const () as usize,
+        DequeOp::Rotate => deque_rotate_entry as *const () as usize,
+        DequeOp::Reverse => deque_reverse_entry as *const () as usize,
+        DequeOp::SetAttr => deque_setattr_entry as *const () as usize,
+        DequeOp::Reduce => deque_reduce_entry as *const () as usize,
+    }
+}
+
+fn deque_arity_matches(op: DequeOp, argc: usize) -> bool {
+    match op {
+        DequeOp::Init => argc <= 2,
+        DequeOp::Pop | DequeOp::Rotate => argc <= 1,
+        DequeOp::Index => (1..=3).contains(&argc),
+        DequeOp::Repr
+        | DequeOp::Len
+        | DequeOp::Iter
+        | DequeOp::Reversed
+        | DequeOp::Copy
+        | DequeOp::PopLeft
+        | DequeOp::Clear
+        | DequeOp::Reverse
+        | DequeOp::Reduce => argc == 0,
+        DequeOp::Contains
+        | DequeOp::GetItem
+        | DequeOp::DelItem
+        | DequeOp::Eq
+        | DequeOp::Ne
+        | DequeOp::Lt
+        | DequeOp::Le
+        | DequeOp::Gt
+        | DequeOp::Ge
+        | DequeOp::Add
+        | DequeOp::IAdd
+        | DequeOp::Mul
+        | DequeOp::RMul
+        | DequeOp::IMul
+        | DequeOp::Append
+        | DequeOp::AppendLeft
+        | DequeOp::Extend
+        | DequeOp::ExtendLeft
+        | DequeOp::Count
+        | DequeOp::Remove => argc == 1,
+        DequeOp::SetItem | DequeOp::Insert | DequeOp::SetAttr => argc == 2,
+    }
+}
+
+fn deque_native_method_matches(class: i64, name: &str, op: DequeOp) -> bool {
+    matches!(
+        value::class_lookup(class, name),
+        Some(value::ClassEntry::Method(MethodKind::Normal, function))
+            if value::function_native_name(function) == Some(deque_native_name(name))
+                && value::function_full_entry(function) == deque_op_entry(op)
+    )
+}
+
+fn deque_methods_mask() -> u64 {
+    let epoch = value::class_epoch();
+    if DEQUE_VALID_EPOCH.load(AtomicOrdering::Acquire) == epoch {
+        return DEQUE_VALID_MASK.load(AtomicOrdering::Acquire);
+    }
+    let class = deque_class();
+    let mut mask = u64::MAX;
+    for &(name, op) in DEQUE_METHOD_NAMES {
+        if !deque_native_method_matches(class, name, op) {
+            mask &= !deque_op_bit(op);
+        }
+    }
+    DEQUE_VALID_MASK.store(mask, AtomicOrdering::Release);
+    DEQUE_VALID_EPOCH.store(epoch, AtomicOrdering::Release);
+    mask
+}
+
+fn deque_method_valid(op: DequeOp) -> bool {
+    deque_methods_mask() & deque_op_bit(op) != 0
+}
+
+/// Generation-keyed cached `collections.deque` class, if one has already been
+/// materialized in this heap generation. Never constructs the class.
+fn deque_cached_class() -> Option<i64> {
+    let generation = heap::generation();
+    if DEQUE_CLASS_GEN.load(AtomicOrdering::Acquire) == generation {
+        let class = DEQUE_CLASS_PTR.load(AtomicOrdering::Acquire);
+        if class != 0 {
+            return Some(class);
+        }
+    }
+    let cached = globals::registry_get("collections.deque.class")?;
+    DEQUE_CLASS_PTR.store(cached, AtomicOrdering::Relaxed);
+    DEQUE_CLASS_GEN.store(heap::generation(), AtomicOrdering::Release);
+    Some(cached)
+}
+
+fn deque_exact_class(obj: i64) -> bool {
+    let Some(class) = value::instance_class_value(obj) else {
+        return false;
+    };
+    deque_cached_class().is_some_and(|cached| class == cached)
+}
+
+pub(crate) fn clear_deque_cache() {
+    DEQUE_CLASS_PTR.store(0, AtomicOrdering::Relaxed);
+    DEQUE_CLASS_GEN.store(u64::MAX, AtomicOrdering::Release);
+    DEQUE_VALID_MASK.store(0, AtomicOrdering::Relaxed);
+    DEQUE_VALID_EPOCH.store(u64::MAX, AtomicOrdering::Release);
+}
+
+/// Whether `obj` is a deque instance (exact class or subclass). Exact-class
+/// instances answer from the generation-keyed pointer cache without touching
+/// the registry or walking the MRO.
+pub(crate) fn deque_instance(obj: i64) -> bool {
+    let Some(class) = value::instance_class_value(obj) else {
+        return false;
+    };
+    let Some(cached) = deque_cached_class() else {
+        return false;
+    };
+    class == cached || value::is_subclass_of(class, cached)
+}
+
+pub(crate) fn deque_exact_len(obj: i64) -> Option<i64> {
+    if !deque_exact_class(obj) {
+        return None;
+    }
+    if !deque_method_valid(DequeOp::Len) {
+        return None;
+    }
+    let length = match deque_state_handle(obj) {
+        Some(handle) => deque_state_len(handle),
+        None => 0,
+    };
+    Some(ops::int_result(length as i64))
+}
+
+pub(crate) fn deque_plain_method(obj: i64, method: &str) -> bool {
+    if !deque_exact_class(obj) {
+        return false;
+    }
+    let Some(op) = deque_op(method) else {
+        return false;
+    };
+    deque_method_valid(op)
+}
+
+pub(crate) fn deque_try_call(
+    obj: i64,
+    method: &str,
+    argc: usize,
+    argv: *const i64,
+) -> Option<i64> {
+    if !deque_exact_class(obj) {
+        return None;
+    }
+    let op = deque_op(method)?;
+    if !deque_method_valid(op) {
+        return None;
+    }
+    if !deque_arity_matches(op, argc) {
+        return None;
+    }
+    if argc > 0 && argv.is_null() {
+        return None;
+    }
+    let mut call_args = Vec::with_capacity(argc + 1);
+    call_args.push(obj);
+    if argc > 0 {
+        // SAFETY: argc and argv come from the method binder's argv buffer.
+        let rest = unsafe { std::slice::from_raw_parts(argv, argc) };
+        call_args.extend_from_slice(rest);
+    }
+    Some(deque_call(op, &call_args))
+}
+
 /// Identity-stable `collections.deque` class.
 pub(crate) fn deque_class() -> i64 {
-    const KEY: &str = "collections.deque.class";
-    if let Some(cached) = globals::registry_get(KEY) {
+    if let Some(cached) = deque_cached_class() {
         return cached;
     }
+    const KEY: &str = "collections.deque.class";
     let self_only = || vec![deque_param("self", ParamKind::Positional, false)];
     let mut methods: Vec<(String, i64, MethodKind)> = Vec::new();
     // `__init__(self, iterable=(), maxlen=None)`: both trailing parameters bind
@@ -6545,6 +7156,11 @@ pub(crate) fn deque_class() -> i64 {
             deque_copy_entry as *const () as usize,
         ),
         (
+            "__reduce__",
+            self_only(),
+            deque_reduce_entry as *const () as usize,
+        ),
+        (
             "__setattr__",
             vec![
                 deque_param("self", ParamKind::Positional, false),
@@ -6672,6 +7288,8 @@ pub(crate) fn deque_class() -> i64 {
     heap::release_roots(base_roots);
     heap::release_roots(repr_roots);
     heap::release_roots(method_roots);
+    DEQUE_CLASS_PTR.store(class, AtomicOrdering::Relaxed);
+    DEQUE_CLASS_GEN.store(heap::generation(), AtomicOrdering::Release);
     class
 }
 

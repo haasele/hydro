@@ -117,6 +117,11 @@ pub(crate) fn call(
     let Some(_recursion) = crate::fiber::enter_python_call() else {
         return crate::fiber::recursion_error();
     };
+    if let Some(method) = decode_name_borrowed(name, name_len) {
+        if let Some(result) = crate::modules::collections::deque_try_call(obj, method, argc, argv) {
+            return result;
+        }
+    }
     if let Some(result) = fast_bytes_method(obj, name, name_len, argc, argv) {
         return result;
     }
@@ -5723,6 +5728,9 @@ pub(crate) fn plain_method_receiver(obj: i64, name: &str) -> bool {
     if name.is_empty() || matches!(name, "__class__" | "__dict__" | "__flags__") {
         return false;
     }
+    if crate::modules::collections::deque_plain_method(obj, name) {
+        return true;
+    }
     let Some(class) = plain_instance_class_of(obj) else {
         return false;
     };
@@ -8025,6 +8033,12 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             }
             return class;
         }
+        if attr == "maxlen"
+            && value::class_lookup(class, attr).is_none()
+            && crate::modules::collections::deque_instance(obj)
+        {
+            return crate::modules::collections::deque_maxlen_attr(obj);
+        }
         let entry = value::class_lookup(class, attr);
         // 1. A data descriptor wins over the instance dictionary.
         if let Some(entry) = entry.as_ref().filter(|entry| is_data_descriptor(entry)) {
@@ -9133,6 +9147,15 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
         return NONE;
     }
     if let Some(class) = value::instance_class_value(obj) {
+        // `collections.deque.maxlen` is a read-only native getset slot, not an
+        // instance-dict entry. A class-level attr on a subclass keeps normal
+        // precedence.
+        if attr == "maxlen"
+            && value::class_lookup(class, attr).is_none()
+            && crate::modules::collections::deque_instance(obj)
+        {
+            return crate::modules::collections::deque_maxlen_readonly();
+        }
         // `__class__` is a data descriptor on every object: assignment rebinds
         // the instance's class (CPython's `compatible_for_assignment` rules)
         // or reports `TypeError`, and never lands in the instance dictionary.
@@ -9657,6 +9680,13 @@ fn delete_attr_named(obj: i64, attr: &str) -> i64 {
         return attribute_error(obj, attr);
     }
     if let Some(class) = value::instance_class_value(obj) {
+        // `del d.maxlen` on a deque hits the read-only native getset slot.
+        if attr == "maxlen"
+            && value::class_lookup(class, attr).is_none()
+            && crate::modules::collections::deque_instance(obj)
+        {
+            return crate::modules::collections::deque_maxlen_readonly();
+        }
         // `del obj.__class__` names a data descriptor's getset; CPython
         // reports `TypeError` rather than `AttributeError` for it.
         if attr == "__class__" {

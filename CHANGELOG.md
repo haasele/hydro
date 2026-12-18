@@ -6,6 +6,25 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (P23 fast collections.deque)
+
+### Performance
+- `collections.deque` stores its items, head index, `maxlen` and mutation
+  version in one native `KIND_DEQUE` GC payload behind a cached class check.
+  Exact-deque method calls, `len`, iteration steps and `maxlen` reads avoid
+  the attribute-table `String` allocations and class-hierarchy walks on the
+  fast path; subclasses and overridden methods fall back to the generic
+  dispatch. The collector traces live items and insertion barriers publish
+  every appended item.
+- Release benchmark (`append+popleft` / `bounded append` /
+  `appendleft+pop`, 200,000 iterations, AOT binary on this machine): before
+  676.6 / 658.8 / 649.2 ns/op, after 68.0 / 72.1 / 76.0 ns/op (CPython 3.14.9:
+  31.7 / 31.1 / 19.5 ns/op).
+- `tests/modules/deque_fast.py` differentially covers repr, comparisons,
+  `copy`/`pickle`/`__reduce__`, read-only `maxlen`, subclass hooks, bounded
+  eviction, mutation-during-iteration, index/slice errors, rotate/reverse,
+  arithmetic, membership, indexing and iteration against CPython 3.14.9.
+
 ## Unreleased (P22 O(1) dict/set removal)
 
 ### Performance

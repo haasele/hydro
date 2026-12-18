@@ -188,6 +188,9 @@ pub(crate) const KIND_CODE: u32 = 49;
 /// POSIX semaphore/lock (`_multiprocessing.SemLock`). Holds native atomics and
 /// an OS semaphore handle; no Hydro GC edges.
 pub(crate) const KIND_SEMLOCK: u32 = 50;
+/// `collections.deque`; holds the live items in a mutable native state. The
+/// state object is a graph-locked mutable container and traces its live items.
+pub(crate) const KIND_DEQUE: u32 = 51;
 
 /// Function flag: created by `async def`, a call produces a coroutine.
 pub(crate) const FUNCTION_FLAG_ASYNC: u32 = 1;
@@ -7200,6 +7203,8 @@ pub(crate) enum ObjData {
     Namespace(NamespaceState),
     /// `collections.defaultdict`; traces the factory and every pair.
     DefaultDict(crate::modules::collections::DefaultDictState),
+    /// `collections.deque`; traces its live items.
+    Deque(crate::modules::collections::DequeState),
     /// Compiled `re.Pattern`; no Hydro children.
     Pattern(crate::modules::re::PatternState),
     /// `re.Match`; no Hydro children.
@@ -7577,6 +7582,7 @@ pub(crate) enum ObjDataRef<'a> {
     ArgParser(&'a crate::modules::argparse::ArgParserState),
     Namespace(&'a NamespaceState),
     DefaultDict(&'a crate::modules::collections::DefaultDictState),
+    Deque(&'a crate::modules::collections::DequeState),
     Pattern(&'a crate::modules::re::PatternState),
     Match(&'a crate::modules::re::MatchState),
     Socket(&'a crate::modules::socket::SocketState),
@@ -7639,6 +7645,7 @@ pub(crate) enum ObjDataMut<'a> {
     ArgParser(&'a mut crate::modules::argparse::ArgParserState),
     Namespace(&'a mut NamespaceState),
     DefaultDict(&'a mut crate::modules::collections::DefaultDictState),
+    Deque(&'a mut crate::modules::collections::DequeState),
     Pattern(&'a mut crate::modules::re::PatternState),
     Match(&'a mut crate::modules::re::MatchState),
     Socket(&'a mut crate::modules::socket::SocketState),
@@ -7750,6 +7757,9 @@ impl HydroObj {
                 KIND_DEFAULTDICT => ObjDataRef::DefaultDict(
                     &*(payload as *const crate::modules::collections::DefaultDictState),
                 ),
+                KIND_DEQUE => {
+                    ObjDataRef::Deque(&*(payload as *const crate::modules::collections::DequeState))
+                }
                 KIND_PATTERN => {
                     ObjDataRef::Pattern(&*(payload as *const crate::modules::re::PatternState))
                 }
@@ -7846,6 +7856,9 @@ impl HydroObj {
                 KIND_DEFAULTDICT => ObjDataMut::DefaultDict(
                     &mut *(payload as *mut crate::modules::collections::DefaultDictState),
                 ),
+                KIND_DEQUE => ObjDataMut::Deque(
+                    &mut *(payload as *mut crate::modules::collections::DequeState),
+                ),
                 KIND_PATTERN => {
                     ObjDataMut::Pattern(&mut *(payload as *mut crate::modules::re::PatternState))
                 }
@@ -7938,6 +7951,7 @@ macro_rules! for_each_payload_type {
             DefaultDict,
             crate::modules::collections::DefaultDictState
         );
+        $m!(KIND_DEQUE, Deque, crate::modules::collections::DequeState);
         $m!(KIND_PATTERN, Pattern, crate::modules::re::PatternState);
         $m!(KIND_MATCH, Match, crate::modules::re::MatchState);
         $m!(KIND_SOCKET, Socket, crate::modules::socket::SocketState);
@@ -8074,6 +8088,7 @@ pub(crate) unsafe fn write_payload(kind: u32, data: ObjData, dst: *mut u8) {
         KIND_ARG_PARSER, ArgParser, crate::modules::argparse::ArgParserState,
         KIND_NAMESPACE, Namespace, NamespaceState,
         KIND_DEFAULTDICT, DefaultDict, crate::modules::collections::DefaultDictState,
+        KIND_DEQUE, Deque, crate::modules::collections::DequeState,
         KIND_PATTERN, Pattern, crate::modules::re::PatternState,
         KIND_MATCH, Match, crate::modules::re::MatchState,
         KIND_SOCKET, Socket, crate::modules::socket::SocketState,
@@ -9118,6 +9133,11 @@ pub(crate) fn code_new(state: CodeState) -> i64 {
 /// Allocates a `_multiprocessing.SemLock` object around native semaphore state.
 pub(crate) fn semlock_new(state: crate::modules::multiprocessing::semlock::SemLockState) -> i64 {
     alloc(KIND_SEMLOCK, ObjData::SemLock(state))
+}
+
+/// Allocates a `collections.deque` state object.
+pub(crate) fn deque_state_new(state: crate::modules::collections::DequeState) -> i64 {
+    alloc(KIND_DEQUE, ObjData::Deque(state))
 }
 
 /// CPython `code.co_flags` bits (`Include/cpython/code.h`). Codegen already
@@ -11298,6 +11318,19 @@ pub(crate) fn defaultdict_state_mut(
     let obj: &'static mut HydroObj = unsafe { &mut *((v & !TAG_MASK) as *mut HydroObj) };
     match obj.data_mut() {
         ObjDataMut::DefaultDict(state) => Some(ContainerGuard::new(state, graph)),
+        _ => None,
+    }
+}
+
+/// Returns exclusive access to a `collections.deque`'s native state.
+pub(crate) fn deque_state_mut(
+    v: i64,
+) -> Option<ContainerGuard<crate::modules::collections::DequeState>> {
+    let graph = lock_container(v, KIND_DEQUE)?;
+    // SAFETY: see `list_items_mut`.
+    let obj: &'static mut HydroObj = unsafe { &mut *((v & !TAG_MASK) as *mut HydroObj) };
+    match obj.data_mut() {
+        ObjDataMut::Deque(state) => Some(ContainerGuard::new(state, graph)),
         _ => None,
     }
 }
@@ -17437,6 +17470,8 @@ pub(crate) fn type_name(v: i64) -> &'static str {
             Some(ObjDataRef::ArgParser(_)) => "ArgumentParser",
             Some(ObjDataRef::Namespace(_)) => "Namespace",
             Some(ObjDataRef::DefaultDict(_)) => "defaultdict",
+            // Internal deque state is never user-exposed; report a sane name.
+            Some(ObjDataRef::Deque(_)) => "deque",
             Some(ObjDataRef::Pattern(_)) => "Pattern",
             Some(ObjDataRef::Match(_)) => "Match",
             Some(ObjDataRef::Socket(_)) => "socket",
@@ -19501,6 +19536,8 @@ pub(crate) fn truthy(v: i64) -> bool {
             Some(ObjDataRef::ArgParser(_)) | Some(ObjDataRef::Namespace(_)) => true,
             // A defaultdict is truthy exactly when it has entries, like dict.
             Some(ObjDataRef::DefaultDict(state)) => !state.pairs.is_empty(),
+            // Internal deque state holds only live items; empty is falsy.
+            Some(ObjDataRef::Deque(state)) => state.live_len() != 0,
             Some(ObjDataRef::Pattern(_)) | Some(ObjDataRef::Match(_)) => true,
             // A socket object is always truthy.
             Some(ObjDataRef::Socket(_)) => true,
@@ -20266,6 +20303,9 @@ pub(crate) fn to_string(v: i64) -> String {
                 ObjDataRef::Code(_) => repr_depth(v),
                 ObjDataRef::SemLock(_) => {
                     format!("<_multiprocessing.SemLock object at 0x{:x}>", v as usize)
+                }
+                ObjDataRef::Deque(_) => {
+                    format!("<collections.deque object at 0x{:x}>", v as usize)
                 }
             };
         }

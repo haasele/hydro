@@ -299,9 +299,9 @@ pub(crate) fn iter_of(obj: i64) -> i64 {
 pub(crate) const TRACK_DICT: usize = 1;
 /// Iterator over a set whose iterator reports `RuntimeError` on a size change.
 pub(crate) const TRACK_SET: usize = 2;
-/// Iterator over a deque's backing list, forwards.
+/// Fast iterator over a deque's native payload, forwards.
 pub(crate) const TRACK_DEQUE: usize = 3;
-/// Iterator over a deque's backing list, backwards (`reversed(deque)`).
+/// Fast iterator over a deque's native payload, backwards (`reversed(deque)`).
 pub(crate) const TRACK_DEQUE_REVERSED: usize = 4;
 /// `reversed(list)`: live backwards walk, appends ignored.
 pub(crate) const TRACK_LIST_REVERSED: usize = 5;
@@ -793,20 +793,22 @@ pub(crate) fn length_hint(iter: i64) -> Option<usize> {
     if state.mutation_kind > TRACK_SEQUENCE {
         return None;
     }
+    // Deque iterators store the creation version in `expected_len`; while the
+    // version is unchanged, the live payload length minus the number of
+    // yielded items is the exact remaining count.
+    if state.mutation_kind == TRACK_DEQUE || state.mutation_kind == TRACK_DEQUE_REVERSED {
+        let index = usize::try_from(state.index).unwrap_or(usize::MAX);
+        return Some(crate::modules::collections::deque_iter_remaining(
+            state.target,
+            state.expected_len,
+            index,
+        ));
+    }
     // A tracked iterator whose container changed is no longer usable;
     // CPython's `__length_hint__` raises, but reporting zero keeps the size
     // observable after the mutation error already surfaced from `next`.
     if tracked_mutated(state.mutation_kind, state.target, state.expected_len) {
         return Some(0);
-    }
-    // Deque iterators store the creation version in `expected_len`; the live
-    // length equals the creation length while that version is unchanged.
-    if state.mutation_kind == TRACK_DEQUE || state.mutation_kind == TRACK_DEQUE_REVERSED {
-        let live = crate::modules::collections::deque_iter_data(state.target)
-            .and_then(value::as_list)
-            .map_or(0, |items| items.len());
-        let index = usize::try_from(state.index).unwrap_or(usize::MAX);
-        return Some(live.saturating_sub(index));
     }
     if state.mutation_kind == TRACK_LIST_REVERSED {
         let index = usize::try_from(state.index).unwrap_or(usize::MAX);
@@ -1153,10 +1155,36 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
             };
         }
     }
-    // A temporarily-immutable container (dict, set, deque) reports a
-    // mutation as `RuntimeError` instead of yielding from a shifted
-    // sequence. Deques compare a version, so a same-size mutation still
-    // raises; dicts and sets currently compare only their length.
+    // Deque iterators walk the native payload directly, checking the
+    // mutation version and current position in one state lookup.
+    if mutation_kind == TRACK_DEQUE || mutation_kind == TRACK_DEQUE_REVERSED {
+        let index = usize::try_from(state.index).unwrap_or(usize::MAX);
+        match crate::modules::collections::deque_iter_step(
+            target,
+            index,
+            mutation_kind == TRACK_DEQUE_REVERSED,
+            state.expected_len,
+        ) {
+            crate::modules::collections::DequeIterStep::Item(item) => {
+                state.index += 1;
+                // SAFETY: `out` is non-null (checked above).
+                unsafe { *out = item };
+                return 1;
+            }
+            crate::modules::collections::DequeIterStep::Done => {
+                state.exhausted = true;
+                return 0;
+            }
+            crate::modules::collections::DequeIterStep::Mutated => {
+                state.exhausted = true;
+                mutation_error(mutation_kind);
+                return 0;
+            }
+        }
+    }
+    // A temporarily-immutable container (dict, set) reports a mutation as
+    // `RuntimeError` instead of yielding from a shifted sequence. Dicts and
+    // sets currently compare only their length; deques were handled above.
     if tracked_mutated(state.mutation_kind, target, state.expected_len) {
         let kind = state.mutation_kind;
         state.exhausted = true;
@@ -1197,21 +1225,7 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     // beyond `usize` can only belong to a range iterator, which has its own
     // exact path below.
     let index = usize::try_from(state.index).unwrap_or(usize::MAX);
-    let next = if state.mutation_kind == TRACK_DEQUE {
-        crate::modules::collections::deque_iter_data(target)
-            .and_then(value::as_list)
-            .and_then(|items| items.get(index).copied())
-    } else if state.mutation_kind == TRACK_DEQUE_REVERSED {
-        crate::modules::collections::deque_iter_data(target)
-            .and_then(value::as_list)
-            .and_then(|items| {
-                items
-                    .len()
-                    .checked_sub(index.saturating_add(1))
-                    .and_then(|position| items.get(position))
-                    .copied()
-            })
-    } else if state.mutation_kind == TRACK_LIST_REVERSED {
+    let next = if state.mutation_kind == TRACK_LIST_REVERSED {
         state
             .expected_len
             .checked_sub(index.saturating_add(1))
