@@ -19,7 +19,6 @@
 //! same map (see [`MODULE_ATTR_MODULE`]); [`reset`] clears it with the rest of
 //! a program run.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -37,9 +36,10 @@ use crate::value::NONE;
 /// case: name resolution) parallel while a write serialises.
 static GLOBALS: LazyLock<RwLock<GlobalMap>> = LazyLock::new(|| RwLock::new(GlobalMap::default()));
 
-/// Version of the global store, bumped inside the write lock after every
-/// mutation. The per-thread lookup cache in [`try_get`] compares against it so
-/// a cached value is only reused while the store still owns that binding.
+/// Version of the global store, bumped inside the write lock when a binding is
+/// added or removed, the store is cleared, or a runtime-registry entry (the
+/// cached classes) is rewritten. Caches of registry lookups compare against it.
+/// Rebinding an ordinary name only stores into its slot and does not bump it.
 static GLOBAL_VERSION: AtomicU64 = AtomicU64::new(1);
 
 /// Current version of the global store (also changes on [`reset`]).
@@ -50,60 +50,6 @@ pub(crate) fn version() -> u64 {
 #[inline]
 fn bump_version() {
     GLOBAL_VERSION.fetch_add(1, Ordering::Release);
-}
-
-/// Bounded 4-way set-associative per-thread cache of `try_get` results.
-///
-/// Entries carry the exact `module` and `name` bytes, the hash they were
-/// indexed by, and the store version they were read at; values remain
-/// owned/rooted by the global store while the version matches, so a cached
-/// pointer can never outlive a reset or removal. Four ways per set and 256
-/// entries overall keep distinct `(module, name)` pairs from evicting each
-/// other under the constant stream of lookups in hot code.
-const LOOKUP_CACHE_SETS: usize = 64;
-const LOOKUP_CACHE_WAYS: usize = 4;
-const LOOKUP_CACHE_KEY_MAX: usize = 96;
-
-#[derive(Clone, Copy)]
-struct LookupCacheEntry {
-    version: u64,
-    hash: u64,
-    module_len: u16,
-    total_len: u16,
-    found: bool,
-    value: i64,
-    key: [u8; LOOKUP_CACHE_KEY_MAX],
-}
-
-const LOOKUP_CACHE_EMPTY: LookupCacheEntry = LookupCacheEntry {
-    version: 0,
-    hash: 0,
-    module_len: 0,
-    total_len: 0,
-    found: false,
-    value: 0,
-    key: [0; LOOKUP_CACHE_KEY_MAX],
-};
-
-thread_local! {
-    static LOOKUP_CACHE: RefCell<[[LookupCacheEntry; LOOKUP_CACHE_WAYS]; LOOKUP_CACHE_SETS]> =
-        const { RefCell::new([[LOOKUP_CACHE_EMPTY; LOOKUP_CACHE_WAYS]; LOOKUP_CACHE_SETS]) };
-}
-
-#[inline]
-fn lookup_cache_hash(module: &str, name: &str) -> u64 {
-    use std::hash::Hasher as _;
-    let mut hasher = crate::value::NameHasher::default();
-    hasher.write(module.as_bytes());
-    hasher.write(b"\0");
-    hasher.write(name.as_bytes());
-    hasher.finish()
-}
-
-#[inline]
-fn lookup_cache_total(module: &str, name: &str) -> Option<usize> {
-    let total = module.len().checked_add(1)?.checked_add(name.len())?;
-    (total <= LOOKUP_CACHE_KEY_MAX).then_some(total)
 }
 
 /// Store map keyed by `module\0name`, hashed with the cheap identifier hasher
@@ -352,7 +298,7 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
     // appends to the module's order (for user modules).
     let is_new = {
         let mut globals = write_globals();
-        match globals.get(&store_key) {
+        let is_new = match globals.get(&store_key) {
             Some(slot) => {
                 slot.value.store(value, Ordering::Release);
                 false
@@ -361,7 +307,11 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
                 globals.insert(store_key, GlobalSlot::new(module, name, value));
                 true
             }
+        };
+        if is_new || module == REGISTRY_MODULE {
+            bump_version();
         }
+        is_new
     };
     // Reserved pseudo-modules carry runtime caches, not user modules, so they
     // are neither ordered nor recorded as user modules.
@@ -384,32 +334,6 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(value);
-    }
-}
-
-/// Looks `module.name` up in `globals`, building the key into an
-/// uninitialised stack buffer and writing only the bytes actually used.
-fn lookup_in_globals(globals: &GlobalMap, module: &str, name: &str) -> Option<i64> {
-    let total = module
-        .len()
-        .checked_add(1)
-        .and_then(|length| length.checked_add(name.len()))?;
-    if total <= 256 {
-        let mut buffer = MaybeUninit::<[u8; 256]>::uninit();
-        // SAFETY: the writer fills exactly `total` bytes (module, NUL, name)
-        // before reading that initialized prefix as UTF-8.
-        unsafe {
-            let dst = buffer.as_mut_ptr().cast::<u8>();
-            std::ptr::copy_nonoverlapping(module.as_ptr(), dst, module.len());
-            *dst.add(module.len()) = 0;
-            std::ptr::copy_nonoverlapping(name.as_ptr(), dst.add(module.len() + 1), name.len());
-            let bytes = std::slice::from_raw_parts(dst, total);
-            let store_key = std::str::from_utf8_unchecked(bytes);
-            globals.get(store_key).copied().and_then(GlobalSlot::get)
-        }
-    } else {
-        let store_key = key(module, name);
-        globals.get(&store_key).copied().and_then(GlobalSlot::get)
     }
 }
 
@@ -480,6 +404,7 @@ pub(crate) fn reset() {
             slot.value.store(SLOT_MISSING, Ordering::Release);
         }
         globals.clear();
+        bump_version();
     }
     write_order().clear();
     HAS_ATTRIBUTE_OVERRIDES.store(false, Ordering::Release);
@@ -611,6 +536,7 @@ pub(crate) fn remove(module: &str, name: &str) -> bool {
     let removed = match write_globals().remove(&store_key) {
         Some(slot) => {
             slot.value.store(SLOT_MISSING, Ordering::Release);
+            bump_version();
             true
         }
         None => false,
@@ -772,6 +698,7 @@ pub(crate) fn view(module: &str) -> i64 {
             std::collections::hash_map::Entry::Occupied(entry) => entry.get().get().unwrap_or(dict),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(GlobalSlot::new(REGISTRY_MODULE, &view_key(module), dict));
+                bump_version();
                 dict
             }
         }
