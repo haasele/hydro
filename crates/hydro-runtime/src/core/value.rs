@@ -263,17 +263,19 @@ pub(crate) struct HydroObj {
     pub(crate) _pad: u8,
     /// Payload block; the concrete type is determined by `kind`.
     pub(crate) data: *mut u8,
-    /// Codegen fast-view cache: for `KIND_LIST`, the element buffer pointer
-    /// (`Vec::as_ptr`); for `KIND_STR`, the UTF-8 byte pointer. Codegen loads
-    /// these fields directly with guarded fast paths; the runtime refreshes
-    /// them whenever a list's vector can move (all mutations go through
-    /// [`list_items_mut`]), and strings are immutable after allocation.
+    /// Codegen fast-view cache: for `KIND_LIST` and `KIND_TUPLE`, the element
+    /// buffer pointer (`Vec::as_ptr`); for `KIND_STR`, the UTF-8 byte pointer.
+    /// Codegen loads these fields directly with guarded fast paths; the
+    /// runtime refreshes them whenever a list's vector can move (all mutations
+    /// go through [`list_items_mut`]), while tuples and strings are immutable
+    /// after allocation.
     pub(crate) fast_ptr: *mut u8,
-    /// For `KIND_LIST`, the element count; for `KIND_STR`, the UTF-8 byte
-    /// length. Kept in sync with the payload by the same rules as `fast_ptr`.
+    /// For `KIND_LIST` and `KIND_TUPLE`, the element count; for `KIND_STR`, the
+    /// UTF-8 byte length. Kept in sync with the payload by the same rules as
+    /// `fast_ptr`.
     pub(crate) fast_len: usize,
-    /// For `KIND_STR`, the Unicode code-point count; for `KIND_LIST`, the
-    /// vector capacity (diagnostic only for codegen).
+    /// For `KIND_STR`, the Unicode code-point count; for `KIND_LIST` and
+    /// `KIND_TUPLE`, the vector capacity (diagnostic only for codegen).
     pub(crate) fast_aux: usize,
 }
 
@@ -8072,7 +8074,7 @@ pub(crate) enum ObjDataMut<'a> {
 impl HydroObj {
     /// Refreshes the codegen fast-view fields for a freshly allocated payload.
     ///
-    /// Only lists and plain strings advertise a fast view; every other kind
+    /// Lists, tuples and plain strings advertise a fast view; every other kind
     /// leaves the fields zeroed so generated guards fall back to the runtime.
     pub(crate) fn refresh_fast_fields(&mut self) {
         match self.kind {
@@ -8084,8 +8086,10 @@ impl HydroObj {
                 self.fast_aux = text.char_len;
                 self.fast_flags = u8::from(text.ascii);
             }
-            KIND_LIST => {
-                // SAFETY: the allocator wrote a `Vec<i64>` payload for this kind.
+            KIND_LIST | KIND_TUPLE => {
+                // SAFETY: the allocator wrote a `Vec<i64>` payload for both
+                // kinds; lists refresh through their mutation guards, tuples
+                // are immutable once allocated.
                 let items = unsafe { &*(self.data as *const Vec<i64>) };
                 self.fast_ptr = items.as_ptr() as *mut u8;
                 self.fast_len = items.len();
@@ -12118,7 +12122,7 @@ pub(crate) fn str_from_ptr(ptr: *const u8, len: usize) -> i64 {
 
 #[inline(always)]
 pub(crate) fn float_new(f: f64) -> i64 {
-    alloc_typed(KIND_FLOAT, f)
+    crate::heap::allocate_float(f)
 }
 
 /// Allocates a native `complex` value from its two components.
@@ -21939,6 +21943,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_payload_block_covers_the_speculative_float_load() {
+        // Codegen speculatively loads the first 8 bytes of every heap payload
+        // as an f64 before checking `kind`; every payload type must therefore
+        // be at least f64-sized. The allocator guarantees the 8-byte alignment
+        // through its size classes and large-allocation minimum.
+        macro_rules! check {
+            ($kind:expr, $variant:ident, $ty:ty) => {
+                let layout = payload_layout($kind);
+                assert!(
+                    layout.size() >= std::mem::size_of::<f64>(),
+                    "kind {} ({}) payload is {} bytes, smaller than an f64",
+                    $kind,
+                    stringify!($ty),
+                    layout.size()
+                );
+            };
+        }
+        for_each_payload_type!(check);
+    }
+
+    #[test]
     fn tagging_roundtrip() {
         for n in [0i64, 1, -1, 42, -42, MAX_INT, MIN_INT] {
             let v = encode_int(n).expect("in range");
@@ -22348,6 +22373,27 @@ mod tests {
             encode_std_stream_text(2, &text).unwrap(),
             "a\u{1F600}".as_bytes()
         );
+    }
+
+    #[test]
+    fn tuple_fast_fields_publish_payload_buffer() {
+        let items = vec![encode_int(1).unwrap(), encode_int(2).unwrap()];
+        let capacity = items.capacity();
+        let len = items.len();
+        let tuple = tuple_new(items);
+        let obj = unsafe { as_obj(tuple) }.expect("heap tuple");
+        assert_eq!(obj.kind, KIND_TUPLE);
+        // SAFETY: the allocator installed a `Vec<i64>` payload for `KIND_TUPLE`.
+        let payload = unsafe { &*(obj.data as *const Vec<i64>) };
+        assert_eq!(obj.fast_ptr, payload.as_ptr() as *mut u8);
+        assert_eq!(obj.fast_len, len);
+        assert_eq!(obj.fast_aux, capacity);
+        assert_eq!(obj.fast_flags, 0);
+
+        let empty = tuple_new(Vec::new());
+        let empty_obj = unsafe { as_obj(empty) }.expect("heap tuple");
+        assert_eq!(empty_obj.kind, KIND_TUPLE);
+        assert_eq!(empty_obj.fast_len, 0);
     }
 
     #[test]

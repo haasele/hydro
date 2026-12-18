@@ -2594,9 +2594,117 @@ fn metaclass_subscript(class: i64, index: i64) -> Option<i64> {
     Some(result)
 }
 
+/// Outcome of the single-threaded exact-list store attempt shared by
+/// [`local_list_set_status`] and [`local_exact_list_set`].
+enum LocalListSetOutcome {
+    /// The element was stored in place.
+    Stored,
+    /// The receiver qualified for the local exact path but the index was out
+    /// of range; the caller raises the list-assignment error.
+    OutOfRange,
+    /// The receiver, index or heap mode does not qualify for the fast path.
+    NotLocalExact,
+}
+
+/// Raises CPython's list-assignment error; cold so the hot status wrapper does
+/// not inline the exception construction.
+#[cold]
+#[inline(never)]
+fn list_assignment_index_error() -> i64 {
+    exc::raise_with_message(INDEX_ERROR, "list assignment index out of range")
+}
+
+/// Attempts the local-mode exact-list store for an integer index.
+///
+/// `index` must be a tagged integer (`value::is_int`). Returns `Stored` after
+/// writing the element, `OutOfRange` when the normalized index is outside the
+/// list, and `NotLocalExact` when any fallback condition holds (shared mode,
+/// non-heap/non-list object, malformed value).
+#[inline(always)]
+fn local_exact_list_attempt(obj: i64, index: i64, new_value: i64) -> LocalListSetOutcome {
+    if crate::heap::shared_mode() {
+        return LocalListSetOutcome::NotLocalExact;
+    }
+    let header = match unsafe { value::as_obj(obj) } {
+        Some(header) if header.kind == value::KIND_LIST => header,
+        _ => return LocalListSetOutcome::NotLocalExact,
+    };
+    let fast_len = header.fast_len;
+    let fast_ptr = header.fast_ptr as *mut i64;
+    match normalize_index(index >> 3, fast_len) {
+        Some(pos) => {
+            // SAFETY: `as_obj` verified the heap tag and non-zero address, and
+            // the exact `KIND_LIST` check excludes list subclass instances
+            // (which have `KIND_INSTANCE`). `fast_ptr`/`fast_len` are the
+            // header's cached view of the `Vec<i64>` payload, refreshed by
+            // `ContainerGuard` on every mutable payload borrow and by the
+            // allocator on creation; tuples are immutable and strings are a
+            // different kind. `normalize_index` only returns `Some` when
+            // `fast_len > 0`, so `fast_ptr` addresses the live element buffer.
+            // Local mode (`!shared_mode()`) has no concurrent marker or
+            // collector thread, and no user code runs between reading the cache
+            // and storing, so this exclusive write cannot alias another access.
+            // Storing in place leaves length and capacity unchanged, so the
+            // fast fields stay valid.
+            unsafe { *fast_ptr.add(pos) = new_value };
+            LocalListSetOutcome::Stored
+        }
+        None => LocalListSetOutcome::OutOfRange,
+    }
+}
+
+/// Inlinable hot path for `list[index] = value` on an exact `KIND_LIST` in
+/// local mode.
+///
+/// Returns `Some(NONE)` after an in-place store, or `Some(2)` after raising the
+/// list-assignment `IndexError` for an out-of-range index (the internal
+/// sentinel consumed by [`crate::abi::hydro_list_set`]). Returns `None` without
+/// raising for every fallback condition (shared mode, non-immediate index,
+/// list subclasses, non-list objects) so the caller runs the full path.
+#[inline(always)]
+pub(crate) fn local_list_set_status(obj: i64, index: i64, new_value: i64) -> Option<i64> {
+    if !value::is_int(index) {
+        return None;
+    }
+    match local_exact_list_attempt(obj, index, new_value) {
+        LocalListSetOutcome::Stored => Some(NONE),
+        LocalListSetOutcome::OutOfRange => {
+            list_assignment_index_error();
+            Some(2)
+        }
+        LocalListSetOutcome::NotLocalExact => None,
+    }
+}
+
+/// In-place store into a plain exact list when the single-threaded local heap
+/// needs neither a graph lock nor a write barrier.
+///
+/// Returns `None` for list subclasses, non-list objects, non-immediate
+/// indices, shared mode, or malformed values so callers use their existing
+/// guarded path. An out-of-range index raises the list-assignment error and
+/// returns `Some` so callers do not fall through to a different diagnostic.
+fn local_exact_list_set(obj: i64, index: i64, new_value: i64) -> Option<i64> {
+    if !value::is_int(index) {
+        return None;
+    }
+    local_exact_list_set_known_int(obj, index, new_value)
+}
+
+/// `local_exact_list_set` for a caller that already checked `value::is_int(index)`.
+fn local_exact_list_set_known_int(obj: i64, index: i64, new_value: i64) -> Option<i64> {
+    match local_exact_list_attempt(obj, index, new_value) {
+        LocalListSetOutcome::Stored => Some(NONE),
+        LocalListSetOutcome::OutOfRange => Some(list_assignment_index_error()),
+        LocalListSetOutcome::NotLocalExact => None,
+    }
+}
+
 /// `object[index] = value` for lists, dicts, bytearrays and writable views.
 /// Always returns `None`; errors are reported through the pending exception.
 pub(crate) fn subscript_set(obj: i64, index: i64, new_value: i64) -> i64 {
+    if let Some(result) = local_exact_list_set(obj, index, new_value) {
+        return result;
+    }
     if value::as_instance(obj).is_some() {
         let entry = value::as_instance(obj)
             .and_then(|state| value::class_lookup(state.class, "__setitem__"));
@@ -2630,7 +2738,7 @@ pub(crate) fn subscript_set(obj: i64, index: i64, new_value: i64) -> i64 {
                 }
                 None => {
                     drop(items);
-                    exc::raise_with_message(INDEX_ERROR, "list assignment index out of range")
+                    list_assignment_index_error()
                 }
             };
         }
@@ -3157,6 +3265,9 @@ pub(crate) fn list_get(obj: i64, index: i64) -> i64 {
 /// `list[index] = value` for a proved `list` operand.
 pub(crate) fn list_set(obj: i64, index: i64, new_value: i64) -> i64 {
     if value::is_int(index) {
+        if let Some(result) = local_exact_list_set_known_int(obj, index, new_value) {
+            return result;
+        }
         if let Some(mut items) = value::list_items_mut(obj) {
             return match normalize_index(index >> 3, items.len()) {
                 Some(pos) => {
@@ -3166,7 +3277,7 @@ pub(crate) fn list_set(obj: i64, index: i64, new_value: i64) -> i64 {
                 }
                 None => {
                     drop(items);
-                    exc::raise_with_message(INDEX_ERROR, "list assignment index out of range")
+                    list_assignment_index_error()
                 }
             };
         }
@@ -3191,6 +3302,7 @@ pub(crate) fn str_index(obj: i64, index: i64) -> i64 {
     subscript(obj, index)
 }
 
+#[inline]
 pub(crate) fn normalize_index(index: i64, len: usize) -> Option<usize> {
     let len = len as i64;
     let index = if index < 0 {
@@ -4925,6 +5037,79 @@ mod tests {
         }
         assert!(equals(cyclic, cyclic));
         crate::heap::release_roots(marker);
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn local_exact_list_set_keeps_header_fast_view_valid() {
+        exc::init();
+        let v = list(&[int(1), int(2), int(3)]);
+        for (index, value) in [(0, 10), (-1, 20), (1, 30), (-2, 40), (2, 50)] {
+            assert_eq!(list_set(v, int(index), int(value)), NONE);
+            let header = unsafe { value::as_obj(v) }.unwrap();
+            let items = unsafe { &*(header.data as *const Vec<i64>) };
+            assert_eq!(header.fast_len, items.len());
+            assert_eq!(header.fast_ptr as *const i64, items.as_ptr());
+        }
+        assert_eq!(value::as_list(v), Some(&[int(10), int(40), int(50)][..]));
+        assert!(!exc::pending());
+    }
+
+    #[test]
+    fn local_exact_list_set_updates_and_raises_portably() {
+        exc::init();
+        let v = list(&[int(1), int(2)]);
+        assert_eq!(list_set(v, int(-1), int(9)), NONE);
+        assert_eq!(value::as_list(v), Some(&[int(1), int(9)][..]));
+        assert_eq!(subscript_set(v, int(0), int(8)), NONE);
+        assert_eq!(value::as_list(v), Some(&[int(8), int(9)][..]));
+        assert!(!exc::pending());
+
+        assert_eq!(list_set(v, int(2), int(0)), NONE);
+        assert_eq!(exc::pending_tag(), INDEX_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "list assignment index out of range"
+        );
+
+        exc::init();
+        assert_eq!(subscript_set(v, int(-3), int(0)), NONE);
+        assert_eq!(exc::pending_tag(), INDEX_ERROR as i64);
+        assert_eq!(
+            value::to_string(exc::pending_value()),
+            "list assignment index out of range"
+        );
+
+        // A list subclass still mutates its owned payload through `list_set`
+        // and dispatches its own `__setitem__` through `subscript_set`.
+        exc::init();
+        let subclass = value::class_new("L".to_string(), value::native_class("list"), Vec::new());
+        let instance = value::instance_new(subclass);
+        value::instance_set_container_payload(instance, list(&[int(1), int(2)]));
+        assert_eq!(list_set(instance, int(-1), int(7)), NONE);
+        assert_eq!(value::as_list(instance), Some(&[int(1), int(7)][..]));
+        assert_eq!(value::type_class(instance), subclass);
+        assert!(!exc::pending());
+
+        extern "C" fn ignore_setitem(_argv: *const i64) -> i64 {
+            NONE
+        }
+        let overriding = value::class_new(
+            "M".to_string(),
+            value::native_class("list"),
+            vec![(
+                "__setitem__".to_string(),
+                value::function_new(
+                    ignore_setitem as *const () as usize,
+                    3,
+                    "__setitem__".to_string(),
+                ),
+            )],
+        );
+        let overridden = value::instance_new(overriding);
+        value::instance_set_container_payload(overridden, list(&[int(1), int(2)]));
+        assert_eq!(subscript_set(overridden, int(0), int(99)), NONE);
+        assert_eq!(value::as_list(overridden), Some(&[int(1), int(2)][..]));
         assert!(!exc::pending());
     }
 

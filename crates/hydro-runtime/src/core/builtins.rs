@@ -11735,7 +11735,7 @@ fn round_float(x: f64, digits: Option<i64>) -> i64 {
         }
         if x.is_infinite() {
             return exc::raise_with_message(
-                VALUE_ERROR,
+                OVERFLOW_ERROR,
                 "cannot convert float infinity to integer",
             );
         }
@@ -16020,6 +16020,25 @@ mod tests {
         exc::init();
         assert_eq!(round_value(int(1), string("2")), NONE);
         assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+    }
+
+    #[test]
+    fn round_infinity_raises_overflow_error() {
+        exc::init();
+        assert_eq!(round_value(value::float_new(f64::INFINITY), NONE), NONE);
+        assert_eq!(exc::pending_tag(), OVERFLOW_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "cannot convert float infinity to integer"
+        );
+
+        exc::init();
+        assert_eq!(round_value(value::float_new(f64::NEG_INFINITY), NONE), NONE);
+        assert_eq!(exc::pending_tag(), OVERFLOW_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "cannot convert float infinity to integer"
+        );
     }
 
     #[test]

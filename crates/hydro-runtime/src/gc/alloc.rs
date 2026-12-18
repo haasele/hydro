@@ -162,6 +162,7 @@ impl ClassPool {
     }
 
     /// Hands out one uninitialised cell.
+    #[inline(always)]
     fn take(&mut self) -> *mut u8 {
         let block = match self.free.pop() {
             Some(block) => {
@@ -190,6 +191,8 @@ impl ClassPool {
     }
 
     /// Allocates one slab and queues every cell but the first for `take`.
+    #[cold]
+    #[inline(never)]
     fn grow(&mut self) -> *mut u8 {
         let bytes = self
             .stride
@@ -336,6 +339,22 @@ impl Default for PoolStats {
     }
 }
 
+/// A ready float allocation peeked from [`ObjectPool::peek_float_ready`].
+pub(crate) struct FloatAllocationReady {
+    pub payload: *mut u8,
+    pub payload_from_free: bool,
+    pub header: *mut u8,
+    pub header_from_free: bool,
+}
+
+impl FloatAllocationReady {
+    /// Address of the peeked header cell.
+    #[inline(always)]
+    pub(crate) fn header_addr(&self) -> usize {
+        self.header as usize
+    }
+}
+
 /// Size-class pool of headers and payloads.
 pub(crate) struct ObjectPool {
     /// Fixed-size object headers.
@@ -437,6 +456,196 @@ impl ObjectPool {
         })
     }
 
+    /// Pops the last cell from a ready list without checking or growing it.
+    ///
+    /// # Safety
+    ///
+    /// `list` must be non-empty and the caller must be single-threaded owner
+    /// of the list.
+    #[inline(always)]
+    unsafe fn pop_ready(list: &mut Vec<*mut u8>) -> *mut u8 {
+        let len = list.len();
+        debug_assert!(len > 0, "pop_ready called on an empty list");
+        let last = len.wrapping_sub(1);
+        // SAFETY: the precondition guarantees `len > 0`, so `last` indexes a
+        // live element of the vector.
+        let block = unsafe { *list.as_ptr().add(last) };
+        // SAFETY: `last` is one less than the current length, so the new
+        // length remains within the allocation.
+        unsafe { list.set_len(last) };
+        block
+    }
+
+    /// Peeks the exact payload and header cells class 1 and the header pool
+    /// will hand out, without mutating either list.
+    #[inline(always)]
+    pub(crate) fn peek_float_ready(&self) -> Option<FloatAllocationReady> {
+        let payload_pool = &self.classes[0];
+        let (payload, payload_from_free) = match payload_pool.free.last() {
+            Some(&payload) => (payload, true),
+            None => match payload_pool.fresh.last() {
+                Some(&payload) => (payload, false),
+                None => return None,
+            },
+        };
+        let (header, header_from_free) = match self.headers.free.last() {
+            Some(&header) => (header, true),
+            None => match self.headers.fresh.last() {
+                Some(&header) => (header, false),
+                None => return None,
+            },
+        };
+        Some(FloatAllocationReady {
+            payload,
+            payload_from_free,
+            header,
+            header_from_free,
+        })
+    }
+
+    /// Commits a ready plain float allocation selected by
+    /// [`ObjectPool::peek_float_ready`] without any fallback path.
+    ///
+    /// # Safety
+    ///
+    /// `ready` must come from a [`ObjectPool::peek_float_ready`] call on this
+    /// pool with no intervening allocation or release, so both cells are
+    /// still the last elements of their recorded lists.
+    #[inline(always)]
+    pub(crate) unsafe fn allocate_float_ready_with(
+        &mut self,
+        ready: FloatAllocationReady,
+        value: f64,
+    ) -> *mut HydroObj {
+        debug_assert_eq!(
+            class_for(Layout::new::<f64>()),
+            1,
+            "f64 payload must map to size class 1"
+        );
+        let popped_payload = if ready.payload_from_free {
+            // SAFETY: the precondition guarantees the payload is the last
+            // element of the class 1 free list.
+            let popped = unsafe { Self::pop_ready(&mut self.classes[0].free) };
+            self.classes[0].reused += 1;
+            popped
+        } else {
+            // SAFETY: the precondition guarantees the payload is the last
+            // element of the class 1 fresh list.
+            unsafe { Self::pop_ready(&mut self.classes[0].fresh) }
+        };
+        debug_assert_eq!(popped_payload, ready.payload);
+        self.classes[0].live += 1;
+        let bytes = self.classes[0].size;
+        debug_assert_eq!(
+            bytes,
+            std::mem::size_of::<f64>(),
+            "float payload class must cover one f64"
+        );
+        debug_assert!(
+            (ready.payload as usize).is_multiple_of(std::mem::align_of::<f64>()),
+            "float payload block is not aligned for f64"
+        );
+        self.live_bytes += bytes;
+        self.peak_live_bytes = self.peak_live_bytes.max(self.live_bytes);
+        // SAFETY: class 1 blocks are uninitialised storage for one `f64`.
+        unsafe { ptr::write(ready.payload as *mut f64, value) };
+
+        let popped_header = if ready.header_from_free {
+            // SAFETY: the precondition guarantees the header is the last
+            // element of the header free list.
+            unsafe { Self::pop_ready(&mut self.headers.free) }
+        } else {
+            // SAFETY: the precondition guarantees the header is the last
+            // element of the header fresh list.
+            unsafe { Self::pop_ready(&mut self.headers.fresh) }
+        };
+        debug_assert_eq!(popped_header, ready.header);
+        self.headers.live += 1;
+        let header = ready.header as *mut HydroObj;
+        debug_assert_eq!(
+            header as usize % MIN_ALIGN,
+            0,
+            "header cell is not aligned for HydroObj"
+        );
+        // SAFETY: `header` is an uninitialised header cell owned by this
+        // pool; `ptr::write` initialises it without reading old bytes.
+        unsafe {
+            ptr::write(
+                header,
+                HydroObj {
+                    kind: crate::value::KIND_FLOAT,
+                    marked: AtomicU8::new(WHITE),
+                    class: 1,
+                    fast_flags: 0,
+                    _pad: 0,
+                    data: ready.payload,
+                    fast_ptr: ptr::null_mut(),
+                    fast_len: 0,
+                    fast_aux: 0,
+                },
+            );
+        }
+        self.live += 1;
+        header
+    }
+
+    /// Allocates a plain `KIND_FLOAT` object with `value` as its payload.
+    ///
+    /// Specialised equivalent of `allocate_typed::<f64>(KIND_FLOAT, value)`:
+    /// the `f64` payload belongs to class 1 (8 bytes, 8-byte aligned), so the
+    /// hot float path skips the generic closure, layout lookup, class
+    /// selection and fast-field refresh while updating the same counters.
+    #[inline(always)]
+    pub(crate) fn allocate_float(&mut self, value: f64) -> *mut HydroObj {
+        debug_assert_eq!(
+            class_for(Layout::new::<f64>()),
+            1,
+            "f64 payload must map to size class 1"
+        );
+        let payload = self.classes[0].take();
+        let bytes = self.classes[0].size;
+        debug_assert_eq!(
+            bytes,
+            std::mem::size_of::<f64>(),
+            "float payload class must cover one f64"
+        );
+        debug_assert!(
+            (payload as usize).is_multiple_of(std::mem::align_of::<f64>()),
+            "float payload block is not aligned for f64"
+        );
+        self.live_bytes += bytes;
+        self.peak_live_bytes = self.peak_live_bytes.max(self.live_bytes);
+        // SAFETY: class 1 blocks are uninitialised storage for one `f64`.
+        unsafe { ptr::write(payload as *mut f64, value) };
+
+        let header = self.headers.take() as *mut HydroObj;
+        debug_assert_eq!(
+            header as usize % MIN_ALIGN,
+            0,
+            "header cell is not aligned for HydroObj"
+        );
+        // SAFETY: `header` is an uninitialised header cell owned by this
+        // pool; `ptr::write` initialises it without reading old bytes.
+        unsafe {
+            ptr::write(
+                header,
+                HydroObj {
+                    kind: crate::value::KIND_FLOAT,
+                    marked: AtomicU8::new(WHITE),
+                    class: 1,
+                    fast_flags: 0,
+                    _pad: 0,
+                    data: payload,
+                    fast_ptr: ptr::null_mut(),
+                    fast_len: 0,
+                    fast_aux: 0,
+                },
+            );
+        }
+        self.live += 1;
+        header
+    }
+
     #[inline(always)]
     fn allocate_with(
         &mut self,
@@ -529,6 +738,40 @@ impl ObjectPool {
         // SAFETY: forwarded from the caller.
         unsafe { Self::drop_object(cell) };
         self.reclaim(cell);
+    }
+
+    /// Releases a plain float object without the generic payload drop and
+    /// layout lookup: `f64` is `Copy` and has no destructor, so both blocks go
+    /// straight back to their free lists.
+    ///
+    /// # Safety
+    ///
+    /// `cell` must be a live `KIND_FLOAT` allocation of this pool whose class
+    /// is 1 and must not be released a second time.
+    #[inline]
+    pub(crate) fn release_float(&mut self, cell: *mut HydroObj) {
+        debug_assert!(!cell.is_null(), "null pool cell");
+        debug_assert_eq!(
+            unsafe { (*cell).kind },
+            crate::value::KIND_FLOAT,
+            "release_float called on a non-float object"
+        );
+        debug_assert_eq!(
+            unsafe { (*cell).class },
+            1,
+            "float payload must use size class 1"
+        );
+        let payload = unsafe { (*cell).data };
+        self.classes[0].give(payload);
+        let bytes = self.classes[0].size;
+        self.live_bytes = self.live_bytes.saturating_sub(bytes);
+        self.headers.give(cell as *mut u8);
+        // Defensive: match the generic reclaim path.
+        debug_assert!(self.live > 0, "release_float without a live allocation");
+        if self.live > 0 {
+            self.live -= 1;
+        }
+        debug_assert_eq!(self.live, self.headers.live);
     }
 
     /// Deallocates every slab and clears the free lists. All cells must have
@@ -781,6 +1024,76 @@ mod tests {
                 pool.release(cell);
             }
         }
+    }
+
+    #[test]
+    fn allocate_float_writes_a_class_one_float_and_recycles_the_cell() {
+        let mut pool = ObjectPool::new();
+        let first = pool.allocate_float(1.25);
+        let first_header = first;
+        let first_payload = unsafe { (*first).data };
+        // SAFETY: `first` is live.
+        unsafe {
+            assert_eq!((*first).kind, KIND_FLOAT);
+            assert_eq!((*first).class, 1);
+            assert_eq!(
+                (*first).data as usize % MIN_ALIGN,
+                0,
+                "float payload is not aligned"
+            );
+            assert_eq!(*(first_payload as *const f64), 1.25);
+            assert!(matches!(
+                (*first).data_ref(),
+                crate::value::ObjDataRef::Float(value) if value == 1.25
+            ));
+            assert!((*first).fast_ptr.is_null());
+            assert_eq!((*first).fast_len, 0);
+            assert_eq!((*first).fast_aux, 0);
+            assert_eq!((*first).fast_flags, 0);
+        }
+        let stats = pool.stats();
+        assert_eq!(stats.live, 1);
+        assert_eq!(stats.header.live, 1);
+        assert_eq!(stats.payload_bytes, std::mem::size_of::<f64>());
+        assert_eq!(
+            stats.peak_live_bytes,
+            std::mem::size_of::<f64>(),
+            "peak must include the first float payload"
+        );
+        assert_eq!(stats.classes[0].live, 1);
+
+        // SAFETY: `first` is live and released exactly once.
+        unsafe { pool.release(first) };
+        let released = pool.stats();
+        assert_eq!(released.live, 0);
+        assert_eq!(released.header.live, 0);
+        assert_eq!(released.payload_bytes, 0);
+        assert_eq!(released.classes[0].live, 0);
+
+        let second = pool.allocate_float(-2.5);
+        assert_eq!(second, first_header, "header free list is not LIFO");
+        // SAFETY: `second` is live.
+        unsafe {
+            assert_eq!(
+                (*second).data,
+                first_payload,
+                "float payload free list is not LIFO"
+            );
+            assert_eq!(
+                *((*second).data as *const f64),
+                -2.5,
+                "recycled payload kept its old value"
+            );
+            assert_eq!((*second).kind, KIND_FLOAT);
+            assert_eq!((*second).class, 1);
+        }
+        let recycled = pool.stats();
+        assert_eq!(recycled.live, 1);
+        assert_eq!(recycled.payload_bytes, std::mem::size_of::<f64>());
+        assert_eq!(recycled.header.reused, 1);
+        assert_eq!(recycled.classes[0].reused, 1);
+        // SAFETY: `second` is live and released exactly once.
+        unsafe { pool.release(second) };
     }
 
     #[test]

@@ -19871,10 +19871,24 @@ impl<'a> Lowerer<'a> {
         let (index_local, index_ref) = self.aug_temp(fs, sub.slice.range());
         let value = self.expr(&s.value, fs);
 
+        // A pure local object and index may be re-read at the final store
+        // instead of being parked in hidden `$augN` locals, provided no
+        // assignment expression in the right-hand side can rebind them.
+        let reusable = |operand: &HExpr| match &operand.kind {
+            HExprKind::Local(id) => !fs.is_cell(*id) && !fs.cell_aliases.contains(id),
+            _ => false,
+        };
+        let reuse_operands =
+            reusable(&object) && reusable(&index) && !expr_contains_named_expr(&s.value);
+        let (read_object, read_index) = if reuse_operands {
+            (object.clone(), index.clone())
+        } else {
+            (object_ref.clone(), index_ref.clone())
+        };
         let read = HExpr {
             kind: HExprKind::Subscript {
-                object: Box::new(object_ref.clone()),
-                index: Box::new(index_ref.clone()),
+                object: Box::new(read_object),
+                index: Box::new(read_index),
             },
             ty: self.infer.fresh(),
             line,
@@ -19882,30 +19896,49 @@ impl<'a> Lowerer<'a> {
         };
         let (value_local, value_ref) = self.aug_temp(fs, s.value.range());
         let mk_stmt = |kind| HStmt { kind, line, col };
-        let then_body = vec![
-            mk_stmt(HStmtKind::Assign {
-                target: object_local,
-                value: object,
-            }),
-            mk_stmt(HStmtKind::Assign {
-                target: index_local,
-                value: index,
-            }),
-            mk_stmt(HStmtKind::Assign {
-                target: value_local,
-                value: read,
-            }),
-            mk_stmt(HStmtKind::AugAssign {
-                target: value_local,
-                op,
-                value,
-            }),
-            mk_stmt(HStmtKind::SetSubscript {
-                object: object_ref,
-                index: index_ref,
-                value: value_ref,
-            }),
-        ];
+        let then_body = if reuse_operands {
+            vec![
+                mk_stmt(HStmtKind::Assign {
+                    target: value_local,
+                    value: read,
+                }),
+                mk_stmt(HStmtKind::AugAssign {
+                    target: value_local,
+                    op,
+                    value,
+                }),
+                mk_stmt(HStmtKind::SetSubscript {
+                    object,
+                    index,
+                    value: value_ref,
+                }),
+            ]
+        } else {
+            vec![
+                mk_stmt(HStmtKind::Assign {
+                    target: object_local,
+                    value: object,
+                }),
+                mk_stmt(HStmtKind::Assign {
+                    target: index_local,
+                    value: index,
+                }),
+                mk_stmt(HStmtKind::Assign {
+                    target: value_local,
+                    value: read,
+                }),
+                mk_stmt(HStmtKind::AugAssign {
+                    target: value_local,
+                    op,
+                    value,
+                }),
+                mk_stmt(HStmtKind::SetSubscript {
+                    object: object_ref,
+                    index: index_ref,
+                    value: value_ref,
+                }),
+            ]
+        };
         let kind = HStmtKind::If {
             cond: HExpr {
                 kind: HExprKind::Const(Const::Bool(true)),
@@ -32794,6 +32827,33 @@ fn expr_has_yield(expr: &ast::Expr) -> bool {
         ast::Expr::GeneratorExp(c) => first_comp_iterable_has_yield(&c.generators),
         ast::Expr::Lambda(_) | ast::Expr::Constant(_) | ast::Expr::Name(_) => false,
     }
+}
+
+/// True when `expr` contains an assignment expression (`:=`) anywhere,
+/// including nested lambdas and comprehensions.
+fn expr_contains_named_expr(expr: &ast::Expr) -> bool {
+    use ast::Visitor as _;
+
+    struct Finder {
+        found: bool,
+    }
+    impl ast::Visitor for Finder {
+        fn visit_expr_named_expr(&mut self, _node: ast::ExprNamedExpr) {
+            self.found = true;
+        }
+        // The generated visitor leaves comprehension clauses unvisited; check
+        // the iterable, target and filters so a walrus in any of them counts.
+        fn visit_comprehension(&mut self, node: ast::Comprehension) {
+            self.visit_expr(node.target);
+            self.visit_expr(node.iter);
+            for cond in node.ifs {
+                self.visit_expr(cond);
+            }
+        }
+    }
+    let mut finder = Finder { found: false };
+    finder.visit_expr(expr.clone());
+    finder.found
 }
 
 /// Whether the outermost iterable of a comprehension contains a `yield`.

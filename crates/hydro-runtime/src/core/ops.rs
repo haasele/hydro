@@ -1318,6 +1318,25 @@ fn range_iter_search_contains(bounds: &value::RangeBounds, needle: i64) -> Optio
 /// implementation) for user-class operands. Returns `None` when neither side
 /// defines the dunder, so the native operator path can continue.
 pub(crate) fn instance_dunder_binop(a: i64, b: i64, op: &str, reflected: &str) -> Option<i64> {
+    let a_class = value::as_instance(a).map(|state| state.class);
+    let b_class = value::as_instance(b).map(|state| state.class);
+    let mut checked_reverse = false;
+    // CPython: a strict subclass on the right is asked first when it provides
+    // a different reflected method than the left operand's class.
+    if let (Some(left), Some(right)) = (a_class, b_class) {
+        if left != right
+            && value::is_subclass_of(right, left)
+            && value::class_lookup_owner(right, reflected)
+                != value::class_lookup_owner(left, reflected)
+        {
+            checked_reverse = true;
+            if let Some(result) = instance_method_call(b, reflected, &[b, a]) {
+                if exc::pending() || result != value::NOT_IMPLEMENTED {
+                    return Some(result);
+                }
+            }
+        }
+    }
     if let Some(result) = instance_method_call(a, op, &[a, b]) {
         if !exc::pending() && result == value::NOT_IMPLEMENTED {
             // Fall through to the reflected method / native path.
@@ -1325,8 +1344,10 @@ pub(crate) fn instance_dunder_binop(a: i64, b: i64, op: &str, reflected: &str) -
             return Some(result);
         }
     }
-    if let Some(result) = instance_method_call(b, reflected, &[b, a]) {
-        return Some(result);
+    if !checked_reverse {
+        if let Some(result) = instance_method_call(b, reflected, &[b, a]) {
+            return Some(result);
+        }
     }
     None
 }
@@ -1994,11 +2015,28 @@ fn floor_div(a: i64, b: i64) -> i64 {
             int_result(floored)
         }
         (Some(x), Some(y)) => {
-            let denom = to_f64(y);
-            if denom == 0.0 {
+            let vx = to_f64(x);
+            let wx = to_f64(y);
+            if wx == 0.0 {
                 return zero_div("division by zero");
             }
-            value::float_new((to_f64(x) / denom).floor())
+            // CPython's `float_floor_div`: split into integral quotient and
+            // `fmod` remainder so infinities and signed zeros match exactly.
+            let mod_ = vx % wx;
+            let mut div = (vx - mod_) / wx;
+            if mod_ != 0.0 && (wx < 0.0) != (mod_ < 0.0) {
+                div -= 1.0;
+            }
+            let floored = if div != 0.0 {
+                let mut f = div.floor();
+                if div - f > 0.5 {
+                    f += 1.0;
+                }
+                f
+            } else {
+                0.0_f64.copysign(vx / wx)
+            };
+            value::float_new(floored)
         }
         _ => arithmetic_type_error("//", a, b),
     }
@@ -2042,8 +2080,12 @@ fn modulo(a: i64, b: i64) -> i64 {
                 return zero_div("division by zero");
             }
             let mut rem = to_f64(x) % denom;
-            if rem != 0.0 && ((rem < 0.0) != (denom < 0.0)) {
-                rem += denom;
+            if rem != 0.0 {
+                if (rem < 0.0) != (denom < 0.0) {
+                    rem += denom;
+                }
+            } else {
+                rem = 0.0_f64.copysign(denom);
             }
             value::float_new(rem)
         }
@@ -2113,10 +2155,22 @@ fn int_pow(base: i64, exp: u64) -> i64 {
 }
 
 fn float_pow(base: f64, exp: f64) -> i64 {
-    if base == 0.0 && exp < 0.0 {
-        return zero_div("0.0 cannot be raised to a negative power");
+    if base == 0.0 && exp < 0.0 && exp.is_finite() {
+        return zero_div("zero to a negative power");
     }
-    value::float_new(base.powf(exp))
+    if base.is_finite() && base < 0.0 && exp.is_finite() && exp.fract() != 0.0 {
+        let modulus = (-base).powf(exp);
+        if modulus.is_infinite() {
+            return exc::raise_with_message(OVERFLOW_ERROR, "complex exponentiation");
+        }
+        let phase = std::f64::consts::PI * exp;
+        return builtins::build_complex(modulus * phase.cos(), modulus * phase.sin());
+    }
+    let result = base.powf(exp);
+    if base.is_finite() && exp.is_finite() && result.is_infinite() {
+        return exc::raise_with_message(OVERFLOW_ERROR, "(34, 'Numerical result out of range')");
+    }
+    value::float_new(result)
 }
 
 // -------------------------------------------------------------------------
@@ -2286,8 +2340,12 @@ fn big_modulo(a: i64, b: i64) -> i64 {
                 return float_overflow();
             };
             let mut remainder = numerator % denominator;
-            if remainder != 0.0 && ((remainder < 0.0) != (denominator < 0.0)) {
-                remainder += denominator;
+            if remainder != 0.0 {
+                if (remainder < 0.0) != (denominator < 0.0) {
+                    remainder += denominator;
+                }
+            } else {
+                remainder = 0.0_f64.copysign(denominator);
             }
             value::float_new(remainder)
         }
@@ -3292,6 +3350,83 @@ mod tests {
     }
 
     #[test]
+    fn float_modulo_signed_zero() {
+        exc::init();
+        let cases = [
+            (-0.0, 2.5, 0.0, false),
+            (0.0, -2.5, 0.0, true),
+            (-0.0, -2.5, 0.0, true),
+            (0.0, 2.5, 0.0, false),
+        ];
+        for (x, y, expected, negative) in cases {
+            let result = as_float(binop(OP_MOD, value::float_new(x), value::float_new(y)));
+            assert_eq!(result, expected);
+            assert_eq!(result.is_sign_negative(), negative);
+        }
+        assert_eq!(
+            as_float(binop(
+                OP_MOD,
+                value::float_new(-7.5),
+                value::float_new(-2.0)
+            )),
+            -1.5
+        );
+    }
+
+    #[test]
+    fn float_floor_div_matches_cpython_edge_cases() {
+        exc::init();
+        let zero_cases = [
+            (0.0, 2.5, false),
+            (0.0, -2.5, true),
+            (-0.0, 2.5, true),
+            (-0.0, -2.5, false),
+            (2.5, f64::INFINITY, false),
+            (-2.5, f64::NEG_INFINITY, false),
+        ];
+        for (x, y, negative) in zero_cases {
+            let result = as_float(binop(
+                OP_FLOOR_DIV,
+                value::float_new(x),
+                value::float_new(y),
+            ));
+            assert_eq!(result, 0.0, "{x} // {y}");
+            assert_eq!(result.is_sign_negative(), negative, "{x} // {y}");
+        }
+
+        let negative_one_cases = [
+            (1.0, f64::NEG_INFINITY),
+            (-1.0, f64::INFINITY),
+            (2.5, f64::NEG_INFINITY),
+            (-2.5, f64::INFINITY),
+        ];
+        for (x, y) in negative_one_cases {
+            let result = as_float(binop(
+                OP_FLOOR_DIV,
+                value::float_new(x),
+                value::float_new(y),
+            ));
+            assert_eq!(result, -1.0, "{x} // {y}");
+        }
+
+        let nan_cases = [
+            (f64::INFINITY, 2.5),
+            (f64::NEG_INFINITY, 2.5),
+            (f64::INFINITY, f64::INFINITY),
+            (f64::NAN, 2.5),
+        ];
+        for (x, y) in nan_cases {
+            let result = as_float(binop(
+                OP_FLOOR_DIV,
+                value::float_new(x),
+                value::float_new(y),
+            ));
+            assert!(result.is_nan(), "{x} // {y} = {result}");
+        }
+        assert!(!exc::pending(), "{}", pending_message());
+    }
+
+    #[test]
     fn bytes_percent_formatting() {
         exc::init();
         let template = value::bytes_from_slice(b"'%s' %s");
@@ -3729,6 +3864,64 @@ mod tests {
         assert_eq!(binop(OP_EQ, derived_value, base_value), TRUE);
         // `Base() < Derived()` asks `Derived.__gt__` first.
         assert_eq!(binop(OP_LT, base_value, derived_value), TRUE);
+    }
+
+    /// Binary operators apply the same strict-subclass priority: a right-hand
+    /// subclass overriding the reflected method runs before the base's method,
+    /// while an inherited reflected method leaves the ordinary order intact.
+    #[test]
+    fn subclass_reflected_binary_dunder_runs_before_the_base() {
+        extern "C" fn base_add(_argv: *const i64) -> i64 {
+            FALSE
+        }
+        extern "C" fn base_radd(_argv: *const i64) -> i64 {
+            TRUE
+        }
+        extern "C" fn derived_radd(_argv: *const i64) -> i64 {
+            TRUE
+        }
+        extern "C" fn not_implemented(_argv: *const i64) -> i64 {
+            value::NOT_IMPLEMENTED
+        }
+        exc::init();
+        let base = value::class_new(
+            "Base".to_string(),
+            NONE,
+            vec![
+                ("__add__".to_string(), method(base_add, "__add__")),
+                ("__radd__".to_string(), method(base_radd, "__radd__")),
+            ],
+        );
+        let overriding = value::class_new(
+            "Overriding".to_string(),
+            base,
+            vec![("__radd__".to_string(), method(derived_radd, "__radd__"))],
+        );
+        let inheriting = value::class_new("Inheriting".to_string(), base, Vec::new());
+        let base_value = value::instance_new(base);
+        let overriding_value = value::instance_new(overriding);
+        let inheriting_value = value::instance_new(inheriting);
+
+        // The derived override of `__radd__` is tried before `Base.__add__`.
+        assert_eq!(binop(OP_ADD, base_value, overriding_value), TRUE);
+        // Reversing the operands puts the subclass on the left: its inherited
+        // `__add__` decides without asking the base's reflected method.
+        assert_eq!(binop(OP_ADD, overriding_value, base_value), FALSE);
+        // An inherited reflected method (same owner) keeps the left-first order.
+        assert_eq!(binop(OP_ADD, base_value, inheriting_value), FALSE);
+
+        // A `NotImplemented` from the subclass's reflected method falls through
+        // to the base's `__add__`.
+        let declining = value::class_new(
+            "Declining".to_string(),
+            base,
+            vec![("__radd__".to_string(), method(not_implemented, "__radd__"))],
+        );
+        assert_eq!(
+            binop(OP_ADD, base_value, value::instance_new(declining)),
+            FALSE
+        );
+        assert!(!exc::pending(), "{}", pending_message());
     }
 
     /// The dynamic operators dispatch user dunders (`__mul__`, `__truediv__`,
@@ -5092,5 +5285,95 @@ mod tests {
         assert_eq!(binop(OP_NE, two, three), TRUE);
         assert_eq!(binop(OP_GE, two, two), TRUE);
         assert!(!exc::pending());
+    }
+
+    #[test]
+    fn float_pow_zero_to_negative_finite_is_zero_division() {
+        exc::init();
+        for (base, exp) in [(0.0, -1.0), (-0.0, -0.5), (0.0, -0.5)] {
+            let v = binop(OP_POW, value::float_new(base), value::float_new(exp));
+            assert_eq!(v, NONE);
+            assert_eq!(exc::pending_tag(), ZERO_DIVISION_ERROR as i64);
+            assert_eq!(pending_message(), "zero to a negative power");
+        }
+        // Infinite negative exponents yield inf, not ZeroDivisionError.
+        let v = binop(
+            OP_POW,
+            value::float_new(0.0),
+            value::float_new(f64::NEG_INFINITY),
+        );
+        assert_eq!(as_float(v), f64::INFINITY);
+    }
+
+    #[test]
+    fn float_pow_finite_overflow_raises() {
+        exc::init();
+        for (base, exp) in [
+            (1e308, 2.0),
+            (-1e308, 2.0),
+            (2.0, 1e308),
+            (1e-308, -(2.0f64.powf(60.0))),
+        ] {
+            let v = binop(OP_POW, value::float_new(base), value::float_new(exp));
+            assert_eq!(v, NONE);
+            assert_eq!(exc::pending_tag(), OVERFLOW_ERROR as i64);
+            assert_eq!(pending_message(), "(34, 'Numerical result out of range')");
+        }
+        // Infinite operands and underflow stay non-raising.
+        assert_eq!(
+            as_float(binop(
+                OP_POW,
+                value::float_new(f64::INFINITY),
+                value::float_new(2.0)
+            )),
+            f64::INFINITY
+        );
+        assert_eq!(
+            as_float(binop(
+                OP_POW,
+                value::float_new(1e308),
+                value::float_new(f64::NEG_INFINITY)
+            )),
+            0.0
+        );
+        assert_eq!(
+            as_float(binop(
+                OP_POW,
+                value::float_new(1e-308),
+                value::float_new(2.0)
+            )),
+            0.0
+        );
+    }
+
+    #[test]
+    fn float_pow_negative_fractional_returns_complex() {
+        exc::init();
+        let v = binop(OP_POW, value::float_new(-1.0), value::float_new(0.5));
+        let data = value::as_complex(v).expect("complex result");
+        assert_eq!(data.real, 6.123233995736766e-17);
+        assert_eq!(data.imag, 1.0);
+        let v = binop(OP_POW, value::float_new(-2.0), value::float_new(1.5));
+        let data = value::as_complex(v).expect("complex result");
+        assert_eq!(data.real, -5.19573633741296e-16);
+        assert_eq!(data.imag, -2.8284271247461903);
+        // Overflow in the modulus raises like CPython's complex power.
+        exc::clear();
+        let v = binop(OP_POW, value::float_new(-1e308), value::float_new(1.5));
+        assert_eq!(v, NONE);
+        assert_eq!(exc::pending_tag(), OVERFLOW_ERROR as i64);
+        assert_eq!(pending_message(), "complex exponentiation");
+        exc::clear();
+        // Infinite negative bases do not route through the complex branch:
+        // CPython returns a plain float inf for (-inf) ** 0.5 and ** 1.5.
+        for exp in [0.5, 1.5] {
+            let v = binop(
+                OP_POW,
+                value::float_new(f64::NEG_INFINITY),
+                value::float_new(exp),
+            );
+            assert!(!exc::pending());
+            assert_eq!(as_float(v), f64::INFINITY);
+        }
     }
 }

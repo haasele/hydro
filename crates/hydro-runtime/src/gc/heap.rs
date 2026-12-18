@@ -169,8 +169,9 @@ use self::alloc::ObjectPool;
 ///
 /// Deliberately conservative: every collection pays a fixed cost (two
 /// stop-the-world root snapshots plus the registry walk), which dominates
-/// for mostly small heaps. Unlike the earlier fixed default, this value now
-/// seeds the adaptive controller: it is the floor and the starting point.
+/// for mostly small heaps. `HYDRO_GC_THRESHOLD` overrides it; high-allocation
+/// deployments may raise it to amortize that overhead. This value also seeds
+/// the adaptive controller: it is the floor and the starting point.
 /// `HYDRO_GC_THRESHOLD` pins the threshold exactly and disables adaptation.
 const DEFAULT_THRESHOLD: usize = 10_000;
 
@@ -466,7 +467,7 @@ impl FromIterator<usize> for AddressSet {
 }
 
 impl AddressSet {
-    #[inline]
+    #[inline(always)]
     fn split(addr: usize) -> (usize, usize, u64) {
         let granule = addr >> 3;
         (
@@ -476,18 +477,28 @@ impl AddressSet {
         )
     }
 
-    #[inline]
+    #[inline(always)]
     fn page_mut(&mut self, key: usize) -> &mut AddressPage {
-        if self.last.0 != key {
-            let page: &mut AddressPage = self
-                .pages
-                .entry(key)
-                .or_insert_with(|| Box::new([0; ADDRESS_PAGE_BITS / 64]));
-            self.last = (key, page as *mut AddressPage);
+        if self.last.0 == key {
+            // SAFETY: `last` points into a `Box` owned by `pages` (set by an
+            // earlier call); pages are only dropped by methods that reset
+            // `last`.
+            unsafe { &mut *self.last.1 }
+        } else {
+            self.page_mut_slow(key)
         }
-        // SAFETY: `last` points into a `Box` owned by `pages` (set just above
-        // or by an earlier call); pages are only dropped by methods that
-        // reset `last`.
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn page_mut_slow(&mut self, key: usize) -> &mut AddressPage {
+        let page: &mut AddressPage = self
+            .pages
+            .entry(key)
+            .or_insert_with(|| Box::new([0; ADDRESS_PAGE_BITS / 64]));
+        self.last = (key, page as *mut AddressPage);
+        // SAFETY: `last` was just set to a pointer into a `Box` owned by
+        // `pages`; pages are only dropped by methods that reset `last`.
         unsafe { &mut *self.last.1 }
     }
 
@@ -500,14 +511,54 @@ impl AddressSet {
         self.len += fresh as usize;
         fresh
     }
+    /// Inserts into the page cached in `last` without probing `pages`.
+    ///
+    /// # Safety
+    ///
+    /// The caller guarantees that `addr`'s page key equals `self.last.0` and
+    /// that `self.last.1` points at that page's live `AddressPage`.
+    #[inline(always)]
+    unsafe fn insert_cached(&mut self, addr: usize) -> bool {
+        let (key, word, bit) = Self::split(addr);
+        debug_assert_eq!(self.last.0, key, "cached address page key mismatch");
+        debug_assert!(
+            !self.last.1.is_null(),
+            "cached address page pointer is null"
+        );
+        debug_assert!(
+            word < ADDRESS_PAGE_BITS / 64,
+            "address page word index out of range"
+        );
+        // SAFETY: the caller guarantees `last.1` points at the live page for
+        // `addr`'s key, and `split` keeps `word` in the page's word range.
+        let page: &mut AddressPage = unsafe { &mut *self.last.1 };
+        let slot = page.as_mut_ptr().add(word);
+        // SAFETY: `slot` points into the cached page for this key.
+        let old = unsafe { *slot };
+        let fresh = old & bit == 0;
+        // SAFETY: `slot` is valid and writable through the `&mut self` borrow.
+        unsafe { *slot = old | bit };
+        self.len += fresh as usize;
+        fresh
+    }
 
     #[inline]
     fn remove(&mut self, addr: &usize) -> bool {
         let (key, word, bit) = Self::split(*addr);
-        if self.last.0 != key && !self.pages.contains_key(&key) {
-            return false;
-        }
-        let page = self.page_mut(key);
+        let page: &mut AddressPage = if self.last.0 == key {
+            // SAFETY: `last` points into a `Box` owned by `pages` (set by an
+            // earlier call); pages are only dropped by methods that reset
+            // `last`.
+            unsafe { &mut *self.last.1 }
+        } else {
+            let Some(page) = self.pages.get_mut(&key) else {
+                return false;
+            };
+            self.last = (key, &mut **page as *mut AddressPage);
+            // SAFETY: `last` was just set to a pointer into a `Box` owned by
+            // `pages`; pages are only dropped by methods that reset `last`.
+            unsafe { &mut *self.last.1 }
+        };
         let present = page[word] & bit != 0;
         page[word] &= !bit;
         self.len -= present as usize;
@@ -607,11 +658,28 @@ struct HeapState {
     /// Fiber-stack bytes that were still live at the end of the last
     /// collection (hysteresis base for the stack-pressure trigger).
     last_collection_stack_bytes: u64,
+    /// Cached object-count limit for [`HeapState::collection_due_after_one`]:
+    /// `last_collection_objects.saturating_add(threshold)`.
+    object_limit: usize,
+    /// Cached stack-pressure limit for [`HeapState::collection_due_after_one`]:
+    /// `last_collection_stack_bytes.saturating_add(last_collection_stack_bytes.max(FIBER_STACK_TRIGGER_BYTES))`.
+    stack_limit: u64,
     /// Collect before every allocation (`HYDRO_GC_STRESS=1`).
     stress: bool,
 }
 
 impl HeapState {
+    #[inline]
+    fn refresh_object_limit(&mut self) {
+        self.object_limit = self.last_collection_objects.saturating_add(self.threshold);
+    }
+
+    #[inline]
+    fn refresh_stack_limit(&mut self) {
+        let base = self.last_collection_stack_bytes;
+        self.stack_limit = base.saturating_add(base.max(FIBER_STACK_TRIGGER_BYTES));
+    }
+
     fn new() -> HeapState {
         let config = read_config();
         HeapState {
@@ -627,6 +695,8 @@ impl HeapState {
             last_collection_at: None,
             last_collection_objects: 0,
             last_collection_stack_bytes: 0,
+            object_limit: config.threshold,
+            stack_limit: FIBER_STACK_TRIGGER_BYTES,
             stress: config.stress,
         }
     }
@@ -645,6 +715,7 @@ impl HeapState {
         self.adaptive_samples = 0;
         self.last_collection_at = None;
         self.stress = config.stress;
+        self.refresh_object_limit();
     }
 
     /// Feeds one completed collection to the adaptive threshold controller.
@@ -674,6 +745,7 @@ impl HeapState {
             total_us,
             interval_us,
         );
+        self.refresh_object_limit();
     }
 
     /// Whether a collection is due. Growth since the last collection keeps
@@ -691,12 +763,24 @@ impl HeapState {
     /// geometrically (doubling) instead of firing after every fixed 64 MiB
     /// batch of live stacks, while abandoned generator stacks are still
     /// bounded relative to the live set.
+    #[inline]
     fn collection_due(&self) -> bool {
         let stack_base = self.last_collection_stack_bytes;
         let stack_growth = stack_base.max(FIBER_STACK_TRIGGER_BYTES);
         self.stress
             || self.objects.len() > self.last_collection_objects.saturating_add(self.threshold)
             || crate::core::fiber::live_stack_bytes() > stack_base.saturating_add(stack_growth)
+    }
+
+    /// Whether [`HeapState::collection_due`] would be true after registering
+    /// one more object. Matches the policy check exactly with the registry
+    /// length incremented, letting the hot allocation path rule out a
+    /// collection before mutating the heap.
+    #[inline(always)]
+    fn collection_due_after_one(&self) -> bool {
+        self.stress
+            || self.objects.len() >= self.object_limit
+            || crate::core::fiber::live_stack_bytes() > self.stack_limit
     }
 
     /// Releases every registered object and clears the registry.
@@ -718,6 +802,7 @@ impl HeapState {
         self.addresses.clear();
         self.last_collection_objects = 0;
         self.last_collection_stack_bytes = crate::core::fiber::live_stack_bytes();
+        self.refresh_stack_limit();
         self.objects.shrink_to_fit();
         self.addresses.shrink_to_fit();
         self.refresh_config();
@@ -729,6 +814,17 @@ thread_local! {
     /// Python-visible identity of this OS thread. `0` means "not assigned
     /// yet"; the first thread that asks becomes the main thread (id 1).
     static THREAD_ID: Cell<i64> = const { Cell::new(0) };
+}
+
+/// Returns the calling thread's local heap cell address.
+///
+/// SAFETY: `HEAP` is a `thread_local!` static whose address stays stable for
+/// the whole lifetime of the calling thread; the pointer is only used on that
+/// thread inside a lexical scope shorter than the thread, and `RefCell` still
+/// enforces borrow rules.
+#[inline(always)]
+fn heap_cell_ptr() -> *const std::cell::RefCell<HeapState> {
+    HEAP.with(|cell| cell as *const std::cell::RefCell<HeapState>)
 }
 
 /// Set once the process switches to the shared heap. From then on every
@@ -2053,9 +2149,15 @@ pub(crate) fn run_pending_finalizers() -> bool {
 fn rebase_stack_trigger() {
     let live = crate::core::fiber::live_stack_bytes();
     if shared() {
-        lock_global().last_collection_stack_bytes = live;
+        let mut heap = lock_global();
+        heap.last_collection_stack_bytes = live;
+        heap.refresh_stack_limit();
     } else {
-        HEAP.with(|cell| cell.borrow_mut().last_collection_stack_bytes = live);
+        HEAP.with(|cell| {
+            let mut heap = cell.borrow_mut();
+            heap.last_collection_stack_bytes = live;
+            heap.refresh_stack_limit();
+        });
     }
 }
 
@@ -2873,13 +2975,14 @@ static GC_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 struct ScopedRoots {
     active: bool,
     roots: Vec<i64>,
-    /// Ring of the most recently created native objects ([`note_recent`]).
-    recent: [i64; RECENT_ROOTS],
-    recent_next: usize,
 }
 
 /// Size of the per-thread ring of recently created native objects.
 const RECENT_ROOTS: usize = 256;
+const _: () = assert!(
+    RECENT_ROOTS.is_power_of_two(),
+    "recent-root ring wraps with a mask"
+);
 
 thread_local! {
     /// Registration of the calling thread; `None` outside the runtime (and in
@@ -2894,9 +2997,20 @@ thread_local! {
         RefCell::new(ScopedRoots {
             active: false,
             roots: Vec::new(),
-            recent: [!1; RECENT_ROOTS],
-            recent_next: 0,
         })
+    };
+    /// Ring of the most recently created native objects ([`note_recent`]).
+    /// Stored complemented (`!value`) because thread-local storage of a
+    /// spawned thread sits inside the stack range the conservative scan
+    /// walks, and a plain pointer here would pin every recent object for
+    /// *every* collection, explicit ones included. Kept separate from
+    /// `SCOPED_ROOTS` so the allocation hot path updates `Cell`s without a
+    /// `RefCell` borrow flag.
+    static RECENT_ROOTS_RING: ([Cell<i64>; RECENT_ROOTS], Cell<usize>) = const {
+        (
+            [const { Cell::new(!1) }; RECENT_ROOTS],
+            const { Cell::new(0) },
+        )
     };
     /// Additional root ranges of the outermost fiber resume on this thread:
     /// the live native caller frames and the resumed fiber's `caller_ctx`. A
@@ -3012,7 +3126,7 @@ fn publish_scoped_roots(gc: &ThreadGc) {
         published.clear();
         if state.active {
             published.extend_from_slice(&state.roots);
-            published.extend(state.recent.iter().map(|&word| !word));
+            extend_recent_roots(&mut published);
         }
     });
 }
@@ -3269,20 +3383,41 @@ pub(crate) fn root_values(values: &[i64]) -> usize {
 /// into a Rust `Vec` (invisible to the conservative scan) before the class
 /// exists; a collection between two allocations would free the earlier ones.
 /// The last [`RECENT_ROOTS`] objects stay rooted, which covers every such
-/// builder without a marker per site. A no-op outside the runtime.
-#[inline(never)]
+/// builder without a marker per site. The ring lives outside the runtime's
+/// active registration: inactive entries are ignored by snapshots and
+/// registration/reset clear the ring.
+#[inline]
 pub(crate) fn note_recent(value: i64) {
-    SCOPED_ROOTS.with(|state| {
-        let mut state = state.borrow_mut();
-        if state.active {
-            let slot = state.recent_next;
-            // Stored complemented: thread-local storage of a spawned thread
-            // sits inside the stack range the conservative scan walks, and a
-            // plain pointer here would pin every recent object for *every*
-            // collection, explicit ones included.
-            state.recent[slot] = !value;
-            state.recent_next = (slot + 1) % RECENT_ROOTS;
+    RECENT_ROOTS_RING.with(|ring| {
+        let (slots, next) = ring;
+        let slot = next.get() & (RECENT_ROOTS - 1);
+        // Stored complemented: thread-local storage of a spawned thread sits
+        // inside the stack range the conservative scan walks, and a plain
+        // pointer here would pin every recent object for *every* collection,
+        // explicit ones included.
+        // SAFETY: `RECENT_ROOTS` is a power of two, so the mask keeps `slot`
+        // strictly below `slots.len()`.
+        unsafe { slots.get_unchecked(slot) }.set(!value);
+        next.set((slot + 1) & (RECENT_ROOTS - 1));
+    });
+}
+
+/// Clears the recent-allocation ring and restarts it at slot 0.
+fn reset_recent_roots() {
+    RECENT_ROOTS_RING.with(|ring| {
+        let (slots, next) = ring;
+        for slot in slots.iter() {
+            slot.set(!1);
         }
+        next.set(0);
+    });
+}
+
+/// Appends the recent-allocation ring to `out`, newest slot order preserved.
+fn extend_recent_roots(out: &mut Vec<i64>) {
+    RECENT_ROOTS_RING.with(|ring| {
+        let (slots, _) = ring;
+        out.extend(slots.iter().map(|slot| !slot.get()));
     });
 }
 
@@ -3518,6 +3653,7 @@ fn lock_global() -> MutexGuard<'static, HeapState> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[inline]
 fn shared() -> bool {
     SHARED.load(Ordering::Acquire)
 }
@@ -3747,55 +3883,192 @@ pub(crate) fn allocate_typed<T>(kind: u32, value: T) -> i64 {
     allocate_via(move |pool| pool.allocate_typed(kind, value))
 }
 
+/// Allocates a plain `KIND_FLOAT` object.
+///
+/// Specialised equivalent of [`allocate_typed`] for the exact float payload:
+/// it performs the same collection policy, registration and recent-root
+/// bookkeeping steps in the same order, but reaches
+/// [`ObjectPool::allocate_float`] directly instead of routing through the
+/// closure-based generic helpers. Local mode registers without a `MARKING`
+/// load or worklist hand-off (the local collector marks synchronously);
+/// shared mode keeps the safepoint, lock, `MARKING` gating and optional
+/// worklist push.
+#[inline]
+pub(crate) fn allocate_float(value: f64) -> i64 {
+    if shared() {
+        allocate_float_shared(value)
+    } else {
+        allocate_float_local(value)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn allocate_float_shared(value: f64) -> i64 {
+    safepoint();
+    let mut heap = lock_global();
+    if heap.collection_due() {
+        // The collector takes the heap lock itself (registry snapshots,
+        // sweep partition), so it can never run under this guard.
+        drop(heap);
+        // Another collector may be running; it then skips (returns 0),
+        // which is fine: that collector will reclaim the garbage.
+        IN_ALLOC_COLLECT.with(|flag| flag.set(true));
+        let _ = collect_shared(None);
+        IN_ALLOC_COLLECT.with(|flag| flag.set(false));
+        // A collection may have started between the policy check and the
+        // allocation; park before touching the heap again.
+        safepoint();
+        heap = lock_global();
+    }
+    let (tagged, pending) = register_float_locked(&mut heap, value);
+    drop(heap);
+    if let Some(addr) = pending {
+        push_work(addr);
+    }
+    // Native code routinely keeps freshly built values in a Rust `Vec`
+    // (tuple parts, list items) the collector cannot scan while it makes
+    // the next allocation, which may start a collection. Remembering the
+    // newest objects as roots makes that pattern safe by construction.
+    note_recent(tagged);
+    tagged
+}
+
+#[cold]
+#[inline(never)]
+fn collect_local_after_alloc(heap: &mut HeapState, extra_root: i64) -> usize {
+    IN_ALLOC_COLLECT.with(|flag| flag.set(true));
+    let freed = collect_state(heap, Some(extra_root));
+    IN_ALLOC_COLLECT.with(|flag| flag.set(false));
+    freed
+}
+
+#[cold]
+#[inline(never)]
+fn allocate_float_local_cold(cell: &RefCell<HeapState>, value: f64) -> i64 {
+    let mut heap = cell.borrow_mut();
+    let tagged = register_float_local(&mut heap, value);
+    // Earlier allocations stay rooted for the collection below.
+    if heap.collection_due() {
+        let _ = collect_local_after_alloc(&mut heap, tagged);
+    }
+    note_recent(tagged);
+    tagged
+}
+
+#[inline(always)]
+fn allocate_float_local(value: f64) -> i64 {
+    // SAFETY: heap_cell_ptr points at this thread's HEAP RefCell for this thread's lifetime.
+    let cell = unsafe { &*heap_cell_ptr() };
+    let mut heap = cell.borrow_mut();
+    // Rule out every fallback before mutating the heap. A cold fallback
+    // performs the full register/collect/note sequence in its original order.
+    let ready = match heap.pool.peek_float_ready() {
+        Some(ready) => ready,
+        None => {
+            drop(heap);
+            return allocate_float_local_cold(cell, value);
+        }
+    };
+    let header_raw = ready.header_addr();
+    let page_key = AddressSet::split(header_raw).0;
+    if heap.objects.len() == heap.objects.capacity()
+        || header_raw == 0
+        || heap.addresses.last.0 != page_key
+        || heap.collection_due_after_one()
+    {
+        drop(heap);
+        return allocate_float_local_cold(cell, value);
+    }
+
+    // SAFETY: `ready` came from `peek_float_ready()` on this pool with no
+    // intervening allocation, so both cells are still ready to hand out.
+    let header = unsafe { heap.pool.allocate_float_ready_with(ready, value) };
+    let addr = header as usize;
+    debug_assert_eq!(
+        addr & TAG_MASK as usize,
+        0,
+        "heap object not 8-byte aligned"
+    );
+    debug_assert_eq!(
+        addr, header_raw,
+        "ready float allocation did not use the peeked header"
+    );
+
+    let len = heap.objects.len();
+    // SAFETY: the capacity precheck proved `len < capacity`, so there is an
+    // uninitialised slot at `len`, and updating the length keeps the vector
+    // consistent with the element just written.
+    unsafe {
+        std::ptr::write(heap.objects.as_mut_ptr().add(len), header);
+        heap.objects.set_len(len + 1);
+    }
+
+    // SAFETY: the page-key precheck proved `addresses.last` caches the page
+    // for `addr`'s key (the allocation returned the peeked header address).
+    unsafe {
+        heap.addresses.insert_cached(addr);
+    }
+
+    let tagged = (addr as i64) | TAG_HEAP;
+    note_recent(tagged);
+    tagged
+}
+
 /// Shared body of [`allocate`] and [`allocate_typed`]; `make` creates the
 /// object in the pool once the heap is locked (or borrowed).
 #[inline(always)]
 fn allocate_via<F: FnOnce(&mut alloc::ObjectPool) -> *mut HydroObj>(make: F) -> i64 {
     if shared() {
-        safepoint();
-        let mut heap = lock_global();
-        if heap.collection_due() {
-            // The collector takes the heap lock itself (registry snapshots,
-            // sweep partition), so it can never run under this guard.
-            drop(heap);
-            // Another collector may be running; it then skips (returns 0),
-            // which is fine: that collector will reclaim the garbage.
-            IN_ALLOC_COLLECT.with(|flag| flag.set(true));
-            let _ = collect_shared(None);
-            IN_ALLOC_COLLECT.with(|flag| flag.set(false));
-            // A collection may have started between the policy check and the
-            // allocation; park before touching the heap again.
-            safepoint();
-            heap = lock_global();
-        }
-        let (tagged, pending) = register_box_locked_via(&mut heap, make);
-        drop(heap);
-        if let Some(addr) = pending {
-            push_work(addr);
-        }
-        // Native code routinely keeps freshly built values in a Rust `Vec`
-        // (tuple parts, list items) the collector cannot scan while it makes
-        // the next allocation, which may start a collection. Remembering the
-        // newest objects as roots makes that pattern safe by construction.
-        note_recent(tagged);
-        tagged
+        allocate_via_shared(make)
     } else {
-        HEAP.with(|cell| {
-            let mut heap = cell.borrow_mut();
-            let (tagged, pending) = register_box_locked_via(&mut heap, make);
-            if let Some(addr) = pending {
-                push_work(addr);
-            }
-            // Earlier allocations stay rooted for the collection below.
-            if heap.collection_due() {
-                IN_ALLOC_COLLECT.with(|flag| flag.set(true));
-                collect_state(&mut heap, Some(tagged));
-                IN_ALLOC_COLLECT.with(|flag| flag.set(false));
-            }
-            note_recent(tagged);
-            tagged
-        })
+        allocate_via_local(make)
     }
+}
+
+#[cold]
+#[inline(never)]
+fn allocate_via_shared<F: FnOnce(&mut alloc::ObjectPool) -> *mut HydroObj>(make: F) -> i64 {
+    safepoint();
+    let mut heap = lock_global();
+    if heap.collection_due() {
+        // The collector takes the heap lock itself (registry snapshots,
+        // sweep partition), so it can never run under this guard.
+        drop(heap);
+        // Another collector may be running; it then skips (returns 0),
+        // which is fine: that collector will reclaim the garbage.
+        IN_ALLOC_COLLECT.with(|flag| flag.set(true));
+        let _ = collect_shared(None);
+        IN_ALLOC_COLLECT.with(|flag| flag.set(false));
+        // A collection may have started between the policy check and the
+        // allocation; park before touching the heap again.
+        safepoint();
+        heap = lock_global();
+    }
+    let (tagged, pending) = register_box_locked_via(&mut heap, make);
+    drop(heap);
+    if let Some(addr) = pending {
+        push_work(addr);
+    }
+    // Native code routinely keeps freshly built values in a Rust `Vec`
+    // (tuple parts, list items) the collector cannot scan while it makes
+    // the next allocation, which may start a collection. Remembering the
+    // newest objects as roots makes that pattern safe by construction.
+    note_recent(tagged);
+    tagged
+}
+
+#[inline(always)]
+fn allocate_via_local<F: FnOnce(&mut alloc::ObjectPool) -> *mut HydroObj>(make: F) -> i64 {
+    let cell = unsafe { &*heap_cell_ptr() };
+    let mut heap = cell.borrow_mut();
+    let tagged = register_box_local_via(&mut heap, make);
+    // Earlier allocations stay rooted for the collection below.
+    if heap.collection_due() {
+        let _ = collect_local_after_alloc(&mut heap, tagged);
+    }
+    note_recent(tagged);
+    tagged
 }
 
 /// Creates the object in `heap`'s slab pool and inserts it into the registry.
@@ -3834,10 +4107,84 @@ fn register_box(heap: &mut HeapState, kind: u32, data: ObjData) -> i64 {
 ///   object is either grey with a queue notification owed by this caller, or
 ///   white after a reset that made every registered object white again.
 ///
+/// This is the shared-mode registration contract; local mode uses
+/// [`register_box_local_via`] and [`register_float_local`], where the local
+/// collector sweeps and marks synchronously and `MARKING` is never set.
+///
 /// A caller that drops the guard without queueing `Some` address leaves the
 /// object grey but unqueued; the final rescan re-queues exactly that case.
 fn register_box_locked(heap: &mut HeapState, kind: u32, data: ObjData) -> (i64, Option<usize>) {
     register_box_locked_via(heap, move |pool| pool.allocate(kind, data))
+}
+
+/// Registers one freshly allocated plain float in the local heap.
+///
+/// Local mode has no concurrent collector, so the local collector never sets
+/// `MARKING`; the shared-mode `MARKING` gating and worklist hand-off belong
+/// only to [`register_float_locked`]. This is the allocation hot path for
+/// local mode: allocate, append, insert the address and return the tagged
+/// value with no `MARKING` load and no `Option`.
+#[inline(always)]
+fn register_float_local(heap: &mut HeapState, value: f64) -> i64 {
+    let raw = heap.pool.allocate_float(value);
+    let addr = raw as usize;
+    debug_assert_eq!(
+        addr & TAG_MASK as usize,
+        0,
+        "heap object not 8-byte aligned"
+    );
+    heap.objects.push(raw);
+    heap.addresses.insert(addr);
+    (addr as i64) | TAG_HEAP
+}
+
+/// Registers one freshly allocated plain float in `heap`.
+///
+/// Mirrors [`register_box_locked_via`]'s steps exactly without the generic
+/// closure hand-off: allocate in the pool, append to the registry, insert the
+/// address, then let `MARKING` decide whether the caller owes a worklist push.
+#[inline(always)]
+fn register_float_locked(heap: &mut HeapState, value: f64) -> (i64, Option<usize>) {
+    let raw = heap.pool.allocate_float(value);
+    let addr = raw as usize;
+    debug_assert_eq!(
+        addr & TAG_MASK as usize,
+        0,
+        "heap object not 8-byte aligned"
+    );
+    heap.objects.push(raw);
+    heap.addresses.insert(addr);
+    // `MARKING` is read while the heap lock is held (see the contract above).
+    // A fresh header is white, so this transition normally happens; the CAS
+    // result is still the authority, because a barrier that coloured and
+    // queued this cell already owns its worklist entry.
+    let pending = if MARKING.load(Ordering::Acquire) && mark_grey_unqueued(addr) {
+        Some(addr)
+    } else {
+        None
+    };
+    ((addr as i64) | TAG_HEAP, pending)
+}
+
+/// [`register_box_locked_via`]'s local-mode fast path with the pool insertion
+/// supplied by the caller: same registration steps, no `MARKING` load, no
+/// `Option`, and no worklist hand-off because the local collector marks and
+/// sweeps synchronously.
+#[inline(always)]
+fn register_box_local_via<F: FnOnce(&mut alloc::ObjectPool) -> *mut HydroObj>(
+    heap: &mut HeapState,
+    make: F,
+) -> i64 {
+    let raw = make(&mut heap.pool);
+    let addr = raw as usize;
+    debug_assert_eq!(
+        addr & TAG_MASK as usize,
+        0,
+        "heap object not 8-byte aligned"
+    );
+    heap.objects.push(raw);
+    heap.addresses.insert(addr);
+    (addr as i64) | TAG_HEAP
 }
 
 /// [`register_box_locked`] with the pool insertion supplied by the caller.
@@ -3911,11 +4258,13 @@ pub(crate) fn set_collection_threshold(threshold: usize) {
     if shared() {
         let mut heap = lock_global();
         heap.threshold = threshold;
+        heap.refresh_object_limit();
         heap.adaptive = false;
     } else {
         HEAP.with(|cell| {
             let mut heap = cell.borrow_mut();
             heap.threshold = threshold;
+            heap.refresh_object_limit();
             heap.adaptive = false;
         });
     }
@@ -4066,9 +4415,8 @@ pub(crate) fn reset() {
         let mut state = state.borrow_mut();
         state.active = false;
         state.roots.clear();
-        state.recent = [!1; RECENT_ROOTS];
-        state.recent_next = 0;
     });
+    reset_recent_roots();
     // The previous run's shadow frames and their publication are stale: the
     // slots they describe may already be gone from this thread's stack.
     roots::clear_current();
@@ -4197,7 +4545,7 @@ fn snapshot_roots(registry: &HashMap<i64, Arc<ThreadGc>>) -> Option<Vec<RootSnap
                     // explicit `gc.collect()` must not be kept from freeing
                     // garbage by the recent-allocation ring.
                     if IN_ALLOC_COLLECT.with(std::cell::Cell::get) {
-                        roots.extend(state.recent.iter().map(|&word| !word));
+                        extend_recent_roots(&mut roots);
                     }
                     roots
                 } else {
@@ -4723,6 +5071,8 @@ fn collect_shared(extra_root: Option<i64>) -> i64 {
         // payloads are dropped so allocations during the drop do not keep
         // retrying a collection this collector already owns.
         heap.last_collection_stack_bytes = crate::core::fiber::live_stack_bytes();
+        heap.refresh_object_limit();
+        heap.refresh_stack_limit();
         // Colours are no longer a liveness signal from here on.
         WEAK_PARTITIONED.store(true, Ordering::SeqCst);
         whites
@@ -4765,6 +5115,7 @@ fn collect_shared(extra_root: Option<i64>) -> i64 {
         // dropped above, so record the true live baseline here rather than
         // while the doomed stacks still counted toward `live_stack_bytes`.
         heap.last_collection_stack_bytes = crate::core::fiber::live_stack_bytes();
+        heap.refresh_stack_limit();
         MARKING.store(false, Ordering::SeqCst);
         WEAK_FROZEN.store(false, Ordering::SeqCst);
         WEAK_PARTITIONED.store(false, Ordering::SeqCst);
@@ -4879,9 +5230,8 @@ fn register_current_thread(id: i64, roots: Vec<i64>) {
         let mut state = state.borrow_mut();
         state.active = true;
         state.roots.clear();
-        state.recent = [!1; RECENT_ROOTS];
-        state.recent_next = 0;
     });
+    reset_recent_roots();
     let mut registry = lock_thread_registry();
     registry.insert(id, gc);
     GC_CONDVAR.notify_all();
@@ -4939,9 +5289,8 @@ pub(crate) fn leave_thread() {
         let mut state = state.borrow_mut();
         state.active = false;
         state.roots.clear();
-        state.recent = [!1; RECENT_ROOTS];
-        state.recent_next = 0;
     });
+    reset_recent_roots();
     // The private heap dies with the thread: its queued finalizers can never
     // run now, and their records must not block finalization of a future
     // object that reuses the address.
@@ -4988,9 +5337,8 @@ pub(crate) fn after_fork_child() {
         let mut state = state.borrow_mut();
         state.active = false;
         state.roots.clear();
-        state.recent = [!1; RECENT_ROOTS];
-        state.recent_next = 0;
     });
+    reset_recent_roots();
     {
         let mut registry = lock_thread_registry();
         // Every other registration belonged to a thread that does not exist
@@ -5135,8 +5483,10 @@ fn collect_state(heap: &mut HeapState, extra_root: Option<i64>) -> usize {
                         mark_word(root as usize, addresses);
                     }
                     if IN_ALLOC_COLLECT.with(std::cell::Cell::get) {
-                        for &word in state.recent.iter() {
-                            mark_word(!word as usize, addresses);
+                        let mut recent = Vec::with_capacity(RECENT_ROOTS);
+                        extend_recent_roots(&mut recent);
+                        for &word in recent.iter() {
+                            mark_word(word as usize, addresses);
                         }
                     }
                 }
@@ -5208,6 +5558,8 @@ fn collect_state(heap: &mut HeapState, extra_root: Option<i64>) -> usize {
     let sweep_time = sweep_start.elapsed();
     heap.last_collection_objects = heap.objects.len();
     heap.last_collection_stack_bytes = crate::core::fiber::live_stack_bytes();
+    heap.refresh_object_limit();
+    heap.refresh_stack_limit();
     // Local mode has no separate stop-the-world window: the whole collection
     // runs with the only thread stopped, so `pause` is the total time.
     let finished = Instant::now();
@@ -5261,7 +5613,14 @@ fn sweep(heap: &mut HeapState) -> usize {
         if color == WHITE {
             addresses.remove(&(obj as usize));
             // SAFETY: as above; the cell goes back to the free list.
-            unsafe { pool.release(obj) };
+            // Plain floats have a Copy payload with no destructor, so they
+            // bypass the generic payload-drop/layout path.
+            let is_float = unsafe { (*obj).kind == crate::value::KIND_FLOAT };
+            if is_float {
+                pool.release_float(obj);
+            } else {
+                unsafe { pool.release(obj) };
+            }
             freed += 1;
             false
         } else {

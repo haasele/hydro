@@ -1767,9 +1767,41 @@ pub extern "C" fn hydro_list_get(obj: i64, index: i64) -> i64 {
 }
 
 /// `list[index] = value` for an operand statically typed `list`.
+///
+/// Successful stores return `None` like [`hydro_subscript_set`]. A failed
+/// store leaves an exception pending and returns the internal sentinel `2`
+/// (codegen's `YIELD_ERROR_TAG`), which `lower_subscript_set_fast` and
+/// `lower_subscript_set_view` test directly instead of polling the pending
+/// flag; the documented [`hydro_subscript_set`] contract still returns `None`.
+///
+/// The hot path is the inlinable exact-list local-mode store from
+/// [`container::local_list_set_status`]: it stores in place and returns `None`,
+/// or raises the out-of-range `IndexError` and returns `2` directly. Every
+/// other receiver or heap mode takes the cold fallback [`hydro_list_set_slow`],
+/// which runs the full mutation path and maps a pending exception to the
+/// `2` sentinel. Keeping the fallbacks out of this wrapper avoids a stack
+/// frame and a pending-exception TLS read on the common matrix-inner-loop
+/// store.
 #[no_mangle]
 pub extern "C" fn hydro_list_set(obj: i64, index: i64, new_value: i64) -> i64 {
-    container::list_set(obj, index, new_value)
+    if let Some(status) = container::local_list_set_status(obj, index, new_value) {
+        return status;
+    }
+    hydro_list_set_slow(obj, index, new_value)
+}
+
+/// Cold fallback for [`hydro_list_set`]: full list assignment (guarded heap,
+/// barriers, subclasses, shared mode and non-list receivers), returning the
+/// internal sentinel `2` when the assignment left a pending exception.
+#[cold]
+#[inline(never)]
+fn hydro_list_set_slow(obj: i64, index: i64, new_value: i64) -> i64 {
+    let result = container::list_set(obj, index, new_value);
+    if exc::pending() {
+        2
+    } else {
+        result
+    }
 }
 
 /// `str[index]` for an operand statically typed `str`: O(1) character lookup
@@ -3231,6 +3263,31 @@ mod tests {
 
         assert_eq!(hydro_iter_next(hydro_int(1), &mut out), 0);
         assert_eq!(hydro_exc_pending(), 1);
+        hydro_exc_clear();
+    }
+
+    #[test]
+    fn list_set_internal_error_sentinel() {
+        test_init();
+        let items = [hydro_int(1), hydro_int(2)];
+        let list = hydro_list_new(items.len(), items.as_ptr());
+        assert_eq!(
+            hydro_list_set(list, hydro_int(0), hydro_int(5)),
+            value::NONE
+        );
+        assert_eq!(hydro_exc_pending(), 0);
+        assert_eq!(hydro_subscript(list, hydro_int(0)), hydro_int(5));
+
+        assert_eq!(hydro_list_set(list, hydro_int(9), hydro_int(3)), 2);
+        assert_ne!(hydro_exc_pending(), 0);
+        assert_eq!(hydro_exc_tag(), exc::INDEX_ERROR as i64);
+        hydro_exc_clear();
+
+        assert_eq!(
+            hydro_subscript_set(list, hydro_int(9), hydro_int(3)),
+            hydro_none()
+        );
+        assert_ne!(hydro_exc_pending(), 0);
         hydro_exc_clear();
     }
 
