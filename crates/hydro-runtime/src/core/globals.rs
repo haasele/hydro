@@ -570,8 +570,10 @@ pub(crate) fn entries(module: &str) -> Vec<(String, i64)> {
     let globals = read_globals();
     let mut found: HashMap<&str, i64> = globals
         .iter()
-        .filter_map(|(key, value)| key.strip_prefix(prefix.as_str())
-                .and_then(|name| Some((name, value.get()?))))
+        .filter_map(|(key, value)| {
+            key.strip_prefix(prefix.as_str())
+                .and_then(|name| Some((name, value.get()?)))
+        })
         .collect();
     let mut entries = Vec::with_capacity(found.len());
     let order = read_order();
@@ -625,9 +627,7 @@ pub(crate) fn view(module: &str) -> i64 {
     let existing = {
         let mut globals = write_globals();
         match globals.entry(store_key) {
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                entry.get().get().unwrap_or(dict)
-            }
+            std::collections::hash_map::Entry::Occupied(entry) => entry.get().get().unwrap_or(dict),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(GlobalSlot::new(REGISTRY_MODULE, &view_key(module), dict));
                 dict
