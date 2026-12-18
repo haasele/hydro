@@ -23,7 +23,7 @@ class WithNew:
 class Meta(type):
     def __call__(cls, *a):
         log.append("meta")
-        return super().__call__(*a)
+        return type.__call__(cls, *a)
 
 class WithMeta(metaclass=Meta):
     def __init__(self, v):
