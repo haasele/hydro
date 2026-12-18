@@ -1158,3 +1158,324 @@ fn fromfd_accepts_keywords_and_rejects_non_sockets() {
     assert!(context_error_message().contains("negative file descriptor"));
     exc::clear();
 }
+
+// --- AF_UNIX stream sockets ------------------------------------------
+
+#[cfg(unix)]
+fn unix_temp_socket_path(tag: &str) -> (String, std::path::PathBuf) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "hydro-unix-{tag}-{}-{nanos}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    (path.to_string_lossy().into_owned(), path)
+}
+
+#[cfg(unix)]
+fn unix_stream_socket() -> i64 {
+    let sock = call(
+        "socket",
+        "socket",
+        &[encode_int(AF_UNIX), encode_int(SOCK_STREAM)],
+    );
+    assert!(
+        !exc::pending(),
+        "socket(AF_UNIX, SOCK_STREAM) failed: {}",
+        value::to_string(exc::pending_value())
+    );
+    sock
+}
+
+#[cfg(unix)]
+#[test]
+fn af_unix_stream_socket_binds_connects_and_exchanges_data() {
+    exc::init();
+    let (path_text, path) = unix_temp_socket_path("roundtrip");
+    let path_value = value::str_alloc(path_text.clone());
+    let path_roots = heap::root_values(&[path_value]);
+    let server = unix_stream_socket();
+    let server_roots = heap::root_values(&[server]);
+
+    assert_eq!(
+        attribute(server, "family").and_then(value::as_integer),
+        Some(AF_UNIX)
+    );
+    assert_eq!(
+        attribute(server, "type").and_then(value::as_integer),
+        Some(SOCK_STREAM)
+    );
+    assert_eq!(
+        attribute(server, "proto").and_then(value::as_integer),
+        Some(0)
+    );
+    let server_fd = value::as_integer(method(server, "fileno", &[])).expect("fileno");
+    assert!(server_fd >= 0, "AF_UNIX socket must own a descriptor");
+
+    let _ = method(server, "bind", &[path_value]);
+    assert!(
+        !exc::pending(),
+        "bind failed: {}",
+        value::to_string(exc::pending_value())
+    );
+    let local = method(server, "getsockname", &[]);
+    assert!(!exc::pending());
+    assert_eq!(value::as_str(local), Some(path_text.as_str()));
+    let _ = method(server, "listen", &[encode_int(16)]);
+    assert!(!exc::pending());
+
+    let client = unix_stream_socket();
+    let client_roots = heap::root_values(&[client]);
+    let connected = method(client, "connect", &[path_value]);
+    assert!(
+        !exc::pending(),
+        "connect failed: {}",
+        value::to_string(exc::pending_value())
+    );
+    assert_eq!(connected, NONE);
+    let peer = method(client, "getpeername", &[]);
+    assert!(!exc::pending());
+    assert_eq!(value::as_str(peer), Some(path_text.as_str()));
+    let client_local = method(client, "getsockname", &[]);
+    assert_eq!(value::as_str(client_local), Some(""));
+    let connect_error = method(
+        client,
+        "getsockopt",
+        &[encode_int(SOL_SOCKET), encode_int(4)],
+    );
+    assert_eq!(value::as_integer(connect_error), Some(0));
+
+    let accepted = method(server, "accept", &[]);
+    assert!(
+        !exc::pending(),
+        "accept failed: {}",
+        value::to_string(exc::pending_value())
+    );
+    let accepted_pair = value::as_tuple(accepted).expect("accept tuple");
+    let accepted_sock = accepted_pair[0];
+    let accepted_addr = accepted_pair[1];
+    let accepted_roots = heap::root_values(&[accepted, accepted_sock, accepted_addr]);
+    assert!(value::as_socket(accepted_sock).is_some());
+    assert_eq!(value::as_str(accepted_addr), Some(""));
+    let accepted_local = method(accepted_sock, "getsockname", &[]);
+    assert_eq!(value::as_str(accepted_local), Some(path_text.as_str()));
+    let accepted_peer = method(accepted_sock, "getpeername", &[]);
+    assert_eq!(value::as_str(accepted_peer), Some(""));
+
+    let payload = value::bytes_new(b"unix-ping".to_vec());
+    let payload_roots = heap::root_values(&[payload]);
+    let sent = method(client, "sendall", &[payload]);
+    assert!(!exc::pending());
+    assert_eq!(sent, NONE);
+    let received = method(accepted_sock, "recv", &[encode_int(9)]);
+    assert!(!exc::pending());
+    assert_eq!(value::as_bytes(received), Some(b"unix-ping".as_slice()));
+
+    let reply = value::bytes_new(b"pong".to_vec());
+    let reply_roots = heap::root_values(&[reply]);
+    let sent_reply = method(accepted_sock, "send", &[reply]);
+    assert!(!exc::pending());
+    assert_eq!(value::as_integer(sent_reply), Some(4));
+    let reply_received = method(client, "recv", &[encode_int(4)]);
+    assert!(!exc::pending());
+    assert_eq!(value::as_bytes(reply_received), Some(b"pong".as_slice()));
+
+    let _ = method(client, "shutdown", &[encode_int(SHUT_WR)]);
+    assert!(!exc::pending());
+    let eof = method(accepted_sock, "recv", &[encode_int(4)]);
+    assert!(!exc::pending());
+    assert_eq!(value::as_bytes(eof), Some(&b""[..]));
+
+    for sock in [client, accepted_sock, server] {
+        let _ = method(sock, "close", &[]);
+        assert!(!exc::pending());
+    }
+    let _ = std::fs::remove_file(&path);
+    heap::release_roots(reply_roots);
+    heap::release_roots(payload_roots);
+    heap::release_roots(accepted_roots);
+    heap::release_roots(client_roots);
+    heap::release_roots(server_roots);
+    heap::release_roots(path_roots);
+}
+
+#[cfg(unix)]
+#[test]
+fn af_unix_validation_and_nonblocking_accept_and_connect() {
+    exc::init();
+    let _ = call(
+        "socket",
+        "socket",
+        &[encode_int(AF_UNIX), encode_int(SOCK_DGRAM)],
+    );
+    assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+    assert!(value::to_string(exc::pending_value()).contains("[Errno 95]"));
+    exc::clear();
+
+    let _ = call(
+        "socket",
+        "socket",
+        &[encode_int(AF_UNIX), encode_int(SOCK_STREAM), encode_int(IPPROTO_TCP)],
+    );
+    assert_eq!(exc::pending_tag(), OS_ERROR as i64);
+    assert!(value::to_string(exc::pending_value()).contains("[Errno 93]"));
+    exc::clear();
+
+    let (path_text, path) = unix_temp_socket_path("nonblocking");
+    let path_value = value::str_alloc(path_text.clone());
+    let path_roots = heap::root_values(&[path_value]);
+    let server = unix_stream_socket();
+    let server_roots = heap::root_values(&[server]);
+    let _ = method(server, "bind", &[path_value]);
+    assert!(!exc::pending());
+    let _ = method(server, "listen", &[encode_int(8)]);
+    assert!(!exc::pending());
+    let _ = method(server, "setblocking", &[value::FALSE]);
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_float(method(server, "gettimeout", &[])),
+        Some(0.0)
+    );
+    assert!(!value::truthy(method(server, "getblocking", &[])));
+
+    // No pending client: non-blocking accept must report BlockingIOError
+    // semantics rather than blocking.
+    let _ = method(server, "accept", &[]);
+    assert!(
+        exc::pending(),
+        "non-blocking accept without a client must raise"
+    );
+    assert_eq!(exc::pending_tag(), crate::exc::BLOCKING_IO_ERROR as i64);
+    exc::clear();
+
+    let client = unix_stream_socket();
+    let client_roots = heap::root_values(&[client]);
+    let _ = method(client, "setblocking", &[value::FALSE]);
+    assert!(!exc::pending());
+    let _ = method(client, "connect", &[path_value]);
+    assert!(
+        !exc::pending(),
+        "non-blocking connect failed: {}",
+        value::to_string(exc::pending_value())
+    );
+    let so_error = method(
+        client,
+        "getsockopt",
+        &[encode_int(SOL_SOCKET), encode_int(4)],
+    );
+    assert_eq!(value::as_integer(so_error), Some(0));
+    let peer = method(client, "getpeername", &[]);
+    assert_eq!(value::as_str(peer), Some(path_text.as_str()));
+
+    let accepted = method(server, "accept", &[]);
+    assert!(
+        !exc::pending(),
+        "accept after non-blocking connect failed: {}",
+        value::to_string(exc::pending_value())
+    );
+    let pair = value::as_tuple(accepted).expect("accept tuple");
+    let accepted_sock = pair[0];
+    let accepted_roots = heap::root_values(&[accepted, accepted_sock]);
+    let accepted_fd =
+        value::as_integer(method(accepted_sock, "fileno", &[])).expect("accepted fileno");
+    assert!(accepted_fd >= 0);
+    assert_eq!(
+        value::as_integer(method(accepted_sock, "getsockopt", &[
+            encode_int(SOL_SOCKET),
+            encode_int(4)
+        ])),
+        Some(0)
+    );
+
+    for sock in [client, accepted_sock, server] {
+        let _ = method(sock, "close", &[]);
+        assert!(!exc::pending());
+    }
+    let _ = std::fs::remove_file(&path);
+    heap::release_roots(accepted_roots);
+    heap::release_roots(client_roots);
+    heap::release_roots(server_roots);
+    heap::release_roots(path_roots);
+}
+
+#[cfg(unix)]
+#[test]
+fn af_unix_supports_abstract_namespace_and_bytes_paths() {
+    exc::init();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let abstract_text = format!("\0hydro-unix-abstract-{}-{nanos}", std::process::id());
+    let abstract_bytes = abstract_text.clone().into_bytes();
+    let abstract_value = value::bytes_new(abstract_bytes.clone());
+    let abstract_roots = heap::root_values(&[abstract_value]);
+    let server = unix_stream_socket();
+    let server_roots = heap::root_values(&[server]);
+    let _ = method(server, "bind", &[abstract_value]);
+    assert!(
+        !exc::pending(),
+        "abstract bind failed: {}",
+        value::to_string(exc::pending_value())
+    );
+    let name = method(server, "getsockname", &[]);
+    assert_eq!(value::as_bytes(name), Some(abstract_bytes.as_slice()));
+    let _ = method(server, "listen", &[encode_int(4)]);
+    assert!(!exc::pending());
+
+    let client = unix_stream_socket();
+    let client_roots = heap::root_values(&[client]);
+    let _ = method(client, "connect", &[abstract_value]);
+    assert!(
+        !exc::pending(),
+        "abstract connect failed: {}",
+        value::to_string(exc::pending_value())
+    );
+    let peer = method(client, "getpeername", &[]);
+    assert_eq!(value::as_bytes(peer), Some(abstract_bytes.as_slice()));
+    let accepted = method(server, "accept", &[]);
+    assert!(!exc::pending());
+    let pair = value::as_tuple(accepted).expect("accept tuple");
+    let accepted_sock = pair[0];
+    let accepted_roots = heap::root_values(&[accepted, accepted_sock]);
+    let payload = value::bytes_new(b"abstract".to_vec());
+    let payload_roots = heap::root_values(&[payload]);
+    let _ = method(client, "sendall", &[payload]);
+    assert!(!exc::pending());
+    let received = method(accepted_sock, "recv", &[encode_int(8)]);
+    assert_eq!(value::as_bytes(received), Some(b"abstract".as_slice()));
+
+    for sock in [client, accepted_sock, server] {
+        let _ = method(sock, "close", &[]);
+        assert!(!exc::pending());
+    }
+
+    // A bytes filesystem path binds the same way as a str path.
+    let (bytes_path_text, bytes_path) = unix_temp_socket_path("bytes");
+    let bytes_value = value::bytes_new(bytes_path_text.clone().into_bytes());
+    let bytes_roots = heap::root_values(&[bytes_value]);
+    let bytes_server = unix_stream_socket();
+    let bytes_server_roots = heap::root_values(&[bytes_server]);
+    let _ = method(bytes_server, "bind", &[bytes_value]);
+    assert!(
+        !exc::pending(),
+        "bytes filesystem bind failed: {}",
+        value::to_string(exc::pending_value())
+    );
+    let bytes_local = method(bytes_server, "getsockname", &[]);
+    assert_eq!(value::as_str(bytes_local), Some(bytes_path_text.as_str()));
+    let _ = method(bytes_server, "close", &[]);
+    assert!(!exc::pending());
+    let _ = std::fs::remove_file(&bytes_path);
+
+    heap::release_roots(bytes_server_roots);
+    heap::release_roots(bytes_roots);
+    heap::release_roots(payload_roots);
+    heap::release_roots(accepted_roots);
+    heap::release_roots(client_roots);
+    heap::release_roots(server_roots);
+    heap::release_roots(abstract_roots);
+}

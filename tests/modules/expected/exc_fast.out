@@ -1,0 +1,165 @@
+== basic ==
+basic ValueError x ('x',) ValueError('x')
+raise-class ValueError () '' ValueError()
+raise-e True LookupError ('again',) again
+bare-raise True KeyError ('bare',) 'bare'
+finally-normal ['inner-finally', 'outer-finally', 'caught:inner']
+finally-value finally-value
+finally-suppress finally-suppressed
+finally-replace ('TypeError', 'replacement', 'ValueError', 'original')
+except-tuple [('tuple-base', 'KeyError', "'k'"), ('tuple-direct', 'ValueError', 'v')]
+except-unused caught
+except-used ValueError ('used', 42) ('used', 42) ValueError('used', 42)
+no-exception try-value
+helper-one ValueError one-deep 2
+helper-three ValueError three-deep 4
+== traceback ==
+tb-identical True
+tb-chain [('program.py', 253, '<module>'), ('program.py', 225, 'depth_one'), ('program.py', 221, 'depth_two'), ('program.py', 217, 'depth_three')]
+tb-file ('program.py', True, True)
+tb-lineno 253 True
+tb-code-names ['<module>', 'depth_one', 'depth_two', 'depth_three']
+format_exc begin
+Traceback (most recent call last):
+  File "program.py", line 253, in <module>
+    depth_one()
+    ~~~~~~~~~^^
+  File "program.py", line 225, in depth_one
+    depth_two()
+    ~~~~~~~~~^^
+  File "program.py", line 221, in depth_two
+    depth_three()
+    ~~~~~~~~~~~^^
+  File "program.py", line 217, in depth_three
+    raise ValueError("three-deep")
+ValueError: three-deep
+format_exc end
+format_exception-kind list 6
+format_exception begin
+Traceback (most recent call last):
+  File "program.py", line 253, in <module>
+    depth_one()
+    ~~~~~~~~~^^
+  File "program.py", line 225, in depth_one
+    depth_two()
+    ~~~~~~~~~^^
+  File "program.py", line 221, in depth_two
+    depth_three()
+    ~~~~~~~~~~~^^
+  File "program.py", line 217, in depth_three
+    raise ValueError("three-deep")
+ValueError: three-deep
+format_exception end
+format_tb-kind list 4
+format_tb begin
+  File "program.py", line 253, in <module>
+    depth_one()
+    ~~~~~~~~~^^
+  File "program.py", line 225, in depth_one
+    depth_two()
+    ~~~~~~~~~^^
+  File "program.py", line 221, in depth_two
+    depth_three()
+    ~~~~~~~~~~~^^
+  File "program.py", line 217, in depth_three
+    raise ValueError("three-deep")
+format_tb end
+extract_tb-kind StackSummary 4
+extract_tb [('program.py', 253, '<module>', 'depth_one()'), ('program.py', 225, 'depth_one', 'depth_two()'), ('program.py', 221, 'depth_two', 'depth_three()'), ('program.py', 217, 'depth_three', 'raise ValueError("three-deep")')]
+== exc_info ==
+exc-info-inside ('ValueError', True, 'info', True, True) True True True True
+exc-info-outside True True True True
+== chaining ==
+implicit True ValueError base False
+implicit-trace begin
+Traceback (most recent call last):
+  File "program.py", line 341, in raise_implicit_context
+    raise ValueError("base")
+ValueError: base
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "program.py", line 347, in <module>
+    raise_implicit_context()
+    ~~~~~~~~~~~~~~~~~~~~~~^^
+  File "program.py", line 343, in raise_implicit_context
+    raise TypeError("next")
+TypeError: next
+implicit-trace end
+explicit KeyError 'cause' True True
+explicit-trace begin
+Traceback (most recent call last):
+  File "program.py", line 363, in raise_explicit_cause
+    raise KeyError("cause")
+KeyError: 'cause'
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "program.py", line 369, in <module>
+    raise_explicit_cause()
+    ~~~~~~~~~~~~~~~~~~~~^^
+  File "program.py", line 365, in raise_explicit_cause
+    raise RuntimeError("effect") from cause
+RuntimeError: effect
+explicit-trace end
+from-none True LookupError hidden True
+from-none-trace begin
+Traceback (most recent call last):
+  File "program.py", line 391, in <module>
+    raise_from_none()
+    ~~~~~~~~~~~~~~~^^
+  File "program.py", line 387, in raise_from_none
+    raise RuntimeError("visible") from None
+RuntimeError: visible
+from-none-trace end
+== groups ==
+eg-basic ExceptionGroup grp True ['ValueError:v1', 'TypeError:t', 'ValueError:v2'] grp (3 sub-exceptions) ExceptionGroup('grp', [ValueError('v1'), TypeError('t'), ValueError('v2')])
+eg-base BaseExceptionGroup base ['KeyboardInterrupt', 'ValueError'] base (2 sub-exceptions) BaseExceptionGroup('base', [KeyboardInterrupt('kb'), ValueError('bv')])
+eg-base-wraps ExceptionGroup True True True True True False
+eg-base-derive ExceptionGroup base ['ValueError']
+eg-base-split BaseExceptionGroup base ['KeyboardInterrupt'] ExceptionGroup base ['ValueError']
+eg-base-subgroup BaseExceptionGroup base ['KeyboardInterrupt']
+eg-derive ExceptionGroup grp ["KeyError:'derived-key'"]
+eg-split ExceptionGroup grp ['ValueError:v1', 'ValueError:v2'] ExceptionGroup grp ['TypeError:t']
+eg-subgroup ExceptionGroup grp ['TypeError:t'] True
+star-flow [('value', 'star', 2, ['ValueError:v1', 'ValueError:v2']), ('other', 'star', 1, ['TypeError:t']), ('rest', 'star', 1, ["KeyError:'remaining-key'"])]
+split-tracebacks (True, True, True, True)
+star-tracebacks [('value', True, True), ('type', True, True)]
+== with ==
+with-normal-body
+with-normal (None, None, False)
+with-suppress ('ValueError', 'with-hidden', True)
+with-propagate ValueError with-visible ('ValueError', 'with-visible', True)
+with-replace TypeError with-replacement ValueError with-original ('ValueError', 'with-original', True)
+== generators ==
+generator-first ready
+generator-caught ValueError inside
+generator-throw-result recovered
+generator-close True
+generator-prop-first start
+generator-propagated ValueError escape
+== warnings ==
+warnings-record True 2 [('UserWarning', 'warn-msg'), ('DeprecationWarning', 'dep-msg')]
+warnings-error RuntimeWarning warn-error True True
+== pickle ==
+pickle-custom PickledError ('pickle-msg',) pickle-msg kept-state
+pickle-builtin ValueError ('builtin-msg',) builtin-msg ValueError('builtin-msg')
+pickle-raised ValueError ('pickled-raised',) pickled-raised True True True
+== add_note ==
+notes-before False
+notes-after True True ['first-note', 'second-line-1\nsecond-line-2'] noted-msg ValueError('noted-msg')
+notes-format-kind list 4
+notes-format begin
+ValueError: noted-msg
+first-note
+second-line-1
+second-line-2
+notes-format end
+== iteration/mapping errors ==
+stop-iteration () StopIteration()  True
+key-error ('missing',) KeyError('missing') 'missing'
+key-error-int (7,) KeyError(7) 7
+== finalizer ==
+del-unraisable [('ValueError', 'del-boom', None, True)]
