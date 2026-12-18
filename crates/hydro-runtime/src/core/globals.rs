@@ -37,7 +37,62 @@ static GLOBALS: LazyLock<RwLock<GlobalMap>> = LazyLock::new(|| RwLock::new(Globa
 
 /// Store map keyed by `module\0name`, hashed with the cheap identifier hasher
 /// (every global read goes through it).
-type GlobalMap = HashMap<String, i64, std::hash::BuildHasherDefault<crate::value::NameHasher>>;
+type GlobalMap =
+    HashMap<String, &'static GlobalSlot, std::hash::BuildHasherDefault<crate::value::NameHasher>>;
+
+/// Marks a slot whose binding was deleted (or dropped by a reset). `0b111` is
+/// not the representation of any tagged value.
+pub(crate) const SLOT_MISSING: i64 = 0b111;
+
+/// The storage cell of one global binding.
+///
+/// Slots are leaked and never freed, so a read site may cache a `&'static`
+/// reference to one (CPython's `LOAD_GLOBAL` caches the dict entry the same
+/// way). Rebinding stores into the slot; `del` and a reset store
+/// [`SLOT_MISSING`] and drop the slot from the map, so a cached reference
+/// notices the change and falls back to the map.
+pub(crate) struct GlobalSlot {
+    value: std::sync::atomic::AtomicI64,
+    module: Box<str>,
+    name: Box<str>,
+}
+
+impl GlobalSlot {
+    fn new(module: &str, name: &str, value: i64) -> &'static GlobalSlot {
+        Box::leak(Box::new(GlobalSlot {
+            value: std::sync::atomic::AtomicI64::new(value),
+            module: module.into(),
+            name: name.into(),
+        }))
+    }
+
+    /// The bound value, or `None` once the binding was deleted.
+    #[inline]
+    pub(crate) fn get(&self) -> Option<i64> {
+        let value = self.value.load(Ordering::Acquire);
+        (value != SLOT_MISSING).then_some(value)
+    }
+
+    /// Whether this slot belongs to `module.name`.
+    #[inline]
+    pub(crate) fn is_for(&self, module: &[u8], name: &[u8]) -> bool {
+        self.name.as_bytes() == name && self.module.as_bytes() == module
+    }
+}
+
+/// The live slot of `module.name`, if the name is bound.
+pub(crate) fn slot(module: &str, name: &str) -> Option<&'static GlobalSlot> {
+    let total = module.len() + 1 + name.len();
+    if total <= 256 {
+        let mut buffer = [0u8; 256];
+        buffer[..module.len()].copy_from_slice(module.as_bytes());
+        buffer[module.len() + 1..total].copy_from_slice(name.as_bytes());
+        // SAFETY: both parts are valid UTF-8 and the separator is NUL.
+        let store_key = unsafe { std::str::from_utf8_unchecked(&buffer[..total]) };
+        return read_globals().get(store_key).copied();
+    }
+    read_globals().get(&key(module, name)).copied()
+}
 
 /// Values registered as a module's unbound-local sentinel. Closure-cell reads
 /// test their content against this set on every access, so it must not cost a
@@ -226,9 +281,16 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
     // appends to the module's order (for user modules).
     let is_new = {
         let mut globals = write_globals();
-        let is_new = !globals.contains_key(&store_key);
-        globals.insert(store_key, value);
-        is_new
+        match globals.get(&store_key) {
+            Some(slot) => {
+                slot.value.store(value, Ordering::Release);
+                false
+            }
+            None => {
+                globals.insert(store_key, GlobalSlot::new(module, name, value));
+                true
+            }
+        }
     };
     // Reserved pseudo-modules carry runtime caches, not user modules, so they
     // are neither ordered nor recorded as user modules.
@@ -259,19 +321,7 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
 /// bindings. Public reads use [`get`]/[`lookup`], which also consult the
 /// cached `globals()` view.
 pub(crate) fn try_get(module: &str, name: &str) -> Option<i64> {
-    // Build the key on the stack: a global read must not allocate.
-    let total = module.len() + 1 + name.len();
-    if total <= 256 {
-        let mut buffer = [0u8; 256];
-        buffer[..module.len()].copy_from_slice(module.as_bytes());
-        buffer[module.len()] = 0;
-        buffer[module.len() + 1..total].copy_from_slice(name.as_bytes());
-        // SAFETY: both parts are valid UTF-8 and NUL is ASCII.
-        let store_key = unsafe { std::str::from_utf8_unchecked(&buffer[..total]) };
-        return read_globals().get(store_key).copied();
-    }
-    let store_key = key(module, name);
-    read_globals().get(&store_key).copied()
+    slot(module, name).and_then(GlobalSlot::get)
 }
 
 /// Reads `module.name`, consulting the store, the cached `globals()` view
@@ -327,7 +377,13 @@ pub(crate) fn reset() {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
     crate::value::forget_cell_empty_marker();
-    write_globals().clear();
+    {
+        let mut globals = write_globals();
+        for slot in globals.values() {
+            slot.value.store(SLOT_MISSING, Ordering::Release);
+        }
+        globals.clear();
+    }
     write_order().clear();
     HAS_ATTRIBUTE_OVERRIDES.store(false, Ordering::Release);
     {
@@ -421,7 +477,7 @@ pub(crate) fn attribute_overrides(module: &str) -> Vec<(String, i64)> {
             let name = key
                 .strip_prefix(store_prefix.as_str())?
                 .strip_prefix(module_prefix.as_str())?;
-            Some((name.to_string(), *value))
+            Some((name.to_string(), value.get()?))
         })
         .collect();
     entries.sort_by(|left, right| left.0.cmp(&right.0));
@@ -434,7 +490,13 @@ pub(crate) fn attribute_overrides(module: &str) -> Vec<(String, i64)> {
 /// reporting a name the program deleted.
 pub(crate) fn remove(module: &str, name: &str) -> bool {
     let store_key = key(module, name);
-    let removed = write_globals().remove(&store_key).is_some();
+    let removed = match write_globals().remove(&store_key) {
+        Some(slot) => {
+            slot.value.store(SLOT_MISSING, Ordering::Release);
+            true
+        }
+        None => false,
+    };
     if removed {
         if let Some(order) = write_order().get_mut(module) {
             order.retain(|bound| bound != name);
@@ -508,7 +570,8 @@ pub(crate) fn entries(module: &str) -> Vec<(String, i64)> {
     let globals = read_globals();
     let mut found: HashMap<&str, i64> = globals
         .iter()
-        .filter_map(|(key, value)| key.strip_prefix(prefix.as_str()).map(|name| (name, *value)))
+        .filter_map(|(key, value)| key.strip_prefix(prefix.as_str())
+                .and_then(|name| Some((name, value.get()?))))
         .collect();
     let mut entries = Vec::with_capacity(found.len());
     let order = read_order();
@@ -562,9 +625,11 @@ pub(crate) fn view(module: &str) -> i64 {
     let existing = {
         let mut globals = write_globals();
         match globals.entry(store_key) {
-            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                entry.get().get().unwrap_or(dict)
+            }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(dict);
+                entry.insert(GlobalSlot::new(REGISTRY_MODULE, &view_key(module), dict));
                 dict
             }
         }
