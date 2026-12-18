@@ -2530,48 +2530,171 @@ pub(crate) fn total_ordering(class: i64) -> i64 {
 // lru_cache / cache
 // -------------------------------------------------------------------------
 
-const LRU_CACHE: &str = "cache";
-const LRU_ORDER: &str = "_order";
-const LRU_HITS: &str = "_hits";
-const LRU_MISSES: &str = "_misses";
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering as AtomicOrdering};
 
-fn ensure_dict_attr(instance: i64, name: &str) -> i64 {
-    if let Some(existing) = instance_attribute(instance, name) {
-        if value::as_dict(existing).is_some() {
-            return existing;
+/// Hidden instance attribute holding a wrapper's native cache state. The
+/// leading NUL keeps the name out of every identifier a program can write.
+const LRU_STATE_ATTR: &str = "\u{0}lru_cache_state";
+/// Sentinel for "no node" in the intrusive LRU list.
+const LRU_EMPTY: usize = usize::MAX;
+/// Packed dict values hold a 28-bit cache generation above a 32-bit node id,
+/// so an entry recovered from a pre-`cache_clear` dict cannot alias a node
+/// reused by the new cache generation. The packed value stays inside the
+/// tagged immediate integer range.
+const LRU_GEN_MASK: u64 = (1 << 28) - 1;
+
+fn lru_node_value(generation: u32, index: usize) -> i64 {
+    let packed = (((generation as u64) & LRU_GEN_MASK) << 32)
+        | ((index as u64 + 1) & 0xFFFF_FFFF);
+    crate::core::ops::int_result(packed as i64)
+}
+
+fn lru_node_index(stored_value: i64, generation: u32) -> Option<usize> {
+    let packed = u64::try_from(value::as_integer(stored_value)?).ok()?;
+    if (packed >> 32) & LRU_GEN_MASK != (generation as u64) & LRU_GEN_MASK {
+        return None;
+    }
+    let id = (packed & 0xFFFF_FFFF) as usize;
+    if id == 0 {
+        None
+    } else {
+        Some(id - 1)
+    }
+}
+
+/// Fast cached `functools._lru_cache_wrapper` class pointer, keyed by heap
+/// generation (the same invalidation scheme as `collections.deque`).
+static LRU_CLASS_GEN: AtomicU64 = AtomicU64::new(u64::MAX);
+static LRU_CLASS_PTR: AtomicI64 = AtomicI64::new(0);
+
+/// One entry in the cache's intrusive LRU list. The key/value edges are
+/// traced by the collector and cleared when the node is evicted or the cache
+/// is cleared.
+pub(crate) struct LruNode {
+    pub(crate) key: i64,
+    pub(crate) value: i64,
+    /// Key hash computed once by the wrapper invocation that inserted the
+    /// node; reused for dict lookup and eviction deletion.
+    pub(crate) hash: u64,
+    pub(crate) prev: usize,
+    pub(crate) next: usize,
+    pub(crate) live: bool,
+}
+
+/// Native payload of a `_lru_cache_wrapper`. The Hydro dict maps each cache
+/// key to a 1-based node id (a tagged integer); nodes hold the cached value
+/// and the O(1) doubly linked LRU order. Keeping the hash lookup in a Hydro
+/// dict preserves Python `__hash__`/`__eq__` semantics while the linked list
+/// removes the old O(n) touch-order scan.
+pub(crate) struct LruCacheState {
+    pub(crate) cache: i64,
+    pub(crate) wrapped: i64,
+    pub(crate) maxsize: Option<i64>,
+    pub(crate) typed: bool,
+    pub(crate) hits: i64,
+    pub(crate) misses: i64,
+    pub(crate) head: usize,
+    pub(crate) tail: usize,
+    pub(crate) nodes: Vec<LruNode>,
+    pub(crate) free: Vec<usize>,
+    pub(crate) live_len: usize,
+    /// Bumped by `cache_clear`; packed node ids carry it so stale entries in
+    /// a dict being replaced cannot hit nodes of the new generation.
+    pub(crate) generation: u32,
+}
+
+pub(crate) fn clear_lru_cache() {
+    LRU_CLASS_PTR.store(0, AtomicOrdering::Relaxed);
+    LRU_CLASS_GEN.store(u64::MAX, AtomicOrdering::Release);
+}
+
+fn lru_cached_class() -> Option<i64> {
+    let generation = heap::generation();
+    if LRU_CLASS_GEN.load(AtomicOrdering::Acquire) == generation {
+        let class = LRU_CLASS_PTR.load(AtomicOrdering::Acquire);
+        return (class != 0).then_some(class);
+    }
+    // Once per generation, probe the registry. `lru_wrapper_class` publishes
+    // a newly materialized class directly, so an absent cache entry here does
+    // not stay negative for the rest of the generation.
+    let class =
+        crate::core::globals::registry_get("functools._lru_cache_wrapper").unwrap_or(0);
+    LRU_CLASS_PTR.store(class, AtomicOrdering::Relaxed);
+    LRU_CLASS_GEN.store(heap::generation(), AtomicOrdering::Release);
+    (class != 0).then_some(class)
+}
+
+fn lru_exact_class(obj: i64) -> bool {
+    let Some(class) = value::instance_class_value(obj) else {
+        return false;
+    };
+    lru_cached_class().is_some_and(|cached| class == cached)
+}
+
+/// Fast dispatch for `_lru_cache_wrapper` calls from `builtins::call`.
+pub(crate) fn lru_try_call(obj: i64, argc: usize, argv: *const i64) -> Option<i64> {
+    if !lru_exact_class(obj) {
+        return None;
+    }
+    if argc > 0 && (argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>()) {
+        return None;
+    }
+    let args: &[i64] = if argc == 0 {
+        &[]
+    } else {
+        // SAFETY: caller contract; the buffer was validated above.
+        unsafe { std::slice::from_raw_parts(argv, argc) }
+    };
+    Some(lru_call_impl(obj, args, &[]))
+}
+
+/// Keyword-aware fast dispatch for `_lru_cache_wrapper` calls from
+/// `builtins::call_kw`.
+pub(crate) fn lru_try_call_kw(
+    obj: i64,
+    argc: usize,
+    argv: *const i64,
+    kwargc: usize,
+    kw_argv: *const i64,
+) -> Option<i64> {
+    if !lru_exact_class(obj) {
+        return None;
+    }
+    if argc > 0 && (argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>()) {
+        return None;
+    }
+    if kwargc > 0
+        && (kw_argv.is_null()
+            || kwargc > isize::MAX as usize / (2 * std::mem::size_of::<i64>()))
+    {
+        return None;
+    }
+    let args: &[i64] = if argc == 0 {
+        &[]
+    } else {
+        // SAFETY: caller contract; the buffer was validated above.
+        unsafe { std::slice::from_raw_parts(argv, argc) }
+    };
+    let mut keywords: Vec<LruKeyword> = Vec::with_capacity(kwargc);
+    if kwargc > 0 {
+        // SAFETY: validated above; each keyword occupies two tagged values.
+        let pairs = unsafe { std::slice::from_raw_parts(kw_argv, kwargc * 2) };
+        for pair in pairs.as_chunks::<2>().0 {
+            value::as_str(pair[0])?;
+            keywords.push(LruKeyword {
+                name_value: pair[0],
+                value: pair[1],
+            });
         }
     }
-    let created = value::dict_new(Vec::new());
-    let roots = heap::root_values(&[created]);
-    value::instance_setattr(instance, name.to_string(), created);
-    heap::release_roots(roots);
-    created
+    Some(lru_call_impl(obj, args, &keywords))
 }
 
-fn ensure_list_attr(instance: i64, name: &str) -> i64 {
-    if let Some(existing) = instance_attribute(instance, name) {
-        if value::as_list(existing).is_some() {
-            return existing;
-        }
-    }
-    let created = value::list_new(Vec::new());
-    let roots = heap::root_values(&[created]);
-    value::instance_setattr(instance, name.to_string(), created);
-    heap::release_roots(roots);
-    created
-}
-
-fn counter(instance: i64, name: &str) -> i64 {
-    instance_attribute(instance, name)
-        .and_then(value::as_integer)
-        .unwrap_or(0)
-}
-
-fn set_counter(instance: i64, name: &str, amount: i64) {
-    let encoded = crate::core::ops::int_result(amount);
-    let roots = heap::root_values(&[instance, encoded]);
-    value::instance_setattr(instance, name.to_string(), encoded);
-    heap::release_roots(roots);
+/// A keyword pair whose name is already a Hydro `str` value, so key building
+/// and forwarding never allocate replacement names on the hit path.
+struct LruKeyword {
+    name_value: i64,
+    value: i64,
 }
 
 /// The stable marker separating positional arguments from keyword pairs in a
@@ -2582,79 +2705,148 @@ fn lru_kwd_mark() -> i64 {
         return cached;
     }
     let mark = value::instance_new(value::object_class());
+    heap::push_scoped_root(mark);
     crate::core::globals::registry_set(key, mark);
     mark
 }
 
-/// Builds the hashable tuple CPython uses as a cache key.
-///
-/// Positional arguments come first, then the marker and the keyword names and
-/// values. A typed cache appends every argument's type spelling, so `f(1)` and
-/// `f(1.0)` occupy different slots.
-fn lru_key(instance: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
-    let typed = instance_attribute(instance, "typed") == Some(value::TRUE);
-    let mark = lru_kwd_mark();
-    let mut items: Vec<i64> = Vec::with_capacity(args.len() * 2 + keywords.len() * 2 + 1);
+/// CPython's `_make_key` fast-type test: exact `int` or exact `str`.
+fn lru_direct_key(v: i64) -> bool {
+    value::is_int(v) || value::is_bigint(v) || value::plain_str_data(v).is_some()
+}
+
+/// Builds the general (non-single-fasttype) tuple key exactly like CPython:
+/// positional arguments, keyword marker plus name/value pairs, then typed
+/// markers for the arguments followed by the keyword values.
+fn lru_key_general(typed: bool, args: &[i64], keywords: &[LruKeyword]) -> i64 {
+    let root_mark = heap::root_values(&[]);
+    let capacity = args.len()
+        + if keywords.is_empty() {
+            0
+        } else {
+            1 + keywords.len() * 2
+        }
+        + if typed {
+            args.len() + keywords.len()
+        } else {
+            0
+        };
+    let mut items: Vec<i64> = Vec::with_capacity(capacity);
     items.extend_from_slice(args);
     if !keywords.is_empty() {
+        let mark = lru_kwd_mark();
+        heap::push_scoped_root(mark);
         items.push(mark);
-        for (name, item) in keywords {
-            items.push(value::str_alloc(name.clone()));
-            items.push(*item);
+        for keyword in keywords {
+            items.push(keyword.name_value);
+            items.push(keyword.value);
         }
     }
     if typed {
-        for (_, item) in keywords {
-            items.push(value::str_alloc(value::type_name(*item).to_string()));
+        for &item in args {
+            let marker = value::type_class(item);
+            heap::push_scoped_root(marker);
+            items.push(marker);
         }
-        for item in args {
-            items.push(value::str_alloc(value::type_name(*item).to_string()));
+        if !keywords.is_empty() {
+            for keyword in keywords {
+                let marker = value::type_class(keyword.value);
+                heap::push_scoped_root(marker);
+                items.push(marker);
+            }
         }
     }
-    value::tuple_new(items)
+    let key = value::tuple_new(items);
+    heap::release_roots(root_mark);
+    key
 }
 
-fn cache_lookup(cache: i64, key: i64) -> Option<i64> {
-    // Hash lookup, not a scan of every entry: a large cache was O(n) per call.
-    let data = value::as_dict_data(cache)?;
-    let index = crate::container::dict_find(data, key)?;
-    data.entries().get(index).map(|(_, stored)| *stored)
-}
-
-/// Moves `key` to the most-recently-used position of the order list.
-fn touch_order(order: i64, key: i64) {
-    if let Some(mut items) = value::list_items_mut(order) {
-        // Already the most recent entry (the repeated-call case): nothing moves.
-        if items.last().is_some_and(|&last| last == key) {
-            return;
-        }
-        items.retain(|&queued| !crate::container::equals(queued, key));
-        items.push(key);
+fn lru_unlink(state: &mut LruCacheState, index: usize) {
+    let (prev, next) = {
+        let node = &state.nodes[index];
+        (node.prev, node.next)
+    };
+    if prev == LRU_EMPTY {
+        state.head = next;
+    } else {
+        state.nodes[prev].next = next;
     }
-    crate::heap::write_barrier_edge(order, key);
-}
-
-/// Evicts the least-recently-used entries until the cache fits `maxsize`.
-fn trim_cache(cache: i64, order: i64, maxsize: i64) {
-    loop {
-        let Some(items) = value::as_list(order) else {
-            return;
-        };
-        if items.len() as i64 <= maxsize {
-            return;
-        }
-        let oldest = items[0];
-        if let Some(mut queued) = value::list_items_mut(order) {
-            queued.remove(0);
-        }
-        crate::container::delete_subscript(cache, oldest);
+    if next == LRU_EMPTY {
+        state.tail = prev;
+    } else {
+        state.nodes[next].prev = prev;
     }
+    let node = &mut state.nodes[index];
+    node.prev = LRU_EMPTY;
+    node.next = LRU_EMPTY;
 }
 
-/// `_lru_cache_wrapper.__call__(*args, **kwargs)`.
-fn lru_call(instance: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
-    let wrapped = match instance_attribute(instance, "__wrapped__") {
-        Some(function) => function,
+fn lru_push_front(state: &mut LruCacheState, index: usize) {
+    let old_head = state.head;
+    let node = &mut state.nodes[index];
+    node.prev = LRU_EMPTY;
+    node.next = old_head;
+    if old_head == LRU_EMPTY {
+        state.tail = index;
+    } else {
+        state.nodes[old_head].prev = index;
+    }
+    state.head = index;
+}
+
+fn lru_touch(state: &mut LruCacheState, index: usize) {
+    if state.head == index {
+        return;
+    }
+    lru_unlink(state, index);
+    lru_push_front(state, index);
+}
+
+/// Undoes a reserved node after a failed dictionary publish, unless a
+/// reentrant `cache_clear` already reset the cache generation.
+fn lru_rollback_node(handle: i64, index: usize, generation: u32) {
+    let Some(mut state) = value::lru_cache_state_mut(handle) else {
+        return;
+    };
+    if state.generation != generation || index >= state.nodes.len() || !state.nodes[index].live {
+        return;
+    }
+    lru_unlink(&mut state, index);
+    let node = &mut state.nodes[index];
+    node.key = NONE;
+    node.value = NONE;
+    node.hash = 0;
+    node.prev = LRU_EMPTY;
+    node.next = LRU_EMPTY;
+    node.live = false;
+    state.free.push(index);
+    state.live_len = state.live_len.saturating_sub(1);
+}
+
+fn call_wrapped_lru(wrapped: i64, args: &[i64], keywords: &[LruKeyword]) -> i64 {
+    if keywords.is_empty() {
+        return crate::core::builtins::call(wrapped, args.len(), args.as_ptr());
+    }
+    let mut pairs: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
+    for keyword in keywords {
+        pairs.push(keyword.name_value);
+        pairs.push(keyword.value);
+    }
+    crate::core::builtins::call_kw(
+        wrapped,
+        args.len(),
+        args.as_ptr(),
+        keywords.len(),
+        pairs.as_ptr(),
+    )
+}
+
+fn lru_call_impl(instance: i64, args: &[i64], keywords: &[LruKeyword]) -> i64 {
+    let Some(handle) = value::instance_attr(instance, LRU_STATE_ATTR) else {
+        return exc::raise_with_message(RUNTIME_ERROR, "lru_cache wrapper has no wrapped function");
+    };
+    let (wrapped, cache, typed, maxsize) = match value::lru_cache_state_mut(handle) {
+        Some(state) => (state.wrapped, state.cache, state.typed, state.maxsize),
         None => {
             return exc::raise_with_message(
                 RUNTIME_ERROR,
@@ -2662,47 +2854,287 @@ fn lru_call(instance: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
             )
         }
     };
-    let maxsize = instance_attribute(instance, "maxsize").and_then(value::as_integer);
-    let cache = ensure_dict_attr(instance, LRU_CACHE);
-    let order = ensure_list_attr(instance, LRU_ORDER);
-    let key = lru_key(instance, args, keywords);
-    let roots = heap::root_values(&[instance, wrapped, cache, order, key]);
-    if let Some(stored) = cache_lookup(cache, key) {
-        set_counter(instance, LRU_HITS, counter(instance, LRU_HITS) + 1);
-        if maxsize.is_some() {
-            touch_order(order, key);
-        }
-        heap::release_roots(roots);
-        return stored;
+    if wrapped == NONE {
+        return exc::raise_with_message(RUNTIME_ERROR, "lru_cache wrapper has no wrapped function");
     }
-    set_counter(instance, LRU_MISSES, counter(instance, LRU_MISSES) + 1);
-    // `maxsize=0` never stores, matching CPython's no-cache mode.
+    let root_mark = heap::root_values(&[instance, wrapped, cache]);
+    for &argument in args {
+        heap::push_scoped_root(argument);
+    }
+    for keyword in keywords {
+        heap::push_scoped_root(keyword.name_value);
+        heap::push_scoped_root(keyword.value);
+    }
+    // `maxsize=0` never builds a key, hashes, or touches the cache: it is
+    // CPython's pure pass-through wrapper plus a miss counter. Unhashable
+    // arguments are accepted and user `__hash__` is never called.
     if maxsize == Some(0) {
-        heap::release_roots(roots);
-        return call_with_keywords(wrapped, args, keywords);
+        {
+            let Some(mut state) = value::lru_cache_state_mut(handle) else {
+                heap::release_roots(root_mark);
+                return exc::raise_with_message(
+                    RUNTIME_ERROR,
+                    "lru_cache wrapper has no wrapped function",
+                );
+            };
+            state.misses = state.misses.wrapping_add(1);
+        }
+        let result = call_wrapped_lru(wrapped, args, keywords);
+        heap::release_roots(root_mark);
+        return if exc::pending() { NONE } else { result };
     }
-    let result = call_with_keywords(wrapped, args, keywords);
+    let direct_key = !typed && keywords.is_empty() && args.len() == 1 && lru_direct_key(args[0]);
+    let key = if direct_key {
+        args[0]
+    } else {
+        lru_key_general(typed, args, keywords)
+    };
+    heap::push_scoped_root(key);
+    if let Some(name) = crate::container::unhashable_name(key) {
+        let message = crate::container::unhashable_message(name);
+        let raised = exc::raise_with_message(TYPE_ERROR, &message);
+        heap::release_roots(root_mark);
+        return raised;
+    }
+    // Hash once per wrapper invocation, like CPython's `_lru_cache_wrapper`
+    // known-hash paths: lookup, insertion and eviction all reuse this value.
+    let key_hash = crate::container::key_hash(key);
     if exc::pending() {
-        heap::release_roots(roots);
+        heap::release_roots(root_mark);
         return NONE;
     }
-    let result_roots = heap::root_values(&[result]);
-    crate::container::dict_set(cache, key, result);
-    if let Some(limit) = maxsize {
-        touch_order(order, key);
-        trim_cache(cache, order, limit);
+    // Lookup outside every guard: dictionary equality may run user code.
+    // Read the raw indexed payload: `DictData::find_hashed_key` skips
+    // tombstones through its table, so a hit never triggers the reader-side
+    // compaction. The dict entry maps key to the current packed node id.
+    let found = match value::dict_data(cache) {
+        Some(data) => data
+            .find_hashed_key(key_hash, key)
+            .and_then(|position| data.entries().get(position).copied()),
+        None => None,
+    };
+    if exc::pending() {
+        heap::release_roots(root_mark);
+        return NONE;
     }
-    heap::release_roots(result_roots);
-    heap::release_roots(roots);
+    if let Some((_stored_key, stored_value)) = found {
+        let hit = value::lru_cache_state_mut(handle).and_then(|mut state| {
+            let index = lru_node_index(stored_value, state.generation)?;
+            if index >= state.nodes.len() || !state.nodes[index].live {
+                return None;
+            }
+            let value = state.nodes[index].value;
+            state.hits = state.hits.wrapping_add(1);
+            if maxsize.is_some() {
+                lru_touch(&mut state, index);
+            }
+            Some(value)
+        });
+        if let Some(value) = hit {
+            heap::release_roots(root_mark);
+            return value;
+        }
+    }
+    // Miss: bump the miss counter, then call the wrapped callable outside
+    // every state guard so it may re-enter the wrapper freely.
+    {
+        let Some(mut state) = value::lru_cache_state_mut(handle) else {
+            heap::release_roots(root_mark);
+            return exc::raise_with_message(
+                RUNTIME_ERROR,
+                "lru_cache wrapper has no wrapped function",
+            );
+        };
+        state.misses = state.misses.wrapping_add(1);
+    }
+    let result = call_wrapped_lru(wrapped, args, keywords);
+    if exc::pending() {
+        heap::release_roots(root_mark);
+        return NONE;
+    }
+    heap::push_scoped_root(result);
+    // Re-check the live cache before reserving a node: a recursive call made
+    // while the wrapped function ran may already have inserted this key. An
+    // existing live node is updated in place (no second node, no size bump).
+    let current_cache = match value::lru_cache_state_mut(handle) {
+        Some(state) => state.cache,
+        None => {
+            heap::release_roots(root_mark);
+            return result;
+        }
+    };
+    heap::push_scoped_root(current_cache);
+    let existing = match value::dict_data(current_cache) {
+        Some(data) => data
+            .find_hashed_key(key_hash, key)
+            .and_then(|position| data.entries().get(position).copied()),
+        None => None,
+    };
+    if exc::pending() {
+        heap::release_roots(root_mark);
+        return NONE;
+    }
+    if let Some((_stored_key, stored_value)) = existing {
+        let updated = value::lru_cache_state_mut(handle).is_some_and(|mut state| {
+            let Some(index) = lru_node_index(stored_value, state.generation) else {
+                return false;
+            };
+            if index >= state.nodes.len() || !state.nodes[index].live {
+                return false;
+            }
+            state.nodes[index].value = result;
+            state.nodes[index].hash = key_hash;
+            heap::write_barrier_edge(handle, result);
+            if maxsize.is_some() {
+                lru_touch(&mut state, index);
+            }
+            true
+        });
+        if updated {
+            heap::release_roots(root_mark);
+            return result;
+        }
+    }
+    // Reserve and link the node (publishing its key/value edges) BEFORE the
+    // dict entry becomes visible; a concurrent reader that sees the old or
+    // absent entry either misses or validates the node under the state guard.
+    let (node_index, generation, insert_cache) = {
+        let Some(mut state) = value::lru_cache_state_mut(handle) else {
+            heap::release_roots(root_mark);
+            return result;
+        };
+        let generation = state.generation;
+        // Re-read the live cache dict: a reentrant `cache_clear` during the
+        // re-check's equality probes may have swapped in a new dict.
+        let insert_cache = state.cache;
+        let index = match state.free.pop() {
+            Some(index) if index < state.nodes.len() => {
+                let node = &mut state.nodes[index];
+                node.key = key;
+                node.value = result;
+                node.hash = key_hash;
+                node.prev = LRU_EMPTY;
+                node.next = LRU_EMPTY;
+                node.live = true;
+                index
+            }
+            _ => {
+                let index = state.nodes.len();
+                state.nodes.push(LruNode {
+                    key,
+                    value: result,
+                    hash: key_hash,
+                    prev: LRU_EMPTY,
+                    next: LRU_EMPTY,
+                    live: true,
+                });
+                index
+            }
+        };
+        lru_push_front(&mut state, index);
+        state.live_len += 1;
+        heap::write_barrier_edge(handle, key);
+        heap::write_barrier_edge(handle, result);
+        (index, generation, insert_cache)
+    };
+    heap::push_scoped_root(insert_cache);
+    let node_value = lru_node_value(generation, node_index);
+    heap::push_scoped_root(node_value);
+    let mut published = false;
+    if let Some(mut pairs) = value::dict_pairs_mut(insert_cache) {
+        let is_new = pairs.set_hashed(key_hash, key, node_value);
+        if !exc::pending() {
+            if is_new {
+                heap::write_barrier_edge(insert_cache, key);
+            }
+            heap::write_barrier_edge(insert_cache, node_value);
+            published = true;
+        }
+    }
+    if exc::pending() {
+        lru_rollback_node(handle, node_index, generation);
+        heap::release_roots(root_mark);
+        return NONE;
+    }
+    if !published {
+        lru_rollback_node(handle, node_index, generation);
+        let raised = exc::raise_with_message(RUNTIME_ERROR, "lru_cache cache is not a dict");
+        heap::release_roots(root_mark);
+        return raised;
+    }
+    let mut evicted: Vec<(i64, u64)> = Vec::new();
+    {
+        let Some(mut state) = value::lru_cache_state_mut(handle) else {
+            heap::release_roots(root_mark);
+            return result;
+        };
+        // A reentrant `cache_clear` during the dict publish reset the state;
+        // the old dict entry is unreachable from the swapped cache.
+        if state.generation != generation
+            || node_index >= state.nodes.len()
+            || !state.nodes[node_index].live
+        {
+            heap::release_roots(root_mark);
+            return result;
+        }
+        if let Some(limit) = maxsize {
+            while state.live_len as i64 > limit {
+                let tail = state.tail;
+                if tail == LRU_EMPTY {
+                    break;
+                }
+                let old_key = state.nodes[tail].key;
+                let old_hash = state.nodes[tail].hash;
+                lru_unlink(&mut state, tail);
+                let node = &mut state.nodes[tail];
+                node.key = NONE;
+                node.value = NONE;
+                node.hash = 0;
+                node.live = false;
+                state.free.push(tail);
+                state.live_len -= 1;
+                evicted.push((old_key, old_hash));
+            }
+        }
+    }
+    // Nodes are unlinked and marked dead before their dict keys are removed,
+    // so a reader racing the deletion sees an entry whose node no longer
+    // validates and treats it as a miss. Deletion reuses the stored hash.
+    for (old_key, old_hash) in evicted {
+        if let Some(mut pairs) = value::dict_pairs_mut(insert_cache) {
+            pairs.remove_hashed(old_hash, old_key);
+        }
+        if exc::pending() {
+            heap::release_roots(root_mark);
+            return NONE;
+        }
+    }
+    heap::release_roots(root_mark);
     result
 }
 
+/// `_lru_cache_wrapper.__call__(*args, **kwargs)`.
 extern "C" fn lru_call_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self, args, kwargs]`.
     let instance = unsafe { *argv };
-    let args = list_items(unsafe { *argv.add(1) });
-    let keywords = dict_keywords(unsafe { *argv.add(2) });
-    lru_call(instance, &args, &keywords)
+    let args_value = unsafe { *argv.add(1) };
+    let kwargs_value = unsafe { *argv.add(2) };
+    let roots = heap::root_values(&[args_value, kwargs_value]);
+    let args = value::as_list(args_value).unwrap_or(&[]);
+    let mut keywords: Vec<LruKeyword> = Vec::new();
+    if let Some(pairs) = value::as_dict(kwargs_value) {
+        for &(name, item) in pairs {
+            if value::as_str(name).is_some() {
+                keywords.push(LruKeyword {
+                    name_value: name,
+                    value: item,
+                });
+            }
+        }
+    }
+    let result = lru_call_impl(instance, args, &keywords);
+    heap::release_roots(roots);
+    result
 }
 
 /// The cached `functools._CacheInfo` class: hits, misses, maxsize and
@@ -2802,23 +3234,31 @@ extern "C" fn cache_info_repr_entry(argv: *const i64) -> i64 {
 /// `_lru_cache_wrapper.cache_info()`.
 extern "C" fn lru_cache_info_entry(argv: *const i64) -> i64 {
     let instance = unsafe { *argv };
+    let Some(handle) = value::instance_attr(instance, LRU_STATE_ATTR) else {
+        return exc::raise_with_message(RUNTIME_ERROR, "lru_cache wrapper has no state");
+    };
+    let (hits, misses, maxsize, currsize) = match value::lru_cache_state_mut(handle) {
+        Some(state) => (state.hits, state.misses, state.maxsize, state.live_len as i64),
+        None => return exc::raise_with_message(RUNTIME_ERROR, "lru_cache wrapper has no state"),
+    };
+    let hits = crate::core::ops::int_result(hits);
+    let misses = crate::core::ops::int_result(misses);
+    let maxsize = match maxsize {
+        Some(limit) => crate::core::ops::int_result(limit),
+        None => NONE,
+    };
+    let currsize = crate::core::ops::int_result(currsize);
+    let roots = heap::root_values(&[instance]);
     let class = cache_info_class();
-    let roots = heap::root_values(&[class, instance]);
+    let values = heap::root_values(&[class, hits, misses, maxsize, currsize]);
     let info = value::instance_new(class);
     let info_roots = heap::root_values(&[info]);
-    let hits = instance_attribute(instance, LRU_HITS).unwrap_or(NONE);
-    let misses = instance_attribute(instance, LRU_MISSES).unwrap_or(NONE);
-    let maxsize = instance_attribute(instance, "maxsize").unwrap_or(NONE);
-    let cache = ensure_dict_attr(instance, LRU_CACHE);
-    let currsize =
-        crate::core::ops::int_result(value::as_dict(cache).map_or(0, |pairs| pairs.len() as i64));
-    let values = heap::root_values(&[hits, misses, maxsize, currsize]);
     value::instance_setattr(info, "hits".to_string(), hits);
     value::instance_setattr(info, "misses".to_string(), misses);
     value::instance_setattr(info, "maxsize".to_string(), maxsize);
     value::instance_setattr(info, "currsize".to_string(), currsize);
-    heap::release_roots(values);
     heap::release_roots(info_roots);
+    heap::release_roots(values);
     heap::release_roots(roots);
     info
 }
@@ -2826,15 +3266,44 @@ extern "C" fn lru_cache_info_entry(argv: *const i64) -> i64 {
 /// `_lru_cache_wrapper.cache_clear()`.
 extern "C" fn lru_cache_clear_entry(argv: *const i64) -> i64 {
     let instance = unsafe { *argv };
-    let roots = heap::root_values(&[instance]);
-    let cache = value::dict_new(Vec::new());
-    let order = value::list_new(Vec::new());
-    let fresh = heap::root_values(&[cache, order]);
-    value::instance_setattr(instance, LRU_CACHE.to_string(), cache);
-    value::instance_setattr(instance, LRU_ORDER.to_string(), order);
-    set_counter(instance, LRU_HITS, 0);
-    set_counter(instance, LRU_MISSES, 0);
-    heap::release_roots(fresh);
+    let Some(handle) = value::instance_attr(instance, LRU_STATE_ATTR) else {
+        return exc::raise_with_message(RUNTIME_ERROR, "lru_cache wrapper has no state");
+    };
+    let roots = heap::root_values(&[instance, handle]);
+    let new_cache = value::dict_new(Vec::new());
+    heap::push_scoped_root(new_cache);
+    // Swap in a fresh dict instead of clearing the old DictData in place: a
+    // lookup may be probing that payload through a user `__eq__`/`__hash__`
+    // when this runs reentrantly, and the old dict stays rooted by the caller.
+    let cleared = match value::lru_cache_state_mut(handle) {
+        Some(mut state) => {
+            state.cache = new_cache;
+            heap::write_barrier_edge(handle, new_cache);
+            for node in &mut state.nodes {
+                node.key = NONE;
+                node.value = NONE;
+                node.hash = 0;
+                node.prev = LRU_EMPTY;
+                node.next = LRU_EMPTY;
+                node.live = false;
+            }
+            let count = state.nodes.len();
+            state.free.clear();
+            state.free.extend(0..count);
+            state.head = LRU_EMPTY;
+            state.tail = LRU_EMPTY;
+            state.live_len = 0;
+            state.hits = 0;
+            state.misses = 0;
+            state.generation = state.generation.wrapping_add(1) & (LRU_GEN_MASK as u32);
+            true
+        }
+        None => false,
+    };
+    if !cleared {
+        heap::release_roots(roots);
+        return exc::raise_with_message(RUNTIME_ERROR, "lru_cache wrapper has no state");
+    }
     heap::release_roots(roots);
     NONE
 }
@@ -2842,23 +3311,39 @@ extern "C" fn lru_cache_clear_entry(argv: *const i64) -> i64 {
 /// `_lru_cache_wrapper.cache_parameters()`.
 extern "C" fn lru_cache_parameters_entry(argv: *const i64) -> i64 {
     let instance = unsafe { *argv };
-    let maxsize = instance_attribute(instance, "maxsize").unwrap_or(NONE);
-    let typed = instance_attribute(instance, "typed").unwrap_or(value::FALSE);
+    let Some(handle) = value::instance_attr(instance, LRU_STATE_ATTR) else {
+        return exc::raise_with_message(RUNTIME_ERROR, "lru_cache wrapper has no state");
+    };
+    let (maxsize, typed) = match value::lru_cache_state_mut(handle) {
+        Some(state) => (state.maxsize, state.typed),
+        None => return exc::raise_with_message(RUNTIME_ERROR, "lru_cache wrapper has no state"),
+    };
+    let maxsize = match maxsize {
+        Some(limit) => crate::core::ops::int_result(limit),
+        None => NONE,
+    };
+    let typed = value::bool_value(typed);
     let roots = heap::root_values(&[maxsize, typed]);
-    let pairs = vec![
-        (value::str_alloc("maxsize".to_string()), maxsize),
-        (value::str_alloc("typed".to_string()), typed),
-    ];
-    let pair_roots = heap::root_values(
-        &pairs
-            .iter()
-            .flat_map(|(name, item)| [*name, *item])
-            .collect::<Vec<i64>>(),
-    );
+    let maxsize_key = value::str_alloc("maxsize".to_string());
+    heap::push_scoped_root(maxsize_key);
+    let typed_key = value::str_alloc("typed".to_string());
+    heap::push_scoped_root(typed_key);
+    let pairs = vec![(maxsize_key, maxsize), (typed_key, typed)];
     let dict = value::dict_new(pairs);
-    heap::release_roots(pair_roots);
     heap::release_roots(roots);
     dict
+}
+
+/// `_lru_cache_wrapper.__reduce__()`: pickles by qualified name, like CPython.
+extern "C" fn lru_reduce_entry(argv: *const i64) -> i64 {
+    let instance = unsafe { *argv };
+    match instance_attribute(instance, "__qualname__") {
+        Some(name) => name,
+        None => exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            "_lru_cache_wrapper has no __qualname__",
+        ),
+    }
 }
 
 /// `_lru_cache_wrapper.__get__(obj, cls)`: binds the wrapper as a method by
@@ -2914,6 +3399,12 @@ fn lru_wrapper_class() -> i64 {
             optional_parameter("cls"),
         ],
     );
+    let reduce = method_entry(
+        "functools",
+        "_lru_cache_reduce",
+        lru_reduce_entry,
+        vec![self_parameter()],
+    );
     let methods: Vec<(String, i64, MethodKind)> = vec![
         ("__call__".to_string(), call, MethodKind::Normal),
         ("cache_info".to_string(), cache_info, MethodKind::Normal),
@@ -2924,12 +3415,15 @@ fn lru_wrapper_class() -> i64 {
             MethodKind::Normal,
         ),
         ("__get__".to_string(), get, MethodKind::Normal),
+        ("__reduce__".to_string(), reduce, MethodKind::Normal),
     ];
     let values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
     let method_roots = heap::root_values(&values);
     let class = value::class_new_full("_lru_cache_wrapper".to_string(), NONE, methods, Vec::new());
     let class_roots = heap::root_values(std::slice::from_ref(&class));
     crate::core::globals::registry_set("functools._lru_cache_wrapper", class);
+    LRU_CLASS_PTR.store(class, AtomicOrdering::Relaxed);
+    LRU_CLASS_GEN.store(heap::generation(), AtomicOrdering::Release);
     heap::release_roots(class_roots);
     heap::release_roots(method_roots);
     class
@@ -2937,6 +3431,8 @@ fn lru_wrapper_class() -> i64 {
 
 /// Wraps `user_function` in a real `_lru_cache_wrapper`.
 pub(crate) fn new_lru_cache(user_function: i64, maxsize: Option<i64>, typed: bool) -> i64 {
+    // CPython clamps negative `maxsize` to 0 (no caching) instead of raising.
+    let maxsize = maxsize.map(|limit| limit.max(0));
     let class = lru_wrapper_class();
     let roots = heap::root_values(&[class, user_function]);
     let instance = value::instance_new(class);
@@ -2945,15 +3441,27 @@ pub(crate) fn new_lru_cache(user_function: i64, maxsize: Option<i64>, typed: boo
         Some(limit) => crate::core::ops::int_result(limit),
         None => NONE,
     };
+    heap::push_scoped_root(maxsize_value);
     let cache = value::dict_new(Vec::new());
-    let order = value::list_new(Vec::new());
-    let fields = heap::root_values(&[maxsize_value, cache, order]);
+    let fields = heap::root_values(&[cache]);
+    let state = value::lru_cache_state_new(LruCacheState {
+        cache,
+        wrapped: user_function,
+        maxsize,
+        typed,
+        hits: 0,
+        misses: 0,
+        head: LRU_EMPTY,
+        tail: LRU_EMPTY,
+        nodes: Vec::new(),
+        free: Vec::new(),
+        live_len: 0,
+        generation: 0,
+    });
+    heap::push_scoped_root(state);
     value::instance_setattr(instance, "maxsize".to_string(), maxsize_value);
     value::instance_setattr(instance, "typed".to_string(), value::bool_value(typed));
-    value::instance_setattr(instance, LRU_CACHE.to_string(), cache);
-    value::instance_setattr(instance, LRU_ORDER.to_string(), order);
-    set_counter(instance, LRU_HITS, 0);
-    set_counter(instance, LRU_MISSES, 0);
+    value::instance_setattr_str(instance, LRU_STATE_ATTR, state);
     let result = copy_callable_metadata(instance, user_function);
     heap::release_roots(fields);
     heap::release_roots(inner);
@@ -2997,6 +3505,7 @@ fn lru_decorator_class() -> i64 {
 }
 
 fn new_lru_decorator(maxsize: Option<i64>, typed: bool) -> i64 {
+    let maxsize = maxsize.map(|limit| limit.max(0));
     let class = lru_decorator_class();
     let roots = heap::root_values(&[class]);
     let instance = value::instance_new(class);
@@ -3005,10 +3514,9 @@ fn new_lru_decorator(maxsize: Option<i64>, typed: bool) -> i64 {
         Some(limit) => crate::core::ops::int_result(limit),
         None => NONE,
     };
-    let fields = heap::root_values(&[maxsize_value]);
+    heap::push_scoped_root(maxsize_value);
     value::instance_setattr(instance, "maxsize".to_string(), maxsize_value);
     value::instance_setattr(instance, "typed".to_string(), value::bool_value(typed));
-    heap::release_roots(fields);
     heap::release_roots(inner);
     heap::release_roots(roots);
     instance
@@ -3031,8 +3539,8 @@ fn lru_cache_new(args: &[i64]) -> i64 {
         None => Some(128),
         Some(item) if item == NONE => None,
         Some(item) => match value::as_integer(item) {
-            Some(limit) if limit >= 0 => Some(limit),
-            Some(_) => return exc::raise_with_message(VALUE_ERROR, "maxsize must be non-negative"),
+            // CPython clamps a negative `maxsize` to 0 instead of raising.
+            Some(limit) => Some(limit.max(0)),
             None => {
                 return exc::raise_with_message(
                     TYPE_ERROR,

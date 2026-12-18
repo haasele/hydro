@@ -2771,6 +2771,9 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
         }
     }
     if let Some(instance) = value::as_instance(function) {
+        if let Some(result) = crate::modules::functools::lru_try_call(function, argc, argv) {
+            return result;
+        }
         if value::class_lookup(instance.class, "__call__").is_some() {
             return methods::call(function, b"__call__".as_ptr(), "__call__".len(), argc, argv);
         }
@@ -4265,6 +4268,11 @@ pub(crate) fn call_kw(
     // `functools.singledispatch` dispatcher forwards `**kwargs` to the
     // selected implementation.
     if let Some(instance) = value::as_instance(function) {
+        if let Some(result) =
+            crate::modules::functools::lru_try_call_kw(function, argc, argv, kwargc, kw_argv)
+        {
+            return result;
+        }
         if value::class_lookup(instance.class, "__call__").is_some() {
             return methods::call_kw(
                 function,

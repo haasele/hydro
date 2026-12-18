@@ -2013,6 +2013,14 @@ unsafe fn push_white_children(addr: usize, addresses: &AddressSet, out: &mut Vec
                 push(item);
             }
         }
+        ObjDataRef::LruCache(state) => {
+            push(state.cache);
+            push(state.wrapped);
+            for node in &state.nodes {
+                push(node.key);
+                push(node.value);
+            }
+        }
         ObjDataRef::DictView(state) => push(state.dict),
         ObjDataRef::MemoryView(state) => {
             push(state.buffer);
@@ -5153,6 +5161,7 @@ unsafe fn trace(addr: usize) {
         | crate::value::KIND_SET
         | crate::value::KIND_DEFAULTDICT
         | crate::value::KIND_DEQUE
+        | crate::value::KIND_LRU_CACHE
         | crate::value::KIND_ARG_PARSER
         | crate::value::KIND_NAMESPACE
         | crate::value::KIND_STR_BUILDER
@@ -5197,6 +5206,17 @@ unsafe fn trace(addr: usize) {
                     // cannot change before the black transition.
                     for &item in state.live_items() {
                         mark_value(item);
+                    }
+                }
+                ObjDataRef::LruCache(state) => {
+                    // The cache dict keeps its keys; the native nodes hold the
+                    // cached values and keys too. Evicted/cleared nodes store
+                    // `NONE`, so every node edge is safe to mark.
+                    mark_value(state.cache);
+                    mark_value(state.wrapped);
+                    for node in &state.nodes {
+                        mark_value(node.key);
+                        mark_value(node.value);
                     }
                 }
                 ObjDataRef::ArgParser(parser) => {
@@ -5658,6 +5678,7 @@ unsafe fn trace(addr: usize) {
                 | ObjDataRef::Set(_)
                 | ObjDataRef::DefaultDict(_)
                 | ObjDataRef::Deque(_)
+                | ObjDataRef::LruCache(_)
                 | ObjDataRef::ArgParser(_)
                 | ObjDataRef::Namespace(_)
                 | ObjDataRef::Queue(_)

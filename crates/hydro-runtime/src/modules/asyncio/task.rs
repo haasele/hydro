@@ -70,14 +70,16 @@ fn state_ensure() {
             None => true,
         };
         if needs {
-            let loop_slot = heap::add_persistent_root(NONE);
-            let task_slot = heap::add_persistent_root(NONE);
+            // Allocate root slots lazily on the first non-`None` value. A
+            // cached slot holding `None` can be trimmed by another owner's
+            // `remove_persistent_root`, leaving a stale index; keeping no
+            // slots while the loop/task is absent avoids that.
             *slot = Some(TaskThreadState {
                 generation,
                 running_loop: NONE,
                 task: NONE,
-                loop_slot,
-                task_slot,
+                loop_slot: usize::MAX,
+                task_slot: usize::MAX,
             });
         }
     });
@@ -132,7 +134,16 @@ pub(crate) fn set_running_loop_state(loop_obj: i64) {
     STATE.with(|cell| {
         if let Some(state) = cell.borrow_mut().as_mut() {
             state.running_loop = loop_obj;
-            heap::set_persistent_root(state.loop_slot, loop_obj);
+            if loop_obj == NONE {
+                if state.loop_slot != usize::MAX {
+                    heap::remove_persistent_root(state.loop_slot);
+                    state.loop_slot = usize::MAX;
+                }
+            } else if state.loop_slot == usize::MAX {
+                state.loop_slot = heap::add_persistent_root(loop_obj);
+            } else {
+                heap::set_persistent_root(state.loop_slot, loop_obj);
+            }
         }
     });
 }
@@ -147,7 +158,16 @@ fn set_running_task_state(task: i64) {
     STATE.with(|cell| {
         if let Some(state) = cell.borrow_mut().as_mut() {
             state.task = task;
-            heap::set_persistent_root(state.task_slot, task);
+            if task == NONE {
+                if state.task_slot != usize::MAX {
+                    heap::remove_persistent_root(state.task_slot);
+                    state.task_slot = usize::MAX;
+                }
+            } else if state.task_slot == usize::MAX {
+                state.task_slot = heap::add_persistent_root(task);
+            } else {
+                heap::set_persistent_root(state.task_slot, task);
+            }
         }
     });
 }

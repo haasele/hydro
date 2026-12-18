@@ -6,6 +6,34 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (P24 lru_cache and async generators)
+
+### Performance
+- `functools.lru_cache` now keeps its cache in a native `KIND_LRU_CACHE`
+  payload: a Hydro dict maps keys to intrusive doubly-linked LRU nodes,
+  with hit/miss counters and the wrapped callable traced by the collector.
+  Calls dispatch directly from `builtins::call`/`call_kw` without the
+  generic instance-call binder; single positional `int`/`str` keys reuse the
+  argument itself exactly like CPython `_make_key`, bounded caches touch and
+  evict in O(1), and key hashes are computed once per invocation. Release
+  benchmarks (`lru_cache` recursion/clear script: before 1150.8 ns/call JIT,
+  1149.2 AOT; after 239.3 / 226.3 ns/call; micro hit 82.5 ns, bounded hit
+  103.2 ns, miss 1005.9 ns; CPython 3.14.9: 47.9 ns/call).
+- `async for` over an async generator fuses the generated
+  `await aiter.__anext__()` shape through the existing `hydro_method` ABI:
+  the runtime drives a transient awaitable state through one fiber resume
+  with no per-item awaitable allocation or `__del__` finalizer. Explicit
+  `__anext__()`/`asend()` awaitables keep the compact hidden-state form
+  and all reuse/running/close semantics. Release benchmark (100,000 yields
+  with `asyncio.run`): before 2187.3 ns/item JIT / 2182.1 AOT; after 114.7 /
+  100.1 ns/item (CPython 3.14.9: 89.0 ns/item).
+- `tests/modules/lru_cache_fast.py` and `tests/modules/agen_fast.py`
+  differentially cover cache_info/clear/parameters, typed/untyped keys,
+  bounds/eviction, kwargs, exceptions, reentrancy, maxsize 0, pickle
+  roundtrip, asend/athrow/aclose, StopAsyncIteration, break/finally cleanup,
+  nested loops, interleaved awaits and awaitable type names against CPython
+  3.14.9; both pass JIT/AOT and the GC threshold/stress checks.
+
 ## Unreleased (P23 fast collections.deque)
 
 ### Performance

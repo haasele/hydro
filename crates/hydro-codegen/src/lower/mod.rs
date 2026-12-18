@@ -8648,6 +8648,20 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 self.lower_deferred_call(callee.as_deref(), args)
             }
             ExprKind::Await { value } => {
+                if let ExprKind::IndirectCall { callee, args, star } = &value.kind {
+                    if let ExprKind::GetAttr { object, name } = &callee.kind {
+                        if name == "__anext__" && args.is_empty() && star.is_none() {
+                            return self.lower_method_call(
+                                object,
+                                "\u{0}hydro_anext_await",
+                                &[],
+                                None,
+                                &[],
+                                None,
+                            );
+                        }
+                    }
+                }
                 let mark = self.scratch_mark();
                 let value = self.lower_expr(value)?;
                 self.scratch_push(value)?;

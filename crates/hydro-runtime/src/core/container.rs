@@ -601,7 +601,14 @@ impl DictData {
 
     /// Position of the entry whose key equals `key` under Python equality.
     pub(crate) fn find(&self, key: i64) -> Option<usize> {
-        self.find_hashed(key_hash(key), key)
+        self.find_hashed_key(key_hash(key), key)
+    }
+
+    /// Position of the entry whose key equals `key`, using a hash already
+    /// computed by the caller (known-hash lookup, e.g. `lru_cache`).
+    #[inline]
+    pub(crate) fn find_hashed_key(&self, hash: u64, key: i64) -> Option<usize> {
+        self.find_hashed(hash, key)
     }
 
     #[inline]
@@ -653,10 +660,29 @@ impl DictData {
 
     /// Overwrites the value of an existing key (keeping its position) or
     /// appends a new entry. Returns `true` when a new entry was appended.
+    /// A raising user `__hash__`/`__eq__` leaves the dict untouched.
     pub(crate) fn set(&mut self, key: i64, value: i64) -> bool {
+        let pending_before = exc::pending();
         let hash = key_hash(key);
+        if !pending_before && exc::pending() {
+            return false;
+        }
+        self.set_hashed(hash, key, value)
+    }
+
+    /// [`set`] using a caller-computed key hash. Returns `true` when a new
+    /// entry was appended; an equality probe that raises leaves the dict
+    /// untouched and the exception pending.
+    pub(crate) fn set_hashed(&mut self, hash: u64, key: i64, value: i64) -> bool {
+        let pending_before = exc::pending();
         if let Some(position) = self.find_hashed(hash, key) {
+            if !pending_before && exc::pending() {
+                return false;
+            }
             self.entries[position].1 = value;
+            return false;
+        }
+        if !pending_before && exc::pending() {
             return false;
         }
         self.push_entry(hash, key, value);
@@ -750,7 +776,23 @@ impl DictData {
     /// Removes the entry for `key` in expected O(1) time, leaving a tombstone
     /// at its position so later live entries keep their insertion order.
     pub(crate) fn remove(&mut self, key: i64) -> Option<(i64, i64)> {
-        let position = self.find(key)?;
+        let pending_before = exc::pending();
+        let hash = key_hash(key);
+        if !pending_before && exc::pending() {
+            return None;
+        }
+        self.remove_hashed(hash, key)
+    }
+
+    /// [`remove`] using a caller-computed key hash, so deletion does not
+    /// re-enter a user `__hash__`. A raising equality probe leaves the dict
+    /// untouched and the exception pending.
+    pub(crate) fn remove_hashed(&mut self, hash: u64, key: i64) -> Option<(i64, i64)> {
+        let pending_before = exc::pending();
+        let position = self.find_hashed(hash, key)?;
+        if !pending_before && exc::pending() {
+            return None;
+        }
         let pair = self.entries[position];
         self.erase_position(position);
         self.entries[position] = (NONE, NONE);

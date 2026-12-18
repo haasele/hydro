@@ -191,6 +191,10 @@ pub(crate) const KIND_SEMLOCK: u32 = 50;
 /// `collections.deque`; holds the live items in a mutable native state. The
 /// state object is a graph-locked mutable container and traces its live items.
 pub(crate) const KIND_DEQUE: u32 = 51;
+/// `functools._lru_cache_wrapper`; holds the cache dict, intrusive LRU nodes
+/// and counters. The state is a graph-locked mutable object and traces its
+/// cached keys, values and wrapped callable.
+pub(crate) const KIND_LRU_CACHE: u32 = 52;
 
 /// Function flag: created by `async def`, a call produces a coroutine.
 pub(crate) const FUNCTION_FLAG_ASYNC: u32 = 1;
@@ -7205,6 +7209,8 @@ pub(crate) enum ObjData {
     DefaultDict(crate::modules::collections::DefaultDictState),
     /// `collections.deque`; traces its live items.
     Deque(crate::modules::collections::DequeState),
+    /// `functools._lru_cache_wrapper`; traces its cache and linked nodes.
+    LruCache(crate::modules::functools::LruCacheState),
     /// Compiled `re.Pattern`; no Hydro children.
     Pattern(crate::modules::re::PatternState),
     /// `re.Match`; no Hydro children.
@@ -7583,6 +7589,7 @@ pub(crate) enum ObjDataRef<'a> {
     Namespace(&'a NamespaceState),
     DefaultDict(&'a crate::modules::collections::DefaultDictState),
     Deque(&'a crate::modules::collections::DequeState),
+    LruCache(&'a crate::modules::functools::LruCacheState),
     Pattern(&'a crate::modules::re::PatternState),
     Match(&'a crate::modules::re::MatchState),
     Socket(&'a crate::modules::socket::SocketState),
@@ -7646,6 +7653,7 @@ pub(crate) enum ObjDataMut<'a> {
     Namespace(&'a mut NamespaceState),
     DefaultDict(&'a mut crate::modules::collections::DefaultDictState),
     Deque(&'a mut crate::modules::collections::DequeState),
+    LruCache(&'a mut crate::modules::functools::LruCacheState),
     Pattern(&'a mut crate::modules::re::PatternState),
     Match(&'a mut crate::modules::re::MatchState),
     Socket(&'a mut crate::modules::socket::SocketState),
@@ -7760,6 +7768,9 @@ impl HydroObj {
                 KIND_DEQUE => {
                     ObjDataRef::Deque(&*(payload as *const crate::modules::collections::DequeState))
                 }
+                KIND_LRU_CACHE => ObjDataRef::LruCache(
+                    &*(payload as *const crate::modules::functools::LruCacheState),
+                ),
                 KIND_PATTERN => {
                     ObjDataRef::Pattern(&*(payload as *const crate::modules::re::PatternState))
                 }
@@ -7859,6 +7870,9 @@ impl HydroObj {
                 KIND_DEQUE => ObjDataMut::Deque(
                     &mut *(payload as *mut crate::modules::collections::DequeState),
                 ),
+                KIND_LRU_CACHE => ObjDataMut::LruCache(
+                    &mut *(payload as *mut crate::modules::functools::LruCacheState),
+                ),
                 KIND_PATTERN => {
                     ObjDataMut::Pattern(&mut *(payload as *mut crate::modules::re::PatternState))
                 }
@@ -7952,6 +7966,11 @@ macro_rules! for_each_payload_type {
             crate::modules::collections::DefaultDictState
         );
         $m!(KIND_DEQUE, Deque, crate::modules::collections::DequeState);
+        $m!(
+            KIND_LRU_CACHE,
+            LruCache,
+            crate::modules::functools::LruCacheState
+        );
         $m!(KIND_PATTERN, Pattern, crate::modules::re::PatternState);
         $m!(KIND_MATCH, Match, crate::modules::re::MatchState);
         $m!(KIND_SOCKET, Socket, crate::modules::socket::SocketState);
@@ -8089,6 +8108,7 @@ pub(crate) unsafe fn write_payload(kind: u32, data: ObjData, dst: *mut u8) {
         KIND_NAMESPACE, Namespace, NamespaceState,
         KIND_DEFAULTDICT, DefaultDict, crate::modules::collections::DefaultDictState,
         KIND_DEQUE, Deque, crate::modules::collections::DequeState,
+        KIND_LRU_CACHE, LruCache, crate::modules::functools::LruCacheState,
         KIND_PATTERN, Pattern, crate::modules::re::PatternState,
         KIND_MATCH, Match, crate::modules::re::MatchState,
         KIND_SOCKET, Socket, crate::modules::socket::SocketState,
@@ -9138,6 +9158,11 @@ pub(crate) fn semlock_new(state: crate::modules::multiprocessing::semlock::SemLo
 /// Allocates a `collections.deque` state object.
 pub(crate) fn deque_state_new(state: crate::modules::collections::DequeState) -> i64 {
     alloc(KIND_DEQUE, ObjData::Deque(state))
+}
+
+/// Allocates a `functools._lru_cache_wrapper` state object.
+pub(crate) fn lru_cache_state_new(state: crate::modules::functools::LruCacheState) -> i64 {
+    alloc(KIND_LRU_CACHE, ObjData::LruCache(state))
 }
 
 /// CPython `code.co_flags` bits (`Include/cpython/code.h`). Codegen already
@@ -11331,6 +11356,19 @@ pub(crate) fn deque_state_mut(
     let obj: &'static mut HydroObj = unsafe { &mut *((v & !TAG_MASK) as *mut HydroObj) };
     match obj.data_mut() {
         ObjDataMut::Deque(state) => Some(ContainerGuard::new(state, graph)),
+        _ => None,
+    }
+}
+
+/// Returns exclusive access to a `functools._lru_cache_wrapper`'s native state.
+pub(crate) fn lru_cache_state_mut(
+    v: i64,
+) -> Option<ContainerGuard<crate::modules::functools::LruCacheState>> {
+    let graph = lock_container(v, KIND_LRU_CACHE)?;
+    // SAFETY: see `list_items_mut`.
+    let obj: &'static mut HydroObj = unsafe { &mut *((v & !TAG_MASK) as *mut HydroObj) };
+    match obj.data_mut() {
+        ObjDataMut::LruCache(state) => Some(ContainerGuard::new(state, graph)),
         _ => None,
     }
 }
@@ -16506,7 +16544,11 @@ pub(crate) fn function_type_params(function: i64) -> i64 {
     let Some(func) = as_function(function) else {
         return tuple_new(Vec::new());
     };
-    match func.metadata.lock().type_params {
+    // Release the metadata lock before allocating the empty tuple: the
+    // collector traces function metadata through this same non-reentrant
+    // mutex, so an allocation under the guard deadlocks under GC stress.
+    let params = func.metadata.lock().type_params;
+    match params {
         Some(params) => params,
         None => tuple_new(Vec::new()),
     }
@@ -17472,6 +17514,8 @@ pub(crate) fn type_name(v: i64) -> &'static str {
             Some(ObjDataRef::DefaultDict(_)) => "defaultdict",
             // Internal deque state is never user-exposed; report a sane name.
             Some(ObjDataRef::Deque(_)) => "deque",
+            // Internal lru_cache state is never user-exposed either.
+            Some(ObjDataRef::LruCache(_)) => "object",
             Some(ObjDataRef::Pattern(_)) => "Pattern",
             Some(ObjDataRef::Match(_)) => "Match",
             Some(ObjDataRef::Socket(_)) => "socket",
@@ -19538,6 +19582,8 @@ pub(crate) fn truthy(v: i64) -> bool {
             Some(ObjDataRef::DefaultDict(state)) => !state.pairs.is_empty(),
             // Internal deque state holds only live items; empty is falsy.
             Some(ObjDataRef::Deque(state)) => state.live_len() != 0,
+            // Internal lru_cache state is always truthy.
+            Some(ObjDataRef::LruCache(_)) => true,
             Some(ObjDataRef::Pattern(_)) | Some(ObjDataRef::Match(_)) => true,
             // A socket object is always truthy.
             Some(ObjDataRef::Socket(_)) => true,
@@ -20307,6 +20353,7 @@ pub(crate) fn to_string(v: i64) -> String {
                 ObjDataRef::Deque(_) => {
                     format!("<collections.deque object at 0x{:x}>", v as usize)
                 }
+                ObjDataRef::LruCache(_) => "<lru_cache state>".to_string(),
             };
         }
     }

@@ -118,11 +118,19 @@ pub(crate) fn call(
         return crate::fiber::recursion_error();
     };
     if let Some(method) = decode_name_borrowed(name, name_len) {
+        if method == HIDDEN_ANEXT_AWAIT {
+            return hydro_anext_await(obj);
+        }
+        if let Some(result) = asyncgen_try_call(obj, method, argc, argv) {
+            return result;
+        }
         if let Some(result) = crate::modules::collections::deque_try_call(obj, method, argc, argv) {
             return result;
         }
-    }
-    if let Some(result) = fast_bytes_method(obj, name, name_len, argc, argv) {
+        if let Some(result) = fast_bytes_method(obj, name, name_len, argc, argv) {
+            return result;
+        }
+    } else if let Some(result) = fast_bytes_method(obj, name, name_len, argc, argv) {
         return result;
     }
     if value::as_instance(obj).is_some() {
@@ -20165,22 +20173,46 @@ fn async_generator_method(obj: i64, method: &str, args: &[i64]) -> i64 {
 
 /// Class-namespace marker identifying an async-generator method awaitable.
 const AGEN_METHOD_MARKER: &str = "__asyncgen_method__";
-/// `0` while the awaitable has not run, `1` while driving, `2` once closed.
-const AGEN_METHOD_STATE: &str = "_state";
-/// The async generator the awaitable drives.
-const AGEN_METHOD_GENERATOR: &str = "_generator";
-/// Awaitable kind: `anext`, `asend`, `athrow` or `aclose`.
-const AGEN_METHOD_NAME: &str = "_method";
-/// Initial send value (`asend(value)`), or `None`.
-const AGEN_METHOD_SENDVAL: &str = "_sendval";
-/// Exception raised at the first resume (`athrow(exception)`), or `None`.
-const AGEN_METHOD_INJECT: &str = "_inject";
-/// Whether this is an `aclose()` awaitable (CPython's aclose mode).
-const AGEN_METHOD_CLOSING: &str = "_closing";
+/// Reserved (NUL-prefixed) instance attribute holding the awaitable's state.
+///
+/// The value is a flat six-element Hydro list:
+/// `[state, method, generator, sendval, inject, closing]`, created once when
+/// the awaitable is built and updated in place. Reserved names are invisible
+/// to `__dict__`/attribute lookup but traced by the collector like any other
+/// instance edge.
+const AGEN_STATE_ATTR: &str = "\u{0}agen_state";
+/// Reserved internal method name for `await obj.__anext__()` codegen fusion.
+///
+/// Routed through the ordinary `hydro_method` ABI: the runtime drives a
+/// transient async-generator state without allocating an awaitable instance.
+const HIDDEN_ANEXT_AWAIT: &str = "\u{0}hydro_anext_await";
+/// Position of the run state in the state list.
+const AGEN_STATE_SLOT: usize = 0;
+/// Position of the awaitable kind code in the state list.
+const AGEN_METHOD_SLOT: usize = 1;
+/// Position of the async generator value in the state list.
+const AGEN_GENERATOR_SLOT: usize = 2;
+/// Position of the initial `asend(value)` value in the state list.
+const AGEN_SENDVAL_SLOT: usize = 3;
+/// Position of the initial `athrow(exception)` value in the state list.
+const AGEN_INJECT_SLOT: usize = 4;
+/// Position of the `aclose()`-mode flag in the state list.
+const AGEN_CLOSING_SLOT: usize = 5;
+/// Number of elements in the state list.
+const AGEN_STATE_LEN: usize = 6;
 
 const AGEN_METHOD_INIT: i64 = 0;
 const AGEN_METHOD_ITER: i64 = 1;
 const AGEN_METHOD_CLOSED: i64 = 2;
+
+/// Awaitable kind code for `agen.__anext__()`.
+const AGEN_KIND_ANEXT: i64 = 0;
+/// Awaitable kind code for `agen.asend(value)`.
+const AGEN_KIND_ASEND: i64 = 1;
+/// Awaitable kind code for `agen.athrow(...)`.
+const AGEN_KIND_ATHROW: i64 = 2;
+/// Awaitable kind code for `agen.aclose()`.
+const AGEN_KIND_ACLOSE: i64 = 3;
 
 fn agen_int(value: i64) -> i64 {
     ops::int_result(value)
@@ -20222,18 +20254,81 @@ fn agen_native_method(
     (name.to_string(), function_value, MethodKind::Normal)
 }
 
+thread_local! {
+    /// Generation-keyed `(asend_class, athrow_class)` ids for this thread.
+    ///
+    /// Forgetful on heap reset (the generation changes). Any cached class is
+    /// also added to this thread's permanent roots, so a module-globals reset
+    /// that drops the registry entry cannot leave the cache pointing at a
+    /// collected class while the generation is unchanged.
+    static AGEN_CLASSES: Cell<(u64, i64, i64)> = const { Cell::new((u64::MAX, 0, 0)) };
+}
+
+/// Remembers a materialised awaitable class for this thread and generation.
+fn remember_asyncgen_class(asend: bool, class: i64) {
+    crate::heap::add_thread_root(class);
+    let generation = crate::heap::generation();
+    AGEN_CLASSES.with(|cache| {
+        let (cached_generation, mut asend_class, mut athrow_class) = cache.get();
+        if cached_generation == generation {
+            if asend {
+                asend_class = class;
+            } else {
+                athrow_class = class;
+            }
+            cache.set((generation, asend_class, athrow_class));
+        }
+    });
+}
+
+/// The awaitable classes already materialised in this heap generation.
+///
+/// Never constructs either class. Once a generation has been probed and both
+/// results are cached, repeated recognition costs two slot loads.
+fn asyncgen_classes() -> (i64, i64) {
+    let generation = crate::heap::generation();
+    AGEN_CLASSES.with(|cache| {
+        let (cached_generation, asend, athrow) = cache.get();
+        if cached_generation == generation {
+            return (asend, athrow);
+        }
+        let asend = crate::core::globals::registry_get("asyncio.AsyncGenASend").unwrap_or(0);
+        let athrow = crate::core::globals::registry_get("asyncio.AsyncGenAThrow").unwrap_or(0);
+        if asend != 0 {
+            crate::heap::add_thread_root(asend);
+        }
+        if athrow != 0 {
+            crate::heap::add_thread_root(athrow);
+        }
+        cache.set((generation, asend, athrow));
+        (asend, athrow)
+    })
+}
+
+/// The awaitable class of the requested kind already materialised in this heap
+/// generation, if any.
+fn asyncgen_cached_class(asend: bool) -> Option<i64> {
+    let (asend_class, athrow_class) = asyncgen_classes();
+    let class = if asend { asend_class } else { athrow_class };
+    (class != 0).then_some(class)
+}
+
 /// The cached awaitable class for an async-generator method.
 ///
 /// `asend` selects CPython's `async_generator_asend` (the object returned by
 /// `__anext__()`/`asend()`); otherwise the `async_generator_athrow` class
 /// (`athrow()` and `aclose()`) is built.
 fn asyncgen_method_class(asend: bool) -> i64 {
+    if let Some(cached) = asyncgen_cached_class(asend) {
+        return cached;
+    }
     let key = if asend {
         "asyncio.AsyncGenASend"
     } else {
         "asyncio.AsyncGenAThrow"
     };
     if let Some(cached) = crate::core::globals::registry_get(key) {
+        remember_asyncgen_class(asend, cached);
         return cached;
     }
     let mut methods = vec![
@@ -20298,6 +20393,7 @@ fn asyncgen_method_class(asend: bool) -> i64 {
     crate::core::globals::registry_set(key, class);
     crate::heap::release_roots(class_roots);
     crate::heap::release_roots(roots);
+    remember_asyncgen_class(asend, class);
     class
 }
 
@@ -20310,31 +20406,118 @@ pub(crate) fn asyncgen_method_awaitable(
     closing: bool,
 ) -> i64 {
     let asend = matches!(method, "anext" | "asend");
+    let kind = match method {
+        "anext" => AGEN_KIND_ANEXT,
+        "asend" => AGEN_KIND_ASEND,
+        "athrow" => AGEN_KIND_ATHROW,
+        _ => AGEN_KIND_ACLOSE,
+    };
     let class = asyncgen_method_class(asend);
     let roots = crate::heap::root_values(&[class, generator, sendval, inject]);
     let instance = value::instance_new(class);
-    let instance_roots = crate::heap::root_values(&[instance]);
-    value::instance_setattr(
-        instance,
-        AGEN_METHOD_STATE.to_string(),
+    crate::heap::push_scoped_root(instance);
+    let state = value::list_new(vec![
         agen_int(AGEN_METHOD_INIT),
-    );
-    value::instance_setattr(instance, AGEN_METHOD_GENERATOR.to_string(), generator);
-    value::instance_setattr(
-        instance,
-        AGEN_METHOD_NAME.to_string(),
-        value::str_alloc(method.to_string()),
-    );
-    value::instance_setattr(instance, AGEN_METHOD_SENDVAL.to_string(), sendval);
-    value::instance_setattr(instance, AGEN_METHOD_INJECT.to_string(), inject);
-    value::instance_setattr(
-        instance,
-        AGEN_METHOD_CLOSING.to_string(),
+        agen_int(kind),
+        generator,
+        sendval,
+        inject,
         value::bool_value(closing),
-    );
-    crate::heap::release_roots(instance_roots);
+    ]);
+    // The reserved attribute name needs no Hydro allocation, so the state list
+    // is linked into the rooted instance before any further allocation.
+    value::instance_setattr_str(instance, AGEN_STATE_ATTR, state);
     crate::heap::release_roots(roots);
     instance
+}
+
+/// Compact state of one async-generator method awaitable, read out of its
+/// reserved state list. No container guard is held across a resume or user
+/// code: callers copy the fields into this struct and write the run state back
+/// through [`AgenStateRef::set_state`].
+#[derive(Clone, Copy)]
+struct AgenStateRef {
+    /// The state list owning the fields, or `0` for a malformed instance
+    /// constructed without the reserved attribute.
+    container: i64,
+    /// `INIT`, `ITER` or `CLOSED`.
+    state: i64,
+    /// `AGEN_KIND_*`.
+    method: i64,
+    /// The async generator the awaitable drives.
+    generator: i64,
+    /// Initial send value (`asend(value)`), or `None`.
+    sendval: i64,
+    /// Exception raised at the first resume (`athrow(exception)`), or `None`.
+    inject: i64,
+    /// Whether this is an `aclose()` awaitable (CPython's aclose mode).
+    closing: bool,
+}
+
+impl AgenStateRef {
+    /// Reads the awaitable's state without retaining the container guard.
+    fn load(instance: i64) -> Self {
+        let Some(container) = value::instance_attr(instance, AGEN_STATE_ATTR) else {
+            return Self::missing();
+        };
+        let Some(items) = value::list_items_mut(container) else {
+            return Self::missing();
+        };
+        if items.len() < AGEN_STATE_LEN {
+            return Self::missing();
+        }
+        let state = value::as_integer(items[AGEN_STATE_SLOT]).unwrap_or(AGEN_METHOD_INIT);
+        let method = value::as_integer(items[AGEN_METHOD_SLOT]).unwrap_or(AGEN_KIND_ACLOSE);
+        let generator = items[AGEN_GENERATOR_SLOT];
+        let sendval = items[AGEN_SENDVAL_SLOT];
+        let inject = items[AGEN_INJECT_SLOT];
+        let closing = items[AGEN_CLOSING_SLOT] == value::TRUE;
+        drop(items);
+        Self {
+            container,
+            state,
+            method,
+            generator,
+            sendval,
+            inject,
+            closing,
+        }
+    }
+
+    /// A malformed awaitable without the reserved state attribute behaves like
+    /// a default-initialised `aclose` wait: its first resume reports the
+    /// missing async generator, matching the previous per-attribute defaults.
+    fn missing() -> Self {
+        Self {
+            container: 0,
+            state: AGEN_METHOD_INIT,
+            method: AGEN_KIND_ACLOSE,
+            generator: NONE,
+            sendval: NONE,
+            inject: NONE,
+            closing: false,
+        }
+    }
+
+    /// Publishes a new run state. Only the immediate integer slot changes, so
+    /// no GC insertion barrier is required.
+    fn set_state(&mut self, state: i64) {
+        self.state = state;
+        if self.container == 0 {
+            return;
+        }
+        if let Some(mut items) = value::list_items_mut(self.container) {
+            if items.len() > AGEN_STATE_SLOT {
+                items[AGEN_STATE_SLOT] = agen_int(state);
+            }
+        }
+    }
+}
+
+/// Whether `class` is exactly one of the cached awaitable classes.
+fn asyncgen_class_flags(class: i64) -> (bool, bool) {
+    let (asend, athrow) = asyncgen_classes();
+    (asend != 0 && asend == class, athrow != 0 && athrow == class)
 }
 
 /// Whether `value` is one of the async-generator method awaitables.
@@ -20342,63 +20525,138 @@ fn is_asyncgen_method(value: i64) -> bool {
     let Some(instance) = value::as_instance(value) else {
         return false;
     };
+    let class = instance.class;
+    let (asend, athrow) = asyncgen_class_flags(class);
+    if asend || athrow {
+        return true;
+    }
+    // Subclasses of the awaitable classes (not constructible from Python, but
+    // still recognised by the class marker) keep the slow path.
     matches!(
-        value::class_lookup(instance.class, AGEN_METHOD_MARKER),
+        value::class_lookup(class, AGEN_METHOD_MARKER),
         Some(value::ClassEntry::Attr(marker)) if marker == value::TRUE
     )
 }
 
-fn agen_attr(instance: i64, name: &str) -> i64 {
-    value::instance_attr(instance, name).unwrap_or(NONE)
+/// Fast method dispatch for async generators and their method awaitables.
+///
+/// Handles only the exact arities supported by the native methods; anything
+/// else (wrong arity, missing argument buffer, unrelated receiver) returns
+/// `None` so the generic dispatcher reports its usual errors.
+fn asyncgen_try_call(obj: i64, method: &str, argc: usize, argv: *const i64) -> Option<i64> {
+    if !value::is_heap(obj) {
+        return None;
+    }
+    // SAFETY: the heap tag was checked; the receiver is rooted by this call.
+    let header = (unsafe { value::as_obj(obj) })?;
+    if header.kind == value::KIND_FIBER {
+        let fiber = value::as_fiber(obj)?;
+        if fiber.kind != crate::fiber::FiberKind::AsyncGenerator {
+            return None;
+        }
+        if argc > 0 && argv.is_null() {
+            return None;
+        }
+        return match method {
+            "__aiter__" if argc == 0 => Some(obj),
+            "__anext__" if argc == 0 => {
+                Some(asyncgen_method_awaitable(obj, "anext", NONE, NONE, false))
+            }
+            "asend" if argc == 1 => {
+                // SAFETY: argc == 1 and argv was checked non-null above.
+                let value = unsafe { *argv };
+                Some(asyncgen_method_awaitable(obj, "asend", value, NONE, false))
+            }
+            "aclose" if argc == 0 => {
+                Some(asyncgen_method_awaitable(obj, "aclose", NONE, NONE, true))
+            }
+            "athrow" if (1..=3).contains(&argc) => {
+                // SAFETY: argc is 1..=3 and argv was checked non-null above.
+                let args = unsafe { std::slice::from_raw_parts(argv, argc) };
+                Some(athrow_method(obj, args))
+            }
+            _ => None,
+        };
+    }
+    if header.kind != value::KIND_INSTANCE {
+        return None;
+    }
+    if !matches!(
+        method,
+        "send" | "throw" | "close" | "__await__" | "__next__"
+    ) {
+        return None;
+    }
+    let instance = value::as_instance(obj)?;
+    let (asend, athrow) = asyncgen_class_flags(instance.class);
+    if !asend && !athrow {
+        return None;
+    }
+    if argc > 0 && argv.is_null() {
+        return None;
+    }
+    match method {
+        "send" if argc == 1 => {
+            // SAFETY: argc == 1 and argv was checked non-null above.
+            Some(agen_wrapper_resume(obj, unsafe { *argv }, NONE))
+        }
+        "throw" if (1..=3).contains(&argc) => {
+            // SAFETY: argc is 1..=3 and argv was checked non-null above.
+            let (typ, val, tb) = unsafe {
+                (
+                    *argv,
+                    if argc > 1 { *argv.add(1) } else { NONE },
+                    if argc > 2 { *argv.add(2) } else { NONE },
+                )
+            };
+            let exception = exception_from_throw(typ, val, tb);
+            if exc::pending() {
+                return Some(NONE);
+            }
+            Some(agen_wrapper_resume(obj, NONE, exception))
+        }
+        "close" if argc == 0 => Some(agen_wrapper_close(obj)),
+        "__await__" if argc == 0 => Some(obj),
+        "__next__" if argc == 0 && asend => Some(agen_wrapper_resume(obj, NONE, NONE)),
+        _ => None,
+    }
 }
 
-fn agen_state(instance: i64) -> i64 {
-    value::as_integer(agen_attr(instance, AGEN_METHOD_STATE)).unwrap_or(AGEN_METHOD_INIT)
-}
-
-fn agen_set_state(instance: i64, state: i64) {
-    value::instance_setattr(instance, AGEN_METHOD_STATE.to_string(), agen_int(state));
-}
-
-fn agen_method_name(instance: i64) -> String {
-    value::as_str(agen_attr(instance, AGEN_METHOD_NAME))
-        .map(str::to_string)
-        .unwrap_or_else(|| "aclose".to_string())
-}
-
-fn agen_is_closing(instance: i64) -> bool {
-    value::truthy(agen_attr(instance, AGEN_METHOD_CLOSING))
-}
-
-fn agen_generator(instance: i64) -> i64 {
-    agen_attr(instance, AGEN_METHOD_GENERATOR)
-}
-
-fn agen_reuse_message(instance: i64) -> &'static str {
-    match agen_method_name(instance).as_str() {
-        "anext" | "asend" => "cannot reuse already awaited __anext__()/asend()",
+fn agen_reuse_message(method: i64) -> &'static str {
+    match method {
+        AGEN_KIND_ANEXT | AGEN_KIND_ASEND => "cannot reuse already awaited __anext__()/asend()",
         _ => "cannot reuse already awaited aclose()/athrow()",
     }
 }
 
-fn agen_running_message(instance: i64) -> &'static str {
-    match agen_method_name(instance).as_str() {
-        "anext" | "asend" => "anext(): asynchronous generator is already running",
-        "aclose" => "aclose(): asynchronous generator is already running",
+fn agen_running_message(method: i64) -> &'static str {
+    match method {
+        AGEN_KIND_ANEXT | AGEN_KIND_ASEND => "anext(): asynchronous generator is already running",
+        AGEN_KIND_ACLOSE => "aclose(): asynchronous generator is already running",
         _ => "athrow(): asynchronous generator is already running",
     }
 }
 
 /// Marks the awaitable closed and, when it was driving the generator, releases
 /// its ownership (`ag_running_async`).
-fn agen_close_out(instance: i64) {
-    let generator = agen_generator(instance);
+fn agen_close_out(state: &mut AgenStateRef) {
+    // Read the live run state while closing: a re-entrant resume during the
+    // generator body can have changed it since the snapshot.
+    let mut current = state.state;
+    if state.container != 0 {
+        if let Some(mut items) = value::list_items_mut(state.container) {
+            if items.len() > AGEN_STATE_SLOT {
+                current = value::as_integer(items[AGEN_STATE_SLOT]).unwrap_or(current);
+                items[AGEN_STATE_SLOT] = agen_int(AGEN_METHOD_CLOSED);
+            }
+        }
+    }
+    state.state = AGEN_METHOD_CLOSED;
     // A wrapper that failed its `INIT` running check never owned the
     // generator; clearing the flag here would steal it from the active owner.
-    if agen_state(instance) == AGEN_METHOD_ITER {
-        crate::fiber::set_agen_running_async(generator, false);
+    if current == AGEN_METHOD_ITER {
+        crate::fiber::set_agen_running_async(state.generator, false);
     }
-    agen_set_state(instance, AGEN_METHOD_CLOSED);
 }
 
 fn agen_detached(tag: u32, message: &str) -> i64 {
@@ -20439,32 +20697,34 @@ enum AgenWrapperStep {
 
 /// Resumes the awaitable. `value` is the send value, `thrown` an exception to
 /// raise at the suspension point (`NONE` when none).
-fn agen_wrapper_step(instance: i64, value: i64, thrown: i64) -> AgenWrapperStep {
-    let generator = agen_generator(instance);
-    let closing = agen_is_closing(instance);
-    let state = agen_state(instance);
-    if state == AGEN_METHOD_CLOSED {
-        return AgenWrapperStep::Failed(agen_detached(RUNTIME_ERROR, agen_reuse_message(instance)));
+fn agen_wrapper_step(state: &mut AgenStateRef, value: i64, thrown: i64) -> AgenWrapperStep {
+    let generator = state.generator;
+    let closing = state.closing;
+    if state.state == AGEN_METHOD_CLOSED {
+        return AgenWrapperStep::Failed(agen_detached(
+            RUNTIME_ERROR,
+            agen_reuse_message(state.method),
+        ));
     }
-    let (sent, inject) = if state == AGEN_METHOD_INIT {
+    let (sent, inject) = if state.state == AGEN_METHOD_INIT {
         if crate::fiber::agen_running_async(generator) {
-            agen_set_state(instance, AGEN_METHOD_CLOSED);
+            state.set_state(AGEN_METHOD_CLOSED);
             return AgenWrapperStep::Failed(agen_detached(
                 RUNTIME_ERROR,
-                agen_running_message(instance),
+                agen_running_message(state.method),
             ));
         }
         if closing {
             crate::fiber::agen_mark_closed(generator);
         }
-        agen_set_state(instance, AGEN_METHOD_ITER);
+        state.set_state(AGEN_METHOD_ITER);
         if thrown != NONE {
             (NONE, thrown)
         } else if closing {
             (NONE, agen_detached(exc::GENERATOR_EXIT, ""))
         } else {
-            let sendval = agen_attr(instance, AGEN_METHOD_SENDVAL);
-            let inject = agen_attr(instance, AGEN_METHOD_INJECT);
+            let sendval = state.sendval;
+            let inject = state.inject;
             (if value != NONE { value } else { sendval }, inject)
         }
     } else if thrown != NONE {
@@ -20492,24 +20752,25 @@ fn agen_wrapper_step(instance: i64, value: i64, thrown: i64) -> AgenWrapperStep 
 /// claims the generator and reports `StopIteration`, so awaiting
 /// `athrow()`/`aclose()` on an exhausted generator completes normally, while
 /// an `asend()`/`__anext__()` awaitable still reports `StopAsyncIteration`.
-fn agen_athrow_on_finished(instance: i64) -> bool {
-    !agen_is_closing(instance)
-        && crate::fiber::agen_is_finished(agen_generator(instance))
-        && agen_method_name(instance) == "athrow"
+fn agen_athrow_on_finished(state: &AgenStateRef) -> bool {
+    !state.closing
+        && state.method == AGEN_KIND_ATHROW
+        && crate::fiber::agen_is_finished(state.generator)
 }
 
 /// `send`/`throw`/`__next__` of an async-generator method awaitable.
 fn agen_wrapper_resume(instance: i64, value: i64, thrown: i64) -> i64 {
-    let generator = agen_generator(instance);
-    let closing = agen_is_closing(instance);
-    let finished_athrow = agen_athrow_on_finished(instance);
-    match agen_wrapper_step(instance, value, thrown) {
+    let mut state = AgenStateRef::load(instance);
+    let generator = state.generator;
+    let closing = state.closing;
+    let finished_athrow = agen_athrow_on_finished(&state);
+    match agen_wrapper_step(&mut state, value, thrown) {
         AgenWrapperStep::Sent(value) => {
             crate::fiber::set_agen_running_async(generator, true);
             value
         }
         AgenWrapperStep::Item(item) => {
-            agen_close_out(instance);
+            agen_close_out(&mut state);
             exc::raise_stop_iteration(item)
         }
         AgenWrapperStep::Request => {
@@ -20517,7 +20778,7 @@ fn agen_wrapper_resume(instance: i64, value: i64, thrown: i64) -> i64 {
             NONE
         }
         AgenWrapperStep::Done(_) => {
-            agen_close_out(instance);
+            agen_close_out(&mut state);
             if closing || finished_athrow {
                 exc::raise_stop_iteration(NONE)
             } else {
@@ -20525,9 +20786,37 @@ fn agen_wrapper_resume(instance: i64, value: i64, thrown: i64) -> i64 {
             }
         }
         AgenWrapperStep::Failed(error) => {
-            agen_close_out(instance);
+            agen_close_out(&mut state);
             if closing && agen_close_suppresses(error) {
                 exc::raise_stop_iteration(NONE)
+            } else {
+                agen_raise_detached(error)
+            }
+        }
+    }
+}
+
+/// `close` of an async-generator method awaitable.
+fn agen_wrapper_close(instance: i64) -> i64 {
+    let mut state = AgenStateRef::load(instance);
+    if state.state == AGEN_METHOD_CLOSED {
+        return NONE;
+    }
+    let exception = agen_detached(exc::GENERATOR_EXIT, "");
+    match agen_wrapper_step(&mut state, NONE, exception) {
+        AgenWrapperStep::Sent(_) | AgenWrapperStep::Item(_) => {
+            agen_close_out(&mut state);
+            exc::raise_with_message(RUNTIME_ERROR, "coroutine ignored GeneratorExit")
+        }
+        AgenWrapperStep::Request | AgenWrapperStep::Done(_) => {
+            agen_close_out(&mut state);
+            NONE
+        }
+        AgenWrapperStep::Failed(error) => {
+            agen_close_out(&mut state);
+            if agen_close_suppresses(error) {
+                let _ = exc::clear();
+                NONE
             } else {
                 agen_raise_detached(error)
             }
@@ -20549,20 +20838,39 @@ pub(crate) fn await_asyncgen_method(value: i64) -> Option<i64> {
 }
 
 fn agen_wrapper_await(instance: i64) -> i64 {
+    agen_wrapper_await_state(AgenStateRef::load(instance), Some(instance))
+}
+
+/// State-based awaitable driver shared by the materialised awaitable path and
+/// the fused `await obj.__anext__()` path.
+///
+/// `Some(instance)` reloads the state from the awaitable after every loop
+/// resume (a re-entrant interaction may have changed it). `None` is a
+/// transient state with no owning object: the local state is authoritative
+/// and is kept across resumes without allocating an awaitable.
+fn agen_wrapper_await_state(mut state: AgenStateRef, instance: Option<i64>) -> i64 {
     let mut next_send = NONE;
     let mut next_throw = NONE;
     // Captured before the first resume: CPython's athrow awaitable only
     // completes normally when the generator was *already* finished.
-    let finished_athrow = agen_athrow_on_finished(instance);
+    let finished_athrow = agen_athrow_on_finished(&state);
+    let mut resumed = false;
     loop {
-        let generator = agen_generator(instance);
-        let state = agen_state(instance);
-        if state == AGEN_METHOD_CLOSED {
-            return exc::raise_with_message(RUNTIME_ERROR, agen_reuse_message(instance));
+        if resumed {
+            if let Some(instance) = instance {
+                // Control left this driver at an inner `await`; a re-entrant
+                // interaction may have closed the awaitable in the meantime.
+                state = AgenStateRef::load(instance);
+            }
         }
-        let closing = agen_is_closing(instance);
+        resumed = true;
+        if state.state == AGEN_METHOD_CLOSED {
+            return exc::raise_with_message(RUNTIME_ERROR, agen_reuse_message(state.method));
+        }
+        let generator = state.generator;
+        let closing = state.closing;
         let thrown = std::mem::replace(&mut next_throw, NONE);
-        match agen_wrapper_step(instance, next_send, thrown) {
+        match agen_wrapper_step(&mut state, next_send, thrown) {
             AgenWrapperStep::Sent(value) => {
                 crate::fiber::set_agen_running_async(generator, true);
                 next_throw = NONE;
@@ -20584,7 +20892,7 @@ fn agen_wrapper_await(instance: i64) -> i64 {
                 }
             }
             AgenWrapperStep::Item(item) => {
-                agen_close_out(instance);
+                agen_close_out(&mut state);
                 return item;
             }
             AgenWrapperStep::Request => {
@@ -20607,14 +20915,14 @@ fn agen_wrapper_await(instance: i64) -> i64 {
                 next_send = NONE;
             }
             AgenWrapperStep::Done(_) => {
-                agen_close_out(instance);
+                agen_close_out(&mut state);
                 if closing || finished_athrow {
                     return NONE;
                 }
                 return exc::raise_with_message(exc::STOP_ASYNC_ITERATION, "");
             }
             AgenWrapperStep::Failed(error) => {
-                agen_close_out(instance);
+                agen_close_out(&mut state);
                 if closing && agen_close_suppresses(error) {
                     let _ = exc::clear();
                     return NONE;
@@ -20623,6 +20931,48 @@ fn agen_wrapper_await(instance: i64) -> i64 {
             }
         }
     }
+}
+
+/// Fused `await obj.__anext__()`: drive an async generator's `__anext__`
+/// directly with a transient state, or fall back to calling `__anext__` and
+/// awaiting the returned awaitable for every other receiver.
+fn hydro_anext_await(obj: i64) -> i64 {
+    if let Some(fiber) = value::as_fiber(obj) {
+        if fiber.kind == crate::fiber::FiberKind::AsyncGenerator {
+            let roots = crate::heap::root_values(&[obj]);
+            let state = AgenStateRef {
+                container: 0,
+                state: AGEN_METHOD_INIT,
+                method: AGEN_KIND_ANEXT,
+                generator: obj,
+                sendval: NONE,
+                inject: NONE,
+                closing: false,
+            };
+            let result = agen_wrapper_await_state(state, None);
+            crate::heap::release_roots(roots);
+            return result;
+        }
+    }
+    let roots = crate::heap::root_values(&[obj]);
+    let callee = getattr(obj, b"__anext__".as_ptr(), b"__anext__".len());
+    if exc::pending() {
+        crate::heap::release_roots(roots);
+        return NONE;
+    }
+    let callee_roots = crate::heap::root_values(&[callee]);
+    let awaitable = builtins::call(callee, 0, std::ptr::null());
+    if exc::pending() {
+        crate::heap::release_roots(callee_roots);
+        crate::heap::release_roots(roots);
+        return NONE;
+    }
+    let awaitable_roots = crate::heap::root_values(&[awaitable]);
+    let result = crate::fiber::await_value(awaitable);
+    crate::heap::release_roots(awaitable_roots);
+    crate::heap::release_roots(callee_roots);
+    crate::heap::release_roots(roots);
+    result
 }
 
 extern "C" fn agen_method_send_entry(argv: *const i64) -> i64 {
@@ -20648,30 +20998,7 @@ extern "C" fn agen_method_throw_entry(argv: *const i64) -> i64 {
 
 extern "C" fn agen_method_close_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
-    let instance = unsafe { *argv };
-    if agen_state(instance) == AGEN_METHOD_CLOSED {
-        return NONE;
-    }
-    let exception = agen_detached(exc::GENERATOR_EXIT, "");
-    match agen_wrapper_step(instance, NONE, exception) {
-        AgenWrapperStep::Sent(_) | AgenWrapperStep::Item(_) => {
-            agen_close_out(instance);
-            exc::raise_with_message(RUNTIME_ERROR, "coroutine ignored GeneratorExit")
-        }
-        AgenWrapperStep::Request | AgenWrapperStep::Done(_) => {
-            agen_close_out(instance);
-            NONE
-        }
-        AgenWrapperStep::Failed(error) => {
-            agen_close_out(instance);
-            if agen_close_suppresses(error) {
-                let _ = exc::clear();
-                NONE
-            } else {
-                agen_raise_detached(error)
-            }
-        }
-    }
+    agen_wrapper_close(unsafe { *argv })
 }
 
 extern "C" fn agen_method_await_entry(argv: *const i64) -> i64 {
@@ -20682,16 +21009,18 @@ extern "C" fn agen_method_await_entry(argv: *const i64) -> i64 {
 extern "C" fn agen_method_del_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     let instance = unsafe { *argv };
-    if agen_state(instance) != AGEN_METHOD_INIT {
+    let mut state = AgenStateRef::load(instance);
+    if state.state != AGEN_METHOD_INIT {
         return NONE;
     }
-    agen_set_state(instance, AGEN_METHOD_CLOSED);
-    let generator = agen_generator(instance);
-    let method = match agen_method_name(instance).as_str() {
+    state.set_state(AGEN_METHOD_CLOSED);
+    let generator = state.generator;
+    let method = match state.method {
         // CPython's `__anext__()` awaitable is an `asend` object and warns
         // with that method name.
-        "anext" => "asend".to_string(),
-        other => other.to_string(),
+        AGEN_KIND_ANEXT | AGEN_KIND_ASEND => "asend",
+        AGEN_KIND_ATHROW => "athrow",
+        _ => "aclose",
     };
     let qualname = value::fiber_state_mut(generator)
         .map(|state| state.name.clone())
