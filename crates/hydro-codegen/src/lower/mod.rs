@@ -313,6 +313,7 @@ struct Runtime {
     /// Exported data symbols read directly by generated fast paths.
     char_cache: DataId,
     trace_line_active: DataId,
+    attribute_overrides: DataId,
     str_new: FuncId,
     /// Internal string accumulator (`StrBuilderNew/Append/Finish`).
     str_builder_new: FuncId,
@@ -437,6 +438,15 @@ struct Runtime {
     plain_method_receiver: FuncId,
     hasattr: FuncId,
     setattr: FuncId,
+    /// Direct guarded entries for statically named builtin calls.
+    isinstance: FuncId,
+    issubclass: FuncId,
+    callable: FuncId,
+    builtin_getattr_bytes: FuncId,
+    builtin_getattr: FuncId,
+    builtin_hasattr: FuncId,
+    builtin_setattr_bytes: FuncId,
+    builtin_setattr: FuncId,
     delete_attr: FuncId,
     class_new: FuncId,
     /// Class creation with several bases and/or an explicit metaclass.
@@ -528,9 +538,11 @@ impl Runtime {
         let i32t = types::I32;
         let char_cache = declare_data_symbol(module, "HYDRO_CHAR_CACHE")?;
         let trace_line_active = declare_data_symbol(module, "HYDRO_TRACE_LINE_ACTIVE")?;
+        let attribute_overrides = declare_data_symbol(module, "HYDRO_ATTRIBUTE_OVERRIDES")?;
         Ok(Runtime {
             char_cache,
             trace_line_active,
+            attribute_overrides,
             str_new: declare_runtime(module, "hydro_str_new", &[ptr, ptr], Some(i64t))?,
             // String accumulator for a proved `s += ...` loop: build (seed,
             // value) -> builder, append (builder, value) -> builder, finish
@@ -908,6 +920,40 @@ impl Runtime {
             hasattr: declare_runtime(module, "hydro_hasattr", &[i64t, ptr, ptr], Some(i64t))?,
             // `name_len` is a `size_t` in the ABI: pointer-width.
             setattr: declare_runtime(module, "hydro_setattr", &[i64t, ptr, ptr, i64t], Some(i64t))?,
+            isinstance: declare_runtime(module, "hydro_isinstance", &[i64t, i64t], Some(i64t))?,
+            issubclass: declare_runtime(module, "hydro_issubclass", &[i64t, i64t], Some(i64t))?,
+            callable: declare_runtime(module, "hydro_callable", &[i64t], Some(i64t))?,
+            // `name_len` is pointer-width; the trailing flag is `int32_t`.
+            builtin_getattr_bytes: declare_runtime(
+                module,
+                "hydro_builtin_getattr_bytes",
+                &[i64t, ptr, ptr, i64t, i32t],
+                Some(i64t),
+            )?,
+            builtin_getattr: declare_runtime(
+                module,
+                "hydro_builtin_getattr",
+                &[i64t, i64t, i64t, i32t],
+                Some(i64t),
+            )?,
+            builtin_hasattr: declare_runtime(
+                module,
+                "hydro_builtin_hasattr",
+                &[i64t, i64t],
+                Some(i64t),
+            )?,
+            builtin_setattr_bytes: declare_runtime(
+                module,
+                "hydro_builtin_setattr_bytes",
+                &[i64t, ptr, ptr, i64t],
+                Some(i64t),
+            )?,
+            builtin_setattr: declare_runtime(
+                module,
+                "hydro_builtin_setattr",
+                &[i64t, i64t, i64t],
+                Some(i64t),
+            )?,
             // `del obj.name`: `name_len` is a `size_t` in the ABI. Removes an
             // instance attribute; classes and other receivers raise.
             delete_attr: declare_runtime(
@@ -11153,6 +11199,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             if let Some(value) = self.try_lower_math_fast_path(module, function, args)? {
                 return Ok(value);
             }
+            if module == "builtins" && function == "setattr" && args.len() == 3 {
+                return self.lower_builtin_setattr(&args[0], &args[1], &args[2]);
+            }
         }
         // Evaluate all operands up front, rooting each in the contiguous
         // scratch region; the runtime reads the argument buffers straight from
@@ -11212,6 +11261,43 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 ],
             )
         };
+        self.scratch_release(mark)?;
+        let result = result?;
+        self.emit_exc_check()?;
+        Ok(result)
+    }
+
+    /// Lowers `setattr(object, name, value)` for the `builtins` module call
+    /// shape: operands evaluate left to right and stay rooted across the
+    /// direct runtime entry, which validates the name and honors a
+    /// `builtins.setattr` override. A constant name skips materialising the
+    /// interned string value.
+    fn lower_builtin_setattr(
+        &mut self,
+        object: &'a Expr,
+        name: &'a Expr,
+        value: &'a Expr,
+    ) -> Result<Value, CodegenError> {
+        let mark = self.scratch_mark();
+        let object_value = self.lower_expr(object)?;
+        self.scratch_push(object_value)?;
+        if let ExprKind::Const(Const::Str(attr)) = &name.kind {
+            let new_value = self.lower_expr(value)?;
+            self.scratch_push(new_value)?;
+            let (name_ptr, name_len) = self.static_bytes(attr.as_bytes())?;
+            let id = self.runtime.builtin_setattr_bytes;
+            let result = self.call_rt(id, &[object_value, name_ptr, name_len, new_value]);
+            self.scratch_release(mark)?;
+            let result = result?;
+            self.emit_exc_check()?;
+            return Ok(result);
+        }
+        let name_value = self.lower_expr(name)?;
+        self.scratch_push(name_value)?;
+        let new_value = self.lower_expr(value)?;
+        self.scratch_push(new_value)?;
+        let id = self.runtime.builtin_setattr;
+        let result = self.call_rt(id, &[object_value, name_value, new_value]);
         self.scratch_release(mark)?;
         let result = result?;
         self.emit_exc_check()?;
@@ -11547,13 +11633,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         Ok(result)
     }
 
-    /// Lower `getattr(object, name)`.
+    /// Lower `getattr(object, name[, default])`.
     ///
-    /// A constant name uses the `hydro_getattr(object, bytes, len)` entry point,
-    /// which resolves the attribute by receiver kind (native value, class or
-    /// builtin module). A dynamic name first materializes the `getattr` native
-    /// function with `hydro_builtin_function` and calls it through `hydro_call`,
-    /// exactly like `g = getattr; g(obj, name)`.
+    /// Constant names stay on a direct byte-name runtime entry; dynamic names
+    /// pass the tagged string to `hydro_builtin_getattr`. Both entries honor a
+    /// `builtins.getattr` attribute override and answer plain-instance misses
+    /// with a supplied default without allocating an exception.
     fn lower_getattr_builtin(&mut self, args: &'a [Expr]) -> Result<Value, CodegenError> {
         if args.len() != 2 && args.len() != 3 {
             return Err(CodegenError::new(format!(
@@ -11561,31 +11646,45 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 args.len()
             )));
         }
-        if args.len() == 2 {
-            let [object, name] = args else { unreachable!() };
-            if let ExprKind::Const(Const::Str(name)) = &name.kind {
-                return self.lower_getattr(object, name);
-            }
-        }
-
-        // Materialise the callee, then evaluate both arguments into rooted
-        // scratch slots; the argv buffer is scoped for the call only.
+        let has_default = args.len() == 3;
         let mark = self.scratch_mark();
-        let (builtin_ptr, builtin_len) = self.static_bytes(b"getattr")?;
-        let id = self.runtime.builtin_function;
-        let function = self.call_rt(id, &[builtin_ptr, builtin_len])?;
-        self.emit_exc_check()?;
-        self.scratch_push(function)?;
-
-        let arg_base = mark + 1;
-        for argument in args {
-            let value = self.lower_expr(argument)?;
-            self.scratch_push(value)?;
+        let object = self.lower_expr(&args[0])?;
+        self.scratch_push(object)?;
+        if let ExprKind::Const(Const::Str(name)) = &args[1].kind {
+            let default = if has_default {
+                let value = self.lower_expr(&args[2])?;
+                self.scratch_push(value)?;
+                value
+            } else {
+                self.none()
+            };
+            let (name_ptr, name_len) = self.static_bytes(name.as_bytes())?;
+            let flag = self
+                .builder
+                .ins()
+                .iconst(types::I32, i64::from(has_default));
+            let id = self.runtime.builtin_getattr_bytes;
+            let result = self.call_rt(id, &[object, name_ptr, name_len, default, flag]);
+            self.scratch_release(mark)?;
+            let result = result?;
+            self.emit_exc_check()?;
+            return Ok(result);
         }
-        let argv = self.scratch_array_ptr(arg_base, args.len())?;
-        let argc = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
-        let id = self.runtime.call;
-        let result = self.call_rt(id, &[function, argc, argv]);
+        let name = self.lower_expr(&args[1])?;
+        self.scratch_push(name)?;
+        let default = if has_default {
+            let value = self.lower_expr(&args[2])?;
+            self.scratch_push(value)?;
+            value
+        } else {
+            self.none()
+        };
+        let flag = self
+            .builder
+            .ins()
+            .iconst(types::I32, i64::from(has_default));
+        let id = self.runtime.builtin_getattr;
+        let result = self.call_rt(id, &[object, name, default, flag]);
         self.scratch_release(mark)?;
         let result = result?;
         self.emit_exc_check()?;
@@ -11594,10 +11693,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
 
     /// Lower `hasattr(object, name)`.
     ///
-    /// A constant name uses the `hydro_hasattr(object, bytes, len)` entry point,
-    /// like `getattr`; a dynamic name (including a non-string, which the
-    /// runtime rejects with `TypeError`) goes through the builtin function
-    /// value so the attribute name stays a plain tagged string.
+    /// Constant names use the direct `hydro_hasattr` byte-name entry; dynamic
+    /// names pass the tagged value to `hydro_builtin_hasattr` so non-string
+    /// names raise the builtin's own `TypeError` and overrides see the string.
     fn lower_hasattr_builtin(&mut self, args: &'a [Expr]) -> Result<Value, CodegenError> {
         if args.len() != 2 {
             return Err(CodegenError::new(format!(
@@ -11619,9 +11717,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         }
         let name = self.lower_expr(name)?;
         self.scratch_push(name)?;
-        let result = self.lower_builtin_values(Builtin::Hasattr, &[object, name]);
+        let id = self.runtime.builtin_hasattr;
+        let result = self.call_rt(id, &[object, name]);
         self.scratch_release(mark)?;
-        result
+        let result = result?;
+        self.emit_exc_check()?;
+        Ok(result)
     }
 
     /// Lower a list/tuple/set literal: the elements are evaluated left-to-right
@@ -13010,6 +13111,18 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let str_check = self.builder.create_block();
         let str_fast = self.builder.create_block();
         let str_ret = self.builder.create_block();
+        let fast_allowed = self.builder.create_block();
+
+        // A runtime `builtins.len = ...` assignment must win even for the
+        // inline list/string path; one load of the exported override flag
+        // keeps the common case branch-predicted.
+        let overrides = self.data_addr(self.runtime.attribute_overrides);
+        let overrides = self.load_word(overrides, 0);
+        let no_override = self.builder.ins().icmp_imm(IntCC::Equal, overrides, 0);
+        self.builder
+            .ins()
+            .brif(no_override, fast_allowed, &[], slow, &[]);
+        self.switch_to(fast_allowed);
 
         let heap_ok = self.is_heap_value(value);
         self.builder.ins().brif(heap_ok, dispatch, &[], slow, &[]);
@@ -13169,7 +13282,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             | Builtin::Super
             | Builtin::Reversed
             | Builtin::Divmod
-            | Builtin::Callable
             | Builtin::Import
             | Builtin::Input
             | Builtin::GetIpython
@@ -13348,7 +13460,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         "builtin isinstance expects 2 arguments, got {actual}"
                     )));
                 }
-                self.lower_builtin_values(builtin, values)
+                let id = self.runtime.isinstance;
+                let result = self.call_rt(id, &values[..2])?;
+                self.emit_exc_check()?;
+                Ok(result)
             }
             Builtin::Issubclass => {
                 if values.len() != 2 {
@@ -13357,7 +13472,21 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         "builtin issubclass expects 2 arguments, got {actual}"
                     )));
                 }
-                self.lower_builtin_values(builtin, values)
+                let id = self.runtime.issubclass;
+                let result = self.call_rt(id, &values[..2])?;
+                self.emit_exc_check()?;
+                Ok(result)
+            }
+            Builtin::Callable => {
+                if values.len() != 1 {
+                    // An invalid arity at module scope keeps the runtime
+                    // binder's CPython-identical `TypeError`.
+                    return self.lower_builtin_values(builtin, values);
+                }
+                let id = self.runtime.callable;
+                let result = self.call_rt(id, &values[..1])?;
+                self.emit_exc_check()?;
+                Ok(result)
             }
             Builtin::Print => {
                 let bytes = values
@@ -13500,7 +13629,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         "builtin hasattr expects 2 arguments, got {actual}"
                     )));
                 }
-                self.lower_builtin_values(builtin, values)
+                let id = self.runtime.builtin_hasattr;
+                let result = self.call_rt(id, &values[..2])?;
+                self.emit_exc_check()?;
+                Ok(result)
             }
             Builtin::Range => {
                 // Tagged integer 1 (`n << 3`), the default step.
@@ -14232,7 +14364,7 @@ mod tests {
     }
 
     #[test]
-    fn divmod_and_callable_builtins_lower_through_the_value_path() {
+    fn divmod_lowers_through_the_value_path_and_callable_uses_its_direct_entry() {
         let int = |value| Expr::new(ExprKind::Const(Const::Int(value)), Type::Int, 1);
         let cases = [
             (Builtin::Divmod, vec![int(7), int(3)], Type::Tuple),
@@ -14251,6 +14383,22 @@ mod tests {
             let object = crate::compile_object(&program)
                 .unwrap_or_else(|_| panic!("{}() must lower", builtin.name()));
             assert!(!object.is_empty());
+            if builtin == Builtin::Callable {
+                assert!(
+                    runtime_call_sites(&object, "hydro_callable") > 0,
+                    "callable() must use its direct runtime entry"
+                );
+                assert_eq!(
+                    runtime_call_sites(&object, "hydro_builtin_function"),
+                    0,
+                    "callable() must not materialise a builtin function value"
+                );
+                assert_eq!(
+                    runtime_call_sites(&object, "hydro_call"),
+                    0,
+                    "callable() must not dispatch through hydro_call"
+                );
+            }
         }
     }
 
@@ -14383,7 +14531,10 @@ mod tests {
         ));
         let object = crate::compile_object(&program)
             .expect("builtin reference must lower to hydro_builtin_function");
-        assert!(!object.is_empty());
+        assert!(
+            runtime_call_sites(&object, "hydro_builtin_function") > 0,
+            "a first-class builtin reference must still materialise its function value"
+        );
     }
 
     #[test]
@@ -14815,8 +14966,8 @@ mod tests {
         assert!(runtime_call_sites(&object, "hydro_builtin_function") > 0);
     }
 
-    /// `setattr`/`delattr` reach the runtime through the `builtins` module
-    /// dispatch, so the object file must import `hydro_module_call`.
+    /// `setattr` uses its direct runtime entry; `delattr` still reaches the
+    /// `builtins` module dispatch and imports `hydro_module_call`.
     #[test]
     fn setattr_and_delattr_emit_a_builtins_module_call() {
         let text =
@@ -14864,10 +15015,22 @@ mod tests {
             };
             let object = crate::compile_object(&program)
                 .unwrap_or_else(|_| panic!("{function}() must lower"));
-            assert!(
-                runtime_call_sites(&object, "hydro_module_call") > 0,
-                "{function} must dispatch through the builtins module"
-            );
+            if function == "setattr" {
+                assert!(
+                    runtime_call_sites(&object, "hydro_builtin_setattr_bytes") > 0,
+                    "setattr must use its direct runtime entry"
+                );
+                assert_eq!(
+                    runtime_call_sites(&object, "hydro_module_call"),
+                    0,
+                    "setattr must not dispatch through hydro_module_call"
+                );
+            } else {
+                assert!(
+                    runtime_call_sites(&object, "hydro_module_call") > 0,
+                    "{function} must dispatch through the builtins module"
+                );
+            }
         }
     }
 
@@ -16375,7 +16538,7 @@ mod tests {
     }
 
     #[test]
-    fn getattr_builtin_lowers_to_hydro_getattr() {
+    fn getattr_builtin_lowers_to_its_direct_entry() {
         let module = Expr::new(
             ExprKind::ModuleRef {
                 module: "errno".to_string(),
@@ -16396,15 +16559,21 @@ mod tests {
             Type::Any,
             1,
         ));
-        let object = crate::compile_object(&program).expect("getattr must lower to hydro_getattr");
+        let object =
+            crate::compile_object(&program).expect("getattr must lower to its direct entry");
         assert!(
-            runtime_call_sites(&object, "hydro_getattr") > 0,
-            "getattr() must reference hydro_getattr"
+            runtime_call_sites(&object, "hydro_builtin_getattr_bytes") > 0,
+            "getattr() must reference the direct runtime entry"
+        );
+        assert_eq!(
+            runtime_call_sites(&object, "hydro_builtin_function"),
+            0,
+            "getattr() must not materialise a builtin function value"
         );
     }
 
     #[test]
-    fn dynamic_getattr_name_calls_the_native_builtin() {
+    fn dynamic_getattr_name_calls_the_direct_entry() {
         let module = Expr::new(
             ExprKind::ModuleRef {
                 module: "errno".to_string(),
@@ -16422,10 +16591,15 @@ mod tests {
             1,
         ));
         let object = crate::compile_object(&program)
-            .expect("getattr with a dynamic name must lower through hydro_call");
+            .expect("getattr with a dynamic name must lower through the direct entry");
         assert!(
-            runtime_call_sites(&object, "hydro_call") > 0,
-            "a dynamic getattr must call the native builtin through hydro_call"
+            runtime_call_sites(&object, "hydro_builtin_getattr") > 0,
+            "a dynamic getattr must call its direct runtime entry"
+        );
+        assert_eq!(
+            runtime_call_sites(&object, "hydro_call"),
+            0,
+            "a dynamic getattr must not dispatch through hydro_call"
         );
     }
 

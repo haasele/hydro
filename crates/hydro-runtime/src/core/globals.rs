@@ -21,7 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::exc::{self, NAME_ERROR};
@@ -161,7 +161,10 @@ static ORDER: LazyLock<RwLock<HashMap<String, Vec<String>>>> =
 /// Attribute resolution runs on every module read and direct module call; the
 /// flag keeps the common (no overrides) case to one atomic load instead of a
 /// store lookup.
-static HAS_ATTRIBUTE_OVERRIDES: AtomicBool = AtomicBool::new(false);
+/// Exported as an `AtomicU64` (0/1) so generated len/membership fast paths can
+/// test it with one inline load when no overrides exist.
+#[no_mangle]
+pub static HYDRO_ATTRIBUTE_OVERRIDES: AtomicU64 = AtomicU64::new(0);
 
 /// User modules seen since the last [`reset`], in first-binding order, and the
 /// set of their names for O(1) duplicate checks.
@@ -407,7 +410,7 @@ pub(crate) fn reset() {
         bump_version();
     }
     write_order().clear();
-    HAS_ATTRIBUTE_OVERRIDES.store(false, Ordering::Release);
+    HYDRO_ATTRIBUTE_OVERRIDES.store(0, Ordering::Release);
     {
         let mut user_modules = USER_MODULES
             .write()
@@ -462,8 +465,9 @@ pub(crate) fn registry_set(name: &str, value: i64) {
 ///
 /// Overrides shadow the native spec default for reads, calls and constants;
 /// [`attribute_overrides`] enumerates them for `vars(module)`/`dir(module)`.
+#[inline]
 pub(crate) fn attribute_override(module: &str, name: &str) -> Option<i64> {
-    if !HAS_ATTRIBUTE_OVERRIDES.load(Ordering::Acquire) {
+    if HYDRO_ATTRIBUTE_OVERRIDES.load(Ordering::Acquire) == 0 {
         return None;
     }
     // The override's name in the reserved pseudo-module is `module\0name`;
@@ -493,14 +497,14 @@ pub(crate) fn attribute_override(module: &str, name: &str) -> Option<i64> {
 /// `module.name = value`: records the override, keeping `value` rooted for as
 /// long as the entry lives.
 pub(crate) fn set_attribute_override(module: &str, name: &str, value: i64) {
-    HAS_ATTRIBUTE_OVERRIDES.store(true, Ordering::Release);
+    HYDRO_ATTRIBUTE_OVERRIDES.store(1, Ordering::Release);
     set(MODULE_ATTR_MODULE, &key(module, name), value);
 }
 
 /// `del module.name` for an overridden attribute: drops the override, which
 /// makes the native spec default (or the absence of the name) visible again.
 pub(crate) fn remove_attribute_override(module: &str, name: &str) -> bool {
-    if !HAS_ATTRIBUTE_OVERRIDES.load(Ordering::Acquire) {
+    if HYDRO_ATTRIBUTE_OVERRIDES.load(Ordering::Acquire) == 0 {
         return false;
     }
     remove(MODULE_ATTR_MODULE, &key(module, name))
@@ -508,7 +512,7 @@ pub(crate) fn remove_attribute_override(module: &str, name: &str) -> bool {
 
 /// Every `(name, value)` attribute override of `module`, sorted by name.
 pub(crate) fn attribute_overrides(module: &str) -> Vec<(String, i64)> {
-    if !HAS_ATTRIBUTE_OVERRIDES.load(Ordering::Acquire) {
+    if HYDRO_ATTRIBUTE_OVERRIDES.load(Ordering::Acquire) == 0 {
         return Vec::new();
     }
     let module_prefix = format!("{module}\0");

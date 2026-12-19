@@ -2,8 +2,10 @@
 //!
 //! The heap algorithms follow CPython's `_heapq`: `heappush` sifts the new
 //! item up toward the root, while `heappop`/`heapreplace` move the last item
-//! to the root and sift it down. All ordering goes through `ops::binop`, so
-//! comparison errors propagate and no input can panic.
+//! to the root and sift it down. Exact ints/bools, floats, strings and tuples
+//! of those use a native ordering fast path; every other operand pair falls
+//! back to `ops::binop`, so comparison errors propagate and no input can
+//! panic.
 //!
 //! `nlargest`/`nsmallest` decorate each element with its key exactly once and
 //! keep at most `n` candidates in a bounded heap, preferring earlier elements
@@ -11,6 +13,7 @@
 
 use super::ModuleDef;
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 
 use crate::exc::{self, INDEX_ERROR, TYPE_ERROR};
@@ -53,26 +56,170 @@ fn compare(op: u32, a: i64, b: i64) -> Result<bool, i64> {
     }
 }
 
+/// Native ordering result for a pair of values.
+#[derive(Clone, Copy)]
+enum FastCmp {
+    Ordered(Ordering),
+    /// A numeric NaN comparison, where every ordering operator is false.
+    Unordered,
+    /// Rich comparison must decide (subclass, big int, incompatible pair, or
+    /// user object).
+    Fallback,
+}
+
+/// Maximum tuple nesting tried natively; deeper tuples use rich comparison so
+/// the existing recursion-limit handling stays authoritative.
+const FAST_TUPLE_DEPTH: usize = 32;
+
+/// Exact immediate integer, treating `True`/`False` as `1`/`0`. Scalar
+/// subclass instances are excluded so their overridden comparisons still run.
+#[inline]
+fn plain_integer(v: i64) -> Option<i64> {
+    if value::is_int(v) {
+        return Some(v >> 3);
+    }
+    if v == value::TRUE {
+        Some(1)
+    } else if v == value::FALSE {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// Exact plain tuple, excluding tuple subclass instances.
+fn plain_tuple(v: i64) -> Option<&'static [i64]> {
+    let items = value::as_tuple(v)?;
+    if value::as_instance(v).is_some() {
+        None
+    } else {
+        Some(items)
+    }
+}
+
+fn numeric_fast_cmp(order: Option<Ordering>) -> FastCmp {
+    match order {
+        Some(order) => FastCmp::Ordered(order),
+        None => FastCmp::Unordered,
+    }
+}
+
+/// Native ordering for exact ints/bools/floats/strs and tuples of them.
+/// `Fallback` keeps rich comparison authoritative for subclasses, heap
+/// bigints, incompatible operand pairs, and containers with user objects.
+fn fast_cmp(a: i64, b: i64, depth: usize) -> FastCmp {
+    if let Some(left) = plain_integer(a) {
+        if let Some(right) = plain_integer(b) {
+            return FastCmp::Ordered(left.cmp(&right));
+        }
+        if let Some(right) = value::as_plain_float(b) {
+            return numeric_fast_cmp(ops::cmp_num(
+                value::Num::Int(left),
+                value::Num::Float(right),
+            ));
+        }
+        return FastCmp::Fallback;
+    }
+    if let Some(left) = value::as_plain_float(a) {
+        if let Some(right) = plain_integer(b) {
+            return numeric_fast_cmp(ops::cmp_num(
+                value::Num::Float(left),
+                value::Num::Int(right),
+            ));
+        }
+        if let Some(right) = value::as_plain_float(b) {
+            return numeric_fast_cmp(left.partial_cmp(&right));
+        }
+        return FastCmp::Fallback;
+    }
+    if let (Some(left), Some(right)) =
+        (value::plain_str_data(a), value::plain_str_data(b))
+    {
+        // UTF-8 byte order equals Python's Unicode scalar order.
+        return FastCmp::Ordered(left.as_str().cmp(right.as_str()));
+    }
+    if depth < FAST_TUPLE_DEPTH {
+        if let (Some(left), Some(right)) = (plain_tuple(a), plain_tuple(b)) {
+            for (&left_item, &right_item) in left.iter().zip(right) {
+                match fast_cmp(left_item, right_item, depth + 1) {
+                    FastCmp::Ordered(Ordering::Equal) => {}
+                    FastCmp::Ordered(order) => return FastCmp::Ordered(order),
+                    FastCmp::Unordered => return FastCmp::Unordered,
+                    FastCmp::Fallback => return FastCmp::Fallback,
+                }
+            }
+            return FastCmp::Ordered(left.len().cmp(&right.len()));
+        }
+    }
+    FastCmp::Fallback
+}
+
+/// `a < b` for heap ordering, or `None` when rich comparison must decide.
+#[inline]
+fn fast_order_less(a: i64, b: i64, kind: HeapKind) -> Option<bool> {
+    let (left, right) = match kind {
+        HeapKind::Min => (a, b),
+        HeapKind::Max => (b, a),
+    };
+    if let (Some(left), Some(right)) = (plain_integer(left), plain_integer(right)) {
+        return Some(left < right);
+    }
+    match fast_cmp(left, right, 0) {
+        FastCmp::Ordered(Ordering::Less) => Some(true),
+        FastCmp::Ordered(_) | FastCmp::Unordered => Some(false),
+        FastCmp::Fallback => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TimerClass {
+    Unresolved,
+    Missing,
+    Class(i64),
+}
+
 /// Comparison context for one heap operation.
 ///
-/// Resolves `asyncio.events.TimerHandle` once per operation. Only exact
-/// instances of that resolved class take the fast path: subclasses (which may
-/// override any comparison) and every other type keep ordinary dispatch.
-#[derive(Clone, Copy)]
+/// Resolves `asyncio.events.TimerHandle` lazily on the first rich comparison
+/// and caches the lookup. Pure scalar operations never touch globals. Only
+/// exact instances of that resolved class take the special `_when` path;
+/// subclasses (which may override any comparison) keep ordinary dispatch.
+#[derive(Clone)]
 struct Comparer {
-    timer_class: Option<i64>,
+    timer_class: Cell<TimerClass>,
 }
 
 impl Comparer {
     fn resolve() -> Self {
-        let timer_class = crate::core::globals::lookup("asyncio.events", "TimerHandle")
-            .filter(|&class| value::as_class(class).is_some());
-        Self { timer_class }
+        Self {
+            timer_class: Cell::new(TimerClass::Unresolved),
+        }
+    }
+
+    fn lookup_timer_class(&self) -> Option<i64> {
+        match self.timer_class.get() {
+            TimerClass::Class(class) => Some(class),
+            TimerClass::Missing => None,
+            TimerClass::Unresolved => {
+                let resolved = crate::core::globals::lookup("asyncio.events", "TimerHandle")
+                    .filter(|&class| value::as_class(class).is_some());
+                match resolved {
+                    Some(class) => {
+                        self.timer_class.set(TimerClass::Class(class));
+                        Some(class)
+                    }
+                    None => {
+                        self.timer_class.set(TimerClass::Missing);
+                        None
+                    }
+                }
+            }
+        }
     }
 
     fn compare(&self, op: u32, a: i64, b: i64) -> Result<bool, i64> {
         if op == ops::OP_LT {
-            if let Some(timer_class) = self.timer_class {
+            if let Some(timer_class) = self.lookup_timer_class() {
                 if value::instance_class_value(a) == Some(timer_class)
                     && value::instance_class_value(b) == Some(timer_class)
                 {
@@ -97,6 +244,19 @@ impl Comparer {
 /// Compares two keys: `Some(Less)`/`Some(Greater)` for a strict order and
 /// `None` when neither operand is less (equal or unordered, like NaN).
 fn key_order(a: i64, b: i64, comparer: &Comparer) -> Result<Option<Ordering>, i64> {
+    if let (Some(left), Some(right)) = (plain_integer(a), plain_integer(b)) {
+        return Ok(match left.cmp(&right) {
+            Ordering::Less => Some(Ordering::Less),
+            Ordering::Greater => Some(Ordering::Greater),
+            Ordering::Equal => None,
+        });
+    }
+    match fast_cmp(a, b, 0) {
+        FastCmp::Ordered(Ordering::Less) => return Ok(Some(Ordering::Less)),
+        FastCmp::Ordered(Ordering::Greater) => return Ok(Some(Ordering::Greater)),
+        FastCmp::Ordered(Ordering::Equal) | FastCmp::Unordered => return Ok(None),
+        FastCmp::Fallback => {}
+    }
     if comparer.compare(ops::OP_LT, a, b)? {
         return Ok(Some(Ordering::Less));
     }
@@ -120,9 +280,12 @@ fn heap_less(a: &Entry, b: &Entry, kind: HeapKind, comparer: &Comparer) -> Resul
 /// to the root than `b`. `Max` reverses the comparison, matching CPython's
 /// `_siftdown_max`/`_siftup_max` (`parent < newitem`).
 fn order_less(a: i64, b: i64, kind: HeapKind, comparer: &Comparer) -> Result<bool, i64> {
-    match kind {
-        HeapKind::Min => comparer.compare(ops::OP_LT, a, b),
-        HeapKind::Max => comparer.compare(ops::OP_LT, b, a),
+    match fast_order_less(a, b, kind) {
+        Some(result) => Ok(result),
+        None => match kind {
+            HeapKind::Min => comparer.compare(ops::OP_LT, a, b),
+            HeapKind::Max => comparer.compare(ops::OP_LT, b, a),
+        },
     }
 }
 
@@ -130,9 +293,9 @@ fn order_less(a: i64, b: i64, kind: HeapKind, comparer: &Comparer) -> Result<boo
 ///
 /// CPython's Python implementation reads and writes `heap[i]` step by step, so
 /// a user comparison that clears the list makes the next indexed access raise
-/// `IndexError`. Working on a copy would hide that mutation; every access here
-/// goes through the live list instead, with the borrow released before any
-/// user code can run.
+/// `IndexError`. Working on a copy would hide that mutation; the scalar fast
+/// path borrows the payload only while no user code can run, and every rich
+/// comparison resumes against the live list.
 struct HeapList {
     value: i64,
 }
@@ -237,54 +400,269 @@ fn entry_heap_replace(entries: &mut [Entry], item: Entry, kind: HeapKind, compar
     Ok(result)
 }
 
-fn sift_down_with(heap: &HeapList, start: usize, mut pos: usize, kind: HeapKind, comparer: &Comparer) -> Result<(), i64> {
-    let new_item = heap.get(pos)?;
+enum FastDownOutcome {
+    Done,
+    Fallback(usize),
+}
+
+/// Native sift toward the root over the borrowed list payload. A fallback
+/// leaves the hole at `pos` for the live continuation, with no user code run
+/// yet and the earlier scalar moves already identical to the live path.
+fn fast_sift_down_hole(
+    items: &mut [i64],
+    owner: i64,
+    start: usize,
+    mut pos: usize,
+    new_item: i64,
+    kind: HeapKind,
+) -> Result<FastDownOutcome, i64> {
     while pos > start {
         let parent_pos = (pos - 1) / 2;
-        let parent = heap.get(parent_pos)?;
-        if order_less(new_item, parent, kind, comparer)? {
-            heap.set(pos, parent)?;
-            pos = parent_pos;
-        } else {
-            break;
+        let Some(parent) = items.get(parent_pos).copied() else {
+            return Err(index_error());
+        };
+        match fast_order_less(new_item, parent, kind) {
+            Some(true) => {
+                let Some(slot) = items.get_mut(pos) else {
+                    return Err(index_error());
+                };
+                *slot = parent;
+                pos = parent_pos;
+            }
+            Some(false) => break,
+            None => return Ok(FastDownOutcome::Fallback(pos)),
         }
     }
-    heap.set(pos, new_item)
+    let Some(slot) = items.get_mut(pos) else {
+        return Err(index_error());
+    };
+    *slot = new_item;
+    gc::write_barrier_edge(owner, new_item);
+    Ok(FastDownOutcome::Done)
+}
+
+/// State where a native sift switches to live rich comparisons.
+enum UpSiftResume {
+    Down {
+        start: usize,
+        end: usize,
+        pos: usize,
+        child: usize,
+        new_item: i64,
+    },
+    Up {
+        start: usize,
+        pos: usize,
+        new_item: i64,
+    },
+}
+
+enum FastUpOutcome {
+    Done,
+    Fallback(UpSiftResume),
+}
+
+/// CPython's `_siftup`: move the smaller children up to a leaf, then sift the
+/// displaced item back toward `start`, over one borrowed payload until a
+/// non-scalar comparison appears.
+fn fast_sift_up_loop(
+    items: &mut [i64],
+    owner: i64,
+    start: usize,
+    mut pos: usize,
+    end: usize,
+    new_item: i64,
+    kind: HeapKind,
+) -> Result<FastUpOutcome, i64> {
+    let mut child = 2 * pos + 1;
+    while child < end {
+        let right = child + 1;
+        if right < end {
+            let Some(left_item) = items.get(child).copied() else {
+                return Err(index_error());
+            };
+            let Some(right_item) = items.get(right).copied() else {
+                return Err(index_error());
+            };
+            match fast_order_less(left_item, right_item, kind) {
+                Some(true) => {}
+                Some(false) => child = right,
+                None => {
+                    return Ok(FastUpOutcome::Fallback(UpSiftResume::Down {
+                        start,
+                        end,
+                        pos,
+                        child,
+                        new_item,
+                    }))
+                }
+            }
+        }
+        let Some(moved) = items.get(child).copied() else {
+            return Err(index_error());
+        };
+        let Some(slot) = items.get_mut(pos) else {
+            return Err(index_error());
+        };
+        *slot = moved;
+        pos = child;
+        child = 2 * pos + 1;
+    }
+    let Some(slot) = items.get_mut(pos) else {
+        return Err(index_error());
+    };
+    *slot = new_item;
+    gc::write_barrier_edge(owner, new_item);
+    while pos > start {
+        let parent_pos = (pos - 1) / 2;
+        let Some(parent) = items.get(parent_pos).copied() else {
+            return Err(index_error());
+        };
+        match fast_order_less(new_item, parent, kind) {
+            Some(true) => {
+                let Some(slot) = items.get_mut(pos) else {
+                    return Err(index_error());
+                };
+                *slot = parent;
+                pos = parent_pos;
+            }
+            Some(false) => break,
+            None => {
+                return Ok(FastUpOutcome::Fallback(UpSiftResume::Up {
+                    start,
+                    pos,
+                    new_item,
+                }))
+            }
+        }
+    }
+    let Some(slot) = items.get_mut(pos) else {
+        return Err(index_error());
+    };
+    *slot = new_item;
+    gc::write_barrier_edge(owner, new_item);
+    Ok(FastUpOutcome::Done)
+}
+
+/// Sift `new_item` toward the root, reading and writing the live list only if
+/// a rich comparison is needed.
+fn sift_down_from(
+    heap: &HeapList,
+    start: usize,
+    pos: usize,
+    new_item: i64,
+    kind: HeapKind,
+    comparer: &Comparer,
+) -> Result<(), i64> {
+    let outcome = match value::list_items_mut(heap.value) {
+        Some(mut items) => {
+            fast_sift_down_hole(items.as_mut_slice(), heap.value, start, pos, new_item, kind)?
+        }
+        None => FastDownOutcome::Fallback(pos),
+    };
+    match outcome {
+        FastDownOutcome::Done => Ok(()),
+        FastDownOutcome::Fallback(resume_pos) => {
+            let mut pos = resume_pos;
+            while pos > start {
+                let parent_pos = (pos - 1) / 2;
+                let parent = heap.get(parent_pos)?;
+                if order_less(new_item, parent, kind, comparer)? {
+                    heap.set(pos, parent)?;
+                    pos = parent_pos;
+                } else {
+                    break;
+                }
+            }
+            heap.set(pos, new_item)
+        }
+    }
+}
+
+/// Continues a native sift on the live list after it stopped at a rich
+/// comparison.
+fn resume_sift_up(
+    heap: &HeapList,
+    resume: UpSiftResume,
+    kind: HeapKind,
+    comparer: &Comparer,
+) -> Result<(), i64> {
+    match resume {
+        UpSiftResume::Down {
+            start,
+            end,
+            pos,
+            child,
+            new_item,
+        } => {
+            let mut pos = pos;
+            let mut child = child;
+            while child < end {
+                let right = child + 1;
+                if right < end {
+                    let left_item = heap.get(child)?;
+                    let right_item = heap.get(right)?;
+                    if !order_less(left_item, right_item, kind, comparer)? {
+                        child = right;
+                    }
+                }
+                let moved = heap.get(child)?;
+                heap.set(pos, moved)?;
+                pos = child;
+                child = 2 * pos + 1;
+            }
+            heap.set(pos, new_item)?;
+            sift_down_from(heap, start, pos, new_item, kind, comparer)
+        }
+        UpSiftResume::Up { start, pos, new_item } => {
+            sift_down_from(heap, start, pos, new_item, kind, comparer)
+        }
+    }
 }
 
 #[cfg(test)]
 fn sift_down(heap: &HeapList, start: usize, pos: usize, kind: HeapKind) -> Result<(), i64> {
     let comparer = Comparer::resolve();
-    sift_down_with(heap, start, pos, kind, &comparer)
+    let new_item = heap.get(pos)?;
+    sift_down_from(heap, start, pos, new_item, kind, &comparer)
 }
 
 fn sift_up(heap: &HeapList, pos: usize, kind: HeapKind, comparer: &Comparer) -> Result<(), i64> {
     let end = heap.len();
-    let start = pos;
     let new_item = heap.get(pos)?;
-    let mut pos = pos;
-    let mut child = 2 * pos + 1;
-    while child < end {
-        let right = child + 1;
-        if right < end {
-            let left_item = heap.get(child)?;
-            let right_item = heap.get(right)?;
-            if !order_less(left_item, right_item, kind, comparer)? {
-                child = right;
-            }
+    sift_up_with_end(heap, pos, end, new_item, kind, comparer)
+}
+
+fn sift_up_with_end(
+    heap: &HeapList,
+    pos: usize,
+    end: usize,
+    new_item: i64,
+    kind: HeapKind,
+    comparer: &Comparer,
+) -> Result<(), i64> {
+    let outcome = match value::list_items_mut(heap.value) {
+        Some(mut items) => {
+            fast_sift_up_loop(items.as_mut_slice(), heap.value, pos, pos, end, new_item, kind)?
         }
-        let moved = heap.get(child)?;
-        heap.set(pos, moved)?;
-        pos = child;
-        child = 2 * pos + 1;
+        None => FastUpOutcome::Fallback(UpSiftResume::Down {
+            start: pos,
+            end,
+            pos,
+            child: 2 * pos + 1,
+            new_item,
+        }),
+    };
+    match outcome {
+        FastUpOutcome::Done => Ok(()),
+        FastUpOutcome::Fallback(resume) => resume_sift_up(heap, resume, kind, comparer),
     }
-    heap.set(pos, new_item)?;
-    sift_down_with(heap, start, pos, kind, comparer)
 }
 
 fn heap_push(heap: &HeapList, item: i64, kind: HeapKind, comparer: &Comparer) -> Result<(), i64> {
     heap.push(item)?;
-    sift_down_with(heap, 0, heap.len() - 1, kind, comparer)
+    let pos = heap.len() - 1;
+    sift_down_from(heap, 0, pos, item, kind, comparer)
 }
 
 fn heap_pop(heap: &HeapList, kind: HeapKind, comparer: &Comparer) -> Result<i64, i64> {
@@ -294,14 +672,14 @@ fn heap_pop(heap: &HeapList, kind: HeapKind, comparer: &Comparer) -> Result<i64,
     }
     let result = heap.get(0)?;
     heap.set(0, last)?;
-    sift_up(heap, 0, kind, comparer)?;
+    sift_up_with_end(heap, 0, heap.len(), last, kind, comparer)?;
     Ok(result)
 }
 
 fn heap_replace(heap: &HeapList, item: i64, kind: HeapKind, comparer: &Comparer) -> Result<i64, i64> {
     let result = heap.get(0)?;
     heap.set(0, item)?;
-    sift_up(heap, 0, kind, comparer)?;
+    sift_up_with_end(heap, 0, heap.len(), item, kind, comparer)?;
     Ok(result)
 }
 
@@ -309,18 +687,65 @@ fn heap_pushpop(heap: &HeapList, item: i64, kind: HeapKind, comparer: &Comparer)
     if heap.len() > 0 && order_less(heap.get(0)?, item, kind, comparer)? {
         let result = heap.get(0)?;
         heap.set(0, item)?;
-        sift_up(heap, 0, kind, comparer)?;
+        sift_up_with_end(heap, 0, heap.len(), item, kind, comparer)?;
         Ok(result)
     } else {
         Ok(item)
     }
 }
 
-fn heapify(heap: &HeapList, kind: HeapKind, comparer: &Comparer) -> Result<(), i64> {
-    for pos in (0..heap.len() / 2).rev() {
-        sift_up(heap, pos, kind, comparer)?;
+enum FastHeapifyOutcome {
+    Done,
+    Fallback {
+        position: usize,
+        resume: UpSiftResume,
+    },
+}
+
+fn try_fast_heapify(
+    items: &mut [i64],
+    owner: i64,
+    len: usize,
+    kind: HeapKind,
+) -> Result<FastHeapifyOutcome, i64> {
+    for position in (0..len / 2).rev() {
+        let end = items.len();
+        let Some(new_item) = items.get(position).copied() else {
+            return Err(index_error());
+        };
+        match fast_sift_up_loop(items, owner, position, position, end, new_item, kind)? {
+            FastUpOutcome::Done => {}
+            FastUpOutcome::Fallback(resume) => {
+                return Ok(FastHeapifyOutcome::Fallback { position, resume });
+            }
+        }
     }
-    Ok(())
+    Ok(FastHeapifyOutcome::Done)
+}
+
+fn heapify(heap: &HeapList, kind: HeapKind, comparer: &Comparer) -> Result<(), i64> {
+    let len = heap.len();
+    let outcome = match value::list_items_mut(heap.value) {
+        Some(mut items) => {
+            try_fast_heapify(items.as_mut_slice(), heap.value, len, kind)?
+        }
+        None => {
+            for pos in (0..len / 2).rev() {
+                sift_up(heap, pos, kind, comparer)?;
+            }
+            return Ok(());
+        }
+    };
+    match outcome {
+        FastHeapifyOutcome::Done => Ok(()),
+        FastHeapifyOutcome::Fallback { position, resume } => {
+            resume_sift_up(heap, resume, kind, comparer)?;
+            for pos in (0..position).rev() {
+                sift_up(heap, pos, kind, comparer)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 fn heap_operation(function: &str, args: &[i64]) -> i64 {
@@ -592,6 +1017,11 @@ fn merge(args: &[i64], key: i64, reverse: bool) -> i64 {
     let mut positions = vec![0usize; sources.len()];
     let result = value::list_new(Vec::new());
     let comparer = Comparer::resolve();
+    let kind = if reverse {
+        HeapKind::Max
+    } else {
+        HeapKind::Min
+    };
     loop {
         let mut best: Option<usize> = None;
         for index in 0..sources.len() {
@@ -617,11 +1047,7 @@ fn merge(args: &[i64], key: i64, reverse: bool) -> i64 {
                 .get(positions[current])
                 .copied()
                 .unwrap_or(NONE);
-            let less = if reverse {
-                comparer.compare(ops::OP_LT, right, left)
-            } else {
-                comparer.compare(ops::OP_LT, left, right)
-            };
+            let less = order_less(left, right, kind, &comparer);
             match less {
                 Ok(true) => best = Some(index),
                 Ok(false) => {}

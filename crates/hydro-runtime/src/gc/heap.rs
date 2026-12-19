@@ -2373,7 +2373,7 @@ unsafe fn push_white_children(addr: usize, addresses: &AddressSet, out: &mut Vec
         ObjDataRef::Iter(state) => push(state.target),
         ObjDataRef::DefaultDict(state) => {
             push(state.factory);
-            for &(key, value) in &state.pairs {
+            for (key, value) in state.pairs.live_entries() {
                 push(key);
                 push(value);
             }
@@ -6086,7 +6086,7 @@ unsafe fn trace(addr: usize) {
                     if state.factory != crate::value::NONE {
                         mark_value(state.factory);
                     }
-                    for &(key, item) in &state.pairs {
+                    for (key, item) in state.pairs.live_entries() {
                         mark_value(key);
                         mark_value(item);
                     }

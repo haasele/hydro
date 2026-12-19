@@ -13,6 +13,11 @@ use crate::{builtins, container, exc, fiber, format, heap, iter, methods, module
 #[doc(hidden)]
 pub use crate::value::HYDRO_CHAR_CACHE;
 
+/// Exported 0/1 flag (see `globals::HYDRO_ATTRIBUTE_OVERRIDES`) read directly
+/// by generated `len` fast paths before skipping the runtime override check.
+#[doc(hidden)]
+pub use crate::core::globals::HYDRO_ATTRIBUTE_OVERRIDES;
+
 /// Non-zero while any thread has a `sys.settrace` or `sys.setprofile`
 /// callback installed.
 ///
@@ -1873,9 +1878,81 @@ pub extern "C" fn hydro_getattr(obj: i64, name: *const c_uchar, name_len: usize)
 }
 
 /// `hasattr(obj, name)`: a bool. Only `AttributeError` is swallowed.
+/// Honors a `builtins.hasattr` attribute override.
 #[no_mangle]
 pub extern "C" fn hydro_hasattr(obj: i64, name: *const c_uchar, name_len: usize) -> i64 {
-    methods::hasattr(obj, name, name_len)
+    builtins::direct_hasattr_bytes(obj, name, name_len)
+}
+
+/// `getattr(obj, name)` / `getattr(obj, name, default)` with a byte-string
+/// name (constant-folded names). Honors a `builtins.getattr` override; with a
+/// default, plain-instance misses return the default without allocating an
+/// `AttributeError`.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn hydro_builtin_getattr_bytes(
+    obj: i64,
+    name: *const c_uchar,
+    name_len: usize,
+    default: i64,
+    has_default: i32,
+) -> i64 {
+    builtins::direct_getattr_bytes(obj, name, name_len, default, has_default != 0)
+}
+
+/// `getattr(obj, name)` / `getattr(obj, name, default)` with a tagged name
+/// value (dynamic names, including non-string `TypeError` validation).
+#[no_mangle]
+pub extern "C" fn hydro_builtin_getattr(
+    obj: i64,
+    name: i64,
+    default: i64,
+    has_default: i32,
+) -> i64 {
+    builtins::direct_getattr(obj, name, default, has_default != 0)
+}
+
+/// `hasattr(obj, name)` with a tagged name value (dynamic names).
+#[no_mangle]
+pub extern "C" fn hydro_builtin_hasattr(obj: i64, name: i64) -> i64 {
+    builtins::direct_hasattr(obj, name)
+}
+
+/// `setattr(obj, name, value)` with a byte-string name (constant-folded
+/// names), guarded by the `builtins.setattr` attribute override.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn hydro_builtin_setattr_bytes(
+    obj: i64,
+    name: *const c_uchar,
+    name_len: usize,
+    new_value: i64,
+) -> i64 {
+    builtins::direct_setattr_bytes(obj, name, name_len, new_value)
+}
+
+/// `setattr(obj, name, value)` with a tagged name value.
+#[no_mangle]
+pub extern "C" fn hydro_builtin_setattr(obj: i64, name: i64, new_value: i64) -> i64 {
+    builtins::direct_setattr(obj, name, new_value)
+}
+
+/// `isinstance(value, target)` through the direct guarded runtime entry.
+#[no_mangle]
+pub extern "C" fn hydro_isinstance(value: i64, target: i64) -> i64 {
+    builtins::direct_isinstance(value, target)
+}
+
+/// `issubclass(subclass, class)` through the direct guarded runtime entry.
+#[no_mangle]
+pub extern "C" fn hydro_issubclass(subclass: i64, class: i64) -> i64 {
+    builtins::direct_issubclass(subclass, class)
+}
+
+/// `callable(value)` through the direct guarded runtime entry.
+#[no_mangle]
+pub extern "C" fn hydro_callable(value: i64) -> i64 {
+    builtins::direct_callable(value)
 }
 
 /// `obj.name = value` for modules, class instances and classes.
@@ -2086,7 +2163,7 @@ pub extern "C" fn hydro_print(argc: usize, argv: *const i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn hydro_len(v: i64) -> i64 {
-    builtins::len(v)
+    builtins::direct_len(v)
 }
 
 /// `min(values..., key_slot)`: a direct entry point for the lowered builtin.

@@ -582,6 +582,37 @@ fn instance_len(v: i64) -> Option<i64> {
     })
 }
 
+/// Validates a user `__len__` result: a non-negative `Py_ssize_t`-sized
+/// integer, reporting CPython's error for a negative or non-integer value.
+fn checked_len_result(result: i64) -> Option<i64> {
+    if let Some(length) = value::as_integer(result) {
+        if length < 0 {
+            exc::raise_with_message(VALUE_ERROR, "__len__() should return >= 0");
+            return None;
+        }
+        return Some(length);
+    }
+    if let Some(big) = value::as_bigint(result) {
+        if big.sign() == Sign::Minus {
+            exc::raise_with_message(VALUE_ERROR, "__len__() should return >= 0");
+        } else {
+            exc::raise_with_message(
+                OVERFLOW_ERROR,
+                "cannot fit 'int' into an index-sized integer",
+            );
+        }
+        return None;
+    }
+    exc::raise_with_message(
+        TYPE_ERROR,
+        &format!(
+            "'{}' object cannot be interpreted as an integer",
+            value::type_name(result)
+        ),
+    );
+    None
+}
+
 /// `len(v)`: strings count Unicode scalar values, lists/tuples their elements
 /// and dicts their keys.
 pub(crate) fn len(v: i64) -> i64 {
@@ -592,16 +623,10 @@ pub(crate) fn len(v: i64) -> i64 {
         if exc::pending() {
             return NONE;
         }
-        if value::as_integer(result).is_some() {
-            return result;
-        }
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "'__len__' should return an integer, not {}",
-                value::type_name(result)
-            ),
-        );
+        return match checked_len_result(result) {
+            Some(length) => ops::int_result(length),
+            None => NONE,
+        };
     }
     if let Some(len) = value::str_len(v) {
         return ops::int_result(len as i64);
@@ -659,16 +684,10 @@ pub(crate) fn len(v: i64) -> i64 {
             if exc::pending() {
                 return NONE;
             }
-            if value::as_integer(result).is_some() {
-                return result;
-            }
-            return exc::raise_with_message(
-                TYPE_ERROR,
-                &format!(
-                    "'__len__' should return an integer, not {}",
-                    value::type_name(result)
-                ),
-            );
+            return match checked_len_result(result) {
+                Some(length) => ops::int_result(length),
+                None => NONE,
+            };
         }
     }
     // A class object is an instance of its metaclass: `len(SomeEnum)` resolves
@@ -684,22 +703,17 @@ pub(crate) fn len(v: i64) -> i64 {
                 if exc::pending() {
                     return NONE;
                 }
-                if value::as_integer(result).is_some() {
-                    return result;
-                }
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    &format!(
-                        "'__len__' should return an integer, not {}",
-                        value::type_name(result)
-                    ),
-                );
+                return match checked_len_result(result) {
+                    Some(length) => ops::int_result(length),
+                    None => NONE,
+                };
             }
         }
     }
+    let type_name = value::instance_class_name(v).unwrap_or_else(|| value::type_name(v));
     exc::raise_with_message(
         TYPE_ERROR,
-        &format!("object of type '{}' has no len()", value::type_name(v)),
+        &format!("object of type '{}' has no len()", type_name),
     )
 }
 
@@ -1417,13 +1431,16 @@ fn float_divmod(dividend: f64, divisor: f64) -> i64 {
 /// functions, and class instances whose class defines `__call__` (special
 /// methods are resolved on the type, never on the instance dictionary).
 pub(crate) fn callable(v: i64) -> i64 {
-    let instance_callable = value::as_instance(v)
-        .is_some_and(|instance| value::class_lookup(instance.class, "__call__").is_some());
+    // Instances are callable exactly when their class resolves `__call__` on
+    // the MRO (inherited included; instance dictionaries never matter). The
+    // lookup is memoised per (class, class epoch) by `class_has_call`.
+    if let Some(instance) = value::as_instance(v) {
+        return value::bool_value(class_has_call(instance.class));
+    }
     value::bool_value(
         value::as_function(v).is_some()
             || value::as_class(v).is_some()
             || value::as_ext_function(v).is_some()
-            || instance_callable
             || modules::extension::ext_object_is_callable(v),
     )
 }
@@ -11320,6 +11337,249 @@ fn getattr_builtin(object: i64, name: i64) -> i64 {
     methods::getattr(object, name.as_ptr(), name.len())
 }
 
+/// Whether `overridden` is the native function value of `builtin` itself.
+#[inline]
+fn builtin_override_is_same(overridden: i64, builtin: Builtin) -> bool {
+    value::as_function(overridden).is_some_and(|function| {
+        matches!(&function.body, FunctionBody::Builtin(inner) if *inner == builtin)
+            || matches!(
+                &function.body,
+                FunctionBody::Native { module: "builtins", name }
+                    if *name == builtin.name()
+            )
+    })
+}
+
+/// Dispatches a `builtins.<builtin>` override stored through module attribute
+/// assignment, matching [`call_builtin`]'s precedence. `None` means the native
+/// implementation must run (no override, or the override is its own value).
+#[inline]
+fn builtin_override_call(builtin: Builtin, args: &[i64]) -> Option<i64> {
+    let overridden = globals::attribute_override("builtins", builtin.name())?;
+    if builtin_override_is_same(overridden, builtin) {
+        return None;
+    }
+    let argv = if args.is_empty() {
+        std::ptr::null()
+    } else {
+        args.as_ptr()
+    };
+    let roots = crate::heap::root_values(args);
+    let result = call(overridden, args.len(), argv);
+    crate::heap::release_roots(roots);
+    Some(result)
+}
+
+/// Returns the overriding value of an attribute-only `builtins` name, or
+/// `None` when the native implementation must run (no override, or the value
+/// is the name's own native function).
+#[inline]
+fn builtin_override_target(name: &str, builtin: Option<Builtin>) -> Option<i64> {
+    let overridden = globals::attribute_override("builtins", name)?;
+    let same = match builtin {
+        Some(builtin) => builtin_override_is_same(overridden, builtin),
+        None => value::as_function(overridden).is_some_and(|function| {
+            matches!(
+                &function.body,
+                FunctionBody::Native { module: "builtins", name: bound } if *bound == name
+            )
+        }),
+    };
+    (!same).then_some(overridden)
+}
+
+/// Builds the `str` argument value for an attribute name handed to the runtime
+/// as raw bytes (constant folded names and direct `hasattr`/`getattr` lowers).
+fn name_value_from_bytes(name: *const u8, name_len: usize) -> i64 {
+    let bytes = if name.is_null() || name_len == 0 || name_len > isize::MAX as usize {
+        &[][..]
+    } else {
+        // SAFETY: ABI contract: `name..name+name_len` is readable; length
+        // checked above.
+        unsafe { std::slice::from_raw_parts(name, name_len) }
+    };
+    value::str_from_bytes(bytes)
+}
+
+/// `getattr(object, name[, default])` after the name was validated as `str`.
+#[inline]
+fn getattr_by_name(object: i64, name: &str, default: i64, has_default: bool) -> i64 {
+    // `methods::getattr` resolves fiber protocol attributes and every other
+    // receiver shape through the same lookup (`getattr_named`).
+    if has_default {
+        methods::getattr_with_default(object, name.as_ptr(), name.len(), default)
+    } else {
+        methods::getattr(object, name.as_ptr(), name.len())
+    }
+}
+
+/// Direct guarded entry for `getattr(object, name_bytes, default?)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) fn direct_getattr_bytes(
+    object: i64,
+    name: *const u8,
+    name_len: usize,
+    default: i64,
+    has_default: bool,
+) -> i64 {
+    if let Some(overridden) = builtin_override_target("getattr", Some(Builtin::Getattr)) {
+        let name_value = name_value_from_bytes(name, name_len);
+        let roots = crate::heap::root_values(&[object, name_value, default]);
+        let result = if has_default {
+            let args = [object, name_value, default];
+            call(overridden, 3, args.as_ptr())
+        } else {
+            let args = [object, name_value];
+            call(overridden, 2, args.as_ptr())
+        };
+        crate::heap::release_roots(roots);
+        return result;
+    }
+    if has_default {
+        methods::getattr_with_default(object, name, name_len, default)
+    } else {
+        methods::getattr(object, name, name_len)
+    }
+}
+
+/// Direct guarded entry for `getattr(object, name_value, default?)`.
+pub(crate) fn direct_getattr(object: i64, name: i64, default: i64, has_default: bool) -> i64 {
+    if let Some(overridden) = builtin_override_target("getattr", Some(Builtin::Getattr)) {
+        return if has_default {
+            builtin_override_call_value(overridden, &[object, name, default])
+        } else {
+            builtin_override_call_value(overridden, &[object, name])
+        };
+    }
+    let Some(attr) = value::as_str(name) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "attribute name must be string, not '{}'",
+                value::type_name(name)
+            ),
+        );
+    };
+    getattr_by_name(object, attr, default, has_default)
+}
+
+/// Invokes an override, rooting its operands across the callback.
+#[inline]
+fn builtin_override_call_value(overridden: i64, args: &[i64]) -> i64 {
+    let argv = if args.is_empty() {
+        std::ptr::null()
+    } else {
+        args.as_ptr()
+    };
+    let roots = crate::heap::root_values(args);
+    let result = call(overridden, args.len(), argv);
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// Direct guarded entry for `hasattr(object, name_bytes)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) fn direct_hasattr_bytes(object: i64, name: *const u8, name_len: usize) -> i64 {
+    if let Some(overridden) = builtin_override_target("hasattr", Some(Builtin::Hasattr)) {
+        let name_value = name_value_from_bytes(name, name_len);
+        let roots = crate::heap::root_values(&[object, name_value]);
+        let args = [object, name_value];
+        let result = call(overridden, 2, args.as_ptr());
+        crate::heap::release_roots(roots);
+        return result;
+    }
+    methods::hasattr(object, name, name_len)
+}
+
+/// Direct guarded entry for `hasattr(object, name_value)`.
+pub(crate) fn direct_hasattr(object: i64, name: i64) -> i64 {
+    if let Some(overridden) = builtin_override_target("hasattr", Some(Builtin::Hasattr)) {
+        return builtin_override_call_value(overridden, &[object, name]);
+    }
+    let Some(attr) = value::as_str(name) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "attribute name must be string, not '{}'",
+                value::type_name(name)
+            ),
+        );
+    };
+    methods::hasattr(object, attr.as_ptr(), attr.len())
+}
+
+/// Direct guarded entry for `setattr(object, name_bytes, value)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) fn direct_setattr_bytes(
+    object: i64,
+    name: *const u8,
+    name_len: usize,
+    new_value: i64,
+) -> i64 {
+    if let Some(overridden) = builtin_override_target("setattr", None) {
+        let name_value = name_value_from_bytes(name, name_len);
+        let roots = crate::heap::root_values(&[object, name_value, new_value]);
+        let args = [object, name_value, new_value];
+        let result = call(overridden, 3, args.as_ptr());
+        crate::heap::release_roots(roots);
+        return result;
+    }
+    methods::setattr(object, name, name_len, new_value)
+}
+
+/// Direct guarded entry for `setattr(object, name_value, value)`.
+pub(crate) fn direct_setattr(object: i64, name: i64, new_value: i64) -> i64 {
+    if let Some(overridden) = builtin_override_target("setattr", None) {
+        return builtin_override_call_value(overridden, &[object, name, new_value]);
+    }
+    let Some(attr) = value::as_str(name) else {
+        return exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "attribute name must be string, not '{}'",
+                value::type_name(name)
+            ),
+        );
+    };
+    methods::setattr(object, attr.as_ptr(), attr.len(), new_value)
+}
+
+/// Direct guarded entry for `len(value)`.
+#[inline]
+pub(crate) fn direct_len(value: i64) -> i64 {
+    if let Some(result) = builtin_override_call(Builtin::Len, &[value]) {
+        return result;
+    }
+    len(value)
+}
+
+/// Direct guarded entry for `isinstance(value, target)`.
+#[inline]
+pub(crate) fn direct_isinstance(value: i64, target: i64) -> i64 {
+    if let Some(result) = builtin_override_call(Builtin::Isinstance, &[value, target]) {
+        return result;
+    }
+    isinstance(value, target)
+}
+
+/// Direct guarded entry for `issubclass(subclass, class)`.
+#[inline]
+pub(crate) fn direct_issubclass(subclass: i64, class: i64) -> i64 {
+    if let Some(result) = builtin_override_call(Builtin::Issubclass, &[subclass, class]) {
+        return result;
+    }
+    issubclass(subclass, class)
+}
+
+/// Direct guarded entry for `callable(value)`.
+#[inline]
+pub(crate) fn direct_callable(value: i64) -> i64 {
+    if let Some(result) = builtin_override_call(Builtin::Callable, &[value]) {
+        return result;
+    }
+    callable(value)
+}
+
 fn builtin_arity_error(name: &str, expected: &str, argc: usize) -> i64 {
     exc::raise_with_message(
         TYPE_ERROR,
@@ -11364,20 +11624,8 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
     // A program may rebind a builtin through the module namespace
     // (`unittest.mock.patch("builtins.print")`); direct compiled builtin calls
     // must observe the override.
-    if let Some(overridden) = crate::core::globals::attribute_override("builtins", builtin.name()) {
-        let same_builtin = value::as_function(overridden).is_some_and(|function| {
-            matches!(&function.body, value::FunctionBody::Builtin(inner) if *inner == builtin)
-                || matches!(
-                    &function.body,
-                    value::FunctionBody::Native {
-                        module: "builtins",
-                        name,
-                    } if *name == builtin.name()
-                )
-        });
-        if !same_builtin {
-            return call(overridden, argc, argv);
-        }
+    if let Some(result) = builtin_override_call(builtin, args) {
+        return result;
     }
     match builtin {
         Builtin::Print => print(argc, argv),
@@ -11428,13 +11676,16 @@ pub(crate) fn call_builtin(builtin: Builtin, argc: usize, argv: *const i64) -> i
         Builtin::Getattr => match args {
             [object, name] => getattr_builtin(*object, *name),
             [object, name, default] => {
-                let result = getattr_builtin(*object, *name);
-                if exc::pending() && exc::pending_tag() == exc::ATTRIBUTE_ERROR as i64 {
-                    exc::clear();
-                    *default
-                } else {
-                    result
-                }
+                let Some(attr) = value::as_str(*name) else {
+                    return exc::raise_with_message(
+                        TYPE_ERROR,
+                        &format!(
+                            "attribute name must be string, not '{}'",
+                            value::type_name(*name)
+                        ),
+                    );
+                };
+                getattr_by_name(*object, attr, *default, true)
             }
             _ => builtin_arity_error("getattr", "2 or 3", argc),
         },
@@ -12592,9 +12843,10 @@ fn invalid_format_spec(spec: &str) -> Option<String> {
 }
 
 /// `isinstance(value, target)`: `target` is a native type (an `int`, `float`,
-/// `str`, ... builtin value), `None` for `NoneType`, a class, a tuple or PEP
-/// 604 union of those, or CPython's non-class class protocol (an object whose
-/// `__class__` walks a tuple `__bases__`). Anything else is a `TypeError`.
+/// `str`, ... builtin value), the cached `NoneType` class, a class, a tuple
+/// or PEP 604 union of those, or CPython's non-class class protocol (an
+/// object whose `__class__` walks a tuple `__bases__`). Anything else,
+/// including a bare `None`, is a `TypeError`.
 ///
 /// Built-in exception classes participate in the CPython hierarchy:
 /// `isinstance(ValueError(), Exception)` and
@@ -12610,7 +12862,7 @@ pub(crate) fn isinstance(value: i64, target: i64) -> i64 {
         Some(result) => value::bool_value(result),
         None => exc::raise_with_message(
             TYPE_ERROR,
-            "isinstance() arg 2 must be a type or tuple of types",
+            "isinstance() arg 2 must be a type, a tuple of types, or a union",
         ),
     }
 }
@@ -12637,7 +12889,7 @@ pub(crate) fn issubclass(subclass: i64, class: i64) -> i64 {
         }
         Err(SubclassError::Class) => exc::raise_with_message(
             TYPE_ERROR,
-            "issubclass() arg 2 must be a class or tuple of classes",
+            "issubclass() arg 2 must be a class, a tuple of classes, or a union",
         ),
     }
 }
@@ -12782,17 +13034,32 @@ fn subclass_check(subclass: i64, class: i64) -> Result<bool, SubclassError> {
         return Ok(false);
     }
     let _guard = TypeCheckDepthGuard;
+    subclass_check_body(subclass, class)
+}
+
+/// Walks one tuple/union member under the active depth guard; nested
+/// containers recurse through [`subclass_check`] so recursion is still
+/// charged, while flat members avoid per-candidate hook setup.
+fn subclass_check_member(subclass: i64, class: i64) -> Result<bool, SubclassError> {
+    if value::as_tuple(class).is_some() || crate::modules::types::is_union(class) {
+        subclass_check(subclass, class)
+    } else {
+        subclass_check_body(subclass, class)
+    }
+}
+
+fn subclass_check_body(subclass: i64, class: i64) -> Result<bool, SubclassError> {
     // The builtin type spellings (`int`, `list`, `type`, ...) are function
     // values that also name the cached class of the same type; both spellings
     // are class operands here.
     let subclass = value::builtin_type_class(subclass).unwrap_or(subclass);
     let class = value::builtin_type_class(class).unwrap_or(class);
     if let Some(types) = value::as_tuple(class) {
-        // CPython's `object_issubclass` recurses per member, so nested tuples
-        // (and a non-class member) are validated by their own check; an empty
-        // tuple is simply False.
+        // CPython's `object_issubclass` validates per member; nested tuples
+        // recurse so a non-class member reports its own error; an empty tuple
+        // is simply False.
         for &candidate in types {
-            if subclass_check(subclass, candidate)? {
+            if subclass_check_member(subclass, candidate)? {
                 return Ok(true);
             }
         }
@@ -12814,14 +13081,27 @@ fn subclass_check(subclass: i64, class: i64) -> Result<bool, SubclassError> {
             } else {
                 candidate
             };
-            // As in a tuple target, each member runs its own recursive check;
-            // a member with no class meaning (`list[int] | int`) then raises
-            // the arg-2 `TypeError` from that check.
-            if subclass_check(subclass, candidate)? {
+            // As in a tuple target, a nested member runs its own recursive
+            // check; a member with no class meaning (`list[int] | int`) then
+            // raises the arg-2 `TypeError` from that check.
+            if subclass_check_member(subclass, candidate)? {
                 return Ok(true);
             }
         }
         return Ok(false);
+    }
+    // Ordinary user classes with the default metaclass and no structural
+    // protocol hooks answer exact identity and real MRO membership directly.
+    if value::as_class(subclass).is_some()
+        && value::as_class(class).is_some()
+        && target_subclass_fast_allowed(class)
+    {
+        if subclass == class {
+            return Ok(true);
+        }
+        if value::as_class(subclass).is_some_and(|state| state.mro.contains(&class)) {
+            return Ok(true);
+        }
     }
     // A metaclass `__subclasscheck__` decides for its classes before the
     // default hierarchy walk (CPython's `issubclass` dispatches through it).
@@ -13214,41 +13494,388 @@ fn instance_of_via_class(value: i64, class: i64) -> Option<bool> {
     }
 }
 
+const TARGET_CLASS_FLAG_SLOTS: usize = 128;
+const TARGET_FLAG_PATHLIKE: u16 = 1 << 0;
+const TARGET_FLAG_TYPING_ALIAS: u16 = 1 << 1;
+const TARGET_FLAG_CUSTOM_INSTANCECHECK: u16 = 1 << 2;
+
+#[derive(Clone, Copy)]
+struct TargetClassFlagsSlot {
+    valid: bool,
+    epoch: u64,
+    version: u64,
+    class: i64,
+    flags: u16,
+}
+
+const EMPTY_TARGET_CLASS_FLAGS: TargetClassFlagsSlot = TargetClassFlagsSlot {
+    valid: false,
+    epoch: 0,
+    version: 0,
+    class: 0,
+    flags: 0,
+};
+
+#[derive(Clone, Copy)]
+struct SubclassFastSlot {
+    valid: bool,
+    epoch: u64,
+    class: i64,
+    allowed: bool,
+}
+
+const EMPTY_SUBCLASS_FAST: SubclassFastSlot = SubclassFastSlot {
+    valid: false,
+    epoch: 0,
+    class: 0,
+    allowed: false,
+};
+
+const SUBCLASS_FAST_SLOTS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct ClassRetrySlot {
+    valid: bool,
+    epoch: u64,
+    class: i64,
+    real: bool,
+}
+
+const EMPTY_CLASS_RETRY: ClassRetrySlot = ClassRetrySlot {
+    valid: false,
+    epoch: 0,
+    class: 0,
+    real: false,
+};
+
+const CLASS_RETRY_SLOTS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct BuiltinInstanceCheckSlot {
+    valid: bool,
+    epoch: u64,
+    version: u64,
+    class: i64,
+    target: u8,
+    answer: bool,
+}
+
+const EMPTY_BUILTIN_INSTANCE_CHECK: BuiltinInstanceCheckSlot = BuiltinInstanceCheckSlot {
+    valid: false,
+    epoch: 0,
+    version: 0,
+    class: 0,
+    target: 0,
+    answer: false,
+};
+
+const BUILTIN_INSTANCE_CHECK_SLOTS: usize = 128;
+
+thread_local! {
+    static TARGET_CLASS_FLAGS: [Cell<TargetClassFlagsSlot>; TARGET_CLASS_FLAG_SLOTS] =
+        const { [const { Cell::new(EMPTY_TARGET_CLASS_FLAGS) }; TARGET_CLASS_FLAG_SLOTS] };
+    static CLASS_RETRIES: [Cell<ClassRetrySlot>; CLASS_RETRY_SLOTS] =
+        const { [const { Cell::new(EMPTY_CLASS_RETRY) }; CLASS_RETRY_SLOTS] };
+    static SUBCLASS_FASTS: [Cell<SubclassFastSlot>; SUBCLASS_FAST_SLOTS] =
+        const { [const { Cell::new(EMPTY_SUBCLASS_FAST) }; SUBCLASS_FAST_SLOTS] };
+    static BUILTIN_INSTANCE_CHECKS: [Cell<BuiltinInstanceCheckSlot>; BUILTIN_INSTANCE_CHECK_SLOTS] =
+        const {
+            [const { Cell::new(EMPTY_BUILTIN_INSTANCE_CHECK) }; BUILTIN_INSTANCE_CHECK_SLOTS]
+        };
+}
+
+#[inline]
+fn type_cache_index(class: i64, extra: u64, slots: usize) -> usize {
+    let mut hash = (class as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ extra.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(0x94D0_49BB_1331_11EB);
+    hash ^= hash >> 32;
+    (hash as usize) & (slots - 1)
+}
+
+/// Whether `type(class).__instancecheck__`/`__subclasscheck__` is a custom
+/// hook rather than the native `type` or `ABCMeta` default.
+fn target_metaclass_hook_present(class: i64, name: &str) -> bool {
+    let metaclass = value::class_metaclass(class);
+    if metaclass == NONE || value::is_type_class(metaclass) {
+        return false;
+    }
+    let Some(owner) = value::class_lookup_owner(metaclass, name) else {
+        return false;
+    };
+    if value::is_type_class(owner) {
+        return false;
+    }
+    let function = match value::class_lookup(metaclass, name) {
+        Some(value::ClassEntry::Method(_, function)) => function,
+        Some(value::ClassEntry::Attr(item)) if value::as_function(item).is_some() => item,
+        _ => return false,
+    };
+    !matches!(
+        value::function_native_name(function),
+        Some("ABCMeta.__instancecheck__" | "ABCMeta.__subclasscheck__")
+    )
+}
+
+/// Mirrors `modules::abc`'s `is_abc_class` predicate for cached target
+/// classification.
+fn target_is_abc_class(class: i64) -> bool {
+    if value::class_display_name(class).is_some_and(|name| name.ends_with("IOBase")) {
+        return true;
+    }
+    let metaclass = value::class_metaclass(class);
+    if metaclass == NONE {
+        return false;
+    }
+    value::class_mro(metaclass)
+        .iter()
+        .any(|&ancestor| value::class_display_name(ancestor) == Some("ABCMeta"))
+}
+
+/// Cached structural capabilities of an `isinstance`/`issubclass` target
+/// class, keyed by `(class epoch, global-store version, class)`.
+fn target_class_flags(class: i64) -> u16 {
+    let epoch = value::class_epoch();
+    let version = globals::version();
+    let index = type_cache_index(class, version, TARGET_CLASS_FLAG_SLOTS);
+    let slot = TARGET_CLASS_FLAGS.with(|cache| cache[index].get());
+    if slot.valid && slot.epoch == epoch && slot.version == version && slot.class == class {
+        return slot.flags;
+    }
+    let mut flags = 0;
+    if crate::modules::os::is_pathlike_class(class) {
+        flags |= TARGET_FLAG_PATHLIKE;
+    }
+    if typing_alias_class(class).is_some() {
+        flags |= TARGET_FLAG_TYPING_ALIAS;
+    }
+    if target_metaclass_hook_present(class, "__instancecheck__") {
+        flags |= TARGET_FLAG_CUSTOM_INSTANCECHECK;
+    }
+    if value::class_epoch() == epoch && globals::version() == version {
+        TARGET_CLASS_FLAGS.with(|cache| {
+            cache[index].set(TargetClassFlagsSlot {
+                valid: true,
+                epoch,
+                version,
+                class,
+                flags,
+            });
+        });
+    }
+    flags
+}
+
+/// Cached gate for the exact-identity/MRO shortcut in `issubclass`: ordinary
+/// classes without a custom `__subclasscheck__`, ABC subclasshook machinery or
+/// exception-tag ancestry answer the default hierarchy directly.
+fn target_subclass_fast_allowed(class: i64) -> bool {
+    let epoch = value::class_epoch();
+    let index = type_cache_index(class, 0, SUBCLASS_FAST_SLOTS);
+    let slot = SUBCLASS_FASTS.with(|cache| cache[index].get());
+    if slot.valid && slot.epoch == epoch && slot.class == class {
+        return slot.allowed;
+    }
+    let allowed = !target_metaclass_hook_present(class, "__subclasscheck__")
+        && !target_is_abc_class(class)
+        && crate::exc::exception_tag_of_class(class).is_none()
+        && value::exception_tag_of_derived_class(class).is_none();
+    if value::class_epoch() == epoch {
+        SUBCLASS_FASTS.with(|cache| {
+            cache[index].set(SubclassFastSlot {
+                valid: true,
+                epoch,
+                class,
+                allowed,
+            });
+        });
+    }
+    allowed
+}
+
+/// Whether reading `instance.__class__` returns the real class for every
+/// instance of `class` (no shadowing class attribute and no custom
+/// `__getattribute__`).
+fn class_retry_returns_real(class: i64) -> bool {
+    let epoch = value::class_epoch();
+    let index = type_cache_index(class, 0, CLASS_RETRY_SLOTS);
+    let slot = CLASS_RETRIES.with(|cache| cache[index].get());
+    if slot.valid && slot.epoch == epoch && slot.class == class {
+        return slot.real;
+    }
+    let overridden_getattribute =
+        value::class_lookup_owner_without_object(class, "__getattribute__")
+            .is_some_and(|owner| !value::is_object_class(owner));
+    let shadowed = value::class_lookup_owner_without_object(class, "__class__")
+        .is_some_and(|owner| !value::is_object_class(owner));
+    let real = !overridden_getattribute && !shadowed;
+    if value::class_epoch() == epoch {
+        CLASS_RETRIES.with(|cache| {
+            cache[index].set(ClassRetrySlot {
+                valid: true,
+                epoch,
+                class,
+                real,
+            });
+        });
+    }
+    real
+}
+
+/// Cached facts about an instance receiver used to answer primitive
+/// `isinstance` checks without probing reserved payload attributes per target.
+struct FastInstance {
+    class: i64,
+    plain_payload: bool,
+    retry_real: bool,
+}
+
+fn fast_instance_info(value: i64) -> Option<FastInstance> {
+    let instance = value::as_instance(value)?;
+    Some(FastInstance {
+        class: instance.class,
+        plain_payload: !value::instance_has_reserved_attrs(value),
+        retry_real: class_retry_returns_real(instance.class),
+    })
+}
+
+fn cacheable_builtin_target(builtin: Builtin) -> Option<u8> {
+    Some(match builtin {
+        Builtin::Int => 0,
+        Builtin::Bool => 1,
+        Builtin::Float => 2,
+        Builtin::Str => 3,
+        Builtin::Bytes => 4,
+        Builtin::ByteArray => 5,
+        Builtin::MemoryView => 6,
+        Builtin::List => 7,
+        Builtin::Dict => 8,
+        Builtin::Set => 9,
+        Builtin::Frozenset => 10,
+        Builtin::Type => 11,
+        Builtin::Object => 12,
+        _ => return None,
+    })
+}
+
+/// Answers a builtin type-spelling target for a plain instance receiver from
+/// a `(class, target, epoch, global version)` memo, avoiding the per-candidate
+/// reserved-payload and `__class__` protocol probes. The first observation
+/// runs the complete original check and memoises its boolean answer.
+fn cached_plain_builtin_type_check(
+    value: i64,
+    target: i64,
+    builtin: Builtin,
+    info: &FastInstance,
+) -> Option<bool> {
+    if !info.plain_payload || !info.retry_real {
+        return None;
+    }
+    let target_id = cacheable_builtin_target(builtin)?;
+    let epoch = value::class_epoch();
+    let version = globals::version();
+    let index = type_cache_index(
+        info.class,
+        u64::from(target_id) ^ version,
+        BUILTIN_INSTANCE_CHECK_SLOTS,
+    );
+    let slot = BUILTIN_INSTANCE_CHECKS.with(|cache| cache[index].get());
+    if slot.valid
+        && slot.epoch == epoch
+        && slot.version == version
+        && slot.class == info.class
+        && slot.target == target_id
+    {
+        return Some(slot.answer);
+    }
+    let answer = match named_type_check(value, builtin.name()) {
+        Some(true) => true,
+        Some(false) => match value::builtin_type_class(target) {
+            Some(class) => instance_of_via_class(value, class)?,
+            None => false,
+        },
+        None => return None,
+    };
+    if !exc::pending() && value::class_epoch() == epoch && globals::version() == version {
+        BUILTIN_INSTANCE_CHECKS.with(|cache| {
+            cache[index].set(BuiltinInstanceCheckSlot {
+                valid: true,
+                epoch,
+                version,
+                class: info.class,
+                target: target_id,
+                answer,
+            });
+        });
+    }
+    Some(answer)
+}
+
 fn type_check(value: i64, target: i64) -> Option<bool> {
     if !enter_type_check() {
         return None;
     }
     let _guard = TypeCheckDepthGuard;
-    if let Some(types) = value::as_tuple(target) {
-        for &candidate in types {
-            match type_check(value, candidate) {
-                Some(true) => return Some(true),
-                Some(false) => {}
-                None => return None,
-            }
-        }
-        return Some(false);
+    type_check_body(value, target)
+}
+
+/// Walks one level of a tuple/union target inside the active depth guard. A
+/// flat candidate does not charge recursion; nested tuples and unions recurse
+/// through [`type_check`] so the budget still mirrors CPython's recursion.
+fn type_check_member(value: i64, target: i64, info: Option<&FastInstance>) -> Option<bool> {
+    if value::as_tuple(target).is_some() || crate::modules::types::is_union(target) {
+        type_check(value, target)
+    } else {
+        type_check_body_with_fast(value, target, info, true)
     }
-    // A PEP 604 union (`int | str`) is a `types.UnionType` instance whose
-    // `__args__` holds the members; CPython replaces the target with that
-    // tuple before testing membership. `None` stays a member (it names
-    // `NoneType`, handled below). A member with no type meaning — the
-    // `list[int]` of `list[int] | int` — makes the whole check unanswerable,
-    // so the builtin raises like CPython instead of answering `False`.
-    if crate::modules::types::is_union(target) {
-        let members = value::instance_attr(target, "__args__").and_then(value::as_tuple)?;
-        for &member in members {
-            match type_check(value, member) {
-                Some(true) => return Some(true),
-                Some(false) => {}
-                None => return None,
+}
+
+fn type_check_body(value: i64, target: i64) -> Option<bool> {
+    let info = fast_instance_info(value);
+    type_check_body_with_fast(value, target, info.as_ref(), false)
+}
+
+fn type_check_body_with_fast(
+    value: i64,
+    target: i64,
+    info: Option<&FastInstance>,
+    target_is_flat: bool,
+) -> Option<bool> {
+    if !target_is_flat {
+        if let Some(types) = value::as_tuple(target) {
+            for &candidate in types {
+                match type_check_member(value, candidate, info) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => return None,
+                }
             }
+            return Some(false);
         }
-        return Some(false);
-    }
-    // `None` itself names `NoneType`.
-    if target == NONE {
-        return Some(value == NONE);
+        // A PEP 604 union (`int | str`) is a `types.UnionType` instance whose
+        // `__args__` holds the members; CPython replaces the target with that
+        // tuple before testing membership. `None` inside a union stands for
+        // `NoneType` (a bare `None` target is invalid). A member with no type
+        // meaning — the `list[int]` of `list[int] | int` — makes the whole
+        // check unanswerable, so the builtin raises like CPython instead of
+        // answering `False`.
+        if crate::modules::types::is_union(target) {
+            let members = value::instance_attr(target, "__args__").and_then(value::as_tuple)?;
+            for &member in members {
+                let member = if member == NONE {
+                    value::type_class(NONE)
+                } else {
+                    member
+                };
+                match type_check_member(value, member, info) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => return None,
+                }
+            }
+            return Some(false);
+        }
     }
     // An extension type object participates through the extension's own
     // type hierarchy (`PyObject_IsInstance`).
@@ -13260,10 +13887,26 @@ fn type_check(value: i64, target: i64) -> Option<bool> {
         return Some(result == value::bool_value(true));
     }
     if value::as_class(target).is_some() {
+        let flags = target_class_flags(target);
+        // Exact class identity and a real MRO match answer ordinary user-class
+        // instances without entering the class protocol, unless the target's
+        // metatype hook or a typing alias can override the answer.
+        if flags & (TARGET_FLAG_TYPING_ALIAS | TARGET_FLAG_CUSTOM_INSTANCECHECK) == 0 {
+            if let Some(instance) = value::as_instance(value) {
+                if instance.class == target {
+                    return Some(true);
+                }
+                if value::as_class(instance.class).is_some_and(|state| state.mro.contains(&target))
+                {
+                    return Some(true);
+                }
+            }
+        }
         // `os.PathLike` is structural: any value whose class defines
         // `__fspath__` (or a native path value) is an instance. CPython's
         // `PathLike.__subclasshook__` answers this before the real edges.
-        if crate::modules::os::is_pathlike_class(target)
+        if flags & TARGET_FLAG_PATHLIKE != 0
+            && crate::modules::os::is_pathlike_class(target)
             && (crate::modules::os::class_has_fspath(value::type_class(value))
                 || value::as_path(value).is_some())
         {
@@ -13271,33 +13914,36 @@ fn type_check(value: i64, target: i64) -> Option<bool> {
         }
         // A bare `typing.List`/`Dict`/`Tuple` alias answers through its origin
         // type (`isinstance([], typing.List)`).
-        if let Some(origin) = typing_alias_class(target) {
-            return instance_of_via_class(value, origin);
+        if flags & TARGET_FLAG_TYPING_ALIAS != 0 {
+            if let Some(origin) = typing_alias_class(target) {
+                return instance_of_via_class(value, origin);
+            }
         }
         // The concrete `collections.abc` mapping-view classes are structural
         // in CPython: the native dict views satisfy KeysView/ItemsView/
         // ValuesView without being registered as virtual subclasses.
-        if let (Some(name), Some(view)) = (
-            value::class_display_name(target),
-            value::as_dict_view(value),
-        ) {
-            let matches = match name {
-                "KeysView" => view.kind == value::DictViewKind::Keys,
-                "ItemsView" => view.kind == value::DictViewKind::Items,
-                "ValuesView" => view.kind == value::DictViewKind::Values,
-                "MappingView" | "Collection" | "Sized" | "Iterable" | "Container" => true,
-                "Set" => view.kind != value::DictViewKind::Values,
-                _ => false,
-            };
-            if matches {
-                return Some(true);
+        if let Some(view) = value::as_dict_view(value) {
+            if let Some(name) = value::class_display_name(target) {
+                let matches = match name {
+                    "KeysView" => view.kind == value::DictViewKind::Keys,
+                    "ItemsView" => view.kind == value::DictViewKind::Items,
+                    "ValuesView" => view.kind == value::DictViewKind::Values,
+                    "MappingView" | "Collection" | "Sized" | "Iterable" | "Container" => true,
+                    "Set" => view.kind != value::DictViewKind::Values,
+                    _ => false,
+                };
+                if matches {
+                    return Some(true);
+                }
             }
         }
         // A metaclass `__instancecheck__` decides for its classes before the
         // default hierarchy walk (CPython's `isinstance` dispatches through
         // it); `test_typechecks.py`'s `ABC` relies on it.
-        if let Some(result) = metaclass_type_hook(target, "__instancecheck__", value) {
-            return Some(result);
+        if flags & TARGET_FLAG_CUSTOM_INSTANCECHECK != 0 {
+            if let Some(result) = metaclass_type_hook(target, "__instancecheck__", value) {
+                return Some(result);
+            }
         }
         return instance_of_via_class(value, target);
     }
@@ -13306,6 +13952,13 @@ fn type_check(value: i64, target: i64) -> Option<bool> {
             FunctionBody::Builtin(builtin) => {
                 if let Some(result) = descriptor_type_check(value, *builtin) {
                     return Some(result);
+                }
+                if let Some(info) = info {
+                    if let Some(result) =
+                        cached_plain_builtin_type_check(value, target, *builtin, info)
+                    {
+                        return Some(result);
+                    }
                 }
                 // A definite named answer still needs CPython's `__class__`
                 // retry at the class level (`isinstance(proxy, bool)`), so a
@@ -16932,9 +17585,20 @@ mod tests {
         );
         assert_eq!(isinstance(value::bytes_new(vec![1, 2]), bytes_type), TRUE);
 
-        // `None` names NoneType.
-        assert_eq!(isinstance(NONE, NONE), TRUE);
-        assert_eq!(isinstance(int(1), NONE), FALSE);
+        // A bare `None` target is invalid; the cached `NoneType` class works.
+        let none_class = value::type_class(NONE);
+        assert_eq!(isinstance(NONE, none_class), TRUE);
+        assert_eq!(isinstance(int(1), none_class), FALSE);
+        assert_eq!(isinstance(NONE, NONE), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        assert_eq!(
+            pending_message(),
+            "isinstance() arg 2 must be a type, a tuple of types, or a union"
+        );
+        exc::init();
+        assert_eq!(isinstance(int(1), NONE), NONE);
+        assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
+        exc::init();
 
         let union = value::tuple_new(vec![float_type, str_type]);
         assert_eq!(isinstance(string("x"), union), TRUE);
@@ -16945,7 +17609,7 @@ mod tests {
         assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
         assert_eq!(
             pending_message(),
-            "isinstance() arg 2 must be a type or tuple of types"
+            "isinstance() arg 2 must be a type, a tuple of types, or a union"
         );
         exc::init();
         assert_eq!(
@@ -17476,14 +18140,14 @@ mod tests {
         assert_eq!(exc::pending_tag(), TYPE_ERROR as i64);
         assert_eq!(
             pending_message(),
-            "issubclass() arg 2 must be a class or tuple of classes"
+            "issubclass() arg 2 must be a class, a tuple of classes, or a union"
         );
         exc::init();
 
         assert_eq!(issubclass(syntax, value::tuple_new(vec![int(1)])), NONE);
         assert_eq!(
             pending_message(),
-            "issubclass() arg 2 must be a class or tuple of classes"
+            "issubclass() arg 2 must be a class, a tuple of classes, or a union"
         );
         exc::init();
     }

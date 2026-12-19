@@ -24,7 +24,9 @@ use super::*;
 /// State of a `collections.defaultdict`.
 pub(crate) struct DefaultDictState {
     pub(crate) factory: i64,
-    pub(crate) pairs: Vec<(i64, i64)>,
+    /// Insertion-ordered entries with the same hashed index as `dict`, so
+    /// lookups, inserts and deletes stay O(1) even for large defaults.
+    pub(crate) pairs: container::DictData,
 }
 
 /// Instance attribute holding a `defaultdict` subclass instance's factory.
@@ -202,8 +204,8 @@ fn defaultdict_collect(source: i64) -> Result<Vec<(i64, i64)>, i64> {
     if let Some(pairs) = value::as_dict(source) {
         return Ok(pairs.to_vec());
     }
-    if let Some((pairs, _)) = value::as_defaultdict(source) {
-        return Ok(pairs.to_vec());
+    if let Some((data, _)) = value::defaultdict_data(source) {
+        return Ok(data.live_entries().collect());
     }
     let iterator = iter::iter_of(source);
     if exc::pending() {
@@ -371,6 +373,9 @@ pub(crate) fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) 
         "defaultdict" => defaultdict_construct(args, keywords),
         "OrderedDict" => ordereddict_new(args, keywords),
         "Counter" => counter_new(args, keywords),
+        "Counter.update" | "Counter.subtract" => {
+            counter_method_keywords(args, keywords, function == "Counter.subtract")
+        }
         _ => type_error(&format!(
             "collections.{function}() does not accept keyword arguments"
         )),
@@ -421,14 +426,20 @@ pub(crate) fn getitem(dd: i64, key: i64) -> i64 {
     if let Some(name) = container::unhashable_name(key) {
         return type_error(&container::unhashable_message(name));
     }
+    let pending_before = exc::pending();
+    let hash = container::key_hash(key);
+    if !pending_before && exc::pending() {
+        return NONE;
+    }
     let (factory, existing) = {
-        let Some((pairs, factory)) = value::as_defaultdict(dd) else {
+        let Some((data, factory)) = value::defaultdict_data(dd) else {
             return type_error("'defaultdict' object is not subscriptable");
         };
-        (
-            factory,
-            container::dict_find(pairs, key).map(|position| pairs[position].1),
-        )
+        let existing = data.get_hashed(hash, key);
+        if !pending_before && exc::pending() {
+            return NONE;
+        }
+        (factory, existing)
     };
     if let Some(existing) = existing {
         return existing;
@@ -441,15 +452,42 @@ pub(crate) fn getitem(dd: i64, key: i64) -> i64 {
         return NONE;
     }
     // Re-check after the factory call: the factory may allocate and collect.
-    if let Some(mut state) = value::defaultdict_state_mut(dd) {
-        match container::dict_find(&state.pairs, key) {
-            Some(position) => return state.pairs[position].1,
-            None => {
-                container::dict_insert_barrier(dd, &mut state.pairs, key, default);
+    let roots = heap::root_values(&[key, default]);
+    let result = match value::defaultdict_state_mut(dd) {
+        Some(mut state) => {
+            let pending_before = exc::pending();
+            match state.pairs.get_hashed(hash, key) {
+                Some(existing) => {
+                    if !pending_before && exc::pending() {
+                        heap::release_roots(roots);
+                        return NONE;
+                    }
+                    existing
+                }
+                None => {
+                    if !pending_before && exc::pending() {
+                        heap::release_roots(roots);
+                        return NONE;
+                    }
+                    container::dict_insert_barrier_hashed(
+                        dd,
+                        &mut state.pairs,
+                        hash,
+                        key,
+                        default,
+                    );
+                    if exc::pending() {
+                        heap::release_roots(roots);
+                        return NONE;
+                    }
+                    default
+                }
             }
         }
-    }
-    default
+        None => default,
+    };
+    heap::release_roots(roots);
+    result
 }
 
 /// `dd[key] = value`.
@@ -469,16 +507,28 @@ pub(crate) fn delitem(dd: i64, key: i64) -> i64 {
     if let Some(name) = container::unhashable_name(key) {
         return type_error(&container::unhashable_message(name));
     }
+    let pending_before = exc::pending();
+    let hash = container::key_hash(key);
+    if !pending_before && exc::pending() {
+        return NONE;
+    }
     let mut state = match value::defaultdict_state_mut(dd) {
         Some(state) => state,
         None => return type_error("'defaultdict' object does not support item deletion"),
     };
-    match container::dict_find(&state.pairs, key) {
-        Some(position) => {
-            state.pairs.remove(position);
+    match state.pairs.remove_hashed(hash, key) {
+        Some(_) => {
+            // `as_defaultdict` hands out the dense entry slice, so keep the
+            // backing store free of interior tombstones after a delete.
+            if state.pairs.has_tombstones() {
+                state.pairs.compact();
+            }
             NONE
         }
         None => {
+            if !pending_before && exc::pending() {
+                return NONE;
+            }
             drop(state);
             exc::raise_key_error(key)
         }
@@ -2281,6 +2331,9 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
                     if let Some(mut state) = value::defaultdict_state_mut(obj) {
                         for (key, item) in pairs {
                             container::dict_insert_barrier(obj, &mut state.pairs, key, item);
+                            if exc::pending() {
+                                break;
+                            }
                         }
                     }
                     obj
@@ -2295,11 +2348,16 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_hashable(args[0]) {
                 return err;
             }
-            let Some((pairs, _)) = value::as_defaultdict(obj) else {
+            let pending_before = exc::pending();
+            let Some((data, _)) = value::defaultdict_data(obj) else {
                 return attribute_error(name);
             };
-            match container::dict_find(pairs, args[0]) {
-                Some(position) => pairs[position].1,
+            let found = data.get(args[0]);
+            if !pending_before && exc::pending() {
+                return NONE;
+            }
+            match found {
+                Some(item) => item,
                 None => args.get(1).copied().unwrap_or(NONE),
             }
         }
@@ -2307,8 +2365,8 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity(name, args.len(), 0, 0) {
                 return err;
             }
-            let pairs = value::as_defaultdict(obj)
-                .map(|(pairs, _)| pairs.to_vec())
+            let pairs: Vec<(i64, i64)> = value::defaultdict_data(obj)
+                .map(|(data, _)| data.live_entries().collect())
                 .unwrap_or_default();
             view_list(name, pairs)
         }
@@ -2320,13 +2378,26 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
                 return err;
             }
             let key = args[0];
+            let pending_before = exc::pending();
+            let hash = container::key_hash(key);
+            if !pending_before && exc::pending() {
+                return NONE;
+            }
             let mut state = match value::defaultdict_state_mut(obj) {
                 Some(state) => state,
                 None => return attribute_error(name),
             };
-            match container::dict_find(&state.pairs, key) {
-                Some(position) => state.pairs.remove(position).1,
+            match state.pairs.remove_hashed(hash, key) {
+                Some((_, item)) => {
+                    if state.pairs.has_tombstones() {
+                        state.pairs.compact();
+                    }
+                    item
+                }
                 None => {
+                    if !pending_before && exc::pending() {
+                        return NONE;
+                    }
                     drop(state);
                     if args.len() == 2 {
                         args[1]
@@ -2347,6 +2418,9 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
             if let Some(mut state) = value::defaultdict_state_mut(obj) {
                 for (key, item) in pairs {
                     container::dict_insert_barrier(obj, &mut state.pairs, key, item);
+                    if exc::pending() {
+                        break;
+                    }
                 }
             }
             NONE
@@ -2364,9 +2438,10 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity(name, args.len(), 0, 0) {
                 return err;
             }
-            let (factory, pairs) = value::as_defaultdict(obj)
-                .map(|(pairs, factory)| (factory, pairs.to_vec()))
-                .unwrap_or((NONE, Vec::new()));
+            let (factory, pairs) = match value::defaultdict_data(obj) {
+                Some((data, factory)) => (factory, data.live_entries().collect()),
+                None => (NONE, Vec::new()),
+            };
             value::defaultdict_new(factory, pairs)
         }
         _ => attribute_error(name),
@@ -2971,8 +3046,8 @@ fn ordereddict_collect(source: i64) -> Result<Vec<(i64, i64)>, i64> {
     if let Some(pairs) = value::as_dict(source) {
         return Ok(pairs.to_vec());
     }
-    if let Some((pairs, _)) = value::as_defaultdict(source) {
-        return Ok(pairs.to_vec());
+    if let Some((data, _)) = value::defaultdict_data(source) {
+        return Ok(data.live_entries().collect());
     }
     let iterator = iter::iter_of(source);
     if exc::pending() {
@@ -3368,6 +3443,8 @@ pub(crate) fn counter_class() -> i64 {
         ("__sub__", "Counter.__sub__", 2),
         ("__and__", "Counter.__and__", 2),
         ("__or__", "Counter.__or__", 2),
+        ("__pos__", "Counter.__pos__", 1),
+        ("__neg__", "Counter.__neg__", 1),
         ("__repr__", "Counter.__repr__", 1),
         ("__str__", "Counter.__str__", 1),
         ("get", "Counter.get", 3),
@@ -3391,6 +3468,29 @@ pub(crate) fn counter_class() -> i64 {
             MethodKind::Normal,
         ));
     }
+    let fromkeys = value::native_function_new("collections", "Counter.fromkeys", 3);
+    value::function_set_signature(
+        fromkeys,
+        vec![
+            ParamMeta {
+                name: "cls".to_string(),
+                kind: ParamKind::Positional,
+                default: None,
+            },
+            ParamMeta {
+                name: "iterable".to_string(),
+                kind: ParamKind::PosOnly,
+                default: None,
+            },
+            ParamMeta {
+                name: "value".to_string(),
+                kind: ParamKind::Positional,
+                default: Some(NONE),
+            },
+        ],
+    );
+    value::function_set_full_entry(fromkeys, counter_fromkeys_entry as *const () as usize);
+    methods.push(("fromkeys".to_string(), fromkeys, MethodKind::Classmethod));
     let method_values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
     let method_roots = heap::root_values(&method_values);
     let class = value::class_new_full("Counter".to_string(), base, methods, Vec::new());
@@ -3427,15 +3527,17 @@ pub(crate) fn is_counter_instance(v: i64) -> bool {
 /// Snapshot of a counter's `(element, count)` pairs in insertion order.
 fn counter_pairs(obj: i64) -> Vec<(i64, i64)> {
     counter_data(obj)
-        .and_then(value::as_dict)
-        .map(|pairs| pairs.to_vec())
+        .and_then(value::dict_data)
+        .map(|data| data.live_entries().collect())
         .unwrap_or_default()
 }
 
 /// Replaces the counts dict, preserving the order of `pairs`.
 fn counter_store(obj: i64, pairs: Vec<(i64, i64)>) {
     let data = value::dict_new(pairs);
+    let roots = heap::root_values(std::slice::from_ref(&data));
     value::instance_setattr(obj, COUNTER_DATA_ATTR.to_string(), data);
+    heap::release_roots(roots);
 }
 
 /// Allocates a counter of `class` holding `pairs` in order.
@@ -3457,43 +3559,126 @@ fn counter_zero() -> i64 {
     value::encode_int(0).unwrap_or(NONE)
 }
 
-fn counter_find(pairs: &[(i64, i64)], key: i64) -> Option<i64> {
-    container::dict_find(pairs, key).map(|position| pairs[position].1)
+/// Whether `key` hashes and compares without running user code: plain
+/// strings/numbers/bytes and big integers are the common counting keys.
+/// Tuples are excluded because their elements may be user objects.
+fn counter_plain_key(key: i64) -> bool {
+    value::is_int(key)
+        || value::is_special(key)
+        || value::plain_str_view(key).is_some()
+        || value::as_float(key).is_some()
+        || value::as_bytes(key).is_some()
+        || value::as_bigint(key).is_some()
 }
 
 /// Count of `key`, with `0` for a missing key.
 fn counter_count(obj: i64, key: i64) -> i64 {
     counter_data(obj)
-        .and_then(value::as_dict)
-        .and_then(|pairs| counter_find(pairs, key))
+        .and_then(value::dict_data)
+        .and_then(|data| data.get(key))
         .unwrap_or_else(counter_zero)
 }
 
-fn counter_insert(obj: i64, key: i64, count: i64) {
-    let Some(data) = counter_data(obj) else {
-        return;
+/// Inserts or overwrites `key` in a counter's data dict at `target`.
+fn counter_insert_target(target: i64, key: i64, count: i64) -> bool {
+    let count_roots = if value::is_heap(count) {
+        Some(heap::root_values(std::slice::from_ref(&count)))
+    } else {
+        None
     };
-    if let Some(mut pairs) = value::dict_pairs_mut(data) {
-        container::dict_insert_barrier(data, &mut *pairs, key, count);
+    let inserted = if let Some(mut pairs) = value::dict_pairs_mut(target) {
+        container::dict_insert_barrier(target, &mut pairs, key, count);
+        true
+    } else {
+        false
+    };
+    if let Some(mark) = count_roots {
+        heap::release_roots(mark);
     }
+    inserted
 }
 
-/// Adds `delta` to `key`'s count. `false` means an exception is pending.
-fn counter_bump(obj: i64, key: i64, delta: i64) -> bool {
-    let current = counter_count(obj, key);
-    let next = ops::add(current, delta);
-    if exc::pending() {
+/// Adds (`subtract == false`) or subtracts `delta` to `key`'s count in the
+/// data dict `target`. Computes the key hash once and never holds a mutable
+/// borrow across `ops::add`/`ops::sub`; `false` means an exception is pending.
+fn counter_update_key(target: i64, key: i64, delta: i64, subtract: bool) -> bool {
+    let key_heap = value::is_heap(key);
+    let pre_roots = if key_heap && !counter_plain_key(key) {
+        Some(heap::root_values(std::slice::from_ref(&key)))
+    } else {
+        None
+    };
+    let pending_before = exc::pending();
+    let hash = container::key_hash(key);
+    if !pending_before && exc::pending() {
+        if let Some(mark) = pre_roots {
+            heap::release_roots(mark);
+        }
         return false;
     }
-    counter_insert(obj, key, next);
-    true
+    let Some(data) = value::dict_data(target) else {
+        if let Some(mark) = pre_roots {
+            heap::release_roots(mark);
+        }
+        return false;
+    };
+    let found = data.get_hashed(hash, key);
+    if !pending_before && exc::pending() {
+        if let Some(mark) = pre_roots {
+            heap::release_roots(mark);
+        }
+        return false;
+    }
+    let current = found.unwrap_or_else(counter_zero);
+    // A user `__add__`/`__sub__` can allocate; keep a heap key alive across
+    // it when the arithmetic is not plain tagged-integer math.
+    let post_roots = if pre_roots.is_none()
+        && key_heap
+        && (!value::is_int(current) || !value::is_int(delta))
+    {
+        Some(heap::root_values(std::slice::from_ref(&key)))
+    } else {
+        None
+    };
+    let next = if subtract {
+        ops::sub(current, delta)
+    } else {
+        ops::add(current, delta)
+    };
+    let next_roots = if value::is_heap(next) {
+        Some(heap::root_values(std::slice::from_ref(&next)))
+    } else {
+        None
+    };
+    let ok = if exc::pending() {
+        false
+    } else {
+        match value::dict_pairs_mut(target) {
+            Some(mut pairs) => {
+                container::dict_insert_barrier_hashed(target, &mut pairs, hash, key, next);
+                !exc::pending()
+            }
+            None => false,
+        }
+    };
+    if let Some(mark) = next_roots {
+        heap::release_roots(mark);
+    }
+    if let Some(mark) = post_roots {
+        heap::release_roots(mark);
+    }
+    if let Some(mark) = pre_roots {
+        heap::release_roots(mark);
+    }
+    ok
 }
 
 /// The `(key, value)` pairs of a mapping source, or `None` for an iterable.
 fn counter_mapping(source: i64) -> Option<Vec<(i64, i64)>> {
     if value::instance_class_value(source).is_some() {
         if let Some(data) = counter_data(source) {
-            return value::as_dict(data).map(|pairs| pairs.to_vec());
+            return value::dict_data(data)
+                .map(|data| data.live_entries().collect());
         }
         if let Some(data) = ordereddict_data(source) {
             return value::as_dict(data).map(|pairs| pairs.to_vec());
@@ -3502,58 +3687,257 @@ fn counter_mapping(source: i64) -> Option<Vec<(i64, i64)>> {
     if let Some(pairs) = value::as_dict(source) {
         return Some(pairs.to_vec());
     }
-    value::as_defaultdict(source).map(|(pairs, _)| pairs.to_vec())
+    value::defaultdict_data(source).map(|(data, _)| data.live_entries().collect())
 }
 
-/// Merges a mapping's counts into `obj`: `update` adds, `subtract` removes.
-fn counter_merge_mapping(obj: i64, pairs: &[(i64, i64)], subtract: bool) -> bool {
+/// Merges a mapping's counts into the data dict `target`: `update` adds (or
+/// copies the values directly into an empty counter, like CPython's
+/// `dict.update` shortcut), `subtract` removes.
+fn counter_merge_mapping(target: i64, pairs: &[(i64, i64)], subtract: bool) -> bool {
+    let empty_update = !subtract
+        && value::dict_data(target).is_some_and(|data| data.is_empty());
     for &(key, count) in pairs {
-        let current = counter_count(obj, key);
-        let next = if subtract {
-            ops::sub(current, count)
-        } else {
-            ops::add(current, count)
-        };
-        if exc::pending() {
+        if let Some(name) = container::unhashable_name(key) {
+            type_error(&container::unhashable_message(name));
             return false;
         }
-        counter_insert(obj, key, next);
+        if empty_update {
+            if !counter_insert_target(target, key, count) || exc::pending() {
+                return false;
+            }
+        } else if !counter_update_key(target, key, count, subtract) {
+            return false;
+        }
     }
     true
 }
 
-/// `update`/`subtract` body. `false` means an exception is pending.
-fn counter_update_counts(obj: i64, source: i64, subtract: bool) -> bool {
-    if let Some(pairs) = counter_mapping(source) {
-        return counter_merge_mapping(obj, &pairs, subtract);
+/// Plain exact-builtin hashable key accepted by the guarded counting fast
+/// path: [`counter_plain_key`], but excluding user objects and unhashable
+/// byte-like containers.
+fn counter_fast_plain_key(key: i64) -> bool {
+    if value::as_instance(key).is_some() {
+        return false;
+    }
+    counter_plain_key(key) && container::unhashable_name(key).is_none()
+}
+
+/// Whether every key already stored in the counts dict `target` is a plain
+/// builtin key, so comparing a plain incoming key can never dispatch user
+/// `__eq__` while the dict guard is held.
+fn counter_plain_target(target: i64) -> bool {
+    value::dict_data(target)
+        .is_some_and(|data| data.live_entries().all(|(key, _)| counter_fast_plain_key(key)))
+}
+
+/// One plain-key increment with the counts dict guard held: hashes `item`
+/// once and updates a tagged-integer count in place. Returns `false` when the
+/// item, stored count or tagged range requires the generic update path.
+fn counter_fast_plain_update(
+    pairs: &mut container::DictData,
+    target: i64,
+    item: i64,
+    subtract: bool,
+) -> bool {
+    if exc::pending() || !counter_fast_plain_key(item) {
+        return false;
+    }
+    let hash = container::key_hash(item);
+    if exc::pending() {
+        return false;
+    }
+    let current = pairs.get_hashed(hash, item).unwrap_or_else(counter_zero);
+    if exc::pending() || !value::is_int(current) {
+        return false;
+    }
+    let count = current >> 3;
+    let next_count = if subtract {
+        count.checked_sub(1)
+    } else {
+        count.checked_add(1)
+    };
+    let Some(next_count) = next_count else {
+        return false;
+    };
+    let Some(next) = value::encode_int(next_count) else {
+        return false;
+    };
+    container::dict_insert_barrier_hashed(target, pairs, hash, item, next);
+    true
+}
+
+/// Counts every item of `source` into the data dict `target`. Fast paths for
+/// plain lists, tuples and ranges avoid the generic iterator dispatch; any
+/// other source iterates through the runtime iterator with the iterator and
+/// freshly produced heap items rooted.
+fn counter_count_into(target: i64, source: i64, subtract: bool) -> bool {
+    let one = value::encode_int(1).unwrap_or(NONE);
+    if value::as_instance(source).is_none() {
+        if value::as_list(source).is_some() {
+            // Re-read the list through its backing slice each step so a user
+            // hash/arithmetic callback mutating the source is observed.
+            let mut index = 0usize;
+            if counter_plain_target(target) {
+                if let Some(mut pairs) = value::dict_pairs_mut(target) {
+                    loop {
+                        let Some(item) =
+                            value::as_list(source).and_then(|items| items.get(index).copied())
+                        else {
+                            return true;
+                        };
+                        if !counter_fast_plain_update(&mut pairs, target, item, subtract) {
+                            break;
+                        }
+                        index += 1;
+                    }
+                }
+            }
+            loop {
+                let Some(item) =
+                    value::as_list(source).and_then(|items| items.get(index).copied())
+                else {
+                    return true;
+                };
+                if let Some(name) = container::unhashable_name(item) {
+                    type_error(&container::unhashable_message(name));
+                    return false;
+                }
+                if !counter_update_key(target, item, one, subtract) {
+                    return false;
+                }
+                index += 1;
+            }
+        }
+        if let Some(items) = value::as_tuple(source) {
+            let mut index = 0usize;
+            if counter_plain_target(target) {
+                if let Some(mut pairs) = value::dict_pairs_mut(target) {
+                    while index < items.len() {
+                        if !counter_fast_plain_update(&mut pairs, target, items[index], subtract) {
+                            break;
+                        }
+                        index += 1;
+                    }
+                }
+            }
+            if index == items.len() {
+                return true;
+            }
+            for &item in &items[index..] {
+                if let Some(name) = container::unhashable_name(item) {
+                    type_error(&container::unhashable_message(name));
+                    return false;
+                }
+                if !counter_update_key(target, item, one, subtract) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if let Some(text) = value::as_str(source) {
+            for ch in text.chars() {
+                let item = value::str_char_value(ch);
+                let item_roots = if value::is_heap(item) {
+                    Some(heap::root_values(std::slice::from_ref(&item)))
+                } else {
+                    None
+                };
+                let ok = counter_update_key(target, item, one, subtract);
+                if let Some(mark) = item_roots {
+                    heap::release_roots(mark);
+                }
+                if !ok {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if let Some((start, stop, step)) = value::as_range(source) {
+            let length = value::range_length_u128(start, stop, step);
+            if length <= usize::MAX as u128 {
+                let mut index = 0usize;
+                while (index as u128) < length {
+                    let Some(raw) = value::range_item(start, stop, step, index) else {
+                        break;
+                    };
+                    let item = ops::int_result(raw);
+                    if let Some(name) = container::unhashable_name(item) {
+                        type_error(&container::unhashable_message(name));
+                        return false;
+                    }
+                    let item_roots = if value::is_heap(item) {
+                        Some(heap::root_values(std::slice::from_ref(&item)))
+                    } else {
+                        None
+                    };
+                    let ok = counter_update_key(target, item, one, subtract);
+                    if let Some(mark) = item_roots {
+                        heap::release_roots(mark);
+                    }
+                    if !ok {
+                        return false;
+                    }
+                    index += 1;
+                }
+                return true;
+            }
+        }
     }
     let iterator = iter::iter_of(source);
     if exc::pending() {
         return false;
     }
-    let delta = if subtract {
-        value::encode_int(-1).unwrap_or(NONE)
-    } else {
-        value::encode_int(1).unwrap_or(NONE)
-    };
-    loop {
+    let iterator_roots = heap::root_values(std::slice::from_ref(&iterator));
+    let ok = loop {
         let mut item = NONE;
         let status = iter::iter_next(iterator, &mut item);
         if exc::pending() {
-            return false;
+            break false;
         }
         if status == 0 {
-            break;
+            break true;
         }
         if let Some(name) = container::unhashable_name(item) {
             type_error(&container::unhashable_message(name));
-            return false;
+            break false;
         }
-        if !counter_bump(obj, item, delta) {
-            return false;
+        let item_roots = if value::is_heap(item) {
+            Some(heap::root_values(std::slice::from_ref(&item)))
+        } else {
+            None
+        };
+        let updated = counter_update_key(target, item, one, subtract);
+        if let Some(mark) = item_roots {
+            heap::release_roots(mark);
         }
-    }
-    true
+        if !updated {
+            break false;
+        }
+    };
+    heap::release_roots(iterator_roots);
+    ok
+}
+
+/// `update`/`subtract` body. `false` means an exception is pending.
+fn counter_update_counts(obj: i64, source: i64, subtract: bool) -> bool {
+    let Some(target) = counter_data(obj) else {
+        return false;
+    };
+    let roots = heap::root_values(&[target, source]);
+    let result = if let Some(pairs) = counter_mapping(source) {
+        let live: Vec<i64> = pairs
+            .iter()
+            .flat_map(|&(key, count)| [key, count])
+            .collect();
+        let pair_roots = heap::root_values(&live);
+        let ok = counter_merge_mapping(target, &pairs, subtract);
+        heap::release_roots(pair_roots);
+        ok
+    } else {
+        counter_count_into(target, source, subtract)
+    };
+    heap::release_roots(roots);
+    result
 }
 
 /// `collections._count_elements(mapping, iterable)`.
@@ -3571,42 +3955,16 @@ pub(crate) fn count_elements(args: &[i64]) -> i64 {
     } else {
         None
     })
-    .or_else(|| value::as_dict(mapping).map(|_| mapping));
+    .or_else(|| value::dict_data(mapping).map(|_| mapping));
     let Some(target) = target else {
         return type_error(&format!(
             "_count_elements() argument 1 must be a mapping, not {}",
             value::type_name(mapping)
         ));
     };
-    let iterator = iter::iter_of(iterable);
-    if exc::pending() {
-        return NONE;
-    }
-    let one = value::encode_int(1).unwrap_or(NONE);
-    loop {
-        let mut item = NONE;
-        let status = iter::iter_next(iterator, &mut item);
-        if exc::pending() {
-            return NONE;
-        }
-        if status == 0 {
-            break;
-        }
-        if let Some(name) = container::unhashable_name(item) {
-            return type_error(&container::unhashable_message(name));
-        }
-        let current = value::as_dict(target)
-            .and_then(|pairs| counter_find(pairs, item))
-            .unwrap_or_else(counter_zero);
-        let next = ops::add(current, one);
-        if exc::pending() {
-            return NONE;
-        }
-        container::dict_set(target, item, next);
-        if exc::pending() {
-            return NONE;
-        }
-    }
+    let roots = heap::root_values(&[mapping, iterable, target]);
+    let _ = counter_count_into(target, iterable, false);
+    heap::release_roots(roots);
     NONE
 }
 
@@ -3660,6 +4018,116 @@ fn counter_count_order(a: i64, b: i64) -> Option<Ordering> {
     }
 }
 
+/// `Counter.update(..., **kwds)` / `Counter.subtract(..., **kwds)`: apply the
+/// optional positional source and then merge each keyword as an element with
+/// its value as the count delta (CPython's `self.update(kwds)` mapping step).
+fn counter_method_keywords(
+    args: &[i64],
+    keywords: &[(String, i64)],
+    subtract: bool,
+) -> i64 {
+    let Some(&obj) = args.first() else {
+        return type_error("Counter.update() missing required argument 'self'");
+    };
+    if counter_data(obj).is_none() {
+        return type_error(&format!(
+            "descriptor 'update' for 'Counter' objects doesn't apply to a '{}' object",
+            value::type_name_of(obj)
+        ));
+    }
+    let method = if subtract { "subtract" } else { "update" };
+    if args.len() > 2 {
+        return type_error(&format!(
+            "Counter.{method}() takes at most 1 positional argument ({} given)",
+            args.len() - 1
+        ));
+    }
+    if let Some(&source) = args.get(1) {
+        if source != NONE && !counter_update_counts(obj, source, subtract) {
+            return crate::exc::pending_value();
+        }
+    }
+    if !keywords.is_empty() {
+        let Some(target) = counter_data(obj) else {
+            return crate::exc::pending_value();
+        };
+        let mark = heap::root_values(&[]);
+        let mut pairs: Vec<(i64, i64)> = Vec::with_capacity(keywords.len());
+        for (name, value) in keywords {
+            let key = value::str_alloc(name.clone());
+            heap::push_scoped_roots(&[key, *value]);
+            pairs.push((key, *value));
+        }
+        let merged = counter_merge_mapping(target, &pairs, subtract);
+        heap::release_roots(mark);
+        if !merged {
+            return crate::exc::pending_value();
+        }
+    }
+    NONE
+}
+
+/// `Counter.__pos__` / `Counter.__neg__`: build a fresh `Counter` keeping only
+/// positive counts (negated for `-`), like CPython's `_keep_positive`.
+fn counter_unary(obj: i64, negate: bool) -> i64 {
+    let Some(source) = counter_data(obj) else {
+        return value::NOT_IMPLEMENTED;
+    };
+    let mark = heap::root_values(&[]);
+    let entries: Vec<(i64, i64)> = value::dict_data(source)
+        .map(|data| data.live_entries().collect())
+        .unwrap_or_default();
+    let live: Vec<i64> = entries
+        .iter()
+        .flat_map(|&(key, count)| [key, count])
+        .collect();
+    heap::root_values(&live);
+    let result = counter_from_pairs(Vec::new());
+    heap::root_values(std::slice::from_ref(&result));
+    let Some(target) = counter_data(result) else {
+        heap::release_roots(mark);
+        return NONE;
+    };
+    for (key, count) in entries {
+        let keep = if negate {
+            counter_negative(count)
+        } else {
+            counter_positive(count)
+        };
+        let Some(true) = keep else {
+            if exc::pending() {
+                heap::release_roots(mark);
+                return NONE;
+            }
+            continue;
+        };
+        let stored = if negate {
+            ops::sub(counter_zero(), count)
+        } else {
+            count
+        };
+        if exc::pending() {
+            heap::release_roots(mark);
+            return NONE;
+        }
+        let stored_roots = if value::is_heap(stored) {
+            Some(heap::root_values(std::slice::from_ref(&stored)))
+        } else {
+            None
+        };
+        let _ = counter_insert_target(target, key, stored);
+        if let Some(mark_stored) = stored_roots {
+            heap::release_roots(mark_stored);
+        }
+        if exc::pending() {
+            heap::release_roots(mark);
+            return NONE;
+        }
+    }
+    heap::release_roots(mark);
+    result
+}
+
 /// `Counter.__init__`: clears the counts and applies the optional source.
 fn counter_init(args: &[i64]) -> i64 {
     let Some(&obj) = args.first() else {
@@ -3676,7 +4144,7 @@ fn counter_init(args: &[i64]) -> i64 {
     }
     counter_store(obj, Vec::new());
     if let Some(&source) = args.get(1) {
-        if !counter_update_counts(obj, source, false) {
+        if source != NONE && !counter_update_counts(obj, source, false) {
             return NONE;
         }
     }
@@ -3688,23 +4156,22 @@ fn counter_new(args: &[i64], keywords: &[(String, i64)]) -> i64 {
     let instance = counter_from_pairs(Vec::new());
     let roots = heap::root_values(std::slice::from_ref(&instance));
     if let Some(&source) = args.first() {
-        if !counter_update_counts(instance, source, false) {
+        if source != NONE && !counter_update_counts(instance, source, false) {
             heap::release_roots(roots);
             return NONE;
         }
     }
     if !keywords.is_empty() {
+        let target = counter_data(instance).unwrap_or(NONE);
+        let keyword_mark = heap::root_values(&[]);
         let mut pairs: Vec<(i64, i64)> = Vec::with_capacity(keywords.len());
-        let mut live: Vec<i64> = Vec::with_capacity(keywords.len() * 2);
         for (name, value) in keywords {
             let key = value::str_alloc(name.clone());
-            live.push(key);
-            live.push(*value);
+            heap::push_scoped_roots(&[key, *value]);
             pairs.push((key, *value));
         }
-        let keyword_roots = heap::root_values(&live);
-        let merged = counter_merge_mapping(instance, &pairs, false);
-        heap::release_roots(keyword_roots);
+        let merged = target != NONE && counter_merge_mapping(target, &pairs, false);
+        heap::release_roots(keyword_mark);
         if !merged {
             heap::release_roots(roots);
             return NONE;
@@ -3751,13 +4218,22 @@ fn counter_items(args: &[i64], name: &str) -> i64 {
 
 /// `c + other` / `c - other`: the combined positive counts of two counters.
 fn counter_arith(obj: i64, other: i64, op: char) -> i64 {
-    if counter_data(other).is_none() {
+    let Some(left_data) = counter_data(obj) else {
         return value::NOT_IMPLEMENTED;
-    }
+    };
+    let Some(right_data) = counter_data(other) else {
+        return value::NOT_IMPLEMENTED;
+    };
     let subtract = op == '-';
     let mark = heap::root_values(&[]);
-    let left = counter_pairs(obj);
-    let right = counter_pairs(other);
+    let left_dict = value::dict_data(left_data);
+    let right_dict = value::dict_data(right_data);
+    let left: Vec<(i64, i64)> = left_dict
+        .map(|data| data.live_entries().collect())
+        .unwrap_or_default();
+    let right: Vec<(i64, i64)> = right_dict
+        .map(|data| data.live_entries().collect())
+        .unwrap_or_default();
     let mut live: Vec<i64> = Vec::with_capacity((left.len() + right.len()) * 2);
     for &(key, count) in left.iter().chain(right.iter()) {
         live.push(key);
@@ -3766,10 +4242,18 @@ fn counter_arith(obj: i64, other: i64, op: char) -> i64 {
     heap::root_values(&live);
     let result = counter_from_pairs(Vec::new());
     heap::root_values(std::slice::from_ref(&result));
+    let Some(result_target) = counter_data(result) else {
+        heap::release_roots(mark);
+        return NONE;
+    };
     let zero = counter_zero();
     for &(key, count) in &left {
-        let existing = counter_find(&right, key);
-        let combined = match (op, existing) {
+        let found = right_dict.and_then(|data| data.get(key));
+        if exc::pending() {
+            heap::release_roots(mark);
+            return NONE;
+        }
+        let combined = match (op, found) {
             ('&', None) => continue,
             ('|', None) => count,
             ('&', Some(existing)) => {
@@ -3809,8 +4293,16 @@ fn counter_arith(obj: i64, other: i64, op: char) -> i64 {
             heap::release_roots(mark);
             return NONE;
         }
+        let combined_roots = if value::is_heap(combined) {
+            Some(heap::root_values(std::slice::from_ref(&combined)))
+        } else {
+            None
+        };
         if counter_positive(combined) == Some(true) {
-            counter_insert(result, key, combined);
+            let _ = counter_insert_target(result_target, key, combined);
+        }
+        if let Some(combined_mark) = combined_roots {
+            heap::release_roots(combined_mark);
         }
         if exc::pending() {
             heap::release_roots(mark);
@@ -3821,16 +4313,23 @@ fn counter_arith(obj: i64, other: i64, op: char) -> i64 {
         if op == '&' {
             continue;
         }
+        let in_left = left_dict.and_then(|data| data.get(key)).is_some();
+        if exc::pending() {
+            heap::release_roots(mark);
+            return NONE;
+        }
         // `Counter.__or__` keeps keys that only appear in `other`, with their
         // positive counts (the union of both multisets).
         if op == '|' {
-            if container::dict_find(&left, key).is_none() {
+            if !in_left {
                 match counter_positive(count) {
                     None => {
                         heap::release_roots(mark);
                         return NONE;
                     }
-                    Some(true) => counter_insert(result, key, count),
+                    Some(true) => {
+                        let _ = counter_insert_target(result_target, key, count);
+                    }
                     Some(false) => {}
                 }
             }
@@ -3840,7 +4339,7 @@ fn counter_arith(obj: i64, other: i64, op: char) -> i64 {
             }
             continue;
         }
-        if container::dict_find(&left, key).is_some() {
+        if in_left {
             continue;
         }
         let keep = if subtract {
@@ -3866,7 +4365,11 @@ fn counter_arith(obj: i64, other: i64, op: char) -> i64 {
                 } else {
                     count
                 };
-                counter_insert(result, key, kept);
+                let _ = counter_insert_target(result_target, key, kept);
+                if exc::pending() {
+                    heap::release_roots(mark);
+                    return NONE;
+                }
             }
             Some(false) => {}
         }
@@ -3877,26 +4380,75 @@ fn counter_arith(obj: i64, other: i64, op: char) -> i64 {
 
 /// `c == other`: multiset equality for counters, dict equality otherwise.
 fn counter_equals(obj: i64, other: i64) -> i64 {
-    let Some(data) = counter_data(obj) else {
+    let Some(left_data) = counter_data(obj) else {
         return value::NOT_IMPLEMENTED;
     };
-    let Some(left) = value::as_dict(data) else {
+    let Some(left_dict) = value::dict_data(left_data) else {
         return value::NOT_IMPLEMENTED;
     };
     if let Some(right_data) = counter_data(other) {
-        let Some(right) = value::as_dict(right_data) else {
+        let Some(right_dict) = value::dict_data(right_data) else {
             return value::bool_value(false);
         };
+        let left: Vec<(i64, i64)> = left_dict.live_entries().collect();
+        let right: Vec<(i64, i64)> = right_dict.live_entries().collect();
+        let live: Vec<i64> = left
+            .iter()
+            .chain(right.iter())
+            .flat_map(|&(key, count)| [key, count])
+            .collect();
+        let roots = heap::root_values(&live);
         // A missing key counts as zero, so `Counter({'a': 0}) == Counter()`.
-        let equal = left.iter().all(|&(key, count)| {
-            counter_find(right, key).is_none_or(|other| container::equals(count, other))
-        }) && right.iter().all(|&(key, count)| {
-            counter_find(left, key).is_none_or(|other| container::equals(count, other))
-        });
+        let mut equal = true;
+        for &(key, count) in &left {
+            let found = right_dict.get(key);
+            if exc::pending() {
+                heap::release_roots(roots);
+                return NONE;
+            }
+            if let Some(other) = found {
+                if !container::equals(count, other) {
+                    if exc::pending() {
+                        heap::release_roots(roots);
+                        return NONE;
+                    }
+                    equal = false;
+                    break;
+                }
+                if exc::pending() {
+                    heap::release_roots(roots);
+                    return NONE;
+                }
+            }
+        }
+        if equal {
+            for &(key, count) in &right {
+                let found = left_dict.get(key);
+                if exc::pending() {
+                    heap::release_roots(roots);
+                    return NONE;
+                }
+                if let Some(other) = found {
+                    if !container::equals(count, other) {
+                        if exc::pending() {
+                            heap::release_roots(roots);
+                            return NONE;
+                        }
+                        equal = false;
+                        break;
+                    }
+                    if exc::pending() {
+                        heap::release_roots(roots);
+                        return NONE;
+                    }
+                }
+            }
+        }
+        heap::release_roots(roots);
         return value::bool_value(equal);
     }
     if value::as_dict(other).is_some() || value::as_defaultdict(other).is_some() {
-        return value::bool_value(container::equals(data, other));
+        return value::bool_value(container::equals(left_data, other));
     }
     value::NOT_IMPLEMENTED
 }
@@ -4037,22 +4589,32 @@ fn counter_total(args: &[i64]) -> i64 {
     total
 }
 
+extern "C" fn counter_fromkeys_entry(_argv: *const i64) -> i64 {
+    counter_method("fromkeys", &[])
+}
+
 /// Implements the native `Counter` method bodies.
 fn counter_method(name: &str, args: &[i64]) -> i64 {
     match name {
+        "fromkeys" => crate::exc::raise_with_message(
+            crate::exc::NOT_IMPLEMENTED_ERROR,
+            "Counter.fromkeys() is undefined.  Use Counter(iterable) instead.",
+        ),
         "__init__" => counter_init(args),
         "__getitem__" => {
-            let Ok((obj, _)) = counter_receiver(name, args) else {
+            let Ok((_, data)) = counter_receiver(name, args) else {
                 return crate::exc::pending_value();
             };
             let key = match counter_key(args, name) {
                 Ok(key) => key,
                 Err(err) => return err,
             };
-            counter_data(obj)
-                .and_then(value::as_dict)
-                .and_then(|pairs| counter_find(pairs, key))
-                .unwrap_or_else(counter_zero)
+            let pending_before = exc::pending();
+            let found = value::dict_data(data).and_then(|data| data.get(key));
+            if !pending_before && exc::pending() {
+                return NONE;
+            }
+            found.unwrap_or_else(counter_zero)
         }
         "__missing__" => {
             let Ok((_, _)) = counter_receiver(name, args) else {
@@ -4061,51 +4623,67 @@ fn counter_method(name: &str, args: &[i64]) -> i64 {
             counter_zero()
         }
         "__setitem__" => {
-            if counter_receiver(name, args).is_err() {
+            let Ok((_, data)) = counter_receiver(name, args) else {
                 return crate::exc::pending_value();
-            }
+            };
             let (Some(&key), Some(&count)) = (args.get(1), args.get(2)) else {
                 return type_error("Counter.__setitem__() requires a key and a count");
             };
             if let Some(err) = check_hashable(key) {
                 return err;
             }
-            counter_insert(args[0], key, count);
+            let _ = counter_insert_target(data, key, count);
             NONE
         }
         "__delitem__" => {
-            let Ok((obj, _)) = counter_receiver(name, args) else {
+            let Ok((_, data)) = counter_receiver(name, args) else {
                 return crate::exc::pending_value();
             };
             let key = match counter_key(args, name) {
                 Ok(key) => key,
                 Err(err) => return err,
             };
-            let mut pairs = counter_pairs(obj);
-            match container::dict_find(&pairs, key) {
-                Some(position) => {
-                    pairs.remove(position);
-                    counter_store(obj, pairs);
-                    NONE
+            let pending_before = exc::pending();
+            let hash = container::key_hash(key);
+            if !pending_before && exc::pending() {
+                return NONE;
+            }
+            let Some(mut pairs) = value::dict_pairs_mut(data) else {
+                return exc::raise_key_error(key);
+            };
+            match pairs.remove_hashed(hash, key) {
+                Some(_) => NONE,
+                None => {
+                    if !pending_before && exc::pending() {
+                        return NONE;
+                    }
+                    drop(pairs);
+                    exc::raise_key_error(key)
                 }
-                None => exc::raise_key_error(key),
             }
         }
         "__iter__" => {
-            let Ok((obj, _)) = counter_receiver(name, args) else {
+            let Ok((_, data)) = counter_receiver(name, args) else {
                 return crate::exc::pending_value();
             };
-            let keys: Vec<i64> = counter_pairs(obj).into_iter().map(|(key, _)| key).collect();
-            iter::iter_new(value::list_new(keys))
+            let keys: Vec<i64> = value::dict_data(data)
+                .map(|data| data.live_entries().map(|(key, _)| key).collect())
+                .unwrap_or_default();
+            let items = value::list_new(keys);
+            let roots = heap::root_values(std::slice::from_ref(&items));
+            let iterator = iter::iter_new(items);
+            heap::release_roots(roots);
+            iterator
         }
         "__len__" => {
-            let Ok((obj, _)) = counter_receiver(name, args) else {
+            let Ok((_, data)) = counter_receiver(name, args) else {
                 return crate::exc::pending_value();
             };
-            value::encode_int(counter_pairs(obj).len() as i64).unwrap_or(NONE)
+            let length = value::dict_data(data).map_or(0, |data| data.len());
+            ops::int_result(length as i64)
         }
         "__contains__" => {
-            let Ok((obj, _)) = counter_receiver(name, args) else {
+            let Ok((_, data)) = counter_receiver(name, args) else {
                 return crate::exc::pending_value();
             };
             let Some(&key) = args.get(1) else {
@@ -4114,10 +4692,13 @@ fn counter_method(name: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_hashable(key) {
                 return err;
             }
-            let found = counter_data(obj)
-                .and_then(value::as_dict)
-                .and_then(|pairs| container::dict_find(pairs, key))
+            let pending_before = exc::pending();
+            let found = value::dict_data(data)
+                .and_then(|data| data.get(key))
                 .is_some();
+            if !pending_before && exc::pending() {
+                return NONE;
+            }
             value::bool_value(found)
         }
         "__eq__" => {
@@ -4148,6 +4729,12 @@ fn counter_method(name: &str, args: &[i64]) -> i64 {
             };
             counter_arith(obj, other, op)
         }
+        "__pos__" | "__neg__" => {
+            let Some(&obj) = args.first() else {
+                return type_error("Counter unary operator missing self");
+            };
+            counter_unary(obj, name == "__neg__")
+        }
         "__repr__" | "__str__" => {
             let Ok((obj, _)) = counter_receiver(name, args) else {
                 return crate::exc::pending_value();
@@ -4155,17 +4742,19 @@ fn counter_method(name: &str, args: &[i64]) -> i64 {
             counter_repr(obj)
         }
         "get" => {
-            let Ok((obj, _)) = counter_receiver(name, args) else {
+            let Ok((_, data)) = counter_receiver(name, args) else {
                 return crate::exc::pending_value();
             };
             let key = match counter_key(args, name) {
                 Ok(key) => key,
                 Err(err) => return err,
             };
-            match counter_data(obj)
-                .and_then(value::as_dict)
-                .and_then(|pairs| counter_find(pairs, key))
-            {
+            let pending_before = exc::pending();
+            let found = value::dict_data(data).and_then(|data| data.get(key));
+            if !pending_before && exc::pending() {
+                return NONE;
+            }
+            match found {
                 Some(count) => count,
                 None => args.get(2).copied().unwrap_or(NONE),
             }
@@ -4178,6 +4767,9 @@ fn counter_method(name: &str, args: &[i64]) -> i64 {
             let Some(&source) = args.get(1) else {
                 return NONE;
             };
+            if source == NONE {
+                return NONE;
+            }
             if !counter_update_counts(obj, source, name == "subtract") {
                 return NONE;
             }
@@ -4187,12 +4779,14 @@ fn counter_method(name: &str, args: &[i64]) -> i64 {
         "most_common" => counter_most_common(args),
         "total" => counter_total(args),
         "copy" => {
-            let Ok((obj, _)) = counter_receiver(name, args) else {
+            let Ok((_, data)) = counter_receiver(name, args) else {
                 return crate::exc::pending_value();
             };
-            let class = value::instance_class_value(obj).unwrap_or_else(counter_class);
+            let class = value::instance_class_value(args[0]).unwrap_or_else(counter_class);
             let mark = heap::root_values(&[]);
-            let pairs = counter_pairs(obj);
+            let pairs: Vec<(i64, i64)> = value::dict_data(data)
+                .map(|data| data.live_entries().collect())
+                .unwrap_or_default();
             let live: Vec<i64> = pairs
                 .iter()
                 .flat_map(|&(key, count)| [key, count])
@@ -4203,28 +4797,37 @@ fn counter_method(name: &str, args: &[i64]) -> i64 {
             result
         }
         "clear" => {
-            if counter_receiver(name, args).is_err() {
+            let Ok((_, data)) = counter_receiver(name, args) else {
                 return crate::exc::pending_value();
+            };
+            if let Some(mut pairs) = value::dict_pairs_mut(data) {
+                pairs.clear();
             }
-            counter_store(args[0], Vec::new());
             NONE
         }
         "pop" => {
-            let Ok((obj, _)) = counter_receiver(name, args) else {
+            let Ok((_, data)) = counter_receiver(name, args) else {
                 return crate::exc::pending_value();
             };
             let key = match counter_key(args, name) {
                 Ok(key) => key,
                 Err(err) => return err,
             };
-            let mut pairs = counter_pairs(obj);
-            match container::dict_find(&pairs, key) {
-                Some(position) => {
-                    let (_, count) = pairs.remove(position);
-                    counter_store(obj, pairs);
-                    count
-                }
+            let pending_before = exc::pending();
+            let hash = container::key_hash(key);
+            if !pending_before && exc::pending() {
+                return NONE;
+            }
+            let removed = match value::dict_pairs_mut(data) {
+                Some(mut pairs) => pairs.remove_hashed(hash, key),
+                None => None,
+            };
+            match removed {
+                Some((_, count)) => count,
                 None => {
+                    if !pending_before && exc::pending() {
+                        return NONE;
+                    }
                     if args.len() > 2 {
                         args[2]
                     } else {
@@ -4234,34 +4837,41 @@ fn counter_method(name: &str, args: &[i64]) -> i64 {
             }
         }
         "popitem" => {
-            let Ok((obj, _)) = counter_receiver(name, args) else {
+            let Ok((_, data)) = counter_receiver(name, args) else {
                 return crate::exc::pending_value();
             };
-            let mut pairs = counter_pairs(obj);
-            let Some((key, count)) = pairs.pop() else {
+            let removed = match value::dict_pairs_mut(data) {
+                Some(mut pairs) => pairs.pop_last(),
+                None => None,
+            };
+            let Some((key, count)) = removed else {
                 return exc::raise_with_message(KEY_ERROR, "dictionary is empty");
             };
-            let pair = value::tuple_new(vec![key, count]);
-            counter_store(obj, pairs);
-            pair
+            value::tuple_new(vec![key, count])
         }
         "setdefault" => {
-            let Ok((obj, _)) = counter_receiver(name, args) else {
+            let Ok((_, data)) = counter_receiver(name, args) else {
                 return crate::exc::pending_value();
             };
             let key = match counter_key(args, name) {
                 Ok(key) => key,
                 Err(err) => return err,
             };
-            if let Some(existing) = counter_data(obj)
-                .and_then(value::as_dict)
-                .and_then(|pairs| counter_find(pairs, key))
-            {
+            let pending_before = exc::pending();
+            let found = value::dict_data(data).and_then(|data| data.get(key));
+            if !pending_before && exc::pending() {
+                return NONE;
+            }
+            if let Some(existing) = found {
                 return existing;
             }
             let default = args.get(2).copied().unwrap_or(NONE);
-            counter_insert(obj, key, default);
-            default
+            let _ = counter_insert_target(data, key, default);
+            if exc::pending() {
+                NONE
+            } else {
+                default
+            }
         }
         _ => exc::raise_with_message(
             ATTRIBUTE_ERROR,
@@ -5082,9 +5692,36 @@ thread_local! {
         const { std::cell::Cell::new(DEQUE_STATE_CACHE_EMPTY) };
 }
 
-fn deque_state_handle_exact(attrs: &value::Attributes, obj: i64) -> Option<i64> {
-    let generation = heap::generation();
-    let epoch = value::class_epoch();
+/// Per-thread cache of the exact deque class and its validated method mask.
+/// Both entries are keyed by the heap generation and class epoch, which advance
+/// on every heap reset, collection and class mutation, so a stale class
+/// pointer or mask can never survive a mutation.
+#[derive(Clone, Copy)]
+struct DequeMetaCache {
+    generation: u64,
+    class: i64,
+    mask_epoch: u64,
+    mask: u64,
+}
+
+const DEQUE_META_CACHE_EMPTY: DequeMetaCache = DequeMetaCache {
+    generation: u64::MAX,
+    class: 0,
+    mask_epoch: u64::MAX,
+    mask: 0,
+};
+
+thread_local! {
+    static DEQUE_META_CACHE: std::cell::Cell<DequeMetaCache> =
+        const { std::cell::Cell::new(DEQUE_META_CACHE_EMPTY) };
+}
+
+fn deque_state_handle_exact_at(
+    attrs: &value::Attributes,
+    obj: i64,
+    generation: u64,
+    epoch: u64,
+) -> Option<i64> {
     let version = attrs.generation();
     let cached = DEQUE_STATE_CACHE.with(std::cell::Cell::get);
     if cached.valid
@@ -5115,6 +5752,10 @@ fn deque_state_handle_exact(attrs: &value::Attributes, obj: i64) -> Option<i64> 
     handle
 }
 
+fn deque_state_handle_exact(attrs: &value::Attributes, obj: i64) -> Option<i64> {
+    deque_state_handle_exact_at(attrs, obj, heap::generation(), value::class_epoch())
+}
+
 fn deque_state_handle(obj: i64) -> Option<i64> {
     let Some(instance) = value::as_instance(obj) else {
         return value::instance_attr(obj, DEQUE_STATE_ATTR);
@@ -5123,6 +5764,18 @@ fn deque_state_handle(obj: i64) -> Option<i64> {
         return deque_state_handle_exact(&instance.attrs, obj);
     }
     instance.attrs.get(DEQUE_STATE_ATTR)
+}
+
+/// Hidden-state lookup using an already-validated exact deque instance frame,
+/// avoiding a repeated `as_instance`/class-cache probe on the hot path.
+fn deque_state_handle_known(
+    obj: i64,
+    exact_instance: Option<&'static value::InstanceState>,
+) -> Option<i64> {
+    match exact_instance {
+        Some(instance) => deque_state_handle_exact(&instance.attrs, obj),
+        None => deque_state_handle(obj),
+    }
 }
 
 fn deque_state_items(handle: i64) -> Vec<i64> {
@@ -5163,10 +5816,7 @@ fn deque_state_snapshot(handle: i64) -> (Vec<i64>, i64, usize) {
 /// Creates the hidden state attribute for `obj` without looking it up. The
 /// caller has already resolved that the attribute is missing when it needs a
 /// single-lookup operation; `incoming` values stay rooted across allocation.
-fn deque_create_state(obj: i64, incoming: &[i64]) -> Option<i64> {
-    if !deque_instance(obj) {
-        return None;
-    }
+fn deque_create_state_unchecked(obj: i64, incoming: &[i64]) -> Option<i64> {
     let mut root_values = Vec::with_capacity(incoming.len() + 1);
     root_values.push(obj);
     root_values.extend_from_slice(incoming);
@@ -5181,6 +5831,13 @@ fn deque_create_state(obj: i64, incoming: &[i64]) -> Option<i64> {
     value::instance_setattr_str(obj, DEQUE_STATE_ATTR, state);
     heap::release_roots(roots);
     Some(state)
+}
+
+fn deque_create_state(obj: i64, incoming: &[i64]) -> Option<i64> {
+    if !deque_instance(obj) {
+        return None;
+    }
+    deque_create_state_unchecked(obj, incoming)
 }
 
 fn deque_ensure_state(obj: i64) -> Option<i64> {
@@ -5398,10 +6055,67 @@ fn deque_collect(source: i64, self_obj: i64, self_state: Option<i64>) -> Result<
     }
 }
 
+/// Pushes `item` on an exact deque instance, resolving the hidden state handle
+/// directly and rooting only when the state must be created.
+fn deque_push_exact_at(
+    obj: i64,
+    instance: &'static value::InstanceState,
+    item: i64,
+    left: bool,
+    generation: u64,
+    epoch: u64,
+) -> bool {
+    if let Some(handle) = deque_state_handle_exact_at(&instance.attrs, obj, generation, epoch) {
+        // The existing-state path performs no Hydro heap allocation, so the
+        // item does not need a fresh scoped-root entry here.
+        if left {
+            deque_push_left(handle, item)
+        } else {
+            deque_push_right(handle, item)
+        }
+    } else {
+        let roots = heap::root_values(&[obj, item]);
+        let ok = match deque_create_state_unchecked(obj, &[]) {
+            Some(handle) => {
+                if left {
+                    deque_push_left(handle, item)
+                } else {
+                    deque_push_right(handle, item)
+                }
+            }
+            None => false,
+        };
+        heap::release_roots(roots);
+        ok
+    }
+}
+
+fn deque_push_exact(
+    obj: i64,
+    instance: &'static value::InstanceState,
+    item: i64,
+    left: bool,
+) -> bool {
+    deque_push_exact_at(
+        obj,
+        instance,
+        item,
+        left,
+        heap::generation(),
+        value::class_epoch(),
+    )
+}
+
 fn deque_push_right(state_handle: i64, item: i64) -> bool {
     let Some(mut state) = value::deque_state_mut(state_handle) else {
         return false;
     };
+    if state.maxlen == NONE {
+        state.items.push(item);
+        heap::write_barrier_edge(state_handle, item);
+        state.version = state.version.wrapping_add(1);
+        return true;
+    }
     let limit = deque_limit(state.maxlen);
     if limit == Some(0) {
         state.version = state.version.wrapping_add(1);
@@ -5441,6 +6155,31 @@ fn deque_push_left(state_handle: i64, item: i64) -> bool {
     let Some(mut state) = value::deque_state_mut(state_handle) else {
         return false;
     };
+    if state.maxlen == NONE {
+        let old_head = state.head;
+        let next_head = old_head.min(state.items.len());
+        if next_head == 0 {
+            if state.items.is_empty() {
+                state.items.push(item);
+                heap::write_barrier_edge(state_handle, item);
+            } else {
+                let slack = state.items.len().max(64);
+                let mut grown = Vec::with_capacity(slack + state.items.len());
+                grown.resize(slack, NONE);
+                grown.extend(state.items.iter().copied());
+                state.items = grown;
+                state.items[slack - 1] = item;
+                heap::write_barrier_edge(state_handle, item);
+                state.head = slack - 1;
+            }
+        } else {
+            state.items[next_head - 1] = item;
+            heap::write_barrier_edge(state_handle, item);
+            state.head = next_head - 1;
+        }
+        state.version = state.version.wrapping_add(1);
+        return true;
+    }
     let limit = deque_limit(state.maxlen);
     if limit == Some(0) {
         state.version = state.version.wrapping_add(1);
@@ -5483,6 +6222,122 @@ fn deque_push_left(state_handle: i64, item: i64) -> bool {
     }
     state.version = state.version.wrapping_add(1);
     true
+}
+
+/// Fast `deque.popleft()` for an exact native deque instance.
+fn deque_popleft_exact(
+    obj: i64,
+    instance: &'static value::InstanceState,
+    generation: u64,
+    epoch: u64,
+) -> i64 {
+    let Some(state_handle) =
+        deque_state_handle_exact_at(&instance.attrs, obj, generation, epoch)
+    else {
+        return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
+    };
+    let Some(mut state) = value::deque_state_mut(state_handle) else {
+        return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
+    };
+    if state.live_len() == 0 {
+        drop(state);
+        return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
+    }
+    let old_head = state.head;
+    let mut next_head = old_head + 1;
+    let popped = state.items[old_head];
+    state.items[old_head] = NONE;
+    let raw_len = state.items.len();
+    if next_head >= raw_len {
+        state.items.clear();
+        next_head = 0;
+    } else if next_head >= 64 && next_head * 2 >= raw_len {
+        state.items.drain(..next_head);
+        next_head = 0;
+    }
+    if next_head != old_head {
+        state.head = next_head;
+    }
+    state.version = state.version.wrapping_add(1);
+    drop(state);
+    popped
+}
+
+/// Fast `deque.pop([index])` for an exact native deque instance.
+fn deque_pop_exact(
+    obj: i64,
+    instance: &'static value::InstanceState,
+    index: i64,
+    generation: u64,
+    epoch: u64,
+) -> i64 {
+    let Some(state_handle) =
+        deque_state_handle_exact_at(&instance.attrs, obj, generation, epoch)
+    else {
+        return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
+    };
+    if index == NONE {
+        let Some(mut state) = value::deque_state_mut(state_handle) else {
+            return type_error("deque instance has no storage");
+        };
+        if state.live_len() == 0 {
+            drop(state);
+            return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
+        }
+        let head = state.head;
+        let popped = state.items.pop().unwrap_or(NONE);
+        let raw_len = state.items.len();
+        if head >= raw_len {
+            state.items.clear();
+            state.head = 0;
+        } else if head >= 64 && head * 2 >= raw_len {
+            state.items.drain(..head);
+            state.head = 0;
+        }
+        state.version = state.version.wrapping_add(1);
+        drop(state);
+        return popped;
+    }
+    let (head, length) = match value::deque_state_mut(state_handle) {
+        Some(state) => (state.head, state.live_len()),
+        None => return type_error("deque instance has no storage"),
+    };
+    if length == 0 {
+        return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
+    }
+    let Some(raw) = value::as_integer(index) else {
+        return type_error(&format!(
+            "'{}' object cannot be interpreted as an integer",
+            value::type_name(index)
+        ));
+    };
+    let position = match deque_normalize(length, raw) {
+        Some(position) => position,
+        None => return exc::raise_with_message(INDEX_ERROR, "pop index out of range"),
+    };
+    let Some(mut state) = value::deque_state_mut(state_handle) else {
+        return type_error("deque instance has no storage");
+    };
+    let mut next_head = head;
+    let popped = if position + 1 == length {
+        state.items.pop().unwrap_or(NONE)
+    } else {
+        state.items.remove(head + position)
+    };
+    let raw_len = state.items.len();
+    if next_head >= raw_len {
+        state.items.clear();
+        next_head = 0;
+    } else if next_head >= 64 && next_head * 2 >= raw_len {
+        state.items.drain(..next_head);
+        next_head = 0;
+    }
+    if next_head != head {
+        state.head = next_head;
+    }
+    state.version = state.version.wrapping_add(1);
+    drop(state);
+    popped
 }
 
 fn deque_extend_items(state_handle: i64, incoming: &[i64]) -> Result<(), i64> {
@@ -5748,8 +6603,14 @@ fn deque_index_bound(argument: i64, length: usize) -> Result<usize, i64> {
     .min(length))
 }
 
-#[derive(Clone, Copy)]
-enum DequeOp {
+/// Type name used in deque index diagnostics: user instances (notably a
+/// `slice` object) report their class, not the generic `instance`.
+fn deque_error_type_name(value: i64) -> &'static str {
+    value::instance_class_name(value).unwrap_or_else(|| value::type_name(value))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DequeOp {
     Init,
     Repr,
     Len,
@@ -5789,10 +6650,19 @@ enum DequeOp {
 }
 
 fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
+    deque_call_known(op, args, None)
+}
+
+fn deque_call_known(
+    op: DequeOp,
+    args: &[i64],
+    exact_instance: Option<&'static value::InstanceState>,
+) -> i64 {
     let Some(&obj) = args.first() else {
         return type_error("deque method missing required argument 'self'");
     };
-    if !deque_instance(obj) {
+    let exact_instance = exact_instance.or_else(|| deque_exact_instance(obj));
+    if exact_instance.is_none() && !deque_instance(obj) {
         return type_error(&format!(
             "descriptor for 'deque' objects doesn't apply to a '{}' object",
             value::type_name(obj)
@@ -5877,7 +6747,9 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             };
             let obj_roots = heap::root_values(&[obj]);
             let item_roots = heap::root_values(&items);
-            let mut text = String::from("deque([");
+            let class_name = value::instance_class_name(obj).unwrap_or("deque");
+            let mut text = format!("{class_name}(");
+            text.push('[');
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
                     text.push_str(", ");
@@ -5905,7 +6777,7 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             value::str_alloc(text)
         }
         DequeOp::Len => {
-            let length = match deque_state_handle(obj) {
+            let length = match deque_state_handle_known(obj, exact_instance) {
                 Some(handle) => deque_state_len(handle),
                 None => 0,
             };
@@ -5954,13 +6826,10 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let Some(&index) = args.get(1) else {
                 return type_error("deque.__getitem__() missing required argument 'index'");
             };
-            if value::instance_class_value(index) == Some(crate::builtins::slice_class()) {
-                return type_error("sequence index must be integer, not 'slice'");
-            }
             let Some(raw) = value::as_integer(index) else {
                 return type_error(&format!(
-                    "sequence index must be integer, not '{}'",
-                    value::type_name(index)
+                    "'{}' object cannot be interpreted as an integer",
+                    deque_error_type_name(index)
                 ));
             };
             let handle = deque_state_handle(obj);
@@ -5986,13 +6855,10 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let (Some(&index), Some(&item)) = (args.get(1), args.get(2)) else {
                 return type_error("deque.__setitem__() requires an index and a value");
             };
-            if value::instance_class_value(index) == Some(crate::builtins::slice_class()) {
-                return type_error("sequence index must be integer, not 'slice'");
-            }
             let Some(raw) = value::as_integer(index) else {
                 return type_error(&format!(
-                    "sequence index must be integer, not '{}'",
-                    value::type_name(index)
+                    "'{}' object cannot be interpreted as an integer",
+                    deque_error_type_name(index)
                 ));
             };
             let roots = heap::root_values(&[obj, item]);
@@ -6021,13 +6887,10 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let Some(&index) = args.get(1) else {
                 return type_error("deque.__delitem__() missing required argument 'index'");
             };
-            if value::instance_class_value(index) == Some(crate::builtins::slice_class()) {
-                return type_error("sequence index must be integer, not 'slice'");
-            }
             let Some(raw) = value::as_integer(index) else {
                 return type_error(&format!(
-                    "sequence index must be integer, not '{}'",
-                    value::type_name(index)
+                    "'{}' object cannot be interpreted as an integer",
+                    deque_error_type_name(index)
                 ));
             };
             let Some(state_handle) = deque_ensure_state(obj) else {
@@ -6187,13 +7050,16 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let Some(&item) = args.get(1) else {
                 return type_error("deque.append() missing required argument 'item'");
             };
-            let roots = heap::root_values(&[obj, item]);
-            let Some(state_handle) = deque_ensure_state(obj) else {
-                heap::release_roots(roots);
-                return type_error("deque operation on a non-deque object");
+            let ok = match exact_instance {
+                Some(instance) => deque_push_exact(obj, instance, item, false),
+                None => {
+                    let roots = heap::root_values(&[obj, item]);
+                    let ok = deque_ensure_state(obj)
+                        .is_some_and(|state_handle| deque_push_right(state_handle, item));
+                    heap::release_roots(roots);
+                    ok
+                }
             };
-            let ok = deque_push_right(state_handle, item);
-            heap::release_roots(roots);
             if ok {
                 NONE
             } else {
@@ -6204,13 +7070,16 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             let Some(&item) = args.get(1) else {
                 return type_error("deque.appendleft() missing required argument 'item'");
             };
-            let roots = heap::root_values(&[obj, item]);
-            let Some(state_handle) = deque_ensure_state(obj) else {
-                heap::release_roots(roots);
-                return type_error("deque operation on a non-deque object");
+            let ok = match exact_instance {
+                Some(instance) => deque_push_exact(obj, instance, item, true),
+                None => {
+                    let roots = heap::root_values(&[obj, item]);
+                    let ok = deque_ensure_state(obj)
+                        .is_some_and(|state_handle| deque_push_left(state_handle, item));
+                    heap::release_roots(roots);
+                    ok
+                }
             };
-            let ok = deque_push_left(state_handle, item);
-            heap::release_roots(roots);
             if ok {
                 NONE
             } else {
@@ -6236,7 +7105,7 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             }
         }
         DequeOp::PopLeft => {
-            let Some(state_handle) = deque_state_handle(obj) else {
+            let Some(state_handle) = deque_state_handle_known(obj, exact_instance) else {
                 return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
             };
             let Some(mut state) = value::deque_state_mut(state_handle) else {
@@ -6267,8 +7136,17 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
         }
         DequeOp::Pop => {
             let index = args.get(1).copied().unwrap_or(NONE);
-            let Some(state_handle) = deque_ensure_state(obj) else {
-                return type_error("deque instance has no storage");
+            let state_handle = match exact_instance {
+                Some(instance) => match deque_state_handle_exact(&instance.attrs, obj) {
+                    Some(state_handle) => state_handle,
+                    None => {
+                        return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
+                    }
+                },
+                None => match deque_ensure_state(obj) {
+                    Some(state_handle) => state_handle,
+                    None => return type_error("deque instance has no storage"),
+                },
             };
             let (head, length) = match value::deque_state_mut(state_handle) {
                 Some(state) => (state.head, state.live_len()),
@@ -6316,7 +7194,11 @@ fn deque_call(op: DequeOp, args: &[i64]) -> i64 {
             popped
         }
         DequeOp::Clear => {
-            if let Some(state_handle) = deque_ensure_state(obj) {
+            let state_handle = match exact_instance {
+                Some(instance) => deque_state_handle_exact(&instance.attrs, obj),
+                None => deque_ensure_state(obj),
+            };
+            if let Some(state_handle) = state_handle {
                 if let Some(mut state) = value::deque_state_mut(state_handle) {
                     if state.live_len() > 0 {
                         state.version = state.version.wrapping_add(1);
@@ -6959,49 +7841,115 @@ fn deque_native_method_matches(class: i64, name: &str, op: DequeOp) -> bool {
     )
 }
 
-fn deque_methods_mask() -> u64 {
-    let epoch = value::class_epoch();
+/// Bit in [`deque_methods_mask`] set when the exact native deque class does
+/// not define a `__bool__` slot (so `bool(d)` follows the native length).
+const DEQUE_BOOL_ABSENT_BIT: u64 = 1 << 36;
+
+/// Generation-keyed cached `collections.deque` class, if one has already been
+/// materialized in this heap generation. Never constructs the class.
+fn resolve_deque_cached_class(generation: u64) -> i64 {
+    if DEQUE_CLASS_GEN.load(AtomicOrdering::Acquire) == generation {
+        // A zero pointer is a cached miss: a program that never created a
+        // deque must not probe the registry on every method call. Creating
+        // the class stores the pointer and generation (see `deque_class`).
+        return DEQUE_CLASS_PTR.load(AtomicOrdering::Acquire);
+    }
+    let cached = globals::registry_get("collections.deque.class");
+    DEQUE_CLASS_PTR.store(cached.unwrap_or(0), AtomicOrdering::Relaxed);
+    DEQUE_CLASS_GEN.store(generation, AtomicOrdering::Release);
+    cached.unwrap_or(0)
+}
+
+fn resolve_deque_method_mask(epoch: u64) -> u64 {
     if DEQUE_VALID_EPOCH.load(AtomicOrdering::Acquire) == epoch {
         return DEQUE_VALID_MASK.load(AtomicOrdering::Acquire);
     }
     let class = deque_class();
-    let mut mask = u64::MAX;
+    let mut mask = !DEQUE_BOOL_ABSENT_BIT;
     for &(name, op) in DEQUE_METHOD_NAMES {
         if !deque_native_method_matches(class, name, op) {
             mask &= !deque_op_bit(op);
         }
+    }
+    if value::class_lookup(class, "__bool__").is_none() {
+        mask |= DEQUE_BOOL_ABSENT_BIT;
     }
     DEQUE_VALID_MASK.store(mask, AtomicOrdering::Release);
     DEQUE_VALID_EPOCH.store(epoch, AtomicOrdering::Release);
     mask
 }
 
+/// Returns the per-thread deque class/mask cache entry, refreshing whichever
+/// component changed since the heap generation or class epoch advanced.
+fn deque_meta_entry(resolve_mask: bool) -> DequeMetaCache {
+    let generation = heap::generation();
+    let cached = DEQUE_META_CACHE.with(std::cell::Cell::get);
+    if cached.generation == generation && cached.class != 0 {
+        if !resolve_mask {
+            return cached;
+        }
+        let epoch = value::class_epoch();
+        if cached.mask_epoch == epoch {
+            return cached;
+        }
+    }
+    let mut entry = cached;
+    if entry.generation != generation {
+        entry.generation = generation;
+        entry.class = resolve_deque_cached_class(generation);
+        entry.mask_epoch = u64::MAX;
+    } else if entry.class == 0 {
+        // A cached miss may have been resolved by another thread; re-check the
+        // shared generation-keyed class pointer instead of the registry.
+        entry.class = if DEQUE_CLASS_GEN.load(AtomicOrdering::Acquire) == generation {
+            DEQUE_CLASS_PTR.load(AtomicOrdering::Acquire)
+        } else {
+            resolve_deque_cached_class(generation)
+        };
+        if entry.class != 0 {
+            entry.mask_epoch = u64::MAX;
+        }
+    }
+    if resolve_mask && entry.class != 0 {
+        let epoch = value::class_epoch();
+        if entry.mask_epoch != epoch {
+            let mask = if DEQUE_VALID_EPOCH.load(AtomicOrdering::Acquire) == epoch {
+                DEQUE_VALID_MASK.load(AtomicOrdering::Acquire)
+            } else {
+                resolve_deque_method_mask(epoch)
+            };
+            entry.mask_epoch = epoch;
+            entry.mask = mask;
+        }
+    }
+    DEQUE_META_CACHE.with(|cell| cell.set(entry));
+    entry
+}
+
+fn deque_methods_mask() -> u64 {
+    deque_meta_entry(true).mask
+}
+
 fn deque_method_valid(op: DequeOp) -> bool {
     deque_methods_mask() & deque_op_bit(op) != 0
 }
 
-/// Generation-keyed cached `collections.deque` class, if one has already been
-/// materialized in this heap generation. Never constructs the class.
 fn deque_cached_class() -> Option<i64> {
-    let generation = heap::generation();
-    if DEQUE_CLASS_GEN.load(AtomicOrdering::Acquire) == generation {
-        // A zero pointer is a cached miss: a program that never created a
-        // deque must not probe the registry on every method call. Creating
-        // the class stores the pointer and generation (see `deque_class`).
-        let class = DEQUE_CLASS_PTR.load(AtomicOrdering::Acquire);
-        return (class != 0).then_some(class);
-    }
-    let cached = globals::registry_get("collections.deque.class");
-    DEQUE_CLASS_PTR.store(cached.unwrap_or(0), AtomicOrdering::Relaxed);
-    DEQUE_CLASS_GEN.store(generation, AtomicOrdering::Release);
-    cached
+    let class = deque_meta_entry(false).class;
+    (class != 0).then_some(class)
+}
+
+/// Exact native deque instance frame, or `None` for a non-instance or any
+/// subclass (subclasses stay on the generic method protocol).
+#[inline]
+fn deque_exact_instance(obj: i64) -> Option<&'static value::InstanceState> {
+    let instance = value::as_instance(obj)?;
+    let cached = deque_cached_class()?;
+    (instance.class == cached).then_some(instance)
 }
 
 fn deque_exact_class(obj: i64) -> bool {
-    let Some(class) = value::instance_class_value(obj) else {
-        return false;
-    };
-    deque_cached_class().is_some_and(|cached| class == cached)
+    deque_exact_instance(obj).is_some()
 }
 
 pub(crate) fn clear_deque_cache() {
@@ -7010,6 +7958,7 @@ pub(crate) fn clear_deque_cache() {
     DEQUE_VALID_MASK.store(0, AtomicOrdering::Relaxed);
     DEQUE_VALID_EPOCH.store(u64::MAX, AtomicOrdering::Release);
     DEQUE_STATE_CACHE.with(|cell| cell.set(DEQUE_STATE_CACHE_EMPTY));
+    DEQUE_META_CACHE.with(|cell| cell.set(DEQUE_META_CACHE_EMPTY));
 }
 
 /// Whether `obj` is a deque instance (exact class or subclass). Exact-class
@@ -7026,21 +7975,63 @@ pub(crate) fn deque_instance(obj: i64) -> bool {
 }
 
 pub(crate) fn deque_exact_len(obj: i64) -> Option<i64> {
-    if !deque_exact_class(obj) {
+    let instance = value::as_instance(obj)?;
+    let meta = deque_meta_entry(true);
+    if meta.class == 0 || instance.class != meta.class {
         return None;
     }
-    if !deque_method_valid(DequeOp::Len) {
+    if meta.mask & deque_op_bit(DequeOp::Len) == 0 {
         return None;
     }
-    let length = match deque_state_handle(obj) {
+    let length = match deque_state_handle_exact_at(
+        &instance.attrs,
+        obj,
+        meta.generation,
+        meta.mask_epoch,
+    ) {
         Some(handle) => deque_state_len(handle),
         None => 0,
     };
     Some(ops::int_result(length as i64))
 }
 
+/// Fast truthiness for an exact native deque whose native `__len__` is
+/// intact and which defines no `__bool__` override. `None` keeps the generic
+/// instance protocol (used by subclasses and monkey-patched classes).
+pub(crate) fn deque_exact_truthy_instance(
+    obj: i64,
+    instance: &value::InstanceState,
+) -> Option<bool> {
+    let meta = deque_meta_entry(true);
+    if meta.class == 0 || instance.class != meta.class {
+        return None;
+    }
+    let required = deque_op_bit(DequeOp::Len) | DEQUE_BOOL_ABSENT_BIT;
+    if meta.mask & required != required {
+        return None;
+    }
+    // The mask was just validated for the current epoch, so reuse it for the
+    // state-handle cache lookup instead of loading the epoch again.
+    let Some(handle) = deque_state_handle_exact_at(
+        &instance.attrs,
+        obj,
+        meta.generation,
+        meta.mask_epoch,
+    ) else {
+        return Some(false);
+    };
+    Some(deque_state_len(handle) != 0)
+}
+
+/// [`deque_exact_truthy_instance`] from a tagged value (used by the generic
+/// truthiness helpers that do not already hold the instance frame).
+pub(crate) fn deque_exact_truthy(obj: i64) -> Option<bool> {
+    let instance = value::as_instance(obj)?;
+    deque_exact_truthy_instance(obj, instance)
+}
+
 pub(crate) fn deque_plain_method(obj: i64, method: &str) -> bool {
-    if !deque_exact_class(obj) {
+    if deque_exact_instance(obj).is_none() {
         return false;
     }
     let Some(op) = deque_op(method) else {
@@ -7049,17 +8040,191 @@ pub(crate) fn deque_plain_method(obj: i64, method: &str) -> bool {
     deque_method_valid(op)
 }
 
-pub(crate) fn deque_try_call(
+/// Raw-bytes exact-deque method predicate for `plain_method_receiver_bytes`.
+///
+/// Answers from the generation/epoch-validated deque meta cache without
+/// touching instance attributes, so exact deque calls never probe reserved
+/// payload attributes. Subclasses, overridden methods and monkey-patched
+/// deque classes fail the exact-class or method-mask check.
+#[inline]
+pub(crate) fn deque_plain_method_bytes_known(
+    instance: &'static value::InstanceState,
+    bytes: &[u8],
+) -> bool {
+    if bytes.is_empty()
+        || bytes == b"__class__"
+        || bytes == b"__dict__"
+        || bytes == b"__flags__"
+    {
+        return false;
+    }
+    let Some(op) = deque_op_bytes(bytes) else {
+        return false;
+    };
+    let cached = DEQUE_META_CACHE.with(std::cell::Cell::get);
+    if cached.class != 0
+        && cached.class != instance.class
+        && cached.generation == heap::generation()
+    {
+        return false;
+    }
+    let meta = deque_meta_entry(true);
+    if meta.class == 0 || meta.class != instance.class {
+        return false;
+    }
+    meta.mask & deque_op_bit(op) != 0
+}
+
+/// Whether subscript syntax on `obj` resolves the native deque slot `op`
+/// (exact deque or a subclass inheriting the native method). Subclasses that
+/// override the slot keep their override path.
+pub(crate) fn deque_syntax_slot_native(obj: i64, op: DequeOp) -> bool {
+    let Some(class) = value::instance_class_value(obj) else {
+        return false;
+    };
+    let name = match op {
+        DequeOp::GetItem => "__getitem__",
+        DequeOp::SetItem => "__setitem__",
+        DequeOp::DelItem => "__delitem__",
+        _ => return false,
+    };
+    let meta = deque_meta_entry(true);
+    if meta.class == 0 || meta.mask & deque_op_bit(op) == 0 {
+        return false;
+    }
+    if class != meta.class && !value::is_subclass_of(class, meta.class) {
+        return false;
+    }
+    deque_native_method_matches(class, name, op)
+}
+
+/// Maps a raw method-name byte slice to its native deque operation without
+/// UTF-8 decoding; exposed for the `core::methods` dispatcher's fast path.
+fn deque_op_bytes(name: &[u8]) -> Option<DequeOp> {
+    Some(match name {
+        b"__init__" => DequeOp::Init,
+        b"__repr__" => DequeOp::Repr,
+        b"__len__" => DequeOp::Len,
+        b"__iter__" => DequeOp::Iter,
+        b"__reversed__" => DequeOp::Reversed,
+        b"__contains__" => DequeOp::Contains,
+        b"__getitem__" => DequeOp::GetItem,
+        b"__setitem__" => DequeOp::SetItem,
+        b"__delitem__" => DequeOp::DelItem,
+        b"__eq__" => DequeOp::Eq,
+        b"__ne__" => DequeOp::Ne,
+        b"__lt__" => DequeOp::Lt,
+        b"__le__" => DequeOp::Le,
+        b"__gt__" => DequeOp::Gt,
+        b"__ge__" => DequeOp::Ge,
+        b"__add__" => DequeOp::Add,
+        b"__iadd__" => DequeOp::IAdd,
+        b"__mul__" => DequeOp::Mul,
+        b"__rmul__" => DequeOp::RMul,
+        b"__imul__" => DequeOp::IMul,
+        b"__copy__" => DequeOp::Copy,
+        b"__reduce__" => DequeOp::Reduce,
+        b"__setattr__" => DequeOp::SetAttr,
+        b"append" => DequeOp::Append,
+        b"appendleft" => DequeOp::AppendLeft,
+        b"extend" => DequeOp::Extend,
+        b"extendleft" => DequeOp::ExtendLeft,
+        b"popleft" => DequeOp::PopLeft,
+        b"pop" => DequeOp::Pop,
+        b"clear" => DequeOp::Clear,
+        b"count" => DequeOp::Count,
+        b"index" => DequeOp::Index,
+        b"insert" => DequeOp::Insert,
+        b"remove" => DequeOp::Remove,
+        b"rotate" => DequeOp::Rotate,
+        b"reverse" => DequeOp::Reverse,
+        b"copy" => DequeOp::Copy,
+        _ => return None,
+    })
+}
+
+/// Raw-name fast dispatch for an exact native deque instance.
+///
+/// Returns `None` for subclasses, missing/overridden methods and arity
+/// mismatches so the generic method protocol reports the exact Python
+/// behaviour.
+pub(crate) fn deque_try_call_bytes(
     obj: i64,
-    method: &str,
+    name: &[u8],
     argc: usize,
     argv: *const i64,
 ) -> Option<i64> {
-    if !deque_exact_class(obj) {
+    let instance = deque_exact_instance(obj)?;
+    deque_try_call_bytes_known(obj, instance, name, argc, argv)
+}
+
+/// Raw-name fast dispatch for an exact native deque whose instance frame the
+/// caller already resolved. The hottest operations (`append`, `appendleft`,
+/// `popleft`, `pop`) bypass the argument buffer copy and generic operation
+/// dispatch entirely; every other operation shares the raw-name path.
+pub(crate) fn deque_try_call_bytes_known(
+    obj: i64,
+    instance: &'static value::InstanceState,
+    name: &[u8],
+    argc: usize,
+    argv: *const i64,
+) -> Option<i64> {
+    let meta = deque_meta_entry(true);
+    if meta.class == 0 || instance.class != meta.class {
         return None;
     }
-    let op = deque_op(method)?;
-    if !deque_method_valid(op) {
+    let mask = meta.mask;
+    let generation = meta.generation;
+    let epoch = meta.mask_epoch;
+    match name {
+        b"append"
+            if argc == 1
+                && !argv.is_null()
+                && mask & deque_op_bit(DequeOp::Append) != 0 =>
+        {
+            // SAFETY: argc is 1 and argv is non-null per the ABI contract.
+            let item = unsafe { *argv };
+            let ok = deque_push_exact_at(obj, instance, item, false, generation, epoch);
+            return Some(if ok {
+                NONE
+            } else {
+                type_error("deque operation on a non-deque object")
+            });
+        }
+        b"appendleft"
+            if argc == 1
+                && !argv.is_null()
+                && mask & deque_op_bit(DequeOp::AppendLeft) != 0 =>
+        {
+            // SAFETY: argc is 1 and argv is non-null per the ABI contract.
+            let item = unsafe { *argv };
+            let ok = deque_push_exact_at(obj, instance, item, true, generation, epoch);
+            return Some(if ok {
+                NONE
+            } else {
+                type_error("deque operation on a non-deque object")
+            });
+        }
+        b"popleft" if argc == 0 && mask & deque_op_bit(DequeOp::PopLeft) != 0 => {
+            return Some(deque_popleft_exact(obj, instance, generation, epoch));
+        }
+        b"pop"
+            if argc <= 1
+                && (argc == 0 || !argv.is_null())
+                && mask & deque_op_bit(DequeOp::Pop) != 0 =>
+        {
+            let index = if argc == 0 {
+                NONE
+            } else {
+                // SAFETY: argc is 1 and argv is non-null per the ABI contract.
+                unsafe { *argv }
+            };
+            return Some(deque_pop_exact(obj, instance, index, generation, epoch));
+        }
+        _ => {}
+    }
+    let op = deque_op_bytes(name)?;
+    if mask & deque_op_bit(op) == 0 {
         return None;
     }
     if !deque_arity_matches(op, argc) {
@@ -7080,7 +8245,16 @@ pub(crate) fn deque_try_call(
         let rest = unsafe { std::slice::from_raw_parts(argv, argc) };
         call_args[1..=argc].copy_from_slice(rest);
     }
-    Some(deque_call(op, &call_args[..argc + 1]))
+    Some(deque_call_known(op, &call_args[..argc + 1], Some(instance)))
+}
+
+pub(crate) fn deque_try_call(
+    obj: i64,
+    method: &str,
+    argc: usize,
+    argv: *const i64,
+) -> Option<i64> {
+    deque_try_call_bytes(obj, method.as_bytes(), argc, argv)
 }
 
 /// Identity-stable `collections.deque` class.
@@ -7384,8 +8558,16 @@ pub(crate) fn deque_class() -> i64 {
     heap::release_roots(base_roots);
     heap::release_roots(repr_roots);
     heap::release_roots(method_roots);
+    let generation = heap::generation();
     DEQUE_CLASS_PTR.store(class, AtomicOrdering::Relaxed);
-    DEQUE_CLASS_GEN.store(heap::generation(), AtomicOrdering::Release);
+    DEQUE_CLASS_GEN.store(generation, AtomicOrdering::Release);
+    DEQUE_META_CACHE.with(|cell| {
+        let mut entry = cell.get();
+        entry.generation = generation;
+        entry.class = class;
+        entry.mask_epoch = u64::MAX;
+        cell.set(entry);
+    });
     class
 }
 

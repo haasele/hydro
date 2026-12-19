@@ -1039,6 +1039,40 @@ pub(crate) fn next_value(obj: i64, default: i64, has_default: bool) -> i64 {
     }
 }
 
+/// Whether stepping the native iterator `source` yields items already owned
+/// (and therefore traced) by its target container.
+///
+/// Only an untracked iterator over an exact `list`/`tuple` qualifies: the
+/// target is reachable through the iterator's traced state, so every yielded
+/// element stays reachable while that iterator is live and a caller such as
+/// the `enumerate` fast path can keep an item live across a tuple allocation
+/// without adding a scoped root. Every other source (fresh strings, user
+/// iterators, generators, combinators, dict/set/deque wrappers, ...) reports
+/// `false` so callers root their yielded item as usual.
+pub(crate) fn iter_source_owns_items(source: i64) -> bool {
+    let Some(state) = value::as_iter(source) else {
+        return false;
+    };
+    if state.from_callable
+        || state.from_filter
+        || state.mutation_kind != 0
+        || state.dict_len != usize::MAX
+        || state.exhausted
+    {
+        return false;
+    }
+    let target = state.target;
+    if !value::is_heap(target) {
+        return false;
+    }
+    // SAFETY: heap tag checked; target is owned by the reachable source
+    // iterator.
+    matches!(
+        unsafe { value::as_obj(target) }.map(|obj| obj.kind),
+        Some(value::KIND_LIST | value::KIND_TUPLE)
+    )
+}
+
 /// `hydro_iter_next`: writes the next element to `out` and returns `1`, or
 /// returns `0` at the end (no pending exception). A non-native instance whose
 /// class defines `__next__` is stepped through that method, like `next()`.
@@ -1058,6 +1092,14 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
             .unwrap_or(false)
         {
             return generator_next(iter, out);
+        }
+        // Exact native `enumerate` instances are stepped here without the
+        // generic `__next__` method lookup and binder; user subclasses and
+        // every other instance fall through unchanged so overrides and the
+        // generic `__next__` protocol keep their semantics.
+        // SAFETY: `out` was checked non-null at entry.
+        if let Some(produced) = unsafe { value::enumerate_fast_next(iter, out) } {
+            return produced;
         }
         // `iter()` returns a self-iterating user object unchanged, so the
         // native ABI can receive a plain instance whose class defines

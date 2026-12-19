@@ -132,11 +132,39 @@ pub(crate) fn call(
         if !name.is_null() && name_len > 0 && name_len <= isize::MAX as usize {
             // SAFETY: the ABI contract guarantees `name..name+name_len` readable.
             let bytes = unsafe { std::slice::from_raw_parts(name, name_len) };
+            // Exact native deques match raw method bytes before the plain
+            // method cache prelude; subclasses, overridden methods and wrong
+            // arity fall through to the generic protocol unchanged.
+            if let Some(result) =
+                modules::collections::deque_try_call_bytes_known(obj, state, bytes, argc, argv)
+            {
+                return result;
+            }
             return match try_cached_plain_method_call(obj, state, bytes, name as usize, argc, argv)
             {
                 Ok(result) => result,
                 Err(probe) => call_slow(obj, name, name_len, argc, argv, instance_state, probe),
             };
+        }
+    }
+    // Exact native list `append(item)` skips name decoding and the generic
+    // receiver cascade. List subclasses are instances and stay on the generic
+    // path; wrong arity or a missing argument buffer falls through so the
+    // generic binder reports CPython's error.
+    if instance_state.is_none()
+        && !name.is_null()
+        && name_len == 6
+        && argc == 1
+        && !argv.is_null()
+        && value::as_list(obj).is_some()
+    {
+        // SAFETY: length is exactly 6 and the ABI guarantees the name buffer
+        // is readable for its declared length.
+        let bytes = unsafe { std::slice::from_raw_parts(name, name_len) };
+        if bytes == b"append" {
+            // SAFETY: argc is 1 and argv is non-null per the ABI contract.
+            let item = unsafe { *argv };
+            return container::list_append(obj, item);
         }
     }
     call_slow(obj, name, name_len, argc, argv, instance_state, 0)
@@ -223,14 +251,10 @@ fn call_slow(
         if let Some(result) = asyncgen_try_call(obj, method, argc, argv) {
             return result;
         }
-        if is_instance {
-            if let Some(result) =
-                crate::modules::collections::deque_try_call(obj, method, argc, argv)
-            {
+        if !is_instance {
+            if let Some(result) = fast_bytes_method(obj, name, name_len, argc, argv) {
                 return result;
             }
-        } else if let Some(result) = fast_bytes_method(obj, name, name_len, argc, argv) {
-            return result;
         }
         if let Some(result) = crate::modules::io::memio_try_call(obj, method, argc, argv) {
             return result;
@@ -6109,6 +6133,9 @@ const EMPTY_INSTANCE_ATTR_SLOT: InstanceAttrSlot = InstanceAttrSlot {
 
 const PLAIN_GET_VALUE: u8 = 0;
 const PLAIN_GET_PROPERTY: u8 = 1;
+/// A cached miss for a plain instance: the class has no entry and the instance
+/// has no attribute of that name.
+const PLAIN_GET_MISS: u8 = 2;
 
 /// Combined plain-instance attribute read cache keyed by
 /// `(heap generation, class epoch, class, instance, [instance generation],
@@ -7516,6 +7543,7 @@ fn seed_object_class_for_generation() {
 enum PlainGetHit {
     Value(i64),
     PropertyGetter(i64, usize),
+    Missing,
 }
 
 /// Check the combined plain-instance attribute read cache. Value entries
@@ -7575,6 +7603,13 @@ fn plain_get_cache_hit(
                 None
             }
         }
+        PLAIN_GET_MISS => {
+            if slot.attrs_generation == attrs.generation() {
+                Some(PlainGetHit::Missing)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -7613,6 +7648,47 @@ fn plain_get_cache_store_value(
     slot.name_len = bytes.len() as u8;
     slot.name_bytes[..bytes.len()].copy_from_slice(bytes);
     slot.kind = PLAIN_GET_VALUE;
+    // SAFETY: single-threaded thread-local slot array; the reference is used
+    // only to store the freshly built slot without user code in between.
+    PLAIN_GET.with(|cache| unsafe {
+        (*cache.get())[index] = slot;
+    });
+}
+
+/// Records that `name` is absent from a plain instance. Validated against the
+/// instance attribute generation, like [`plain_get_cache_store_value`].
+#[allow(clippy::too_many_arguments)]
+fn plain_get_cache_store_missing(
+    obj: i64,
+    class: i64,
+    attrs: &value::Attributes,
+    bytes: &[u8],
+    raw_name_ptr: usize,
+    heap_generation: u64,
+    epoch: u64,
+    attrs_generation: u64,
+) {
+    if bytes.len() > INLINE_NAME {
+        return;
+    }
+    if crate::heap::generation() != heap_generation
+        || value::class_epoch() != epoch
+        || attrs.generation() != attrs_generation
+        || attrs.live_dict().is_some()
+        || attrs.may_have_reserved_attrs()
+    {
+        return;
+    }
+    let index = inline_slot_index(raw_name_ptr, obj as u64, PLAIN_GET_SLOTS);
+    let mut slot = EMPTY_PLAIN_GET_SLOT;
+    slot.heap_generation = heap_generation;
+    slot.epoch = epoch;
+    slot.class = class;
+    slot.instance = obj;
+    slot.attrs_generation = attrs_generation;
+    slot.name_len = bytes.len() as u8;
+    slot.name_bytes[..bytes.len()].copy_from_slice(bytes);
+    slot.kind = PLAIN_GET_MISS;
     // SAFETY: single-threaded thread-local slot array; the reference is used
     // only to store the freshly built slot without user code in between.
     PLAIN_GET.with(|cache| unsafe {
@@ -7683,12 +7759,17 @@ fn plain_instance_getattr_bytes(obj: i64, bytes: &[u8], raw_name_ptr: usize) -> 
         heap_generation,
         epoch,
     ) {
-        // Both kinds of fast entry are stored after the object-class seed ran
-        // for this heap generation, so the hit preserves that side effect.
+        // Every fast entry is stored after the object-class seed ran for this
+        // heap generation, so the hit preserves that side effect.
         return Some(match hit {
             PlainGetHit::Value(value) => value,
             PlainGetHit::PropertyGetter(getter, getter_entry) => {
                 invoke_plain_property_getter(getter, getter_entry, obj)
+            }
+            // SAFETY: a miss entry is stored only for a valid UTF-8 name; the
+            // cache validated the bytes against that stored name.
+            PlainGetHit::Missing => {
+                attribute_error(obj, unsafe { std::str::from_utf8_unchecked(bytes) })
             }
         });
     }
@@ -8201,6 +8282,9 @@ pub(crate) fn plain_method_receiver_bytes(obj: i64, bytes: &[u8]) -> bool {
     let Some(state) = value::as_instance(obj) else {
         return plain_method_receiver_non_instance(obj, bytes);
     };
+    if crate::modules::collections::deque_plain_method_bytes_known(state, bytes) {
+        return true;
+    }
     if instance_has_special_payload_attrs(obj, &state.attrs) {
         if is_special_receiver_name(bytes) {
             return false;
@@ -11294,37 +11378,164 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
     attribute_error(obj, attr)
 }
 
+/// Result of the plain-instance attribute probe: a definite value, a definite
+/// miss with no exception allocation, or a receiver/name shape that needs the
+/// full attribute protocol.
+enum AttributeProbe {
+    Value(i64),
+    Missing,
+    Unknown,
+}
+
+/// Probes a plain class instance without raising for a missing attribute.
+///
+/// The fast path only answers for classes with no attribute hooks, no native
+/// payload attributes and an empty class lookup; every other shape (dunder
+/// names, descriptors, `__getattr__`, slots, exceptions, modules, native
+/// values) returns [`AttributeProbe::Unknown`] so the regular lookup runs.
+#[inline]
+fn plain_attribute_probe(obj: i64, bytes: &[u8], raw_name_ptr: usize) -> AttributeProbe {
+    if bytes == b"__class__"
+        || bytes == b"__dict__"
+        || bytes == b"__flags__"
+        || bytes == b"__doc__"
+        || bytes == b"cell_contents"
+    {
+        return AttributeProbe::Unknown;
+    }
+    let state = match value::as_instance(obj) {
+        Some(state) => state,
+        None => return AttributeProbe::Unknown,
+    };
+    let class = state.class;
+    let attrs = &state.attrs;
+    let heap_generation = crate::heap::generation();
+    let epoch = value::class_epoch();
+    if let Some(hit) = plain_get_cache_hit(
+        obj,
+        class,
+        attrs,
+        bytes,
+        raw_name_ptr,
+        heap_generation,
+        epoch,
+    ) {
+        return match hit {
+            PlainGetHit::Value(value) => AttributeProbe::Value(value),
+            // A property getter can raise or return a fresh value; keep it on
+            // the full protocol path so AttributeError stays swallowed and
+            // other exceptions propagate.
+            PlainGetHit::PropertyGetter(_, _) => AttributeProbe::Unknown,
+            PlainGetHit::Missing => AttributeProbe::Missing,
+        };
+    }
+    plain_attribute_probe_miss(obj, class, attrs, bytes, raw_name_ptr)
+}
+
+#[cold]
+#[inline(never)]
+fn plain_attribute_probe_miss(
+    obj: i64,
+    class: i64,
+    attrs: &value::Attributes,
+    bytes: &[u8],
+    raw_name_ptr: usize,
+) -> AttributeProbe {
+    let plan_epoch = value::class_epoch();
+    let Some((plan, plain, _, _)) = get_plan_plain_bytes(class, bytes, raw_name_ptr) else {
+        return AttributeProbe::Unknown;
+    };
+    if !plain || instance_has_special_payload_attrs(obj, attrs) {
+        return AttributeProbe::Unknown;
+    }
+    if !matches!(plan, GetPlan::Missing | GetPlan::NonData(_)) {
+        // Descriptors, properties and slots keep their full semantics.
+        return AttributeProbe::Unknown;
+    }
+    seed_object_class_for_generation();
+    let attrs_generation = attrs.generation();
+    if let Some(attribute) = instance_attr_fast_in(obj, attrs, bytes, raw_name_ptr) {
+        let heap_generation = crate::heap::generation();
+        plain_get_cache_store_value(
+            obj,
+            class,
+            attrs,
+            bytes,
+            raw_name_ptr,
+            attribute,
+            heap_generation,
+            plan_epoch,
+            attrs_generation,
+        );
+        return AttributeProbe::Value(attribute);
+    }
+    if !matches!(plan, GetPlan::Missing) {
+        // A class-level non-data entry (method or plain attribute) exists;
+        // binding it can allocate or run a descriptor, so use the regular path.
+        return AttributeProbe::Unknown;
+    }
+    let heap_generation = crate::heap::generation();
+    plain_get_cache_store_missing(
+        obj,
+        class,
+        attrs,
+        bytes,
+        raw_name_ptr,
+        heap_generation,
+        plan_epoch,
+        attrs_generation,
+    );
+    AttributeProbe::Missing
+}
+
+/// `getattr(obj, name, default)`: returns `default` only for a missing
+/// attribute (`AttributeError`); any other exception propagates unchanged.
+///
+/// Plain-instance misses are answered by [`plain_attribute_probe`] without
+/// building an `AttributeError` object.
+#[inline]
+pub(crate) fn getattr_with_default(
+    obj: i64,
+    name: *const u8,
+    name_len: usize,
+    default: i64,
+) -> i64 {
+    if let Some(attr) = decode_name_borrowed(name, name_len) {
+        match plain_attribute_probe(obj, attr.as_bytes(), name as usize) {
+            AttributeProbe::Value(value) => return value,
+            AttributeProbe::Missing => return default,
+            AttributeProbe::Unknown => {}
+        }
+    }
+    let _value = getattr(obj, name, name_len);
+    if !exc::pending() {
+        return _value;
+    }
+    if exc::pending_tag() == ATTRIBUTE_ERROR as i64 {
+        exc::clear();
+        return default;
+    }
+    _value
+}
+
 /// `hasattr(obj, name)`: whether the attribute exists.
 ///
 /// It runs the regular attribute lookup and swallows only `AttributeError`;
 /// any other failure (a property raising a different exception) propagates
 /// with its own tag. A non-string name is rejected by the builtin itself.
+#[inline]
 pub(crate) fn hasattr(obj: i64, name: *const u8, name_len: usize) -> i64 {
-    // The common miss (`hasattr(plain_instance, "optional_thing")`) used to
-    // build and format an `AttributeError` just to throw it away. A plain
-    // instance of a class without attribute hooks, no native payload, no
-    // class-level entry and no instance attribute of that name cannot have
-    // it, so answer directly. Dunder names keep the full path (they carry
-    // many special cases).
+    // The common miss (`hasattr(plain_instance, "optional_thing")`) must not
+    // build and format an `AttributeError` just to throw it away. Plain
+    // instances without attribute hooks, reserved payloads or a class/instance
+    // entry answer through the cached probe; dunder names carry special cases
+    // and keep the full path.
     if let Some(attr) = decode_name_borrowed(name, name_len) {
-        if !attr.starts_with("__")
-            && value::as_instance(obj).is_some()
-            && value::as_exc_instance(obj).is_none()
-        {
-            if let Some(class) = value::instance_class_value(obj) {
-                let payload_probe = !value::instance_has_reserved_attrs(obj)
-                    || (value::container_payload(obj).is_none()
-                        && value::scalar_payload(obj).is_none());
-                if payload_probe
-                    && instance_attribute_hook(class, "__getattribute__").is_none()
-                    && instance_attribute_hook(class, "__getattr__").is_none()
-                    && value::class_lookup(class, attr).is_none()
-                    && value::instance_attr(obj, attr).is_none()
-                    && native_builtin_base_name(obj).is_none()
-                    && value::class_lookup(class, "__hydro_threading_local__").is_none()
-                {
-                    return value::FALSE;
-                }
+        if !attr.starts_with("__") {
+            match plain_attribute_probe(obj, attr.as_bytes(), name as usize) {
+                AttributeProbe::Missing => return value::FALSE,
+                AttributeProbe::Value(_) => return value::TRUE,
+                AttributeProbe::Unknown => {}
             }
         }
     }
@@ -11567,6 +11778,26 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
     // Native module functions and builtins are C-level callables and reject
     // assignment, exactly like CPython's `builtin_function_or_method`.
     if let Some(function) = value::as_function(obj) {
+        // Builtin type spellings (`int`, `list`, `type`, ...) name the cached
+        // native type object, whose namespace is immutable in CPython.
+        if let Some(class) =
+            value::builtin_type_class(obj).filter(|&class| value::is_cached_type_class(class))
+        {
+            // The `type` builtin carries the class annotations slot that
+            // every other builtin type does not have:
+            // `type.__annotations__ = {...}`.
+            if is_builtin_type_type(obj) && attr == "__annotations__" {
+                if value::dict_data(new_value).is_none() {
+                    return type_error(format!(
+                        "__annotations__ must be set to a dictionary, not a '{}'",
+                        value::type_name(new_value)
+                    ));
+                }
+                value::set_type_annotations(new_value);
+                return NONE;
+            }
+            return immutable_type_attribute_error(class, attr);
+        }
         // `functools.partial`'s `func`/`args`/`keywords` are read-only slots,
         // like CPython; every other name uses the function attribute surface.
         if matches!(&function.body, value::FunctionBody::Partial { .. })
@@ -11677,18 +11908,6 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
                 return attribute_error(obj, attr);
             }
             _ => {}
-        }
-        // The `type` builtin carries the class annotations slot that every
-        // other builtin does not have: `type.__annotations__ = {...}`.
-        if is_builtin_type_type(obj) && attr == "__annotations__" {
-            if value::dict_data(new_value).is_none() {
-                return type_error(format!(
-                    "__annotations__ must be set to a dictionary, not a '{}'",
-                    value::type_name(new_value)
-                ));
-            }
-            value::set_type_annotations(new_value);
-            return NONE;
         }
         if value::function_setattr(obj, attr, new_value) {
             if matches!(attr, "__code__" | "__defaults__" | "__kwdefaults__") {
@@ -11850,6 +12069,19 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
             return NONE;
         }
         return class_attribute_error(obj, attr);
+    }
+    // `__class__` is a data descriptor on every object: values that reach
+    // here (immediates such as `int`/`str`/`None`, native containers, ...)
+    // cannot be rebound to another class.
+    if attr == "__class__" {
+        let new = value::normalize_class_base(new_value);
+        if value::as_class(new).is_none() {
+            return type_error(format!(
+                "__class__ must be set to a class, not '{}' object",
+                value::type_name(new_value)
+            ));
+        }
+        return immutable_class_error();
     }
     attribute_error(obj, attr)
 }

@@ -155,6 +155,18 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         native_member("Counter.__or__", 2, 2),
     ),
     (
+        "Counter.__pos__",
+        native_member("Counter.__pos__", 1, 1),
+    ),
+    (
+        "Counter.__neg__",
+        native_member("Counter.__neg__", 1, 1),
+    ),
+    (
+        "Counter.fromkeys",
+        native_member("Counter.fromkeys", 1, 3),
+    ),
+    (
         "Counter.__repr__",
         native_member("Counter.__repr__", 1, 1),
     ),
@@ -180,11 +192,11 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
     ),
     (
         "Counter.update",
-        native_member("Counter.update", 1, 2),
+        native_dynamic_member("Counter.update", 1, 2, &[]),
     ),
     (
         "Counter.subtract",
-        native_member("Counter.subtract", 1, 2),
+        native_dynamic_member("Counter.subtract", 1, 2, &[]),
     ),
     (
         "Counter.elements",

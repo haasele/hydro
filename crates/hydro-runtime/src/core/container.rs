@@ -604,6 +604,19 @@ impl DictData {
         self.find_hashed_key(key_hash(key), key)
     }
 
+    /// Value stored for `key`, using the hashed index (expected O(1)).
+    #[inline]
+    pub(crate) fn get(&self, key: i64) -> Option<i64> {
+        self.find(key).map(|position| self.entries[position].1)
+    }
+
+    /// [`get`] using a key hash already computed by the caller.
+    #[inline]
+    pub(crate) fn get_hashed(&self, hash: u64, key: i64) -> Option<i64> {
+        self.find_hashed(hash, key)
+            .map(|position| self.entries[position].1)
+    }
+
     /// Position of the entry whose key equals `key`, using a hash already
     /// computed by the caller (known-hash lookup, e.g. `lru_cache`).
     #[inline]
@@ -624,7 +637,7 @@ impl DictData {
                 return None;
             }
             let position = (stored - 1) as usize;
-            if self.hashes[position] == hash && equals(self.entries[position].0, key) {
+            if self.hashes[position] == hash && key_equals(self.entries[position].0, key) {
                 return Some(position);
             }
             slot = (slot + 1) & mask;
@@ -771,6 +784,35 @@ impl DictData {
             self.hashes = hashes;
             self.rebuild_table((self.live * 2).next_power_of_two().max(8));
         }
+    }
+
+    /// Removes and returns the last live entry in insertion order.
+    ///
+    /// Trailing tombstones are trimmed on every removal, so the backing tail
+    /// is normally the live tail; the backward scan only covers an interior
+    /// tombstone left by a cold delete path.
+    pub(crate) fn pop_last(&mut self) -> Option<(i64, i64)> {
+        let position = self
+            .entries
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(position, _)| (!self.is_dead(position)).then_some(position))?;
+        let pair = self.entries[position];
+        self.erase_position(position);
+        self.entries[position] = (NONE, NONE);
+        self.hashes[position] = 0;
+        if let Some(dead) = self.dead.get_mut(position) {
+            *dead = true;
+        }
+        self.live -= 1;
+        self.dead_count += 1;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.trim_trailing_dead();
+        if self.dead_count > self.live {
+            self.compact();
+        }
+        Some(pair)
     }
 
     /// Removes the entry for `key` in expected O(1) time, leaving a tombstone
@@ -2141,8 +2183,23 @@ pub(crate) fn set_inclusion(a: i64, b: i64, ordering: SetOrdering) -> Option<boo
 
 // Dict operations over a pair table
 
+/// Equality of two dict keys, with a direct plain-string comparison so hot
+/// lookups on freshly allocated equal strings skip the full equality cascade.
+/// String subclass instances (whose class may override `__eq__`) still take
+/// [`equals`].
+#[inline]
+fn key_equals(stored: i64, key: i64) -> bool {
+    if stored == key {
+        return true;
+    }
+    if let (Some(left), Some(right)) = (value::plain_str_view(stored), value::plain_str_view(key)) {
+        return left.bytes == right.bytes;
+    }
+    equals(stored, key)
+}
+
 /// Position of `key` in a pair table (`O(1)` for [`DictData`], a scan for the
-/// plain vectors used by `defaultdict`).
+/// plain pair slices used by structural equality).
 pub(crate) fn dict_find<P: PairLookup + ?Sized>(pairs: &P, key: i64) -> Option<usize> {
     pairs.find_pair(key)
 }
@@ -2206,6 +2263,29 @@ pub(crate) fn dict_insert_barrier<P: PairMut + ?Sized>(
         // Overwrite: the key edge already exists.
         crate::heap::write_barrier_edge(dict, new_value);
     }
+}
+
+/// [`dict_insert_barrier`] for a [`DictData`] whose key hash is already
+/// computed, so the caller's hash (and any user `__hash__`) runs once.
+///
+/// Must be called while `pairs` is borrowed through [`value::dict_pairs_mut`]
+/// so the barriers run under the container graph lock.
+pub(crate) fn dict_insert_barrier_hashed(
+    dict: i64,
+    pairs: &mut DictData,
+    hash: u64,
+    key: i64,
+    new_value: i64,
+) {
+    let pending_before = exc::pending();
+    let appended = pairs.set_hashed(hash, key, new_value);
+    if !pending_before && exc::pending() {
+        return;
+    }
+    if appended {
+        crate::heap::write_barrier_edge(dict, key);
+    }
+    crate::heap::write_barrier_edge(dict, new_value);
 }
 
 // Comprehension builders
@@ -2291,6 +2371,11 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
     // may override `__getitem__`; the Python-level protocol takes precedence
     // over the inherited native payload before the fast paths below.
     if value::as_instance(obj).is_some() {
+        if let Some(result) =
+            deque_syntax_index_error(obj, index, crate::modules::collections::DequeOp::GetItem)
+        {
+            return result;
+        }
         if let Some(item) = crate::modules::codecs::codecinfo_subscript(obj, index) {
             return item;
         }
@@ -2337,6 +2422,11 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
                 None => exc::raise_with_message(INDEX_ERROR, "tuple index out of range"),
             };
         }
+    }
+    // `defaultdict[key]`: the native mapping handles both integer and object
+    // keys before the generic sequence/view dispatch below.
+    if value::as_defaultdict(obj).is_some() {
+        return crate::modules::collections::getitem(obj, index);
     }
     // `re.Match` supports `m[name_or_index]` as `m.group(...)`.
     if value::as_match(obj).is_some() {
@@ -2426,9 +2516,6 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
             Some(pos) => items[pos],
             None => exc::raise_with_message(INDEX_ERROR, "list index out of range"),
         };
-    }
-    if value::as_defaultdict(obj).is_some() {
-        return crate::modules::collections::getitem(obj, index);
     }
     if let Some(len) = value::str_len(obj) {
         if value::as_bigint(index).is_some() {
@@ -2761,6 +2848,11 @@ pub(crate) fn subscript_set(obj: i64, index: i64, new_value: i64) -> i64 {
         return result;
     }
     if value::as_instance(obj).is_some() {
+        if let Some(result) =
+            deque_syntax_index_error(obj, index, crate::modules::collections::DequeOp::SetItem)
+        {
+            return result;
+        }
         let entry = value::as_instance(obj)
             .and_then(|state| value::class_lookup(state.class, "__setitem__"));
         if matches!(entry, Some(value::ClassEntry::Method(_, _))) {
@@ -3048,6 +3140,11 @@ pub(crate) fn delete_subscript(obj: i64, index: i64) -> i64 {
         return crate::modules::collections::delitem(obj, index);
     }
     if value::as_instance(obj).is_some() {
+        if let Some(result) =
+            deque_syntax_index_error(obj, index, crate::modules::collections::DequeOp::DelItem)
+        {
+            return result;
+        }
         let entry = value::as_instance(obj)
             .and_then(|state| value::class_lookup(state.class, "__delitem__"));
         if entry.is_some() {
@@ -3306,6 +3403,11 @@ fn range_subscript(bounds: &value::RangeBounds, index: i64) -> i64 {
 /// is not actually a list (a value whose static type was wrong) falls back to
 /// the generic path and raises exactly the Python error CPython would.
 pub(crate) fn list_get(obj: i64, index: i64) -> i64 {
+    // A list subclass instance may override `__getitem__`; let the subscript
+    // protocol dispatch before the inherited list payload is read directly.
+    if value::as_instance(obj).is_some() {
+        return subscript(obj, index);
+    }
     if value::is_int(index) {
         if let Some(items) = value::as_list(obj) {
             return match normalize_index(index >> 3, items.len()) {
@@ -3319,6 +3421,12 @@ pub(crate) fn list_get(obj: i64, index: i64) -> i64 {
 
 /// `list[index] = value` for a proved `list` operand.
 pub(crate) fn list_set(obj: i64, index: i64, new_value: i64) -> i64 {
+    // A list subclass instance owns a list payload but may override
+    // `__setitem__`; dispatch through the subscript protocol before touching
+    // the inherited payload directly.
+    if value::as_instance(obj).is_some() {
+        return subscript_set(obj, index, new_value);
+    }
     if value::is_int(index) {
         if let Some(result) = local_exact_list_set_known_int(obj, index, new_value) {
             return result;
@@ -3587,6 +3695,39 @@ fn str_slice_text(data: &value::StrData, start: i64, stop: i64, step: i64) -> St
     out
 }
 
+/// Raises CPython's sequence-subscript `TypeError` when a non-integer index
+/// reaches a deque whose class resolves `op` to the native method. Exact
+/// deques and subclasses inheriting the native slot get the syntax wording;
+/// overridden slots return `None` and keep their override path. Direct dunder
+/// calls keep the descriptor's interpret-as-integer wording.
+fn deque_syntax_index_error(
+    obj: i64,
+    index: i64,
+    op: crate::modules::collections::DequeOp,
+) -> Option<i64> {
+    if value::as_integer(index).is_some() {
+        return None;
+    }
+    if !crate::modules::collections::deque_syntax_slot_native(obj, op) {
+        return None;
+    }
+    Some(type_error(format!(
+        "sequence index must be integer, not '{}'",
+        item_type_name(index)
+    )))
+}
+
+/// [`deque_syntax_index_error`] for slice syntax, whose index is always a
+/// `slice` object.
+fn deque_slice_syntax_error(obj: i64, op: crate::modules::collections::DequeOp) -> Option<i64> {
+    if !crate::modules::collections::deque_syntax_slot_native(obj, op) {
+        return None;
+    }
+    Some(type_error(
+        "sequence index must be integer, not 'slice'".to_string(),
+    ))
+}
+
 /// `obj[start:stop:step]` for a user instance that defines `__getitem__`.
 ///
 /// The protocol receives a real `slice` object carrying the three bounds, so a
@@ -3595,6 +3736,11 @@ fn str_slice_text(data: &value::StrData, start: i64, stop: i64, step: i64) -> St
 /// an instance with a `__getitem__` method, letting [`slice`] report its usual
 /// error.
 fn instance_slice_get(obj: i64, start: i64, stop: i64, step: i64) -> Option<i64> {
+    if let Some(result) =
+        deque_slice_syntax_error(obj, crate::modules::collections::DequeOp::GetItem)
+    {
+        return Some(result);
+    }
     value::as_instance(obj).and_then(|state| value::class_lookup(state.class, "__getitem__"))?;
     // The slice object and the bounds must survive the user call, which may
     // allocate and collect.
@@ -3614,6 +3760,11 @@ fn instance_slice_get(obj: i64, start: i64, stop: i64, step: i64) -> Option<i64>
 /// item-assignment protocol. Returns `None` when `obj` is not an instance with
 /// a `__setitem__` method so [`slice_set`] reports its usual error.
 fn instance_slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i64) -> Option<i64> {
+    if let Some(result) =
+        deque_slice_syntax_error(obj, crate::modules::collections::DequeOp::SetItem)
+    {
+        return Some(result);
+    }
     value::as_instance(obj).and_then(|state| value::class_lookup(state.class, "__setitem__"))?;
     // The slice object, the bounds and the right-hand side must survive the
     // user call, which may allocate and collect.
@@ -3635,6 +3786,11 @@ fn instance_slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i64
 /// `del obj[1]`. Returns `None` when `obj` is not an instance with a
 /// `__delitem__` method, letting [`delete_slice`] report its usual error.
 fn instance_slice_delete(obj: i64, start: i64, stop: i64, step: i64) -> Option<i64> {
+    if let Some(result) =
+        deque_slice_syntax_error(obj, crate::modules::collections::DequeOp::DelItem)
+    {
+        return Some(result);
+    }
     value::as_instance(obj).and_then(|state| value::class_lookup(state.class, "__delitem__"))?;
     // The slice object and its bounds must survive the user call, which may
     // allocate and collect.

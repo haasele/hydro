@@ -121,7 +121,15 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
         hydro_getattr,
         hydro_plain_method_receiver,
         hydro_hasattr,
+        hydro_builtin_hasattr,
+        hydro_builtin_getattr_bytes,
+        hydro_builtin_getattr,
         hydro_setattr,
+        hydro_builtin_setattr_bytes,
+        hydro_builtin_setattr,
+        hydro_isinstance,
+        hydro_issubclass,
+        hydro_callable,
         hydro_class_new,
         hydro_class_new_multi,
         hydro_instance_new,
@@ -190,6 +198,10 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
     builder.symbol(
         "HYDRO_TRACE_LINE_ACTIVE",
         std::ptr::addr_of!(hydro_runtime::abi::HYDRO_TRACE_LINE_ACTIVE) as *const u8,
+    );
+    builder.symbol(
+        "HYDRO_ATTRIBUTE_OVERRIDES",
+        std::ptr::addr_of!(hydro_runtime::abi::HYDRO_ATTRIBUTE_OVERRIDES) as *const u8,
     );
 }
 

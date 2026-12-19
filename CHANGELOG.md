@@ -6,6 +6,34 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (P43 containers and builtins)
+
+### Performance
+- `collections.deque` exact method calls (`append`, `pop`, `popleft`, ...)
+  bypass the plain-method receiver cache's reserved-attribute payload probes
+  through a raw-bytes class cache; `Counter(iterable)`/`update` holds one
+  dict guard per plain-key run, hashes keys once and updates tagged-int counts
+  in place; `defaultdict` lookups use the indexed `DictData` store; and
+  `heapq` sifts scalar `int`/`float`/`str` values and tuples of them natively
+  with rich-comparison fallback. Builtins `isinstance`, `issubclass`,
+  `getattr`, `hasattr`, `setattr`, `len` and `callable` take guarded direct
+  codegen entries; `hasattr` and `getattr(..., default)` misses answer without
+  allocating an exception while preserving `__getattr__`, descriptor and ABC
+  hook behavior.
+- Release AOT binary, `taskset -c 2`, best of three runs (before P43 ->
+  after; CPython 3.14.9 in brackets for the three acceptance programs):
+  `deque: append / popleft` 41.55 -> **13.06 ms** [7.04]; `Counter +
+  defaultdict` 11 987.4 -> **28.76 ms** [12.75]; `isinstance / getattr /
+  hasattr` 15.30 -> **6.55 ms** [3.97]. Acceptance: at most 25 ms, 30 ms,
+  10 ms.
+- `tests/modules/containers_fast.py` differentially covers deque
+  operations/rotation/maxlen/subclasses and syntax-vs-dunder errors, Counter
+  arithmetic and missing/lookups, defaultdict factories and `__missing__`,
+  heapq mixed comparable types and errors, and builtin introspection edge
+  cases against CPython 3.14.9 under JIT/AOT, `HYDRO_GC_THRESHOLD=50` and
+  `HYDRO_GC_STRESS=1`; `tests/modules/deque_fast.py`, `fast_paths.py`,
+  `instance_fast.py`, `collections.py` and `heapq.py` pass unchanged.
+
 ## Unreleased (P31 floats without boxes)
 
 ### Performance

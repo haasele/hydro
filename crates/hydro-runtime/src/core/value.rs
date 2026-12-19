@@ -12097,6 +12097,9 @@ pub(crate) fn as_namespace(v: i64) -> Option<&'static [(String, i64)]> {
 }
 
 /// Borrows a `collections.defaultdict` as its pairs plus the factory value.
+///
+/// Every deletion compacts the backing [`DictData`], so the returned slice is
+/// the dense live insertion order (no tombstones).
 pub(crate) fn as_defaultdict(v: i64) -> Option<(&'static [(i64, i64)], i64)> {
     if !is_heap(v) {
         return None;
@@ -12107,7 +12110,27 @@ pub(crate) fn as_defaultdict(v: i64) -> Option<(&'static [(i64, i64)], i64)> {
         return None;
     }
     match obj.data_ref() {
-        ObjDataRef::DefaultDict(state) => Some((state.pairs.as_slice(), state.factory)),
+        ObjDataRef::DefaultDict(state) => Some((state.pairs.entries(), state.factory)),
+        _ => None,
+    }
+}
+
+/// Borrows a `collections.defaultdict`'s indexed pair store and factory.
+///
+/// The caller gets O(1) [`DictData`] lookups; mutations go through
+/// [`defaultdict_state_mut`] (and the caller compacts after a removal so
+/// [`as_defaultdict`] stays dense).
+pub(crate) fn defaultdict_data(v: i64) -> Option<(&'static DictData, i64)> {
+    if !is_heap(v) {
+        return None;
+    }
+    // SAFETY: heap tag checked; object rooted/immutable (collector frees only unreachable objects).
+    let obj = unsafe { as_obj(v) }?;
+    if obj.kind != KIND_DEFAULTDICT {
+        return None;
+    }
+    match obj.data_ref() {
+        ObjDataRef::DefaultDict(state) => Some((&state.pairs, state.factory)),
         _ => None,
     }
 }
@@ -13060,6 +13083,21 @@ pub(crate) fn class_lookup_owner(class: i64, name: &str) -> Option<i64> {
     }
     // The protocol slots reported by [`class_lookup`] are owned by `object`.
     object_protocol_slot(name).map(|_| object_class())
+}
+
+/// Like [`class_lookup_owner`], but never materialises the cached `object`
+/// class for an implicit protocol slot: only the class's own/mro entries are
+/// reported. Hot protocol probes use this to stay side-effect free.
+pub(crate) fn class_lookup_owner_without_object(class: i64, name: &str) -> Option<i64> {
+    let state = as_class(class)?;
+    if class_own_lookup(class, name).is_some() {
+        return Some(class);
+    }
+    state
+        .mro
+        .iter()
+        .copied()
+        .find(|&ancestor| class_own_lookup(ancestor, name).is_some())
 }
 
 /// Looks up `name` in the MRO of `class` after the position of `start`.
@@ -18117,9 +18155,15 @@ pub(crate) fn defaultdict_new(factory: i64, pairs: Vec<(i64, i64)>) -> i64 {
         values.push(*value);
     }
     let roots = crate::gc::heap::root_values(&values);
+    // Building the hash index may invoke a user key's `__hash__`/`__eq__`
+    // while the keys live only in the rooted Rust vectors above.
+    let data = crate::container::DictData::new(pairs);
     let result = alloc(
         KIND_DEFAULTDICT,
-        ObjData::DefaultDict(crate::modules::collections::DefaultDictState { factory, pairs }),
+        ObjData::DefaultDict(crate::modules::collections::DefaultDictState {
+            factory,
+            pairs: data,
+        }),
     );
     crate::gc::heap::release_roots(roots);
     result
@@ -21622,6 +21666,8 @@ fn set_type_metadata(slot: usize, value: i64) {
 pub(crate) fn clear_type_class_cache() {
     TYPE_CLASS_CACHE.with(|cache| cache.borrow_mut().clear());
     TYPE_METADATA.with(|cache| *cache.borrow_mut() = [None; 3]);
+    ENUMERATE_CLASS_CACHE.with(|cached| cached.set((0, 0)));
+    ENUMERATE_STATE_CACHE.with(|cached| cached.set(ENUMERATE_STATE_CACHE_EMPTY));
     lock_shared_type_classes().clear();
     *lock_shared_type_metadata() = [None; 3];
 }
@@ -21802,10 +21848,11 @@ const PROPERTY_PAYLOAD_ATTR: &str = "\u{0}hydro_property_payload";
 /// Reserved instance attribute holding the super-proxy payload of a `super`
 /// subclass instance (`class mysuper(super)`).
 const SUPER_PAYLOAD_ATTR: &str = "\u{0}hydro_super_payload";
-/// Reserved instance attributes of an `enumerate` (subclass) instance: the
-/// secondary iterator and the next index to report.
-const ENUMERATE_SOURCE_ATTR: &str = "\u{0}hydro_enumerate_source";
-const ENUMERATE_INDEX_ATTR: &str = "\u{0}hydro_enumerate_index";
+/// Reserved instance attribute of an `enumerate` (subclass) instance: a
+/// two-element native list `[secondary_iterator, next_index]`. The list is
+/// mutated in place, so each step updates the index without rewriting the
+/// instance attribute table.
+const ENUMERATE_STATE_ATTR: &str = "\u{0}hydro_enumerate_state";
 /// Marker attribute carried by the native `property`/`super` classes (and
 /// inherited by their subclasses), so the descriptor/super unwrapping in
 /// [`as_descriptor`]/[`as_super`] only locks the attribute table for the rare
@@ -22314,23 +22361,275 @@ fn set_property_payload(instance: i64, payload: i64) {
     crate::heap::release_roots(roots);
 }
 
-/// `enumerate` subclass instance state (secondary iterator, next index).
-fn enumerate_state(instance: i64) -> Option<(i64, i64)> {
-    let source = instance_attr(instance, ENUMERATE_SOURCE_ATTR)?;
-    let index = instance_attr(instance, ENUMERATE_INDEX_ATTR)?;
-    Some((source, index))
+thread_local! {
+    /// `(heap generation, class)` of the cached native `enumerate` class.
+    /// Resolved once per heap generation so the step fast path costs one
+    /// generation load and one pointer compare instead of a native-class cache
+    /// lookup; dropped with the class cache on runtime reset.
+    static ENUMERATE_CLASS_CACHE: std::cell::Cell<(u64, i64)> =
+        const { std::cell::Cell::new((0, 0)) };
 }
 
+/// Per-thread cache of an exact `enumerate` instance's hidden state list and
+/// whether that state's source iterator owns its yielded items. Validated by
+/// the heap generation, class epoch (which also advances on every collection,
+/// so a freed address cannot alias a new object), the instance attribute
+/// generation (replacing the hidden state bumps it), and the instance pointer.
+#[derive(Clone, Copy)]
+struct EnumerateStateCache {
+    valid: bool,
+    generation: u64,
+    class_epoch: u64,
+    attr_version: u64,
+    obj: i64,
+    present: bool,
+    state: i64,
+    owns_items: bool,
+}
+
+const ENUMERATE_STATE_CACHE_EMPTY: EnumerateStateCache = EnumerateStateCache {
+    valid: false,
+    generation: u64::MAX,
+    class_epoch: u64::MAX,
+    attr_version: u64::MAX,
+    obj: 0,
+    present: false,
+    state: NONE,
+    owns_items: false,
+};
+
+thread_local! {
+    static ENUMERATE_STATE_CACHE: std::cell::Cell<EnumerateStateCache> =
+        const { std::cell::Cell::new(ENUMERATE_STATE_CACHE_EMPTY) };
+}
+
+/// The exact native `enumerate` class, cached per heap generation.
+#[inline]
+fn enumerate_native_class_cached() -> i64 {
+    let generation = crate::heap::generation();
+    let cached = ENUMERATE_CLASS_CACHE.with(|slot| slot.get());
+    if cached.0 == generation && cached.1 != 0 {
+        return cached.1;
+    }
+    let class = native_class("enumerate");
+    ENUMERATE_CLASS_CACHE.with(|slot| slot.set((generation, class)));
+    class
+}
+
+/// Reads the native state list of an enumerate (subclass) instance.
+fn enumerate_state_list(instance: i64) -> Option<i64> {
+    instance_attributes(instance)?.get(ENUMERATE_STATE_ATTR)
+}
+
+/// Reads `(secondary_iterator, next_index)` from an enumerate state list.
+#[inline]
+fn enumerate_state_values(state: i64) -> Option<(i64, i64)> {
+    let items = as_list(state)?;
+    if items.len() != 2 {
+        return None;
+    }
+    Some((items[0], items[1]))
+}
+
+/// Cached hidden state-list handle of an exact `enumerate` instance, plus
+/// whether its source iterator yields items already owned by its target.
+#[inline]
+fn enumerate_cached_state(iter: i64, attrs: &Attributes) -> Option<(i64, bool)> {
+    let generation = crate::heap::generation();
+    let epoch = class_epoch();
+    let version = attrs.generation();
+    let cached = ENUMERATE_STATE_CACHE.with(std::cell::Cell::get);
+    if cached.valid
+        && cached.obj == iter
+        && cached.generation == generation
+        && cached.class_epoch == epoch
+        && cached.attr_version == version
+    {
+        return cached.present.then_some((cached.state, cached.owns_items));
+    }
+    let state = attrs.get(ENUMERATE_STATE_ATTR);
+    let owns_items = state
+        .and_then(enumerate_state_values)
+        .map(|(source, _)| crate::iter::iter_source_owns_items(source))
+        .unwrap_or(false);
+    if class_epoch() == epoch
+        && crate::heap::generation() == generation
+        && attrs.generation() == version
+    {
+        ENUMERATE_STATE_CACHE.with(|cell| {
+            cell.set(EnumerateStateCache {
+                valid: true,
+                generation,
+                class_epoch: epoch,
+                attr_version: version,
+                obj: iter,
+                present: state.is_some(),
+                state: state.unwrap_or(NONE),
+                owns_items,
+            });
+        });
+    }
+    state.map(|state| (state, owns_items))
+}
+
+/// `enumerate` subclass instance state (secondary iterator, next index).
+fn enumerate_state(instance: i64) -> Option<(i64, i64)> {
+    enumerate_state_values(enumerate_state_list(instance)?)
+}
+
+/// Installs a fresh `[source, next_index]` state list on an enumerate
+/// instance.
 fn set_enumerate_state(instance: i64, source: i64, index: i64) {
     let roots = crate::heap::root_values(&[instance, source, index]);
-    instance_set_attrs_str(
-        instance,
-        &[
-            (ENUMERATE_SOURCE_ATTR, source),
-            (ENUMERATE_INDEX_ATTR, index),
-        ],
-    );
+    let state = list_new(vec![source, index]);
+    crate::heap::push_scoped_root(state);
+    instance_setattr_str(instance, ENUMERATE_STATE_ATTR, state);
     crate::heap::release_roots(roots);
+}
+
+/// Writes `index` as the next index of an enumerate state list, publishing
+/// the insertion barrier for a heap index.
+///
+/// The state list is a private `KIND_LIST` payload mutated in place: only
+/// slot 1 changes, so the header's fast-view pointer, length and capacity
+/// stay valid and no `ContainerGuard` refresh is needed. Shared mode still
+/// takes the graph lock around the write and barrier so a concurrent marker
+/// never observes a half-updated payload.
+#[inline]
+fn set_enumerate_index(state: i64, index: i64) {
+    if is_heap(state) && (state & !TAG_MASK) != 0 {
+        let owner = (state & !TAG_MASK) as *mut HydroObj;
+        // SAFETY: heap tag/nonzero checked; state is the enumerate instance's
+        // reachable hidden state list, and `kind`/`data` are immutable fields.
+        let (kind, data) = unsafe { ((*owner).kind, (*owner).data) };
+        if kind == KIND_LIST {
+            let wrote;
+            if crate::heap::shared_mode() {
+                let _graph = crate::heap::graph_lock();
+                // SAFETY: graph lock held, `KIND_LIST` payload is a `Vec<i64>`,
+                // and the state list is reachable for the caller's step.
+                let items = unsafe { &mut *(data as *mut Vec<i64>) };
+                wrote = if let Some(slot) = items.get_mut(1) {
+                    *slot = index;
+                    true
+                } else {
+                    false
+                };
+                if wrote && is_heap(index) {
+                    crate::heap::write_barrier_edge(state, index);
+                }
+            } else {
+                // SAFETY: local heap has no concurrent marker, `KIND_LIST`
+                // payload is a `Vec<i64>`, and the state list is reachable for
+                // this step.
+                let items = unsafe { &mut *(data as *mut Vec<i64>) };
+                wrote = if let Some(slot) = items.get_mut(1) {
+                    *slot = index;
+                    true
+                } else {
+                    false
+                };
+                if wrote && is_heap(index) {
+                    crate::heap::write_barrier_edge(state, index);
+                }
+            }
+            if wrote {
+                return;
+            }
+        }
+    }
+    // Defensive fallback for any unexpected/subclassed state object.
+    if let Some(mut items) = list_items_mut(state) {
+        if let Some(slot) = items.get_mut(1) {
+            *slot = index;
+            if is_heap(index) {
+                // The state list is the parent of this new heap child.
+                crate::heap::write_barrier_edge(state, index);
+            }
+        }
+    }
+}
+
+/// Allocates the `(index, item)` pair yielded by an enumerate step.
+///
+/// Callers keep `index` and `item` reachable (or rooted) across the
+/// allocation; the tuple itself adds no roots beyond its traced payload.
+#[inline]
+fn enumerate_pair_new(index: i64, item: i64) -> i64 {
+    let mut pair = Vec::with_capacity(2);
+    pair.extend_from_slice(&[index, item]);
+    alloc_typed(KIND_TUPLE, pair)
+}
+
+/// Steps an exact native `enumerate` instance directly for the `for`-loop
+/// `hydro_iter_next` fast path.
+///
+/// Returns `None` when `iter` is not an exact instance of the cached native
+/// `enumerate` class or its state is missing, so callers fall through to the
+/// generic `__next__` dispatch unchanged (this keeps user subclasses and an
+/// uninitialised instance on the exact existing path). Otherwise writes the
+/// next `(index, item)` pair to `out` and returns `Some(1)`, or returns
+/// `Some(0)` at source exhaustion or with a source exception pending.
+///
+/// # Safety
+///
+/// `out` must be a valid writable pointer; `iter_next` checks it non-null
+/// before calling.
+#[inline]
+pub(crate) unsafe fn enumerate_fast_next(iter: i64, out: *mut i64) -> Option<i64> {
+    let instance = as_instance(iter)?;
+    if instance.class != enumerate_native_class_cached() {
+        return None;
+    }
+    let (state, owns_items) = enumerate_cached_state(iter, &instance.attrs)?;
+    let (source, index) = enumerate_state_values(state)?;
+    let mut item = NONE;
+    let produced = crate::iter::iter_next(source, &mut item);
+    if crate::exc::pending() {
+        if crate::exc::pending_tag() == crate::exc::STOP_ITERATION as i64 {
+            crate::exc::clear();
+        }
+        return Some(0);
+    }
+    if produced == 0 {
+        return Some(0);
+    }
+    // A heap item from a fresh str/range/custom source is not rooted by the
+    // source or caller yet, so keep it live across the tuple allocation.
+    // Immediate items (range integers) need no root, and items yielded from
+    // an exact list/tuple iterator are already traced by that reachable
+    // container. The enumerate instance and its state list already keep the
+    // source and current index reachable.
+    let item_root = (!owns_items && is_heap(item))
+        .then(|| crate::heap::root_values(std::slice::from_ref(&item)));
+    let pair = enumerate_pair_new(index, item);
+    if let Some(mark) = item_root {
+        crate::heap::release_roots(mark);
+    }
+    // The common next index stays a tagged immediate; crossing the immediate
+    // limit or an arbitrary-precision index uses the complete addition, like
+    // `enumerate_next_entry`.
+    if is_int(index) && (index >> 3) < MAX_INT {
+        set_enumerate_index(state, index + (1 << 3));
+        // SAFETY: `out` is non-null (checked by `iter_next`).
+        unsafe { *out = pair };
+        return Some(1);
+    }
+    let pair_root = crate::heap::root_values(std::slice::from_ref(&pair));
+    let next = crate::ops::binop(crate::ops::OP_ADD, index, crate::ops::int_result(1));
+    if crate::exc::pending() {
+        crate::heap::release_roots(pair_root);
+        return Some(0);
+    }
+    let next_root = is_heap(next).then(|| crate::heap::root_values(std::slice::from_ref(&next)));
+    set_enumerate_index(state, next);
+    if let Some(mark) = next_root {
+        crate::heap::release_roots(mark);
+    }
+    crate::heap::release_roots(pair_root);
+    // SAFETY: `out` is non-null (checked by `iter_next`).
+    unsafe { *out = pair };
+    Some(1)
 }
 
 /// `PyNumber_Index`-style conversion of the `start` argument.
@@ -22572,7 +22871,13 @@ extern "C" fn enumerate_iter_entry(argv: *const i64) -> i64 {
 /// `enumerate.__next__`: `(index, next(source))`, then advance the index.
 extern "C" fn enumerate_next_entry(argv: *const i64) -> i64 {
     let this = unsafe { *argv };
-    let Some((source, index)) = enumerate_state(this) else {
+    let Some(state) = enumerate_state_list(this) else {
+        return crate::exc::raise_with_message(
+            crate::exc::TYPE_ERROR,
+            "'enumerate' object is not initialized",
+        );
+    };
+    let Some((source, index)) = enumerate_state_values(state) else {
         return crate::exc::raise_with_message(
             crate::exc::TYPE_ERROR,
             "'enumerate' object is not initialized",
@@ -22598,7 +22903,7 @@ extern "C" fn enumerate_next_entry(argv: *const i64) -> i64 {
         crate::heap::release_roots(roots);
         return NONE;
     }
-    set_enumerate_state(this, source, next);
+    set_enumerate_index(state, next);
     crate::heap::release_roots(roots);
     pair
 }
@@ -23593,6 +23898,9 @@ pub(crate) fn truthy(v: i64) -> bool {
 /// CPython's slot lookup: `type(obj).__bool__` decides when present, otherwise
 /// `type(obj).__len__ > 0`, otherwise the instance is truthy.
 fn instance_truthy(v: i64, class: i64) -> bool {
+    if let Some(truth) = crate::modules::collections::deque_exact_truthy(v) {
+        return truth;
+    }
     if let Some(payload) = scalar_payload(v) {
         return truthy(payload);
     }
@@ -23724,6 +24032,10 @@ pub(crate) fn truthy_value(v: i64) -> i64 {
         // SAFETY: heap tag checked; object rooted (collector frees only
         // unreachable objects).
         if let Some(ObjDataRef::Instance(state)) = unsafe { as_obj(v) }.map(|obj| obj.data_ref()) {
+            if let Some(truth) = crate::modules::collections::deque_exact_truthy_instance(v, state)
+            {
+                return bool_value(truth);
+            }
             return instance_truthy_value(v, state.class);
         }
     }
