@@ -3725,6 +3725,9 @@ pub(crate) fn slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
             Ok(bounds) => bounds,
             Err(err) => return slice_error(err),
         };
+        if step != 1 && step != 0 && data.is_ascii() {
+            return str_slice_ascii(data, start, stop, step);
+        }
         return value::str_alloc(str_slice_text(data, start, stop, step));
     }
     // Checked before `as_bytes`, which also accepts a `bytearray`.
@@ -3804,6 +3807,42 @@ pub(crate) fn slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
     ))
 }
 
+/// Strided slice of ASCII text allocated directly as an ASCII string object
+/// (no metadata rescan). Bounds are the already-clamped `slice_indices`
+/// output; `step` is nonzero.
+fn str_slice_ascii(data: &value::StrData, start: i64, stop: i64, step: i64) -> i64 {
+    let bytes = data.as_str().as_bytes();
+    let len = bytes.len() as i64;
+    let (first, last) = if step > 0 {
+        (start.max(0), stop.min(len))
+    } else {
+        (start.min(len - 1), stop.max(-1))
+    };
+    let count = if step > 0 {
+        if first >= last {
+            0
+        } else {
+            (last - first - 1) / step + 1
+        }
+    } else if first <= last {
+        0
+    } else {
+        (first - last - 1) / (-step) + 1
+    };
+    let mut out = Vec::with_capacity(count as usize);
+    let mut index = first;
+    for _ in 0..count {
+        out.push(bytes[index as usize]);
+        index += step;
+    }
+    if out.len() <= value::INLINE_STR_CAP {
+        return value::str_alloc_ascii_bytes(&out);
+    }
+    // SAFETY: every byte comes from ASCII text.
+    let text = unsafe { String::from_utf8_unchecked(out) };
+    value::str_alloc_known_ascii(text)
+}
+
 /// Copies the characters of `start..stop` (with the already-clamped bounds and
 /// step) out of a string payload.
 ///
@@ -3820,36 +3859,6 @@ fn str_slice_text(data: &value::StrData, start: i64, stop: i64, step: i64) -> St
         if let Some(range) = data.char_range(start as usize, stop as usize) {
             return data.as_str()[range].to_owned();
         }
-    }
-    if data.is_ascii() && step != 0 {
-        // ASCII text: every char is one byte, so a strided slice is a byte
-        // gather into an exactly sized buffer.
-        let bytes = data.as_str().as_bytes();
-        let len = bytes.len() as i64;
-        let (first, last) = if step > 0 {
-            (start.max(0), stop.min(len))
-        } else {
-            (start.min(len - 1), stop.max(-1))
-        };
-        let count = if step > 0 {
-            if first >= last {
-                0
-            } else {
-                (last - first - 1) / step + 1
-            }
-        } else if first <= last {
-            0
-        } else {
-            (first - last - 1) / (-step) + 1
-        };
-        let mut out = Vec::with_capacity(count as usize);
-        let mut index = first;
-        for _ in 0..count {
-            out.push(bytes[index as usize]);
-            index += step;
-        }
-        // SAFETY: every byte comes from ASCII text.
-        return unsafe { String::from_utf8_unchecked(out) };
     }
     let mut out = String::new();
     let mut index = start;

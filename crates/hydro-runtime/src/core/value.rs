@@ -14975,6 +14975,16 @@ pub(crate) fn str_alloc(s: String) -> i64 {
     }
 }
 
+/// Allocates an owned string already known to be ASCII (no rescan).
+pub(crate) fn str_alloc_known_ascii(text: String) -> i64 {
+    let len = text.len();
+    if len <= INLINE_STR_CAP {
+        crate::heap::allocate_str_inline(text.as_bytes(), true, len)
+    } else {
+        crate::heap::allocate_str_heap(text, true, len)
+    }
+}
+
 /// Allocates a string from bytes already known to be ASCII.
 ///
 /// The caller guarantees every byte is `< 0x80`; inline storage copies the
