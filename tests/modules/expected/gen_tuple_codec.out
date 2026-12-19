@@ -1,0 +1,224 @@
+== generators ==
+gen for ['one', 'two']
+gen next one two
+gen exhausted StopIteration None
+gen next default fallback
+lazy before []
+lazy first lazy-value ['body-start']
+lazy default fallback ['body-start']
+send early TypeError
+send none ready
+send alpha ('got', 'alpha')
+send finish StopIteration ('done', 'omega')
+throw start start
+throw class ('caught', 'ValueError', 'from-class')
+throw end end
+throw exhausted StopIteration None
+throw start2 start
+throw instance ('caught', 'ValueError', 'from-instance')
+throw start3 start
+throw class only ('caught', 'ValueError', '')
+throw pass start before
+throw pass error ValueError from-throw
+throw pass closed StopIteration None
+close first 1 ['body-start']
+close result None ['body-start', 'caught:GeneratorExit', 'finally']
+close again None ['body-start', 'caught:GeneratorExit', 'finally']
+close exhausted StopIteration None
+close before start None []
+close before next StopIteration None
+close before again None []
+finish item item
+finish gone StopIteration None
+finish close None ['finally']
+finish close again None ['finally']
+swallow start 1
+swallow close None ['caught:GeneratorExit']
+ignore close start 1
+ignore close error RuntimeError generator ignored GeneratorExit
+reentrant next ValueError generator already executing
+return yield value-1
+return stop StopIteration (7, 'seven')
+return stop again StopIteration None
+fail yield ok
+fail error ValueError propagated
+fail closed StopIteration None
+pep479 yield first
+pep479 error RuntimeError generator raised StopIteration
+delegate for ['inner-ready', ('inner-echo', None), ('outer-result', ('inner-return', 99))]
+delegate for events ['inner-received:None', 'inner-finally', 'outer-resumed']
+delegate send start inner-ready
+delegate send alpha ('inner-echo', 'alpha')
+delegate send beta ('outer-result', ('inner-return', 99))
+delegate send stop StopIteration None
+delegate send events ['inner-received:alpha', 'inner-finally', 'outer-resumed']
+delegate throw start inner-ready
+delegate throw value ('inner-recovered', 'delegated-error')
+delegate throw resume ('outer-result', ('inner-return', 99))
+delegate throw stop StopIteration None
+delegate throw events ['inner-caught:delegated-error', 'inner-finally', 'outer-resumed']
+delegate close start inner-ready
+delegate close result None ['inner-finally']
+delegate close stopped StopIteration None
+delegate list [10, 20, ('list-result', None)]
+pipeline [('v', 1), ('v', 3), ('v', 5), ('v', 7), ('v', 9), ('v', 11), ('v', 13), ('v', 15)]
+gen close loop 25
+== tuples ==
+pair unpack 0 1 2
+pair unpack 1 3 4
+pair unpack 2 left None
+shape unpack 1 2 3 4 5 6 True 0
+tuple swap [1, 2, 3, 5, 8, 13, 21, 34, 55, 89] 144 233
+unpack literals 10 20 30 40 50 60 70 80 90 100 110 120 130 140 150
+unpack short ValueError
+unpack long ValueError
+unpack list long ValueError
+unpack non-iterable TypeError
+tuple identity True True True True 1 2
+tuple equal True True
+tuple dict tuple-value True 1
+tuple set 1 True True
+pickle tuple True True tuple (1, 2) (3, (4, 5)) ('a', (6, 7))
+pickle unpack 1 2 3 4 5 a 6 7 tuple
+tuple repr () () False 0 (0,) True (1, 'a', (2, 3)) (1, 'a', (2, 3))
+== codecs ==
+utf8 ascii 48656c6c6f2c205554462d3821 True 13 13
+utf8 empty  True 0 0
+utf8 german 6772c3bcc39f65 True 7 5
+utf8 greek ceb1ceb2ceb3 True 6 3
+utf8 cjk e6bca2e5ad97 True 6 2
+utf8 emoji f09f9880f09f9a80 True 8 2
+ascii encode 4153434949207465787420313233 True
+latin1 roundtrip 636166e920fc626572 True
+latin1 decode byte True
+utf8-sig encode efbbbf73696720c3a9 True
+utf8-sig decode True True
+utf8-sig recode efbbbf74657374
+utf8 strict invalid byte UnicodeDecodeError utf-8 1 2 invalid start byte
+utf8 strict continuation UnicodeDecodeError utf-8 0 1 invalid continuation byte
+utf8 strict surrogate UnicodeDecodeError utf-8 0 1 invalid continuation byte
+decode ignore True
+decode replace True
+decode backslashreplace True
+decode surrogateescape True
+surrogateescape roundtrip True
+decode surrogatepass True
+decode surrogatepass invalid UnicodeDecodeError
+ascii strict encode UnicodeEncodeError ascii 3 4 ordinal not in range(128)
+ascii encode ignore 636166
+ascii encode replace 6361663f
+ascii encode backslashreplace 6361665c786539
+ascii surrogateescape non-ascii UnicodeEncodeError
+surrogatepass encode eda080
+surrogatepass decode True
+surrogateescape encode ff
+surrogateescape decode True
+lone ignore True
+lone replace True
+lone backslashreplace True
+lone strict encode UnicodeEncodeError utf-8 0 1 surrogates not allowed
+lone surrogateescape high UnicodeEncodeError
+custom decode True
+custom encode True
+custom calls ['UnicodeDecodeError', 'UnicodeEncodeError']
+codecs encode parity True
+codecs decode parity True
+codecs ascii parity True
+codecs decode errors parity True
+incremental decode True 3 5
+bytearray decode True
+bytearray ascii True
+lookup unknown encoding LookupError
+decode unknown encoding LookupError
+encode unknown encoding LookupError
+== hashlib ==
+hash empty sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+hash abc sha256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad 32 32 64
+hash name sha256 sha256 True
+hash empty sha1 da39a3ee5e6b4b0d3255bfef95601890afd80709
+hash abc sha1 a9993e364706816aba3e25717850c26c9cd0d89d a9993e364706816aba3e25717850c26c9cd0d89d 20 20 64
+hash name sha1 sha1 True
+hash empty md5 d41d8cd98f00b204e9800998ecf8427e
+hash abc md5 900150983cd24fb0d6963f7d28e17f72 900150983cd24fb0d6963f7d28e17f72 16 16 64
+hash name md5 md5 True
+hash buffer inputs True True 64
+hash incremental 1 True
+hash incremental 3 True
+hash incremental 7 True
+hash incremental 64 True
+hash incremental 1000 True
+hash copy True True True
+hash digest forms True 32 64
+hash update after digest True
+hash big length 131072
+hash big sha256 2b9d408dbada2d4c9a0fc05cd04535b54847f880516f8640e2b8db77c03bb805
+hash big sha1 734f36367da73a82651a4283361ab39a68e02044
+hash big md5 586c9364c1daf32dd2bf88db97aeb126
+hash big incremental True
+== lru_cache ==
+unbounded values 10 20 10
+unbounded calls [1, 2]
+unbounded info 1 2 None 2 4 1 2 (1, 2, None, 2)
+unbounded params None False True
+unbounded clear None
+unbounded cleared 0 0 None 0 4 0 0 (0, 0, None, 0)
+unbounded after clear 10 10
+unbounded calls after clear [1, 2, 1]
+unbounded after clear info 1 1 None 1 4 1 1 (1, 1, None, 1)
+cache values 6 6
+cache info 1 1 None 1 4 1 1 (1, 1, None, 1)
+cache params None False
+cache clear None
+cache cleared 0 0 None 0 4 0 0 (0, 0, None, 0)
+zero values 3 3 6
+zero calls [1, 1, 2]
+zero info 0 3 0 0 4 0 3 (0, 3, 0, 0)
+zero params 0
+negative values 1 1 2
+negative calls [1, 1, 2]
+negative info 0 3 0 0 4 0 3 (0, 3, 0, 0)
+negative params 0
+single values 1 1 2 1
+single calls [1, 2, 1]
+single info 1 3 1 1 4 1 3 (1, 3, 1, 1)
+bounded values 100 200 100 300 200 400 100
+bounded calls [1, 2, 3, 2, 4, 1]
+bounded info 1 6 2 2 4 1 6 (1, 6, 2, 2)
+bounded clear None
+bounded cleared 0 0 2 0 4 0 0 (0, 0, 2, 0)
+bounded after clear 100 [1, 2, 3, 2, 4, 1, 1]
+bounded after clear info 0 1 2 1 4 0 1 (0, 1, 2, 1)
+typed values 1 1.0 True 1 x x
+typed calls ['int', 'float', 'bool', 'str']
+typed info 2 4 None 4 4 2 4 (2, 4, None, 4)
+typed params None True
+multi values (1, 'a') (1, 'a') (2, 'b') (1, 'b') (1, 'a')
+multi calls [(1, 'a'), (2, 'b'), (1, 'b')]
+multi info 2 3 4 3 4 2 3 (2, 3, 4, 3)
+kw values 12 12 12 12 34
+kw calls [(1, 2), (1, 2), (1, 2), (3, 4)]
+kw info 1 4 None 4 4 1 4 (1, 4, None, 4)
+fib value 55 11
+fib info 8 11 None 11 4 8 11 (8, 11, None, 11)
+reentrant first 42
+reentrant hit 42
+reentrant calls [(1, 2), (1, 2)]
+reentrant info 1 2 2 1 4 1 2 (1, 2, 2, 1)
+lru unhashable list TypeError
+lru unhashable tuple TypeError
+lru unhashable calls 0
+lru unhashable valid 1 1
+lru unhashable info 0 1 None 1 4 0 1 (0, 1, None, 1)
+counted miss 10 1 0
+counted miss2 20 2 0
+counted info 0 2 2 2 4 0 2 (0, 2, 2, 2)
+counted hit 10 3 1
+counted hit info 1 2 2 2 4 1 2 (1, 2, 2, 2)
+counted evict 30 4 1
+counted calls [1, 2, 3]
+counted evict info 1 3 2 2 4 1 3 (1, 3, 2, 2)
+wrapped identity True True True True
+wrapped result 8 8
+wrapped info 1 1 None 1 4 1 1 (1, 1, None, 1)
+method values 15 15 25 17
+method info 1 3 None 3 4 1 3 (1, 3, None, 3)

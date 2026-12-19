@@ -92,29 +92,25 @@ const _: () = {
 // caller-saved registers are already spilled by the compiler around the
 // call, and `mxcsr`/the x87 control word are never modified.
 #[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    ".globl hydro_context_switch",
-    "hydro_context_switch:",
-    "mov [rdi + 0], rsp",
-    "mov [rdi + 8], rbx",
-    "mov [rdi + 16], rbp",
-    "mov [rdi + 24], r12",
-    "mov [rdi + 32], r13",
-    "mov [rdi + 40], r14",
-    "mov [rdi + 48], r15",
-    "mov rsp, [rsi + 0]",
-    "mov rbx, [rsi + 8]",
-    "mov rbp, [rsi + 16]",
-    "mov r12, [rsi + 24]",
-    "mov r13, [rsi + 32]",
-    "mov r14, [rsi + 40]",
-    "mov r15, [rsi + 48]",
-    "ret",
-);
-
-#[cfg(target_arch = "x86_64")]
-extern "C" {
-    fn hydro_context_switch(from: *mut Context, to: *const Context);
+#[unsafe(naked)]
+unsafe extern "C" fn hydro_context_switch(_from: *mut Context, _to: *const Context) {
+    core::arch::naked_asm!(
+        "mov [rdi + 0], rsp",
+        "mov [rdi + 8], rbx",
+        "mov [rdi + 16], rbp",
+        "mov [rdi + 24], r12",
+        "mov [rdi + 32], r13",
+        "mov [rdi + 40], r14",
+        "mov [rdi + 48], r15",
+        "mov rsp, [rsi + 0]",
+        "mov rbx, [rsi + 8]",
+        "mov rbp, [rsi + 16]",
+        "mov r12, [rsi + 24]",
+        "mov r13, [rsi + 32]",
+        "mov r14, [rsi + 40]",
+        "mov r15, [rsi + 48]",
+        "ret",
+    );
 }
 
 /// Per-fiber context storage. On x86_64 an inline register frame; elsewhere
@@ -182,6 +178,7 @@ fn make_arch_contexts(stack: &AlignedStack) -> Option<(ArchContext, ArchContext)
 /// Saves the caller's continuation into `fiber.caller_ctx` and enters
 /// `fiber.ctx`.
 #[cfg(target_arch = "x86_64")]
+#[inline(always)]
 unsafe fn switch_to_fiber(fiber: *mut FiberState) {
     // SAFETY: both contexts are live fields of `fiber`.
     unsafe {
@@ -206,6 +203,7 @@ unsafe fn switch_to_fiber(fiber: *mut FiberState) {
 /// Saves the fiber's continuation into `fiber.ctx` and resumes
 /// `fiber.caller_ctx`.
 #[cfg(target_arch = "x86_64")]
+#[inline(always)]
 unsafe fn switch_from_fiber(fiber: *mut FiberState) {
     // SAFETY: both contexts are live fields of `fiber`.
     unsafe {
@@ -554,15 +552,18 @@ impl AlignedStack {
         Some(AlignedStack { ptr, len: size })
     }
 
+    #[inline(always)]
     fn low(&self) -> usize {
         self.ptr as usize
     }
 
+    #[inline(always)]
     fn high(&self) -> usize {
         self.ptr as usize + self.len
     }
 
     /// Whether the stack storage has been released already.
+    #[inline(always)]
     fn is_released(&self) -> bool {
         self.ptr.is_null() || self.len == 0
     }
@@ -721,6 +722,16 @@ pub(crate) struct FiberState {
     /// `close()` is driving the fiber; a `yield` that resumes afterwards is
     /// an ignored `GeneratorExit`.
     pub(crate) closing: bool,
+    /// The current suspension is returning to a fast-path resume, which
+    /// guarantees no injected exception, pending cancellation or close
+    /// delivery was queued while the generator was suspended. The yield hot
+    /// path consumes this marker instead of re-checking those fields.
+    fast_resumed: bool,
+    /// Cached eligibility for the lean started-generator resume: plain
+    /// generator, started, idle, no pending delivery and an empty handler
+    /// stack. Refreshed whenever those fields change so the hot path checks
+    /// one byte instead of every field.
+    fast_plain_ready: bool,
     /// The current suspension is a `yield` propagated out of an `await`ed
     /// generator-based coroutine, not the async generator's own `yield`.
     ///
@@ -766,7 +777,8 @@ pub(crate) struct FiberState {
     /// `caller_roots_ptr`. The collector can always scan the inactive side
     /// through [`SavedRoots::frames`]/[`SavedRoots::ranges`].
     pub(crate) saved_roots: SavedRoots,
-    /// Root set of the resumer while this fiber runs (null while suspended).
+    /// Raw previous root-set pointer returned by `roots::switch_to` while
+    /// this fiber runs; null while suspended.
     caller_roots_ptr: *mut SavedRoots,
     /// Activation records of this fiber's own frames.
     ///
@@ -881,6 +893,8 @@ impl FiberState {
             cancelled: false,
             await_depth: 0,
             closing: false,
+            fast_resumed: false,
+            fast_plain_ready: false,
             await_yield: false,
             running_async: false,
             ag_closed: false,
@@ -949,10 +963,17 @@ impl FiberState {
         self.drive_token.load(Ordering::Relaxed)
     }
 
-    /// Records the calling thread as the fiber's driver.
-    pub(crate) fn note_drive_token(&self) {
-        self.drive_token
-            .store(crate::heap::current_gc_token(), Ordering::Relaxed);
+    /// Recomputes the cached lean-resume eligibility from the fiber state.
+    #[inline(always)]
+    fn refresh_fast_ready(&mut self) {
+        self.fast_plain_ready = self.kind == FiberKind::Generator
+            && self.started
+            && !self.running
+            && !self.closing
+            && self.injected.is_none()
+            && self.pending_raise.is_none()
+            && !self.stack.is_released()
+            && self.handled.is_empty();
     }
 
     /// GC token of the thread that last drove `fiber`.
@@ -1098,6 +1119,8 @@ impl FiberState {
         self.awaiting = NONE;
         self.injected = None;
         self.pending_raise = None;
+        self.fast_resumed = false;
+        self.fast_plain_ready = false;
         self.request = None;
         self.unstarted_frame = NONE;
         self.unstarted_file = None;
@@ -1188,15 +1211,11 @@ impl Drop for FiberState {
     }
 }
 
-/// The fiber that is currently running on this thread.
-#[derive(Clone, Copy)]
-struct CurrentFiber {
-    ptr: *mut FiberState,
-    value: i64,
-}
-
 thread_local! {
-    static CURRENT: Cell<Option<CurrentFiber>> = const { Cell::new(None) };
+    /// The fiber that is currently running on this thread, or null for the
+    /// native context. A plain pointer avoids carrying an unused resume value
+    /// through every context switch.
+    static CURRENT: Cell<*mut FiberState> = const { Cell::new(std::ptr::null_mut()) };
     /// Chain depth of active `await` frames on the running fiber. Saved into
     /// [`FiberState::await_depth`] across a context switch, so unrelated
     /// tasks never accumulate each other's depth.
@@ -1267,55 +1286,84 @@ struct CallDepthGuard;
 /// thread, kept beside the call-depth counter so the dynamic call fast path
 /// needs one TLS access instead of looking up both `CURRENT` and the native
 /// bounds separately.
+///
+/// Stored as a plain `(low, high)` pair so the hot checks avoid matching an
+/// enum tag: `(0, 0)` means unloaded, `usize::MAX` marks unavailable bounds,
+/// and any other `low` is a real stack range (native stack mappings never
+/// start at address zero).
 #[derive(Clone, Copy)]
-enum StackBoundsState {
-    /// The thread's native bounds have not been queried yet.
-    Unloaded,
-    /// The thread has no usable bounds (unsupported platform or query failed).
-    Unavailable,
-    /// Active bounds of the running context (a fiber stack while a fiber runs,
-    /// the native stack otherwise).
-    Bounds(usize, usize),
+struct StackBoundsState {
+    low: usize,
+    high: usize,
 }
 
-struct CallState {
-    depth: Cell<usize>,
-    stack: Cell<StackBoundsState>,
+impl StackBoundsState {
+    const UNLOADED: Self = Self { low: 0, high: 0 };
+    const UNAVAILABLE: Self = Self {
+        low: usize::MAX,
+        high: 0,
+    };
+
+    #[inline]
+    const fn bounds(low: usize, high: usize) -> Self {
+        Self { low, high }
+    }
+
+    #[inline]
+    fn loaded(self) -> Option<(usize, usize)> {
+        if self.low == 0 || self.low == usize::MAX {
+            None
+        } else {
+            Some((self.low, self.high))
+        }
+    }
 }
 
 thread_local! {
-    static CALL_STATE: CallState = const {
-        CallState {
-            depth: Cell::new(0),
-            stack: Cell::new(StackBoundsState::Unloaded),
-        }
-    };
+    /// Call-depth counter and cached bounds/token for this thread. Separate
+    /// plain `Cell`s keep every access a direct local-exec TLS offset (the
+    /// grouped `UnsafeCell` forced an initial-exec GOT lookup on each read).
+    static CALL_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static CALL_BOUNDS: Cell<StackBoundsState> =
+        const { Cell::new(StackBoundsState::UNLOADED) };
+    static CALL_GC_TOKEN: Cell<u64> = const { Cell::new(0) };
+}
+
+#[inline(always)]
+fn call_state_gc_token() -> u64 {
+    // Every thread that starts a fiber seeds this cache in the slow first
+    // resume, so a fast resume only reads it.
+    CALL_GC_TOKEN.with(Cell::get)
 }
 
 #[inline]
-fn cached_stack_bounds(state: &CallState) -> Option<(usize, usize)> {
-    match state.stack.get() {
-        StackBoundsState::Bounds(low, high) => Some((low, high)),
-        StackBoundsState::Unavailable => None,
-        StackBoundsState::Unloaded => {
-            let bounds = crate::heap::native_stack_bounds_cached();
-            match bounds {
-                Some((low, high)) => {
-                    state.stack.set(StackBoundsState::Bounds(low, high));
-                    Some((low, high))
-                }
-                None => {
-                    state.stack.set(StackBoundsState::Unavailable);
-                    None
-                }
-            }
+fn cached_stack_bounds() -> Option<(usize, usize)> {
+    // A running fiber's own stack range wins: the fast generator resume path
+    // no longer rewrites the call-state bounds on every resume, so derive
+    // them from CURRENT while a fiber is active and fall back to the cached
+    // native range on the main context.
+    if let Some(bounds) = current_stack_bounds() {
+        return Some(bounds);
+    }
+    let bounds = CALL_BOUNDS.with(Cell::get);
+    if bounds.low != 0 {
+        return bounds.loaded();
+    }
+    match crate::heap::native_stack_bounds_cached() {
+        Some((low, high)) => {
+            CALL_BOUNDS.with(|cell| cell.set(StackBoundsState::bounds(low, high)));
+            Some((low, high))
+        }
+        None => {
+            CALL_BOUNDS.with(|cell| cell.set(StackBoundsState::UNAVAILABLE));
+            None
         }
     }
 }
 
 #[inline]
-fn headroom_with(state: &CallState, sp: usize) -> Option<usize> {
-    let (low, high) = cached_stack_bounds(state)?;
+fn headroom_with(sp: usize) -> Option<usize> {
+    let (low, high) = cached_stack_bounds()?;
     // `sp` outside the range means the bounds describe another stack (or a
     // custom thread); nothing reliable can be concluded, so stay permissive.
     if sp <= low || sp > high {
@@ -1330,27 +1378,23 @@ impl CallDepthGuard {
     /// stays in control of the message and the frame).
     #[inline]
     fn enter() -> Option<CallDepthGuard> {
-        CALL_STATE.with(|state| {
-            let next = state.depth.get() + 1;
-            if next > crate::modules::recursion_limit() {
-                return None;
-            }
-            let sp = stack_pointer();
-            if headroom_with(state, sp).is_some_and(|left| left < STACK_RESERVE) {
-                return None;
-            }
-            state.depth.set(next);
-            Some(CallDepthGuard)
-        })
+        let next = CALL_DEPTH.with(Cell::get) + 1;
+        if next > crate::modules::recursion_limit() {
+            return None;
+        }
+        let sp = stack_pointer();
+        if headroom_with(sp).is_some_and(|left| left < STACK_RESERVE) {
+            return None;
+        }
+        CALL_DEPTH.with(|cell| cell.set(next));
+        Some(CallDepthGuard)
     }
 }
 
 impl Drop for CallDepthGuard {
     #[inline]
     fn drop(&mut self) {
-        CALL_STATE.with(|state| {
-            state.depth.set(state.depth.get().saturating_sub(1));
-        });
+        CALL_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
     }
 }
 
@@ -1365,7 +1409,7 @@ impl Drop for CallDepthGuard {
 /// `max` so a dynamic call observed without a matching frame (a native re-entry)
 /// is still accounted for.
 pub(crate) fn recursion_depth() -> usize {
-    let calls = CALL_STATE.with(|state| state.depth.get());
+    let calls = CALL_DEPTH.with(Cell::get);
     calls.max(exc::frame_depth())
 }
 
@@ -1414,7 +1458,7 @@ fn stack_pointer() -> usize {
 #[inline]
 pub(crate) fn stack_headroom() -> Option<usize> {
     let sp = stack_pointer();
-    CALL_STATE.with(|state| headroom_with(state, sp))
+    headroom_with(sp)
 }
 
 /// Whether at least `need` bytes of native stack remain in this context.
@@ -1435,12 +1479,12 @@ fn enter_fiber_bounds(ptr: *mut FiberState) -> StackBoundsState {
     // SAFETY: caller contract; the stack bounds are fixed for the fiber's
     // lifetime.
     let (low, high) = unsafe { ((*ptr).stack.low(), (*ptr).stack.high()) };
-    CALL_STATE.with(|state| state.stack.replace(StackBoundsState::Bounds(low, high)))
+    CALL_BOUNDS.with(|cell| cell.replace(StackBoundsState::bounds(low, high)))
 }
 
 #[inline]
 fn restore_stack_bounds(previous: StackBoundsState) {
-    CALL_STATE.with(|state| state.stack.set(previous));
+    CALL_BOUNDS.with(|cell| cell.set(previous));
 }
 
 /// The exception every call entry point raises when
@@ -1456,6 +1500,8 @@ pub(crate) fn recursion_error() -> i64 {
 /// # Safety
 ///
 /// `ptr` must point at a live fiber.
+#[cold]
+#[inline(never)]
 unsafe fn refuse_resume(ptr: *mut FiberState) -> bool {
     // SAFETY: caller contract.
     unsafe {
@@ -1502,11 +1548,11 @@ fn pep479_message(kind: FiberKind, tag: u32) -> Option<&'static str> {
 /// generated trampoline, records the result or pending exception, and swaps
 /// back for good.
 extern "C" fn fiber_trampoline() {
-    let Some(current) = CURRENT.with(Cell::get) else {
+    let ptr = CURRENT.with(Cell::get);
+    if ptr.is_null() {
         // Nothing to run: never return into uninitialised stack memory.
         std::process::abort();
-    };
-    let ptr = current.ptr;
+    }
     // SAFETY: `resume_raw` keeps this fiber alive and installed it here.
     let (entry, args) = unsafe { ((*ptr).entry, &(*ptr).args as *const Vec<i64>) };
     // SAFETY: the generated wrapper has exactly this signature. The argument
@@ -1629,6 +1675,24 @@ unsafe fn suspend_switch(ptr: *mut FiberState) {
     // Resumed: the switch restored the fiber's callee-saved registers.
 }
 
+/// Lean suspend for a plain generator (`yield_value_impl`'s hot path).
+///
+/// Identical to [`suspend_switch`] for `FiberKind::Generator`, which does not
+/// touch the await-chain depth.
+#[inline(always)]
+unsafe fn suspend_switch_generator(ptr: *mut FiberState) {
+    // SAFETY: caller contract; this fiber owns its stack and is running on it.
+    unsafe {
+        (*ptr).running = false;
+        (*ptr).live_sp = stack_pointer();
+        roots::switch_back_non_null((*ptr).caller_roots_ptr);
+        (*ptr).active.store(false, Ordering::Release);
+        (*ptr).caller_roots_ptr = std::ptr::null_mut();
+        (*ptr).frame_owner = std::ptr::null_mut();
+        switch_from_fiber(ptr);
+    }
+}
+
 /// Raises CPython's "already executing" error when `ptr` is currently on the
 /// native stack and returns whether it did.
 ///
@@ -1658,12 +1722,151 @@ fn reject_when_running(ptr: *mut FiberState) -> bool {
     true
 }
 
+/// Whether a trace/profile callback is active on this thread.
+///
+/// The exported global counter is the sum of installed hooks on every thread;
+/// when it is zero no hook can be installed here, so the per-thread state
+/// check is skipped on the common no-hook path.
+#[inline(always)]
+fn hooks_active_fast() -> bool {
+    crate::abi::trace_line_active() && crate::core::trace::hooks_active()
+}
+
+/// Whether `ptr` can take the lean plain-generator resume path.
+///
+/// The fast path keeps the generator's existing stack, has no exceptional
+/// control transfer pending, no trace/profile callback and no exception
+/// handler state to swap; every other fiber/state falls back to
+/// [`resume_raw_slow`], which owns first starts, coroutines, async generators,
+/// `throw()`/`close()` delivery and tracing.
+#[inline(always)]
+pub(crate) unsafe fn fast_generator_resume_eligible(ptr: *mut FiberState) -> bool {
+    // SAFETY: caller contract; `ptr` is a live fiber.
+    unsafe { (*ptr).fast_plain_ready && !hooks_active_fast() && exc::handlers_state_empty() }
+}
+
+/// Lean resume for a started, idle plain generator.
+///
+/// Semantically identical to the slow path's generator branch: charges the
+/// recursion depth and stack reserve, switches the precise root set, frame
+/// stack, current-fiber/stack bounds and auxiliary caller range, runs the
+/// switch, then restores them and parks any handler stack the body left
+/// active when it suspended.
+/// Try the lean plain-generator resume, returning the completion flag.
+///
+/// Checks eligibility once and loads the fiber stack bounds once for the
+/// resume body instead of repeating the field/stack probes in two helpers.
+#[inline(always)]
+pub(crate) unsafe fn try_resume_generator_fast(ptr: *mut FiberState, value: i64) -> Option<bool> {
+    // SAFETY: caller verified `ptr` is a live fiber payload.
+    unsafe {
+        if !fast_generator_resume_eligible(ptr) {
+            return None;
+        }
+        Some(resume_generator_fast_bounds(ptr, value))
+    }
+}
+
+#[inline(always)]
+unsafe fn resume_generator_fast_bounds(ptr: *mut FiberState, value: i64) -> bool {
+    // SAFETY: caller verified the fast-path preconditions.
+    unsafe {
+        // Started generators were entered through the slow first start, which
+        // loaded the resumer's native stack bounds; this state is never
+        // unloaded. Fast resumes keep that native cache untouched: while the
+        // fiber runs, stack-bound queries derive the private range from
+        // `CURRENT`, so no TLS bounds save/store/restore is needed per resume.
+        let previous_bounds = CALL_BOUNDS.with(Cell::get);
+        debug_assert!(previous_bounds.low != 0);
+        // Record this thread as the fiber's driver while the same TLS slot is
+        // already open; skip the atomic store when unchanged.
+        let token = call_state_gc_token();
+        (*ptr).drive_token.store(token, Ordering::Relaxed);
+        (*ptr).sent = value;
+        (*ptr).running = true;
+        (*ptr).fast_plain_ready = false;
+        (*ptr).fast_resumed = true;
+        // Park the resumer's precise roots in the fiber object and install
+        // this fiber's set; a started generator always has an initialized
+        // resumer root set, so the non-null swap skips the first-start branch.
+        let caller_roots = roots::switch_to_non_null(&mut (*ptr).saved_roots);
+        debug_assert!(!caller_roots.is_null());
+        (*ptr).caller_roots_ptr = caller_roots;
+        // Install this fiber as current and read the previous one in one TLS
+        // access; no allocation or safepoint runs before the switch below.
+        let outer = CURRENT.with(|cell| cell.replace(ptr));
+        // Fast eligibility cleared `fast_plain_ready` while the fiber runs,
+        // so a re-entrant resume cannot reach this path and CURRENT can never
+        // already name this suspended generator; the previous current fiber
+        // (if any) is the frame owner and nesting flag directly.
+        debug_assert!(outer != ptr);
+        let nested = !outer.is_null();
+        (*ptr).frame_owner = outer;
+        if !nested {
+            // Publish the live part of the resumer's native frames. On an
+            // outermost resume the previous call-state bounds are this
+            // thread's native stack range; `sp` is the start of the live
+            // resumer frames.
+            let sp = stack_pointer();
+            crate::heap::set_aux_main(sp, previous_bounds.high);
+        }
+        let previous_frames = exc::switch_frame_stack(&mut (*ptr).saved_frames);
+        // From here the body mutates `saved_roots`; the concurrent marker must
+        // use the owner thread's published snapshot instead of reading it.
+        (*ptr).active.store(true, Ordering::Release);
+        switch_to_fiber(ptr);
+        CURRENT.with(|cell| cell.set(outer));
+        exc::restore_frame_stack(previous_frames);
+        if !nested {
+            // Back on the resumer's stack: drop the auxiliary caller range
+            // after restoring the TLS state so the shared-mode branch has no
+            // live restore values to preserve.
+            crate::heap::clear_aux_main();
+        }
+        // A body that yielded inside an `except`/`finally` left its handler
+        // stack active; park it on the fiber so the caller's state is clean.
+        if !exc::handlers_state_empty() {
+            (*ptr).handled = exc::leave_fiber_handlers(true);
+        }
+        if (*ptr).done {
+            (*ptr).release_finished_storage();
+            true
+        } else {
+            // The fast resume preconditions guarantee Generator kind, started,
+            // idle, no pending delivery and a non-released stack. Only the
+            // handler stack and closing flag can differ after the body ran.
+            (*ptr).fast_plain_ready = !(*ptr).closing && (*ptr).handled.is_empty();
+            false
+        }
+    }
+}
+
 /// Resumes `ptr` and reports whether it finished.
 ///
 /// # Safety
 ///
 /// `ptr` must point at a live fiber object.
+#[inline]
 pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
+    // SAFETY: caller contract.
+    unsafe {
+        if (*ptr).done {
+            return true;
+        }
+        if let Some(done) = try_resume_generator_fast(ptr, value) {
+            return done;
+        }
+        resume_raw_slow(ptr, value)
+    }
+}
+
+/// Full resume path: first starts, coroutines/async generators, injected
+/// exceptions, active handler stacks and trace hooks.
+///
+/// # Safety
+///
+/// `ptr` must point at a live fiber object.
+pub(crate) unsafe fn resume_raw_slow(ptr: *mut FiberState, value: i64) -> bool {
     // SAFETY: caller contract.
     unsafe {
         if (*ptr).done {
@@ -1696,7 +1899,7 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
         // first is reported by the frame's own entry). The fiber's suspended
         // activations are its own records at this point; the resumer link is
         // installed below only afterwards.
-        if (*ptr).started && crate::core::trace::hooks_active() {
+        if (*ptr).started && hooks_active_fast() {
             let data = exc::top_frame_in(&mut (*ptr).saved_frames);
             crate::core::trace::call_event_for(data);
         }
@@ -1710,9 +1913,14 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
         (*ptr).sent = value;
         (*ptr).await_yield = false;
         (*ptr).running = true;
+        (*ptr).fast_plain_ready = false;
+        (*ptr).fast_resumed = false;
         // Generator finalization must resume the fiber on the thread that owns
-        // its saved context; record this thread as the driver.
-        (*ptr).note_drive_token();
+        // its saved context; record this thread as the driver and seed the
+        // fast-path TLS cache for subsequent started resumes.
+        let drive_token = crate::heap::current_gc_token();
+        CALL_GC_TOKEN.with(|cell| cell.set(drive_token));
+        (*ptr).drive_token.store(drive_token, Ordering::Relaxed);
         // Save the resumer's await-chain depth and install the callee's. A
         // fresh fiber starts at the resumer's depth (it is being awaited),
         // while a scheduler-resumed task uses its own saved depth. Plain
@@ -1737,9 +1945,10 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
         // `CURRENT` still names the resumer here; read it once for the owner
         // link, the nesting flag and the context restore below.
         let outer = CURRENT.with(Cell::get);
-        let owner = match outer {
-            Some(outer) if outer.ptr != ptr => outer.ptr,
-            _ => std::ptr::null_mut(),
+        let owner = if !outer.is_null() && outer != ptr {
+            outer
+        } else {
+            std::ptr::null_mut()
         };
         let nested = !owner.is_null();
         (*ptr).frame_owner = owner;
@@ -1762,7 +1971,7 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
             }
         }
         let previous_bounds = enter_fiber_bounds(ptr);
-        CURRENT.with(|cell| cell.set(Some(CurrentFiber { ptr, value })));
+        CURRENT.with(|cell| cell.set(ptr));
         // Select the fiber's activation stack for the duration of the resume
         // (one TLS write, restored below), matching `CURRENT`'s lifetime.
         let previous_frames = exc::switch_frame_stack(&mut (*ptr).saved_frames);
@@ -1827,6 +2036,8 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
             // The body is gone: release its parameters, frame and stack
             // bytes while the resumer's (safe) stack is current.
             (*ptr).release_finished_storage();
+        } else {
+            (*ptr).refresh_fast_ready();
         }
         done
     }
@@ -1835,6 +2046,43 @@ pub(crate) unsafe fn resume_raw(ptr: *mut FiberState, value: i64) -> bool {
 /// Whether a tagged value is a fiber object.
 pub(crate) fn is_fiber(value: i64) -> bool {
     value::as_fiber(value).is_some()
+}
+
+/// Raw fiber payload behind a tagged value with one header check.
+///
+/// Mirrors [`value::fiber_raw`] without its extra accessor layers; called by
+/// the iterator/`next`/delegation fast paths.
+#[inline(always)]
+pub(crate) fn fiber_ptr(value: i64) -> Option<*mut FiberState> {
+    if value & value::TAG_MASK != value::TAG_HEAP {
+        return None;
+    }
+    let addr = (value & !value::TAG_MASK) as usize;
+    if addr == 0 {
+        return None;
+    }
+    // SAFETY: tagged heap values produced by the runtime point at a live
+    // `HydroObj` header owned by the caller's rooted value.
+    let obj = unsafe { &mut *(addr as *mut value::HydroObj) };
+    if obj.kind != value::KIND_FIBER {
+        return None;
+    }
+    // SAFETY: `fast_ptr` caches the stable address of the boxed FiberState
+    // for KIND_FIBER objects (set by `refresh_fast_fields` on allocation).
+    Some(obj.fast_ptr as *mut FiberState)
+}
+
+/// Raw payload of a plain generator (`FiberKind::Generator`), or `None` for
+/// any other value. One header lookup covers the object kind and fiber kind.
+#[inline(always)]
+pub(crate) fn generator_ptr(value: i64) -> Option<*mut FiberState> {
+    let ptr = fiber_ptr(value)?;
+    // SAFETY: `fiber_ptr` returned a live fiber payload.
+    if unsafe { (*ptr).kind } == FiberKind::Generator {
+        Some(ptr)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn kind(value: i64) -> Option<FiberKind> {
@@ -1868,7 +2116,7 @@ pub(crate) fn is_running(value: i64) -> bool {
 /// fiber keeps no function value. [`await_value`] accepts only marked
 /// generators, exactly like CPython's `GET_AWAITABLE`.
 pub(crate) fn mark_iterable_coroutine(value: i64) {
-    if let Some(ptr) = value::fiber_raw(value) {
+    if let Some(ptr) = fiber_ptr(value) {
         // SAFETY: `fiber_raw` returned a live fiber payload owned by the
         // calling thread; this runs before the fiber is ever resumed.
         unsafe { (*ptr).iterable_coroutine = true };
@@ -1962,7 +2210,7 @@ pub(crate) fn has_protocol_attr(value: i64, attr: &str) -> bool {
 /// It is allocated on first access and cached so `g.gi_code` stays the same
 /// object.
 pub(crate) fn code_value(value: i64) -> i64 {
-    let Some(ptr) = value::fiber_raw(value) else {
+    let Some(ptr) = fiber_ptr(value) else {
         return NONE;
     };
     // SAFETY: `fiber_raw` returned a live fiber payload that stays reachable
@@ -2006,7 +2254,7 @@ pub(crate) fn code_value(value: i64) -> i64 {
 /// The tuple is allocated on first access and cached so repeated reads share
 /// identity; the cached value is a traced edge of the fiber.
 pub(crate) fn origin_value(value: i64) -> i64 {
-    let Some(ptr) = value::fiber_raw(value) else {
+    let Some(ptr) = fiber_ptr(value) else {
         return NONE;
     };
     // SAFETY: `fiber_raw` returned a live fiber payload that stays reachable
@@ -2032,7 +2280,7 @@ pub(crate) fn origin_value(value: i64) -> i64 {
 /// carried by the code object the creator attaches here. The edge becomes
 /// visible to the collector through [`FiberState::trace`].
 pub(crate) fn set_code(value: i64, code: i64) {
-    let Some(ptr) = value::fiber_raw(value) else {
+    let Some(ptr) = fiber_ptr(value) else {
         return;
     };
     // SAFETY: `fiber_raw` returned a live fiber payload reachable through
@@ -2044,7 +2292,7 @@ pub(crate) fn set_code(value: i64, code: i64) {
 /// a generator/coroutine, so its pre-start `gi_frame`/`cr_frame` reports the
 /// actual `f_code` metadata before the first resume.
 pub(crate) fn set_unstarted_location(value: i64, file: String, first_line: u32) {
-    let Some(ptr) = value::fiber_raw(value) else {
+    let Some(ptr) = fiber_ptr(value) else {
         return;
     };
     // SAFETY: `fiber_raw` returned a live fiber payload reachable through
@@ -2118,7 +2366,7 @@ unsafe fn suspended_frame(ptr: *mut FiberState) -> Option<std::sync::Arc<exc::Fr
     let previous = CURRENT.with(Cell::get);
     let previous_bounds = enter_fiber_bounds(ptr);
     let previous_frames = exc::switch_frame_stack(&mut (*ptr).saved_frames);
-    CURRENT.with(|cell| cell.set(Some(CurrentFiber { ptr, value: NONE })));
+    CURRENT.with(|cell| cell.set(ptr));
     let data = exc::frame_at(length - 1);
     CURRENT.with(|cell| cell.set(previous));
     exc::restore_frame_stack(previous_frames);
@@ -2138,7 +2386,7 @@ unsafe fn suspended_frame(ptr: *mut FiberState) -> Option<std::sync::Arc<exc::Fr
 /// materialised for it: CPython allocates the frame at creation time, and
 /// `gi_frame.f_back is None` / `gi_frame.clear()` must already work.
 pub(crate) fn frame_value(value: i64) -> i64 {
-    let Some(ptr) = value::fiber_raw(value) else {
+    let Some(ptr) = fiber_ptr(value) else {
         return NONE;
     };
     // SAFETY: `fiber_raw` returned a live fiber payload that stays reachable
@@ -2222,12 +2470,25 @@ unsafe fn raise_fiber_error(ptr: *mut FiberState) -> i64 {
 /// the generator body gave it. Propagating it to the resumer is CPython's
 /// `_PyErr_Restore`, which never chains to the resumer's handled exception.
 pub(crate) fn raise_error(value: i64) -> i64 {
-    let Some(ptr) = value::fiber_raw(value) else {
+    let Some(ptr) = fiber_ptr(value) else {
         return NONE;
     };
     // SAFETY: `fiber_raw` returned the address of a live fiber payload that
     // stays reachable through `value` for this call.
     unsafe { raise_fiber_error(ptr) }
+}
+
+/// Re-raises the captured exception of a known live fiber payload.
+///
+/// # Safety
+///
+/// `ptr` must point at a live fiber owned by the calling thread.
+#[inline]
+pub(crate) unsafe fn raise_error_raw(ptr: *mut FiberState) {
+    // SAFETY: caller contract.
+    unsafe {
+        let _ = raise_fiber_error(ptr);
+    }
 }
 
 /// Finishes an accomplished fiber: its result, or the captured exception
@@ -2248,7 +2509,11 @@ pub(crate) fn yielded_value(value: i64) -> i64 {
 
 /// Tagged value of the fiber running on this thread, if any.
 pub(crate) fn current_value() -> Option<i64> {
-    CURRENT.with(Cell::get).map(|current| current.value)
+    if CURRENT.with(Cell::get).is_null() {
+        None
+    } else {
+        Some(NONE)
+    }
 }
 
 /// Private stack bounds of the fiber running on this thread, if any.
@@ -2257,9 +2522,14 @@ pub(crate) fn current_stack_bounds() -> Option<(usize, usize)> {
     current_ptr().map(|ptr| unsafe { ((*ptr).stack.low(), (*ptr).stack.high()) })
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn current_ptr() -> Option<*mut FiberState> {
-    CURRENT.with(Cell::get).map(|current| current.ptr)
+    let ptr = CURRENT.with(Cell::get);
+    if ptr.is_null() {
+        None
+    } else {
+        Some(ptr)
+    }
 }
 
 /// Records the tagged handle of the fiber object `ptr` before it runs.
@@ -2296,9 +2566,11 @@ fn note_self_handle(ptr: *mut FiberState, tagged: i64) {
 pub(crate) fn running_fiber_roots() -> (Vec<*const SavedRoots>, Vec<i64>) {
     let mut sets: Vec<*const SavedRoots> = Vec::new();
     let mut handles: Vec<i64> = Vec::new();
-    let Some(mut current) = CURRENT.with(Cell::get) else {
+    let current = CURRENT.with(Cell::get);
+    if current.is_null() {
         return (sets, handles);
-    };
+    }
+    let mut current = current;
     // The chain of *running* fibers: the innermost first, then the resumer of
     // each nested resume. `frame_owner` is non-null exactly while another
     // fiber is blocked in `resume_raw` below this one; a fiber resumed from the
@@ -2309,27 +2581,24 @@ pub(crate) fn running_fiber_roots() -> (Vec<*const SavedRoots>, Vec<i64>) {
         // clears `frame_owner` before suspending, so a null terminates the
         // walk.
         unsafe {
-            if (*current.ptr).self_tag != NONE {
-                handles.push((*current.ptr).self_tag);
+            if (*current).self_tag != NONE {
+                handles.push((*current).self_tag);
             }
-            let caller = (*current.ptr).caller_roots_ptr;
+            let caller = (*current).caller_roots_ptr;
             if !caller.is_null() {
                 sets.push(caller);
             } else {
-                // Resumed from the thread's own stack: `switch_to` reports the
-                // main context as null, but its precise roots live in the
-                // thread-local `ROOTS`. Publish that set so the caller's frames
-                // stay scannable while the fiber runs.
+                // Defensive fallback: `switch_to` returns the main context's
+                // root-set pointer directly, so this is only reached if a
+                // caller installed a null selection; publish the thread's
+                // main root set explicitly.
                 sets.push(crate::gc::roots::thread_roots_ptr());
             }
-            let owner = (*current.ptr).frame_owner;
+            let owner = (*current).frame_owner;
             if owner.is_null() {
                 break;
             }
-            current = CurrentFiber {
-                ptr: owner,
-                value: NONE,
-            };
+            current = owner;
         }
     }
     (sets, handles)
@@ -2398,40 +2667,128 @@ fn take_eager_resume() -> bool {
 
 /// `hydro_yield`: stores `value` as the yielded value and suspends the running
 /// generator. Outside a running generator this raises `RuntimeError`.
+#[inline]
 pub(crate) fn yield_value(value: i64) -> i64 {
-    yield_value_impl(value).0
+    let Some(ptr) = current_ptr() else {
+        return yield_outside_runtime().0;
+    };
+    // SAFETY: `ptr` is the running fiber installed by `resume_raw`.
+    if unsafe { (*ptr).kind } == FiberKind::Generator {
+        let sent = unsafe { yield_generator_ptr(ptr, value) };
+        if sent == YIELD_ERROR {
+            NONE
+        } else {
+            sent
+        }
+    } else {
+        yield_value_slow(ptr, value).0
+    }
 }
 
 /// Variant for generated code: returns [`YIELD_ERROR`] on the exceptional
 /// path so the caller can branch without a second pending-state query.
+#[inline(always)]
 pub(crate) fn yield_value_checked(value: i64) -> i64 {
-    let (sent, failed) = yield_value_impl(value);
-    if failed {
-        YIELD_ERROR
+    let Some(ptr) = current_ptr() else {
+        yield_outside_runtime();
+        return YIELD_ERROR;
+    };
+    // SAFETY: `ptr` is the running fiber installed by `resume_raw`.
+    if unsafe { (*ptr).kind } == FiberKind::Generator {
+        unsafe { yield_generator_ptr(ptr, value) }
     } else {
-        sent
+        let (sent, failed) = yield_value_slow(ptr, value);
+        if failed {
+            YIELD_ERROR
+        } else {
+            sent
+        }
     }
 }
 
-fn yield_value_impl(value: i64) -> (i64, bool) {
-    let Some(ptr) = current_ptr() else {
-        return (
-            exc::raise_with_message(RUNTIME_ERROR, "'yield' outside of a generator"),
-            true,
-        );
-    };
+/// Suspends a known running plain generator with `value` and returns the next
+/// sent value plus whether the suspension point raised.
+///
+/// The caller already holds the running fiber pointer and knows its kind, so
+/// this skips the thread-local `CURRENT` lookup and kind dispatch; `yield from`
+/// uses it directly per delegated item.
+#[inline(always)]
+unsafe fn yield_generator_ptr(ptr: *mut FiberState, value: i64) -> i64 {
+    // SAFETY: `ptr` is the running generator installed by `resume_raw`.
+    unsafe {
+        // Suspending a generator is a Python `return` from the frame's point
+        // of view: profile/trace hooks see the yielded value. Skip the call
+        // entirely while no hook is installed on this thread.
+        if hooks_active_fast() {
+            crate::core::trace::suspend_event(value);
+        }
+        if (*ptr).fast_resumed {
+            // A fast resume guarantees no injected exception, pending
+            // cancellation, close delivery or pending exception when the body
+            // reaches a yield, so the hot suspension skips the probe.
+            debug_assert!(!exc::pending());
+            (*ptr).yielded = value;
+            debug_assert!((*ptr).request.is_none());
+            suspend_switch_generator(ptr);
+            (*ptr).fast_resumed = false;
+            return (*ptr).sent;
+        }
+        if exc::pending() {
+            // A pending exception (e.g. an ignored `GeneratorExit`) finishes
+            // this suspension as failed without clearing the pending slot.
+            return YIELD_ERROR;
+        }
+        (*ptr).yielded = value;
+        // A plain generator never carries a native wait request (those are
+        // installed only by the coroutine/task suspension paths), so the wait
+        // enum stays empty without a per-yield branch.
+        debug_assert!((*ptr).request.is_none());
+        suspend_switch_generator(ptr);
+        // An exception thrown, injected by `close()` or queued by task
+        // cancellation is raised at the suspension point, so codegen routes
+        // it through the generator's handlers and `finally` blocks.
+        if (*ptr).injected.is_some() || (*ptr).pending_raise.is_some() {
+            if let Some(injected) = take_suspension_raise(ptr) {
+                raise_detached(injected);
+                return YIELD_ERROR;
+            }
+        }
+        // `close()` resumed this generator after injecting `GeneratorExit`;
+        // a further yield means the body ignored it.
+        if (*ptr).closing {
+            exc::raise_with_message(RUNTIME_ERROR, "generator ignored GeneratorExit");
+            return YIELD_ERROR;
+        }
+        // The value passed to the resume that continued this generator.
+        (*ptr).sent
+    }
+}
+
+/// Cold path for `yield` in a coroutine/async generator or outside a running
+/// fiber: preserves the existing wording and await-chain suspension.
+#[cold]
+#[inline(never)]
+fn yield_outside_runtime() -> (i64, bool) {
+    (
+        exc::raise_with_message(RUNTIME_ERROR, "'yield' outside of a generator"),
+        true,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn yield_value_slow(ptr: *mut FiberState, value: i64) -> (i64, bool) {
     // SAFETY: `ptr` is the running fiber installed by `resume_raw`.
     let kind = unsafe { (*ptr).kind };
     if !matches!(kind, FiberKind::Generator | FiberKind::AsyncGenerator) {
-        return (
-            exc::raise_with_message(RUNTIME_ERROR, "'yield' outside of a generator"),
-            true,
-        );
+        return yield_outside_runtime();
     }
     unsafe {
         // Suspending a generator is a Python `return` from the frame's point
         // of view: profile/trace hooks see the yielded value.
-        crate::core::trace::suspend_event(value);
+        if hooks_active_fast() {
+            crate::core::trace::suspend_event(value);
+        }
         if exc::pending() {
             // `aclose()` injected GeneratorExit at the suspension point and
             // the body ignored it, reaching another `yield` instead of
@@ -2443,7 +2800,9 @@ fn yield_value_impl(value: i64) -> (i64, bool) {
             return (NONE, true);
         }
         (*ptr).yielded = value;
-        (*ptr).request = None;
+        if (*ptr).request.is_some() {
+            (*ptr).request = None;
+        }
         (*ptr).await_yield = false;
         suspend_switch(ptr);
         // An exception thrown, injected by `close()` or queued by task
@@ -2614,7 +2973,7 @@ unsafe fn send_ptr(ptr: *mut FiberState, value: i64) -> CoroutineStep {
 /// self-handle, rejects a re-entrant resume and steps with `value`.
 #[inline]
 fn resume_send_step(generator: i64, value: i64) -> CoroutineStep {
-    let Some(ptr) = value::fiber_raw(generator) else {
+    let Some(ptr) = fiber_ptr(generator) else {
         exc::raise_with_message(TYPE_ERROR, "send() requires a generator object");
         return CoroutineStep::Raised;
     };
@@ -2695,6 +3054,7 @@ unsafe fn throw_ptr(ptr: *mut FiberState, exception: i64) -> CoroutineStep {
             return CoroutineStep::Raised;
         }
         (*ptr).injected = Some(exception);
+        (*ptr).refresh_fast_ready();
         resume_raw(ptr, NONE);
         step_after_resume(ptr)
     }
@@ -2704,7 +3064,7 @@ unsafe fn throw_ptr(ptr: *mut FiberState, exception: i64) -> CoroutineStep {
 /// self-handle, rejects a re-entrant resume, normalises the exception argument
 /// and steps with it.
 fn resume_throw_step(generator: i64, exception: i64) -> CoroutineStep {
-    let Some(ptr) = value::fiber_raw(generator) else {
+    let Some(ptr) = fiber_ptr(generator) else {
         exc::raise_with_message(TYPE_ERROR, "throw() requires a generator object");
         return CoroutineStep::Raised;
     };
@@ -2770,7 +3130,7 @@ pub(crate) fn throw_value(generator: i64, exception: i64) -> i64 {
             // (`_PyGen_SetStopIterationValue`). The frame is cleared now, so a
             // later `next()`/`send()` reports a bare `StopIteration` instead
             // of repeating the value.
-            if let Some(ptr) = value::fiber_raw(generator) {
+            if let Some(ptr) = fiber_ptr(generator) {
                 // SAFETY: `fiber_raw` returned a live fiber payload.
                 let result = unsafe { std::mem::replace(&mut (*ptr).result, NONE) };
                 return exc::raise_stop_iteration(result);
@@ -2834,7 +3194,7 @@ pub(crate) fn close_value(generator: i64) -> i64 {
 /// outermost explicit close (never for a collector finalizer, which calls
 /// this through [`finalize_unreachable`] while a finalizer drain is running).
 fn close_value_inner(generator: i64, collect_dropped: bool) -> i64 {
-    let Some(ptr) = value::fiber_raw(generator) else {
+    let Some(ptr) = fiber_ptr(generator) else {
         return exc::raise_with_message(TYPE_ERROR, "close() requires a generator object");
     };
     note_self_handle(ptr, generator);
@@ -2863,6 +3223,7 @@ fn close_value_inner(generator: i64, collect_dropped: bool) -> i64 {
         let _ = exc::clear();
         (*ptr).injected = Some(exit);
         (*ptr).closing = true;
+        (*ptr).refresh_fast_ready();
         resume_raw(ptr, NONE);
         let error = std::mem::replace(&mut (*ptr).error, NONE);
         if error != NONE {
@@ -2996,7 +3357,7 @@ pub(crate) enum AsyncGenStep {
 /// [`AsyncGenStep::Failed`] has already been detached from the fiber, so the
 /// caller owns it and must root it while raising it.
 pub(crate) fn async_gen_step(agen: i64, sent: i64, inject: i64, closing: bool) -> AsyncGenStep {
-    let Some(ptr) = value::fiber_raw(agen) else {
+    let Some(ptr) = fiber_ptr(agen) else {
         return AsyncGenStep::Failed(detached_exception(TYPE_ERROR, "async generator expected"));
     };
     // SAFETY: `fiber_raw` returned a live fiber payload owned by this thread.
@@ -3085,7 +3446,7 @@ pub(crate) fn agen_running_async(agen: i64) -> bool {
 
 /// Sets [`agen_running_async`] for `agen`.
 pub(crate) fn set_agen_running_async(agen: i64, running: bool) {
-    if let Some(ptr) = value::fiber_raw(agen) {
+    if let Some(ptr) = fiber_ptr(agen) {
         // SAFETY: `fiber_raw` returned a live fiber payload.
         unsafe { (*ptr).running_async = running };
     }
@@ -3093,7 +3454,7 @@ pub(crate) fn set_agen_running_async(agen: i64, running: bool) {
 
 /// Marks `agen` as closed by `aclose()` (CPython's `ag_closed`).
 pub(crate) fn agen_mark_closed(agen: i64) {
-    if let Some(ptr) = value::fiber_raw(agen) {
+    if let Some(ptr) = fiber_ptr(agen) {
         // SAFETY: `fiber_raw` returned a live fiber payload.
         unsafe { (*ptr).ag_closed = true };
     }
@@ -3107,7 +3468,7 @@ pub(crate) fn agen_is_finished(agen: i64) -> bool {
 }
 
 fn require_async_generator(agen: i64, method: &str) -> Option<*mut FiberState> {
-    let Some(ptr) = value::fiber_raw(agen) else {
+    let Some(ptr) = fiber_ptr(agen) else {
         exc::raise_with_message(
             TYPE_ERROR,
             &format!("{method}() requires an async generator"),
@@ -3177,7 +3538,7 @@ pub(crate) fn aclose_value(agen: i64) -> i64 {
 /// Queues `CancelledError` for `task`. A task that has not started is
 /// finished immediately, mirroring CPython's "cancelled before first step".
 pub(crate) fn cancel_value(task: i64) -> i64 {
-    let Some(ptr) = value::fiber_raw(task) else {
+    let Some(ptr) = fiber_ptr(task) else {
         return exc::raise_with_message(TYPE_ERROR, "cancel() requires a task");
     };
     // SAFETY: `fiber_raw` returned a live fiber payload.
@@ -3214,7 +3575,7 @@ pub(crate) fn is_cancelled(value: i64) -> bool {
 
 /// Marks a task as queued on (or removed from) the scheduler.
 pub(crate) fn set_scheduled(value: i64, scheduled: bool) {
-    if let Some(ptr) = value::fiber_raw(value) {
+    if let Some(ptr) = fiber_ptr(value) {
         // SAFETY: `fiber_raw` returned a live fiber payload.
         unsafe { (*ptr).scheduled = scheduled };
     }
@@ -3229,7 +3590,7 @@ pub(crate) fn is_scheduled(value: i64) -> bool {
 
 /// Marks a coroutine as a task owned by the asyncio loop.
 pub(crate) fn mark_owned(value: i64) {
-    if let Some(ptr) = value::fiber_raw(value) {
+    if let Some(ptr) = fiber_ptr(value) {
         // SAFETY: `fiber_raw` returned a live fiber payload.
         unsafe { (*ptr).owned = true };
     }
@@ -3334,6 +3695,7 @@ fn call_delegate_no_args(method: i64) -> bool {
 ///
 /// `ptr` must point at a live generator fiber owned by the calling thread and
 /// `delegate` must be its tagged handle.
+#[inline]
 unsafe fn advance_generator_step(ptr: *mut FiberState, delegate: i64, sent: i64) -> DelegateStep {
     note_self_handle(ptr, delegate);
     // SAFETY: caller contract.
@@ -3385,11 +3747,11 @@ fn advance_delegate(delegate: i64, is_generator: bool, sent: i64) -> DelegateSte
         // in the pending slot and is classified by `finish_delegate`. This is
         // a plain `send`, so even an exception-looking `sent` value stays a
         // value (never a `throw`).
-        let Some(ptr) = value::fiber_raw(delegate) else {
+        let Some(ptr) = fiber_ptr(delegate) else {
             exc::raise_with_message(TYPE_ERROR, "send() requires a generator object");
             return DelegateStep::Failed;
         };
-        // SAFETY: `fiber_raw` returned a live generator payload.
+        // SAFETY: `fiber_ptr` returned a live generator payload.
         return unsafe { advance_generator_step(ptr, delegate, sent) };
     }
     if sent != NONE {
@@ -3446,7 +3808,7 @@ fn throw_delegate(delegate: i64, is_generator: bool, exception: i64) -> Delegate
                 // `throw_value` consumes a finishing delegate's result so a
                 // later resume reports the bare StopIteration; preserve that
                 // observable state on the internal checked path as well.
-                if let Some(ptr) = value::fiber_raw(delegate) {
+                if let Some(ptr) = fiber_ptr(delegate) {
                     // SAFETY: `fiber_raw` returned a live fiber payload.
                     let _ = unsafe { std::mem::replace(&mut (*ptr).result, NONE) };
                 }
@@ -3521,6 +3883,84 @@ pub(crate) fn yield_from_value(iterable: i64) -> i64 {
     delegate_iterator(outer, delegate, false)
 }
 
+/// Tight `yield from` loop for a plain generator delegating to a plain
+/// generator: the delegate payload is looked up once and each item steps it
+/// directly with [`advance_generator_step`] and suspends the outer generator
+/// with [`yield_generator_ptr`], without re-dispatching through the generic
+/// delegate helpers.
+///
+/// # Safety
+///
+/// `outer` must be the running generator fiber, and `delegate_ptr` must be
+/// the live plain-generator payload of `delegate`.
+#[inline]
+unsafe fn delegate_generator_loop(
+    outer: *mut FiberState,
+    delegate: i64,
+    delegate_ptr: *mut FiberState,
+) -> i64 {
+    // SAFETY: caller contract.
+    unsafe {
+        let mut to_send = NONE;
+        let mut pending_item: Option<i64> = None;
+        loop {
+            let item = match pending_item.take() {
+                Some(item) => item,
+                None => match advance_generator_step(delegate_ptr, delegate, to_send) {
+                    DelegateStep::Item(item) => item,
+                    DelegateStep::Done(value) => {
+                        // The frame has left the `SEND` opcode; CPython's
+                        // `gi_yieldfrom` returns to `None`.
+                        (*outer).yieldfrom = NONE;
+                        return value;
+                    }
+                    DelegateStep::Failed => {
+                        (*outer).yieldfrom = NONE;
+                        return NONE;
+                    }
+                },
+            };
+            let sent = yield_generator_ptr(outer, item);
+            if sent != YIELD_ERROR {
+                to_send = sent;
+                continue;
+            }
+            // Take the injected exception before `close_value`/`throw_value`
+            // can overwrite the pending slot; the native local keeps it
+            // rooted.
+            let exception = exc::pending_value();
+            let tag = exc::pending_tag();
+            let _ = exc::clear();
+            if tag == exc::GENERATOR_EXIT as i64 {
+                // `close()`: close the delegate first so its `finally` blocks
+                // run, then re-raise GeneratorExit through the outer
+                // generator.
+                close_value(delegate);
+                if exc::pending() {
+                    (*outer).yieldfrom = NONE;
+                    return NONE;
+                }
+                (*outer).yieldfrom = NONE;
+                exc::raise_value_unchained(exception);
+                return NONE;
+            }
+            // `throw()`: forward the exception; a value yielded by the
+            // delegate's handler is yielded again by the outer generator.
+            pending_item = match throw_delegate(delegate, true, exception) {
+                DelegateStep::Item(item) => Some(item),
+                DelegateStep::Done(value) => {
+                    (*outer).yieldfrom = NONE;
+                    return value;
+                }
+                DelegateStep::Failed => {
+                    (*outer).yieldfrom = NONE;
+                    return NONE;
+                }
+            };
+        }
+    }
+}
+
 /// Drives an iterator as a `yield from`/`await` delegate.
 ///
 /// The send/throw/close forwarding is PEP 380's. `allow_coroutine` is set by
@@ -3532,15 +3972,13 @@ fn delegate_iterator(outer: *mut FiberState, delegate: i64, allow_coroutine: boo
     // SAFETY: `outer` is the running fiber installed by `resume_raw`.
     let outer_is_generator = unsafe { (*outer).kind } == FiberKind::Generator;
     debug_assert!(outer_is_generator || allow_coroutine);
-    let delegate_is_generator = value::as_fiber(delegate)
-        .map(|fiber| fiber.kind == FiberKind::Generator)
+    let delegate_ptr = fiber_ptr(delegate);
+    let delegate_is_generator = delegate_ptr
+        .map(|ptr| unsafe { (*ptr).kind == FiberKind::Generator })
         .unwrap_or(false);
     // Delegating to a generator that is still on a stack (the outer one or an
     // ancestor in a cycle) would resume a running fiber.
-    if value::as_fiber(delegate)
-        .map(|fiber| fiber.running)
-        .unwrap_or(false)
-    {
+    if delegate_ptr.is_some_and(|ptr| unsafe { (*ptr).running }) {
         return exc::raise_with_message(VALUE_ERROR, "generator already executing");
     }
     // `gi_yieldfrom` names the active delegate while the outer generator is
@@ -3551,37 +3989,62 @@ fn delegate_iterator(outer: *mut FiberState, delegate: i64, allow_coroutine: boo
     if outer_is_generator {
         unsafe { (*outer).yieldfrom = delegate };
     }
+    let generator_delegate = if outer_is_generator && delegate_is_generator {
+        delegate_ptr
+    } else {
+        None
+    };
+    if let Some(delegate_ptr) = generator_delegate {
+        return unsafe { delegate_generator_loop(outer, delegate, delegate_ptr) };
+    }
 
     let mut to_send = NONE;
     let mut pending_item: Option<i64> = None;
     loop {
         let item = match pending_item.take() {
             Some(item) => item,
-            None => match advance_delegate(delegate, delegate_is_generator, to_send) {
-                DelegateStep::Item(item) => item,
-                DelegateStep::Done(value) => {
-                    // The frame has left the `SEND` opcode; CPython's
-                    // `gi_yieldfrom` returns to `None`.
-                    unsafe { (*outer).yieldfrom = NONE };
-                    return value;
+            None => {
+                let step = if delegate_is_generator {
+                    if let Some(delegate_ptr) = delegate_ptr {
+                        unsafe { advance_generator_step(delegate_ptr, delegate, to_send) }
+                    } else {
+                        advance_delegate(delegate, true, to_send)
+                    }
+                } else {
+                    advance_delegate(delegate, false, to_send)
+                };
+                match step {
+                    DelegateStep::Item(item) => item,
+                    DelegateStep::Done(value) => {
+                        // The frame has left the `SEND` opcode; CPython's
+                        // `gi_yieldfrom` returns to `None`.
+                        unsafe { (*outer).yieldfrom = NONE };
+                        return value;
+                    }
+                    DelegateStep::Failed => {
+                        unsafe { (*outer).yieldfrom = NONE };
+                        return NONE;
+                    }
                 }
-                DelegateStep::Failed => {
-                    unsafe { (*outer).yieldfrom = NONE };
-                    return NONE;
-                }
-            },
+            }
         };
         // Suspend the outer generator with the delegate's item. The result is
         // the next `send` value; a pending exception means `throw`/`close`
         // interrupted the delegation. A coroutine's suspension is an `await`
         // yield, which `await_yield` records for the async-generator
         // awaitables and for `throw()`/`close()` injection.
-        let sent = if !outer_is_generator {
-            await_yield(item).unwrap_or(NONE)
+        let (sent, failed) = if !outer_is_generator {
+            let sent = await_yield(item).unwrap_or(NONE);
+            (sent, exc::pending())
         } else {
-            yield_value(item)
+            let sent = unsafe { yield_generator_ptr(outer, item) };
+            if sent == YIELD_ERROR {
+                (NONE, true)
+            } else {
+                (sent, false)
+            }
         };
-        if !exc::pending() {
+        if !failed {
             to_send = sent;
             continue;
         }
@@ -3641,7 +4104,7 @@ fn delegate_iterator(outer: *mut FiberState, delegate: i64, allow_coroutine: boo
 
 /// Resume a fiber by tagged value; `None` if `value` is not a fiber.
 pub(crate) fn resume_value(value: i64) -> Option<bool> {
-    let ptr = value::fiber_raw(value)?;
+    let ptr = fiber_ptr(value)?;
     note_self_handle(ptr, value);
     // Iteration and `await` deliver `None`; only `send()` passes a value.
     // SAFETY: `fiber_raw` returned the address of a live fiber payload.
@@ -3650,7 +4113,7 @@ pub(crate) fn resume_value(value: i64) -> Option<bool> {
 
 /// Takes the outstanding suspension request (if any).
 pub(crate) fn take_request(value: i64) -> Option<WaitRequest> {
-    let ptr = value::fiber_raw(value)?;
+    let ptr = fiber_ptr(value)?;
     // SAFETY: `fiber_raw` returned the address of a live fiber payload.
     unsafe { (*ptr).request.take() }
 }
@@ -3908,15 +4371,12 @@ fn await_exact_future_inner(value: i64) -> i64 {
 /// (nested `await`) or is serviced synchronously at the top level.
 pub(crate) fn await_value(value: i64) -> i64 {
     let eager_resume = take_eager_resume();
-    let Some(ptr) = value::fiber_raw(value) else {
+    let Some(ptr) = fiber_ptr(value) else {
         // Exact asyncio futures/tasks are awaited directly. Subclasses keep
         // the generic `__await__` path (they may override the protocol), and
         // the top-level eager model has no enclosing suspension point to yield
         // the future to, so it uses the generic delegate walk unchanged.
-        if value::as_instance(value).is_some()
-            && current_ptr().is_some()
-            && !crate::core::trace::hooks_active()
-        {
+        if value::as_instance(value).is_some() && current_ptr().is_some() && !hooks_active_fast() {
             let is_exact = crate::modules::asyncio::future::is_exact_future(value)
                 || crate::modules::asyncio::task::is_exact_task(value);
             if is_exact {
@@ -4244,7 +4704,7 @@ mod tests {
             vec![argument],
         )
         .expect("generator stack");
-        let raw = value::fiber_raw(generator).expect("fiber");
+        let raw = fiber_ptr(generator).expect("fiber");
         // The buffer must stay alive until the body has copied the values.
         assert_eq!(unsafe { (*raw).args.len() }, 1);
 
@@ -4427,7 +4887,7 @@ mod tests {
         // current stack and `ctx` is stale.
         assert_eq!(send_value(generator, NONE), int(1));
         assert!(!exc::pending());
-        let raw = value::fiber_raw(generator).expect("fiber");
+        let raw = fiber_ptr(generator).expect("fiber");
         // SAFETY: `raw` is a live, suspended fiber of this thread.
         unsafe {
             assert!(range_is_live(raw, FiberRootKind::Stack));
@@ -4456,7 +4916,7 @@ mod tests {
     fn closing_a_generator_releases_its_stack() {
         let generator = generator(yields_once);
         assert_eq!(send_value(generator, NONE), int(1));
-        let raw = value::fiber_raw(generator).expect("fiber");
+        let raw = fiber_ptr(generator).expect("fiber");
         // SAFETY: the fiber is live and suspended.
         assert!(!unsafe { (*raw).stack.is_released() });
         assert_eq!(close_value(generator), NONE);
@@ -4625,11 +5085,7 @@ mod tests {
         let generator = generator(reports_running);
         // The body needs a handle to itself to call `is_running`/`send`.
         // SAFETY: the fiber is live and `args` is read only when it resumes.
-        unsafe {
-            (*value::fiber_raw(generator).expect("fiber"))
-                .args
-                .push(generator)
-        };
+        unsafe { (*fiber_ptr(generator).expect("fiber")).args.push(generator) };
 
         assert!(!is_running(generator));
         let observed = send_value(generator, NONE);
@@ -4738,11 +5194,7 @@ mod tests {
     fn gi_frame_reports_the_live_activation() {
         let generator = generator(reports_frame);
         // SAFETY: the fiber is live and `args` is read only when it resumes.
-        unsafe {
-            (*value::fiber_raw(generator).expect("fiber"))
-                .args
-                .push(generator)
-        };
+        unsafe { (*fiber_ptr(generator).expect("fiber")).args.push(generator) };
 
         assert_eq!(send_value(generator, NONE), value::TRUE);
         // While suspended the frame is still observable; its caller link is
@@ -5060,7 +5512,7 @@ mod tests {
         mark_iterable_coroutine(generator);
         // SAFETY: `generator` is a live fiber value.
         unsafe {
-            assert!((*value::fiber_raw(generator).expect("live fiber")).iterable_coroutine);
+            assert!((*fiber_ptr(generator).expect("live fiber")).iterable_coroutine);
         }
         assert_eq!(close_value(generator), NONE);
         assert!(!exc::pending());
@@ -5086,9 +5538,7 @@ mod tests {
         // SAFETY: `generator` is a live fiber value.
         unsafe {
             assert!(
-                (*value::fiber_raw(generator).expect("live fiber"))
-                    .args
-                    .is_empty(),
+                (*fiber_ptr(generator).expect("live fiber")).args.is_empty(),
                 "close releases the parameter values"
             );
         }

@@ -2581,11 +2581,35 @@ pub(crate) struct LruNode {
     pub(crate) live: bool,
 }
 
+/// Fixed-capacity private side index over the LRU nodes for the exact
+/// fast-type argument shapes (`int`/`str`, no kwargs, untyped). Slots store
+/// only the private key hash and a node id; nodes remain the authoritative
+/// key/value store (and are the only GC-traced key edges).
+const LRU_INDEX_CAP: usize = 64;
+const LRU_INDEX_MASK: usize = LRU_INDEX_CAP - 1;
+const LRU_INDEX_LIMIT: usize = LRU_INDEX_CAP * 3 / 4;
+const LRU_FAST_MAX_ARGS: usize = 4;
+const LRU_INDEX_EMPTY: u32 = u32::MAX;
+const LRU_INDEX_TOMBSTONE: u32 = u32::MAX - 1;
+
+#[derive(Clone, Copy)]
+pub(crate) struct LruIndexSlot {
+    hash: u64,
+    node: u32,
+}
+
+const LRU_INDEX_EMPTY_SLOT: LruIndexSlot = LruIndexSlot {
+    hash: 0,
+    node: LRU_INDEX_EMPTY,
+};
+
 /// Native payload of a `_lru_cache_wrapper`. The Hydro dict maps each cache
 /// key to a 1-based node id (a tagged integer); nodes hold the cached value
 /// and the O(1) doubly linked LRU order. Keeping the hash lookup in a Hydro
 /// dict preserves Python `__hash__`/`__eq__` semantics while the linked list
-/// removes the old O(n) touch-order scan.
+/// removes the old O(n) touch-order scan. The side index is a bounded private
+/// cache over the fast-type key shapes: every hit is validated against the
+/// live node's key before returning its value.
 pub(crate) struct LruCacheState {
     pub(crate) cache: i64,
     pub(crate) wrapped: i64,
@@ -2601,11 +2625,293 @@ pub(crate) struct LruCacheState {
     /// Bumped by `cache_clear`; packed node ids carry it so stale entries in
     /// a dict being replaced cannot hit nodes of the new generation.
     pub(crate) generation: u32,
+    /// Untagged heap address of the owning wrapper instance, used to validate
+    /// thread-local wrapper -> state handle caches across reuse.
+    pub(crate) owner: usize,
+    pub(crate) index: [LruIndexSlot; LRU_INDEX_CAP],
+    pub(crate) index_live: usize,
 }
 
 pub(crate) fn clear_lru_cache() {
     LRU_CLASS_PTR.store(0, AtomicOrdering::Relaxed);
     LRU_CLASS_GEN.store(u64::MAX, AtomicOrdering::Release);
+}
+
+/// Thread-local direct-mapped cache from wrapper instance handle to its
+/// hidden state handle. Only consulted in local (single-threaded) heap mode;
+/// shared mode keeps the attribute lookup so no unrooted raw handle crosses
+/// threads. Each validation call still checks the state object and its
+/// owner identity, so a freed or reused entry can never be trusted.
+const LRU_TLS_WAYS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct LruTlsEntry {
+    generation: u64,
+    instance: i64,
+    state: i64,
+}
+
+struct LruTlsCache {
+    entries: [LruTlsEntry; LRU_TLS_WAYS],
+}
+
+thread_local! {
+    static LRU_TLS_CACHE: std::cell::RefCell<LruTlsCache> = const {
+        std::cell::RefCell::new(LruTlsCache {
+            entries: [LruTlsEntry {
+                generation: u64::MAX,
+                instance: 0,
+                state: 0,
+            }; LRU_TLS_WAYS],
+        })
+    };
+}
+
+#[inline]
+fn lru_tls_slot(instance: i64) -> usize {
+    let raw = (instance & !value::TAG_MASK) as u64;
+    let mixed = raw.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((mixed >> 32) as usize) & (LRU_TLS_WAYS - 1)
+}
+
+#[inline]
+fn lru_tls_get(instance: i64) -> Option<i64> {
+    let generation = heap::generation();
+    let slot = lru_tls_slot(instance);
+    LRU_TLS_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let entry = cache.entries[slot];
+        (entry.state != 0 && entry.generation == generation && entry.instance == instance)
+            .then_some(entry.state)
+    })
+}
+
+#[inline]
+fn lru_tls_put(instance: i64, state: i64) {
+    let generation = heap::generation();
+    let slot = lru_tls_slot(instance);
+    LRU_TLS_CACHE.with(|cache| {
+        cache.borrow_mut().entries[slot] = LruTlsEntry {
+            generation,
+            instance,
+            state,
+        };
+    });
+}
+
+/// Resolves and validates a wrapper's state handle. Local mode tries the
+/// thread-local handle cache first and validates the state object and its
+/// owner identity under the state guard; a stale or foreign entry falls back
+/// to the hidden attribute and refreshes the cache.
+#[inline]
+fn lru_state_guard(instance: i64) -> Option<(i64, value::ContainerGuard<LruCacheState>)> {
+    let local = !crate::heap::shared_mode();
+    let owner = (instance & !value::TAG_MASK) as usize;
+    if local {
+        if let Some(handle) = lru_tls_get(instance) {
+            if let Some(state) = value::lru_cache_state_mut(handle) {
+                if state.owner == owner {
+                    return Some((handle, state));
+                }
+            }
+        }
+    }
+    let handle = value::instance_attr(instance, LRU_STATE_ATTR)?;
+    let state = value::lru_cache_state_mut(handle)?;
+    if state.owner != owner {
+        return None;
+    }
+    if local {
+        lru_tls_put(instance, handle);
+    }
+    Some((handle, state))
+}
+
+/// Private hash for the side index. It need not match Python's hash: every
+/// side-index candidate is re-validated against the live node's key, and
+/// misses still use the authoritative cache dict.
+#[inline]
+fn lru_fast_int_hash(value: i64) -> u64 {
+    ((value as u64) ^ 0x51ed_270b_9e37_79b9).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+#[inline]
+fn lru_fast_mix(mut h: u64) -> u64 {
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^ (h >> 33)
+}
+
+fn lru_fast_str_hash(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        h ^= u64::from_le_bytes(*chunk);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    for &byte in remainder {
+        h ^= byte as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    lru_fast_mix(h)
+}
+
+#[inline]
+fn lru_fast_arg_hash(arg: i64) -> Option<u64> {
+    if value::is_int(arg) {
+        return Some(lru_fast_int_hash(arg));
+    }
+    value::plain_str_data(arg).map(|text| lru_fast_str_hash(text.as_str()))
+}
+
+#[inline]
+fn lru_fast_args_hash(args: &[i64]) -> Option<u64> {
+    if args.is_empty() || args.len() > LRU_FAST_MAX_ARGS {
+        return None;
+    }
+    let mut h: u64 = 0x243f_6a88_85a3_08d3 ^ (args.len() as u64);
+    for &arg in args {
+        let item = lru_fast_arg_hash(arg)?;
+        h ^= item;
+        h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    Some(lru_fast_mix(h))
+}
+
+#[inline]
+fn lru_fast_arg_eq(node_arg: i64, arg: i64) -> bool {
+    if node_arg == arg {
+        return true;
+    }
+    if value::is_int(arg) {
+        return value::is_int(node_arg);
+    }
+    if let Some(arg_text) = value::plain_str_data(arg) {
+        return value::plain_str_data(node_arg)
+            .is_some_and(|node_text| arg_text.as_str() == node_text.as_str());
+    }
+    false
+}
+
+/// Whether `key` has exactly the untyped, keyword-free argument layout for
+/// all-fast-type `args`: a direct key for one argument, or a tuple of the
+/// arguments for several. Elements must be exact `int`/`str` values, so the
+/// comparison equals Python tuple equality without user `__eq__`.
+#[inline]
+fn lru_fast_node_matches(key: i64, args: &[i64]) -> bool {
+    if args.len() == 1 {
+        return lru_fast_arg_eq(key, args[0]);
+    }
+    value::as_tuple(key).is_some_and(|items| {
+        items.len() == args.len()
+            && items
+                .iter()
+                .zip(args.iter())
+                .all(|(&node_arg, &arg)| lru_fast_arg_eq(node_arg, arg))
+    })
+}
+
+#[inline]
+fn lru_index_slot(hash: u64) -> usize {
+    (hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & LRU_INDEX_MASK
+}
+
+#[inline]
+fn lru_index_lookup(state: &LruCacheState, hash: u64, args: &[i64]) -> Option<usize> {
+    let mut slot = lru_index_slot(hash);
+    for _ in 0..LRU_INDEX_CAP {
+        let entry = state.index[slot];
+        if entry.node == LRU_INDEX_EMPTY {
+            return None;
+        }
+        if entry.node != LRU_INDEX_TOMBSTONE && entry.hash == hash {
+            let index = entry.node as usize;
+            if let Some(node) = state.nodes.get(index) {
+                if node.live && lru_fast_node_matches(node.key, args) {
+                    return Some(index);
+                }
+            }
+        }
+        slot = (slot + 1) & LRU_INDEX_MASK;
+    }
+    None
+}
+
+fn lru_index_insert(state: &mut LruCacheState, hash: u64, node_index: usize, args: &[i64]) {
+    if node_index >= LRU_INDEX_EMPTY as usize {
+        return;
+    }
+    if !state
+        .nodes
+        .get(node_index)
+        .is_some_and(|node| node.live && lru_fast_node_matches(node.key, args))
+    {
+        return;
+    }
+    let mut slot = lru_index_slot(hash);
+    let mut first_tombstone: Option<usize> = None;
+    for _ in 0..LRU_INDEX_CAP {
+        let entry = state.index[slot];
+        if entry.node == LRU_INDEX_EMPTY {
+            if let Some(target) = first_tombstone {
+                state.index[target] = LruIndexSlot {
+                    hash,
+                    node: node_index as u32,
+                };
+            } else {
+                if state.index_live >= LRU_INDEX_LIMIT {
+                    return;
+                }
+                state.index_live += 1;
+                state.index[slot] = LruIndexSlot {
+                    hash,
+                    node: node_index as u32,
+                };
+            }
+            return;
+        }
+        if entry.node == LRU_INDEX_TOMBSTONE {
+            if first_tombstone.is_none() {
+                first_tombstone = Some(slot);
+            }
+        } else if entry.node as usize == node_index {
+            state.index[slot].hash = hash;
+            return;
+        }
+        slot = (slot + 1) & LRU_INDEX_MASK;
+    }
+    if let Some(target) = first_tombstone {
+        state.index[target] = LruIndexSlot {
+            hash,
+            node: node_index as u32,
+        };
+    }
+}
+
+fn lru_index_remove(state: &mut LruCacheState, node_index: usize) {
+    if node_index >= LRU_INDEX_EMPTY as usize {
+        return;
+    }
+    let target = node_index as u32;
+    for slot in 0..LRU_INDEX_CAP {
+        let entry = &mut state.index[slot];
+        if entry.node == target {
+            *entry = LruIndexSlot {
+                hash: 0,
+                node: LRU_INDEX_TOMBSTONE,
+            };
+            state.index_live = state.index_live.saturating_sub(1);
+            break;
+        }
+    }
+}
+
+fn lru_index_clear(state: &mut LruCacheState) {
+    state.index = [LRU_INDEX_EMPTY_SLOT; LRU_INDEX_CAP];
+    state.index_live = 0;
 }
 
 fn lru_cached_class() -> Option<i64> {
@@ -2821,6 +3127,7 @@ fn lru_rollback_node(handle: i64, index: usize, generation: u32) {
     node.live = false;
     state.free.push(index);
     state.live_len = state.live_len.saturating_sub(1);
+    lru_index_remove(&mut state, index);
 }
 
 fn call_wrapped_lru(wrapped: i64, args: &[i64], keywords: &[LruKeyword]) -> i64 {
@@ -2842,21 +3149,60 @@ fn call_wrapped_lru(wrapped: i64, args: &[i64], keywords: &[LruKeyword]) -> i64 
 }
 
 fn lru_call_impl(instance: i64, args: &[i64], keywords: &[LruKeyword]) -> i64 {
-    let Some(handle) = value::instance_attr(instance, LRU_STATE_ATTR) else {
+    let Some((handle, mut state_guard)) = lru_state_guard(instance) else {
         return exc::raise_with_message(RUNTIME_ERROR, "lru_cache wrapper has no wrapped function");
     };
-    let (wrapped, cache, typed, maxsize) = match value::lru_cache_state_mut(handle) {
-        Some(state) => (state.wrapped, state.cache, state.typed, state.maxsize),
-        None => {
-            return exc::raise_with_message(
-                RUNTIME_ERROR,
-                "lru_cache wrapper has no wrapped function",
-            )
-        }
+    let (wrapped, cache, typed, maxsize) = {
+        let state = &*state_guard;
+        (state.wrapped, state.cache, state.typed, state.maxsize)
     };
     if wrapped == NONE {
+        drop(state_guard);
         return exc::raise_with_message(RUNTIME_ERROR, "lru_cache wrapper has no wrapped function");
     }
+    // `maxsize=0` never builds a key, hashes, or touches the cache: it is
+    // CPython's pure pass-through wrapper plus a miss counter. Unhashable
+    // arguments are accepted and user `__hash__` is never called. Count the
+    // miss under the guard we already hold, then root everything before the
+    // wrapped call can allocate or run user code.
+    if maxsize == Some(0) {
+        state_guard.misses = state_guard.misses.wrapping_add(1);
+        drop(state_guard);
+        let root_mark = heap::root_values(&[instance, wrapped, cache]);
+        for &argument in args {
+            heap::push_scoped_root(argument);
+        }
+        for keyword in keywords {
+            heap::push_scoped_root(keyword.name_value);
+            heap::push_scoped_root(keyword.value);
+        }
+        let result = call_wrapped_lru(wrapped, args, keywords);
+        heap::release_roots(root_mark);
+        return if exc::pending() { NONE } else { result };
+    }
+    // Fast path: exact `int`/`str` argument layouts without kwargs or typed
+    // markers. A side hit performs no allocation, no root push, no Python
+    // hash/eq and no dict probe; every candidate is validated against the
+    // live node's key under the state guard.
+    let fast_hash = if !typed && keywords.is_empty() {
+        lru_fast_args_hash(args)
+    } else {
+        None
+    };
+    if let Some(hash) = fast_hash {
+        if let Some(index) = lru_index_lookup(&state_guard, hash, args) {
+            let value = state_guard.nodes[index].value;
+            state_guard.hits = state_guard.hits.wrapping_add(1);
+            if maxsize.is_some() {
+                lru_touch(&mut state_guard, index);
+            }
+            drop(state_guard);
+            return value;
+        }
+    }
+    // Slow path: release the guard before any allocation/user code, then root
+    // every temporary that outlives a Python call.
+    drop(state_guard);
     let root_mark = heap::root_values(&[instance, wrapped, cache]);
     for &argument in args {
         heap::push_scoped_root(argument);
@@ -2864,24 +3210,6 @@ fn lru_call_impl(instance: i64, args: &[i64], keywords: &[LruKeyword]) -> i64 {
     for keyword in keywords {
         heap::push_scoped_root(keyword.name_value);
         heap::push_scoped_root(keyword.value);
-    }
-    // `maxsize=0` never builds a key, hashes, or touches the cache: it is
-    // CPython's pure pass-through wrapper plus a miss counter. Unhashable
-    // arguments are accepted and user `__hash__` is never called.
-    if maxsize == Some(0) {
-        {
-            let Some(mut state) = value::lru_cache_state_mut(handle) else {
-                heap::release_roots(root_mark);
-                return exc::raise_with_message(
-                    RUNTIME_ERROR,
-                    "lru_cache wrapper has no wrapped function",
-                );
-            };
-            state.misses = state.misses.wrapping_add(1);
-        }
-        let result = call_wrapped_lru(wrapped, args, keywords);
-        heap::release_roots(root_mark);
-        return if exc::pending() { NONE } else { result };
     }
     let direct_key = !typed && keywords.is_empty() && args.len() == 1 && lru_direct_key(args[0]);
     let key = if direct_key {
@@ -2988,6 +3316,9 @@ fn lru_call_impl(instance: i64, args: &[i64], keywords: &[LruKeyword]) -> i64 {
             if maxsize.is_some() {
                 lru_touch(&mut state, index);
             }
+            if let Some(hash) = fast_hash {
+                lru_index_insert(&mut state, hash, index, args);
+            }
             true
         });
         if updated {
@@ -3093,8 +3424,12 @@ fn lru_call_impl(instance: i64, args: &[i64], keywords: &[LruKeyword]) -> i64 {
                 node.live = false;
                 state.free.push(tail);
                 state.live_len -= 1;
+                lru_index_remove(&mut state, tail);
                 evicted.push((old_key, old_hash));
             }
+        }
+        if let Some(hash) = fast_hash {
+            lru_index_insert(&mut state, hash, node_index, args);
         }
     }
     // Nodes are unlinked and marked dead before their dict keys are removed,
@@ -3295,6 +3630,7 @@ extern "C" fn lru_cache_clear_entry(argv: *const i64) -> i64 {
             state.live_len = 0;
             state.hits = 0;
             state.misses = 0;
+            lru_index_clear(&mut state);
             state.generation = state.generation.wrapping_add(1) & (LRU_GEN_MASK as u32);
             true
         }
@@ -3444,6 +3780,7 @@ pub(crate) fn new_lru_cache(user_function: i64, maxsize: Option<i64>, typed: boo
     heap::push_scoped_root(maxsize_value);
     let cache = value::dict_new(Vec::new());
     let fields = heap::root_values(&[cache]);
+    let owner = (instance & !value::TAG_MASK) as usize;
     let state = value::lru_cache_state_new(LruCacheState {
         cache,
         wrapped: user_function,
@@ -3457,6 +3794,9 @@ pub(crate) fn new_lru_cache(user_function: i64, maxsize: Option<i64>, typed: boo
         free: Vec::new(),
         live_len: 0,
         generation: 0,
+        owner,
+        index: [LRU_INDEX_EMPTY_SLOT; LRU_INDEX_CAP],
+        index_live: 0,
     });
     heap::push_scoped_root(state);
     value::instance_setattr(instance, "maxsize".to_string(), maxsize_value);

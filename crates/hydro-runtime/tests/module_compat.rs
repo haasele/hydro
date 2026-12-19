@@ -315,6 +315,9 @@ fn run_module_variants(
         .arg("--runtime-lib")
         .arg(runtime);
     module_env(root, &tmp, &mut build);
+    for &(key, value) in extra_env {
+        build.env(key, value);
+    }
     let build_result = match run_with_timeout(build, module, &workdir, "build", TIMEOUT) {
         Ok(result) => result,
         Err(error) => {
@@ -461,4 +464,11 @@ fn net_latency_gc_modes_matches_cpython() {
     // (about 70 s); linked against the debug runtime library the gate uses it
     // takes more than five minutes, so the gate keeps the low-threshold mode.
     gate_case_envs("net_latency", &[&[("HYDRO_GC_THRESHOLD", "50")]]);
+}
+
+module_test!(gen_tuple_codec_matches_cpython, "gen_tuple_codec");
+
+#[test]
+fn gen_tuple_codec_gc_threshold_matches_cpython() {
+    gate_case_envs("gen_tuple_codec", &[&[("HYDRO_GC_THRESHOLD", "50")]]);
 }

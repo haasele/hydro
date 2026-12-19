@@ -29,7 +29,13 @@ pub(crate) fn list_new(argc: usize, argv: *const i64) -> i64 {
 /// Copies `argc` tagged values from `argv` into a fresh tuple. A `NULL`
 /// buffer yields the empty tuple defensively.
 pub(crate) fn tuple_new(argc: usize, argv: *const i64) -> i64 {
-    value::tuple_new(copy_values(argc, argv))
+    if argc == 0 || argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>() {
+        return value::tuple_new_from_slice(&[]);
+    }
+    // SAFETY: ABI contract: `argv` points at `argc` readable values; length
+    // checked above.
+    let items = unsafe { std::slice::from_raw_parts(argv, argc) };
+    value::tuple_new_from_slice(items)
 }
 
 fn copy_values(argc: usize, argv: *const i64) -> Vec<i64> {

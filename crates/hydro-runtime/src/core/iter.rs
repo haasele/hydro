@@ -90,6 +90,11 @@ pub(crate) fn is_iterable(obj: i64) -> bool {
 /// `hydro_iter_new`: creates an iterator for a list, string, dict, tuple, set,
 /// range, text file, CSV reader or a generator object.
 pub(crate) fn iter_new(obj: i64) -> i64 {
+    // A plain generator is its own iterator (`iter(gen) is gen`); returning it
+    // directly also keeps `for x in gen` loops from allocating a wrapper.
+    if crate::fiber::generator_ptr(obj).is_some() {
+        return obj;
+    }
     // Iterating an iterator returns it unchanged (`for` uses `iter(obj)`).
     if value::as_iter(obj).is_some() {
         return obj;
@@ -242,9 +247,6 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
             return value::iter_new(obj);
         }
     }
-    let generator = value::as_fiber(obj)
-        .map(|fiber| fiber.kind == crate::fiber::FiberKind::Generator)
-        .unwrap_or(false);
     if value::as_list(obj).is_some()
         || value::as_str(obj).is_some()
         || value::as_bytes(obj).is_some()
@@ -260,7 +262,6 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
         || value::as_std_stream(obj).is_some()
         || value::as_csv_reader(obj).is_some()
         || value::as_template(obj).is_some()
-        || generator
     {
         // Dicts, sets and dict views are temporarily immutable during
         // iteration: a size change raises instead of yielding shifted data.
@@ -285,10 +286,7 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
 /// `iter(obj)`: returns an existing iterator or generator unchanged (CPython
 /// semantics), otherwise creates an iterator like [`iter_new`].
 pub(crate) fn iter_of(obj: i64) -> i64 {
-    let generator = value::as_fiber(obj)
-        .map(|fiber| fiber.kind == crate::fiber::FiberKind::Generator)
-        .unwrap_or(false);
-    if generator || value::as_iter(obj).is_some() {
+    if crate::fiber::generator_ptr(obj).is_some() || value::as_iter(obj).is_some() {
         obj
     } else {
         iter_new(obj)
@@ -1121,11 +1119,72 @@ fn instance_getitem(obj: i64, index: usize) -> Option<InstanceStep> {
 /// A non-native instance is accepted when its class provides `__next__`
 /// (CPython reads the type's iterator-next slot, so `next()` does not require
 /// one of Hydro's native iterator wrappers).
+#[inline(always)]
 pub(crate) fn next_value(obj: i64, default: i64, has_default: bool) -> i64 {
-    let generator = value::as_fiber(obj)
-        .map(|fiber| fiber.kind == crate::fiber::FiberKind::Generator)
-        .unwrap_or(false);
-    if !generator && value::as_iter(obj).is_none() {
+    let Some(ptr) = crate::fiber::generator_ptr(obj) else {
+        return next_value_non_generator(obj, default, has_default);
+    };
+    let mut out: i64 = value::NONE;
+    // SAFETY: `generator_ptr` returned a live fiber payload.
+    let produced = unsafe { generator_step_raw(ptr, &mut out) } == 1;
+    if produced {
+        return out;
+    }
+    // A pending exception (from the generator body) is the result; it must
+    // not be swallowed by a default.
+    if exc::pending() {
+        return value::NONE;
+    }
+    // Exhaustion consumes the generator's return value: CPython raises
+    // `StopIteration(value)` only on the call that observes completion, and
+    // later calls on the now-cleared frame report a bare `StopIteration`.
+    // SAFETY: the fiber payload is still live for this call.
+    let result = unsafe { std::mem::replace(&mut (*ptr).result, value::NONE) };
+    if has_default {
+        return default;
+    }
+    exc::raise_stop_iteration(result)
+}
+
+/// `hydro_next_checked`: like [`next_value`], but returns the in-band
+/// [`crate::fiber::YIELD_ERROR`] sentinel whenever a pending exception was
+/// raised or preserved, so generated callers do not need a separate
+/// `hydro_exc_pending` call on success.
+#[inline(always)]
+pub(crate) fn next_checked(obj: i64, default: i64, has_default: bool) -> i64 {
+    let Some(ptr) = crate::fiber::generator_ptr(obj) else {
+        let result = next_value_non_generator(obj, default, has_default);
+        if exc::pending() {
+            return crate::fiber::YIELD_ERROR;
+        }
+        return result;
+    };
+    let mut out: i64 = value::NONE;
+    // SAFETY: `generator_ptr` returned a live fiber payload.
+    let produced = unsafe { generator_step_raw(ptr, &mut out) } == 1;
+    if produced {
+        // The generator fast path leaves no pending exception on success;
+        // avoid the thread-local pending read that generated code used to do.
+        return out;
+    }
+    // A pending exception (from the generator body or a refused resume) is
+    // the result; it must not be swallowed by a default.
+    if exc::pending() {
+        return crate::fiber::YIELD_ERROR;
+    }
+    // Consume the return value after delivering it once, matching `next()`.
+    // SAFETY: the fiber payload is still live for this call.
+    let result = unsafe { std::mem::replace(&mut (*ptr).result, value::NONE) };
+    if has_default {
+        return default;
+    }
+    exc::raise_stop_iteration(result);
+    crate::fiber::YIELD_ERROR
+}
+
+#[inline(never)]
+fn next_value_non_generator(obj: i64, default: i64, has_default: bool) -> i64 {
+    if value::as_iter(obj).is_none() {
         if let Some(step) = instance_next(obj) {
             return match step {
                 InstanceStep::Item(item) => item,
@@ -1144,29 +1203,19 @@ pub(crate) fn next_value(obj: i64, default: i64, has_default: bool) -> i64 {
         );
     }
     let mut out: i64 = value::NONE;
-    let produced = if generator {
-        generator_next(obj, &mut out) == 1
-    } else {
-        iter_next(obj, &mut out) == 1
-    };
+    // `generator_ptr` already rejected generators, so the private
+    // non-generator step avoids a duplicate header lookup.
+    let produced = iter_next_non_generator(obj, &mut out) == 1;
     if produced {
         return out;
     }
-    // A pending exception (from the iterator itself or a generator body) is
-    // the result; it must not be swallowed by a default.
+    // A pending exception (from the iterator itself) is the result; it must
+    // not be swallowed by a default.
     if exc::pending() {
         return value::NONE;
     }
     if has_default {
         default
-    } else if generator {
-        // CPython's `gen_iternext` raises `StopIteration` carrying the
-        // generator's return value (`_PyGen_SetStopIterationValue`), so
-        // `next(g)` exposes it as `StopIteration.value`.
-        let result = value::as_fiber(obj)
-            .map(|fiber| fiber.result)
-            .unwrap_or(value::NONE);
-        exc::raise_stop_iteration(result)
     } else {
         exc::raise_with_message(exc::STOP_ITERATION, "")
     }
@@ -1211,20 +1260,35 @@ pub(crate) fn iter_source_owns_items(source: i64) -> bool {
 /// class defines `__next__` is stepped through that method, like `next()`.
 /// An invalid iterator or a `NULL` out-pointer raises `TypeError` and
 /// returns `0`.
-pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
+#[inline(always)]
+pub(crate) fn iter_next_fast(iter: i64, out: *mut i64) -> i64 {
     if out.is_null() {
         exc::raise_with_message(TYPE_ERROR, "iteration output pointer is NULL");
         return 0;
     }
+    // Plain generators drive directly from their payload; one header check
+    // avoids the generic iterator/instance lookup chain on `for x in gen`.
+    if let Some(ptr) = crate::fiber::generator_ptr(iter) {
+        // SAFETY: `generator_ptr` returned a live fiber and `out` is non-null.
+        return unsafe { generator_next_consumed(ptr, out) };
+    }
+    iter_next_non_generator(iter, out)
+}
+
+#[inline]
+pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
+    iter_next_fast(iter, out)
+}
+
+#[inline(never)]
+pub(crate) fn iter_next_non_generator(iter: i64, out: *mut i64) -> i64 {
     // One object-header lookup covers both the fast field reads and the
     // hot-path updates below. The slow branches copy what they need before
     // calling user code and return immediately, so no borrow spans a switch.
     let Some(state) = native_iter_state_mut(iter) else {
-        if value::as_fiber(iter)
-            .map(|fiber| fiber.kind == crate::fiber::FiberKind::Generator)
-            .unwrap_or(false)
-        {
-            return generator_next(iter, out);
+        if let Some(ptr) = crate::fiber::generator_ptr(iter) {
+            // SAFETY: `generator_ptr` returned a live fiber.
+            return unsafe { generator_next_consumed(ptr, out) };
         }
         // Exact native `enumerate` instances are stepped here without the
         // generic `__next__` method lookup and binder; user subclasses and
@@ -1357,8 +1421,10 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     }
     // A generator target runs user code on resume, so no iterator borrow is
     // held across the switch.
-    if value::as_fiber(target).is_some() {
-        return generator_next(target, out);
+    if let Some(ptr) = crate::fiber::fiber_ptr(target) {
+        // SAFETY: `fiber_ptr` returned a live fiber payload; `state` is no
+        // longer borrowed after this point.
+        return unsafe { generator_next_consumed(ptr, out) };
     }
     if state.exhausted {
         return 0;
@@ -2137,45 +2203,73 @@ fn filter_next(iter: i64, pair: i64, out: *mut i64) -> i64 {
     }
 }
 
-/// Resumes a generator object for `for` loops. The yielded value becomes the
-/// next element; a finished generator ends iteration; a pending exception
-/// inside the body is re-raised to the caller.
-fn generator_next(generator: i64, out: *mut i64) -> i64 {
-    // One payload lookup for the whole step. The previous shape checked
-    // `done`, resumed (another lookup), then checked error and fetched the
-    // yielded value through the tagged object again: four kind checks per
-    // yielded item.
-    let Some(ptr) = value::fiber_raw(generator) else {
-        exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "'{}' object is not an iterator",
-                value::type_name(generator)
-            ),
-        );
-        return 0;
-    };
-    // SAFETY: the caller holds a reference to `generator` for this call, so
-    // the fiber payload is live.
+/// Resumes a known generator payload for `for` loops, `next()` and
+/// `hydro_next_checked`.
+///
+/// The yielded value becomes the next element (`1`); exhaustion or a pending
+/// exception (`0`, distinguished by the pending slot and the captured error)
+/// ends iteration. The done/error/eligibility checks happen once, here, and
+/// the lean generator stepper is called directly.
+///
+/// # Safety
+///
+/// `ptr` must point at a live fiber payload and `out` must be non-null.
+#[inline(always)]
+unsafe fn generator_step_raw(ptr: *mut crate::fiber::FiberState, out: *mut i64) -> i64 {
+    // SAFETY: caller contract; the fiber payload is live for this call.
     unsafe {
         if (*ptr).done {
             if (*ptr).error != value::NONE {
-                crate::fiber::raise_error(generator);
+                crate::fiber::raise_error_raw(ptr);
             }
             return 0;
         }
-        crate::fiber::resume_raw(ptr, value::NONE);
-        if (*ptr).error != value::NONE {
-            crate::fiber::raise_error(generator);
+        let done = if let Some(done) = crate::fiber::try_resume_generator_fast(ptr, value::NONE) {
+            done
+        } else {
+            let done = crate::fiber::resume_raw_slow(ptr, value::NONE);
+            // A refused slow resume (re-entrant next, stack failure, ...)
+            // leaves the exception pending without setting `error`/`done`;
+            // report failure now instead of handing back a stale yielded value.
+            if exc::pending() {
+                return 0;
+            }
+            done
+        };
+        // The fast resume path only leaves `done == false` when the body
+        // yielded normally, so a completed fiber is the only place `error`
+        // can be populated; checking `done` first skips that field load on
+        // every successful yield.
+        if done {
+            if (*ptr).error != value::NONE {
+                crate::fiber::raise_error_raw(ptr);
+            }
             return 0;
         }
-        if (*ptr).done {
-            return 0;
-        }
-        // SAFETY: `out` is checked by the public entry points.
         *out = (*ptr).yielded;
     }
     1
+}
+
+/// `iter_next` wrapper that consumes a plain generator's return value when
+/// iteration observes its completion, so a later `next()` reports a bare
+/// `StopIteration` (CPython clears the frame when the body returns).
+///
+/// # Safety
+///
+/// `ptr` must point at a live fiber payload and `out` must be non-null.
+#[inline(always)]
+unsafe fn generator_next_consumed(ptr: *mut crate::fiber::FiberState, out: *mut i64) -> i64 {
+    // SAFETY: caller contract.
+    let status = unsafe { generator_step_raw(ptr, out) };
+    if status == 0
+        && !exc::pending()
+        && unsafe { (*ptr).kind == crate::fiber::FiberKind::Generator }
+    {
+        // SAFETY: the fiber is live for this call.
+        unsafe { (*ptr).result = value::NONE };
+    }
+    status
 }
 
 // Lazy combinators

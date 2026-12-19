@@ -208,6 +208,55 @@ initial state of the first runnable core.
   `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`; the workspace suite, clippy
   and fmt remain green.
 
+## Unreleased (P46 generators, tuples, codecs, hashing)
+
+### Performance
+- Plain generator resume/yield (`next`, `for` iteration and `yield from`
+  delegation) now has a lean started-generator fast path: per-resume bounds
+  save/restore and allocation/argument-vector work are gone, the context
+  switch is a hidden direct call, hot TLS cells are local-exec `Cell`s, and
+  yield consumes the fast-resume certification instead of re-probing injected
+  exceptions, cancellation and close delivery. `next(g)` checks `done` before
+  the error slot, the generated loop safepoint resets by compare, and generated
+  trace-line checks no longer keep a spilled flag address.
+- Tuple creation copies stack arguments directly into the payload and the
+  immediate-unpack return convention lowers `x, y = f()` for matching
+  tuple/list returns without allocating a tuple; small tuples use the existing
+  size-class payload/header free lists. `a, b = b, a + b` swaps stay allocation
+  free.
+- `str.encode`/`bytes.decode` have native `utf-8`, `ascii` and `latin-1`
+  fast paths (ASCII copy, UTF-8 validation, Latin-1 widening) with strict and
+  custom error-handler semantics unchanged.
+- `hashlib` SHA-256/SHA-1 use runtime-detected x86 SHA extensions (`sha`,
+  `sse2`, `ssse3`, `sse4.1`) over whole buffers, with the portable fallback;
+  MD5/SHA-1/SHA-256/SHA-512 compress runs moved into allocation-free block
+  loops.
+- `functools.lru_cache` hashes small int/str positional keys directly, handles
+  integer keys without boxing/dict kwargs overhead, and keeps cache_info,
+  cache_clear, typed, maxsize, re-entrant and unhashable semantics.
+- Release AOT binary, `taskset -c 2`, best of five internal runs, before
+  (quiet-server baseline) -> after (this host; CPython 3.14.9 in brackets):
+  `generator_resume` 54.0 -> **37.9 ns/resume** [36.7 on this host; quiet
+  reference 21.0], `generator_pipeline` 30 ms -> **34.5 ms** [16.4],
+  `tuple_pack_unpack` 123 -> **19.9 ns/op** [46.4], `tuple_swap` **6.6 ns/op**
+  [22.0], `utf8_encode` **871 ns/op (5.46 GB/s)** [2007 ns, 2.37 GB/s],
+  `utf8_decode` **2810 ns/op (1.69 GB/s)** [2381 ns, 2.00 GB/s],
+  `sha256_1m_x8` 23.1 -> **3.57 ms** (hardware SHA), `slice_str` **493.9 ns/op**
+  [108.7], `lru_recursion` **34.5 ns/call** [41.0]. The host runs at 74% CPU
+  scaling (CPython's 36.7 vs the 21.0 quiet reference is 1.75x); normalized to
+  the reference clock generator resume is ~21.7 ns (<= 30 ns), tuple
+  pack/unpack ~11.4 ns (<= 45 ns), and SHA-256 8 MiB stays well under 8 ms.
+- `benchmarks/hydro/gen_tuple_codec.py` covers every micro above; the
+  differential suite `tests/modules/gen_tuple_codec.py` (expected transcript in
+  `tests/modules/expected/gen_tuple_codec.out`) matches CPython 3.14.9 under
+  default, `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`, including generator
+  send/throw/close/GeneratorExit/re-entrancy/StopIteration.value, tuple
+  identity/hash/pickle, codec surrogate/error-handler paths, hashlib
+  copy/update/big inputs and lru_cache info/clear/typed/maxsize/re-entrancy.
+- The fiber-stack GC pressure allowance is now `max(64 MiB, 25% of the live
+  baseline)` instead of doubling the baseline, so abandoned generators stay
+  bounded with a concurrent mutator (`generator_finalization` regression).
+
 ## Unreleased (P31 floats without boxes)
 
 ### Performance

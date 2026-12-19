@@ -588,7 +588,11 @@ impl DigestState {
             data = &data[take..];
             if buf.len() == block && (blake && !data.is_empty() || !blake) {
                 let offset = if blake { *len + block as u128 } else { 0 };
-                compress(*algo, h, &buf[..block], offset, false, *last_node);
+                if blake {
+                    compress(*algo, h, &buf[..block], offset, false, *last_node);
+                } else {
+                    compress_blocks(*algo, h, &buf[..block]);
+                }
                 *len += block as u128;
                 buf.clear();
             }
@@ -609,10 +613,11 @@ impl DigestState {
                 data = &data[block..];
             }
         } else {
-            while data.len() >= block {
-                compress(*algo, h, &data[..block], 0, false, false);
-                *len += block as u128;
-                data = &data[block..];
+            let full = data.len() / block;
+            if full > 0 {
+                compress_blocks(*algo, h, &data[..full * block]);
+                *len += (full * block) as u128;
+                data = &data[full * block..];
             }
         }
         buf.extend_from_slice(data);
@@ -703,11 +708,7 @@ impl DigestState {
         }
         {
             let DigestState { algo, h, buf, .. } = &mut copy;
-            let mut start = 0;
-            while start < buf.len() {
-                compress(*algo, h, &buf[start..start + block], 0, false, false);
-                start += block;
-            }
+            compress_blocks(*algo, h, buf.as_slice());
         }
         let mut out = Vec::with_capacity(copy.outlen);
         match copy.algo {
@@ -819,6 +820,22 @@ fn compress(algo: Algo, h: &mut [u64; 8], block: &[u8], t: u128, last: bool, las
     }
 }
 
+/// Compresses a contiguous run of complete blocks without per-block algorithm
+/// dispatch. `data.len()` must be a multiple of `algo.block_size()`.
+fn compress_blocks(algo: Algo, h: &mut [u64; 8], data: &[u8]) {
+    match algo {
+        Algo::Md5 => md5_blocks(h, data),
+        Algo::Sha1 => sha1_blocks(h, data),
+        Algo::Sha224 | Algo::Sha256 => sha256_blocks(h, data),
+        Algo::Sha384 | Algo::Sha512 => {
+            for block in data.as_chunks::<128>().0 {
+                sha512_compress(h, block);
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
 // -------------------------------------------------------------------------
 // MD5
 // -------------------------------------------------------------------------
@@ -921,6 +938,109 @@ fn md5_compress(h: &mut [u64; 8], block: &[u8]) {
     h[3] = h[3].wrapping_add(d as u64);
 }
 
+/// Compresses every full 64-byte MD5 block in `data` in one call, keeping the
+/// chaining words in registers across blocks and preserving the scalar
+/// implementation's `u64` accumulation of each 32-bit chaining word.
+fn md5_blocks(h: &mut [u64; 8], data: &[u8]) {
+    debug_assert_eq!(data.len() % 64, 0);
+    macro_rules! md5_step {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $f:expr, $word:expr, $i:literal) => {{
+            let f = ($f)
+                .wrapping_add($a)
+                .wrapping_add(MD5_K[$i])
+                .wrapping_add($word);
+            $a = $d;
+            $d = $c;
+            $c = $b;
+            $b = $b.wrapping_add(f.rotate_left(MD5_SHIFTS[$i]));
+        }};
+    }
+    let (mut h0, mut h1, mut h2, mut h3) = (h[0], h[1], h[2], h[3]);
+    for block in data.as_chunks::<64>().0 {
+        let mut w = [0u32; 16];
+        for (index, word) in w.iter_mut().enumerate() {
+            *word = u32_at(block, index * 4);
+        }
+        let (mut a, mut b, mut c, mut d) = (h0 as u32, h1 as u32, h2 as u32, h3 as u32);
+        // i 0..15
+        md5_step!(a, b, c, d, (b & c) | (!b & d), w[0], 0);
+        md5_step!(a, b, c, d, (b & c) | (!b & d), w[1], 1);
+        md5_step!(a, b, c, d, (b & c) | (!b & d), w[2], 2);
+        md5_step!(a, b, c, d, (b & c) | (!b & d), w[3], 3);
+        md5_step!(a, b, c, d, (b & c) | (!b & d), w[4], 4);
+        md5_step!(a, b, c, d, (b & c) | (!b & d), w[5], 5);
+        md5_step!(a, b, c, d, (b & c) | (!b & d), w[6], 6);
+        md5_step!(a, b, c, d, (b & c) | (!b & d), w[7], 7);
+        md5_step!(a, b, c, d, (b & c) | (!b & d), w[8], 8);
+        md5_step!(a, b, c, d, (b & c) | (!b & d), w[9], 9);
+        md5_step!(a, b, c, d, (b & c) | (!b & d), w[10], 10);
+        md5_step!(a, b, c, d, (b & c) | (!b & d), w[11], 11);
+        md5_step!(a, b, c, d, (b & c) | (!b & d), w[12], 12);
+        md5_step!(a, b, c, d, (b & c) | (!b & d), w[13], 13);
+        md5_step!(a, b, c, d, (b & c) | (!b & d), w[14], 14);
+        md5_step!(a, b, c, d, (b & c) | (!b & d), w[15], 15);
+        // i 16..31
+        md5_step!(a, b, c, d, (d & b) | (!d & c), w[1], 16);
+        md5_step!(a, b, c, d, (d & b) | (!d & c), w[6], 17);
+        md5_step!(a, b, c, d, (d & b) | (!d & c), w[11], 18);
+        md5_step!(a, b, c, d, (d & b) | (!d & c), w[0], 19);
+        md5_step!(a, b, c, d, (d & b) | (!d & c), w[5], 20);
+        md5_step!(a, b, c, d, (d & b) | (!d & c), w[10], 21);
+        md5_step!(a, b, c, d, (d & b) | (!d & c), w[15], 22);
+        md5_step!(a, b, c, d, (d & b) | (!d & c), w[4], 23);
+        md5_step!(a, b, c, d, (d & b) | (!d & c), w[9], 24);
+        md5_step!(a, b, c, d, (d & b) | (!d & c), w[14], 25);
+        md5_step!(a, b, c, d, (d & b) | (!d & c), w[3], 26);
+        md5_step!(a, b, c, d, (d & b) | (!d & c), w[8], 27);
+        md5_step!(a, b, c, d, (d & b) | (!d & c), w[13], 28);
+        md5_step!(a, b, c, d, (d & b) | (!d & c), w[2], 29);
+        md5_step!(a, b, c, d, (d & b) | (!d & c), w[7], 30);
+        md5_step!(a, b, c, d, (d & b) | (!d & c), w[12], 31);
+        // i 32..47
+        md5_step!(a, b, c, d, b ^ c ^ d, w[5], 32);
+        md5_step!(a, b, c, d, b ^ c ^ d, w[8], 33);
+        md5_step!(a, b, c, d, b ^ c ^ d, w[11], 34);
+        md5_step!(a, b, c, d, b ^ c ^ d, w[14], 35);
+        md5_step!(a, b, c, d, b ^ c ^ d, w[1], 36);
+        md5_step!(a, b, c, d, b ^ c ^ d, w[4], 37);
+        md5_step!(a, b, c, d, b ^ c ^ d, w[7], 38);
+        md5_step!(a, b, c, d, b ^ c ^ d, w[10], 39);
+        md5_step!(a, b, c, d, b ^ c ^ d, w[13], 40);
+        md5_step!(a, b, c, d, b ^ c ^ d, w[0], 41);
+        md5_step!(a, b, c, d, b ^ c ^ d, w[3], 42);
+        md5_step!(a, b, c, d, b ^ c ^ d, w[6], 43);
+        md5_step!(a, b, c, d, b ^ c ^ d, w[9], 44);
+        md5_step!(a, b, c, d, b ^ c ^ d, w[12], 45);
+        md5_step!(a, b, c, d, b ^ c ^ d, w[15], 46);
+        md5_step!(a, b, c, d, b ^ c ^ d, w[2], 47);
+        // i 48..63
+        md5_step!(a, b, c, d, c ^ (b | !d), w[0], 48);
+        md5_step!(a, b, c, d, c ^ (b | !d), w[7], 49);
+        md5_step!(a, b, c, d, c ^ (b | !d), w[14], 50);
+        md5_step!(a, b, c, d, c ^ (b | !d), w[5], 51);
+        md5_step!(a, b, c, d, c ^ (b | !d), w[12], 52);
+        md5_step!(a, b, c, d, c ^ (b | !d), w[3], 53);
+        md5_step!(a, b, c, d, c ^ (b | !d), w[10], 54);
+        md5_step!(a, b, c, d, c ^ (b | !d), w[1], 55);
+        md5_step!(a, b, c, d, c ^ (b | !d), w[8], 56);
+        md5_step!(a, b, c, d, c ^ (b | !d), w[15], 57);
+        md5_step!(a, b, c, d, c ^ (b | !d), w[6], 58);
+        md5_step!(a, b, c, d, c ^ (b | !d), w[13], 59);
+        md5_step!(a, b, c, d, c ^ (b | !d), w[4], 60);
+        md5_step!(a, b, c, d, c ^ (b | !d), w[11], 61);
+        md5_step!(a, b, c, d, c ^ (b | !d), w[2], 62);
+        md5_step!(a, b, c, d, c ^ (b | !d), w[9], 63);
+        h0 = h0.wrapping_add(a as u64);
+        h1 = h1.wrapping_add(b as u64);
+        h2 = h2.wrapping_add(c as u64);
+        h3 = h3.wrapping_add(d as u64);
+    }
+    h[0] = h0;
+    h[1] = h1;
+    h[2] = h2;
+    h[3] = h3;
+}
+
 // -------------------------------------------------------------------------
 // SHA-1
 // -------------------------------------------------------------------------
@@ -969,6 +1089,32 @@ fn sha1_compress(h: &mut [u64; 8], block: &[u8]) {
     h[2] = h[2].wrapping_add(c as u64);
     h[3] = h[3].wrapping_add(d as u64);
     h[4] = h[4].wrapping_add(e as u64);
+}
+
+/// Compresses every full 64-byte SHA-1 block in `data` in one call, using the
+/// runtime-detected SHA-NI path when available and the portable scalar path
+/// otherwise.
+fn sha1_blocks(h: &mut [u64; 8], data: &[u8]) {
+    debug_assert_eq!(data.len() % 64, 0);
+    if data.is_empty() {
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if shani::available() {
+        let mut state = [0u32; 5];
+        for (slot, word) in state.iter_mut().zip(&h[..5]) {
+            *slot = *word as u32;
+        }
+        // SAFETY: `shani::available` confirmed the SHA-NI feature set.
+        unsafe { shani::sha1_blocks(&mut state, data) };
+        for (slot, word) in h.iter_mut().take(5).zip(state) {
+            *slot = u64::from(word);
+        }
+        return;
+    }
+    for block in data.as_chunks::<64>().0 {
+        sha1_compress(h, block);
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -1100,6 +1246,266 @@ fn sha256_compress(h: &mut [u64; 8], block: &[u8]) {
     h[5] = h[5].wrapping_add(f as u64);
     h[6] = h[6].wrapping_add(g as u64);
     h[7] = h[7].wrapping_add(hh as u64);
+}
+
+/// Compresses every full 64-byte SHA-256/SHA-224 block in `data` in one call,
+/// using the runtime-detected SHA-NI path when available and the portable
+/// scalar path otherwise.
+fn sha256_blocks(h: &mut [u64; 8], data: &[u8]) {
+    debug_assert_eq!(data.len() % 64, 0);
+    if data.is_empty() {
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if shani::available() {
+        let mut state = [0u32; 8];
+        for (slot, word) in state.iter_mut().zip(&h[..8]) {
+            *slot = *word as u32;
+        }
+        // SAFETY: `shani::available` confirmed the SHA-NI feature set.
+        unsafe { shani::sha256_blocks(&mut state, data) };
+        for (slot, word) in h.iter_mut().zip(state) {
+            *slot = u64::from(word);
+        }
+        return;
+    }
+    for block in data.as_chunks::<64>().0 {
+        sha256_compress(h, block);
+    }
+}
+
+// -------------------------------------------------------------------------
+// SHA-NI acceleration (x86/x86_64)
+// -------------------------------------------------------------------------
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod shani {
+    use std::sync::LazyLock;
+
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    use super::SHA256_K;
+
+    /// Whether the CPU supports the SHA-NI instruction set and the SSE
+    /// features the intrinsic round/schedule helpers rely on. Detected once
+    /// and cached; the scalar fallback is used on every other CPU.
+    pub(super) fn available() -> bool {
+        static AVAILABLE: LazyLock<bool> = LazyLock::new(|| {
+            std::arch::is_x86_feature_detected!("sha")
+                && std::arch::is_x86_feature_detected!("sse2")
+                && std::arch::is_x86_feature_detected!("ssse3")
+                && std::arch::is_x86_feature_detected!("sse4.1")
+        });
+        *AVAILABLE
+    }
+
+    /// SHA-1 hardware compression, following the Intel SHA extension state
+    /// layout: `h0..h3` live in one vector and the `E` word in the upper lane
+    /// of a second vector.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support `sha`, `sse2`, `ssse3` and `sse4.1` (checked by
+    /// [`available`]), and `data.len()` must be a multiple of 64.
+    #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+    #[allow(clippy::many_single_char_names, clippy::cast_ptr_alignment)]
+    pub(super) unsafe fn sha1_blocks(state: &mut [u32; 5], data: &[u8]) {
+        // SAFETY: the target-feature attribute enables sha/sse2/ssse3/sse4.1;
+        // `data.len()` is a multiple of 64 and `state` has five words.
+        unsafe {
+            #[allow(non_snake_case)]
+            let MASK: __m128i = _mm_set_epi64x(0x0001_0203_0405_0607, 0x0809_0A0B_0C0D_0E0F);
+
+            let mut state_abcd = _mm_loadu_si128(state.as_ptr().cast::<__m128i>());
+            state_abcd = _mm_shuffle_epi32::<0b00011011>(state_abcd);
+            let mut state_e = _mm_set_epi32(state[4] as i32, 0, 0, 0);
+
+            macro_rules! rounds4 {
+                ($h0:ident, $h1:ident, $wk:expr, $i:tt) => {
+                    _mm_sha1rnds4_epu32::<$i>($h0, _mm_sha1nexte_epu32($h1, $wk))
+                };
+            }
+
+            macro_rules! schedule {
+                ($v0:expr, $v1:expr, $v2:expr, $v3:expr) => {
+                    _mm_sha1msg2_epu32(
+                        _mm_xor_si128(_mm_sha1msg1_epu32($v0, $v1), $v2),
+                        $v3,
+                    )
+                };
+            }
+
+            macro_rules! schedule_rounds4 {
+                (
+                    $h0:ident, $h1:ident,
+                    $w0:expr, $w1:expr, $w2:expr, $w3:expr, $w4:expr,
+                    $i:tt
+                ) => {
+                    $w4 = schedule!($w0, $w1, $w2, $w3);
+                    $h1 = rounds4!($h0, $h1, $w4, $i);
+                };
+            }
+
+            for block in data.as_chunks::<64>().0 {
+                let block_ptr: *const __m128i = block.as_ptr().cast();
+
+                let mut w0 = _mm_shuffle_epi8(_mm_loadu_si128(block_ptr), MASK);
+                let mut w1 = _mm_shuffle_epi8(_mm_loadu_si128(block_ptr.add(1)), MASK);
+                let mut w2 = _mm_shuffle_epi8(_mm_loadu_si128(block_ptr.add(2)), MASK);
+                let mut w3 = _mm_shuffle_epi8(_mm_loadu_si128(block_ptr.add(3)), MASK);
+                #[allow(clippy::needless_late_init)]
+                let mut w4;
+
+                let mut h0 = state_abcd;
+                let mut h1 = _mm_add_epi32(state_e, w0);
+
+                // Rounds 0..20
+                h1 = _mm_sha1rnds4_epu32::<0>(h0, h1);
+                h0 = rounds4!(h1, h0, w1, 0);
+                h1 = rounds4!(h0, h1, w2, 0);
+                h0 = rounds4!(h1, h0, w3, 0);
+                schedule_rounds4!(h0, h1, w0, w1, w2, w3, w4, 0);
+
+                // Rounds 20..40
+                schedule_rounds4!(h1, h0, w1, w2, w3, w4, w0, 1);
+                schedule_rounds4!(h0, h1, w2, w3, w4, w0, w1, 1);
+                schedule_rounds4!(h1, h0, w3, w4, w0, w1, w2, 1);
+                schedule_rounds4!(h0, h1, w4, w0, w1, w2, w3, 1);
+                schedule_rounds4!(h1, h0, w0, w1, w2, w3, w4, 1);
+
+                // Rounds 40..60
+                schedule_rounds4!(h0, h1, w1, w2, w3, w4, w0, 2);
+                schedule_rounds4!(h1, h0, w2, w3, w4, w0, w1, 2);
+                schedule_rounds4!(h0, h1, w3, w4, w0, w1, w2, 2);
+                schedule_rounds4!(h1, h0, w4, w0, w1, w2, w3, 2);
+                schedule_rounds4!(h0, h1, w0, w1, w2, w3, w4, 2);
+
+                // Rounds 60..80
+                schedule_rounds4!(h1, h0, w1, w2, w3, w4, w0, 3);
+                schedule_rounds4!(h0, h1, w2, w3, w4, w0, w1, 3);
+                schedule_rounds4!(h1, h0, w3, w4, w0, w1, w2, 3);
+                schedule_rounds4!(h0, h1, w4, w0, w1, w2, w3, 3);
+                schedule_rounds4!(h1, h0, w0, w1, w2, w3, w4, 3);
+
+                state_abcd = _mm_add_epi32(state_abcd, h0);
+                state_e = _mm_sha1nexte_epu32(h1, state_e);
+            }
+
+            state_abcd = _mm_shuffle_epi32::<0b00011011>(state_abcd);
+            _mm_storeu_si128(state.as_mut_ptr().cast::<__m128i>(), state_abcd);
+            state[4] = _mm_extract_epi32::<3>(state_e) as u32;
+        }
+    }
+
+    /// SHA-256 hardware compression keeping `(A,B,E,F)` in `abef` and
+    /// `(C,D,G,H)` in `cdgh` across all blocks.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support `sha`, `sse2`, `ssse3` and `sse4.1` (checked by
+    /// [`available`]), and `data.len()` must be a multiple of 64.
+    #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+    #[allow(clippy::cast_ptr_alignment, clippy::many_single_char_names)]
+    pub(super) unsafe fn sha256_blocks(state: &mut [u32; 8], data: &[u8]) {
+        // SAFETY: the target-feature attribute enables sha/sse2/ssse3/sse4.1;
+        // `data.len()` is a multiple of 64 and `state` has eight words.
+        unsafe {
+            #[allow(non_snake_case)]
+            let MASK: __m128i = _mm_set_epi64x(
+                0x0C0D_0E0F_0809_0A0Bu64 as i64,
+                0x0405_0607_0001_0203u64 as i64,
+            );
+
+            let state_ptr = state.as_ptr().cast::<__m128i>();
+            let dcba = _mm_loadu_si128(state_ptr);
+            let efgh = _mm_loadu_si128(state_ptr.add(1));
+
+            let cdab = _mm_shuffle_epi32::<0xB1>(dcba);
+            let efgh = _mm_shuffle_epi32::<0x1B>(efgh);
+            let mut abef = _mm_alignr_epi8::<8>(cdab, efgh);
+            let mut cdgh = _mm_blend_epi16::<0xF0>(efgh, cdab);
+
+            macro_rules! rounds4 {
+                ($abef:ident, $cdgh:ident, $rest:expr, $i:tt) => {{
+                    let kv = _mm_set_epi32(
+                        SHA256_K[$i * 4 + 3] as i32,
+                        SHA256_K[$i * 4 + 2] as i32,
+                        SHA256_K[$i * 4 + 1] as i32,
+                        SHA256_K[$i * 4] as i32,
+                    );
+                    let t1 = _mm_add_epi32($rest, kv);
+                    $cdgh = _mm_sha256rnds2_epu32($cdgh, $abef, t1);
+                    let t2 = _mm_shuffle_epi32::<0x0E>(t1);
+                    $abef = _mm_sha256rnds2_epu32($abef, $cdgh, t2);
+                }};
+            }
+
+            macro_rules! schedule {
+                ($v0:expr, $v1:expr, $v2:expr, $v3:expr) => {{
+                    let t1 = _mm_sha256msg1_epu32($v0, $v1);
+                    let t2 = _mm_alignr_epi8::<4>($v3, $v2);
+                    let t3 = _mm_add_epi32(t1, t2);
+                    _mm_sha256msg2_epu32(t3, $v3)
+                }};
+            }
+
+            macro_rules! schedule_rounds4 {
+                (
+                    $abef:ident, $cdgh:ident,
+                    $w0:expr, $w1:expr, $w2:expr, $w3:expr, $w4:expr,
+                    $i:tt
+                ) => {{
+                    $w4 = schedule!($w0, $w1, $w2, $w3);
+                    rounds4!($abef, $cdgh, $w4, $i);
+                }};
+            }
+
+            for block in data.as_chunks::<64>().0 {
+                let abef_save = abef;
+                let cdgh_save = cdgh;
+
+                let block_ptr: *const __m128i = block.as_ptr().cast();
+                let mut w0 = _mm_shuffle_epi8(_mm_loadu_si128(block_ptr), MASK);
+                let mut w1 = _mm_shuffle_epi8(_mm_loadu_si128(block_ptr.add(1)), MASK);
+                let mut w2 = _mm_shuffle_epi8(_mm_loadu_si128(block_ptr.add(2)), MASK);
+                let mut w3 = _mm_shuffle_epi8(_mm_loadu_si128(block_ptr.add(3)), MASK);
+                #[allow(clippy::needless_late_init)]
+                let mut w4;
+
+                rounds4!(abef, cdgh, w0, 0);
+                rounds4!(abef, cdgh, w1, 1);
+                rounds4!(abef, cdgh, w2, 2);
+                rounds4!(abef, cdgh, w3, 3);
+                schedule_rounds4!(abef, cdgh, w0, w1, w2, w3, w4, 4);
+                schedule_rounds4!(abef, cdgh, w1, w2, w3, w4, w0, 5);
+                schedule_rounds4!(abef, cdgh, w2, w3, w4, w0, w1, 6);
+                schedule_rounds4!(abef, cdgh, w3, w4, w0, w1, w2, 7);
+                schedule_rounds4!(abef, cdgh, w4, w0, w1, w2, w3, 8);
+                schedule_rounds4!(abef, cdgh, w0, w1, w2, w3, w4, 9);
+                schedule_rounds4!(abef, cdgh, w1, w2, w3, w4, w0, 10);
+                schedule_rounds4!(abef, cdgh, w2, w3, w4, w0, w1, 11);
+                schedule_rounds4!(abef, cdgh, w3, w4, w0, w1, w2, 12);
+                schedule_rounds4!(abef, cdgh, w4, w0, w1, w2, w3, 13);
+                schedule_rounds4!(abef, cdgh, w0, w1, w2, w3, w4, 14);
+                schedule_rounds4!(abef, cdgh, w1, w2, w3, w4, w0, 15);
+
+                abef = _mm_add_epi32(abef, abef_save);
+                cdgh = _mm_add_epi32(cdgh, cdgh_save);
+            }
+
+            let feba = _mm_shuffle_epi32::<0x1B>(abef);
+            let dchg = _mm_shuffle_epi32::<0xB1>(cdgh);
+            let dcba = _mm_blend_epi16::<0xF0>(feba, dchg);
+            let hgef = _mm_alignr_epi8::<8>(dchg, feba);
+
+            let state_ptr_mut = state.as_mut_ptr().cast::<__m128i>();
+            _mm_storeu_si128(state_ptr_mut, dcba);
+            _mm_storeu_si128(state_ptr_mut.add(1), hgef);
+        }
+    }
 }
 
 // -------------------------------------------------------------------------

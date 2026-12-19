@@ -10834,6 +10834,15 @@ impl HydroObj {
                 self.fast_aux = items.capacity();
                 self.fast_flags = 0;
             }
+            KIND_FIBER => {
+                // SAFETY: the allocator wrote a `Box<FiberState>` payload for
+                // this kind; the boxed state stays at a stable address.
+                let state = unsafe { &**(self.data as *const *mut crate::fiber::FiberState) };
+                self.fast_ptr = state as *const crate::fiber::FiberState as *mut u8;
+                self.fast_len = 0;
+                self.fast_aux = 0;
+                self.fast_flags = 0;
+            }
             _ => {
                 self.fast_ptr = ptr::null_mut();
                 self.fast_len = 0;
@@ -11285,6 +11294,16 @@ pub(crate) unsafe fn write_payload(kind: u32, data: ObjData, dst: *mut u8) {
 /// `dst` must point to an initialised payload of the type selected by `kind`;
 /// the storage is logically uninitialised afterwards.
 pub(crate) unsafe fn drop_payload(kind: u32, dst: *mut u8) {
+    if kind == KIND_TUPLE {
+        // Move the owned element buffer out before recycling; the payload
+        // storage is logically uninitialised afterwards, matching
+        // `drop_in_place` on the `Vec<i64>` payload.
+        // SAFETY: the caller guarantees `dst` points at an initialised tuple
+        // payload of type `Vec<i64>`.
+        let items = unsafe { ptr::read(dst as *const Vec<i64>) };
+        recycle_tuple_buffer(items);
+        return;
+    }
     /// Drops the initialized `T` behind `ptr`.
     ///
     /// `for_each_payload_type!` also lists payloads that are `Copy`
@@ -18353,9 +18372,91 @@ pub(crate) fn dict_new_data(data: DictData) -> i64 {
     alloc_typed(KIND_DICT, data)
 }
 
+/// Maximum element-buffer capacity retained by the small-tuple recycle pool.
+const TUPLE_POOL_MAX_CAPACITY: usize = 16;
+/// Capacity buckets group retained buffers in blocks of this width.
+const TUPLE_POOL_BUCKET_WIDTH: usize = 4;
+const TUPLE_POOL_BUCKETS: usize = TUPLE_POOL_MAX_CAPACITY / TUPLE_POOL_BUCKET_WIDTH;
+/// Upper bound on retained element buffers per capacity bucket per thread.
+const TUPLE_POOL_BUCKET_LIMIT: usize = 64;
+
+fn tuple_pool_bucket(capacity: usize) -> Option<usize> {
+    if capacity == 0 || capacity > TUPLE_POOL_MAX_CAPACITY {
+        return None;
+    }
+    Some((capacity - 1) / TUPLE_POOL_BUCKET_WIDTH)
+}
+
+thread_local! {
+    /// Small tuple element buffers recycled before returning to the system
+    /// allocator. Used only in local-heap mode; shared mode drops buffers
+    /// normally so one thread never retains another thread's memory.
+    static TUPLE_BUFFER_POOL: RefCell<[Vec<Vec<i64>>; TUPLE_POOL_BUCKETS]> =
+        const { RefCell::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]) };
+}
+
+/// Returns `items` to the bounded per-thread recycle pool when eligible.
+fn recycle_tuple_buffer(mut items: Vec<i64>) {
+    let capacity = items.capacity();
+    if crate::gc::heap::shared_mode() {
+        drop(items);
+        return;
+    }
+    let Some(bucket) = tuple_pool_bucket(capacity) else {
+        drop(items);
+        return;
+    };
+    // Drop every element so a recycled buffer never retains stale values.
+    items.clear();
+    let mut items = Some(items);
+    let _ = TUPLE_BUFFER_POOL.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        let bucket = &mut pool[bucket];
+        if bucket.len() >= TUPLE_POOL_BUCKET_LIMIT {
+            return;
+        }
+        if let Some(items) = items.take() {
+            bucket.push(items);
+        }
+    });
+    if let Some(items) = items {
+        drop(items);
+    }
+}
+
+/// Pops a pooled element buffer for `len` elements, or returns an empty `Vec`.
+fn pop_tuple_buffer(len: usize) -> Vec<i64> {
+    if len == 0 || crate::gc::heap::shared_mode() {
+        return Vec::new();
+    }
+    let Some(bucket) = tuple_pool_bucket(len) else {
+        return Vec::new();
+    };
+    match TUPLE_BUFFER_POOL.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        pool[bucket].pop()
+    }) {
+        Ok(Some(items)) => items,
+        _ => Vec::new(),
+    }
+}
+
 pub(crate) fn tuple_new(items: Vec<i64>) -> i64 {
     let roots = crate::gc::heap::root_values(&items);
     let result = alloc_typed(KIND_TUPLE, items);
+    crate::gc::heap::release_roots(roots);
+    result
+}
+
+/// Allocates a tuple from a borrowed element slice using a recycled element
+/// buffer when one is available.
+pub(crate) fn tuple_new_from_slice(items: &[i64]) -> i64 {
+    let mut buffer = pop_tuple_buffer(items.len());
+    buffer.clear();
+    buffer.reserve(items.len());
+    buffer.extend_from_slice(items);
+    let roots = crate::gc::heap::root_values(&buffer);
+    let result = alloc_typed(KIND_TUPLE, buffer);
     crate::gc::heap::release_roots(roots);
     result
 }

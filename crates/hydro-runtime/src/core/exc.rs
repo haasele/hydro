@@ -2816,9 +2816,6 @@ struct FrameSlot {
     frames: UnsafeCell<FrameStack>,
     /// The thread's published source location; independent of fiber selection.
     location: UnsafeCell<Location>,
-    /// The fiber context currently running on this thread, or null for the
-    /// thread's main context.
-    active: Cell<*mut FrameStack>,
 }
 
 thread_local! {
@@ -2827,9 +2824,12 @@ thread_local! {
         FrameSlot {
             frames: UnsafeCell::new(FrameStack::new()),
             location: UnsafeCell::new(Location::EMPTY),
-            active: Cell::new(std::ptr::null_mut()),
         }
     };
+    /// Active fiber frame stack, or null for the thread's main context.
+    /// A plain `Cell<ptr>` has no TLS destructor guard, so the per-resume
+    /// switch and every generated frame operation read it directly.
+    static ACTIVE_FRAMES: Cell<*mut FrameStack> = const { Cell::new(std::ptr::null_mut()) };
     /// Fast mirror of "some handler stack is non-empty": the current
     /// `State::handled` or one of the parked `saved_handled` stacks has an
     /// entry. Ordinary generator resumes have none, so `fiber::resume_raw`
@@ -2852,7 +2852,7 @@ fn update_handlers_flag(state: &State) {
 
 /// Whether the running thread's active and parked handler stacks are empty.
 /// Inlined for the context-switch fast path.
-#[inline]
+#[inline(always)]
 pub(crate) fn handlers_state_empty() -> bool {
     !HANDLERS_NONEMPTY.with(Cell::get)
 }
@@ -2948,7 +2948,7 @@ fn lock_class_cache() -> MutexGuard<'static, HashMap<u32, i64>> {
 #[inline]
 fn with_frames<R>(f: impl FnOnce(&mut FrameStack) -> R) -> R {
     FRAMES.with(|slot| {
-        let active = slot.active.get();
+        let active = active_frames();
         if active.is_null() {
             // SAFETY: the main frame stack is accessed only through `FRAMES`
             // by its owning thread, one operation at a time; `f` cannot
@@ -2964,18 +2964,25 @@ fn with_frames<R>(f: impl FnOnce(&mut FrameStack) -> R) -> R {
     })
 }
 
+/// Returns the active fiber frame stack, or null for the thread's main
+/// context.
+#[inline(always)]
+fn active_frames() -> *mut FrameStack {
+    ACTIVE_FRAMES.with(Cell::get)
+}
+
 /// Selects `stack` as the active fiber frame stack and returns the previous
 /// selection. Called by the fiber resume/suspend/switch paths; mirrors
 /// [`crate::gc::roots::switch_to`].
-#[inline]
+#[inline(always)]
 pub(crate) fn switch_frame_stack(stack: &mut FrameStack) -> *mut FrameStack {
-    FRAMES.with(|slot| slot.active.replace(stack as *mut FrameStack))
+    ACTIVE_FRAMES.with(|slot| slot.replace(stack as *mut FrameStack))
 }
 
 /// Restores the active frame stack selected before [`switch_frame_stack`].
-#[inline]
+#[inline(always)]
 pub(crate) fn restore_frame_stack(previous: *mut FrameStack) {
-    FRAMES.with(|slot| slot.active.set(previous));
+    ACTIVE_FRAMES.with(|slot| slot.set(previous));
 }
 
 /// Depth of the current frame chain, excluding the main stack read separately.
@@ -3027,7 +3034,7 @@ unsafe fn chain_depth_before_push(main_len: usize, active: *mut FrameStack) -> u
 fn with_chain_ptrs<R>(f: impl FnOnce(&mut [*mut Activation]) -> R) -> R {
     let mut ptrs: Vec<*mut Activation> = Vec::new();
     FRAMES.with(|slot| {
-        let active = slot.active.get();
+        let active = active_frames();
         if active.is_null() {
             // SAFETY: the main frame stack is owned by this thread; the
             // pointers stay valid while no push/pop runs (the closure only
@@ -3096,7 +3103,7 @@ fn with_chain_ptrs<R>(f: impl FnOnce(&mut [*mut Activation]) -> R) -> R {
 #[allow(clippy::needless_borrow)]
 pub(crate) fn frame_depth() -> usize {
     FRAMES.with(|slot| {
-        let active = slot.active.get();
+        let active = active_frames();
         if active.is_null() {
             // SAFETY: main stack owned by this thread.
             return unsafe { (*slot.frames.get()).len() };
@@ -3178,15 +3185,17 @@ pub(crate) fn set_synthetic_location(file: &str, frame: &str, line: u32) {
     });
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn set_line(line: u32) {
     // Generated code is about to run: the activation name and source file are
     // authoritative again, so an interpreter `exec` visited earlier cannot
     // leak its synthetic location into later generated frames. Both the active
     // activation and the published location live in one thread-local slot, so
-    // the update uses a single TLS lookup and only pointer-sized copies.
+    // the update uses a single TLS lookup. The fields are written
+    // unconditionally (rather than compare-then-store) to keep the hot path
+    // branch-free; the cached location is on the same cache line.
     FRAMES.with(|slot| {
-        let active = slot.active.get();
+        let active = active_frames();
         // SAFETY: `frames` names the active stack owned by this thread; no
         // fiber switch or stack mutation runs inside the updates below.
         let frames = if active.is_null() {
@@ -3197,20 +3206,14 @@ pub(crate) fn set_line(line: u32) {
         // SAFETY: the location cell is owned by this thread and independent of
         // the selected fiber stack.
         let location = unsafe { &mut *slot.location.get() };
+        location.frame = SourceFile::EMPTY;
+        location.line = line;
         if let Some(activation) = frames.last_mut() {
             activation.line = line;
             if let Some(cached) = &activation.cached {
                 cached.line.store(line, Ordering::Relaxed);
             }
-            // Unconditional copies are cheaper than compare/branch pairs and
-            // preserve the published state exactly: generated code takes over
-            // the active activation's file and drops any synthetic frame.
-            location.frame = SourceFile::EMPTY;
             location.file = activation.file;
-            location.line = line;
-        } else {
-            location.frame = SourceFile::EMPTY;
-            location.line = line;
         }
     });
     // Generated code reports a new source line before executing it, which is
@@ -3391,7 +3394,7 @@ fn enter_activation(meta: *const FrameMeta, base: *mut i64, bind: bool) -> bool 
     let valid_bind =
         bind && !meta_raw.is_null() && slots <= MAX_FRAME_SLOTS && !(base.is_null() && slots != 0);
     let outcome = FRAMES.with(|slot| {
-        let active = slot.active.get();
+        let active = active_frames();
         // SAFETY: the main stack is owned by this thread; `active`, when
         // non-null, names the live fiber stack selected by this thread.
         let main_len = unsafe { (*slot.frames.get()).len() };
@@ -3471,7 +3474,7 @@ fn enter_activation(meta: *const FrameMeta, base: *mut i64, bind: bool) -> bool 
                 alloc_unbound_meta(meta_raw)
             };
             FRAMES.with(|slot| {
-                let active = slot.active.get();
+                let active = active_frames();
                 // SAFETY: `stack` is the active stack owned by this thread and
                 // no other reference exists while the slot is written in place.
                 let stack = if active.is_null() {
@@ -3555,7 +3558,7 @@ pub(crate) fn frame_enter_full(
     }
     let limit = crate::modules::recursion_limit();
     let pushed = FRAMES.with(|slot| {
-        if !slot.active.get().is_null() {
+        if !active_frames().is_null() {
             return false;
         }
         // SAFETY: the main stack is owned by this thread and accessed only
@@ -3656,7 +3659,7 @@ pub(crate) fn frame_bind(
     // activation is later materialised. An already materialised record (the
     // binding ran after an observation) is refreshed in place without a lock.
     let bound = FRAMES.with(|slot| {
-        let active = slot.active.get();
+        let active = active_frames();
         // SAFETY: `frames` names the active stack owned by this thread; no
         // fiber switch or stack mutation runs inside the closure.
         let frames = if active.is_null() {
@@ -3785,7 +3788,7 @@ pub(crate) fn frame_leave() {
     // activation in place and restores the caller's published location from
     // pointer-sized copies.
     let cached = FRAMES.with(|slot| {
-        let active = slot.active.get();
+        let active = active_frames();
         // SAFETY: `frames` names the active stack owned by this thread; no
         // fiber switch or stack mutation runs inside the closure.
         let frames = if active.is_null() {
@@ -3818,7 +3821,7 @@ pub(crate) fn frame_leave() {
 #[inline(never)]
 fn frame_leave_failed(token: usize) {
     let cached = FRAMES.with(|slot| {
-        let active = slot.active.get();
+        let active = active_frames();
         // SAFETY: `frames` names the active stack owned by this thread; no
         // fiber switch or stack mutation runs inside the closure.
         let frames = if active.is_null() {
@@ -3898,7 +3901,7 @@ pub(crate) fn frame_at(depth: usize) -> Option<Arc<FrameData>> {
     // Main-thread frames are the common case: one TLS lookup into the frame
     // slot without building the fiber-crossing pointer vector.
     let direct: Result<Option<Arc<FrameData>>, ()> = FRAMES.with(|slot| {
-        if !slot.active.get().is_null() {
+        if !active_frames().is_null() {
             return Err(());
         }
         // SAFETY: the main frame stack is owned by this thread and accessed
@@ -3954,7 +3957,7 @@ pub(crate) fn frame_at(depth: usize) -> Option<Arc<FrameData>> {
 /// `sys._getframe()`/`f_back`, which materialise the parent records on demand.
 pub(crate) fn top_frame() -> Option<Arc<FrameData>> {
     let direct = FRAMES.with(|slot| {
-        let active = slot.active.get();
+        let active = active_frames();
         if active.is_null() {
             // SAFETY: the main frame stack is owned by this thread.
             return Some(top_frame_in(unsafe { &mut *slot.frames.get() }));
@@ -5509,7 +5512,7 @@ fn decode_bytes(ptr: *const u8, len: usize) -> String {
 
 // Pending exception state
 
-#[inline]
+#[inline(always)]
 pub(crate) fn pending() -> bool {
     PENDING_VALUE.with(|cell| cell.get() != NONE)
 }
@@ -5656,7 +5659,13 @@ pub(crate) fn handler_pop() -> i64 {
 /// Only the running fiber's own stack counts: generated code captures this
 /// depth to balance its pushes, and CPython's per-frame state node likewise
 /// starts empty instead of including the caller's handled exceptions.
+#[inline]
 pub(crate) fn handler_depth() -> i64 {
+    // No handler stack anywhere on the thread implies this fiber's own stack
+    // is empty too; skip the `RefCell` borrow on the common path.
+    if handlers_state_empty() {
+        return 0;
+    }
     STATE.with(|s| s.borrow().handled.len() as i64)
 }
 

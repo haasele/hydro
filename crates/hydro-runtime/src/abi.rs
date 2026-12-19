@@ -31,7 +31,7 @@ pub use crate::core::globals::HYDRO_ATTRIBUTE_OVERRIDES;
 pub static HYDRO_TRACE_LINE_ACTIVE: AtomicU64 = AtomicU64::new(0);
 
 /// Returns whether any thread has a line trace active (used by tests/diagnostics).
-#[inline]
+#[inline(always)]
 pub(crate) fn trace_line_active() -> bool {
     HYDRO_TRACE_LINE_ACTIVE.load(Ordering::Relaxed) != 0
 }
@@ -2215,7 +2215,7 @@ pub extern "C" fn hydro_iter_new(obj: i64) -> i64 {
 /// end. `NULL` out-pointers are rejected without writing.
 #[no_mangle]
 pub extern "C" fn hydro_iter_next(iterator: i64, out: *mut i64) -> i64 {
-    iter::iter_next(iterator, out)
+    iter::iter_next_fast(iterator, out)
 }
 
 /// `iter(obj)`: an existing iterator/generator is returned unchanged,
@@ -2231,6 +2231,19 @@ pub extern "C" fn hydro_iter(obj: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn hydro_next(obj: i64, default: i64, has_default: i64) -> i64 {
     iter::next_value(obj, default, has_default != 0)
+}
+
+/// `next(obj[, default])` for generated code.
+///
+/// Returns the produced value on success, or [`fiber::YIELD_ERROR`] (`2`,
+/// not a valid tagged Python value) whenever a pending exception was raised
+/// or preserved. `next(obj, default)` still swallows only `StopIteration`;
+/// every other exhaustion/exception path leaves the exception pending exactly
+/// like [`hydro_next`], so the generated caller branches straight on the
+/// sentinel without a separate `hydro_exc_pending` call on success.
+#[no_mangle]
+pub extern "C" fn hydro_next_checked(obj: i64, default: i64, has_default: i64) -> i64 {
+    iter::next_checked(obj, default, has_default != 0)
 }
 
 // Operators

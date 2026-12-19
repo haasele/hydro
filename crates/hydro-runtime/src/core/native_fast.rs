@@ -220,7 +220,20 @@ fn resolve_plan(obj: i64, key: ReceiverKey, bytes: &[u8]) -> Option<(NativeFastH
                         0,
                         0,
                     )),
+                    b"encode" => Some((
+                        crate::core::methods::native_str_encode as NativeFastHandler,
+                        0,
+                        2,
+                    )),
                     _ => crate::core::methods::native_str_search_plan(bytes),
+                },
+                value::KIND_BYTES => match bytes {
+                    b"decode" => Some((
+                        crate::core::methods::native_bytes_decode as NativeFastHandler,
+                        0,
+                        2,
+                    )),
+                    _ => None,
                 },
                 value::KIND_BYTEARRAY => match bytes {
                     b"extend" => Some((
@@ -256,7 +269,11 @@ pub(crate) fn lookup_plan(
         let kind = (key.value & 0xffff_ffff) as u32;
         if !matches!(
             kind,
-            value::KIND_LIST | value::KIND_DICT | value::KIND_STR | value::KIND_BYTEARRAY
+            value::KIND_LIST
+                | value::KIND_DICT
+                | value::KIND_STR
+                | value::KIND_BYTES
+                | value::KIND_BYTEARRAY
         ) {
             return None;
         }

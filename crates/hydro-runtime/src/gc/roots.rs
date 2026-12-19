@@ -318,6 +318,10 @@ thread_local! {
         const { Cell::new(std::ptr::null_mut::<SavedRoots>()) };
     static ROOTS_MAIN: Cell<*mut SavedRoots> =
         const { Cell::new(std::ptr::null_mut::<SavedRoots>()) };
+}
+// The drop guard lives in its own block so ROOTS_CURRENT/ROOTS_MAIN stay
+// drop-free plain TLS cells (direct local-exec offsets on the hot switches).
+thread_local! {
     static ROOTS_GUARD: RootGuard =
         const { RootGuard(Cell::new(std::ptr::null_mut::<SavedRoots>())) };
 }
@@ -357,23 +361,30 @@ fn with_active<R>(f: impl FnOnce(&mut SavedRoots) -> R) -> R {
 /// Selects `saved` as the active root set and returns the previous selection.
 ///
 /// This is the entire root half of a fiber context switch: one TLS write, no
-/// vector moves. The previous pointer is restored by [`switch_back`].
-pub fn switch_to(saved: &mut SavedRoots) -> *mut SavedRoots {
-    let previous = ROOTS_CURRENT.with(|slot| {
+/// vector moves. The raw previous pointer is restored by [`switch_back`];
+/// when switching out of the thread's main context it is the main set's
+/// pointer (never null), so both restore paths avoid another TLS lookup.
+#[inline(always)]
+pub(crate) fn switch_to(saved: &mut SavedRoots) -> *mut SavedRoots {
+    ROOTS_CURRENT.with(|slot| {
         let mut current = slot.get();
         if current.is_null() {
             current = init_main_roots(slot);
         }
         slot.set(saved as *mut SavedRoots);
         current
-    });
-    // Preserve the main context's public "null previous" representation even
-    // though its root set now lives in a lazily allocated Box.
+    })
+}
+
+/// Cold defensive path for [`switch_back`] with a null previous selection.
+#[cold]
+#[inline(never)]
+fn switch_back_main(slot: &Cell<*mut SavedRoots>) {
     let main = ROOTS_MAIN.with(Cell::get);
-    if previous == main {
-        std::ptr::null_mut()
+    if main.is_null() {
+        init_main_roots(slot);
     } else {
-        previous
+        slot.set(main);
     }
 }
 
@@ -383,19 +394,33 @@ pub fn switch_to(saved: &mut SavedRoots) -> *mut SavedRoots {
 ///
 /// `previous` must be null or a pointer returned by [`switch_to`] whose owner
 /// is still alive.
-pub fn switch_back(previous: *mut SavedRoots) {
+#[inline(always)]
+pub(crate) fn switch_back(previous: *mut SavedRoots) {
     ROOTS_CURRENT.with(|slot| {
         if previous.is_null() {
-            let main = ROOTS_MAIN.with(Cell::get);
-            if main.is_null() {
-                init_main_roots(slot);
-            } else {
-                slot.set(main);
-            }
+            switch_back_main(slot);
         } else {
             slot.set(previous);
         }
     });
+}
+
+/// Restores a caller root set already known to be non-null (the pointer
+/// returned by [`switch_to`] after its first initialization).
+#[inline(always)]
+pub(crate) fn switch_back_non_null(previous: *mut SavedRoots) {
+    ROOTS_CURRENT.with(|slot| slot.set(previous));
+}
+
+/// Installs `saved` as the active root set and returns the previous one,
+/// which the caller guarantees is already initialized (non-null).
+#[inline(always)]
+pub(crate) fn switch_to_non_null(saved: &mut SavedRoots) -> *mut SavedRoots {
+    ROOTS_CURRENT.with(|slot| {
+        let current = slot.get();
+        slot.set(saved as *mut SavedRoots);
+        current
+    })
 }
 
 /// Returns the invoking thread's own root set.

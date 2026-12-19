@@ -154,6 +154,7 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
         hydro_iter_next_unpack,
         hydro_iter,
         hydro_next,
+        hydro_next_checked,
         hydro_set_file,
         hydro_set_line,
         hydro_frame_enter,

@@ -696,7 +696,7 @@ struct HeapState {
     /// `last_collection_objects.saturating_add(threshold)`.
     object_limit: usize,
     /// Cached stack-pressure limit for [`HeapState::collection_due_after_one`]:
-    /// `last_collection_stack_bytes.saturating_add(last_collection_stack_bytes.max(FIBER_STACK_TRIGGER_BYTES))`.
+    /// `last_collection_stack_bytes` plus the growth allowance below.
     stack_limit: u64,
     /// Collect before every allocation (`HYDRO_GC_STRESS=1`).
     stress: bool,
@@ -709,9 +709,17 @@ impl HeapState {
     }
 
     #[inline]
+    fn stack_growth(base: u64) -> u64 {
+        // At least the 64 MiB floor, and at most a 25% step above a large
+        // live baseline: geometric without letting a retained baseline double
+        // enough to overshoot a bounded collection ceiling.
+        (base / 4).max(FIBER_STACK_TRIGGER_BYTES)
+    }
+
+    #[inline]
     fn refresh_stack_limit(&mut self) {
         let base = self.last_collection_stack_bytes;
-        self.stack_limit = base.saturating_add(base.max(FIBER_STACK_TRIGGER_BYTES));
+        self.stack_limit = base.saturating_add(Self::stack_growth(base));
     }
 
     fn new() -> HeapState {
@@ -790,17 +798,14 @@ impl HeapState {
     /// count alone would let thousands of abandoned generators pin gigabytes
     /// before a collection. The trigger therefore also fires on fiber-stack
     /// growth since the last collection. The live bytes observed at that
-    /// collection are the base, and the allowed growth is
-    /// `max(base, FIBER_STACK_TRIGGER_BYTES)`: at least the fixed floor, and
-    /// once a program legitimately keeps more than the floor suspended, at
-    /// least the whole live baseline. That makes collection sizes grow
-    /// geometrically (doubling) instead of firing after every fixed 64 MiB
-    /// batch of live stacks, while abandoned generator stacks are still
-    /// bounded relative to the live set.
+    /// collection are the base; the growth allowance is at least the fixed
+    /// 64 MiB floor and at least 25% of a larger live baseline, so collection
+    /// sizes stay geometric without a retained baseline doubling enough to
+    /// overshoot the bounded-stack ceiling.
     #[inline]
     fn collection_due(&self) -> bool {
         let stack_base = self.last_collection_stack_bytes;
-        let stack_growth = stack_base.max(FIBER_STACK_TRIGGER_BYTES);
+        let stack_growth = Self::stack_growth(stack_base);
         self.stress
             || self.objects.len() > self.last_collection_objects.saturating_add(self.threshold)
             || crate::core::fiber::live_stack_bytes() > stack_base.saturating_add(stack_growth)
@@ -3123,8 +3128,10 @@ thread_local! {
     };
     /// Additional root ranges of the outermost fiber resume on this thread:
     /// the live native caller frames and the resumed fiber's `caller_ctx`. A
-    /// `(0, 0)` entry is unused.
-    static AUX_STACK: Cell<[(usize, usize); 2]> = const { Cell::new([(0, 0); 2]) };
+    /// `(0, 0)` entry is unused. Kept as two plain cells so the generator
+    /// fast path writes/clears only its native caller range.
+    static AUX_MAIN: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    static AUX_CTX: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 /// One conservative root range of a live fiber object.
@@ -3193,15 +3200,23 @@ thread_local! {
     static GC_TOKEN: Cell<u64> = const { Cell::new(0) };
 }
 
+#[inline(always)]
 pub(crate) fn current_gc_token() -> u64 {
     GC_TOKEN.with(|token| {
-        let mut value = token.get();
-        if value == 0 {
-            value = NEXT_GC_TOKEN.fetch_add(1, Ordering::Relaxed);
-            token.set(value);
+        let value = token.get();
+        if value != 0 {
+            return value;
         }
-        value
+        init_gc_token(token)
     })
+}
+
+#[cold]
+#[inline(never)]
+fn init_gc_token(token: &Cell<u64>) -> u64 {
+    let value = NEXT_GC_TOKEN.fetch_add(1, Ordering::Relaxed);
+    token.set(value);
+    value
 }
 
 fn lock_fiber_ranges() -> MutexGuard<'static, FiberRootMap> {
@@ -3893,7 +3908,7 @@ fn lock_global() -> MutexGuard<'static, HeapState> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-#[inline]
+#[inline(always)]
 fn shared() -> bool {
     SHARED.load(Ordering::Acquire)
 }
@@ -4677,7 +4692,7 @@ pub(crate) fn enable_shared() {
             gc.stack_high.store(high, Ordering::Release);
         });
     }
-    let aux = AUX_STACK.with(Cell::get);
+    let aux = [AUX_MAIN.with(Cell::get), AUX_CTX.with(Cell::get)];
     if aux != [(0, 0); 2] {
         set_aux_stack(aux[0].0, aux[0].1, aux[1].0, aux[1].1);
     }
@@ -4742,7 +4757,8 @@ pub(crate) fn reset() {
     // No fiber is running or suspended across a runtime reset, and freeing the
     // heaps above dropped every fiber payload, whose `Drop` unregistered its
     // root ranges.
-    AUX_STACK.with(|slot| slot.set([(0, 0); 2]));
+    AUX_MAIN.with(|slot| slot.set((0, 0)));
+    AUX_CTX.with(|slot| slot.set((0, 0)));
     ACTIVE_THREADS.store(1, Ordering::Release);
     THREAD_ID.with(|id| id.set(1));
     // Drop stale registrations from a previous run and register the main
@@ -5758,7 +5774,8 @@ pub(crate) fn after_fork_child() {
             item.owner = token;
         }
     }
-    AUX_STACK.with(|slot| slot.set([(0, 0); 2]));
+    AUX_MAIN.with(|slot| slot.set((0, 0)));
+    AUX_CTX.with(|slot| slot.set((0, 0)));
     reset_colors();
     GC_REQUESTED.store(false, Ordering::SeqCst);
     PARKED.store(0, Ordering::SeqCst);
@@ -6597,7 +6614,15 @@ unsafe fn trace(addr: usize) {
 /// ranges of the collection, so their slots are marked exactly instead of
 /// being scanned again here.
 fn scan_aux_stack(addresses: &AddressSet, exclude: &[(usize, usize)]) {
-    for (low, high) in AUX_STACK.with(Cell::get) {
+    // The auxiliary range only describes a caller stack while a fiber is
+    // executing on its own stack. Outside a running fiber the normal stack
+    // scan already covers the current native frames; scanning a stale range
+    // there would only retain returned-frame slots.
+    let running = crate::fiber::current_ptr().is_some_and(|ptr| unsafe { (*ptr).running });
+    if !running {
+        return;
+    }
+    for (low, high) in [AUX_MAIN.with(Cell::get), AUX_CTX.with(Cell::get)] {
         if high > low {
             scan_stack_excluding(low, high, addresses, exclude);
         }
@@ -6817,7 +6842,7 @@ fn with_current_gc(f: impl FnOnce(&ThreadGc)) {
 /// [`set_aux_stack`]; a nested resume keeps the outermost range because its
 /// caller is another fiber whose stack is registered for its lifetime.
 pub(crate) fn aux_stack() -> [(usize, usize); 2] {
-    AUX_STACK.with(Cell::get)
+    [AUX_MAIN.with(Cell::get), AUX_CTX.with(Cell::get)]
 }
 
 /// Cached native stack bounds of this thread, independent of an active fiber
@@ -6835,17 +6860,55 @@ pub(crate) fn native_stack_bounds_cached() -> Option<(usize, usize)> {
 /// the ranges again once the resumer runs. In shared mode the ranges are
 /// mirrored into the thread registration so a parked fiber can be scanned by
 /// another thread's collector.
+#[inline(always)]
 pub(crate) fn set_aux_stack(low: usize, high: usize, ctx_low: usize, ctx_high: usize) {
     let ranges = [(low, high), (ctx_low, ctx_high)];
-    AUX_STACK.with(|slot| slot.set(ranges));
-    if !shared() {
-        return;
+    AUX_MAIN.with(|slot| slot.set(ranges[0]));
+    AUX_CTX.with(|slot| slot.set(ranges[1]));
+    if shared() {
+        publish_aux_stack(ranges);
     }
+}
+
+/// Fast-path publication of only the live native caller range; the context
+/// range is already clear and only set by coroutine await suspension.
+#[inline(always)]
+pub(crate) fn set_aux_main(low: usize, high: usize) {
+    AUX_MAIN.with(|slot| slot.set((low, high)));
+    if shared() {
+        publish_aux_main(low, high);
+    }
+}
+
+/// Clears the native caller range after a generator resume; the context range
+/// is untouched (zero across plain generator resumes).
+#[inline(always)]
+pub(crate) fn clear_aux_main() {
+    // Local mode ignores the stale range outside a running fiber (see
+    // scan_aux_stack), so only shared mode must publish/clear the mirror.
+    if shared() {
+        AUX_MAIN.with(|slot| slot.set((0, 0)));
+        publish_aux_main(0, 0);
+    }
+}
+
+/// Shared-heap mirror of [`set_aux_stack`], kept out of the local-mode hot
+/// path.
+#[inline(never)]
+fn publish_aux_stack(ranges: [(usize, usize); 2]) {
     with_current_gc(|gc| {
         gc.aux_low.store(ranges[0].0, Ordering::Release);
         gc.aux_high.store(ranges[0].1, Ordering::Release);
         gc.aux2_low.store(ranges[1].0, Ordering::Release);
         gc.aux2_high.store(ranges[1].1, Ordering::Release);
+    });
+}
+
+#[inline(never)]
+fn publish_aux_main(low: usize, high: usize) {
+    with_current_gc(|gc| {
+        gc.aux_low.store(low, Ordering::Release);
+        gc.aux_high.store(high, Ordering::Release);
     });
 }
 

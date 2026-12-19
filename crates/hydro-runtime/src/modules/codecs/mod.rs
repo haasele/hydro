@@ -835,6 +835,227 @@ fn fixed_codec(normalized: &str) -> Option<Codec> {
     }
 }
 
+/// Compares the normalized form of `name` (the CPython codec lookup
+/// normalization: lowercase ASCII alphanumerics and `.` kept, every other run
+/// collapsed to one `_`) with an already-normalized alias, without allocating.
+fn normalized_equals(name: &str, expected: &str) -> bool {
+    let expected = expected.as_bytes();
+    let mut index = 0usize;
+    let mut punct = false;
+    for character in name.chars() {
+        if character.is_ascii_alphanumeric() || character == '.' {
+            if punct && index > 0 {
+                if expected.get(index).copied() != Some(b'_') {
+                    return false;
+                }
+                index += 1;
+            }
+            let lower = character.to_ascii_lowercase() as u8;
+            if expected.get(index).copied() != Some(lower) {
+                return false;
+            }
+            index += 1;
+            punct = false;
+        } else {
+            punct = true;
+        }
+    }
+    index == expected.len()
+}
+
+/// Allocation-free alias resolver for the three codecs served by the method
+/// fast paths. Anything else declines so codec lookup and search functions
+/// keep their full semantics.
+fn fast_codec_for_name(name: &str) -> Option<Codec> {
+    if name.contains('\0') {
+        return None;
+    }
+    if normalized_equals(name, "utf_8")
+        || normalized_equals(name, "utf8")
+        || normalized_equals(name, "u8")
+        || normalized_equals(name, "cp65001")
+    {
+        return Some(Codec::Utf8);
+    }
+    if normalized_equals(name, "ascii")
+        || normalized_equals(name, "us_ascii")
+        || normalized_equals(name, "us")
+        || normalized_equals(name, "646")
+        || normalized_equals(name, "ansi_x3.4.1968")
+    {
+        return Some(Codec::Ascii);
+    }
+    if normalized_equals(name, "latin_1")
+        || normalized_equals(name, "latin1")
+        || normalized_equals(name, "latin")
+        || normalized_equals(name, "iso8859_1")
+        || normalized_equals(name, "iso_8859_1")
+        || normalized_equals(name, "iso_latin_1")
+        || normalized_equals(name, "l1")
+        || normalized_equals(name, "cp819")
+        || normalized_equals(name, "8859")
+        || normalized_equals(name, "819")
+        || normalized_equals(name, "iso8859")
+        || normalized_equals(name, "cp28591")
+    {
+        return Some(Codec::Latin1);
+    }
+    None
+}
+
+/// Resolves the optional positional encoding argument of `str.encode` /
+/// `bytes.decode` for the method fast paths. Only an omitted argument or an
+/// exact `str` matching a supported built-in alias is eligible.
+fn fast_method_codec(argument: Option<i64>) -> Option<Codec> {
+    match argument {
+        None => Some(Codec::Utf8),
+        Some(argument_value) => {
+            let name = value::plain_str_data(argument_value)?.as_str();
+            fast_codec_for_name(name)
+        }
+    }
+}
+
+/// Checks the optional positional errors argument and the registry state for
+/// the method fast paths: only an omitted argument or an exact `str` equal to
+/// `strict` is eligible, no user error handler may shadow `strict`, and no
+/// user codec search function may override a built-in codec.
+fn fast_require_strict(argument: Option<i64>) -> Option<()> {
+    if let Some(argument_value) = argument {
+        if value::plain_str_data(argument_value)?.as_str() != "strict" {
+            return None;
+        }
+    }
+    if registered_error_override("strict") || !only_encodings_search_functions() {
+        return None;
+    }
+    Some(())
+}
+
+/// Builds a UTF-8 string value from Latin-1 input bytes. Every byte is one
+/// code point, so `char_len` is the input length.
+fn latin1_str_value(data: &[u8]) -> i64 {
+    if data.is_ascii() {
+        return value::str_alloc_ascii_bytes(data);
+    }
+    let mut out = Vec::with_capacity(data.len() * 2);
+    for &byte in data {
+        if byte < 0x80 {
+            out.push(byte);
+        } else {
+            out.push(0xC0 | (byte >> 6));
+            out.push(0x80 | (byte & 0x3F));
+        }
+    }
+    // SAFETY: every byte pushed above is part of a valid one- or two-byte
+    // UTF-8 sequence.
+    let text = unsafe { String::from_utf8_unchecked(out) };
+    value::str_alloc_slice_meta(&text, false, data.len())
+}
+
+/// Builds a UTF-8 `String` from Latin-1 input bytes.
+fn latin1_string(data: &[u8]) -> String {
+    if data.is_ascii() {
+        // SAFETY: ASCII is valid UTF-8.
+        return unsafe { String::from_utf8_unchecked(data.to_vec()) };
+    }
+    let mut out = Vec::with_capacity(data.len() * 2);
+    for &byte in data {
+        if byte < 0x80 {
+            out.push(byte);
+        } else {
+            out.push(0xC0 | (byte >> 6));
+            out.push(0x80 | (byte & 0x3F));
+        }
+    }
+    // SAFETY: every byte pushed above is part of a valid one- or two-byte
+    // UTF-8 sequence.
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+/// Method fast path for `str.encode(encoding, errors)` on a plain `str`.
+///
+/// Returns `None` whenever the generic dispatcher is needed: a non-built-in
+/// encoding or alias, an error handler other than `strict`, a shadowed
+/// handler/search registry, or input that would invoke an error path.
+pub(crate) fn fast_str_encode(obj: i64, args: &[i64]) -> Option<i64> {
+    if args.len() > 2 {
+        return None;
+    }
+    let view = value::plain_str_view(obj)?;
+    let codec = fast_method_codec(args.first().copied())?;
+    fast_require_strict(args.get(1).copied())?;
+    let bytes = match codec {
+        Codec::Utf8 => {
+            // A lone surrogate is stored as U+F0000..U+F07FF, whose UTF-8
+            // contains the 0xF3 lead byte; without it the payload is already
+            // the encoded form.
+            if !view.ascii && view.bytes.contains(&0xF3) {
+                return None;
+            }
+            view.bytes.to_vec()
+        }
+        Codec::Ascii => {
+            if !view.ascii {
+                return None;
+            }
+            view.bytes.to_vec()
+        }
+        Codec::Latin1 => {
+            if view.ascii {
+                view.bytes.to_vec()
+            } else {
+                let text = value::plain_str_data(obj)?.as_str();
+                let mut out = Vec::with_capacity(view.bytes.len());
+                for character in text.chars() {
+                    let code = character as u32;
+                    if code > 0xFF {
+                        return None;
+                    }
+                    out.push(code as u8);
+                }
+                out
+            }
+        }
+        _ => return None,
+    };
+    Some(value::bytes_new(bytes))
+}
+
+/// Method fast path for `bytes.decode(encoding, errors)` on plain `bytes`.
+///
+/// The source bytes are immutable (`KIND_BYTES`), so the decoded string is
+/// built directly from the borrowed payload. Invalid input or unsupported
+/// arguments decline so the generic dispatcher preserves the exact exception.
+pub(crate) fn fast_bytes_decode(obj: i64, args: &[i64]) -> Option<i64> {
+    if args.len() > 2 {
+        return None;
+    }
+    let data = value::plain_bytes(obj)?;
+    let codec = fast_method_codec(args.first().copied())?;
+    fast_require_strict(args.get(1).copied())?;
+    let text = match codec {
+        Codec::Utf8 => {
+            let text = std::str::from_utf8(data).ok()?;
+            if data.is_ascii() {
+                value::str_alloc_ascii_bytes(data)
+            } else {
+                let char_len = data.iter().filter(|byte| (**byte & 0xC0) != 0x80).count();
+                value::str_alloc_slice_meta(text, false, char_len)
+            }
+        }
+        Codec::Ascii => {
+            if !data.is_ascii() {
+                return None;
+            }
+            value::str_alloc_ascii_bytes(data)
+        }
+        Codec::Latin1 => latin1_str_value(data),
+        _ => return None,
+    };
+    Some(text)
+}
+
 pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
     if let Some(method) = function.strip_prefix("BufferedIncrementalEncoder.") {
         return buffered_incremental_method(method, args, true);
@@ -1234,54 +1455,80 @@ fn codec_call(args: &[i64], member: &str) -> i64 {
     let Some(&object) = args.first() else {
         return type_error(&format!("{member}() missing required argument 'obj'"));
     };
-    let encoding = match args.get(1).copied() {
-        None => value::str_alloc("utf-8".to_string()),
-        Some(value) => {
-            if value::as_str(value).is_none() {
+    let encoding_value = args.get(1).copied();
+    let errors_value = args.get(2).copied();
+    let encoding_name: &str = match encoding_value {
+        None => "utf-8",
+        Some(value) => match value::as_str(value) {
+            Some(name) => name,
+            None => {
                 return type_error(&format!(
                     "{member}() argument 'encoding' must be str, not {}",
                     value::type_name(value)
-                ));
+                ))
             }
-            value
-        }
+        },
     };
-    let errors = match args.get(2).copied() {
-        None => value::str_alloc("strict".to_string()),
-        Some(value) => {
-            if value::as_str(value).is_none() {
+    let errors_name: &str = match errors_value {
+        None => "strict",
+        Some(value) => match value::as_str(value) {
+            Some(name) => name,
+            None => {
                 return type_error(&format!(
                     "{member}() argument 'errors' must be str, not {}",
                     value::type_name(value)
-                ));
+                ))
             }
-            value
-        }
+        },
     };
     // The common `str.encode(x, errors=...)` shape: the built-in codec table
     // has the same stateless encoder the `encodings` wrapper would call, and
     // no user search function can override it while only the package's own
     // search function is registered. Skipping the Python `CodecInfo` lookup
     // here removes an interpreter callback and its temporaries from the hot
-    // encode path.
-    if member == "encode" {
-        if let (Some(text), Some(errors_name)) = (value::as_str(object), value::as_str(errors)) {
-            if let Some(encoding_name) = value::as_str(encoding) {
-                if let Some(codec) = codec_for_name(encoding_name) {
-                    if only_encodings_search_functions() {
-                        let mode = match error_mode(errors_name) {
-                            Ok(mode) => mode,
-                            Err(error) => return error,
-                        };
-                        return match encode_text(text, codec, &mode) {
-                            Ok(bytes) => value::bytes_new(bytes),
-                            Err(error) => error,
-                        };
+    // encode path. The same shortcut applies to decoding exact `bytes`
+    // through UTF-8/ASCII/Latin-1, where the valid-input string builders avoid
+    // the code-point buffer entirely. Defaults stay `&str` until the generic
+    // `CodecInfo` lookup actually needs values.
+    if only_encodings_search_functions() {
+        if member == "encode" {
+            if let Some(text) = value::as_str(object) {
+                if let Some(codec) =
+                    fast_codec_for_name(encoding_name).or_else(|| codec_for_name(encoding_name))
+                {
+                    let mode = match error_mode(errors_name) {
+                        Ok(mode) => mode,
+                        Err(error) => return error,
+                    };
+                    return match encode_text(text, codec, &mode) {
+                        Ok(bytes) => value::bytes_new(bytes),
+                        Err(error) => error,
+                    };
+                }
+            }
+        } else if member == "decode" {
+            if let Some(data) = value::plain_bytes(object) {
+                if let Some(codec) = fast_codec_for_name(encoding_name) {
+                    let mode = match error_mode(errors_name) {
+                        Ok(mode) => mode,
+                        Err(error) => return error,
+                    };
+                    match decode_value(codec, data, &mode, true) {
+                        Ok((text, _)) => return text,
+                        Err(error) => return error,
                     }
                 }
             }
         }
     }
+    let encoding = match encoding_value {
+        Some(value) => value,
+        None => value::str_alloc("utf-8".to_string()),
+    };
+    let errors = match errors_value {
+        Some(value) => value,
+        None => value::str_alloc("strict".to_string()),
+    };
     let info = lookup(&[encoding]);
     if exc::pending() {
         return NONE;
@@ -1343,7 +1590,64 @@ fn encode_text(text: &str, codec: Codec, mode: &ErrorMode) -> Result<Vec<u8>, i6
 
 /// Decodes `data` with `codec`, applying `mode` to bytes the codec rejects.
 fn decode_bytes(data: &[u8], codec: Codec, mode: &ErrorMode) -> Result<String, i64> {
-    decode_codes(codec, data, mode, true).map(|(codes, _)| value::str_from_codes(codes))
+    match codec {
+        Codec::Utf8 => {
+            if let Ok(text) = std::str::from_utf8(data) {
+                return Ok(text.to_owned());
+            }
+            decode_utf8(data, mode, true).map(|(codes, _)| value::str_from_codes(codes))
+        }
+        Codec::Ascii => {
+            if data.is_ascii() {
+                // SAFETY: ASCII is valid UTF-8.
+                return Ok(unsafe { String::from_utf8_unchecked(data.to_vec()) });
+            }
+            decode_ascii(data, mode, true).map(value::str_from_codes)
+        }
+        Codec::Latin1 => Ok(latin1_string(data)),
+        _ => decode_codes(codec, data, mode, true).map(|(codes, _)| value::str_from_codes(codes)),
+    }
+}
+
+/// Decodes `data` into a Hydro `str` value plus the number of consumed bytes.
+///
+/// UTF-8/ASCII/Latin-1 valid input builds the string directly from the
+/// borrowed bytes (no code-point vector or extra metadata scan); every other
+/// codec and every error/incomplete path keeps the code-point engine's exact
+/// consumed-offset and error-handler behavior.
+fn decode_value(
+    codec: Codec,
+    data: &[u8],
+    mode: &ErrorMode,
+    final_: bool,
+) -> Result<(i64, usize), i64> {
+    match codec {
+        Codec::Utf8 => {
+            if let Ok(text) = std::str::from_utf8(data) {
+                let decoded = if data.is_ascii() {
+                    value::str_alloc_ascii_bytes(data)
+                } else {
+                    let char_len = data.iter().filter(|byte| (**byte & 0xC0) != 0x80).count();
+                    value::str_alloc_slice_meta(text, false, char_len)
+                };
+                return Ok((decoded, data.len()));
+            }
+            let (codes, consumed) = decode_utf8(data, mode, final_)?;
+            Ok((value::str_alloc(value::str_from_codes(codes)), consumed))
+        }
+        Codec::Ascii => {
+            if data.is_ascii() {
+                return Ok((value::str_alloc_ascii_bytes(data), data.len()));
+            }
+            let codes = decode_ascii(data, mode, final_)?;
+            Ok((value::str_alloc(value::str_from_codes(codes)), data.len()))
+        }
+        Codec::Latin1 => Ok((latin1_str_value(data), data.len())),
+        _ => {
+            let (codes, consumed) = decode_codes(codec, data, mode, final_)?;
+            Ok((value::str_alloc(value::str_from_codes(codes)), consumed))
+        }
+    }
 }
 
 /// Decodes `data` with a built-in encoding name and the `surrogatepass`
@@ -1441,7 +1745,9 @@ fn single_byte_encode(args: &[i64], codec: Codec, function: &str) -> i64 {
         Ok(bytes) => bytes,
         Err(error) => return error,
     };
-    let length = ops::int_result(text.chars().count() as i64);
+    let length = ops::int_result(
+        value::str_len(args[0]).unwrap_or_else(|| text.chars().count()) as i64,
+    );
     let encoded = value::bytes_new(bytes);
     value::tuple_new(vec![encoded, length])
 }
@@ -1469,13 +1775,11 @@ fn single_byte_decode(args: &[i64], codec: Codec, function: &str) -> i64 {
         Ok(mode) => mode,
         Err(error) => return error,
     };
-    let text = match decode_bytes(data, codec, &mode) {
-        Ok(text) => text,
+    let (text, consumed) = match decode_value(codec, data, &mode, true) {
+        Ok(decoded) => decoded,
         Err(error) => return error,
     };
-    let consumed = ops::int_result(data.len() as i64);
-    let text = value::str_alloc(text);
-    value::tuple_new(vec![text, consumed])
+    value::tuple_new(vec![text, ops::int_result(consumed as i64)])
 }
 
 fn utf_8_encode(args: &[i64]) -> i64 {
@@ -1503,7 +1807,9 @@ fn encode_entry(args: &[i64], codec: Codec, function: &str) -> i64 {
         Ok(mode) => mode,
         Err(error) => return error,
     };
-    let length = ops::int_result(value::str_codes(text).count() as i64);
+    let length = ops::int_result(
+        value::str_len(args[0]).unwrap_or_else(|| value::str_codes(text).count()) as i64,
+    );
     // `rot-13` is the one text transform: it maps `str` to `str` (never to
     // bytes), so the stateless entry returns its payload unchanged as text.
     if codec == Codec::Rot13 {
@@ -1555,14 +1861,8 @@ fn decode_entry(args: &[i64], codec: Codec, function: &str) -> i64 {
         Err(error) => return error,
     };
     let final_ = args.get(2).copied().map(value::truthy).unwrap_or(false);
-    match decode_codes(codec, data, &mode, final_) {
-        Ok((codes, consumed)) => {
-            let text = value::str_from_codes(codes);
-            value::tuple_new(vec![
-                value::str_alloc(text),
-                ops::int_result(consumed as i64),
-            ])
-        }
+    match decode_value(codec, data, &mode, final_) {
+        Ok((text, consumed)) => value::tuple_new(vec![text, ops::int_result(consumed as i64)]),
         Err(error) => error,
     }
 }
@@ -2177,7 +2477,7 @@ fn decode_utf8(data: &[u8], mode: &ErrorMode, final_: bool) -> Result<(Vec<u32>,
                 Codec::Utf8,
                 data,
                 offset,
-                offset + width,
+                offset + 1,
                 decode_reason(first),
                 mode,
                 final_,
@@ -2190,7 +2490,7 @@ fn decode_utf8(data: &[u8], mode: &ErrorMode, final_: bool) -> Result<(Vec<u32>,
                 Codec::Utf8,
                 data,
                 offset,
-                offset + width,
+                offset + 1,
                 "invalid continuation byte",
                 mode,
                 final_,
@@ -3712,6 +4012,24 @@ fn iconv_decode(
 /// `0xDC80..=0xDCFF` becomes the byte it stands for and anything else
 /// unrepresentable raises.
 fn encode_single_byte(text: &str, codec: Codec, mode: &ErrorMode) -> Result<Vec<u8>, i64> {
+    if text.is_ascii() && matches!(codec, Codec::Ascii | Codec::Latin1) {
+        return Ok(text.as_bytes().to_vec());
+    }
+    if codec == Codec::Latin1 {
+        let mut out = Vec::with_capacity(text.len());
+        let mut representable = true;
+        for character in text.chars() {
+            let code = character as u32;
+            if code > 0xFF {
+                representable = false;
+                break;
+            }
+            out.push(code as u8);
+        }
+        if representable {
+            return Ok(out);
+        }
+    }
     let limit = codec.limit();
     let reason = format!("ordinal not in range({})", limit + 1);
     let codes: Vec<u32> = value::str_codes(text).collect();
@@ -3816,15 +4134,9 @@ fn decode_reason(byte: u8) -> &'static str {
     }
 }
 
-fn unicode_decode_error(codec: Codec, data: &[u8], start: usize, _end: usize, reason: &str) -> i64 {
-    let byte = data.get(start).copied().unwrap_or(0);
-    exc::raise_with_message(
-        UNICODE_DECODE_ERROR,
-        &format!(
-            "'{}' codec can't decode byte 0x{byte:02x} in position {start}: {reason}",
-            codec.name()
-        ),
-    )
+fn unicode_decode_error(codec: Codec, data: &[u8], start: usize, end: usize, reason: &str) -> i64 {
+    let exception = decode_exception_value(codec, data, start, end, reason);
+    exc::raise_value(exception)
 }
 
 /// Builds a non-pending `UnicodeDecodeError` value for a custom handler.
@@ -3857,16 +4169,9 @@ fn decode_exception_value(
 }
 
 /// `UnicodeEncodeError` for the code point run starting at `start`.
-fn unicode_encode_error(codec: Codec, text: &str, start: usize, _end: usize, reason: &str) -> i64 {
-    let code = value::str_codes(text).nth(start).unwrap_or(0);
-    exc::raise_with_message(
-        UNICODE_ENCODE_ERROR,
-        &format!(
-            "'{}' codec can't encode character '{}' in position {start}: {reason}",
-            codec.name(),
-            escaped_code(code)
-        ),
-    )
+fn unicode_encode_error(codec: Codec, text: &str, start: usize, end: usize, reason: &str) -> i64 {
+    let exception = encode_exception_value(codec, text, start, end, reason);
+    exc::raise_value(exception)
 }
 
 /// Builds a non-pending `UnicodeEncodeError` value for a custom handler, with

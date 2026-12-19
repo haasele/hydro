@@ -826,10 +826,14 @@ impl ObjectPool {
                     fast_aux: 0,
                 },
             );
-            // Only strings, lists and tuples advertise a codegen fast view;
+            // Strings, lists, tuples advertise a codegen fast view and fibers
+            // cache the stable boxed-state pointer for the iterator fast path;
             // every other kind already has its fields zeroed by the literal
             // above.
-            if matches!(kind, KIND_STR | KIND_LIST | KIND_TUPLE) {
+            if matches!(
+                kind,
+                KIND_STR | KIND_LIST | KIND_TUPLE | crate::value::KIND_FIBER
+            ) {
                 (*header).refresh_fast_fields();
             }
         }

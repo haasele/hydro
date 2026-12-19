@@ -333,6 +333,21 @@ pub(crate) fn native_str_lower(obj: i64, args: &[i64]) -> Option<i64> {
     Some(value::str_alloc(lower))
 }
 
+/// `str.encode(encoding='utf-8', errors='strict')`: plain str receiver with
+/// zero to two positional arguments. The codec module declines (returns
+/// `None`) unless the built-in UTF-8/ASCII/Latin-1 aliases and strict mode
+/// apply to valid input, preserving the generic dispatcher and its exact
+/// diagnostics and error handlers.
+pub(crate) fn native_str_encode(obj: i64, args: &[i64]) -> Option<i64> {
+    crate::modules::codecs::fast_str_encode(obj, args)
+}
+
+/// `bytes.decode(encoding='utf-8', errors='strict')`: plain bytes receiver.
+/// Bytearray stays on the generic path to keep its snapshot semantics.
+pub(crate) fn native_bytes_decode(obj: i64, args: &[i64]) -> Option<i64> {
+    crate::modules::codecs::fast_bytes_decode(obj, args)
+}
+
 enum BytearrayExtendSource {
     Borrowed(&'static [u8]),
     Owned(Vec<u8>),

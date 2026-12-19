@@ -32,6 +32,11 @@ const NONE_TAG: i64 = 1;
 /// generated function unwinds with an exception in flight. Not a valid tagged
 /// value.
 const YIELD_ERROR_TAG: i64 = 2;
+/// Sentinel returned by a synthesized multi-return variant after it has
+/// written every element of a matching tuple/list return to the caller's out
+/// buffer. Low bits `101` are not a valid tagged value and differ from every
+/// special immediate and from [`YIELD_ERROR_TAG`].
+const MULTI_RETURN_SUCCESS_TAG: i64 = 5;
 const FALSE_TAG: i64 = 9;
 const TRUE_TAG: i64 = 17;
 /// Reserved special immediate for `NotImplemented` (special payload 3); see
@@ -486,6 +491,9 @@ struct Runtime {
     /// Phase-2 iteration unpacking helper (`hydro_iter_next_unpack`).
     iter_next_unpack: FuncId,
     next_value: FuncId,
+    /// `next(obj[, default])` fast entry: returns the value or
+    /// `YIELD_ERROR_TAG` with the exception already pending.
+    next_checked: FuncId,
     set_file: FuncId,
     set_line: FuncId,
     /// Fused frame entry/exit helpers used by generated function prologues
@@ -1110,6 +1118,15 @@ impl Runtime {
             )?,
             // `has_default` is a plain `i64` flag (1/0).
             next_value: declare_runtime(module, "hydro_next", &[i64t, i64t, i64t], Some(i64t))?,
+            // `has_default` is a plain `i64` flag (1/0). The checked variant
+            // returns `YIELD_ERROR_TAG` when an exception is pending instead
+            // of forcing generated code to poll the pending flag.
+            next_checked: declare_runtime(
+                module,
+                "hydro_next_checked",
+                &[i64t, i64t, i64t],
+                Some(i64t),
+            )?,
             set_file: declare_runtime(module, "hydro_set_file", &[ptr, ptr], None)?,
             set_line: declare_runtime(module, "hydro_set_line", &[i32t], None)?,
             // Fused frame entry: `(meta, base, capacity, sp, stack_high) -> token`.
@@ -1299,6 +1316,23 @@ pub(crate) fn lower_program_with_cold<M: Module>(
         symbols.insert(index as FunctionId, id);
     }
 
+    // Multi-value direct-return variants: one hidden symbol per (callee,
+    // arity) pair used by an immediately-unpacked tuple/list return. The
+    // normal function symbols and wrappers stay unchanged.
+    let variants_needed = discover_multi_return_variants(program);
+    let mut variants: HashMap<(FunctionId, usize), FuncId> = HashMap::new();
+    for &(callee_id, arity) in &variants_needed {
+        let function = &program.functions[callee_id as usize];
+        let mut param_types = vec![types::I64; function.params.len()];
+        param_types.push(ptr_ty);
+        let signature = make_signature(module, &param_types, Some(types::I64));
+        let name = format!("__hydro_mv_{callee_id}_{arity}");
+        let id = module
+            .declare_function(&name, Linkage::Local, &signature)
+            .map_err(|e| module_error(&format!("cannot declare variant {name}"), e))?;
+        variants.insert((callee_id, arity), id);
+    }
+
     // One trampoline per program function: `hydro_call` passes a uniform
     // `(argv)` pointer and expects an `i64` result, while the program
     // functions take their arguments individually. The wrappers live in the
@@ -1378,11 +1412,39 @@ pub(crate) fn lower_program_with_cold<M: Module>(
             &symbols,
             &wrappers,
             &full_wrappers,
+            &variants,
             &runtime,
             &mut consts,
             cold_isa
                 .as_ref()
                 .filter(|_| cold_functions.contains(&function.name)),
+            None,
+        )?;
+    }
+
+    for &(callee_id, arity) in &variants_needed {
+        let function = &program.functions[callee_id as usize];
+        let variant_id = variants.get(&(callee_id, arity)).copied().ok_or_else(|| {
+            CodegenError::new(format!(
+                "internal error: multi-return variant for function {callee_id}/{arity} was not declared"
+            ))
+        })?;
+        lower_function(
+            module,
+            program,
+            function,
+            callee_id,
+            definition_lines.get(&callee_id).copied().unwrap_or(0),
+            &symbols,
+            &wrappers,
+            &full_wrappers,
+            &variants,
+            &runtime,
+            &mut consts,
+            cold_isa
+                .as_ref()
+                .filter(|_| cold_functions.contains(&function.name)),
+            Some((arity, variant_id)),
         )?;
     }
 
@@ -1937,20 +1999,32 @@ fn lower_function<M: Module>(
     symbols: &HashMap<FunctionId, FuncId>,
     wrappers: &HashMap<FunctionId, FuncId>,
     full_wrappers: &HashMap<FunctionId, FuncId>,
+    variants: &HashMap<(FunctionId, usize), FuncId>,
     runtime: &Runtime,
     consts: &mut StaticData,
     cold_isa: Option<&OwnedTargetIsa>,
+    variant: Option<(usize, FuncId)>,
 ) -> Result<(), CodegenError> {
-    let func_id = *symbols.get(&index).ok_or_else(|| {
-        CodegenError::new(format!("internal error: function {index} was not declared"))
-    })?;
-
-    let signature = make_signature(
-        module,
-        &vec![types::I64; function.params.len()],
-        Some(types::I64),
-    );
     let ptr_ty = module.target_config().pointer_type();
+    let (func_id, signature, variant_arity) = match variant {
+        Some((arity, id)) => {
+            let mut param_types = vec![types::I64; function.params.len()];
+            param_types.push(ptr_ty);
+            let signature = make_signature(module, &param_types, Some(types::I64));
+            (id, signature, Some(arity))
+        }
+        None => {
+            let func_id = *symbols.get(&index).ok_or_else(|| {
+                CodegenError::new(format!("internal error: function {index} was not declared"))
+            })?;
+            let signature = make_signature(
+                module,
+                &vec![types::I64; function.params.len()],
+                Some(types::I64),
+            );
+            (func_id, signature, None)
+        }
+    };
 
     let module_name = program.module_of(index);
     let slots = function.locals.len();
@@ -2030,11 +2104,13 @@ fn lower_function<M: Module>(
             symbols,
             wrappers,
             full_wrappers,
+            variants,
             runtime,
             consts,
             frame_meta,
             first_exec_line,
             definition_line,
+            variant_arity,
             builder,
             ptr_ty,
             reserved,
@@ -2063,11 +2139,13 @@ fn lower_function<M: Module>(
             symbols,
             wrappers,
             full_wrappers,
+            variants,
             runtime,
             consts,
             frame_meta,
             first_exec_line,
             definition_line,
+            variant_arity,
             builder,
             ptr_ty,
             exact,
@@ -2943,6 +3021,96 @@ fn count_unpack_target(target: &UnpackTarget) -> usize {
     }
 }
 
+/// Whether evaluating `expr` yields a value that is already reachable without
+/// a fresh scratch-frame root: a local's own frame slot holds it, and literal
+/// immediates plus interned/global constants are kept alive by the runtime.
+/// Fresh heap objects (`Tuple`, `Complex`, `BigInt`) are deliberately excluded.
+fn expr_is_rooted_simple(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Local(_) => true,
+        ExprKind::Const(constant) => match constant {
+            Const::Bool(_)
+            | Const::None
+            | Const::Int(_)
+            | Const::Float(_)
+            | Const::NotImplemented
+            | Const::Ellipsis => true,
+            // Non-empty literals are interned with global roots; the empty
+            // spelling allocates a fresh object on each lowering.
+            Const::Str(text) => !text.is_empty(),
+            Const::Bytes(bytes) => !bytes.is_empty(),
+            // Heap/global reads can become the only reference to a value if a
+            // later operand mutates or deletes the owning slot.
+            Const::Global { .. } | Const::BigInt(_) | Const::Complex { .. } | Const::Tuple(_) => {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Compile-time truthiness of a side-effect-free constant condition.
+///
+/// Only `ExprKind::Const` literals whose evaluation has no user-visible effect
+/// qualify (`Global`, `Tuple` and other runtime constructors stay dynamic).
+/// `None`/`False`/`0`/empty `str`/empty `bytes` are falsy; every other handled
+/// constant is truthy, matching the runtime's immediate and interned-literal
+/// rules.
+fn constant_condition_truthiness(expr: &Expr) -> Option<bool> {
+    let ExprKind::Const(constant) = &expr.kind else {
+        return None;
+    };
+    match constant {
+        Const::Bool(value) => Some(*value),
+        Const::None => Some(false),
+        Const::Int(value) => Some(*value != 0),
+        Const::NotImplemented | Const::Ellipsis => Some(true),
+        Const::Str(text) => Some(!text.is_empty()),
+        Const::Bytes(bytes) => Some(!bytes.is_empty()),
+        _ => None,
+    }
+}
+
+/// Tagged-integer delta for adding (`op == Add`) or subtracting
+/// (`op == Sub`) a constant `payload` from a tagged int. Returns `None` when
+/// the constant or the negated constant cannot be represented as a tagged
+/// immediate (for example `TAGGED_INT_MIN` on a subtraction).
+fn tagged_int_const_delta(op: BinOp, payload: i64) -> Option<i64> {
+    if !(TAGGED_INT_MIN..=TAGGED_INT_MAX).contains(&payload) {
+        return None;
+    }
+    match op {
+        BinOp::Add => Some(payload << INT_TAG_SHIFT),
+        BinOp::Sub => {
+            let negated = payload.checked_neg()?;
+            if !(TAGGED_INT_MIN..=TAGGED_INT_MAX).contains(&negated) {
+                return None;
+            }
+            Some(negated << INT_TAG_SHIFT)
+        }
+        _ => None,
+    }
+}
+
+/// Identify a binary `+`/`-` expression with a tagged-integer constant
+/// operand: returns whether the right operand is the base and the signed
+/// tagged delta to apply to it. A constant left operand is only useful for
+/// commutative `+`; `-` would need negation of the variable operand.
+fn int_const_arith_delta(op: BinOp, lhs: &Expr, rhs: &Expr) -> Option<(bool, i64)> {
+    match (&rhs.kind, op) {
+        (ExprKind::Const(Const::Int(value)), BinOp::Add | BinOp::Sub) => {
+            tagged_int_const_delta(op, *value).map(|delta| (false, delta))
+        }
+        (_, BinOp::Add) => match &lhs.kind {
+            ExprKind::Const(Const::Int(value)) => {
+                tagged_int_const_delta(BinOp::Add, *value).map(|delta| (true, delta))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn count_stmt(stmt: &Stmt) -> usize {
     1 + match &stmt.kind {
         StmtKind::Expr(expr) => count_expr(expr),
@@ -3462,6 +3630,164 @@ fn body_has_handler(body: &[Stmt]) -> bool {
     })
 }
 
+/// Whether a statement tree contains a `return` of a tuple/list literal with
+/// exactly `arity` elements. A synthesized multi-return variant only needs to
+/// exist when the callee can reach such a return; every other path keeps the
+/// normal return value and the caller falls back to the regular unpack.
+fn body_returns_literal_of_arity(body: &[Stmt], arity: usize) -> bool {
+    body.iter().any(|stmt| match &stmt.kind {
+        StmtKind::Return(Some(expr)) => match &expr.kind {
+            ExprKind::Tuple(items) | ExprKind::List(items) => items.len() == arity,
+            _ => false,
+        },
+        StmtKind::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            body_returns_literal_of_arity(then_body, arity)
+                || body_returns_literal_of_arity(else_body, arity)
+        }
+        StmtKind::While {
+            body, else_body, ..
+        }
+        | StmtKind::ForRange {
+            body, else_body, ..
+        }
+        | StmtKind::ForEach {
+            body, else_body, ..
+        } => {
+            body_returns_literal_of_arity(body, arity)
+                || body_returns_literal_of_arity(else_body, arity)
+        }
+        StmtKind::Try {
+            body,
+            handlers,
+            else_body,
+            finally_body,
+        }
+        | StmtKind::TryStar {
+            body,
+            handlers,
+            else_body,
+            finally_body,
+        } => {
+            body_returns_literal_of_arity(body, arity)
+                || handlers
+                    .iter()
+                    .any(|handler| body_returns_literal_of_arity(&handler.body, arity))
+                || body_returns_literal_of_arity(else_body, arity)
+                || body_returns_literal_of_arity(finally_body, arity)
+        }
+        _ => false,
+    })
+}
+
+/// Key of the multi-return variant an unpack call needs, if any.
+///
+/// The literal RHS path (`a, b = b, a + 1`) is handled by the existing
+/// non-allocating lowering, so only a direct call to a fixed-signature plain
+/// program function that can return a matching tuple/list literal qualifies.
+fn multi_return_variant_key(
+    program: &Program,
+    targets: &[UnpackTarget],
+    value: &Expr,
+) -> Option<(FunctionId, usize)> {
+    if !targets
+        .iter()
+        .all(|target| matches!(target, UnpackTarget::Name(_) | UnpackTarget::Cell(_)))
+    {
+        return None;
+    }
+    if matches!(&value.kind, ExprKind::Tuple(_) | ExprKind::List(_)) {
+        return None;
+    }
+    let ExprKind::Call {
+        callee: Callee::Function(id),
+        ..
+    } = &value.kind
+    else {
+        return None;
+    };
+    let function = program.functions.get(*id as usize)?;
+    if function.capture_count != 0
+        || function.is_async
+        || function.is_generator
+        || function.has_dynamic_signature()
+    {
+        return None;
+    }
+    let arity = targets.len();
+    if !body_returns_literal_of_arity(&function.body, arity) {
+        return None;
+    }
+    Some((*id, arity))
+}
+
+fn collect_multi_return_variants_in_body(
+    program: &Program,
+    body: &[Stmt],
+    variants: &mut BTreeSet<(FunctionId, usize)>,
+) {
+    for stmt in body {
+        match &stmt.kind {
+            StmtKind::Unpack { targets, value } => {
+                if let Some(key) = multi_return_variant_key(program, targets, value) {
+                    variants.insert(key);
+                }
+            }
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_multi_return_variants_in_body(program, then_body, variants);
+                collect_multi_return_variants_in_body(program, else_body, variants);
+            }
+            StmtKind::While {
+                body, else_body, ..
+            }
+            | StmtKind::ForRange {
+                body, else_body, ..
+            }
+            | StmtKind::ForEach {
+                body, else_body, ..
+            } => {
+                collect_multi_return_variants_in_body(program, body, variants);
+                collect_multi_return_variants_in_body(program, else_body, variants);
+            }
+            StmtKind::Try {
+                body,
+                handlers,
+                else_body,
+                finally_body,
+            }
+            | StmtKind::TryStar {
+                body,
+                handlers,
+                else_body,
+                finally_body,
+            } => {
+                collect_multi_return_variants_in_body(program, body, variants);
+                for handler in handlers {
+                    collect_multi_return_variants_in_body(program, &handler.body, variants);
+                }
+                collect_multi_return_variants_in_body(program, else_body, variants);
+                collect_multi_return_variants_in_body(program, finally_body, variants);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn discover_multi_return_variants(program: &Program) -> BTreeSet<(FunctionId, usize)> {
+    let mut variants = BTreeSet::new();
+    for function in &program.functions {
+        collect_multi_return_variants_in_body(program, &function.body, &mut variants);
+    }
+    variants
+}
+
 /// Number of shadow-frame slots reserved for one function.
 ///
 /// Every local and the return slot always own a slot. Temporary roots grow
@@ -3762,6 +4088,8 @@ struct Lower<'a, 'b, M: Module> {
     symbols: &'a HashMap<FunctionId, FuncId>,
     wrappers: &'a HashMap<FunctionId, FuncId>,
     full_wrappers: &'a HashMap<FunctionId, FuncId>,
+    /// Synthesized multi-value return variants, keyed by (callee, arity).
+    variants: &'a HashMap<(FunctionId, usize), FuncId>,
     runtime: &'a Runtime,
     /// Program-wide read-only byte constants (names, module keys, literals).
     static_data: &'a mut StaticData,
@@ -3780,9 +4108,6 @@ struct Lower<'a, 'b, M: Module> {
     /// Address of the exported Latin-1 character cache, loaded once per
     /// function entry for inline `str[int]`.
     char_cache_var: Variable,
-    /// Address of the global line-trace-active flag, loaded once per function
-    /// entry so statements only call `hydro_set_line` when tracing is on.
-    trace_flag_var: Variable,
     /// Data symbol addresses materialised inside this function.
     data_values: HashMap<DataId, ir::GlobalValue>,
     /// Active fast-loop state (innermost simple range loop), if any.
@@ -3802,6 +4127,16 @@ struct Lower<'a, 'b, M: Module> {
     /// Whether this body pushes handler contexts, making `handler_base`
     /// meaningful.
     needs_handler_unwind: bool,
+    /// Current runtime handler depth along the lowered control-flow path.
+    /// Updated statically around every emitted push/pop/truncate so captured
+    /// depths follow the actual runtime stack even across paths that enter a
+    /// `finally` with different active contexts.
+    current_handler_depth: Variable,
+    /// Arity when this lowering is a synthesized multi-return variant body.
+    variant_arity: Option<usize>,
+    /// The variant's caller-owned out-buffer pointer parameter (entry block
+    /// SSA value), available while lowering `return` statements.
+    variant_out_ptr: Option<Value>,
     /// Explicit, 8-byte-aligned stack slot backing the precise shadow frame.
     root_slot: StackSlot,
     /// Root slot base address computed once in the entry block so every root
@@ -3890,25 +4225,32 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         symbols: &'a HashMap<FunctionId, FuncId>,
         wrappers: &'a HashMap<FunctionId, FuncId>,
         full_wrappers: &'a HashMap<FunctionId, FuncId>,
+        variants: &'a HashMap<(FunctionId, usize), FuncId>,
         runtime: &'a Runtime,
         static_data: &'a mut StaticData,
         frame_meta: DataId,
         first_line: u32,
         definition_line: u32,
+        variant_arity: Option<usize>,
         mut builder: FunctionBuilder<'b>,
         ptr_ty: ir::Type,
         layout: (usize, usize, usize),
     ) -> Result<Lower<'a, 'b, M>, CodegenError> {
         let locals = function.locals.len();
+        let needs_handler_unwind = body_has_handler(&function.body);
         let ret_var = Variable::from_u32(locals as u32);
         let safepoint_counter = Variable::from_u32(locals as u32 + 1);
         let handler_base = Variable::from_u32(locals as u32 + 2);
         let line_cache = Variable::from_u32(locals as u32 + 3);
         let root_token = Variable::from_u32(locals as u32 + 4);
         let char_cache_var = Variable::from_u32(locals as u32 + 5);
-        let trace_flag_var = Variable::from_u32(locals as u32 + 6);
         let trace_line_cache = Variable::from_u32(locals as u32 + 7);
-        let temp_var_base = locals as u32 + 8;
+        let current_handler_depth = if needs_handler_unwind {
+            Variable::from_u32(locals as u32 + 8)
+        } else {
+            handler_base
+        };
+        let temp_var_base = locals as u32 + if needs_handler_unwind { 9 } else { 8 };
 
         let (capacity, temp_roots, scratch_roots) = layout;
         let capacity = capacity.max(1);
@@ -3942,6 +4284,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             symbols,
             wrappers,
             full_wrappers,
+            variants,
             runtime,
             static_data,
             frame_meta,
@@ -3952,7 +4295,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             ret_var,
             safepoint_counter,
             char_cache_var,
-            trace_flag_var,
             data_values: HashMap::new(),
             fast_loop: None,
             fast_in_call: false,
@@ -3961,7 +4303,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             exc_target: ExcTarget::Function,
             current_exc: None,
             handler_base,
-            needs_handler_unwind: body_has_handler(&function.body),
+            needs_handler_unwind,
+            current_handler_depth,
+            variant_arity,
+            variant_out_ptr: None,
             root_slot,
             root_base: None,
             root_token,
@@ -4010,7 +4355,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.builder.declare_var(self.line_cache, types::I64);
         self.builder.declare_var(self.trace_line_cache, types::I64);
         self.builder.declare_var(self.char_cache_var, self.ptr_ty);
-        self.builder.declare_var(self.trace_flag_var, self.ptr_ty);
         for index in 0..self.locals.len() {
             self.builder
                 .declare_var(Variable::from_u32(index as u32), types::I64);
@@ -4042,19 +4386,30 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.builder.def_var(self.trace_line_cache, zero);
         let char_cache = self.data_addr(self.runtime.char_cache);
         self.builder.def_var(self.char_cache_var, char_cache);
-        let trace_flag = self.data_addr(self.runtime.trace_line_active);
-        self.builder.def_var(self.trace_flag_var, trace_flag);
         // Handler contexts of enclosing callers stay on the runtime stack;
         // leaving this function unwinds only to this baseline. Functions
         // without a `try` cannot push a handler, so they skip both runtime
         // calls entirely.
         if self.needs_handler_unwind {
             self.builder.declare_var(self.handler_base, types::I64);
+            self.builder
+                .declare_var(self.current_handler_depth, types::I64);
             let handler_base = self.call_rt(self.runtime.exc_handler_depth, &[])?;
             self.builder.def_var(self.handler_base, handler_base);
+            self.builder
+                .def_var(self.current_handler_depth, handler_base);
         }
 
         let entry_params = self.builder.block_params(entry).to_vec();
+        if self.variant_arity.is_some() {
+            let out_ptr = *entry_params.get(self.params.len()).ok_or_else(|| {
+                CodegenError::new(format!(
+                    "internal error: multi-return variant '{}' has no out-buffer parameter",
+                    self.name
+                ))
+            })?;
+            self.variant_out_ptr = Some(out_ptr);
+        }
         for (position, param) in self.params.iter().enumerate() {
             let var = self.local_var(param.local)?;
             let function_name = self.name;
@@ -5332,14 +5687,18 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let counter = self.builder.use_var(self.safepoint_counter);
         let next = self.builder.ins().iadd_imm(counter, 1);
         self.builder.def_var(self.safepoint_counter, next);
-        let masked = self.builder.ins().band_imm(next, 63);
-        let not_due = self.builder.ins().icmp_imm(IntCC::NotEqual, masked, 0);
+        // Counter runs 1..=64 and resets to 0 in the poll block: a direct
+        // compare against 64 replaces the mask+zero test pair on every
+        // iteration while still polling exactly every 64th backedge.
+        let due = self.builder.ins().icmp_imm(IntCC::Equal, next, 64);
         let poll = self.builder.create_block();
         let after = self.builder.create_block();
-        self.builder.ins().brif(not_due, after, &[], poll, &[]);
+        self.builder.ins().brif(due, poll, &[], after, &[]);
         self.switch_to(poll);
         self.emit_safepoint();
         if !self.terminated {
+            let zero = self.builder.ins().iconst(types::I64, 0);
+            self.builder.def_var(self.safepoint_counter, zero);
             self.builder.ins().jump(after, &[]);
         }
         self.switch_to(after);
@@ -5366,19 +5725,47 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .ok_or_else(|| CodegenError::new(format!("internal error: unknown cleanup id {id}")))
     }
 
+    /// Update the tracked runtime handler depth after an emitted push/pop.
+    fn shift_handler_depth(&mut self, delta: i64) {
+        if !self.needs_handler_unwind {
+            return;
+        }
+        let depth = self.builder.use_var(self.current_handler_depth);
+        let next = self.builder.ins().iadd_imm(depth, delta);
+        self.builder.def_var(self.current_handler_depth, next);
+    }
+
     /// Capture the current runtime handler depth in a fresh variable.
+    ///
+    /// The runtime stack depth changes only at generated push/pop/truncate
+    /// sites, all of which update `current_handler_depth` statically. This
+    /// keeps captured depths exact even when different paths enter the same
+    /// `finally` with different active handler contexts, while emitting no
+    /// runtime `hydro_exc_handler_depth` calls on hot entries. Functions with
+    /// no handler region never capture a depth: every unwind is a no-op
+    /// because the function cannot change the stack.
     fn capture_handler_depth(&mut self) -> Result<Variable, CodegenError> {
-        let var = self.temp_var()?;
-        let depth = self.call_rt(self.runtime.exc_handler_depth, &[])?;
-        self.define_var(var, depth)?;
+        if !self.needs_handler_unwind {
+            return Ok(self.handler_base);
+        }
+        let var = self.scratch_variable(types::I64);
+        let depth = self.builder.use_var(self.current_handler_depth);
+        self.builder.def_var(var, depth);
         Ok(var)
     }
 
     /// Pop handler contexts down to the absolute `depth` variable.
     fn emit_handler_unwind(&mut self, depth: Variable) -> Result<(), CodegenError> {
-        let depth = self.builder.use_var(depth);
+        if !self.needs_handler_unwind {
+            return Ok(());
+        }
+        let depth_value = self.builder.use_var(depth);
         let id = self.runtime.exc_handler_truncate;
-        self.call_rt(id, &[depth])?;
+        self.call_rt(id, &[depth_value])?;
+        // `hydro_exc_handler_truncate` leaves the runtime stack at `depth`
+        // (or a shorter stack when it was already below it).
+        self.builder
+            .def_var(self.current_handler_depth, depth_value);
         Ok(())
     }
 
@@ -5391,6 +5778,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         };
         let id = self.runtime.exc_handler_push;
         self.call_rt(id, &[value])?;
+        self.shift_handler_depth(1);
         self.jump(entry);
         Ok(())
     }
@@ -5812,7 +6200,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         if self.terminated {
             return Ok(());
         }
-        let flag_addr = self.builder.use_var(self.trace_flag_var);
+        // Re-materialise the global address at each check instead of keeping
+        // it in a variable spilled across runtime calls: with the address
+        // local to this load the backend folds it into a direct RIP-relative
+        // compare/test, saving two instructions on every traced-line check.
+        let flag_addr = self.data_addr(self.runtime.trace_line_active);
         let active = self.load_word(flag_addr, 0);
         let is_active = self.builder.ins().icmp_imm(IntCC::NotEqual, active, 0);
         let call = self.builder.create_block();
@@ -5892,40 +6284,202 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.truthy_cond(value)
     }
 
-    fn truthy_cond(&mut self, value: Value) -> Result<Value, CodegenError> {
-        // The immediates decide truthiness without the runtime: `None`,
-        // `False` and the integer `0` are false, `True` and every other tagged
-        // integer are true. Only heap values (floats, containers, instances)
-        // need `hydro_truthy`, which the slow block calls.
-        let is_none = self.builder.ins().icmp_imm(IntCC::Equal, value, NONE_TAG);
-        let is_false = self.builder.ins().icmp_imm(IntCC::Equal, value, FALSE_TAG);
-        let is_true = self.builder.ins().icmp_imm(IntCC::Equal, value, TRUE_TAG);
-        let tag = self.builder.ins().band_imm(value, TAG_MASK);
-        let is_int = self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_INT);
-        let is_false_now = self.builder.ins().bor(is_none, is_false);
-        let known = self.builder.ins().bor(is_int, is_true);
-        let known = self.builder.ins().bor(known, is_false_now);
-        let int_nonzero = self.builder.ins().icmp_imm(IntCC::NotEqual, value, 0);
-        let int_truth = self.builder.ins().band(is_int, int_nonzero);
-        let fast_truth = self.builder.ins().bor(is_true, int_truth);
+    /// Lowers a condition expression to an I8 truthiness flag. Comparisons
+    /// take a fused branch path: both-int operands compare their tagged
+    /// payloads directly without materialising `True`/`False` and re-dispatching
+    /// through `truthy_cond`; float operands keep their inline fcmp path; any
+    /// protocol operand calls the generic comparison and then runs the normal
+    /// truthiness protocol on its result.
+    fn lower_condition(&mut self, expr: &'a Expr) -> Result<Value, CodegenError> {
+        if let ExprKind::Bin { op, lhs, rhs } = &expr.kind {
+            if matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) {
+                return self.lower_comparison_condition(*op, lhs, rhs);
+            }
+        }
+        let value = self.lower_expr(expr)?;
+        self.truthy_cond_typed(expr, value)
+    }
 
+    /// Condition-only comparison lowering (see [`Self::lower_condition`]).
+    fn lower_comparison_condition(
+        &mut self,
+        op: BinOp,
+        lhs_expr: &'a Expr,
+        rhs_expr: &'a Expr,
+    ) -> Result<Value, CodegenError> {
+        let (condition_code, float_code) = match op {
+            BinOp::Eq => (IntCC::Equal, FloatCC::Equal),
+            BinOp::Ne => (IntCC::NotEqual, FloatCC::NotEqual),
+            BinOp::Lt => (IntCC::SignedLessThan, FloatCC::LessThan),
+            BinOp::Le => (IntCC::SignedLessThanOrEqual, FloatCC::LessThanOrEqual),
+            BinOp::Gt => (IntCC::SignedGreaterThan, FloatCC::GreaterThan),
+            BinOp::Ge => (IntCC::SignedGreaterThanOrEqual, FloatCC::GreaterThanOrEqual),
+            _ => {
+                return Err(CodegenError::new(
+                    "internal error: non-comparison operator on condition path",
+                ))
+            }
+        };
+        let root_operands = !(expr_is_rooted_simple(lhs_expr) && expr_is_rooted_simple(rhs_expr));
+        let mark = self.scratch_mark();
+        let lhs = self.lower_expr(lhs_expr)?;
+        if root_operands {
+            self.scratch_push(lhs)?;
+        }
+        let rhs = self.lower_expr(rhs_expr)?;
+        if root_operands {
+            self.scratch_push(rhs)?;
+        }
+        let result = self.lower_comparison_truth(op, condition_code, float_code, lhs, rhs)?;
+        if root_operands {
+            self.scratch_release(mark)?;
+        }
+        Ok(result)
+    }
+
+    fn lower_comparison_truth(
+        &mut self,
+        op: BinOp,
+        condition_code: IntCC,
+        float_code: FloatCC,
+        lhs: Value,
+        rhs: Value,
+    ) -> Result<Value, CodegenError> {
+        let operands_tagged = self.int_operands_tagged(lhs, rhs);
+        let fast_block = self.builder.create_block();
+        let slow_block = self.builder.create_block();
+        let non_int = self.builder.create_block();
+        let heap_dispatch = self.builder.create_block();
+        let float_block = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I8);
+        self.builder
+            .ins()
+            .brif(operands_tagged, fast_block, &[], non_int, &[]);
+
+        self.switch_to(fast_block);
+        // Tagged integers are shifted left by three with zero low bits, so
+        // their signed order and equality are identical to the payload order.
+        let condition = self.builder.ins().icmp(condition_code, lhs, rhs);
+        self.builder
+            .ins()
+            .jump(join, &[ir::BlockArg::from(condition)]);
+        self.terminated = true;
+
+        self.switch_to(non_int);
+        let lhs_heap = self.is_heap_value(lhs);
+        let rhs_heap = self.is_heap_value(rhs);
+        let both_heap = self.builder.ins().band(lhs_heap, rhs_heap);
+        self.builder
+            .ins()
+            .brif(both_heap, heap_dispatch, &[], slow_block, &[]);
+
+        self.switch_to(heap_dispatch);
+        let float_lhs_ptr = self.builder.ins().band_imm(lhs, !TAG_MASK);
+        let float_rhs_ptr = self.builder.ins().band_imm(rhs, !TAG_MASK);
+        let float_lhs_kind = self.load_kind(float_lhs_ptr, OBJ_KIND_OFFSET);
+        let float_rhs_kind = self.load_kind(float_rhs_ptr, OBJ_KIND_OFFSET);
+        let float_lhs_is_float =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, float_lhs_kind, i64::from(KIND_FLOAT));
+        let float_rhs_is_float =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, float_rhs_kind, i64::from(KIND_FLOAT));
+        let both_float = self
+            .builder
+            .ins()
+            .band(float_lhs_is_float, float_rhs_is_float);
+        self.builder
+            .ins()
+            .brif(both_float, float_block, &[], slow_block, &[]);
+
+        self.switch_to(float_block);
+        let float_lhs_data = self.load_word(float_lhs_ptr, OBJ_DATA_OFFSET);
+        let float_rhs_data = self.load_word(float_rhs_ptr, OBJ_DATA_OFFSET);
+        let float_lhs_value =
+            self.builder
+                .ins()
+                .load(types::F64, MemFlags::new(), float_lhs_data, 0);
+        let float_rhs_value =
+            self.builder
+                .ins()
+                .load(types::F64, MemFlags::new(), float_rhs_data, 0);
+        let float_condition = self
+            .builder
+            .ins()
+            .fcmp(float_code, float_lhs_value, float_rhs_value);
+        self.builder
+            .ins()
+            .jump(join, &[ir::BlockArg::from(float_condition)]);
+        self.terminated = true;
+
+        self.switch_to(slow_block);
+        let code = self.builder.ins().iconst(types::I32, op.code() as i64);
+        let id = self.runtime.binop;
+        let slow_value = self.call_rt(id, &[code, lhs, rhs])?;
+        self.emit_exc_check()?;
+        let truth = self.truthy_cond(slow_value)?;
+        self.builder.ins().jump(join, &[ir::BlockArg::from(truth)]);
+        self.terminated = true;
+
+        self.switch_to(join);
+        self.builder
+            .block_params(join)
+            .first()
+            .copied()
+            .ok_or_else(|| {
+                CodegenError::new("internal error: comparison condition join has no parameter")
+            })
+    }
+
+    fn truthy_cond(&mut self, value: Value) -> Result<Value, CodegenError> {
+        // Only heap values can carry user truthiness (`__bool__`/`__len__`,
+        // including a user comparison result), so they take the runtime slow
+        // block. Every other representation is decided inline: tagged ints
+        // are truthy iff nonzero, and special immediates are truthy above
+        // `False` (`None`/`False` are falsy; `True`, `NotImplemented` and
+        // `Ellipsis` are truthy). The fast path does no shadow-root stores or
+        // exception polls; those stay confined to the slow block.
+        let tag = self.builder.ins().band_imm(value, TAG_MASK);
+        let is_heap = self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_HEAP);
         let slow_block = self.builder.create_block();
         let fast_block = self.builder.create_block();
         let join = self.builder.create_block();
         self.builder.append_block_param(join, types::I8);
         self.builder
             .ins()
-            .brif(known, fast_block, &[], slow_block, &[]);
+            .brif(is_heap, slow_block, &[], fast_block, &[]);
 
         self.switch_to(fast_block);
+        let is_int = self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_INT);
+        let int_nonzero = self.builder.ins().icmp_imm(IntCC::NotEqual, value, 0);
+        let special_truth =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThan, value, FALSE_TAG);
+        let fast_truth = self
+            .builder
+            .ins()
+            .select(is_int, int_nonzero, special_truth);
         self.builder
             .ins()
             .jump(join, &[ir::BlockArg::from(fast_truth)]);
         self.terminated = true;
 
         self.switch_to(slow_block);
+        // The truthiness helper can invoke user `__bool__`/`__len__` and
+        // allocate, so root the tested value and any deferred fast-loop roots
+        // immediately before the call. This cost stays off the immediate path.
+        let mark = self.scratch_mark();
+        self.scratch_push(value)?;
         let id = self.runtime.truthy;
         let truth = self.call_rt(id, &[value])?;
+        self.scratch_release(mark)?;
         // The instance protocol (`__bool__`/`__len__`) can raise; route the
         // pending exception to the current handler before branching.
         self.emit_exc_check()?;
@@ -5936,13 +6490,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.terminated = true;
 
         self.switch_to(join);
-        let condition = self
-            .builder
+        self.builder
             .block_params(join)
             .first()
             .copied()
-            .ok_or_else(|| CodegenError::new("internal error: truthy join has no parameter"))?;
-        Ok(self.builder.ins().icmp_imm(IntCC::NotEqual, condition, 0))
+            .ok_or_else(|| CodegenError::new("internal error: truthy join has no parameter"))
     }
 
     fn lower_stmts(&mut self, body: &'a [Stmt]) -> Result<(), CodegenError> {
@@ -6073,15 +6625,35 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 // CPython's `__iadd__`/`__add__` protocol for exact ints.
                 // Statically float (or otherwise typed) targets take the fused
                 // unboxed float path below.
-                let result = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod)
+                let guarded_int = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod)
                     && matches!(target_ty, Some(Type::Int) | Some(Type::Any) | None)
-                    && matches!(value_ty, Type::Int | Type::Any)
-                {
+                    && matches!(value_ty, Type::Int | Type::Any);
+                let const_delta = if guarded_int {
+                    match &value.kind {
+                        ExprKind::Const(Const::Int(payload)) => {
+                            tagged_int_const_delta(*op, *payload)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let result = if guarded_int {
                     // Python evaluates the right-hand side before the read of
                     // the target; for a local the read has no side effects.
                     let rhs = self.lower_expr(value)?;
                     let lhs = self.builder.use_var(var);
-                    if target_ty == Some(Type::Int) && value_ty == Type::Int {
+                    let slow_id = if target_ty == Some(Type::Int) && value_ty == Type::Int {
+                        self.runtime.binop
+                    } else {
+                        self.runtime.inplace_binop
+                    };
+                    if let Some(delta) = const_delta {
+                        // `i += 1` / `i -= 1`: add the tagged delta directly
+                        // with one signed tagged-range check instead of
+                        // untagging and retagging both operands.
+                        self.lower_guarded_int_const_arith(*op, lhs, rhs, lhs, delta, slow_id)?
+                    } else if target_ty == Some(Type::Int) && value_ty == Type::Int {
                         // Both operands are statically `int`: exact tagged
                         // values stay on the arithmetic binop fallback.
                         self.lower_int_arith(*op, lhs, rhs)?
@@ -6112,9 +6684,14 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 // skipped above) and exception-line behavior identical.
                 if fold_true_wrapper {
                     self.lower_stmts(then_body.as_slice())?;
+                } else if let Some(truthy) = constant_condition_truthiness(cond) {
+                    if truthy {
+                        self.lower_stmts(then_body.as_slice())?;
+                    } else {
+                        self.lower_stmts(else_body.as_slice())?;
+                    }
                 } else {
-                    let condition = self.lower_expr(cond)?;
-                    let branch = self.truthy_cond_typed(cond, condition)?;
+                    let branch = self.lower_condition(cond)?;
                     let then_block = self.builder.create_block();
                     let else_block = self.builder.create_block();
                     let after = self.builder.create_block();
@@ -6139,50 +6716,66 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 body,
                 else_body,
             } => {
-                let condition_block = self.builder.create_block();
-                let body_block = self.builder.create_block();
-                // A false condition falls into `else`; `break` jumps to
-                // `after`, skipping it. Loops without `else` keep their
-                // original shape (exhaustion goes straight to `after`).
-                let has_else = !else_body.is_empty();
-                let after = self.builder.create_block();
-                let else_block = if has_else {
-                    self.builder.create_block()
-                } else {
-                    after
-                };
-                let handler_depth = self.capture_handler_depth()?;
-                self.jump(condition_block);
-                self.switch_to(condition_block);
-                // Backedge landing pad: poll every 64th iteration before
-                // re-checking the condition (or on first entry).
-                self.emit_loop_safepoint();
-                let condition = self.lower_expr(cond)?;
-                let branch = self.truthy_cond_typed(cond, condition)?;
-                self.builder
-                    .ins()
-                    .brif(branch, body_block, &[], else_block, &[]);
-                self.loops.push(LoopTargets {
-                    break_block: after,
-                    continue_block: condition_block,
-                    handler_depth,
-                });
-                self.switch_to(body_block);
-                self.lower_stmts(body.as_slice())?;
-                if !self.terminated {
-                    self.jump(condition_block);
-                }
-                self.loops.pop();
-                if has_else {
-                    // `else` is outside the loop: `break`/`continue` inside
-                    // it target an enclosing loop.
-                    self.switch_to(else_block);
+                let truthy = constant_condition_truthiness(cond);
+                if truthy == Some(false) {
+                    // `while False:` never enters the loop or polls a
+                    // safepoint; its `else` body runs once with its own
+                    // per-statement traces.
                     self.lower_stmts(else_body.as_slice())?;
-                    if !self.terminated {
-                        self.jump(after);
+                } else {
+                    let condition_block = self.builder.create_block();
+                    let body_block = self.builder.create_block();
+                    // A false condition falls into `else`; `break` jumps to
+                    // `after`, skipping it. Loops without `else` keep their
+                    // original shape (exhaustion goes straight to `after`).
+                    // A constant-true loop can never exhaust, so its `else`
+                    // is unreachable and is not emitted.
+                    let has_else = !else_body.is_empty() && truthy != Some(true);
+                    let after = self.builder.create_block();
+                    let else_block = if has_else {
+                        self.builder.create_block()
+                    } else {
+                        after
+                    };
+                    let handler_depth = self.capture_handler_depth()?;
+                    self.jump(condition_block);
+                    self.switch_to(condition_block);
+                    // Backedge landing pad: poll every 64th iteration before
+                    // re-checking the condition (or on first entry).
+                    self.emit_loop_safepoint();
+                    if truthy == Some(true) {
+                        // `while True:` keeps the backedge safepoint and the
+                        // break/continue targets, but skips condition lowering,
+                        // truthiness dispatch and the pending-exception poll.
+                        self.jump(body_block);
+                    } else {
+                        let branch = self.lower_condition(cond)?;
+                        self.builder
+                            .ins()
+                            .brif(branch, body_block, &[], else_block, &[]);
                     }
+                    self.loops.push(LoopTargets {
+                        break_block: after,
+                        continue_block: condition_block,
+                        handler_depth,
+                    });
+                    self.switch_to(body_block);
+                    self.lower_stmts(body.as_slice())?;
+                    if !self.terminated {
+                        self.jump(condition_block);
+                    }
+                    self.loops.pop();
+                    if has_else {
+                        // `else` is outside the loop: `break`/`continue` inside
+                        // it target an enclosing loop.
+                        self.switch_to(else_block);
+                        self.lower_stmts(else_body.as_slice())?;
+                        if !self.terminated {
+                            self.jump(after);
+                        }
+                    }
+                    self.switch_to(after);
                 }
-                self.switch_to(after);
             }
             StmtKind::ForRange {
                 var,
@@ -6609,22 +7202,70 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         self.scratch_release(mark)?;
                     }
                     _ => {
-                        let value = self.lower_expr(value)?;
-                        if literal_items.is_none() && simple_targets {
-                            self.lower_unpack_fast(targets.as_slice(), value)?;
+                        let lowered_variant = if literal_items.is_none() && simple_targets {
+                            self.try_lower_multi_return_unpack(targets.as_slice(), value)?
                         } else {
-                            self.bind_unpack(targets.as_slice(), value)?;
+                            false
+                        };
+                        if !lowered_variant {
+                            let value = self.lower_expr(value)?;
+                            if literal_items.is_none() && simple_targets {
+                                self.lower_unpack_fast(targets.as_slice(), value)?;
+                            } else {
+                                self.bind_unpack(targets.as_slice(), value)?;
+                            }
                         }
                     }
                 }
             }
             StmtKind::Return(value) => {
-                let value = match value {
-                    Some(expr) => self.lower_expr(expr)?,
-                    None => self.none(),
-                };
-                self.define_var(self.ret_var, value)?;
-                self.emit_return()?;
+                let mut handled_multi_return = false;
+                if let Some(arity) = self.variant_arity {
+                    let matching_items = match value {
+                        Some(expr) => match &expr.kind {
+                            ExprKind::Tuple(items) | ExprKind::List(items)
+                                if items.len() == arity =>
+                            {
+                                Some(items.as_slice())
+                            }
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    if let Some(items) = matching_items {
+                        let out_ptr = self.variant_out_ptr.ok_or_else(|| {
+                            CodegenError::new(
+                                "internal error: multi-return variant missing its out buffer",
+                            )
+                        })?;
+                        for (index, item) in items.iter().enumerate() {
+                            let item_value = self.lower_expr(item)?;
+                            let offset = i32::try_from(index * 8).map_err(|_| {
+                                CodegenError::new(
+                                    "internal error: multi-return slot offset out of range",
+                                )
+                            })?;
+                            self.builder
+                                .ins()
+                                .store(MemFlags::new(), item_value, out_ptr, offset);
+                        }
+                        let success = self
+                            .builder
+                            .ins()
+                            .iconst(types::I64, MULTI_RETURN_SUCCESS_TAG);
+                        self.define_var(self.ret_var, success)?;
+                        self.emit_return()?;
+                        handled_multi_return = true;
+                    }
+                }
+                if !handled_multi_return {
+                    let value = match value {
+                        Some(expr) => self.lower_expr(expr)?,
+                        None => self.none(),
+                    };
+                    self.define_var(self.ret_var, value)?;
+                    self.emit_return()?;
+                }
             }
             StmtKind::Break => {
                 self.emit_break()?;
@@ -6634,6 +7275,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             }
             StmtKind::Pass => {}
             StmtKind::Yield { value } => {
+                // A local slot or interned/global constant already roots the
+                // yielded value; only a freshly computed expression needs a
+                // scratch root across `hydro_yield_checked`.
+                let needs_root = value
+                    .as_ref()
+                    .is_some_and(|expr| !expr_is_rooted_simple(expr));
                 let value = match value {
                     Some(expr) => self.lower_expr(expr)?,
                     None => self.none(),
@@ -6641,11 +7288,18 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 // Statement form: the value sent on resume is discarded.
                 // `yield` in an expression position uses `ExprKind::Yield`
                 // instead, which keeps the sent value.
-                let mark = self.scratch_mark();
-                self.scratch_push(value)?;
+                let mark = if needs_root {
+                    let mark = self.scratch_mark();
+                    self.scratch_push(value)?;
+                    Some(mark)
+                } else {
+                    None
+                };
                 let id = self.runtime.yield_value;
                 let sent = self.call_rt(id, &[value])?;
-                self.scratch_release(mark)?;
+                if let Some(mark) = mark {
+                    self.scratch_release(mark)?;
+                }
                 self.emit_yield_error_check(sent)?;
             }
             StmtKind::Raise { exc, msg, cause } => {
@@ -7590,7 +8244,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 .icmp(IntCC::SignedLessThanOrEqual, room, negative_step)
         };
         guard = self.builder.ins().band(guard, no_overflow);
-        let trace_addr = self.builder.use_var(self.trace_flag_var);
+        let trace_addr = self.data_addr(self.runtime.trace_line_active);
         let trace_value = self.load_word(trace_addr, 0);
         let no_trace = self.builder.ins().icmp_imm(IntCC::Equal, trace_value, 0);
         guard = self.builder.ins().band(guard, no_trace);
@@ -7780,7 +8434,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 .stack_load(types::I64, save_slot, (index * 8) as i32);
             self.builder.def_var(*var, value);
         }
-        let trace_addr = self.builder.use_var(self.trace_flag_var);
+        let trace_addr = self.data_addr(self.runtime.trace_line_active);
         let trace_value = self.load_word(trace_addr, 0);
         let tracing = self.builder.ins().icmp_imm(IntCC::NotEqual, trace_value, 0);
         let resume = self.builder.create_block();
@@ -8286,14 +8940,38 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             None => None,
         };
 
-        let mark = self.scratch_mark();
-        let iterable = self.lower_expr(iterable)?;
-        self.scratch_push(iterable)?;
-        let iterator = self.call_rt(self.runtime.iter_new, &[iterable])?;
-        let iter_var = self.temp_var()?;
-        self.define_var(iter_var, iterator)?;
-        self.scratch_release(mark)?;
-        self.emit_exc_check()?;
+        // A direct call to a plain generator function already produces its own
+        // iterator (`iter(gen) is gen`), so skip the `hydro_iter_new` wrapper.
+        // Dynamic/local iterables and async generators keep the generic path.
+        let direct_generator = matches!(
+            &iterable.kind,
+            ExprKind::Call {
+                callee: Callee::Function(id),
+                ..
+            } if self.program.functions.get(*id as usize).is_some_and(|function| {
+                function.is_generator && !function.is_async
+            })
+        );
+        let iter_var;
+        if direct_generator {
+            let iterator = self.lower_expr(iterable)?;
+            iter_var = self.temp_var()?;
+            self.define_var(iter_var, iterator)?;
+        } else {
+            let root_iterable = !expr_is_rooted_simple(iterable);
+            let mark = self.scratch_mark();
+            let iterable = self.lower_expr(iterable)?;
+            if root_iterable {
+                self.scratch_push(iterable)?;
+            }
+            let iterator = self.call_rt(self.runtime.iter_new, &[iterable])?;
+            iter_var = self.temp_var()?;
+            self.define_var(iter_var, iterator)?;
+            if root_iterable {
+                self.scratch_release(mark)?;
+            }
+            self.emit_exc_check()?;
+        }
 
         // The yielded value or unpacked element slots live in a stack array
         // created once before the loop starts and cleared after it ends. The
@@ -8320,6 +8998,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
 
         let next_block = self.builder.create_block();
         let body_block = self.builder.create_block();
+        let exhausted_check = self.builder.create_block();
         // Iterator exhaustion enters `else`; `break` jumps to `after`,
         // skipping it. Loops without `else` keep their original shape.
         let has_else = !else_body.is_empty();
@@ -8353,27 +9032,19 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 self.call_rt(id, &[iterator, addr])?
             }
         };
-        // `0` means the iterator is exhausted or failed. The unpack ABI
-        // returns `1` only on a successful row with no pending exception, so
-        // the exception query only runs on the exhausted/cold edge rather
-        // than on every hot iteration.
+        // `0` means the iterator is exhausted, or an error with the exception
+        // pending (a produced item never carries one; the unpack ABI returns
+        // `1` only on a successful row). Only that branch polls the pending
+        // flag, so every yielded item skips a runtime call.
         let exhausted = self.builder.ins().icmp_imm(IntCC::Equal, produced, 0);
-        if fused_unpack.is_some() {
-            let check_error = self.builder.create_block();
-            self.builder
-                .ins()
-                .brif(exhausted, check_error, &[], body_block, &[]);
-            self.switch_to(check_error);
-            self.emit_exc_check()?;
-            if !self.terminated {
-                self.builder.ins().jump(else_block, &[]);
-                self.terminated = true;
-            }
-        } else {
-            self.emit_exc_check()?;
-            self.builder
-                .ins()
-                .brif(exhausted, else_block, &[], body_block, &[]);
+        self.builder
+            .ins()
+            .brif(exhausted, exhausted_check, &[], body_block, &[]);
+
+        self.switch_to(exhausted_check);
+        self.emit_exc_check()?;
+        if !self.terminated {
+            self.jump(else_block);
         }
 
         self.loops.push(LoopTargets {
@@ -8569,13 +9240,18 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
 
         // The iterable is evaluated once per execution of this level, in the
         // block inherited from the enclosing clause.
+        let root_iterable = !expr_is_rooted_simple(&clause.iterable);
         let mark = self.scratch_mark();
         let iterable = self.lower_expr(&clause.iterable)?;
-        self.scratch_push(iterable)?;
+        if root_iterable {
+            self.scratch_push(iterable)?;
+        }
         let iterator = self.call_rt(self.runtime.iter_new, &[iterable])?;
         let iter_var = self.temp_var()?;
         self.define_var(iter_var, iterator)?;
-        self.scratch_release(mark)?;
+        if root_iterable {
+            self.scratch_release(mark)?;
+        }
         self.emit_exc_check()?;
 
         // Slot for the element yielded by `hydro_iter_next`, created once.
@@ -8597,8 +9273,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.emit_loop_safepoint();
         let iterator = self.builder.use_var(iter_var);
         let produced = self.call_rt(self.runtime.iter_next, &[iterator, out_addr])?;
-        self.emit_exc_check()?;
-        // `0` means the iterator is exhausted; anything else yielded a value.
+        // `0` means the iterator is exhausted or raised (the exception is
+        // pending); an item never carries one. Polling only the exhausted
+        // branch skips a runtime call per yielded item.
         let exhausted = self.builder.ins().icmp_imm(IntCC::Equal, produced, 0);
         self.builder
             .ins()
@@ -8632,6 +9309,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.jump(loop_block);
         }
         self.switch_to(after);
+        self.emit_exc_check()?;
         // The comprehension's last yielded element lived only in the output
         // slot; clear the dead copy before the enclosing expression continues.
         self.clear_stack_array(out_slot, 1)?;
@@ -8799,6 +9477,173 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.jump(join);
         }
         self.switch_to(join);
+        Ok(())
+    }
+
+    /// Lower one immediate-unpack call through its synthesized multi-return
+    /// variant when the callee qualifies and a matching variant was declared.
+    /// Returns whether the variant path was emitted.
+    fn try_lower_multi_return_unpack(
+        &mut self,
+        targets: &'a [UnpackTarget],
+        value: &'a Expr,
+    ) -> Result<bool, CodegenError> {
+        let ExprKind::Call {
+            callee: Callee::Function(callee_id),
+            args,
+        } = &value.kind
+        else {
+            return Ok(false);
+        };
+        let callee_id = *callee_id;
+        let Some(function) = self.program.functions.get(callee_id as usize) else {
+            return Ok(false);
+        };
+        if function.capture_count != 0
+            || function.is_async
+            || function.is_generator
+            || function.has_dynamic_signature()
+        {
+            return Ok(false);
+        }
+        let arity = targets.len();
+        let Some(&variant) = self.variants.get(&(callee_id, arity)) else {
+            return Ok(false);
+        };
+        self.lower_multi_return_unpack(callee_id, arity, variant, args.as_slice(), targets)?;
+        Ok(true)
+    }
+
+    /// Lower `targets = callee(args...)` through a synthesized multi-return
+    /// variant of `callee`.
+    ///
+    /// The caller owns an `arity`-slot stack array (initialised to tagged
+    /// `None` and registered as a live GC scope across the call and read).
+    /// The variant writes matching tuple/list returns into that buffer and
+    /// returns [`MULTI_RETURN_SUCCESS_TAG`]; exceptions return
+    /// [`YIELD_ERROR_TAG`], and every other return value is unpacked by the
+    /// unchanged runtime path so exact errors and side effects are preserved.
+    fn lower_multi_return_unpack(
+        &mut self,
+        callee_id: FunctionId,
+        arity: usize,
+        variant: FuncId,
+        args: &'a [Expr],
+        targets: &'a [UnpackTarget],
+    ) -> Result<(), CodegenError> {
+        let program = self.program;
+        let function = program
+            .functions
+            .get(callee_id as usize)
+            .ok_or_else(|| CodegenError::new(format!("call to unknown function id {callee_id}")))?;
+        let mark = self.scratch_mark();
+        let mut values = Vec::with_capacity(function.params.len() + 1);
+        self.lower_direct_call_arguments(function, args, &mut values)?;
+        let out_slot = self.stack_array_slot(arity, "multi-return values")?;
+        let none = self.none();
+        for index in 0..arity {
+            let offset = i32::try_from(index * 8).map_err(|_| {
+                CodegenError::new("internal error: multi-return slot offset out of range")
+            })?;
+            self.builder.ins().stack_store(none, out_slot, offset);
+        }
+        let out_ptr = self.builder.ins().stack_addr(self.ptr_ty, out_slot, 0);
+        let scope = self.open_scope(out_ptr, arity)?;
+        values.push(out_ptr);
+        let reference = self.func_ref(variant);
+        let fast_call = self.fast_call_enter()?;
+        self.sync_line()?;
+        let call = self.builder.ins().call(reference, &values);
+        self.fast_call_leave(fast_call)?;
+        let result = self
+            .builder
+            .inst_results(call)
+            .first()
+            .copied()
+            .ok_or_else(|| {
+                CodegenError::new("internal error: multi-return call returned no value")
+            })?;
+        self.scratch_release(mark)?;
+
+        let exceptional = self.builder.create_block();
+        let check = self.builder.create_block();
+        let success = self.builder.create_block();
+        let fallback = self.builder.create_block();
+        let after = self.builder.create_block();
+
+        let failed = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, result, YIELD_ERROR_TAG);
+        self.builder
+            .ins()
+            .brif(failed, exceptional, &[], check, &[]);
+
+        // Exception path: unregister the scope and clear partial writes before
+        // routing to the enclosing target, exactly like a normal call's
+        // exceptional branch.
+        self.switch_to(exceptional);
+        self.close_scope(scope);
+        self.clear_stack_array(out_slot, arity)?;
+        self.sync_line()?;
+        let target = self.exc_target;
+        self.emit_jump_exc_target(target)?;
+
+        self.switch_to(check);
+        let succeeded = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, result, MULTI_RETURN_SUCCESS_TAG);
+        self.builder
+            .ins()
+            .brif(succeeded, success, &[], fallback, &[]);
+
+        // Matching tuple/list return: bind every Name/Cell target left to
+        // right from the out-buffer, then release the scope and wipe the
+        // slots so stale values cannot be conservatively retained.
+        self.switch_to(success);
+        for (index, target) in targets.iter().enumerate() {
+            let offset = i32::try_from(index * 8).map_err(|_| {
+                CodegenError::new("internal error: multi-return slot offset out of range")
+            })?;
+            let element = self.builder.ins().stack_load(types::I64, out_slot, offset);
+            match target {
+                UnpackTarget::Name(local) => {
+                    let var = self.local_var(*local)?;
+                    self.define_var(var, element)?;
+                }
+                UnpackTarget::Cell(local) => {
+                    let var = self.local_var(*local)?;
+                    let cell = self.builder.use_var(var);
+                    let id = self.runtime.cell_set;
+                    self.call_void(id, &[cell, element]);
+                }
+                _ => {
+                    return Err(CodegenError::new("internal error: filtered unpack target"));
+                }
+            }
+        }
+        self.close_scope(scope);
+        self.clear_stack_array(out_slot, arity)?;
+        if !self.terminated {
+            self.jump(after);
+        }
+
+        // Any other normal return (scalar, `None`, wrong-length tuple/list,
+        // non-sequence) keeps CPython's exact unpack errors and evaluation
+        // path. Root the returned value before popping the scope, then drop
+        // the out-buffer so no stale scope range survives into the fallback.
+        self.switch_to(fallback);
+        let holder = self.temp_var()?;
+        self.define_var(holder, result)?;
+        let rooted = self.builder.use_var(holder);
+        self.close_scope(scope);
+        self.clear_stack_array(out_slot, arity)?;
+        self.lower_unpack_fast(targets, rooted)?;
+        if !self.terminated {
+            self.jump(after);
+        }
+        self.switch_to(after);
         Ok(())
     }
 
@@ -9139,13 +9984,16 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 // handled exception as their `context`.
                 let push_id = self.runtime.exc_handler_push;
                 self.call_rt(push_id, &[value])?;
+                self.shift_handler_depth(1);
                 self.exc_target = handler_exc;
                 let previous_exc = self.current_exc.replace(exc_var);
-                self.lower_stmts(handler.body.as_slice())?;
+                let lowered = self.lower_stmts(handler.body.as_slice());
                 self.current_exc = previous_exc;
+                lowered?;
                 if !self.terminated {
                     let pop_id = self.runtime.exc_handler_pop;
                     self.call_rt(pop_id, &[])?;
+                    self.shift_handler_depth(-1);
                     self.emit_finally_normal(cleanup, after)?;
                 }
 
@@ -9182,18 +10030,20 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             // Every entry into the body pushed a handler context (the
             // in-flight exception or a `None` marker); the body-completion
             // pop below balances it.
-            self.lower_stmts(finally_body)?;
+            let lowered = self.lower_stmts(finally_body);
             if self.finally_slots.pop() != Some(info.pending_root) {
                 return Err(CodegenError::new(
                     "internal error: finally slot stack is unbalanced",
                 ));
             }
+            lowered?;
             self.suppress_pending -= 1;
             self.current_exc = saved_current;
 
             if !self.terminated {
                 let pop_id = self.runtime.exc_handler_pop;
                 self.call_rt(pop_id, &[])?;
+                self.shift_handler_depth(-1);
                 let dispatch_block = self.builder.create_block();
                 self.jump(dispatch_block);
                 self.switch_to(dispatch_block);
@@ -9371,15 +10221,18 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             // exception (`sys.exc_info()` and bare `raise` observe it).
             let push_id = self.runtime.exc_handler_push;
             self.call_rt(push_id, &[matched])?;
+            self.shift_handler_depth(1);
 
             let raised = self.builder.create_block();
             self.exc_target = ExcTarget::Handler(raised, outer_handler_depth);
             let previous_exc = self.current_exc.replace(match_var);
-            self.lower_stmts(handler.body.as_slice())?;
+            let lowered = self.lower_stmts(handler.body.as_slice());
             self.current_exc = previous_exc;
+            lowered?;
             if !self.terminated {
                 let pop_id = self.runtime.exc_handler_pop;
                 self.call_rt(pop_id, &[])?;
+                self.shift_handler_depth(-1);
                 self.jump(next_handler);
             }
 
@@ -9431,18 +10284,20 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.suppress_pending += 1;
             self.switch_to(info.finally_entry);
             self.finally_slots.push(info.pending_root);
-            self.lower_stmts(finally_body)?;
+            let lowered = self.lower_stmts(finally_body);
             if self.finally_slots.pop() != Some(info.pending_root) {
                 return Err(CodegenError::new(
                     "internal error: finally slot stack is unbalanced",
                 ));
             }
+            lowered?;
             self.suppress_pending -= 1;
             self.current_exc = saved_current;
 
             if !self.terminated {
                 let pop_id = self.runtime.exc_handler_pop;
                 self.call_rt(pop_id, &[])?;
+                self.shift_handler_depth(-1);
                 let dispatch_block = self.builder.create_block();
                 self.jump(dispatch_block);
                 self.switch_to(dispatch_block);
@@ -9749,48 +10604,75 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         _ => {}
                     }
                 }
+                // Both operands already rooted by their own frame slot or by
+                // the interned/global constant tables need no scratch copies:
+                // their evaluation cannot rebind or collect them away, and
+                // fresh heap operands keep the conservative scratch roots.
+                let const_arith = int_const_arith_delta(*op, lhs, rhs);
+                let root_operands = !(expr_is_rooted_simple(lhs) && expr_is_rooted_simple(rhs));
                 let mark = self.scratch_mark();
                 let lhs = self.lower_expr(lhs)?;
-                self.scratch_push(lhs)?;
+                if root_operands {
+                    self.scratch_push(lhs)?;
+                }
                 let rhs = self.lower_expr(rhs)?;
-                self.scratch_push(rhs)?;
+                if root_operands {
+                    self.scratch_push(rhs)?;
+                }
                 // The checked tagged-int fast paths are only *specialisations*
                 // of the dynamic operator: both guard that every operand is a
                 // tagged immediate and branch to `hydro_binop` otherwise, so
                 // they are exact for `Any` operands too. List elements and
                 // other untyped reads are `Any`, and this avoids the full
                 // runtime dispatcher on the hot `previous[j] + 1` shape.
+                let binop_id = self.runtime.binop;
                 let result = if lhs_ty == Type::Int && rhs_ty == Type::Int {
                     match op {
                         // The tagged-int fast path is only exact when the
                         // result stays an `int`; other results (e.g. `/`)
                         // go through the runtime operator.
                         BinOp::Add | BinOp::Sub | BinOp::Mul if expr.ty == Type::Int => {
-                            self.lower_int_arith(*op, lhs, rhs)
+                            if let Some((base_is_rhs, delta)) = const_arith {
+                                let base = if base_is_rhs { rhs } else { lhs };
+                                self.lower_guarded_int_const_arith(
+                                    *op, lhs, rhs, base, delta, binop_id,
+                                )?
+                            } else {
+                                self.lower_int_arith(*op, lhs, rhs)?
+                            }
                         }
                         // `int % int` always yields an `int`, so the guarded
                         // fast path is exact regardless of the static result
                         // annotation.
-                        BinOp::Mod => self.lower_int_arith(*op, lhs, rhs),
-                        BinOp::Eq | BinOp::Ne => self.lower_equality(*op, lhs, rhs),
+                        BinOp::Mod => self.lower_int_arith(*op, lhs, rhs)?,
+                        BinOp::Eq | BinOp::Ne => self.lower_equality(*op, lhs, rhs)?,
                         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                            self.lower_int_comparison(*op, lhs, rhs)
+                            self.lower_int_comparison(*op, lhs, rhs)?
                         }
-                        _ => self.lower_binop(*op, lhs, rhs),
+                        _ => self.lower_binop(*op, lhs, rhs)?,
                     }
                 } else {
                     match op {
                         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => {
-                            self.lower_int_arith(*op, lhs, rhs)
+                            if let Some((base_is_rhs, delta)) = const_arith {
+                                let base = if base_is_rhs { rhs } else { lhs };
+                                self.lower_guarded_int_const_arith(
+                                    *op, lhs, rhs, base, delta, binop_id,
+                                )?
+                            } else {
+                                self.lower_int_arith(*op, lhs, rhs)?
+                            }
                         }
-                        BinOp::Eq | BinOp::Ne => self.lower_equality(*op, lhs, rhs),
+                        BinOp::Eq | BinOp::Ne => self.lower_equality(*op, lhs, rhs)?,
                         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                            self.lower_int_comparison(*op, lhs, rhs)
+                            self.lower_int_comparison(*op, lhs, rhs)?
                         }
-                        _ => self.lower_binop(*op, lhs, rhs),
+                        _ => self.lower_binop(*op, lhs, rhs)?,
                     }
-                }?;
-                self.scratch_release(mark)?;
+                };
+                if root_operands {
+                    self.scratch_release(mark)?;
+                }
                 Ok(result)
             }
             ExprKind::Un { op, operand } => {
@@ -10147,11 +11029,23 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 Ok(result)
             }
             ExprKind::Yield { value } => {
-                let mark = self.scratch_mark();
+                // A local slot or interned/global constant already roots the
+                // yielded value; only a freshly computed expression needs a
+                // scratch root across `hydro_yield_checked`.
+                let needs_root = value
+                    .as_ref()
+                    .is_some_and(|expr| !expr_is_rooted_simple(expr));
+                let mark = if needs_root {
+                    Some(self.scratch_mark())
+                } else {
+                    None
+                };
                 let value = match value {
                     Some(expr) => {
                         let value = self.lower_expr(expr)?;
-                        self.scratch_push(value)?;
+                        if needs_root {
+                            self.scratch_push(value)?;
+                        }
                         value
                     }
                     None => self.none(),
@@ -10160,7 +11054,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 // generator (`send(value)`, or `None` for `next`).
                 let id = self.runtime.yield_value;
                 let sent = self.call_rt(id, &[value])?;
-                self.scratch_release(mark)?;
+                if let Some(mark) = mark {
+                    self.scratch_release(mark)?;
+                }
                 self.emit_yield_error_check(sent)
             }
             ExprKind::YieldFrom { value } => {
@@ -10978,6 +11874,74 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.lower_guarded_int_arith(op, lhs, rhs, slow_id)
     }
 
+    /// Tagged-int `+`/`-` with a compile-time integer constant operand.
+    ///
+    /// A tagged operand's low three bits are zero, so the result is computed
+    /// by adding the tagged delta directly (for example `i += 1` adds `8`).
+    /// One signed bound check catches both underflow and overflow out of the
+    /// tagged range; a non-int operand or out-of-range result branches to the
+    /// same runtime fallback as the general int path, preserving heap
+    /// `BigInt`, bool-special and user-protocol behavior. `base` is the
+    /// non-constant operand; `lhs`/`rhs` retain the original order for the
+    /// slow runtime operator.
+    fn lower_guarded_int_const_arith(
+        &mut self,
+        op: BinOp,
+        lhs: Value,
+        rhs: Value,
+        base: Value,
+        delta: i64,
+        slow_id: FuncId,
+    ) -> Result<Value, CodegenError> {
+        if !matches!(op, BinOp::Add | BinOp::Sub) {
+            return self.lower_guarded_int_arith(op, lhs, rhs, slow_id);
+        }
+        let fast_block = self.builder.create_block();
+        let slow_block = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+
+        let tag = self.builder.ins().band_imm(base, TAG_MASK);
+        let is_int = self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_INT);
+        // Both operands are multiples of 8 (tagged immediates), so signed
+        // overflow past i64 is exactly overflow past the tagged range:
+        // checked add computes the tagged result and its range test in one
+        // operation without a constant boundary load.
+        let delta_value = self.builder.ins().iconst(types::I64, delta);
+        let (sum, overflowed) = self.builder.ins().sadd_overflow(base, delta_value);
+        let in_range = self.builder.ins().icmp_imm(IntCC::Equal, overflowed, 0);
+        let ok = self.builder.ins().band(is_int, in_range);
+        self.builder
+            .ins()
+            .brif(ok, fast_block, &[], slow_block, &[]);
+
+        self.switch_to(fast_block);
+        self.builder.ins().jump(join, &[ir::BlockArg::from(sum)]);
+        self.terminated = true;
+
+        self.switch_to(slow_block);
+        // The fallback may invoke user code (`__iadd__`/`__add__`) or promote
+        // to a heap BigInt, so root both operands immediately before the call.
+        let mark = self.scratch_mark();
+        self.scratch_push(lhs)?;
+        self.scratch_push(rhs)?;
+        let code = self.builder.ins().iconst(types::I32, op.code() as i64);
+        let slow_value = self.call_rt(slow_id, &[code, lhs, rhs])?;
+        self.scratch_release(mark)?;
+        self.emit_exc_check()?;
+        self.builder
+            .ins()
+            .jump(join, &[ir::BlockArg::from(slow_value)]);
+        self.terminated = true;
+
+        self.switch_to(join);
+        self.builder
+            .block_params(join)
+            .first()
+            .copied()
+            .ok_or_else(|| CodegenError::new("internal error: int arith join has no parameter"))
+    }
+
     /// Shared checked tagged-int arithmetic path with a configurable runtime
     /// fallback (`hydro_binop` or `hydro_inplace_binop`).
     fn lower_guarded_int_arith(
@@ -11004,10 +11968,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .brif(operands_tagged, fast_block, &[], slow_block, &[]);
 
         self.switch_to(fast_block);
-        let a = self.untag_int(lhs);
-        let b = self.untag_int(rhs);
         let fast_arg = match op {
             BinOp::Mod => {
+                let a = self.untag_int(lhs);
+                let b = self.untag_int(rhs);
                 // A zero divisor must raise through the runtime operator.
                 let nonzero_divisor = self.builder.ins().icmp_imm(IntCC::NotEqual, b, 0);
                 let remainder_block = self.builder.create_block();
@@ -11034,35 +11998,26 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 [ir::BlockArg::from(tagged)]
             }
             _ => {
-                // Both tagged payloads lie in `-2^60..=2^60-1`, so an add/sub
-                // cannot overflow i64; only the tagged-result range matters.
-                // The unsigned offset check tests both bounds in one compare.
-                // Multiplication can overflow i64 and keeps the checked
-                // multiply.
-                let (result, in_range) = match op {
+                // Tagged values are `payload << 3`, so for `+`/`-` adding/subtracting
+                // the operands directly yields the tagged result. Signed overflow out
+                // of i64 is exactly overflow out of the tagged immediate range (the
+                // multiples of 8 in i64 cover both tagged bounds), so a checked
+                // add/sub replaces untag, range and retag. Multiplication still
+                // untags and rechecks both i64 and tagged-range overflow.
+                let (result, in_range, needs_retag) = match op {
                     BinOp::Add => {
-                        let result = self.builder.ins().iadd(a, b);
-                        let shifted = self.builder.ins().iadd_imm(result, TAGGED_INT_OFFSET);
-                        let spans = TAGGED_INT_SPAN;
-                        let ok = self.builder.ins().icmp_imm(
-                            IntCC::UnsignedLessThanOrEqual,
-                            shifted,
-                            spans,
-                        );
-                        (result, ok)
+                        let (result, overflowed) = self.builder.ins().sadd_overflow(lhs, rhs);
+                        let ok = self.builder.ins().icmp_imm(IntCC::Equal, overflowed, 0);
+                        (result, ok, false)
                     }
                     BinOp::Sub => {
-                        let result = self.builder.ins().isub(a, b);
-                        let shifted = self.builder.ins().iadd_imm(result, TAGGED_INT_OFFSET);
-                        let spans = TAGGED_INT_SPAN;
-                        let ok = self.builder.ins().icmp_imm(
-                            IntCC::UnsignedLessThanOrEqual,
-                            shifted,
-                            spans,
-                        );
-                        (result, ok)
+                        let (result, overflowed) = self.builder.ins().ssub_overflow(lhs, rhs);
+                        let ok = self.builder.ins().icmp_imm(IntCC::Equal, overflowed, 0);
+                        (result, ok, false)
                     }
                     BinOp::Mul => {
+                        let a = self.untag_int(lhs);
+                        let b = self.untag_int(rhs);
                         let (result, overflowed) = self.builder.ins().smul_overflow(a, b);
                         let no_i64_overflow =
                             self.builder.ins().icmp_imm(IntCC::Equal, overflowed, 0);
@@ -11074,21 +12029,25 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                             spans,
                         );
                         let ok = self.builder.ins().band(no_i64_overflow, tagged_range);
-                        (result, ok)
+                        (result, ok, true)
                     }
                     _ => unreachable!("operator was checked above"),
                 };
 
                 let retag_block = self.builder.create_block();
-                // Out-of-range results join the heap-guard slow path, so the
-                // runtime promotion (`value::int_result`) is the single
-                // authority for values that do not fit a tagged immediate.
+                // Out-of-range results join the heap-guard slow path, so the runtime
+                // promotion (`value::int_result`) is the single authority for values
+                // that do not fit a tagged immediate.
                 self.builder
                     .ins()
                     .brif(in_range, retag_block, &[], slow_block, &[]);
 
                 self.switch_to(retag_block);
-                let tagged = self.builder.ins().ishl_imm(result, INT_TAG_SHIFT);
+                let tagged = if needs_retag {
+                    self.builder.ins().ishl_imm(result, INT_TAG_SHIFT)
+                } else {
+                    result
+                };
                 [ir::BlockArg::from(tagged)]
             }
         };
@@ -11100,8 +12059,15 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // `BigInt`, so the join is a single `i64` value assignable to the
         // statically-`int` target.
         self.switch_to(slow_block);
+        // A heap/BigInt operand or an i64 overflow reaches the runtime
+        // operator, which may allocate or invoke user code; root both live
+        // operands for that call (the fast path pays no stores).
+        let mark = self.scratch_mark();
+        self.scratch_push(lhs)?;
+        self.scratch_push(rhs)?;
         let code = self.builder.ins().iconst(types::I32, op.code() as i64);
         let slow_value = self.call_rt(slow_id, &[code, lhs, rhs])?;
+        self.scratch_release(mark)?;
         self.emit_exc_check()?;
         let slow_arg = [ir::BlockArg::from(slow_value)];
         self.builder.ins().jump(join, &slow_arg);
@@ -11536,8 +12502,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         then: &'a Expr,
         orelse: &'a Expr,
     ) -> Result<Value, CodegenError> {
-        let condition = self.lower_expr(test)?;
-        let condition = self.truthy_cond_typed(test, condition)?;
+        let condition = self.lower_condition(test)?;
         let then_block = self.builder.create_block();
         let else_block = self.builder.create_block();
         let after = self.builder.create_block();
@@ -13104,6 +14069,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             }
             Callee::Builtin(Builtin::Getattr) => self.lower_getattr_builtin(args),
             Callee::Builtin(Builtin::Hasattr) => self.lower_hasattr_builtin(args),
+            // `next` is on hot iterator/generator paths. Evaluate its
+            // operands left to right, keeping scratch roots precise, and let
+            // the checked runtime entry report exceptions through the sentinel
+            // instead of a second pending-state call.
+            Callee::Builtin(Builtin::Next) => self.lower_next_call(args),
             Callee::Builtin(builtin) => {
                 let mark = self.scratch_mark();
                 let mut values = Vec::with_capacity(args.len());
@@ -13120,6 +14090,36 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             // them for extension members.
             Callee::Extension { path, member } => self.lower_extension_call(path, member, args),
         }
+    }
+
+    /// Lower a compile-time `next(obj[, default])` call.
+    ///
+    /// Arguments are evaluated left to right. An operand whose value is
+    /// already rooted (a local in its frame slot or an interned/global
+    /// constant) skips its scratch slot only when every later operand is also
+    /// already rooted, so no intervening evaluation can rebind or collect
+    /// away the earlier value. Complex operands keep their precise roots
+    /// across the runtime call.
+    fn lower_next_call(&mut self, args: &'a [Expr]) -> Result<Value, CodegenError> {
+        let mark = self.scratch_mark();
+        let simple: Vec<bool> = args.iter().map(expr_is_rooted_simple).collect();
+        let mut needs_root = vec![false; args.len()];
+        let mut later_complex = false;
+        for index in (0..args.len()).rev() {
+            needs_root[index] = !simple[index] || later_complex;
+            later_complex |= !simple[index];
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for (arg, root) in args.iter().zip(needs_root) {
+            let value = self.lower_expr(arg)?;
+            if root {
+                self.scratch_push(value)?;
+            }
+            values.push(value);
+        }
+        let result = self.lower_builtin(Builtin::Next, &values);
+        self.scratch_release(mark)?;
+        result
     }
 
     /// Lower `Class(args..., name=value, **kwargs)` for a dynamic constructor
@@ -14338,9 +15338,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     }
                 };
                 let has_default = self.builder.ins().iconst(types::I64, has_default);
-                let id = self.runtime.next_value;
+                let id = self.runtime.next_checked;
                 let result = self.call_rt(id, &[obj, default, has_default])?;
-                self.emit_exc_check()?;
+                // The checked entry returns `YIELD_ERROR_TAG` with the
+                // exception already pending; route that sentinel inline
+                // without a second `hydro_exc_pending` call.
+                self.emit_error_sentinel_check(result)?;
                 Ok(result)
             }
             Builtin::Set => {

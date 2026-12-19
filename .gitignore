@@ -50,3 +50,5 @@ venv/
 # vendored CPython stdlib package (must be tracked despite the venv/ rule)
 !stdlib/py/venv/
 junk*.zip
+vgcore.*
+core.[0-9]*
