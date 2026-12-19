@@ -970,7 +970,7 @@ fn collect_python_files(directory: &Path, root: &Path, files: &mut Vec<String>) 
         }
         if path.is_dir() {
             collect_python_files(&path, root, files);
-        } else if path.extension().is_some_and(|extension| extension == "py") {
+        } else if crate::source_ext::is_source_path(&path) {
             if let Ok(relative) = path.strip_prefix(root) {
                 let parts: Vec<String> = relative
                     .components()
@@ -983,12 +983,16 @@ fn collect_python_files(directory: &Path, root: &Path, files: &mut Vec<String>) 
 }
 
 fn is_init_file(relative: &str) -> bool {
-    relative.rsplit('/').next() == Some("__init__.py")
+    relative
+        .rsplit('/')
+        .next()
+        .is_some_and(crate::source_ext::is_init_name)
 }
 
 fn namespace_from(relative: &str, is_init: bool) -> String {
     let without_extension = relative
-        .strip_suffix(".py")
+        .strip_suffix(".hy")
+        .or_else(|| relative.strip_suffix(".py"))
         .unwrap_or(relative)
         .replace('/', ".");
     if is_init {
@@ -1010,7 +1014,7 @@ fn model_address(relative: &str) -> String {
     }
     let mut address = String::from("models");
     for part in parts.iter().skip(2) {
-        let part = part.trim_end_matches(".py");
+        let part = crate::source_ext::strip_source_suffix(part).unwrap_or(part);
         if part == "__init__" {
             continue;
         }
@@ -1025,7 +1029,8 @@ fn module_index(files: &[FileInfo]) -> HashMap<String, usize> {
     for (position, file) in files.iter().enumerate() {
         let module = file
             .rel
-            .strip_suffix(".py")
+            .strip_suffix(".hy")
+            .or_else(|| file.rel.strip_suffix(".py"))
             .unwrap_or(&file.rel)
             .replace('/', ".");
         let module = module
@@ -1105,7 +1110,8 @@ fn resolve_edges(
 
 fn package_of(relative: &str) -> String {
     let module = relative
-        .strip_suffix(".py")
+        .strip_suffix(".hy")
+        .or_else(|| relative.strip_suffix(".py"))
         .unwrap_or(relative)
         .replace('/', ".");
     if module.ends_with(".__init__") {

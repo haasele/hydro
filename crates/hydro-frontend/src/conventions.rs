@@ -1439,7 +1439,7 @@ fn add_path_entries(file: &mut FileModel) {
         });
     }
     let file_name = parts.last().copied().unwrap_or("");
-    let stem = file_name.strip_suffix(".py").unwrap_or(file_name);
+    let stem = crate::source_ext::strip_source_suffix(file_name).unwrap_or(file_name);
     if stem != "__init__" {
         file.entries.push(NameEntry {
             kind,
@@ -2340,14 +2340,15 @@ fn check_return_annotations(
 fn namespace_of(rel: &str) -> String {
     let relative = rel.strip_prefix("composables/").unwrap_or(rel);
     relative
-        .strip_suffix(".py")
+        .strip_suffix(".hy")
+        .or_else(|| relative.strip_suffix(".py"))
         .unwrap_or(relative)
         .replace('/', ".")
 }
 
 fn file_stem(rel: &str) -> Option<&str> {
     let name = rel.rsplit('/').next()?;
-    name.strip_suffix(".py")
+    crate::source_ext::strip_source_suffix(name)
 }
 
 #[cfg(test)]

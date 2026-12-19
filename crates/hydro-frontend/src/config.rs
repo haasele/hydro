@@ -116,12 +116,11 @@ pub struct DiscoveredConfig {
 ///
 /// `start` may be a file or a directory. The function does not read the file.
 pub fn find_project_root(start: &Path) -> Option<PathBuf> {
-    let mut current =
-        if start.is_file() || start.extension().is_some_and(|extension| extension == "py") {
-            start.parent()
-        } else {
-            Some(start)
-        };
+    let mut current = if start.is_file() || crate::source_ext::is_source_path(start) {
+        start.parent()
+    } else {
+        Some(start)
+    };
     while let Some(directory) = current {
         if directory.join(CONFIG_FILE).is_file() {
             return Some(directory.to_path_buf());

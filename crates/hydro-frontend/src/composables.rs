@@ -130,7 +130,7 @@ impl Registry {
             .map(|component| component.as_os_str().to_string_lossy().into_owned())
             .collect();
         let last = parts.last().cloned().unwrap_or_default();
-        let Some(stem) = last.strip_suffix(".py") else {
+        let Some(stem) = crate::source_ext::strip_source_suffix(&last) else {
             return;
         };
         parts.pop();
@@ -285,7 +285,7 @@ fn collect_python_files(directory: &Path, files: &mut Vec<PathBuf>) {
                 continue;
             }
             collect_python_files(&path, files);
-        } else if path.extension().is_some_and(|extension| extension == "py") {
+        } else if crate::source_ext::is_source_path(&path) {
             files.push(path);
         }
     }
@@ -1741,7 +1741,7 @@ fn module_identity(root: &Path, filename: &Path, is_composable_file: bool) -> (S
         return ("__main__".to_string(), String::new());
     };
     parts.pop();
-    let stem = last.strip_suffix(".py").unwrap_or(&last);
+    let stem = crate::source_ext::strip_source_suffix(&last).unwrap_or(&last);
     let is_package = stem == "__init__";
     if !is_package {
         parts.push(stem.to_string());

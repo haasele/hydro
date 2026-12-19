@@ -26,7 +26,7 @@ def greeting(name: str) -> str:
 /// The application entry point.
 ///
 /// HS2 resolves composables through the registry, so no import is needed.
-/// `greeting` is the shorthand address of `composables/greeting.py`'s
+/// `greeting` is the shorthand address of `composables/greeting.hy`'s
 /// `greeting()` function.
 pub const MAIN_SOURCE: &str = "\
 \"\"\"Application entry point.\"\"\"
@@ -59,11 +59,11 @@ pub struct ScaffoldFile {
 pub fn scaffold_files(project_name: &str) -> Vec<ScaffoldFile> {
     let mut files = vec![
         ScaffoldFile {
-            relative: "composables/greeting.py".to_string(),
+            relative: "composables/greeting.hy".to_string(),
             contents: GREETING_SOURCE.to_string(),
         },
         ScaffoldFile {
-            relative: "executors/main.py".to_string(),
+            relative: "executors/main.hy".to_string(),
             contents: MAIN_SOURCE.to_string(),
         },
         ScaffoldFile {
@@ -223,10 +223,10 @@ mod tests {
         let written = init_project(&root, "demo").expect("init");
         assert!(written
             .iter()
-            .any(|path| path.ends_with("composables/greeting.py")));
+            .any(|path| path.ends_with("composables/greeting.hy")));
         assert!(written
             .iter()
-            .any(|path| path.ends_with("executors/main.py")));
+            .any(|path| path.ends_with("executors/main.hy")));
         assert!(written.iter().any(|path| path.ends_with("hydro.toml")));
         for kind in MODEL_KINDS {
             assert!(root.join("models").join(kind).is_dir(), "missing {kind}");
@@ -240,7 +240,7 @@ mod tests {
         let toml = fs::read_to_string(root.join("hydro.toml")).expect("hydro.toml");
         assert!(toml.contains("semantics = \"hydro\""));
         assert!(toml.contains("entry = \"executors.main\""));
-        let program = crate::check_file_resolved(&root.join("executors/main.py"))
+        let program = crate::check_file_resolved(&root.join("executors/main.hy"))
             .expect("the example must also compile");
         assert!(!program.functions.is_empty());
         let _ = fs::remove_dir_all(root);
@@ -256,7 +256,7 @@ mod tests {
             fs::read_to_string(root.join("README.md")).expect("file kept"),
             "keep me"
         );
-        assert!(root.join("composables/greeting.py").is_file());
+        assert!(root.join("composables/greeting.hy").is_file());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -264,7 +264,7 @@ mod tests {
     fn init_refuses_to_overwrite_an_existing_scaffold_file() {
         let root = temp_path("existing-file");
         fs::create_dir_all(root.join("composables")).expect("create composables");
-        fs::write(root.join("composables/greeting.py"), "old").expect("write");
+        fs::write(root.join("composables/greeting.hy"), "old").expect("write");
         let diagnostics = init_project(&root, "demo").expect_err("existing file");
         assert!(
             diagnostics
@@ -273,7 +273,7 @@ mod tests {
             "{diagnostics:?}"
         );
         assert_eq!(
-            fs::read_to_string(root.join("composables/greeting.py")).expect("kept"),
+            fs::read_to_string(root.join("composables/greeting.hy")).expect("kept"),
             "old"
         );
         let _ = fs::remove_dir_all(root);

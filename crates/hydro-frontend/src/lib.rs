@@ -25,6 +25,7 @@ pub mod prune;
 mod run_syntax;
 mod sema;
 pub mod session;
+pub mod source_ext;
 pub mod strict;
 
 pub use composables::Registry;
@@ -328,6 +329,8 @@ pub fn compile_project_with_options(
 
     let relative = entry.replace('.', "/");
     let candidates = [
+        root.join(format!("{relative}.hy")),
+        root.join(&relative).join("__init__.hy"),
         root.join(format!("{relative}.py")),
         root.join(&relative).join("__init__.py"),
     ];
@@ -1978,7 +1981,9 @@ impl ModuleLoader {
                     }
                     self.units[importer].deps.push(index);
                 }
-                if !directory.join("__init__.py").is_file() {
+                if !directory.join("__init__.py").is_file()
+                    && !directory.join("__init__.hy").is_file()
+                {
                     break;
                 }
                 let Some(parent) = directory.parent() else {
@@ -4478,8 +4483,20 @@ fn resolve_module_in(root: &Path, parts: &[&str]) -> Option<Vec<ResolvedModule>>
         name.push_str(part);
         let last = index + 1 == parts.len();
         let package_dir = dir.join(part);
-        let init = package_dir.join("__init__.py");
-        let module_file = dir.join(format!("{part}.py"));
+        // `.hy` modules exist only inside Hydro Semantics projects.
+        let hydro_dir = source_ext::is_hydro_root(root);
+        let init_hy = package_dir.join("__init__.hy");
+        let module_hy = dir.join(format!("{part}.hy"));
+        let init = if hydro_dir && init_hy.is_file() {
+            init_hy
+        } else {
+            package_dir.join("__init__.py")
+        };
+        let module_file = if hydro_dir && module_hy.is_file() {
+            module_hy
+        } else {
+            dir.join(format!("{part}.py"))
+        };
         if last {
             if init.is_file() {
                 chain.push(ResolvedModule {
