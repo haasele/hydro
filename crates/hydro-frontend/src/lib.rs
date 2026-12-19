@@ -180,7 +180,11 @@ pub fn check_file_with_options(
 ) -> Result<Program, Vec<Diagnostic>> {
     let display = path.to_string_lossy().into_owned();
     let entry = fs::read_to_string(path).unwrap_or_default();
-    let discovered = config::discover(path)?;
+    // Project discovery walks up the directory tree; a relative path such as
+    // `executors/main.hy` (or a bare `main.hy`) must walk from its absolute
+    // location, otherwise the project root comes out relative or empty.
+    let absolute = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let discovered = config::discover(&absolute)?;
     let semantics = if options.semantics.is_hydro() {
         SemanticsMode::HydroNative
     } else {
@@ -192,7 +196,7 @@ pub fn check_file_with_options(
     let project_root = discovered
         .as_ref()
         .map(|found| found.root.clone())
-        .or_else(|| hydro_project_root(path))
+        .or_else(|| hydro_project_root(&absolute))
         .or_else(|| path.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
     let mut diagnostics = Vec::new();
