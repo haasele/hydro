@@ -3829,11 +3829,23 @@ fn str_slice_ascii(data: &value::StrData, start: i64, stop: i64, step: i64) -> i
     } else {
         (first - last - 1) / (-step) + 1
     };
-    let mut out = Vec::with_capacity(count as usize);
-    let mut index = first;
-    for _ in 0..count {
-        out.push(bytes[index as usize]);
-        index += step;
+    let count = count as usize;
+    let mut out: Vec<u8> = Vec::with_capacity(count);
+    if step > 0 {
+        let source = &bytes[first as usize..];
+        let step = step as usize;
+        if step == 2 {
+            out.extend(source.chunks(2).take(count).map(|pair| pair[0]));
+        } else {
+            out.extend(source.iter().step_by(step).take(count).copied());
+        }
+    } else {
+        let mut index = first as usize;
+        let step = (-step) as usize;
+        for _ in 0..count {
+            out.push(bytes[index]);
+            index = index.wrapping_sub(step);
+        }
     }
     // SAFETY: every byte comes from ASCII text.
     let text = unsafe { String::from_utf8_unchecked(out) };
