@@ -14,9 +14,11 @@
 //! [`heap::blocking_leave`]. The socket mutex is never held across such a
 //! block: stream and datagram operations work on a duplicated descriptor
 //! (`try_clone`) taken under the lock, and the TLS session is moved out of the
-//! state for the duration of the operation. A second thread waiting for the
-//! mutex can therefore always reach a GC safepoint, and no Python object is
-//! allocated while the thread is parked.
+//! state for the duration of the operation. A zero timeout takes a direct
+//! non-blocking path instead: the mutex is held only across the short
+//! `MSG_DONTWAIT` syscall and no descriptor is cloned or prepared. A second
+//! thread waiting for the mutex can therefore always reach a GC safepoint, and
+//! no Python object is allocated while the thread is parked.
 //!
 //! Timeouts are stored on the object. `timeout=None` blocks, a finite timeout
 //! applies `SO_RCVTIMEO`/`SO_SNDTIMEO` and a zero timeout puts the descriptor
@@ -107,6 +109,16 @@ pub(crate) const IPPROTO_IPV6: i64 = 41;
 pub(crate) const IPV6_V6ONLY: i64 = 26;
 
 const SOL_SOCKET: i64 = 1;
+
+#[cfg(unix)]
+fn is_so_error_option(option: i32) -> bool {
+    option == libc::SO_ERROR
+}
+
+#[cfg(not(unix))]
+fn is_so_error_option(option: i32) -> bool {
+    option == 4
+}
 
 const SHUT_RD: i64 = 0;
 const SHUT_WR: i64 = 1;
@@ -1083,6 +1095,25 @@ fn unix_peer_connected(_fd: i32) -> bool {
     false
 }
 
+/// Whether a connected/connecting stream's kernel peer is established.
+///
+/// `AF_UNIX` addresses are not understood by `TcpStream::peer_addr`, so they
+/// are checked through the raw `getpeername` path instead.
+fn stream_peer_connected(stream: &TcpStream, family: i64) -> bool {
+    if family == AF_UNIX {
+        #[cfg(unix)]
+        {
+            unix_peer_connected(raw_fd_stream(stream))
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    } else {
+        stream.peer_addr().is_ok()
+    }
+}
+
 /// Opens a fresh `AF_UNIX`/`SOCK_STREAM` descriptor when a socket object did
 /// not already carry the eagerly opened one.
 #[cfg(unix)]
@@ -1212,6 +1243,88 @@ fn read_interruptible(
     }
 }
 
+/// Reads into an uninitialized buffer once, without zeroing its bytes.
+#[cfg(unix)]
+fn recv_uninit_once(
+    fd: i32,
+    size: usize,
+    os_flags: i32,
+    timeout: Option<Duration>,
+) -> io::Result<Vec<u8>> {
+    let mut buffer = Vec::with_capacity(size);
+    let result = parked(timeout, || {
+        let spare = buffer.spare_capacity_mut();
+        // SAFETY: `spare` provides `size` writable uninitialized bytes and
+        // `fd` is an open socket descriptor; `recv` initializes the first
+        // `read` bytes it reports.
+        let result = unsafe {
+            libc::recv(
+                fd,
+                spare.as_mut_ptr() as *mut libc::c_void,
+                size,
+                os_flags,
+            )
+        };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let read = result as usize;
+        // SAFETY: the kernel initialized exactly `read` bytes.
+        unsafe { buffer.set_len(read) };
+        Ok(())
+    });
+    match result {
+        Ok(()) => Ok(buffer),
+        Err(error) => Err(error),
+    }
+}
+
+/// Reads into an uninitialized buffer, retrying interrupted calls after
+/// running Python signal handlers.
+#[cfg(unix)]
+fn recv_uninit_interruptible(
+    fd: i32,
+    size: usize,
+    os_flags: i32,
+    timeout: Option<Duration>,
+) -> io::Result<Vec<u8>> {
+    loop {
+        if dispatch_interrupted() {
+            return Err(handler_interrupted());
+        }
+        let mut buffer = Vec::with_capacity(size);
+        let result = parked(timeout, || {
+            let spare = buffer.spare_capacity_mut();
+            // SAFETY: `spare` provides `size` writable uninitialized bytes
+            // and `fd` is an open socket descriptor.
+            let result = unsafe {
+                libc::recv(
+                    fd,
+                    spare.as_mut_ptr() as *mut libc::c_void,
+                    size,
+                    os_flags,
+                )
+            };
+            if result < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let read = result as usize;
+            // SAFETY: the kernel initialized exactly `read` bytes.
+            unsafe { buffer.set_len(read) };
+            Ok(())
+        });
+        match result {
+            Ok(()) => return Ok(buffer),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                if dispatch_interrupted() {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Applies `timeout` to a duplicated stream before a read/write operation.
 fn prepare(stream: &TcpStream, timeout: Option<Duration>, read: bool) -> Result<(), i64> {
     let result = match timeout {
@@ -1308,6 +1421,49 @@ fn raw_sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
                 std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
             )
         }
+    }
+}
+
+/// Decodes a kernel-filled `sockaddr_storage` into a Rust [`SocketAddr`].
+#[cfg(unix)]
+fn decode_socket_addr(
+    storage: &libc::sockaddr_storage,
+    length: libc::socklen_t,
+) -> io::Result<SocketAddr> {
+    if (length as usize) < std::mem::size_of::<libc::sa_family_t>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid socket address",
+        ));
+    }
+    match storage.ss_family as i32 {
+        libc::AF_INET => {
+            // SAFETY: the kernel filled an `AF_INET` `sockaddr_in` in
+            // `storage`.
+            let sin = unsafe {
+                &*(storage as *const libc::sockaddr_storage as *const libc::sockaddr_in)
+            };
+            let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+            Ok(SocketAddr::from((ip, u16::from_be(sin.sin_port))))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: the kernel filled an `AF_INET6` `sockaddr_in6` in
+            // `storage`.
+            let sin6 = unsafe {
+                &*(storage as *const libc::sockaddr_storage as *const libc::sockaddr_in6)
+            };
+            let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            Ok(SocketAddr::V6(std::net::SocketAddrV6::new(
+                ip,
+                u16::from_be(sin6.sin6_port),
+                sin6.sin6_flowinfo,
+                sin6.sin6_scope_id,
+            )))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsupported socket address family",
+        )),
     }
 }
 
@@ -3621,18 +3777,53 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
                 Ok(option) => option as i32,
                 Err(err) => return err,
             };
-            let stored = {
-                let inner = state.lock();
-                inner
-                    .options
-                    .iter()
-                    .find(|((stored_level, stored_option), _)| {
-                        *stored_level == level && *stored_option == option
-                    })
-                    .map(|(_, value)| *value)
-                    .unwrap_or(0)
+            let value = {
+                let mut inner = state.lock();
+                if level == SOL_SOCKET as i32
+                    && is_so_error_option(option)
+                    && matches!(&inner.kind, SocketKind::Connecting(_))
+                {
+                    let family = inner.family;
+                    let (error, connected) = {
+                        match &inner.kind {
+                            SocketKind::Connecting(stream) => {
+                                let error = match stream.take_error() {
+                                    Ok(error) => error,
+                                    Err(error) => Some(error),
+                                };
+                                if error.is_some() {
+                                    (error, false)
+                                } else {
+                                    (None, stream_peer_connected(stream, family))
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    };
+                    if let Some(error) = error {
+                        errno_of(&error)
+                    } else if connected {
+                        let previous =
+                            std::mem::replace(&mut inner.kind, SocketKind::Unbound);
+                        if let SocketKind::Connecting(stream) = previous {
+                            inner.kind = SocketKind::Stream(stream);
+                        }
+                        0
+                    } else {
+                        0
+                    }
+                } else {
+                    inner
+                        .options
+                        .iter()
+                        .find(|((stored_level, stored_option), _)| {
+                            *stored_level == level && *stored_option == option
+                        })
+                        .map(|(_, value)| *value)
+                        .unwrap_or(0)
+                }
             };
-            encode_int(stored)
+            encode_int(value)
         }
         "getsockname" => {
             if let Some(err) = arity(name, args, 0, 0) {
@@ -5821,6 +6012,31 @@ fn take_target(state: &SocketState) -> Result<Target, i64> {
             }
         };
     }
+    // A non-blocking connect may have completed without a second
+    // `connect_ex` call; a successful peer lookup proves it. Transition the
+    // stored state to `Stream` so later operations take the connected path.
+    if matches!(&inner.kind, SocketKind::Connecting(_)) {
+        let connected = match &inner.kind {
+            SocketKind::Connecting(stream) => stream_peer_connected(stream, family),
+            _ => unreachable!(),
+        };
+        if !connected {
+            return Err(io_error(not_connected_io()));
+        }
+        let previous = std::mem::replace(&mut inner.kind, SocketKind::Unbound);
+        if let SocketKind::Connecting(stream) = previous {
+            let copy = match stream.try_clone() {
+                Ok(copy) => copy,
+                Err(error) => {
+                    inner.kind = SocketKind::Connecting(stream);
+                    return Err(io_error(error));
+                }
+            };
+            inner.kind = SocketKind::Stream(stream);
+            return Ok(Target::Stream(copy, timeout));
+        }
+        return Err(io_error(not_connected_io()));
+    }
     match &inner.kind {
         SocketKind::Stream(stream) => match stream.try_clone() {
             Ok(copy) => Ok(Target::Stream(copy, timeout)),
@@ -5832,27 +6048,10 @@ fn take_target(state: &SocketState) -> Result<Target, i64> {
         },
         SocketKind::Datagram(None) => Err(io_error(not_connected_io())),
         SocketKind::Tls(_) | SocketKind::Busy => Err(blocking_error()),
-        // A non-blocking connect may have completed without a second
-        // `connect_ex` call; a successful peer lookup proves it. `AF_UNIX`
-        // addresses need the raw `getpeername`, since `TcpStream::peer_addr`
-        // only understands IP sockaddrs.
-        SocketKind::Connecting(stream) => {
-            let connected = if family == AF_UNIX {
-                unix_peer_connected(raw_fd_stream(stream))
-            } else {
-                stream.peer_addr().is_ok()
-            };
-            if !connected {
-                return Err(io_error(not_connected_io()));
-            }
-            match stream.try_clone() {
-                Ok(copy) => Ok(Target::Stream(copy, timeout)),
-                Err(error) => Err(io_error(error)),
-            }
-        }
-        SocketKind::Listener(_) | SocketKind::TlsListener(..) | SocketKind::Unbound => {
-            Err(io_error(not_connected_io()))
-        }
+        SocketKind::Listener(_)
+        | SocketKind::TlsListener(..)
+        | SocketKind::Unbound
+        | SocketKind::Connecting(_) => Err(io_error(not_connected_io())),
     }
 }
 
@@ -5860,6 +6059,552 @@ fn restore_tls(state: &SocketState, tls: Box<TlsStream>) {
     let mut inner = state.lock();
     if !inner.closed && matches!(&inner.kind, SocketKind::Busy) {
         inner.kind = SocketKind::Tls(Some(tls));
+    }
+}
+
+/// Which socket kinds accept a direct non-blocking operation.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum FastKinds {
+    Stream,
+    Datagram,
+    Either,
+}
+
+#[cfg(unix)]
+impl FastKinds {
+    fn allows_stream(self) -> bool {
+        matches!(self, FastKinds::Stream | FastKinds::Either)
+    }
+
+    fn allows_datagram(self) -> bool {
+        matches!(self, FastKinds::Datagram | FastKinds::Either)
+    }
+}
+
+#[cfg(unix)]
+enum FastStatus {
+    Slow,
+    Closed,
+    Ready,
+}
+
+/// Classifies whether `state` should use the direct zero-timeout path.
+#[cfg(unix)]
+fn fast_status(state: &SocketState, kinds: FastKinds) -> FastStatus {
+    let inner = state.lock();
+    if inner.closed {
+        return FastStatus::Closed;
+    }
+    if inner.timeout != Some(Duration::ZERO) {
+        return FastStatus::Slow;
+    }
+    let eligible = match &inner.kind {
+        SocketKind::Stream(_) | SocketKind::Connecting(_) => kinds.allows_stream(),
+        SocketKind::Datagram(Some(_)) => kinds.allows_datagram(),
+        _ => false,
+    };
+    if eligible {
+        FastStatus::Ready
+    } else {
+        FastStatus::Slow
+    }
+}
+
+#[cfg(unix)]
+enum FastCall<T> {
+    Slow,
+    Closed,
+    Error(io::Error),
+    Done(io::Result<T>),
+}
+
+/// Runs one short non-blocking syscall while holding the socket mutex, never
+/// parking or allocating a Python value under it.
+#[cfg(unix)]
+fn with_fast_fd<T>(
+    state: &SocketState,
+    kinds: FastKinds,
+    op: impl FnOnce(i32) -> io::Result<T>,
+) -> FastCall<T> {
+    let mut inner = state.lock();
+    if inner.closed {
+        return FastCall::Closed;
+    }
+    if inner.timeout != Some(Duration::ZERO) {
+        return FastCall::Slow;
+    }
+    if matches!(&inner.kind, SocketKind::Connecting(_)) {
+        if !kinds.allows_stream() {
+            return FastCall::Slow;
+        }
+        let family = inner.family;
+        let connected = match &inner.kind {
+            SocketKind::Connecting(stream) => stream_peer_connected(stream, family),
+            _ => unreachable!(),
+        };
+        if !connected {
+            return FastCall::Error(not_connected_io());
+        }
+        let previous = std::mem::replace(&mut inner.kind, SocketKind::Unbound);
+        if let SocketKind::Connecting(stream) = previous {
+            inner.kind = SocketKind::Stream(stream);
+        }
+    }
+    let fd = match &inner.kind {
+        SocketKind::Stream(stream) if kinds.allows_stream() => raw_fd_stream(stream),
+        SocketKind::Datagram(Some(udp)) if kinds.allows_datagram() => raw_fd_udp(udp),
+        _ => return FastCall::Slow,
+    };
+    FastCall::Done(op(fd))
+}
+
+#[cfg(unix)]
+enum FastResult<T> {
+    Slow,
+    Closed,
+    Pending,
+    Ok(T),
+    Err(io::Error),
+}
+
+#[cfg(unix)]
+fn fast_send(state: &SocketState, data: &[u8], flags: i64) -> FastResult<usize> {
+    loop {
+        if flags == 0 && dispatch_interrupted() {
+            return FastResult::Pending;
+        }
+        let attempt = with_fast_fd(state, FastKinds::Either, |fd| {
+            let os_flags = flags as i32 | libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
+            // SAFETY: `data` is a valid readable slice and `fd` is open.
+            let result = unsafe {
+                libc::send(
+                    fd,
+                    data.as_ptr() as *const libc::c_void,
+                    data.len(),
+                    os_flags,
+                )
+            };
+            if result < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(result as usize)
+            }
+        });
+        match attempt {
+            FastCall::Slow => return FastResult::Slow,
+            FastCall::Closed => return FastResult::Closed,
+            FastCall::Error(error) => return FastResult::Err(error),
+            FastCall::Done(Ok(written)) => return FastResult::Ok(written),
+            FastCall::Done(Err(error))
+                if flags == 0 && error.kind() == io::ErrorKind::Interrupted =>
+            {
+                if dispatch_interrupted() {
+                    return FastResult::Pending;
+                }
+            }
+            FastCall::Done(Err(error)) => return FastResult::Err(error),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn fast_send_all(state: &SocketState, data: &[u8], flags: i64) -> FastResult<()> {
+    if data.is_empty() {
+        return match with_fast_fd(state, FastKinds::Stream, |_| Ok(())) {
+            FastCall::Slow => FastResult::Slow,
+            FastCall::Closed => FastResult::Closed,
+            FastCall::Error(error) => FastResult::Err(error),
+            FastCall::Done(Ok(())) => FastResult::Ok(()),
+            FastCall::Done(Err(error)) => FastResult::Err(error),
+        };
+    }
+    let mut written = 0;
+    while written < data.len() {
+        if flags == 0 && dispatch_interrupted() {
+            return FastResult::Pending;
+        }
+        let chunk = &data[written..];
+        let attempt = with_fast_fd(state, FastKinds::Stream, |fd| {
+            let os_flags = flags as i32 | libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
+            // SAFETY: `chunk` is a valid readable slice and `fd` is open.
+            let result = unsafe {
+                libc::send(
+                    fd,
+                    chunk.as_ptr() as *const libc::c_void,
+                    chunk.len(),
+                    os_flags,
+                )
+            };
+            if result < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(result as usize)
+            }
+        });
+        match attempt {
+            FastCall::Slow => {
+                if written == 0 {
+                    return FastResult::Slow;
+                }
+                return FastResult::Err(not_connected_io());
+            }
+            FastCall::Closed => return FastResult::Closed,
+            FastCall::Error(error) => return FastResult::Err(error),
+            FastCall::Done(Ok(0)) => {
+                return FastResult::Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write",
+                ));
+            }
+            FastCall::Done(Ok(count)) => written += count,
+            FastCall::Done(Err(error))
+                if flags == 0 && error.kind() == io::ErrorKind::Interrupted =>
+            {
+                if dispatch_interrupted() {
+                    return FastResult::Pending;
+                }
+            }
+            FastCall::Done(Err(error)) => return FastResult::Err(error),
+        }
+    }
+    FastResult::Ok(())
+}
+
+#[cfg(unix)]
+fn fast_recv(state: &SocketState, size: usize, flags: i64) -> FastResult<Vec<u8>> {
+    loop {
+        if flags == 0 && dispatch_interrupted() {
+            return FastResult::Pending;
+        }
+        let mut buffer = Vec::with_capacity(size);
+        let attempt = with_fast_fd(state, FastKinds::Either, |fd| {
+            let spare = buffer.spare_capacity_mut();
+            // SAFETY: `spare` provides `size` writable uninitialized bytes
+            // and `fd` is an open socket descriptor.
+            let result = unsafe {
+                libc::recv(
+                    fd,
+                    spare.as_mut_ptr() as *mut libc::c_void,
+                    size,
+                    flags as i32 | libc::MSG_DONTWAIT,
+                )
+            };
+            if result < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let read = result as usize;
+            // SAFETY: the kernel initialized exactly `read` bytes.
+            unsafe { buffer.set_len(read) };
+            Ok(())
+        });
+        match attempt {
+            FastCall::Slow => return FastResult::Slow,
+            FastCall::Closed => return FastResult::Closed,
+            FastCall::Error(error) => return FastResult::Err(error),
+            FastCall::Done(Ok(())) => return FastResult::Ok(buffer),
+            FastCall::Done(Err(error))
+                if flags == 0 && error.kind() == io::ErrorKind::Interrupted =>
+            {
+                if dispatch_interrupted() {
+                    return FastResult::Pending;
+                }
+            }
+            FastCall::Done(Err(error)) => return FastResult::Err(error),
+        }
+    }
+}
+
+/// Outcome of [`transport_recv`], the asyncio transport read fast path.
+pub(crate) enum TransportRecv {
+    /// Bytes read from the socket; an empty vector means EOF.
+    Ready(Vec<u8>),
+    /// No data is currently available (`EAGAIN`/`EWOULDBLOCK`).
+    WouldBlock,
+    /// The socket is not on the direct non-blocking stream fast path (for
+    /// example TLS, a nonzero timeout, or a datagram socket); callers should
+    /// fall back to the ordinary `recv` method.
+    Fallback,
+    /// A pending Python exception was raised (fatal read error or a closed
+    /// descriptor).
+    Error,
+}
+
+/// Non-blocking `recv` for asyncio socket transports.
+///
+/// Mirrors the zero-timeout fast path of [`recv`] (raw descriptor,
+/// `MSG_DONTWAIT`, uninitialized receive buffer) without allocating a Python
+/// `BlockingIOError` on `EAGAIN`/`EWOULDBLOCK`. Interrupted syscalls dispatch
+/// pending Python signal handlers and retry; fatal errors, including a closed
+/// descriptor, leave the mapped `OSError` pending and report
+/// [`TransportRecv::Error`].
+///
+/// The receive syscall fills a bounded stack buffer and only the bytes read
+/// are copied into a `Vec`. Chunking is safe for the transport path: asyncio
+/// treats each successful read as a chunk and drains until `EAGAIN`, so
+/// returning at most 8 KiB per call is valid and
+/// avoids allocating `size` bytes before a nonblocking read (especially the
+/// final would-block probe). Generic `socket.recv(n)` keeps its full-size
+/// behavior.
+pub(crate) fn transport_recv(sock_obj: i64, size: usize) -> TransportRecv {
+    /// Maximum bytes read per nonblocking transport syscall.
+    const TRANSPORT_RECV_CHUNK: usize = 8192;
+
+    let Some(state) = value::as_socket(sock_obj) else {
+        return TransportRecv::Fallback;
+    };
+    if size == 0 {
+        if state.lock().closed {
+            descriptor_error();
+            return TransportRecv::Error;
+        }
+        return TransportRecv::Ready(Vec::new());
+    }
+    #[cfg(unix)]
+    loop {
+        if dispatch_interrupted() {
+            return TransportRecv::Error;
+        }
+        let want = size.min(TRANSPORT_RECV_CHUNK);
+        let mut stack = [std::mem::MaybeUninit::<u8>::uninit(); TRANSPORT_RECV_CHUNK];
+        let mut read = 0usize;
+        let attempt = with_fast_fd(state, FastKinds::Stream, |fd| {
+            // SAFETY: `stack` provides `TRANSPORT_RECV_CHUNK` writable bytes,
+            // `want <= TRANSPORT_RECV_CHUNK`, and `fd` is an open stream
+            // socket descriptor. `MSG_DONTWAIT` never blocks or parks.
+            let result = unsafe {
+                libc::recv(
+                    fd,
+                    stack.as_mut_ptr() as *mut libc::c_void,
+                    want,
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if result < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            read = result as usize;
+            Ok(())
+        });
+        match attempt {
+            FastCall::Slow => return TransportRecv::Fallback,
+            FastCall::Closed => {
+                descriptor_error();
+                return TransportRecv::Error;
+            }
+            FastCall::Error(error) => return map_transport_recv_error(error),
+            FastCall::Done(Ok(())) => {
+                debug_assert!(read <= want);
+                // SAFETY: the kernel initialized exactly `read` bytes of
+                // `stack`, and `read <= want <= TRANSPORT_RECV_CHUNK`.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), read)
+                };
+                return TransportRecv::Ready(bytes.to_vec());
+            }
+            FastCall::Done(Err(error))
+                if error.kind() == io::ErrorKind::Interrupted =>
+            {
+                if dispatch_interrupted() {
+                    return TransportRecv::Error;
+                }
+            }
+            FastCall::Done(Err(error)) => return map_transport_recv_error(error),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, size);
+        TransportRecv::Fallback
+    }
+}
+
+#[cfg(unix)]
+fn map_transport_recv_error(error: io::Error) -> TransportRecv {
+    if error.kind() == io::ErrorKind::WouldBlock
+        || error.raw_os_error() == Some(libc::EAGAIN)
+        || error.raw_os_error() == Some(libc::EWOULDBLOCK)
+    {
+        return TransportRecv::WouldBlock;
+    }
+    if !crate::exc::pending() {
+        let _ = map_net_error(error, Some(Duration::ZERO));
+    }
+    TransportRecv::Error
+}
+
+/// Outcome of [`transport_send`], the asyncio transport write fast path.
+pub(crate) enum TransportSend {
+    /// Bytes written to the socket.
+    Ready(usize),
+    /// The socket buffer is full (`EAGAIN`/`EWOULDBLOCK`).
+    WouldBlock,
+    /// The socket is not on the direct non-blocking stream fast path (for
+    /// example TLS, a nonzero timeout, or a datagram socket); callers should
+    /// fall back to the ordinary `send` method.
+    Fallback,
+    /// A pending Python exception was raised (fatal write error, signal
+    /// handler exception, or a closed descriptor).
+    Error,
+}
+
+/// Non-blocking `send` for asyncio socket transports.
+///
+/// Mirrors the zero-timeout stream fast path of [`send`] (raw descriptor,
+/// `MSG_DONTWAIT`, `MSG_NOSIGNAL`) without allocating a Python
+/// `BlockingIOError` on `EAGAIN`/`EWOULDBLOCK`. Interrupted syscalls dispatch
+/// pending Python signal handlers and retry; fatal errors, including a closed
+/// descriptor, leave the mapped `OSError` pending and report
+/// [`TransportSend::Error`].
+pub(crate) fn transport_send(sock_obj: i64, data: &[u8]) -> TransportSend {
+    let Some(state) = value::as_socket(sock_obj) else {
+        return TransportSend::Fallback;
+    };
+    if data.is_empty() {
+        if state.lock().closed {
+            descriptor_error();
+            return TransportSend::Error;
+        }
+        return TransportSend::Ready(0);
+    }
+    #[cfg(unix)]
+    loop {
+        if dispatch_interrupted() {
+            return TransportSend::Error;
+        }
+        let attempt = with_fast_fd(state, FastKinds::Stream, |fd| {
+            // SAFETY: `data` is a valid readable slice and `fd` is an open
+            // stream socket descriptor. `MSG_DONTWAIT` never blocks or parks.
+            let result = unsafe {
+                libc::send(
+                    fd,
+                    data.as_ptr() as *const libc::c_void,
+                    data.len(),
+                    libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+                )
+            };
+            if result < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(result as usize)
+            }
+        });
+        match attempt {
+            FastCall::Slow => return TransportSend::Fallback,
+            FastCall::Closed => {
+                descriptor_error();
+                return TransportSend::Error;
+            }
+            FastCall::Error(error) => return map_transport_send_error(error),
+            FastCall::Done(Ok(written)) => return TransportSend::Ready(written),
+            FastCall::Done(Err(error))
+                if error.kind() == io::ErrorKind::Interrupted =>
+            {
+                if dispatch_interrupted() {
+                    return TransportSend::Error;
+                }
+            }
+            FastCall::Done(Err(error)) => return map_transport_send_error(error),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, data);
+        TransportSend::Fallback
+    }
+}
+
+#[cfg(unix)]
+fn map_transport_send_error(error: io::Error) -> TransportSend {
+    if error.kind() == io::ErrorKind::WouldBlock
+        || error.raw_os_error() == Some(libc::EAGAIN)
+        || error.raw_os_error() == Some(libc::EWOULDBLOCK)
+    {
+        return TransportSend::WouldBlock;
+    }
+    if !crate::exc::pending() {
+        let _ = map_net_error(error, Some(Duration::ZERO));
+    }
+    if crate::exc::pending() {
+        TransportSend::Error
+    } else {
+        TransportSend::Fallback
+    }
+}
+
+#[cfg(unix)]
+fn fast_send_to(
+    state: &SocketState,
+    data: &[u8],
+    addr: SocketAddr,
+) -> FastResult<usize> {
+    let (storage, length) = raw_sockaddr(addr);
+    match with_fast_fd(state, FastKinds::Datagram, |fd| {
+        let os_flags = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
+        // SAFETY: `data` is valid, `storage` holds an initialized sockaddr of
+        // `length` bytes and `fd` is an open datagram descriptor.
+        let result = unsafe {
+            libc::sendto(
+                fd,
+                data.as_ptr() as *const libc::c_void,
+                data.len(),
+                os_flags,
+                &storage as *const _ as *const libc::sockaddr,
+                length,
+            )
+        };
+        if result < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(result as usize)
+        }
+    }) {
+        FastCall::Slow => FastResult::Slow,
+        FastCall::Closed => FastResult::Closed,
+        FastCall::Error(error) => FastResult::Err(error),
+        FastCall::Done(result) => match result {
+            Ok(written) => FastResult::Ok(written),
+            Err(error) => FastResult::Err(error),
+        },
+    }
+}
+
+#[cfg(unix)]
+fn fast_recv_from(state: &SocketState, size: usize) -> FastResult<(Vec<u8>, SocketAddr)> {
+    let mut buffer = Vec::with_capacity(size);
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let attempt = with_fast_fd(state, FastKinds::Datagram, |fd| {
+        let spare = buffer.spare_capacity_mut();
+        // SAFETY: `spare` provides `size` writable uninitialized bytes,
+        // `storage`/`length` are valid out-parameters and `fd` is open.
+        let result = unsafe {
+            libc::recvfrom(
+                fd,
+                spare.as_mut_ptr() as *mut libc::c_void,
+                size,
+                libc::MSG_DONTWAIT,
+                &mut storage as *mut _ as *mut libc::sockaddr,
+                &mut length,
+            )
+        };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let read = result as usize;
+        // SAFETY: the kernel initialized exactly `read` bytes.
+        unsafe { buffer.set_len(read) };
+        Ok(())
+    });
+    match attempt {
+        FastCall::Slow => FastResult::Slow,
+        FastCall::Closed => FastResult::Closed,
+        FastCall::Error(error) => FastResult::Err(error),
+        FastCall::Done(Err(error)) => FastResult::Err(error),
+        FastCall::Done(Ok(())) => match decode_socket_addr(&storage, length) {
+            Ok(addr) => FastResult::Ok((buffer, addr)),
+            Err(error) => FastResult::Err(error),
+        },
     }
 }
 
@@ -5918,19 +6663,7 @@ fn recv_flags_stream(
         os_flags |= libc::MSG_DONTWAIT;
     }
     let fd = stream.as_raw_fd();
-    let mut buffer = vec![0u8; size];
-    parked(timeout, || {
-        // SAFETY: `buffer` is valid for writes of `size` bytes and `fd` is open.
-        let result =
-            unsafe { libc::recv(fd, buffer.as_mut_ptr() as *mut libc::c_void, size, os_flags) };
-        if result < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            let read = result as usize;
-            buffer.truncate(read);
-            Ok(buffer)
-        }
-    })
+    recv_uninit_once(fd, size, os_flags, timeout)
 }
 
 #[cfg(not(unix))]
@@ -5998,19 +6731,7 @@ fn recv_flags_datagram(
         os_flags |= libc::MSG_DONTWAIT;
     }
     let fd = udp.as_raw_fd();
-    let mut buffer = vec![0u8; size];
-    parked(timeout, || {
-        // SAFETY: `buffer` is valid for writes and `fd` is an open descriptor.
-        let result =
-            unsafe { libc::recv(fd, buffer.as_mut_ptr() as *mut libc::c_void, size, os_flags) };
-        if result < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            let read = result as usize;
-            buffer.truncate(read);
-            Ok(buffer)
-        }
-    })
+    recv_uninit_once(fd, size, os_flags, timeout)
 }
 
 #[cfg(not(unix))]
@@ -6063,6 +6784,30 @@ fn send(state: &SocketState, args: &[i64]) -> i64 {
             value::type_name(args[0])
         ));
     };
+    #[cfg(unix)]
+    {
+        match fast_status(state, FastKinds::Either) {
+            FastStatus::Closed => return descriptor_error(),
+            FastStatus::Ready => match fast_send(state, data, flags) {
+                FastResult::Slow => {}
+                FastResult::Closed => return descriptor_error(),
+                FastResult::Pending => return NONE,
+                FastResult::Ok(written) => {
+                    if crate::exc::pending() {
+                        return NONE;
+                    }
+                    return encode_int(written as i64);
+                }
+                FastResult::Err(error) => {
+                    if crate::exc::pending() {
+                        return NONE;
+                    }
+                    return map_net_error(error, Some(Duration::ZERO));
+                }
+            },
+            FastStatus::Slow => {}
+        }
+    }
     let data = data.to_vec();
     let target = match take_target(state) {
         Ok(target) => target,
@@ -6189,6 +6934,30 @@ fn send_all(state: &SocketState, args: &[i64]) -> i64 {
             value::type_name(args[0])
         ));
     };
+    #[cfg(unix)]
+    {
+        match fast_status(state, FastKinds::Stream) {
+            FastStatus::Closed => return descriptor_error(),
+            FastStatus::Ready => match fast_send_all(state, data, flags) {
+                FastResult::Slow => {}
+                FastResult::Closed => return descriptor_error(),
+                FastResult::Pending => return NONE,
+                FastResult::Ok(()) => {
+                    if crate::exc::pending() {
+                        return NONE;
+                    }
+                    return NONE;
+                }
+                FastResult::Err(error) => {
+                    if crate::exc::pending() {
+                        return NONE;
+                    }
+                    return map_net_error(error, Some(Duration::ZERO));
+                }
+            },
+            FastStatus::Slow => {}
+        }
+    }
     let data = data.to_vec();
     let target = match take_target(state) {
         Ok(target) => target,
@@ -6253,22 +7022,60 @@ fn recv(state: &SocketState, args: &[i64]) -> i64 {
         }
         return value::bytes_new(Vec::new());
     }
+    #[cfg(unix)]
+    {
+        match fast_status(state, FastKinds::Either) {
+            FastStatus::Closed => return descriptor_error(),
+            FastStatus::Ready => match fast_recv(state, size, flags) {
+                FastResult::Slow => {}
+                FastResult::Closed => return descriptor_error(),
+                FastResult::Pending => return NONE,
+                FastResult::Ok(buffer) => return value::bytes_new(buffer),
+                FastResult::Err(error) => {
+                    if flags == 0 && crate::exc::pending() {
+                        return NONE;
+                    }
+                    return map_net_error(error, Some(Duration::ZERO));
+                }
+            },
+            FastStatus::Slow => {}
+        }
+    }
     let target = match take_target(state) {
         Ok(target) => target,
         Err(err) => return err,
     };
     match target {
-        Target::Stream(mut stream, timeout) => {
+        Target::Stream(stream, timeout) => {
             if let Err(err) = prepare(&stream, timeout, true) {
                 return err;
             }
             if flags == 0 {
-                let mut buffer = vec![0u8; size];
-                match read_interruptible(&mut stream, &mut buffer, timeout) {
-                    Ok(read) => {
-                        buffer.truncate(read);
-                        value::bytes_new(buffer)
+                #[cfg(unix)]
+                let result = recv_uninit_interruptible(
+                    raw_fd_stream(&stream),
+                    size,
+                    if timeout == Some(Duration::ZERO) {
+                        libc::MSG_DONTWAIT
+                    } else {
+                        0
+                    },
+                    timeout,
+                );
+                #[cfg(not(unix))]
+                let result = {
+                    let mut stream = stream;
+                    let mut buffer = vec![0u8; size];
+                    match read_interruptible(&mut stream, &mut buffer, timeout) {
+                        Ok(read) => {
+                            buffer.truncate(read);
+                            Ok(buffer)
+                        }
+                        Err(error) => Err(error),
                     }
+                };
+                match result {
+                    Ok(buffer) => value::bytes_new(buffer),
                     Err(error) => {
                         if crate::exc::pending() {
                             NONE
@@ -6289,12 +7096,30 @@ fn recv(state: &SocketState, args: &[i64]) -> i64 {
                 return err;
             }
             if flags == 0 {
-                let mut buffer = vec![0u8; size];
-                match parked(timeout, || udp.recv(&mut buffer)) {
-                    Ok(read) => {
-                        buffer.truncate(read);
-                        value::bytes_new(buffer)
+                #[cfg(unix)]
+                let result = recv_uninit_once(
+                    raw_fd_udp(&udp),
+                    size,
+                    if timeout == Some(Duration::ZERO) {
+                        libc::MSG_DONTWAIT
+                    } else {
+                        0
+                    },
+                    timeout,
+                );
+                #[cfg(not(unix))]
+                let result = {
+                    let mut buffer = vec![0u8; size];
+                    match parked(timeout, || udp.recv(&mut buffer)) {
+                        Ok(read) => {
+                            buffer.truncate(read);
+                            Ok(buffer)
+                        }
+                        Err(error) => Err(error),
                     }
+                };
+                match result {
+                    Ok(buffer) => value::bytes_new(buffer),
                     Err(error) => map_net_error(error, timeout),
                 }
             } else {
@@ -6344,7 +7169,6 @@ fn send_to(state: &SocketState, args: &[i64]) -> i64 {
             value::type_name(args[0])
         ));
     };
-    let data = data.to_vec();
     {
         let inner = state.lock();
         if inner.family == AF_UNIX {
@@ -6376,12 +7200,21 @@ fn send_to(state: &SocketState, args: &[i64]) -> i64 {
         if let Err(error) = ensure_datagram_bound(&mut inner) {
             return io_error(error);
         }
-        match &inner.kind {
-            SocketKind::Datagram(Some(udp)) => udp
-                .try_clone()
-                .map(|copy| (copy, inner.family, inner.timeout))
-                .map_err(io_error),
-            _ => Err(invalid_argument_error()),
+        let family = inner.family;
+        let timeout = inner.timeout;
+        let fast = timeout == Some(Duration::ZERO)
+            && flags == 0
+            && matches!(&inner.kind, SocketKind::Datagram(Some(_)));
+        if fast {
+            Ok((None, family, timeout))
+        } else {
+            match &inner.kind {
+                SocketKind::Datagram(Some(udp)) => udp
+                    .try_clone()
+                    .map(|copy| (Some(copy), family, timeout))
+                    .map_err(io_error),
+                _ => Err(invalid_argument_error()),
+            }
         }
     };
     let (udp, family, timeout) = match snapshot {
@@ -6396,13 +7229,120 @@ fn send_to(state: &SocketState, args: &[i64]) -> i64 {
     if flags != 0 {
         return os_error("[Errno 95] sendto() flags are not supported");
     }
+    if udp.is_none() {
+        #[cfg(unix)]
+        {
+            match fast_send_to(state, data, addr) {
+                FastResult::Slow => {}
+                FastResult::Closed => return descriptor_error(),
+                FastResult::Pending => return NONE,
+                FastResult::Ok(written) => return encode_int(written as i64),
+                FastResult::Err(error) => {
+                    return map_net_error(error, Some(Duration::ZERO));
+                }
+            }
+        }
+        let fallback = {
+            let inner = state.lock();
+            if inner.closed {
+                return descriptor_error();
+            }
+            match &inner.kind {
+                SocketKind::Datagram(Some(udp)) => udp
+                    .try_clone()
+                    .map(|copy| (copy, inner.timeout))
+                    .map_err(io_error),
+                SocketKind::Datagram(None) => Err(io_error(not_connected_io())),
+                _ => Err(os_error("[Errno 95] Operation not supported")),
+            }
+        };
+        let (udp, timeout) = match fallback {
+            Ok(snapshot) => snapshot,
+            Err(err) => return err,
+        };
+        if let Err(err) = prepare_udp(&udp, timeout, false) {
+            return err;
+        }
+        let data = data.to_vec();
+        let result = parked(timeout, || udp.send_to(&data, addr));
+        return match result {
+            Ok(written) => encode_int(written as i64),
+            Err(error) => map_net_error(error, timeout),
+        };
+    }
+    let udp = udp.expect("slow datagram target");
     if let Err(err) = prepare_udp(&udp, timeout, false) {
         return err;
     }
+    let data = data.to_vec();
     let result = parked(timeout, || udp.send_to(&data, addr));
     match result {
         Ok(written) => encode_int(written as i64),
         Err(error) => map_net_error(error, timeout),
+    }
+}
+
+/// Receives one datagram into an uninitialized buffer without zeroing it.
+#[cfg(unix)]
+fn recv_from_uninit_udp(
+    udp: &UdpSocket,
+    size: usize,
+    timeout: Option<Duration>,
+) -> io::Result<(Vec<u8>, SocketAddr)> {
+    let fd = raw_fd_udp(udp);
+    let os_flags = if timeout == Some(Duration::ZERO) {
+        libc::MSG_DONTWAIT
+    } else {
+        0
+    };
+    let mut buffer = Vec::with_capacity(size);
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let result = parked(timeout, || {
+        let spare = buffer.spare_capacity_mut();
+        // SAFETY: `spare` provides `size` writable uninitialized bytes,
+        // `storage`/`length` are valid out-parameters and `fd` is open.
+        let result = unsafe {
+            libc::recvfrom(
+                fd,
+                spare.as_mut_ptr() as *mut libc::c_void,
+                size,
+                os_flags,
+                &mut storage as *mut _ as *mut libc::sockaddr,
+                &mut length,
+            )
+        };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let read = result as usize;
+        // SAFETY: the kernel initialized exactly `read` bytes.
+        unsafe { buffer.set_len(read) };
+        Ok(())
+    });
+    match result {
+        Ok(()) => {
+            let addr = decode_socket_addr(&storage, length)?;
+            Ok((buffer, addr))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(unix))]
+fn recv_from_uninit_udp(
+    udp: &UdpSocket,
+    size: usize,
+    timeout: Option<Duration>,
+) -> io::Result<(Vec<u8>, SocketAddr)> {
+    let mut buffer = vec![0u8; size];
+    let result = parked(timeout, || udp.recv_from(&mut buffer));
+    match result {
+        Ok((read, addr)) => {
+            buffer.truncate(read);
+            Ok((buffer, addr))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -6422,6 +7362,25 @@ fn recv_from(state: &SocketState, args: &[i64]) -> i64 {
         Ok(size) => size,
         Err(_) => return value_error("negative buffersize in recvfrom"),
     };
+    #[cfg(unix)]
+    {
+        match fast_status(state, FastKinds::Datagram) {
+            FastStatus::Closed => return descriptor_error(),
+            FastStatus::Ready => match fast_recv_from(state, size) {
+                FastResult::Slow => {}
+                FastResult::Closed => return descriptor_error(),
+                FastResult::Pending => return NONE,
+                FastResult::Ok((buffer, addr)) => {
+                    let data = value::bytes_new(buffer);
+                    return value::tuple_new(vec![data, tuple_addr(addr)]);
+                }
+                FastResult::Err(error) => {
+                    return map_net_error(error, Some(Duration::ZERO));
+                }
+            },
+            FastStatus::Slow => {}
+        }
+    }
     let snapshot = {
         let inner = state.lock();
         if inner.closed {
@@ -6443,10 +7402,8 @@ fn recv_from(state: &SocketState, args: &[i64]) -> i64 {
     if let Err(err) = prepare_udp(&udp, timeout, true) {
         return err;
     }
-    let mut buffer = vec![0u8; size];
-    match parked(timeout, || udp.recv_from(&mut buffer)) {
-        Ok((read, addr)) => {
-            buffer.truncate(read);
+    match recv_from_uninit_udp(&udp, size, timeout) {
+        Ok((buffer, addr)) => {
             let data = value::bytes_new(buffer);
             value::tuple_new(vec![data, tuple_addr(addr)])
         }

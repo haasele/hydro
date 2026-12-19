@@ -61,8 +61,9 @@ use std::time::{Duration, Instant};
 
 use crate::core::{globals, methods};
 use crate::exc::{
-    self, ATTRIBUTE_ERROR, CANCELLED_ERROR, OVERFLOW_ERROR, RUNTIME_ERROR, TIMEOUT_ERROR,
-    TYPE_ERROR, VALUE_ERROR,
+    self, ATTRIBUTE_ERROR, BLOCKING_IO_ERROR, CANCELLED_ERROR, INTERRUPTED_ERROR,
+    KEYBOARD_INTERRUPT, NOT_IMPLEMENTED_ERROR, OVERFLOW_ERROR, RUNTIME_ERROR, SYSTEM_EXIT,
+    TIMEOUT_ERROR, TYPE_ERROR, VALUE_ERROR,
 };
 use crate::fiber::{self, FiberKind, WaitRequest};
 use crate::heap;
@@ -71,6 +72,7 @@ use crate::value::{self, FALSE, NONE, TRUE};
 use hydro_ir::MethodKind;
 
 pub(crate) mod future;
+pub(crate) mod stream_await;
 pub(crate) mod sync;
 pub(crate) mod task;
 
@@ -2136,6 +2138,14 @@ fn await_hydro_sleep_inner(obj: i64) -> i64 {
 
 const DEQUE_POPLEFT_FN_KEY: &str = "asyncio._asyncio.fn._hydro_deque_popleft";
 const RUN_READY_BATCH_FN_KEY: &str = "asyncio._asyncio.fn._hydro_run_ready_batch";
+const RUN_ONCE_IO_FN_KEY: &str = "asyncio._asyncio.fn._hydro_run_once_io";
+const RUN_FOREVER_IO_FN_KEY: &str = "asyncio._asyncio.fn._hydro_run_forever_io";
+const STREAM_FEED_DATA_FN_KEY: &str = "asyncio._asyncio.fn._hydro_stream_feed_data";
+const PROTOCOL_DATA_RECEIVED_FN_KEY: &str =
+    "asyncio._asyncio.fn._hydro_protocol_data_received";
+const TRANSPORT_READ_READY_FN_KEY: &str =
+    "asyncio._asyncio.fn._hydro_transport_read_ready";
+const TRANSPORT_WRITE_FN_KEY: &str = "asyncio._asyncio.fn._hydro_transport_write";
 const GATHER_SCHEDULE_FN_KEY: &str = "asyncio._asyncio.fn._hydro_gather_schedule";
 const GATHER_COLLECT_FN_KEY: &str = "asyncio._asyncio.fn._hydro_gather_collect";
 const GATHER_STATE_FN_KEY: &str = "asyncio._asyncio.fn._hydro_gather_state";
@@ -2735,6 +2745,1515 @@ fn run_ready_batch(ready: i64, handle_class: i64, timer_class: i64) -> i64 {
                 return NONE;
             }
             roots.put(7, NONE);
+        }
+    }
+    NONE
+}
+
+// -------------------------------------------------------------------------
+// Native asyncio selector/stream I/O fast paths
+// -------------------------------------------------------------------------
+
+/// Cached stock stream/transport class identities and canonical hooks.
+///
+/// The cache is refreshed on heap-generation or class-epoch changes; every
+/// cached heap value is registered as a persistent thread root so a collection
+/// cannot reclaim it while it sits in the Rust-side cache.
+#[derive(Clone, Copy)]
+struct IoFastCache {
+    generation: u64,
+    class_epoch: u64,
+    stream_reader_class: i64,
+    stream_protocol_class: i64,
+    socket_transport_class: i64,
+    read_ready_data_fn: i64,
+    max_size: i64,
+}
+
+const IO_FAST_EMPTY: IoFastCache = IoFastCache {
+    generation: u64::MAX,
+    class_epoch: u64::MAX,
+    stream_reader_class: NONE,
+    stream_protocol_class: NONE,
+    socket_transport_class: NONE,
+    read_ready_data_fn: NONE,
+    max_size: 0,
+};
+
+thread_local! {
+    static IO_FAST: Cell<IoFastCache> = const { Cell::new(IO_FAST_EMPTY) };
+}
+
+fn io_class(module: &str, name: &str) -> i64 {
+    match globals::lookup(module, name) {
+        Some(class) if class != NONE && value::as_class(class).is_some() => {
+            heap::add_thread_root(class);
+            class
+        }
+        _ => NONE,
+    }
+}
+
+fn io_fast_load() -> IoFastCache {
+    let generation = heap::generation();
+    let epoch = value::class_epoch();
+    let cached = IO_FAST.with(Cell::get);
+    if cached.generation == generation
+        && cached.class_epoch == epoch
+        && cached.stream_reader_class != NONE
+        && cached.stream_protocol_class != NONE
+        && cached.socket_transport_class != NONE
+    {
+        return cached;
+    }
+    let mut cache = IoFastCache {
+        generation,
+        class_epoch: epoch,
+        ..IO_FAST_EMPTY
+    };
+    cache.stream_reader_class = io_class("asyncio.streams", "StreamReader");
+    cache.stream_protocol_class = io_class("asyncio.streams", "StreamReaderProtocol");
+    cache.socket_transport_class =
+        io_class("asyncio.selector_events", "_SelectorSocketTransport");
+    if cache.socket_transport_class != NONE {
+        if let Some(function) = value::class_own_function(
+            cache.socket_transport_class,
+            "_read_ready__data_received",
+        ) {
+            // Once resolved, a changed class method disables the fast path
+            // instead of silently adopting the new implementation.
+            let changed = cached.generation == generation
+                && cached.read_ready_data_fn != NONE
+                && function != cached.read_ready_data_fn;
+            if !changed && value::as_function(function).is_some() {
+                heap::add_thread_root(function);
+                cache.read_ready_data_fn = function;
+            }
+        }
+        if let Some(value::ClassEntry::Attr(item)) =
+            value::class_lookup(cache.socket_transport_class, "max_size")
+        {
+            if let Some(size) = value::as_integer(item) {
+                cache.max_size = size;
+            }
+        }
+    }
+    IO_FAST.with(|cell| cell.set(cache));
+    cache
+}
+
+/// Calls `obj.<name>(*args)` through the normal Python method dispatch path.
+fn call_named(obj: i64, name: &[u8], args: &[i64]) -> i64 {
+    let argv = if args.is_empty() {
+        std::ptr::null()
+    } else {
+        args.as_ptr()
+    };
+    methods::call(obj, name.as_ptr(), name.len(), args.len(), argv)
+}
+
+/// Bool/int truthiness without invoking user `__bool__`/`__len__` hooks.
+fn simple_truth(item: i64) -> Option<bool> {
+    if item == TRUE {
+        return Some(true);
+    }
+    if item == FALSE || item == NONE {
+        return Some(false);
+    }
+    value::as_integer(item).map(|number| number != 0)
+}
+
+/// Debug loops keep the pure-Python I/O path, preserving debug logging and
+/// slow-callback accounting. An unknown loop shape also falls back.
+fn loop_debug_enabled(loop_value: i64) -> bool {
+    if loop_value == NONE {
+        return false;
+    }
+    value::instance_attr(loop_value, "_debug")
+        .and_then(simple_truth)
+        .unwrap_or(true)
+}
+
+/// Whether the loop's ready queue currently holds callbacks, using the direct
+/// deque/list length when available instead of Python's `__len__` dispatch.
+fn ready_has_items(ready: i64) -> bool {
+    if let Some(length) = crate::modules::collections::deque_exact_len(ready) {
+        return value::as_integer(length).is_some_and(|count| count != 0);
+    }
+    if let Some(items) = value::as_list(ready) {
+        return !items.is_empty();
+    }
+    value::truthy(ready)
+}
+
+/// Length of a plain (non-subclass) bytes/bytearray value, optionally accepting
+/// a one-byte-item `memoryview`. Returns `None` for anything the canonical
+/// Python path should handle instead.
+fn plain_bytes_like_len(data: i64, allow_memoryview: bool) -> Option<usize> {
+    if value::as_instance(data).is_some() {
+        return None;
+    }
+    if let Some(bytes) = value::as_bytes(data) {
+        return Some(bytes.len());
+    }
+    if allow_memoryview {
+        if let Some(view) = value::as_memoryview(data) {
+            if !view.released && view.itemsize == 1 {
+                return Some(view.len());
+            }
+        }
+    }
+    None
+}
+
+/// Exact non-subclass `bytes` payload. `value::as_bytes` also accepts
+/// bytearrays and subclass payloads; returns `None` for those so callers keep
+/// the generic path (and never hold a bytearray borrow across Python calls).
+fn exact_bytes(data: i64) -> Option<&'static [u8]> {
+    if value::as_instance(data).is_some() || value::as_bytearray(data).is_some() {
+        return None;
+    }
+    value::as_bytes(data)
+}
+
+fn pending_matches(tag: u32) -> bool {
+    exc::matches_handler(tag) != 0
+}
+
+fn pending_is_fatal() -> bool {
+    pending_matches(KEYBOARD_INTERRUPT) || pending_matches(SYSTEM_EXIT)
+}
+
+fn pending_is_would_block() -> bool {
+    pending_matches(BLOCKING_IO_ERROR) || pending_matches(INTERRUPTED_ERROR)
+}
+
+fn bound_method_parts(item: i64) -> Option<(i64, i64)> {
+    let function = value::as_function(item)?;
+    if let value::FunctionBody::BoundMethod {
+        receiver, function, ..
+    } = &function.body
+    {
+        Some((*receiver, *function))
+    } else {
+        None
+    }
+}
+
+/// Calls `transport._fatal_error(error, message)` while keeping both values
+/// rooted across the message allocation and the Python call.
+fn call_transport_fatal_error(transport: i64, error: i64, message: &str) -> i64 {
+    let slots = [transport, error, NONE];
+    let roots = future::StackRootGuard::push(&slots);
+    let message_value = value::str_alloc(message.to_string());
+    roots.put(2, message_value);
+    if exc::pending() {
+        return NONE;
+    }
+    let args = [error, message_value];
+    call_named(transport, b"_fatal_error", &args)
+}
+
+fn fail_data_received(transport: i64) -> bool {
+    if !exc::pending() {
+        return false;
+    }
+    if pending_is_fatal() {
+        return true;
+    }
+    let error = exc::take_pending_value();
+    let _ = call_transport_fatal_error(
+        transport,
+        error,
+        "Fatal error: protocol.data_received() call failed.",
+    );
+    true
+}
+
+fn append_transport_buffer(buffer: i64, payload: i64) -> bool {
+    if crate::modules::collections::deque_try_call(
+        buffer,
+        "append",
+        1,
+        &payload as *const i64,
+    )
+    .is_none()
+    {
+        let args = [payload];
+        let _ = call_named(buffer, b"append", &args);
+    }
+    !exc::pending()
+}
+
+/// Registers the transport's write callback, buffers `payload` (the original
+/// data on `BlockingIOError`, or the unsent memoryview slice after a partial
+/// send), and notifies flow control, matching `_SelectorSocketTransport.write`.
+fn finish_write_buffered(
+    transport: i64,
+    loop_value: i64,
+    sock_fd: i64,
+    write_ready: i64,
+    buffer: i64,
+    payload: i64,
+) -> i64 {
+    let fd_value = crate::ops::int_result(sock_fd);
+    let args = [fd_value, write_ready];
+    let _ = call_named(loop_value, b"_add_writer", &args);
+    if exc::pending() {
+        return TRUE;
+    }
+    if !append_transport_buffer(buffer, payload) {
+        return TRUE;
+    }
+    let _ = call_named(transport, b"_maybe_pause_protocol", &[]);
+    TRUE
+}
+
+enum FeedOutcome {
+    Handled,
+    Unhandled,
+    Raised,
+}
+
+/// Natively performs `StreamReader.feed_data` for exact stock readers.
+fn feed_stream_reader(reader: i64, data: i64, cache: &IoFastCache) -> FeedOutcome {
+    let mut slots = [NONE; 10];
+    slots[0] = reader;
+    slots[1] = data;
+    let roots = future::StackRootGuard::push(&slots);
+
+    let Some(class) = value::instance_class_value(reader) else {
+        return FeedOutcome::Unhandled;
+    };
+    if cache.stream_reader_class == NONE || class != cache.stream_reader_class {
+        return FeedOutcome::Unhandled;
+    }
+    let Some(data_len) = plain_bytes_like_len(data, false) else {
+        return FeedOutcome::Unhandled;
+    };
+
+    let mut out = [None; 9];
+    value::instance_get_attrs(
+        reader,
+        &[
+            "_eof",
+            "_buffer",
+            "_waiter",
+            "_paused",
+            "_transport",
+            "_limit",
+            "_loop",
+            "feed_data",
+            "_wakeup_waiter",
+        ],
+        &mut out,
+    );
+    let (Some(eof_value), Some(buffer), Some(waiter), Some(paused_value), Some(transport), Some(limit_value), Some(loop_value)) =
+        (out[0], out[1], out[2], out[3], out[4], out[5], out[6])
+    else {
+        return FeedOutcome::Unhandled;
+    };
+    if loop_debug_enabled(loop_value) || out[7].is_some() || out[8].is_some() {
+        return FeedOutcome::Unhandled;
+    }
+    roots.put(2, eof_value);
+    roots.put(3, buffer);
+    roots.put(4, waiter);
+    roots.put(5, paused_value);
+    roots.put(6, transport);
+    roots.put(7, limit_value);
+
+    let Some(eof) = simple_truth(eof_value) else {
+        return FeedOutcome::Unhandled;
+    };
+    if eof {
+        // Let Python raise the stock AssertionError.
+        return FeedOutcome::Unhandled;
+    }
+    if data_len == 0 {
+        return FeedOutcome::Handled;
+    }
+    if value::as_instance(buffer).is_some()
+        || value::as_bytearray(buffer).is_none()
+        || buffer == data
+    {
+        return FeedOutcome::Unhandled;
+    }
+    let Some(limit) = value::as_integer(limit_value) else {
+        return FeedOutcome::Unhandled;
+    };
+    let Some(paused) = simple_truth(paused_value) else {
+        return FeedOutcome::Unhandled;
+    };
+    let Some(data_bytes) = value::as_bytes(data) else {
+        return FeedOutcome::Unhandled;
+    };
+    let Some(target) = value::bytearray_bytes_mut(buffer) else {
+        return FeedOutcome::Unhandled;
+    };
+    target.extend_from_slice(data_bytes);
+
+    if waiter != NONE {
+        value::instance_setattr_str(reader, "_waiter", NONE);
+        if future::is_exact_future(waiter) {
+            if future::future_state(waiter) != future::FUTURE_CANCELLED {
+                let _ = future::future_set_result_internal(waiter, NONE);
+                if exc::pending() {
+                    return FeedOutcome::Raised;
+                }
+            }
+        } else {
+            let cancelled = call_named(waiter, b"cancelled", &[]);
+            if exc::pending() {
+                return FeedOutcome::Raised;
+            }
+            let cancelled_flag = value::truthy_value(cancelled);
+            if exc::pending() {
+                return FeedOutcome::Raised;
+            }
+            if cancelled_flag != TRUE {
+                let args = [NONE];
+                let _ = call_named(waiter, b"set_result", &args);
+                if exc::pending() {
+                    return FeedOutcome::Raised;
+                }
+            }
+        }
+    }
+
+    if transport != NONE && !paused {
+        let buffered = value::as_bytearray(buffer).map_or(0, |bytes| bytes.len()) as i128;
+        if buffered > 2i128 * i128::from(limit) {
+            let _ = call_named(transport, b"pause_reading", &[]);
+            if exc::pending() {
+                let error = exc::take_pending_value();
+                roots.put(8, error);
+                let class = exc::exception_class(NOT_IMPLEMENTED_ERROR);
+                roots.put(9, class);
+                if exc::pending() {
+                    exc::restore_pending_value(error);
+                    return FeedOutcome::Raised;
+                }
+                let is_not_implemented = crate::builtins::isinstance(error, class);
+                if exc::pending() {
+                    return FeedOutcome::Raised;
+                }
+                if is_not_implemented == TRUE {
+                    value::instance_setattr_str(reader, "_transport", NONE);
+                } else {
+                    exc::restore_pending_value(error);
+                    return FeedOutcome::Raised;
+                }
+            } else {
+                value::instance_setattr_str(reader, "_paused", TRUE);
+            }
+        }
+    }
+    FeedOutcome::Handled
+}
+
+fn stream_feed_data_function() -> i64 {
+    if let Some(cached) = globals::registry_get(STREAM_FEED_DATA_FN_KEY) {
+        return cached;
+    }
+    let function = value::native_function_new("_asyncio", "_hydro_stream_feed_data", 2);
+    value::function_set_signature(
+        function,
+        vec![
+            positional_parameter("reader"),
+            positional_parameter("data"),
+        ],
+    );
+    value::function_set_full_entry(function, stream_feed_data_entry as *const () as usize);
+    heap::add_thread_root(function);
+    globals::registry_set(STREAM_FEED_DATA_FN_KEY, function);
+    function
+}
+
+extern "C" fn stream_feed_data_entry(argv: *const i64) -> i64 {
+    // SAFETY: the declared signature has two positional slots.
+    let reader = unsafe { *argv };
+    let data = unsafe { *argv.add(1) };
+    let cache = io_fast_load();
+    match feed_stream_reader(reader, data, &cache) {
+        FeedOutcome::Handled => TRUE,
+        FeedOutcome::Unhandled => FALSE,
+        FeedOutcome::Raised => TRUE,
+    }
+}
+
+fn protocol_data_received_function() -> i64 {
+    if let Some(cached) = globals::registry_get(PROTOCOL_DATA_RECEIVED_FN_KEY) {
+        return cached;
+    }
+    let function = value::native_function_new("_asyncio", "_hydro_protocol_data_received", 2);
+    value::function_set_signature(
+        function,
+        vec![
+            positional_parameter("protocol"),
+            positional_parameter("data"),
+        ],
+    );
+    value::function_set_full_entry(
+        function,
+        protocol_data_received_entry as *const () as usize,
+    );
+    heap::add_thread_root(function);
+    globals::registry_set(PROTOCOL_DATA_RECEIVED_FN_KEY, function);
+    function
+}
+
+extern "C" fn protocol_data_received_entry(argv: *const i64) -> i64 {
+    // SAFETY: the declared signature has two positional slots.
+    let protocol = unsafe { *argv };
+    let data = unsafe { *argv.add(1) };
+    let cache = io_fast_load();
+    let mut slots = [NONE; 8];
+    slots[0] = protocol;
+    slots[1] = data;
+    let roots = future::StackRootGuard::push(&slots);
+
+    let Some(class) = value::instance_class_value(protocol) else {
+        return FALSE;
+    };
+    if cache.stream_protocol_class == NONE || class != cache.stream_protocol_class {
+        return FALSE;
+    }
+    let mut out = [None; 2];
+    value::instance_get_attrs(
+        protocol,
+        &["_stream_reader_wr", "data_received"],
+        &mut out,
+    );
+    let Some(wr) = out[0] else {
+        return FALSE;
+    };
+    // `_loop` is an inherited `_FlowControlMixin.__slots__` attribute stored
+    // under a hidden key because the concrete protocol class has a `__dict__`.
+    let Some(loop_value) = value::instance_attr(protocol, "_loop") else {
+        return FALSE;
+    };
+    if out[1].is_some() || loop_debug_enabled(loop_value) {
+        return FALSE;
+    }
+    if wr == NONE {
+        return TRUE;
+    }
+    roots.put(2, wr);
+    let Some(raw_target) = heap::weakref_target_raw(wr) else {
+        return FALSE;
+    };
+    if raw_target == NONE {
+        return TRUE;
+    }
+    let reader = heap::weakref_target(wr);
+    if reader == NONE {
+        return TRUE;
+    }
+    roots.put(3, reader);
+    let Some(reader_class) = value::instance_class_value(reader) else {
+        return FALSE;
+    };
+    if cache.stream_reader_class == NONE || reader_class != cache.stream_reader_class {
+        return FALSE;
+    }
+    match feed_stream_reader(reader, data, &cache) {
+        FeedOutcome::Handled => TRUE,
+        FeedOutcome::Unhandled => FALSE,
+        FeedOutcome::Raised => TRUE,
+    }
+}
+
+fn transport_read_ready_function() -> i64 {
+    if let Some(cached) = globals::registry_get(TRANSPORT_READ_READY_FN_KEY) {
+        return cached;
+    }
+    let function = value::native_function_new("_asyncio", "_hydro_transport_read_ready", 1);
+    value::function_set_signature(function, vec![positional_parameter("transport")]);
+    value::function_set_full_entry(
+        function,
+        transport_read_ready_entry as *const () as usize,
+    );
+    heap::add_thread_root(function);
+    globals::registry_set(TRANSPORT_READ_READY_FN_KEY, function);
+    function
+}
+
+extern "C" fn transport_read_ready_entry(argv: *const i64) -> i64 {
+    // SAFETY: the declared signature has one positional slot.
+    let transport = unsafe { *argv };
+    let cache = io_fast_load();
+    let mut slots = [NONE; 10];
+    slots[0] = transport;
+    let roots = future::StackRootGuard::push(&slots);
+
+    let Some(class) = value::instance_class_value(transport) else {
+        return FALSE;
+    };
+    if cache.socket_transport_class == NONE
+        || class != cache.socket_transport_class
+        || cache.read_ready_data_fn == NONE
+    {
+        return FALSE;
+    }
+    let mut out = [None; 5];
+    value::instance_get_attrs(
+        transport,
+        &[
+            "_protocol",
+            "_sock",
+            "_read_ready_cb",
+            "_conn_lost",
+            "max_size",
+        ],
+        &mut out,
+    );
+    let Some(loop_value) = value::instance_attr(transport, "_loop") else {
+        return FALSE;
+    };
+    let (Some(protocol), Some(sock), Some(read_cb), Some(conn_lost_value)) =
+        (out[0], out[1], out[2], out[3])
+    else {
+        return FALSE;
+    };
+    roots.put(1, protocol);
+    roots.put(2, sock);
+    roots.put(3, read_cb);
+    roots.put(4, conn_lost_value);
+    let Some((receiver, function)) = bound_method_parts(read_cb) else {
+        return FALSE;
+    };
+    if receiver != transport
+        || function != cache.read_ready_data_fn
+        || loop_debug_enabled(loop_value)
+    {
+        return FALSE;
+    }
+    let Some(conn_lost) = simple_truth(conn_lost_value) else {
+        return FALSE;
+    };
+    if conn_lost {
+        return TRUE;
+    }
+    let Some(protocol_class) = value::instance_class_value(protocol) else {
+        return FALSE;
+    };
+    if cache.stream_protocol_class == NONE || protocol_class != cache.stream_protocol_class {
+        return FALSE;
+    }
+    if value::as_socket(sock).is_none() {
+        return FALSE;
+    }
+    let mut protocol_out = [None; 2];
+    value::instance_get_attrs(
+        protocol,
+        &["_stream_reader_wr", "data_received"],
+        &mut protocol_out,
+    );
+    let Some(wr) = protocol_out[0] else {
+        return FALSE;
+    };
+    if protocol_out[1].is_some() || wr == NONE {
+        return FALSE;
+    }
+    roots.put(5, wr);
+    let Some(raw_target) = heap::weakref_target_raw(wr) else {
+        return FALSE;
+    };
+    if raw_target == NONE {
+        return FALSE;
+    }
+    let reader = heap::weakref_target(wr);
+    if reader == NONE {
+        return FALSE;
+    }
+    roots.put(6, reader);
+    let Some(reader_class) = value::instance_class_value(reader) else {
+        return FALSE;
+    };
+    if cache.stream_reader_class == NONE || reader_class != cache.stream_reader_class {
+        return FALSE;
+    }
+    let max_size = match out[4] {
+        Some(item) => match value::as_integer(item) {
+            Some(size) if size > 0 => size,
+            _ => return FALSE,
+        },
+        None => cache.max_size,
+    };
+    if max_size <= 0 {
+        return FALSE;
+    }
+    let Ok(recv_size) = usize::try_from(max_size) else {
+        return FALSE;
+    };
+
+    const MAX_READS_PER_TURN: usize = 32;
+    for _ in 0..MAX_READS_PER_TURN {
+        let data = match crate::modules::socket::transport_recv(sock, recv_size) {
+            crate::modules::socket::TransportRecv::WouldBlock => return TRUE,
+            crate::modules::socket::TransportRecv::Error => {
+                if !exc::pending() {
+                    return TRUE;
+                }
+                NONE
+            }
+            crate::modules::socket::TransportRecv::Fallback => {
+                let size_value = crate::ops::int_result(max_size);
+                roots.put(8, size_value);
+                let args = [size_value];
+                crate::modules::socket::method(sock, "recv", &args)
+            }
+            crate::modules::socket::TransportRecv::Ready(buffer) => {
+                if buffer.is_empty() {
+                    let _ = call_named(transport, b"_read_ready__on_eof", &[]);
+                    return TRUE;
+                }
+                value::bytes_new(buffer)
+            }
+        };
+        roots.put(8, data);
+        if exc::pending() {
+            if pending_is_would_block() {
+                exc::clear();
+                return TRUE;
+            }
+            if pending_is_fatal() {
+                return TRUE;
+            }
+            let error = exc::take_pending_value();
+            roots.put(9, error);
+            let _ = call_transport_fatal_error(
+                transport,
+                error,
+                "Fatal read error on socket transport",
+            );
+            return TRUE;
+        }
+        let Some(data_len) = plain_bytes_like_len(data, false) else {
+            let args = [data];
+            let _ = call_named(protocol, b"data_received", &args);
+            if fail_data_received(transport) {
+                return TRUE;
+            }
+            continue;
+        };
+        if data_len == 0 {
+            let _ = call_named(transport, b"_read_ready__on_eof", &[]);
+            return TRUE;
+        }
+        match feed_stream_reader(reader, data, &cache) {
+            FeedOutcome::Handled => {}
+            FeedOutcome::Unhandled => {
+                let args = [data];
+                let _ = call_named(protocol, b"data_received", &args);
+                if fail_data_received(transport) {
+                    return TRUE;
+                }
+            }
+            FeedOutcome::Raised => {
+                if fail_data_received(transport) {
+                    return TRUE;
+                }
+            }
+        }
+        if value::instance_attr(transport, "_paused")
+            .and_then(simple_truth)
+            == Some(true)
+        {
+            break;
+        }
+    }
+    TRUE
+}
+
+fn transport_write_function() -> i64 {
+    if let Some(cached) = globals::registry_get(TRANSPORT_WRITE_FN_KEY) {
+        return cached;
+    }
+    let function = value::native_function_new("_asyncio", "_hydro_transport_write", 2);
+    value::function_set_signature(
+        function,
+        vec![
+            positional_parameter("transport"),
+            positional_parameter("data"),
+        ],
+    );
+    value::function_set_full_entry(function, transport_write_entry as *const () as usize);
+    heap::add_thread_root(function);
+    globals::registry_set(TRANSPORT_WRITE_FN_KEY, function);
+    function
+}
+
+extern "C" fn transport_write_entry(argv: *const i64) -> i64 {
+    // SAFETY: the declared signature has two positional slots.
+    let transport = unsafe { *argv };
+    let data = unsafe { *argv.add(1) };
+    let cache = io_fast_load();
+    let mut slots = [NONE; 10];
+    slots[0] = transport;
+    slots[1] = data;
+    let roots = future::StackRootGuard::push(&slots);
+
+    let Some(class) = value::instance_class_value(transport) else {
+        return FALSE;
+    };
+    if cache.socket_transport_class == NONE || class != cache.socket_transport_class {
+        return FALSE;
+    }
+    let mut out = [None; 7];
+    value::instance_get_attrs(
+        transport,
+        &[
+            "_eof",
+            "_empty_waiter",
+            "_conn_lost",
+            "_buffer",
+            "_sock",
+            "_sock_fd",
+            "_write_ready",
+        ],
+        &mut out,
+    );
+    let Some(loop_value) = value::instance_attr(transport, "_loop") else {
+        return FALSE;
+    };
+    let (Some(eof_value), Some(empty_waiter), Some(conn_lost_value), Some(buffer), Some(sock), Some(sock_fd_value), Some(write_ready)) =
+        (out[0], out[1], out[2], out[3], out[4], out[5], out[6])
+    else {
+        return FALSE;
+    };
+    roots.put(2, buffer);
+    roots.put(3, sock);
+    roots.put(4, loop_value);
+    roots.put(5, write_ready);
+
+    let Some(data_len) = plain_bytes_like_len(data, true) else {
+        return FALSE;
+    };
+    let Some(eof) = simple_truth(eof_value) else {
+        return FALSE;
+    };
+    if eof || empty_waiter != NONE {
+        return FALSE;
+    }
+    let Some(conn_lost) = simple_truth(conn_lost_value) else {
+        return FALSE;
+    };
+    if conn_lost || loop_debug_enabled(loop_value) {
+        return FALSE;
+    }
+    if data_len == 0 {
+        return TRUE;
+    }
+    if !crate::modules::collections::deque_instance(buffer)
+        || !crate::modules::collections::deque_plain_method(buffer, "append")
+    {
+        return FALSE;
+    }
+    let Some(buffer_len_value) = crate::modules::collections::deque_exact_len(buffer) else {
+        return FALSE;
+    };
+    let Some(buffer_len) = value::as_integer(buffer_len_value) else {
+        return FALSE;
+    };
+    if value::as_socket(sock).is_none() {
+        return FALSE;
+    }
+    let Some(sock_fd) = value::as_integer(sock_fd_value) else {
+        return FALSE;
+    };
+    if loop_value == NONE
+        || write_ready == NONE
+        || value::as_function(write_ready).is_none()
+    {
+        return FALSE;
+    }
+
+    if buffer_len > 0 {
+        if !append_transport_buffer(buffer, data) {
+            return TRUE;
+        }
+        let _ = call_named(transport, b"_maybe_pause_protocol", &[]);
+        return TRUE;
+    }
+
+    let fast_written = if let Some(bytes) = exact_bytes(data) {
+        match crate::modules::socket::transport_send(sock, bytes) {
+            crate::modules::socket::TransportSend::Ready(written) => Some(written as i64),
+            crate::modules::socket::TransportSend::WouldBlock => {
+                return finish_write_buffered(
+                    transport,
+                    loop_value,
+                    sock_fd,
+                    write_ready,
+                    buffer,
+                    data,
+                );
+            }
+            crate::modules::socket::TransportSend::Error => {
+                if exc::pending() {
+                    if pending_is_would_block() {
+                        exc::clear();
+                        return finish_write_buffered(
+                            transport,
+                            loop_value,
+                            sock_fd,
+                            write_ready,
+                            buffer,
+                            data,
+                        );
+                    }
+                    if pending_is_fatal() {
+                        return TRUE;
+                    }
+                    let error = exc::take_pending_value();
+                    roots.put(6, error);
+                    let _ = call_transport_fatal_error(
+                        transport,
+                        error,
+                        "Fatal write error on socket transport",
+                    );
+                }
+                return TRUE;
+            }
+            crate::modules::socket::TransportSend::Fallback => None,
+        }
+    } else {
+        None
+    };
+    let written = match fast_written {
+        Some(written) => written,
+        None => {
+            let args = [data];
+            let result = crate::modules::socket::method(sock, "send", &args);
+            if exc::pending() {
+                if pending_is_would_block() {
+                    exc::clear();
+                    return finish_write_buffered(
+                        transport,
+                        loop_value,
+                        sock_fd,
+                        write_ready,
+                        buffer,
+                        data,
+                    );
+                }
+                if pending_is_fatal() {
+                    return TRUE;
+                }
+                let error = exc::take_pending_value();
+                roots.put(6, error);
+                let _ = call_transport_fatal_error(
+                    transport,
+                    error,
+                    "Fatal write error on socket transport",
+                );
+                return TRUE;
+            }
+            value::as_integer(result).unwrap_or(0)
+        }
+    };
+    if written < 0 || written as i128 >= data_len as i128 {
+        return TRUE;
+    }
+    let mv_args = [data];
+    let view = crate::builtins::memoryview_build(1, mv_args.as_ptr());
+    if exc::pending() {
+        return TRUE;
+    }
+    roots.put(6, view);
+    let start = crate::ops::int_result(written);
+    roots.put(7, start);
+    let remainder = crate::container::slice(view, start, NONE, NONE);
+    if exc::pending() {
+        return TRUE;
+    }
+    roots.put(8, remainder);
+    let remainder_len = value::as_memoryview(remainder).map_or(0, |view| view.len());
+    if remainder_len == 0 {
+        return TRUE;
+    }
+    finish_write_buffered(
+        transport,
+        loop_value,
+        sock_fd,
+        write_ready,
+        buffer,
+        remainder,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum NativeEpollOutcome {
+    Handled,
+    Pending,
+    Fallback,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+struct NativeRootGuard {
+    mark: usize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl NativeRootGuard {
+    fn new(values: &[i64]) -> Self {
+        Self {
+            mark: heap::root_values(values),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl Drop for NativeRootGuard {
+    fn drop(&mut self) {
+        heap::release_roots(self.mark);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+struct NativeEpollEntry {
+    fd: i32,
+    fileobj: i64,
+    events: i64,
+    reader: i64,
+    writer: i64,
+}
+
+/// Converts the loop timeout to epoll milliseconds like `EpollSelector.select`:
+/// `None` blocks, nonpositive values poll, and positive seconds round up.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn epoll_timeout_millis(timeout: i64) -> Option<i32> {
+    if timeout == NONE {
+        return Some(-1);
+    }
+    if let Some(seconds) = value::as_integer(timeout) {
+        if seconds <= 0 {
+            return Some(0);
+        }
+        let millis = seconds.checked_mul(1000)?;
+        return i32::try_from(millis).ok();
+    }
+    let seconds = value::as_float(timeout)?;
+    if seconds.is_nan() {
+        return None;
+    }
+    if seconds <= 0.0 {
+        return Some(0);
+    }
+    if !seconds.is_finite() {
+        return None;
+    }
+    let millis = (seconds * 1000.0).ceil();
+    if !millis.is_finite() || millis > f64::from(i32::MAX) {
+        return None;
+    }
+    let millis = millis as i32;
+    Some(millis.max(1))
+}
+
+/// Runs one ready-batch append/removal step matching
+/// `BaseSelectorEventLoop._process_events`; returns true when an exception is
+/// pending.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn native_epoll_handle(
+    loop_obj: i64,
+    ready: i64,
+    handle: i64,
+    fileobj: i64,
+    remove_name: &[u8],
+    direct_append: bool,
+) -> bool {
+    let Some(cancelled_value) = value::instance_attr(handle, "_cancelled") else {
+        let message = format!(
+            "'{}' object has no attribute '_cancelled'",
+            value::type_name(handle)
+        );
+        let _ = exc::raise_with_message(ATTRIBUTE_ERROR, &message);
+        return true;
+    };
+    let cancelled = value::truthy(cancelled_value);
+    if exc::pending() {
+        return true;
+    }
+    if cancelled {
+        let args = [fileobj];
+        let _ = call_named(loop_obj, remove_name, &args);
+        return exc::pending();
+    }
+    if !direct_append
+        || crate::modules::collections::deque_try_call(
+            ready,
+            "append",
+            1,
+            &handle as *const i64,
+        )
+        .is_none()
+    {
+        let args = [handle];
+        let _ = call_named(loop_obj, b"_add_callback", &args);
+    }
+    exc::pending()
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn run_native_epoll(
+    loop_obj: i64,
+    selector: i64,
+    timeout: i64,
+    ready: i64,
+    handle_class: i64,
+    timer_class: i64,
+) -> NativeEpollOutcome {
+    let mut selector_out = [None; 2];
+    value::instance_get_attrs(selector, &["_selector", "_fd_to_key"], &mut selector_out);
+    if exc::pending() {
+        return NativeEpollOutcome::Pending;
+    }
+    let (Some(epoll_obj), Some(fd_to_key)) = (selector_out[0], selector_out[1]) else {
+        return NativeEpollOutcome::Fallback;
+    };
+    let epoll_class = crate::modules::select::constant("epoll");
+    if exc::pending() {
+        return NativeEpollOutcome::Pending;
+    }
+    if epoll_class == NONE
+        || value::as_instance(epoll_obj).is_none()
+        || value::instance_class_value(epoll_obj) != Some(epoll_class)
+    {
+        return NativeEpollOutcome::Fallback;
+    }
+    let mut epoll_out = [None; 2];
+    value::instance_get_attrs(epoll_obj, &["closed", "_fd"], &mut epoll_out);
+    if exc::pending() {
+        return NativeEpollOutcome::Pending;
+    }
+    let (Some(closed_value), Some(fd_value)) = (epoll_out[0], epoll_out[1]) else {
+        return NativeEpollOutcome::Fallback;
+    };
+    let Some(closed) = simple_truth(closed_value) else {
+        return NativeEpollOutcome::Fallback;
+    };
+    if closed {
+        return NativeEpollOutcome::Fallback;
+    }
+    let Some(fd_i64) = value::as_integer(fd_value) else {
+        return NativeEpollOutcome::Fallback;
+    };
+    let Ok(epfd) = i32::try_from(fd_i64) else {
+        return NativeEpollOutcome::Fallback;
+    };
+    if value::as_instance(fd_to_key).is_some() {
+        return NativeEpollOutcome::Fallback;
+    }
+    let Some(pairs) = value::as_dict(fd_to_key) else {
+        return NativeEpollOutcome::Fallback;
+    };
+    if pairs.len() > i32::MAX as usize {
+        return NativeEpollOutcome::Fallback;
+    }
+    let mut entries: Vec<NativeEpollEntry> = Vec::with_capacity(pairs.len());
+    let mut roots_vec: Vec<i64> = Vec::with_capacity(pairs.len().saturating_mul(3));
+    for &(key_obj, key_value) in pairs {
+        let Some(key_fd_i64) = value::as_integer(key_obj) else {
+            return NativeEpollOutcome::Fallback;
+        };
+        let Ok(fd) = i32::try_from(key_fd_i64) else {
+            return NativeEpollOutcome::Fallback;
+        };
+        if !crate::modules::collections::is_namedtuple_instance(key_value) {
+            return NativeEpollOutcome::Fallback;
+        }
+        let Some(payload) = value::container_payload(key_value) else {
+            return NativeEpollOutcome::Fallback;
+        };
+        let Some(fields) = value::as_tuple(payload) else {
+            return NativeEpollOutcome::Fallback;
+        };
+        if fields.len() != 4 {
+            return NativeEpollOutcome::Fallback;
+        }
+        let fileobj = fields[0];
+        let Some(key_fd_field_i64) = value::as_integer(fields[1]) else {
+            return NativeEpollOutcome::Fallback;
+        };
+        if key_fd_field_i64 != key_fd_i64 {
+            return NativeEpollOutcome::Fallback;
+        }
+        let Some(events) = value::as_integer(fields[2]) else {
+            return NativeEpollOutcome::Fallback;
+        };
+        let data = fields[3];
+        if value::as_instance(data).is_some() {
+            return NativeEpollOutcome::Fallback;
+        }
+        let Some(data_fields) = value::as_tuple(data) else {
+            return NativeEpollOutcome::Fallback;
+        };
+        if data_fields.len() != 2 {
+            return NativeEpollOutcome::Fallback;
+        }
+        let reader = data_fields[0];
+        let writer = data_fields[1];
+        for handle in [reader, writer] {
+            if handle == NONE {
+                continue;
+            }
+            let Some(cancelled) = value::instance_attr(handle, "_cancelled") else {
+                return NativeEpollOutcome::Fallback;
+            };
+            if simple_truth(cancelled).is_none() {
+                return NativeEpollOutcome::Fallback;
+            }
+        }
+        entries.push(NativeEpollEntry {
+            fd,
+            fileobj,
+            events,
+            reader,
+            writer,
+        });
+        roots_vec.push(fileobj);
+        roots_vec.push(reader);
+        roots_vec.push(writer);
+    }
+    let Some(timeout_ms) = epoll_timeout_millis(timeout) else {
+        return NativeEpollOutcome::Fallback;
+    };
+    let direct_append = value::instance_attr(loop_obj, "_add_callback").is_none();
+    let _root_guard = NativeRootGuard::new(&roots_vec);
+    let maxevents = entries.len().max(1);
+    let mut stack_events =
+        [const { std::mem::MaybeUninit::<libc::epoll_event>::uninit() }; 64];
+    let mut heap_events: Vec<std::mem::MaybeUninit<libc::epoll_event>> = Vec::new();
+    let events_ptr: *mut libc::epoll_event = if maxevents <= 64 {
+        stack_events.as_mut_ptr().cast()
+    } else {
+        heap_events.reserve_exact(maxevents);
+        heap_events.as_mut_ptr().cast()
+    };
+    let zero_timeout = timeout_ms == 0;
+    let deadline = if timeout_ms > 0 {
+        Instant::now().checked_add(Duration::from_millis(timeout_ms as u64))
+    } else {
+        None
+    };
+    let count = loop {
+        let wait = if timeout_ms < 0 {
+            -1
+        } else if zero_timeout {
+            0
+        } else {
+            match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break 0;
+                    }
+                    remaining
+                        .as_nanos()
+                        .saturating_add(999_999)
+                        .checked_div(1_000_000)
+                        .unwrap_or(0)
+                        .min(i32::MAX as u128) as i32
+                }
+                None => timeout_ms,
+            }
+        };
+        let blocking = wait != 0;
+        if blocking {
+            heap::blocking_enter();
+        }
+        // SAFETY: `events_ptr` points to `maxevents` writable epoll_event slots
+        // and `epfd` is a live epoll descriptor validated above.
+        let result = unsafe {
+            libc::epoll_wait(epfd, events_ptr, maxevents as libc::c_int, wait)
+        };
+        if blocking {
+            heap::blocking_leave();
+        }
+        if result < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                crate::modules::signal_mod::dispatch_pending();
+                if exc::pending() {
+                    return NativeEpollOutcome::Pending;
+                }
+                if zero_timeout {
+                    break 0;
+                }
+                continue;
+            }
+            return NativeEpollOutcome::Fallback;
+        }
+        break result;
+    };
+    // SAFETY: the kernel wrote `count` initialised `epoll_event` entries.
+    let events = unsafe { std::slice::from_raw_parts(events_ptr, count as usize) };
+    for event in events {
+        let Ok(fd) = i32::try_from(event.u64) else {
+            continue;
+        };
+        let Some(entry) = entries.iter().find(|entry| entry.fd == fd) else {
+            continue;
+        };
+        let epoll_events = event.events;
+        let event_write = epoll_events & !(libc::EPOLLIN as u32) != 0;
+        let event_read = epoll_events & !(libc::EPOLLOUT as u32) != 0;
+        let mask = ((if event_read { 1i64 } else { 0 })
+            | (if event_write { 2i64 } else { 0 }))
+            & entry.events;
+        if mask == 0 {
+            continue;
+        }
+        if (mask & 1) != 0
+            && entry.reader != NONE
+            && native_epoll_handle(
+                loop_obj,
+                ready,
+                entry.reader,
+                entry.fileobj,
+                b"_remove_reader",
+                direct_append,
+            )
+        {
+            return NativeEpollOutcome::Pending;
+        }
+        if (mask & 2) != 0
+            && entry.writer != NONE
+            && native_epoll_handle(
+                loop_obj,
+                ready,
+                entry.writer,
+                entry.fileobj,
+                b"_remove_writer",
+                direct_append,
+            )
+        {
+            return NativeEpollOutcome::Pending;
+        }
+    }
+    let _ = run_ready_batch(ready, handle_class, timer_class);
+    NativeEpollOutcome::Handled
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn run_native_epoll(
+    _loop_obj: i64,
+    _selector: i64,
+    _timeout: i64,
+    _ready: i64,
+    _handle_class: i64,
+    _timer_class: i64,
+) -> NativeEpollOutcome {
+    NativeEpollOutcome::Fallback
+}
+
+fn run_once_io_function() -> i64 {
+    if let Some(cached) = globals::registry_get(RUN_ONCE_IO_FN_KEY) {
+        return cached;
+    }
+    let function = value::native_function_new("_asyncio", "_hydro_run_once_io", 3);
+    value::function_set_signature(
+        function,
+        vec![
+            positional_parameter("loop"),
+            positional_parameter("handle_class"),
+            positional_parameter("timer_handle_class"),
+        ],
+    );
+    value::function_set_full_entry(function, run_once_io_entry as *const () as usize);
+    heap::add_thread_root(function);
+    globals::registry_set(RUN_ONCE_IO_FN_KEY, function);
+    function
+}
+
+extern "C" fn run_once_io_entry(argv: *const i64) -> i64 {
+    // SAFETY: the declared signature has three positional slots.
+    let loop_obj = unsafe { *argv };
+    let handle_class = unsafe { *argv.add(1) };
+    let timer_class = unsafe { *argv.add(2) };
+    let mut slots = [NONE; 10];
+    slots[0] = loop_obj;
+    slots[1] = handle_class;
+    slots[2] = timer_class;
+    let roots = future::StackRootGuard::push(&slots);
+    let mut out = [None; 3];
+    value::instance_get_attrs(loop_obj, &["_ready", "_stopping", "_selector"], &mut out);
+    if exc::pending() {
+        return NONE;
+    }
+    let (Some(ready), Some(stopping), Some(selector)) = (out[0], out[1], out[2]) else {
+        return NONE;
+    };
+    roots.put(3, ready);
+    roots.put(4, stopping);
+    roots.put(5, selector);
+    let stopping_truthy =
+        simple_truth(stopping).unwrap_or_else(|| value::truthy(stopping));
+    let timeout = if ready_has_items(ready) || stopping_truthy {
+        crate::ops::int_result(0)
+    } else {
+        NONE
+    };
+    if exc::pending() {
+        return NONE;
+    }
+    roots.put(6, timeout);
+    let native_epoll = value::instance_attr(loop_obj, "_hydro_native_epoll")
+        .and_then(simple_truth)
+        .unwrap_or(false);
+    if native_epoll && !loop_debug_enabled(loop_obj) {
+        match run_native_epoll(
+            loop_obj,
+            selector,
+            timeout,
+            ready,
+            handle_class,
+            timer_class,
+        ) {
+            NativeEpollOutcome::Fallback => {}
+            NativeEpollOutcome::Handled | NativeEpollOutcome::Pending => return NONE,
+        }
+    }
+    let select_args = [timeout];
+    let event_list = call_named(selector, b"select", &select_args);
+    if exc::pending() {
+        return NONE;
+    }
+    roots.put(7, event_list);
+    let process_args = [event_list];
+    let _ = call_named(loop_obj, b"_process_events", &process_args);
+    if exc::pending() {
+        return NONE;
+    }
+    let _ = run_ready_batch(ready, handle_class, timer_class);
+    NONE
+}
+
+fn run_forever_io_function() -> i64 {
+    if let Some(cached) = globals::registry_get(RUN_FOREVER_IO_FN_KEY) {
+        return cached;
+    }
+    let function = value::native_function_new("_asyncio", "_hydro_run_forever_io", 3);
+    value::function_set_signature(
+        function,
+        vec![
+            positional_parameter("loop"),
+            positional_parameter("handle_class"),
+            positional_parameter("timer_handle_class"),
+        ],
+    );
+    value::function_set_full_entry(function, run_forever_io_entry as *const () as usize);
+    heap::add_thread_root(function);
+    globals::registry_set(RUN_FOREVER_IO_FN_KEY, function);
+    function
+}
+
+extern "C" fn run_forever_io_entry(argv: *const i64) -> i64 {
+    // SAFETY: the declared signature has three positional slots.
+    let loop_obj = unsafe { *argv };
+    let handle_class = unsafe { *argv.add(1) };
+    let timer_class = unsafe { *argv.add(2) };
+    let mut slots = [NONE; 12];
+    slots[0] = loop_obj;
+    slots[1] = handle_class;
+    slots[2] = timer_class;
+    let roots = future::StackRootGuard::push(&slots);
+    loop {
+        let mut out = [None; 8];
+        value::instance_get_attrs(
+            loop_obj,
+            &[
+                "_ready",
+                "_scheduled",
+                "_stopping",
+                "_selector",
+                "_hydro_native_epoll",
+                "_hydro_fast_poll",
+                "_hydro_process_events_overridden",
+                "_debug",
+            ],
+            &mut out,
+        );
+        if exc::pending() {
+            return NONE;
+        }
+        for (index, attr) in out.iter().enumerate() {
+            roots.put(3 + index, attr.unwrap_or(NONE));
+        }
+        let (Some(ready), Some(scheduled), Some(stopping), Some(selector)) =
+            (out[0], out[1], out[2], out[3])
+        else {
+            break;
+        };
+        let debug = out[7]
+            .map(|value| simple_truth(value).unwrap_or(true))
+            .unwrap_or(true);
+        if debug {
+            break;
+        }
+        let scheduled_empty = if let Some(length) =
+            crate::modules::collections::deque_exact_len(scheduled)
+        {
+            value::as_integer(length).is_some_and(|count| count == 0)
+        } else {
+            value::as_list(scheduled).is_some_and(|items| items.is_empty())
+        };
+        if !scheduled_empty {
+            break;
+        }
+        let native_epoll = out[4].and_then(simple_truth).unwrap_or(false);
+        let fast_poll = out[5]
+            .map(|value| simple_truth(value).unwrap_or(true))
+            .unwrap_or(false);
+        let process_events_overridden = out[6]
+            .map(|value| simple_truth(value).unwrap_or(true))
+            .unwrap_or(false);
+        if !native_epoll || fast_poll || process_events_overridden || selector == NONE {
+            break;
+        }
+        let stopping_truthy =
+            simple_truth(stopping).unwrap_or_else(|| value::truthy(stopping));
+        if exc::pending() {
+            return NONE;
+        }
+        let timeout = if ready_has_items(ready) || stopping_truthy {
+            crate::ops::int_result(0)
+        } else {
+            NONE
+        };
+        if exc::pending() {
+            return NONE;
+        }
+        roots.put(11, timeout);
+        match run_native_epoll(
+            loop_obj,
+            selector,
+            timeout,
+            ready,
+            handle_class,
+            timer_class,
+        ) {
+            NativeEpollOutcome::Fallback => break,
+            NativeEpollOutcome::Pending => return NONE,
+            NativeEpollOutcome::Handled => {}
+        }
+        if exc::pending() {
+            return NONE;
+        }
+        let Some(stopping_now) = value::instance_attr(loop_obj, "_stopping") else {
+            return NONE;
+        };
+        roots.put(11, stopping_now);
+        let stopped = simple_truth(stopping_now)
+            .unwrap_or_else(|| value::truthy(stopping_now));
+        if exc::pending() {
+            return NONE;
+        }
+        if stopped {
+            return NONE;
         }
     }
     NONE
@@ -3886,7 +5405,17 @@ fn is_coroutine_function(args: &[i64]) -> i64 {
 
 /// `asyncio.iscoroutine(obj)`.
 fn is_coroutine(args: &[i64]) -> i64 {
-    crate::modules::inspect::call("iscoroutine", args)
+    let result = crate::modules::inspect::call("iscoroutine", args);
+    if exc::pending() || result == value::TRUE {
+        return result;
+    }
+    let Some(&obj) = args.first() else {
+        return result;
+    };
+    value::bool_value(
+        is_hydro_sleep_awaitable_subclass(obj)
+            || stream_await::is_stream_awaitable_subclass(obj),
+    )
 }
 
 /// Module-aware dispatch for the `asyncio` tree.
@@ -4009,6 +5538,36 @@ fn constant_module(module: &str, name: &str) -> Option<i64> {
         if name == "_hydro_run_ready_batch" {
             return Some(run_ready_batch_function());
         }
+        if name == "_hydro_run_once_io" {
+            return Some(run_once_io_function());
+        }
+        if name == "_hydro_run_forever_io" {
+            return Some(run_forever_io_function());
+        }
+        if name == "_hydro_stream_feed_data" {
+            return Some(stream_feed_data_function());
+        }
+        if name == "_hydro_protocol_data_received" {
+            return Some(protocol_data_received_function());
+        }
+        if name == "_hydro_transport_read_ready" {
+            return Some(transport_read_ready_function());
+        }
+        if name == "_hydro_transport_write" {
+            return Some(transport_write_function());
+        }
+        if name == "_hydro_stream_wait_data" {
+            return Some(stream_await::stream_wait_data_function());
+        }
+        if name == "_hydro_stream_readexactly" {
+            return Some(stream_await::stream_readexactly_function());
+        }
+        if name == "_hydro_stream_drain_ready" {
+            return Some(stream_await::stream_drain_ready_function());
+        }
+        if name == "_hydro_stream_writer_write" {
+            return Some(stream_await::stream_writer_write_function());
+        }
         if name == "_hydro_gather_schedule" {
             return Some(gather_schedule_function());
         }
@@ -4054,6 +5613,36 @@ fn getattr_module(module: &str, name: &str) -> Option<i64> {
         }
         if name == "_hydro_run_ready_batch" {
             return Some(run_ready_batch_function());
+        }
+        if name == "_hydro_run_once_io" {
+            return Some(run_once_io_function());
+        }
+        if name == "_hydro_run_forever_io" {
+            return Some(run_forever_io_function());
+        }
+        if name == "_hydro_stream_feed_data" {
+            return Some(stream_feed_data_function());
+        }
+        if name == "_hydro_protocol_data_received" {
+            return Some(protocol_data_received_function());
+        }
+        if name == "_hydro_transport_read_ready" {
+            return Some(transport_read_ready_function());
+        }
+        if name == "_hydro_transport_write" {
+            return Some(transport_write_function());
+        }
+        if name == "_hydro_stream_wait_data" {
+            return Some(stream_await::stream_wait_data_function());
+        }
+        if name == "_hydro_stream_readexactly" {
+            return Some(stream_await::stream_readexactly_function());
+        }
+        if name == "_hydro_stream_drain_ready" {
+            return Some(stream_await::stream_drain_ready_function());
+        }
+        if name == "_hydro_stream_writer_write" {
+            return Some(stream_await::stream_writer_write_function());
         }
         if name == "_hydro_gather_schedule" {
             return Some(gather_schedule_function());

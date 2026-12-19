@@ -41,6 +41,24 @@ except ImportError:
 # 64 KiB is the default PIPE buffer size of most POSIX platforms.
 BUFSIZE = 64 * 1024
 
+# Reusable struct objects for the framed protocol headers, avoiding a global
+# `struct.pack`/`struct.unpack` lookup on every message.
+_STRUCT_I = struct.Struct('!i')
+_STRUCT_Q = struct.Struct('!Q')
+
+# Native POSIX framed I/O helpers when the runtime provides them; fall back to
+# the pure-Python implementations otherwise (and on Windows).
+if _winapi is None:
+    try:
+        import _multiprocessing as _mp_helpers
+        _send_frame = _mp_helpers._hydro_send_frame
+        _recv_frame = _mp_helpers._hydro_recv_frame
+        _fd_ready = _mp_helpers._hydro_fd_ready
+    except (ImportError, AttributeError):
+        _send_frame = _recv_frame = _fd_ready = None
+else:
+    _send_frame = _recv_frame = _fd_ready = None
+
 # A very generous timeout when it comes to local connections...
 CONNECTION_TIMEOUT = 20.
 
@@ -193,6 +211,23 @@ class _ConnectionBase:
         """Send the bytes data from a bytes-like object"""
         self._check_closed()
         self._check_writable()
+        if type(buf) is bytes:
+            n = len(buf)
+            if offset < 0:
+                raise ValueError("offset is negative")
+            if n < offset:
+                raise ValueError("buffer length < offset")
+            if size is None:
+                size = n - offset
+            elif size < 0:
+                raise ValueError("size is negative")
+            elif offset + size > n:
+                raise ValueError("buffer length < offset + size")
+            if offset == 0 and size == n and type(offset) is int and type(size) is int:
+                self._send_bytes(buf)
+            else:
+                self._send_bytes(buf[offset:offset + size])
+            return
         m = memoryview(buf)
         if m.itemsize > 1:
             m = m.cast('B')
@@ -223,6 +258,12 @@ class _ConnectionBase:
         self._check_readable()
         if maxlength is not None and maxlength < 0:
             raise ValueError("negative maxlength")
+        if (_winapi is None and _recv_frame is not None
+                and type(self) is Connection and type(self._handle) is int):
+            data = _recv_frame(self._handle, maxlength)
+            if data is None:
+                self._bad_message_length()
+            return data
         buf = self._recv_bytes(maxlength)
         if buf is None:
             self._bad_message_length()
@@ -257,6 +298,10 @@ class _ConnectionBase:
         """Receive a (picklable) object"""
         self._check_closed()
         self._check_readable()
+        if (_winapi is None and _recv_frame is not None
+                and type(self) is Connection and type(self._handle) is int):
+            buf = _recv_frame(self._handle, None)
+            return _ForkingPickler.loads(buf)
         buf = self._recv_bytes()
         return _ForkingPickler.loads(buf.getbuffer())
 
@@ -408,9 +453,9 @@ class Connection(_ConnectionBase):
             buf = buf[n:]
 
     def _recv(self, size, read=_read):
-        buf = io.BytesIO()
         handle = self._handle
         remaining = size
+        chunks = []
         while remaining > 0:
             to_read = min(BUFSIZE, remaining)
             chunk = read(handle, to_read)
@@ -420,21 +465,32 @@ class Connection(_ConnectionBase):
                     raise EOFError
                 else:
                     raise OSError("got end of file during message")
-            buf.write(chunk)
+            chunks.append(chunk)
             remaining -= n
+        if not chunks:
+            return io.BytesIO()
+        data = chunks[0] if len(chunks) == 1 else b''.join(chunks)
+        buf = io.BytesIO(data)
+        # A BytesIO populated by writes leaves its position at the end; the
+        # callers (`recv_bytes_into`) rely on `tell()` matching the frame size.
+        buf.seek(len(data))
         return buf
 
     def _send_bytes(self, buf):
+        if (_winapi is None and _send_frame is not None
+                and type(self) is Connection and type(self._handle) is int):
+            _send_frame(self._handle, buf)
+            return
         n = len(buf)
         if n > 0x7fffffff:
-            pre_header = struct.pack("!i", -1)
-            header = struct.pack("!Q", n)
+            pre_header = _STRUCT_I.pack(-1)
+            header = _STRUCT_Q.pack(n)
             self._send(pre_header)
             self._send(header)
             self._send(buf)
         else:
             # For wire compatibility with 3.7 and lower
-            header = struct.pack("!i", n)
+            header = _STRUCT_I.pack(n)
             if n > 16384:
                 # The payload is large so Nagle's algorithm won't be triggered
                 # and we'd better avoid the cost of concatenation.
@@ -448,16 +504,31 @@ class Connection(_ConnectionBase):
                 self._send(header + buf)
 
     def _recv_bytes(self, maxsize=None):
+        if (_winapi is None and _recv_frame is not None
+                and type(self) is Connection and type(self._handle) is int):
+            data = _recv_frame(self._handle, maxsize)
+            if data is None:
+                return None
+            buf = io.BytesIO(data)
+            buf.seek(len(data))
+            return buf
         buf = self._recv(4)
-        size, = struct.unpack("!i", buf.getvalue())
+        size, = _STRUCT_I.unpack(buf.getvalue())
         if size == -1:
             buf = self._recv(8)
-            size, = struct.unpack("!Q", buf.getvalue())
+            size, = _STRUCT_Q.unpack(buf.getvalue())
         if maxsize is not None and size > maxsize:
             return None
         return self._recv(size)
 
     def _poll(self, timeout):
+        if (_winapi is None and _fd_ready is not None
+                and type(self._handle) is int
+                and timeout is not None and timeout <= 0):
+            return bool(_fd_ready(self._handle))
+        if (_winapi is None and _wait_objects is not None
+                and type(timeout) in (int, float) and timeout == 0):
+            return bool(_wait_objects([self], timeout))
         r = wait([self], timeout)
         return bool(r)
 
@@ -1173,12 +1244,22 @@ else:
     else:
         _WaitSelector = selectors.SelectSelector
 
+    try:
+        import _multiprocessing as _mp_helpers
+        _wait_objects = _mp_helpers._hydro_wait_objects
+    except (ImportError, AttributeError):
+        _wait_objects = None
+
     def wait(object_list, timeout=None):
         '''
         Wait till an object in object_list is ready/readable.
 
         Returns list of those objects in object_list which are ready/readable.
         '''
+        if _wait_objects is not None and timeout is None:
+            object_kind = type(object_list)
+            if object_kind is list or object_kind is tuple:
+                return _wait_objects(object_list, None)
         with _WaitSelector() as selector:
             for obj in object_list:
                 selector.register(obj, selectors.EVENT_READ)

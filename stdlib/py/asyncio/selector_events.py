@@ -20,6 +20,13 @@ try:
 except ImportError:  # pragma: no cover
     ssl = None
 
+try:
+    _EPOLL_SELECTOR = selectors.EpollSelector
+    _EPOLL_SELECT = _EPOLL_SELECTOR.select
+except AttributeError:
+    _EPOLL_SELECTOR = None
+    _EPOLL_SELECT = None
+
 from . import base_events
 from . import constants
 from . import events
@@ -29,6 +36,14 @@ from . import sslproto
 from . import transports
 from . import trsock
 from .log import logger
+
+try:
+    import _asyncio as _aio_helpers
+    _transport_read_ready = _aio_helpers._hydro_transport_read_ready
+    _transport_write = _aio_helpers._hydro_transport_write
+except (ImportError, AttributeError):
+    _transport_read_ready = None
+    _transport_write = None
 
 _HAS_SENDMSG = hasattr(socket.socket, 'sendmsg')
 
@@ -102,10 +117,29 @@ class BaseSelectorEventLoop(base_events.BaseEventLoop):
         if self.is_closed():
             return
         self._close_self_pipe()
+        self._hydro_native_epoll = False
         super().close()
         if self._selector is not None:
             self._selector.close()
             self._selector = None
+
+    def _refresh_native_epoll(self):
+        """Recompute the native epoll polling sentinel."""
+        selector = getattr(self, '_selector', None)
+        if (getattr(self, '_debug', False) or selector is None or
+                _EPOLL_SELECT is None or
+                getattr(self, '_hydro_process_events_overridden', False)):
+            self._hydro_native_epoll = False
+            return
+        self._hydro_native_epoll = bool(
+            type(selector) is _EPOLL_SELECTOR and
+            getattr(type(selector), 'select', None) is _EPOLL_SELECT and
+            getattr(type(self), '_add_callback', None) is
+            base_events.BaseEventLoop._add_callback and
+            base_events._process_events_is_noop(self) and
+            hasattr(selector, '_selector') and
+            hasattr(selector, '_fd_to_key')
+        )
 
     def _refresh_fast_poll(self):
         """Recompute the empty-selector fast-path flag.
@@ -114,6 +148,7 @@ class BaseSelectorEventLoop(base_events.BaseEventLoop):
         overridden ``_process_events`` sentinel change. The per-turn loop only
         reads ``self._hydro_fast_poll``.
         """
+        self._refresh_native_epoll()
         if (self._debug or self._selector is None or
                 getattr(self, '_hydro_process_events_overridden', False)):
             self._hydro_fast_poll = False
@@ -143,6 +178,7 @@ class BaseSelectorEventLoop(base_events.BaseEventLoop):
         self._hydro_selfpipe_fd = None
         self._hydro_wakeup_pending = False
         self._hydro_fast_poll = False
+        self._hydro_native_epoll = False
 
     def _make_self_pipe(self):
         # A self-socket, really. :-)
@@ -1007,6 +1043,8 @@ class _SelectorSocketTransport(_SelectorTransport):
         super().set_protocol(protocol)
 
     def _read_ready(self):
+        if _transport_read_ready is not None and _transport_read_ready(self):
+            return
         self._read_ready_cb()
 
     def _read_ready__get_buffer(self):
@@ -1093,6 +1131,9 @@ class _SelectorSocketTransport(_SelectorTransport):
             self.close()
 
     def write(self, data):
+        if _transport_write is not None and _transport_write(self, data):
+            return
+
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise TypeError(f'data argument must be a bytes, bytearray, or memoryview '
                             f'object, not {type(data).__name__!r}')

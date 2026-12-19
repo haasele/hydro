@@ -11,6 +11,8 @@ import types
 import weakref
 from itertools import islice
 
+_Condition = threading.Condition
+
 FIRST_COMPLETED = 'FIRST_COMPLETED'
 FIRST_EXCEPTION = 'FIRST_EXCEPTION'
 ALL_COMPLETED = 'ALL_COMPLETED'
@@ -24,6 +26,9 @@ CANCELLED = 'CANCELLED'
 # ...and _Waiter.add_cancelled() was called by a worker.
 CANCELLED_AND_NOTIFIED = 'CANCELLED_AND_NOTIFIED'
 FINISHED = 'FINISHED'
+
+_CANCELLED_STATES = (CANCELLED, CANCELLED_AND_NOTIFIED)
+_DONE_STATES = (CANCELLED, CANCELLED_AND_NOTIFIED, FINISHED)
 
 _STATE_TO_DESCRIPTION_MAP = {
     PENDING: "pending",
@@ -322,7 +327,7 @@ class Future(object):
 
     def __init__(self):
         """Initializes the future. Should not be called by clients."""
-        self._condition = threading.Condition()
+        self._condition = _Condition()
         self._state = PENDING
         self._result = None
         self._exception = None
@@ -362,33 +367,61 @@ class Future(object):
         Returns True if the future was cancelled, False otherwise. A future
         cannot be cancelled if it is running or has already completed.
         """
-        with self._condition:
-            if self._state in [RUNNING, FINISHED]:
+        # These states are terminal for cancellation decisions, so avoid
+        # taking the condition lock on the common already-finished path.
+        state = self._state
+        if state == RUNNING or state == FINISHED:
+            return False
+        if state in _CANCELLED_STATES:
+            return True
+
+        cond = self._condition
+        cond.acquire()
+        try:
+            state = self._state
+            if state == RUNNING or state == FINISHED:
                 return False
 
-            if self._state in [CANCELLED, CANCELLED_AND_NOTIFIED]:
+            if state in _CANCELLED_STATES:
                 return True
 
             self._state = CANCELLED
-            self._condition.notify_all()
+            if cond._waiters:
+                cond.notify_all()
 
-        self._invoke_callbacks()
+        finally:
+            cond.release()
+
+        if self._done_callbacks:
+            self._invoke_callbacks()
         return True
 
     def cancelled(self):
         """Return True if the future was cancelled."""
-        with self._condition:
-            return self._state in [CANCELLED, CANCELLED_AND_NOTIFIED]
+        cond = self._condition
+        cond.acquire()
+        try:
+            return self._state in _CANCELLED_STATES
+        finally:
+            cond.release()
 
     def running(self):
         """Return True if the future is currently executing."""
-        with self._condition:
+        cond = self._condition
+        cond.acquire()
+        try:
             return self._state == RUNNING
+        finally:
+            cond.release()
 
     def done(self):
         """Return True if the future was cancelled or finished executing."""
-        with self._condition:
-            return self._state in [CANCELLED, CANCELLED_AND_NOTIFIED, FINISHED]
+        cond = self._condition
+        cond.acquire()
+        try:
+            return self._state in _DONE_STATES
+        finally:
+            cond.release()
 
     def __get_result(self):
         if self._exception is not None:
@@ -412,10 +445,14 @@ class Future(object):
                 called immediately.  These callables are called in the
                 order that they were added.
         """
-        with self._condition:
-            if self._state not in [CANCELLED, CANCELLED_AND_NOTIFIED, FINISHED]:
+        cond = self._condition
+        cond.acquire()
+        try:
+            if self._state not in _DONE_STATES:
                 self._done_callbacks.append(fn)
                 return
+        finally:
+            cond.release()
         try:
             fn(self)
         except Exception:
@@ -439,22 +476,26 @@ class Future(object):
             Exception: If the call raised then that exception will be
                 raised.
         """
+        cond = self._condition
+        cond.acquire()
         try:
-            with self._condition:
-                if self._state in [CANCELLED, CANCELLED_AND_NOTIFIED]:
-                    raise CancelledError()
-                elif self._state == FINISHED:
-                    return self.__get_result()
+            state = self._state
+            if state in _CANCELLED_STATES:
+                raise CancelledError()
+            elif state == FINISHED:
+                return self.__get_result()
 
-                self._condition.wait(timeout)
+            cond.wait(timeout)
 
-                if self._state in [CANCELLED, CANCELLED_AND_NOTIFIED]:
-                    raise CancelledError()
-                elif self._state == FINISHED:
-                    return self.__get_result()
-                else:
-                    raise TimeoutError()
+            state = self._state
+            if state in _CANCELLED_STATES:
+                raise CancelledError()
+            elif state == FINISHED:
+                return self.__get_result()
+            else:
+                raise TimeoutError()
         finally:
+            cond.release()
             # Break a reference cycle with the exception in self._exception
             self = None
 
@@ -476,20 +517,26 @@ class Future(object):
                 given timeout.
         """
 
-        with self._condition:
-            if self._state in [CANCELLED, CANCELLED_AND_NOTIFIED]:
+        cond = self._condition
+        cond.acquire()
+        try:
+            state = self._state
+            if state in _CANCELLED_STATES:
                 raise CancelledError()
-            elif self._state == FINISHED:
+            elif state == FINISHED:
                 return self._exception
 
-            self._condition.wait(timeout)
+            cond.wait(timeout)
 
-            if self._state in [CANCELLED, CANCELLED_AND_NOTIFIED]:
+            state = self._state
+            if state in _CANCELLED_STATES:
                 raise CancelledError()
-            elif self._state == FINISHED:
+            elif state == FINISHED:
                 return self._exception
             else:
                 raise TimeoutError()
+        finally:
+            cond.release()
 
     # The following methods should only be used by Executors and in tests.
     def set_running_or_notify_cancel(self):
@@ -516,52 +563,77 @@ class Future(object):
             RuntimeError: if this method was already called or if
                 set_result() or set_exception() was called.
         """
-        with self._condition:
-            if self._state == CANCELLED:
+        cond = self._condition
+        cond.acquire()
+        try:
+            state = self._state
+            if state == CANCELLED:
                 self._state = CANCELLED_AND_NOTIFIED
-                for waiter in self._waiters:
-                    waiter.add_cancelled(self)
+                waiters = self._waiters
+                if waiters:
+                    for waiter in waiters:
+                        waiter.add_cancelled(self)
                 # self._condition.notify_all() is not necessary because
                 # self.cancel() triggers a notification.
                 return False
-            elif self._state == PENDING:
+            elif state == PENDING:
                 self._state = RUNNING
                 return True
             else:
                 LOGGER.critical('Future %s in unexpected state: %s',
                                 id(self),
-                                self._state)
+                                state)
                 raise RuntimeError('Future in unexpected state')
+        finally:
+            cond.release()
 
     def set_result(self, result):
         """Sets the return value of work associated with the future.
 
         Should only be used by Executor implementations and unit tests.
         """
-        with self._condition:
-            if self._state in {CANCELLED, CANCELLED_AND_NOTIFIED, FINISHED}:
-                raise InvalidStateError('{}: {!r}'.format(self._state, self))
+        cond = self._condition
+        cond.acquire()
+        try:
+            state = self._state
+            if state in _DONE_STATES:
+                raise InvalidStateError('{}: {!r}'.format(state, self))
             self._result = result
             self._state = FINISHED
-            for waiter in self._waiters:
-                waiter.add_result(self)
-            self._condition.notify_all()
-        self._invoke_callbacks()
+            waiters = self._waiters
+            if waiters:
+                for waiter in waiters:
+                    waiter.add_result(self)
+            if cond._waiters:
+                cond.notify_all()
+        finally:
+            cond.release()
+        if self._done_callbacks:
+            self._invoke_callbacks()
 
     def set_exception(self, exception):
         """Sets the result of the future as being the given exception.
 
         Should only be used by Executor implementations and unit tests.
         """
-        with self._condition:
-            if self._state in {CANCELLED, CANCELLED_AND_NOTIFIED, FINISHED}:
-                raise InvalidStateError('{}: {!r}'.format(self._state, self))
+        cond = self._condition
+        cond.acquire()
+        try:
+            state = self._state
+            if state in _DONE_STATES:
+                raise InvalidStateError('{}: {!r}'.format(state, self))
             self._exception = exception
             self._state = FINISHED
-            for waiter in self._waiters:
-                waiter.add_exception(self)
-            self._condition.notify_all()
-        self._invoke_callbacks()
+            waiters = self._waiters
+            if waiters:
+                for waiter in waiters:
+                    waiter.add_exception(self)
+            if cond._waiters:
+                cond.notify_all()
+        finally:
+            cond.release()
+        if self._done_callbacks:
+            self._invoke_callbacks()
 
     __class_getitem__ = classmethod(types.GenericAlias)
 
@@ -616,12 +688,13 @@ class Executor(object):
             end_time = timeout + time.monotonic()
 
         zipped_iterables = zip(*iterables)
+        submit = self.submit
         if buffersize:
             fs = collections.deque(
-                self.submit(fn, *args) for args in islice(zipped_iterables, buffersize)
+                submit(fn, *args) for args in islice(zipped_iterables, buffersize)
             )
         else:
-            fs = [self.submit(fn, *args) for args in zipped_iterables]
+            fs = [submit(fn, *args) for args in zipped_iterables]
 
         # Use a weak reference to ensure that the executor can be garbage
         # collected independently of the result_iterator closure.
@@ -630,6 +703,8 @@ class Executor(object):
         # Yield must be hidden in closure so that the futures are submitted
         # before the first iterator value is required.
         def result_iterator():
+            pop = fs.pop
+            roc = _result_or_cancel
             try:
                 # reverse to keep finishing order
                 fs.reverse()
@@ -642,9 +717,9 @@ class Executor(object):
                         fs.appendleft(executor.submit(fn, *args))
                     # Careful not to keep a reference to the popped future
                     if timeout is None:
-                        yield _result_or_cancel(fs.pop())
+                        yield roc(pop())
                     else:
-                        yield _result_or_cancel(fs.pop(), end_time - time.monotonic())
+                        yield roc(pop(), end_time - time.monotonic())
             finally:
                 for future in fs:
                     future.cancel()

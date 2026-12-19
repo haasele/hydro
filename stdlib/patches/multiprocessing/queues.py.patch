@@ -10,3 +10,266 @@
          self._maxsize = maxsize
          self._reader, self._writer = connection.Pipe(duplex=False)
          self._rlock = ctx.Lock()
+@@ -68,42 +69,69 @@
+ 
+     def _reset(self, after_fork=False):
+         if after_fork:
+-            self._notempty._at_fork_reinit()
++            reinit = getattr(self._notempty, '_at_fork_reinit', None)
++            if reinit is not None:
++                reinit()
++            else:
++                self._notempty = threading.Condition(threading.Lock())
+         else:
+             self._notempty = threading.Condition(threading.Lock())
++        notempty = self._notempty
++        self._notempty_acquire = notempty.acquire
++        self._notempty_release = notempty.release
++        self._notempty_notify = notempty.notify
++        self._notempty_waiters = notempty._waiters
+         self._buffer = collections.deque()
++        self._append = self._buffer.append
+         self._thread = None
+         self._jointhread = None
+         self._joincancelled = False
+         self._closed = False
+         self._close = None
+-        self._send_bytes = self._writer.send_bytes
+-        self._recv_bytes = self._reader.recv_bytes
+-        self._poll = self._reader.poll
++        writer = self._writer
++        reader = self._reader
++        self._send_bytes = writer.send_bytes
++        self._recv_bytes = reader.recv_bytes
++        self._poll = reader.poll
++        self._loads = _ForkingPickler.loads
++        rlock = self._rlock
++        self._rlock_acquire = rlock.acquire
++        self._rlock_release = rlock.release
++        sem = self._sem
++        self._sem_acquire = sem.acquire
++        self._sem_release = sem.release
++        self._sem_is_zero = sem._semlock._is_zero
+ 
+     def put(self, obj, block=True, timeout=None):
+         if self._closed:
+             raise ValueError(f"Queue {self!r} is closed")
+-        if not self._sem.acquire(block, timeout):
++        if not self._sem_acquire(block, timeout):
+             raise Full
+ 
+-        with self._notempty:
++        self._notempty_acquire()
++        try:
+             if self._thread is None:
+                 self._start_thread()
+-            self._buffer.append(obj)
+-            self._notempty.notify()
++            self._append(obj)
++            if self._notempty_waiters:
++                self._notempty_notify()
++        finally:
++            self._notempty_release()
+ 
+     def get(self, block=True, timeout=None):
+         if self._closed:
+             raise ValueError(f"Queue {self!r} is closed")
+         if block and timeout is None:
+-            with self._rlock:
++            self._rlock_acquire()
++            try:
+                 res = self._recv_bytes()
+-            self._sem.release()
++            finally:
++                self._rlock_release()
++            self._sem_release()
+         else:
+             if block:
+                 deadline = time.monotonic() + timeout
+-            if not self._rlock.acquire(block, timeout):
++            if not self._rlock_acquire(block, timeout):
+                 raise Empty
+             try:
+                 if block:
+@@ -113,11 +141,11 @@
+                 elif not self._poll():
+                     raise Empty
+                 res = self._recv_bytes()
+-                self._sem.release()
++                self._sem_release()
+             finally:
+-                self._rlock.release()
++                self._rlock_release()
+         # unserialize the data after having released the lock
+-        return _ForkingPickler.loads(res)
++        return self._loads(res)
+ 
+     def qsize(self):
+         # Raises NotImplementedError on Mac OSX because of broken sem_getvalue()
+@@ -127,7 +155,7 @@
+         return not self._poll()
+ 
+     def full(self):
+-        return self._sem._semlock._is_zero()
++        return self._sem_is_zero()
+ 
+     def get_nowait(self):
+         return self.get(False)
+@@ -234,6 +262,7 @@
+         nrelease = notempty.release
+         nwait = notempty.wait
+         bpopleft = buffer.popleft
++        dumps = _ForkingPickler.dumps
+         sentinel = _sentinel
+         if sys.platform != 'win32':
+             wacquire = writelock.acquire
+@@ -241,7 +270,7 @@
+         else:
+             wacquire = None
+ 
+-        while 1:
++        while True:
+             try:
+                 nacquire()
+                 try:
+@@ -249,27 +278,24 @@
+                         nwait()
+                 finally:
+                     nrelease()
+-                try:
+-                    while 1:
+-                        obj = bpopleft()
+-                        if obj is sentinel:
+-                            debug('feeder thread got sentinel -- exiting')
+-                            reader_close()
+-                            writer_close()
+-                            return
++                while buffer:
++                    obj = bpopleft()
++                    if obj is sentinel:
++                        debug('feeder thread got sentinel -- exiting')
++                        reader_close()
++                        writer_close()
++                        return
+ 
+-                        # serialize the data before acquiring the lock
+-                        obj = _ForkingPickler.dumps(obj)
+-                        if wacquire is None:
++                    # serialize the data before acquiring the lock
++                    obj = dumps(obj)
++                    if wacquire is None:
++                        send_bytes(obj)
++                    else:
++                        wacquire()
++                        try:
+                             send_bytes(obj)
+-                        else:
+-                            wacquire()
+-                            try:
+-                                send_bytes(obj)
+-                            finally:
+-                                wrelease()
+-                except IndexError:
+-                    pass
++                        finally:
++                            wrelease()
+             except Exception as e:
+                 if ignore_epipe and getattr(e, 'errno', 0) == errno.EPIPE:
+                     return
+@@ -328,15 +354,24 @@
+     def put(self, obj, block=True, timeout=None):
+         if self._closed:
+             raise ValueError(f"Queue {self!r} is closed")
+-        if not self._sem.acquire(block, timeout):
++        if not self._sem_acquire(block, timeout):
+             raise Full
+ 
+-        with self._notempty, self._cond:
+-            if self._thread is None:
+-                self._start_thread()
+-            self._buffer.append(obj)
+-            self._unfinished_tasks.release()
+-            self._notempty.notify()
++        cond = self._cond
++        self._notempty_acquire()
++        try:
++            cond.acquire()
++            try:
++                if self._thread is None:
++                    self._start_thread()
++                self._append(obj)
++                self._unfinished_tasks.release()
++                if self._notempty_waiters:
++                    self._notempty_notify()
++            finally:
++                cond.release()
++        finally:
++            self._notempty_release()
+ 
+     def task_done(self):
+         with self._cond:
+@@ -364,7 +399,25 @@
+             self._wlock = None
+         else:
+             self._wlock = ctx.Lock()
++        self._bind_methods()
+ 
++    def _bind_methods(self):
++        self._send_bytes = self._writer.send_bytes
++        self._recv_bytes = self._reader.recv_bytes
++        self._poll = self._reader.poll
++        self._dumps = _ForkingPickler.dumps
++        self._loads = _ForkingPickler.loads
++        rlock = self._rlock
++        self._rlock_acquire = rlock.acquire
++        self._rlock_release = rlock.release
++        wlock = self._wlock
++        if wlock is None:
++            self._wlock_acquire = None
++            self._wlock_release = None
++        else:
++            self._wlock_acquire = wlock.acquire
++            self._wlock_release = wlock.release
++
+     def close(self):
+         self._reader.close()
+         self._writer.close()
+@@ -378,22 +431,29 @@
+ 
+     def __setstate__(self, state):
+         (self._reader, self._writer, self._rlock, self._wlock) = state
+-        self._poll = self._reader.poll
++        self._bind_methods()
+ 
+     def get(self):
+-        with self._rlock:
+-            res = self._reader.recv_bytes()
++        self._rlock_acquire()
++        try:
++            res = self._recv_bytes()
++        finally:
++            self._rlock_release()
+         # unserialize the data after having released the lock
+-        return _ForkingPickler.loads(res)
++        return self._loads(res)
+ 
+     def put(self, obj):
+         # serialize the data before acquiring the lock
+-        obj = _ForkingPickler.dumps(obj)
+-        if self._wlock is None:
++        obj = self._dumps(obj)
++        acquire = self._wlock_acquire
++        if acquire is None:
+             # writes to a message oriented win32 pipe are atomic
+-            self._writer.send_bytes(obj)
++            self._send_bytes(obj)
+         else:
+-            with self._wlock:
+-                self._writer.send_bytes(obj)
++            acquire()
++            try:
++                self._send_bytes(obj)
++            finally:
++                self._wlock_release()
+ 
+     __class_getitem__ = classmethod(types.GenericAlias)

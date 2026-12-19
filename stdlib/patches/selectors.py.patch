@@ -1,0 +1,119 @@
+--- a/selectors.py
++++ b/selectors.py
+@@ -12,7 +12,9 @@
+ import select
+ import sys
+ 
++_ceil = math.ceil
+ 
++
+ # generic events, that must be mapped to implementation-specific ones
+ EVENT_READ = (1 << 0)
+ EVENT_WRITE = (1 << 1)
+@@ -309,21 +311,23 @@
+ 
+     def select(self, timeout=None):
+         timeout = None if timeout is None else max(timeout, 0)
+-        ready = []
+         try:
+             r, w, _ = self._select(self._readers, self._writers, [], timeout)
+         except InterruptedError:
+-            return ready
++            return []
+         r = frozenset(r)
+         w = frozenset(w)
+-        rw = r | w
++        ready = []
++        append = ready.append
+         fd_to_key_get = self._fd_to_key.get
+-        for fd in rw:
++        event_read = EVENT_READ
++        event_write = EVENT_WRITE
++        for fd in r | w:
+             key = fd_to_key_get(fd)
+             if key:
+-                events = ((fd in r and EVENT_READ)
+-                          | (fd in w and EVENT_WRITE))
+-                ready.append((key, events & key.events))
++                events = ((event_read if fd in r else 0) |
++                          (event_write if fd in w else 0))
++                append((key, events & key.events))
+         return ready
+ 
+ 
+@@ -392,20 +396,27 @@
+         else:
+             # poll() has a resolution of 1 millisecond, round away from
+             # zero to wait *at least* timeout seconds.
+-            timeout = math.ceil(timeout * 1e3)
+-        ready = []
++            timeout = _ceil(timeout * 1e3)
+         try:
+             fd_event_list = self._selector.poll(timeout)
+         except InterruptedError:
+-            return ready
++            return []
++        if not fd_event_list:
++            return []
+ 
++        ready = []
++        append = ready.append
+         fd_to_key_get = self._fd_to_key.get
++        not_read = ~self._EVENT_READ
++        not_write = ~self._EVENT_WRITE
++        event_read = EVENT_READ
++        event_write = EVENT_WRITE
+         for fd, event in fd_event_list:
+             key = fd_to_key_get(fd)
+             if key:
+-                events = ((event & ~self._EVENT_READ and EVENT_WRITE)
+-                           | (event & ~self._EVENT_WRITE and EVENT_READ))
+-                ready.append((key, events & key.events))
++                events = ((event_write if event & not_read else 0) |
++                          (event_read if event & not_write else 0))
++                append((key, events & key.events))
+         return ready
+ 
+ 
+@@ -440,26 +451,34 @@
+             else:
+                 # epoll_wait() has a resolution of 1 millisecond, round away
+                 # from zero to wait *at least* timeout seconds.
+-                timeout = math.ceil(timeout * 1e3) * 1e-3
++                timeout = _ceil(timeout * 1e3) * 1e-3
+ 
+             # epoll_wait() expects `maxevents` to be greater than zero;
+             # we want to make sure that `select()` can be called when no
+             # FD is registered.
+             max_ev = len(self._fd_to_key) or 1
+ 
+-            ready = []
+             try:
+                 fd_event_list = self._selector.poll(timeout, max_ev)
+             except InterruptedError:
+-                return ready
++                return []
++            if not fd_event_list:
++                return []
+ 
++            ready = []
++            append = ready.append
+             fd_to_key = self._fd_to_key
++            fd_to_key_get = fd_to_key.get
++            not_epollin = _NOT_EPOLLIN
++            not_epollout = _NOT_EPOLLOUT
++            event_read = EVENT_READ
++            event_write = EVENT_WRITE
+             for fd, event in fd_event_list:
+-                key = fd_to_key.get(fd)
++                key = fd_to_key_get(fd)
+                 if key:
+-                    events = ((event & _NOT_EPOLLIN and EVENT_WRITE)
+-                              | (event & _NOT_EPOLLOUT and EVENT_READ))
+-                    ready.append((key, events & key.events))
++                    events = ((event_write if event & not_epollin else 0)
++                              | (event_read if event & not_epollout else 0))
++                    append((key, events & key.events))
+             return ready
+ 
+         def close(self):
