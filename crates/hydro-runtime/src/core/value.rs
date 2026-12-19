@@ -9506,12 +9506,20 @@ pub(crate) fn forget_buffer_exports(v: i64) {
 
 /// Whether a native operation currently pins `v`'s buffer.
 pub(crate) fn buffer_has_pin(v: i64) -> bool {
+    if BUFFER_PINS.with(|pins| pins.borrow().is_empty()) {
+        return false;
+    }
     let key = bytearray_storage_key(v);
     BUFFER_PINS.with(|pins| pins.borrow().get(&key).copied().unwrap_or(0) > 0)
 }
 
 /// Whether any live writable `memoryview` (or native pin) exports `v`'s buffer.
 pub(crate) fn buffer_has_exports(v: i64) -> bool {
+    if BUFFER_EXPORTS.with(|exports| exports.borrow().is_empty())
+        && BUFFER_PINS.with(|pins| pins.borrow().is_empty())
+    {
+        return false;
+    }
     let key = bytearray_storage_key(v);
     if BUFFER_EXPORTS.with(|exports| exports.borrow().get(&key).copied().unwrap_or(0) > 0) {
         return true;
@@ -13971,6 +13979,48 @@ pub(crate) fn as_dict(v: i64) -> Option<&'static [(i64, i64)]> {
     as_dict_data(v).map(|dict| dict.entries())
 }
 
+/// Fast path for `dict.get(key, default=...)` on a plain `dict`.
+///
+/// Mirrors the native `dict.get` method exactly. Any other receiver (a dict
+/// subclass instance, for example) falls back to the dynamic method call so
+/// overrides, hooks and errors keep their normal semantics.
+pub(crate) fn dict_get_method(dict: i64, key: i64, default: i64, has_default: i64) -> i64 {
+    let plain = if is_heap(dict) {
+        // SAFETY: heap tag checked; object rooted (collector frees only unreachable objects).
+        unsafe { as_obj(dict) }.and_then(|obj| {
+            if obj.kind == KIND_DICT {
+                match obj.data_ref() {
+                    ObjDataRef::Dict(data) => Some(data),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    if let Some(data) = plain {
+        if crate::container::unhashable_name(key).is_some() {
+            return crate::exc::raise_with_message(
+                crate::exc::TYPE_ERROR,
+                &crate::container::dict_key_unhashable_message(key),
+            );
+        }
+        if let Some(position) = data.find(key) {
+            return data.entries()[position].1;
+        }
+        return if has_default != 0 { default } else { NONE };
+    }
+    if has_default != 0 {
+        let argv = [key, default];
+        crate::core::methods::call(dict, b"get".as_ptr(), 3, 2, argv.as_ptr())
+    } else {
+        let argv = [key];
+        crate::core::methods::call(dict, b"get".as_ptr(), 3, 1, argv.as_ptr())
+    }
+}
+
 #[inline]
 pub(crate) fn as_tuple(v: i64) -> Option<&'static [i64]> {
     if !is_heap(v) {
@@ -15081,6 +15131,7 @@ struct ConstTable {
     generation: u64,
     floats: HashMap<u64, i64>,
     strs: HashMap<Box<[u8]>, i64>,
+    bytes: HashMap<Box<[u8]>, i64>,
 }
 
 static CONST_TABLE: std::sync::LazyLock<Mutex<ConstTable>> =
@@ -15096,6 +15147,7 @@ fn lock_const_table() -> MutexGuard<'static, ConstTable> {
     if table.generation != generation {
         table.floats.clear();
         table.strs.clear();
+        table.bytes.clear();
         table.generation = generation;
     }
     table
@@ -15117,6 +15169,8 @@ thread_local! {
     static FLOAT_SITES: Cell<[ConstSite; CONST_SITES]> =
         const { Cell::new([ConstSite { key: 0, len: 0, value: 0, generation: u64::MAX }; CONST_SITES]) };
     static STR_SITES: Cell<[ConstSite; CONST_SITES]> =
+        const { Cell::new([ConstSite { key: 0, len: 0, value: 0, generation: u64::MAX }; CONST_SITES]) };
+    static BYTES_SITES: Cell<[ConstSite; CONST_SITES]> =
         const { Cell::new([ConstSite { key: 0, len: 0, value: 0, generation: u64::MAX }; CONST_SITES]) };
 }
 
@@ -15214,6 +15268,59 @@ fn const_str_slow(bytes: &[u8]) -> i64 {
         .or_insert(fresh)
 }
 
+/// The interned `bytes` literal for the bytes at `ptr..ptr+len`.
+pub(crate) fn const_bytes_from_ptr(ptr: *const u8, len: usize) -> i64 {
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
+        return bytes_from_ptr(ptr, len);
+    }
+    // SAFETY: the ABI contract requires `ptr..ptr+len` to be readable.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let generation = crate::heap::generation();
+    let index = ((ptr as usize >> 3) ^ (len << 4)) & (CONST_SITES - 1);
+    let hit = BYTES_SITES.with(|sites| {
+        let table = sites.as_ptr();
+        // SAFETY: `table` points at this thread's array; the entry is `Copy`.
+        let site = unsafe { (*table)[index] };
+        // The bytes are compared so a recycled buffer cannot alias a literal.
+        (site.generation == generation
+            && site.key == ptr as u64
+            && site.len == len
+            && as_bytes(site.value).is_some_and(|stored| stored == bytes))
+        .then_some(site.value)
+    });
+    if let Some(value) = hit {
+        return value;
+    }
+    let value = const_bytes_slow(bytes);
+    BYTES_SITES.with(|sites| {
+        let table = sites.as_ptr();
+        // SAFETY: as above; no other reference to the array exists.
+        unsafe {
+            (*table)[index] = ConstSite {
+                key: ptr as u64,
+                len,
+                value,
+                generation,
+            };
+        }
+    });
+    value
+}
+
+fn const_bytes_slow(bytes: &[u8]) -> i64 {
+    if let Some(&interned) = lock_const_table().bytes.get(bytes) {
+        return interned;
+    }
+    // Allocate outside the table lock: the allocation may collect, and a user
+    // thread must not block on the table meanwhile.
+    let fresh = bytes_new(bytes.to_vec());
+    crate::heap::add_global_root(fresh);
+    *lock_const_table()
+        .bytes
+        .entry(Box::from(bytes))
+        .or_insert(fresh)
+}
+
 /// Forgets every interned literal (the global roots that kept them alive are
 /// dropped by the same runtime reset).
 pub(crate) fn clear_const_cache() {
@@ -15222,6 +15329,7 @@ pub(crate) fn clear_const_cache() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     table.floats.clear();
     table.strs.clear();
+    table.bytes.clear();
 }
 
 /// Builds a Python `int` from an arbitrary-precision value: a tagged

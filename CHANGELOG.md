@@ -36,6 +36,38 @@ initial state of the first runnable core.
   `exc_fast.py` all match CPython 3.14.9 under JIT and AOT with default GC,
   `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
 
+## Unreleased (P42 native method calls)
+
+### Performance
+- Bytes literals are now interned/cached like string and float constants, and
+  native method calls take a per-call-site inline cache keyed by receiver
+  kind/class and interned method name, bypassing name allocation, decoding,
+  argument `Vec`s and per-call GC root pushes on the non-allocating paths.
+  Direct fast handlers cover the hot BytesIO/StringIO, list, dict, str, bytes
+  and bytearray methods; memory-IO operations use a cached state handle and
+  single-lock reads/writes, and static `dict.get` calls lower directly. Arity
+  and type errors, subclasses/overrides, `__getattr__`, closed-file checks and
+  buffer-export checks keep CPython semantics.
+- Before/after (`benchmarks/hydro/native_calls.py`, release AOT,
+  `taskset -c 2`, best of 3; baseline binary from the start of this slice;
+  pybench reported 82.9 ms before P38): `b_memio` 37.3 / 10.0 ms (acceptance
+  <=20 ms; 3.7x from the measured baseline), `list.append` 11.1 / 9.9 ns per
+  op (acceptance <=25), `dict.get` 88.0 / 22.0 ns per op (acceptance <=30).
+  Extended micros before/after (ns/op, best of 3): `str.upper`
+  104.9/44.8, bytes literal 48.5/15.6, BytesIO write 168.4/36.8, BytesIO read
+  143.6/57.0, bytearray extend 144.9/27.7, file write 34.8/32.5.
+- `tests/modules/native_calls.py` differentially covers the BytesIO/StringIO,
+  list, dict, str, bytes and bytearray method surfaces (including subclasses
+  and error cases) against CPython 3.14.9 under JIT and AOT with default GC,
+  `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`. It also pins CPython
+  behavior found while adding the fast paths (`dict.pop` on an empty mapping
+  raises `KeyError` before hashing, `dict.get` arity messages, `list.sort`
+  positional-argument rejection, unbound `bytes` descriptors,
+  `dict.fromkeys` subclass construction, `BytesIO.fileno`, `readlines` argument
+  errors and `StringIO` relative-seek errors). Existing `memio_fast.py`,
+  `instantiate_fast.py` and `call_fast.py` remain unchanged and match CPython
+  under the same JIT/AOT and GC variants.
+
 ## Unreleased (P37 cheap instances)
 
 ### Performance

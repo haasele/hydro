@@ -173,6 +173,13 @@ pub extern "C" fn hydro_const_str(ptr: *const c_uchar, len: usize) -> i64 {
     value::const_str_from_ptr(ptr, len)
 }
 
+/// Bytes literal: the interned `bytes` object for the buffer, shared by every
+/// evaluation of the literal and kept alive for the whole run.
+#[no_mangle]
+pub extern "C" fn hydro_const_bytes(ptr: *const c_uchar, len: usize) -> i64 {
+    value::const_bytes_from_ptr(ptr, len)
+}
+
 /// Complex literal constructor: one native `complex` instance carrying `real`
 /// and `imag` (both binary64, signs preserved).
 #[no_mangle]
@@ -1746,6 +1753,19 @@ pub extern "C" fn hydro_dict_set(dict: i64, key: i64, value: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn hydro_dict_merge(left: i64, right: i64) -> i64 {
     builtins::dict_merge(left, right)
+}
+
+/// `dict.get(key, default=...)` for an operand statically typed `dict`: the
+/// native plain-dict lookup when the receiver is a plain `dict`, otherwise the
+/// ordinary dynamic method call.
+#[no_mangle]
+pub extern "C" fn hydro_dict_get_method(
+    dict: i64,
+    key: i64,
+    default: i64,
+    has_default: i64,
+) -> i64 {
+    value::dict_get_method(dict, key, default, has_default)
 }
 
 // Indexing and iteration

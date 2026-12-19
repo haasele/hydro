@@ -319,13 +319,14 @@ struct Runtime {
     str_builder_append: FuncId,
     str_builder_finish: FuncId,
     bigint_from_str: FuncId,
-    bytes_new: FuncId,
     bytes_build: FuncId,
     float_new: FuncId,
     /// Interned float literal (`hydro_const_float`).
     const_float: FuncId,
     /// Interned string literal (`hydro_const_str`).
     const_str: FuncId,
+    /// Interned bytes literal (`hydro_const_bytes`).
+    const_bytes: FuncId,
     complex_new: FuncId,
     binop: FuncId,
     /// `str == str` / `str != str` for operands statically typed `str`: native
@@ -367,6 +368,8 @@ struct Runtime {
     list_from: FuncId,
     tuple_from: FuncId,
     dict_from: FuncId,
+    /// Static `dict.get` fast path (`hydro_dict_get_method`).
+    dict_get_method: FuncId,
     function_new: FuncId,
     /// Process cache of first-class function values
     /// (`hydro_function_cache_get`/`hydro_function_cache_put`).
@@ -556,13 +559,12 @@ impl Runtime {
                 &[ptr, ptr],
                 Some(i64t),
             )?,
-            // Raw byte buffer plus length for `bytes` literals.
-            bytes_new: declare_runtime(module, "hydro_bytes_new", &[ptr, ptr], Some(i64t))?,
             // `argc` is `uint64_t` in the ABI: pointer-width.
             bytes_build: declare_runtime(module, "hydro_bytes_build", &[ptr, ptr], Some(i64t))?,
             float_new: declare_runtime(module, "hydro_float_new", &[types::F64], Some(i64t))?,
             const_float: declare_runtime(module, "hydro_const_float", &[types::F64], Some(i64t))?,
             const_str: declare_runtime(module, "hydro_const_str", &[ptr, ptr], Some(i64t))?,
+            const_bytes: declare_runtime(module, "hydro_const_bytes", &[ptr, ptr], Some(i64t))?,
             // Complex literals: one tagged `complex` instance with its real
             // and imaginary parts (both binary64).
             complex_new: declare_runtime(
@@ -634,6 +636,12 @@ impl Runtime {
             list_from: declare_runtime(module, "hydro_list_from", &[i64t], Some(i64t))?,
             tuple_from: declare_runtime(module, "hydro_tuple_from", &[i64t], Some(i64t))?,
             dict_from: declare_runtime(module, "hydro_dict_from", &[i64t], Some(i64t))?,
+            dict_get_method: declare_runtime(
+                module,
+                "hydro_dict_get_method",
+                &[i64t, i64t, i64t, i64t],
+                Some(i64t),
+            )?,
             // `wrapper` is an `i64` function pointer in the ABI; `arity` and
             // `name_len` are `uint64_t`/`size_t`: pointer-width. `flags` is a
             // `uint32_t` (bit0 async, bit1 generator).
@@ -2418,7 +2426,7 @@ fn wrapper_const<M: Module>(
         }
         Const::Bytes(bytes) => {
             let (ptr, len) = static_bytes_extern(module, consts, builder, ptr_ty, bytes)?;
-            call_val_extern(module, builder, runtime.bytes_new, &[ptr, len])
+            call_val_extern(module, builder, runtime.const_bytes, &[ptr, len])
         }
         Const::Global {
             module: module_name,
@@ -3637,6 +3645,12 @@ struct Lower<'a, 'b, M: Module> {
     /// identity within a block; switching blocks clears it because an SSA
     /// value does not dominate a sibling block.
     str_consts: HashMap<String, Value>,
+    /// Constant `bytes` values already materialised in the current block.
+    ///
+    /// Equal byte literals in one block reuse the same interned object, as in
+    /// CPython's code-object constants; switching blocks clears the cache
+    /// because an SSA value does not dominate a sibling block.
+    bytes_consts: HashMap<Vec<u8>, Value>,
 }
 
 impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
@@ -3746,6 +3760,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             suppress_trace_line: false,
             func_refs: HashMap::new(),
             str_consts: HashMap::new(),
+            bytes_consts: HashMap::new(),
         })
     }
 
@@ -5029,6 +5044,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // A cached constant's SSA value is defined in the block it was first
         // materialised in; it does not dominate a sibling block.
         self.str_consts.clear();
+        self.bytes_consts.clear();
     }
 
     fn jump(&mut self, block: Block) {
@@ -5546,9 +5562,16 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     }
 
     fn bytes_const(&mut self, bytes: &[u8]) -> Result<Value, CodegenError> {
+        // Equal byte literals in one block are one object, matching the
+        // CPython compiler's constant folding.
+        if let Some(value) = self.bytes_consts.get(bytes).copied() {
+            return Ok(value);
+        }
         let (ptr, len_value) = self.static_bytes(bytes)?;
-        let id = self.runtime.bytes_new;
-        self.call_rt(id, &[ptr, len_value])
+        let id = self.runtime.const_bytes;
+        let value = self.call_rt(id, &[ptr, len_value])?;
+        self.bytes_consts.insert(bytes.to_vec(), value);
+        Ok(value)
     }
 
     /// Truthiness of an expression value. A statically `bool` expression is
@@ -10952,6 +10975,18 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.emit_exc_check()?;
             return Ok(result);
         }
+        // `dict.get(key[, default])` on a statically `dict`-typed receiver
+        // takes a direct runtime fast path for plain dicts; subclass receivers
+        // still fall back to the dynamic method call inside the runtime.
+        if object.ty == Type::Dict
+            && method == "get"
+            && (args.len() == 1 || args.len() == 2)
+            && star.is_none()
+            && keywords.is_empty()
+            && double_star.is_none()
+        {
+            return self.lower_dict_get_static(object, args);
+        }
         // Evaluate every operand left to right, rooting each one directly in
         // the contiguous scratch region of the precise root frame so a later
         // argument's allocation cannot collect an earlier one. The runtime
@@ -11041,6 +11076,39 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             let id = self.runtime.method_kw;
             self.call_rt(id, &[receiver, name, name_len, argc, argv, kwargc, kw_argv])
         };
+        self.scratch_release(mark)?;
+        let result = result?;
+        self.emit_exc_check()?;
+        Ok(result)
+    }
+
+    /// Lower `dict.get(key)` / `dict.get(key, default)` for a receiver
+    /// statically typed `dict`. Evaluates the receiver, then the positional
+    /// arguments left to right, rooting each in the scratch region, and calls
+    /// the runtime fast path. Any non-plain-dict receiver falls back inside the
+    /// runtime to the dynamic method call with the same evaluation order.
+    fn lower_dict_get_static(
+        &mut self,
+        object: &'a Expr,
+        args: &'a [Expr],
+    ) -> Result<Value, CodegenError> {
+        let mark = self.scratch_mark();
+        let receiver = self.lower_expr(object)?;
+        self.scratch_push(receiver)?;
+        let key = self.lower_expr(&args[0])?;
+        self.scratch_push(key)?;
+        let (default, has_default) = if args.len() == 2 {
+            let default = self.lower_expr(&args[1])?;
+            self.scratch_push(default)?;
+            (default, 1i64)
+        } else {
+            (self.none(), 0i64)
+        };
+        let has_default = self.builder.ins().iconst(types::I64, has_default);
+        let result = self.call_rt(
+            self.runtime.dict_get_method,
+            &[receiver, key, default, has_default],
+        );
         self.scratch_release(mark)?;
         let result = result?;
         self.emit_exc_check()?;
@@ -12209,6 +12277,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         name: &str,
         args: &'a [Expr],
     ) -> Result<Value, CodegenError> {
+        if object.ty == Type::Dict && name == "get" && (args.len() == 1 || args.len() == 2) {
+            return self.lower_dict_get_static(object, args);
+        }
         let mark = self.scratch_mark();
         let receiver = self.lower_expr(object)?;
         // Root the receiver in a temporary slot rather than the scratch stack:
