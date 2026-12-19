@@ -372,6 +372,139 @@ fn new_native_iterator(kind: usize, slots: Vec<i64>) -> i64 {
     iterator
 }
 
+/// Borrows the native iterator state, checking the single `KIND_ITER` header
+/// directly instead of dispatching through the generic payload enum.
+#[inline(always)]
+fn native_iter_state(v: i64) -> Option<&'static value::IterState> {
+    // SAFETY: `as_obj` validates the heap tag and non-null address; the value
+    // is reachable from the runtime roots while an iterator step runs.
+    let obj = unsafe { value::as_obj(v) }?;
+    if obj.kind != value::KIND_ITER {
+        return None;
+    }
+    // SAFETY: the allocator installed a `Box<IterState>` payload for
+    // `KIND_ITER`; the borrow ends before any user code runs.
+    let state = unsafe { &*(obj.data as *const Box<value::IterState>) };
+    Some(state.as_ref())
+}
+
+/// Exclusive variant of [`native_iter_state`] for the hot index/exhaustion
+/// updates.
+#[inline(always)]
+fn native_iter_state_mut(v: i64) -> Option<&'static mut value::IterState> {
+    // SAFETY: `as_obj` validates the heap tag and non-null address; iterators
+    // belong to one loop and are advanced only by the runtime while rooted by
+    // the caller.
+    let obj = unsafe { value::as_obj(v) }?;
+    if obj.kind != value::KIND_ITER {
+        return None;
+    }
+    // SAFETY: the allocator installed a `Box<IterState>` payload for
+    // `KIND_ITER`; no borrow spans a user call.
+    let state = unsafe { &mut *(obj.data as *mut Box<value::IterState>) };
+    Some(state.as_mut())
+}
+
+/// The element slice of a plain list, without the generic payload dispatch.
+#[inline(always)]
+fn exact_list_slice(v: i64) -> Option<&'static [i64]> {
+    // SAFETY: `as_obj` validates the heap tag; the value is rooted by its
+    // owner.
+    let obj = unsafe { value::as_obj(v) }?;
+    if obj.kind != value::KIND_LIST {
+        return None;
+    }
+    // SAFETY: the allocator installed a `Vec<i64>` payload for `KIND_LIST`.
+    Some(unsafe { (*(obj.data as *const Vec<i64>)).as_slice() })
+}
+
+/// The element slice of a plain list or tuple, without the generic payload
+/// dispatch or subclass resolution.
+#[inline(always)]
+fn exact_sequence_slice(v: i64) -> Option<&'static [i64]> {
+    // SAFETY: `as_obj` validates the heap tag; the value is rooted by its
+    // owner.
+    let obj = unsafe { value::as_obj(v) }?;
+    if obj.kind != value::KIND_LIST && obj.kind != value::KIND_TUPLE {
+        return None;
+    }
+    // SAFETY: the allocator installed a `Vec<i64>` payload for both kinds.
+    Some(unsafe { (*(obj.data as *const Vec<i64>)).as_slice() })
+}
+
+/// Mutable state of an ordinary untracked iterator whose target is an exact
+/// list or tuple, the common `zip` source fast path.
+#[inline(always)]
+fn fast_sequence_state_mut(v: i64) -> Option<&'static mut value::IterState> {
+    // SAFETY: `as_obj` validates the heap tag; the iterator is rooted by the
+    // caller while its step runs.
+    let obj = unsafe { value::as_obj(v) }?;
+    if obj.kind != value::KIND_ITER {
+        return None;
+    }
+    // SAFETY: the allocator installed a `Box<IterState>` payload for
+    // `KIND_ITER`; no borrow spans user code.
+    let state = unsafe { &mut *(obj.data as *mut Box<value::IterState>) };
+    let state = state.as_mut();
+    if state.from_callable
+        || state.from_filter
+        || state.mutation_kind != 0
+        || state.dict_len != usize::MAX
+        || state.dict_epoch != 0
+    {
+        return None;
+    }
+    Some(state)
+}
+
+/// One direct step of a plain list/tuple source iterator into `out`.
+/// Returns `None` when the source needs the generic [`iter_next`] path.
+#[inline(always)]
+fn fast_sequence_step(source: i64, out: *mut i64) -> Option<i64> {
+    let state = fast_sequence_state_mut(source)?;
+    if state.exhausted {
+        return Some(0);
+    }
+    let items = exact_sequence_slice(state.target)?;
+    let position = usize::try_from(state.index).unwrap_or(usize::MAX);
+    match items.get(position).copied() {
+        Some(item) => {
+            state.index += 1;
+            // SAFETY: callers pass a writable local or caller-owned slot.
+            unsafe { *out = item };
+            Some(1)
+        }
+        None => {
+            state.exhausted = true;
+            Some(0)
+        }
+    }
+}
+/// Preflights one plain list/tuple source iterator without mutating it.
+/// Returns the state to advance and its next item when the source can be
+/// stepped directly; `None` leaves every state untouched for the generic
+/// [`iter_next`] path.
+#[inline(always)]
+fn fast_sequence_ready(v: i64) -> Option<(&'static mut value::IterState, i64)> {
+    let state = fast_sequence_state_mut(v)?;
+    if state.exhausted {
+        return None;
+    }
+    let items = exact_sequence_slice(state.target)?;
+    let position = usize::try_from(state.index).unwrap_or(usize::MAX);
+    let item = items.get(position).copied()?;
+    Some((state, item))
+}
+
+/// The element slice of a list or a native list-subclass instance.
+#[inline(always)]
+fn list_slice(v: i64) -> Option<&'static [i64]> {
+    if let Some(items) = exact_list_slice(v) {
+        return Some(items);
+    }
+    value::as_list(v)
+}
+
 /// Reads slot `index` of a native iterator's state list.
 fn state_slot(state: i64, index: usize) -> i64 {
     value::as_list(state)
@@ -1052,7 +1185,7 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     // One object-header lookup covers both the fast field reads and the
     // hot-path updates below. The slow branches copy what they need before
     // calling user code and return immediately, so no borrow spans a switch.
-    let Some(state) = value::iter_state_mut(iter) else {
+    let Some(state) = native_iter_state_mut(iter) else {
         if value::as_fiber(iter)
             .map(|fiber| fiber.kind == crate::fiber::FiberKind::Generator)
             .unwrap_or(false)
@@ -1098,6 +1231,88 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     if mutation_kind >= TRACK_SEQUENCE {
         return native_next(iter, mutation_kind, target, state.exhausted, out);
     }
+    // Fast dispatch for ordinary untracked iterator targets by their exact
+    // object kind: list, tuple, range and file iterations each cost one
+    // header check instead of a cascade through every container accessor.
+    // Container-subclass instances fall through to the generic cascade below.
+    if mutation_kind == 0 && state.dict_len == usize::MAX {
+        // SAFETY: `as_obj` validates the heap tag; the target is rooted by the
+        // iterator while the step runs.
+        if let Some(obj) = unsafe { value::as_obj(target) } {
+            match obj.kind {
+                value::KIND_LIST | value::KIND_TUPLE => {
+                    if state.exhausted {
+                        return 0;
+                    }
+                    // SAFETY: the allocator installed a `Vec<i64>` payload for
+                    // both list and tuple objects.
+                    let items = unsafe { (*(obj.data as *const Vec<i64>)).as_slice() };
+                    let position = usize::try_from(state.index).unwrap_or(usize::MAX);
+                    return match items.get(position).copied() {
+                        Some(item) => {
+                            state.index += 1;
+                            // SAFETY: `out` is non-null (checked above).
+                            unsafe { *out = item };
+                            1
+                        }
+                        None => {
+                            state.exhausted = true;
+                            0
+                        }
+                    };
+                }
+                value::KIND_RANGE => {
+                    if state.exhausted {
+                        return 0;
+                    }
+                    if let Some((start, stop, step)) = value::as_range(target) {
+                        let position = usize::try_from(state.index).unwrap_or(usize::MAX);
+                        return match value::range_item(start, stop, step, position) {
+                            Some(raw) => {
+                                state.index += 1;
+                                // SAFETY: `out` is non-null (checked above).
+                                unsafe { *out = crate::ops::int_result(raw) };
+                                1
+                            }
+                            None => {
+                                state.exhausted = true;
+                                0
+                            }
+                        };
+                    }
+                    // A big range falls through to the exact bound path.
+                }
+                value::KIND_FILE => {
+                    if state.exhausted {
+                        return 0;
+                    }
+                    // SAFETY: the allocator installed a `FileState` payload
+                    // for `KIND_FILE`.
+                    let file = unsafe { &*(obj.data as *const value::FileState) };
+                    return match file.readline_value(None) {
+                        Ok(Some(item)) => {
+                            state.index += 1;
+                            // SAFETY: `out` is non-null (checked above).
+                            unsafe { *out = item };
+                            1
+                        }
+                        Ok(None) => {
+                            state.exhausted = true;
+                            0
+                        }
+                        Err(error) => {
+                            value::raise_file_error(error);
+                            0
+                        }
+                    };
+                }
+                // A generator target runs user code on resume, so the
+                // borrow ends here and the switch happens without it.
+                value::KIND_FIBER => return generator_next(target, out),
+                _ => {}
+            }
+        }
+    }
     // A generator target runs user code on resume, so no iterator borrow is
     // held across the switch.
     if value::as_fiber(target).is_some() {
@@ -1105,75 +1320,6 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
     }
     if state.exhausted {
         return 0;
-    }
-    // Fast paths for ordinary (untracked) file/list/range/tuple iterators:
-    // every step of a comprehension, `map`/`filter` source or `for line in f`
-    // lands here, so avoid the mutation checks and long target-kind cascade.
-    if state.mutation_kind == 0 && state.dict_len == usize::MAX {
-        // File iteration advances the file's own cursor; checking it first
-        // keeps the per-line step off the target-kind cascade.
-        if let Some(file) = value::as_file(target) {
-            return match file.readline_value(None) {
-                Ok(Some(item)) => {
-                    state.index += 1;
-                    // SAFETY: `out` is non-null (checked above).
-                    unsafe { *out = item };
-                    1
-                }
-                Ok(None) => {
-                    state.exhausted = true;
-                    0
-                }
-                Err(error) => {
-                    value::raise_file_error(error);
-                    0
-                }
-            };
-        }
-        let index = state.index;
-        let position = usize::try_from(index).unwrap_or(usize::MAX);
-        if let Some((start, stop, step)) = value::as_range(target) {
-            return match value::range_item(start, stop, step, position) {
-                Some(raw) => {
-                    state.index += 1;
-                    // SAFETY: `out` is non-null (checked above).
-                    unsafe { *out = crate::ops::int_result(raw) };
-                    1
-                }
-                None => {
-                    state.exhausted = true;
-                    0
-                }
-            };
-        }
-        if let Some(items) = value::as_list(target) {
-            return match items.get(position).copied() {
-                Some(item) => {
-                    state.index += 1;
-                    // SAFETY: `out` is non-null (checked above).
-                    unsafe { *out = item };
-                    1
-                }
-                None => {
-                    state.exhausted = true;
-                    0
-                }
-            };
-        }
-        if let Some(items) = value::as_tuple(target) {
-            return match items.get(position).copied() {
-                Some(item) => {
-                    state.index += 1;
-                    // SAFETY: `out` is non-null (checked above).
-                    unsafe { *out = item };
-                    1
-                }
-                None => {
-                    state.exhausted = true;
-                    0
-                }
-            };
-        }
     }
     // Deque iterators walk the native payload directly, checking the
     // mutation version and current position in one state lookup.
@@ -1418,6 +1564,430 @@ pub(crate) fn iter_next(iter: i64, out: *mut i64) -> i64 {
             0
         }
     }
+}
+
+/// `hydro_iter_next_unpack`: steps `iterator` and unpacks its next item into
+/// `count` slots at `out`, all-or-nothing. Returns `1` with every slot written
+/// on success, or `0` on exhaustion or a pending exception.
+///
+/// A native `zip` iterator whose source count matches `count` is stepped
+/// directly into local slots, avoiding the intermediate row tuple while
+/// preserving every non-strict/strict and exception rule of [`zip_step`].
+/// Every other iterator or item goes through the ordinary step and the
+/// authoritative [`crate::core::container::unpack_seq`] semantics.
+pub(crate) fn iter_next_unpack(iterator: i64, out: *mut i64, count: usize) -> i64 {
+    if count > isize::MAX as usize / std::mem::size_of::<i64>() {
+        exc::raise_with_message(TYPE_ERROR, "unpacking has too many targets");
+        return 0;
+    }
+    if count > 0 && out.is_null() {
+        exc::raise_with_message(TYPE_ERROR, "iteration output pointer is NULL");
+        return 0;
+    }
+
+    // Try the allocation-free `zip` fast path. The iterator, its state list
+    // and the source list are all private and immutable after creation, so
+    // the source slice can be read in place (rooted through `iterator`) with
+    // no per-row snapshot or vector clone.
+    let Some(state) = native_iter_state(iterator) else {
+        return iter_next_unpack_generic(iterator, out, count);
+    };
+    if state.from_callable || state.from_filter || state.mutation_kind != TRACK_ZIP {
+        return iter_next_unpack_generic(iterator, out, count);
+    }
+    if state.exhausted {
+        return 0;
+    }
+    let target = state.target;
+    // The iterator's state list and the source list inside it are created as
+    // exact lists and never replaced, so read them without the generic
+    // subclass fallbacks; anything else uses the generic path below.
+    let Some(slots) = exact_list_slice(target) else {
+        return iter_next_unpack_generic(iterator, out, count);
+    };
+    let iterators = slots.first().copied().unwrap_or(value::NONE);
+    let strict = slots.get(1).copied() == Some(value::TRUE);
+    let Some(sources) = exact_list_slice(iterators) else {
+        return iter_next_unpack_generic(iterator, out, count);
+    };
+    if sources.len() != count {
+        return iter_next_unpack_generic(iterator, out, count);
+    }
+    if count == 2 && !strict && try_unpack_zip_pair(iterator, sources[0], sources[1], out) {
+        return 1;
+    }
+    iter_next_unpack_zip(iterator, sources, strict, out, count)
+}
+
+/// Roots `iterator` and every already-produced row value.
+#[inline]
+fn root_zip_prefix(iterator: i64, values: &[i64]) -> usize {
+    let roots = crate::heap::root_values(std::slice::from_ref(&iterator));
+    for &value in values {
+        crate::heap::push_scoped_root(value);
+    }
+    roots
+}
+
+/// The non-strict two-source `zip` fast path. Every source is preflighted
+/// before any state changes, so a source that needs the generic path (or is
+/// exhausted) falls back without reproducing partial source advances here;
+/// the generic path performs them in its original order.
+#[inline]
+fn try_unpack_zip_pair(iterator: i64, source_a: i64, source_b: i64, out: *mut i64) -> bool {
+    // `zip(it, it)` steps the same iterator twice in order, so the second
+    // source must observe the first advance; leave it to the sequential path.
+    if source_a == source_b {
+        return false;
+    }
+    let Some((state_a, item_a)) = fast_sequence_ready(source_a) else {
+        return false;
+    };
+    let Some((state_b, item_b)) = fast_sequence_ready(source_b) else {
+        return false;
+    };
+    let Some(state) = native_iter_state_mut(iterator) else {
+        return false;
+    };
+    // Plain list/tuple sources have no user code or allocation, so no roots
+    // are needed between the two writes.
+    state_a.index += 1;
+    state_b.index += 1;
+    state.index += 1;
+    // SAFETY: `iter_next_unpack` validated `out` is non-null for `count == 2`.
+    unsafe {
+        *out = item_a;
+        *out.add(1) = item_b;
+    }
+    true
+}
+
+/// The `zip` fast path: step each source directly into the caller's slots
+/// without allocating a row list or tuple.
+#[inline]
+fn iter_next_unpack_zip(
+    iterator: i64,
+    sources: &[i64],
+    strict: bool,
+    out: *mut i64,
+    count: usize,
+) -> i64 {
+    // `zip()` with no sources yields no rows, matching `zip_step`.
+    if sources.is_empty() {
+        if let Some(state) = native_iter_state_mut(iterator) {
+            state.exhausted = true;
+        }
+        return 0;
+    }
+    // Keep the iterator (and through its state list every source iterator)
+    // alive while a source step can run user code or allocate. Plain list and
+    // tuple source steps have neither effect, so they run without any root
+    // bookkeeping; roots are taken lazily on the first generic step or strict
+    // probe. Earlier items are rooted before the next source can allocate or
+    // collect; the final item goes straight into the caller's slots.
+    let mut rooted = false;
+    let mut roots = 0usize;
+    let mut stack_values = [value::NONE; 8];
+    let use_stack = count <= 8;
+    let mut heap_values = Vec::new();
+    if !use_stack {
+        heap_values.reserve_exact(count);
+    }
+    for (position, &source) in sources.iter().enumerate() {
+        let mut item = value::NONE;
+        let status = match fast_sequence_step(source, &mut item) {
+            Some(status) => status,
+            None => {
+                if !rooted {
+                    let previous = if use_stack {
+                        &stack_values[..position]
+                    } else {
+                        &heap_values[..position]
+                    };
+                    roots = root_zip_prefix(iterator, previous);
+                    rooted = true;
+                }
+                iter_next(source, &mut item)
+            }
+        };
+        if status == 0 {
+            if exc::pending() {
+                if rooted {
+                    crate::heap::release_roots(roots);
+                }
+                return 0;
+            }
+            if strict {
+                if !rooted {
+                    let previous = if use_stack {
+                        &stack_values[..position]
+                    } else {
+                        &heap_values[..position]
+                    };
+                    roots = root_zip_prefix(iterator, previous);
+                }
+                zip_strict_ended(sources, position);
+                if exc::pending() {
+                    crate::heap::release_roots(roots);
+                    return 0;
+                }
+                if let Some(state) = native_iter_state_mut(iterator) {
+                    state.exhausted = true;
+                }
+                crate::heap::release_roots(roots);
+                return 0;
+            }
+            if let Some(state) = native_iter_state_mut(iterator) {
+                state.exhausted = true;
+            }
+            if rooted {
+                crate::heap::release_roots(roots);
+            }
+            return 0;
+        }
+        if rooted && position + 1 < count {
+            crate::heap::push_scoped_root(item);
+        }
+        if use_stack {
+            stack_values[position] = item;
+        } else {
+            heap_values.push(item);
+        }
+    }
+    if use_stack {
+        write_out_slots(out, &stack_values[..count]);
+    } else {
+        write_out_slots(out, &heap_values);
+    }
+    if let Some(state) = native_iter_state_mut(iterator) {
+        state.index += 1;
+    }
+    if rooted {
+        crate::heap::release_roots(roots);
+    }
+    1
+}
+
+/// Generic `iter_next_unpack` path for every other iterator or zip arity.
+fn iter_next_unpack_generic(iterator: i64, out: *mut i64, count: usize) -> i64 {
+    // Root the iterator across the step and unpacking (which may allocate or
+    // run user code), and root the produced item before unpacking it.
+    let roots = crate::heap::root_values(&[iterator]);
+    let mut item = value::NONE;
+    if iter_next(iterator, &mut item) == 0 {
+        crate::heap::release_roots(roots);
+        return 0;
+    }
+    // Like the codegen wrapper, propagate a pending exception from the step
+    // before unpacking so unpacking cannot raise a second exception.
+    if exc::pending() {
+        crate::heap::release_roots(roots);
+        return 0;
+    }
+    crate::heap::push_scoped_root(item);
+    let unpacked = unpack_item_into_slots(item, count, out);
+    crate::heap::release_roots(roots);
+    if unpacked {
+        1
+    } else {
+        0
+    }
+}
+
+/// Copies already-unpacked values into the caller's output slots.
+fn write_out_slots(out: *mut i64, values: &[i64]) {
+    for (position, &item) in values.iter().enumerate() {
+        // SAFETY: callers validated `out` is non-null for non-empty writes and
+        // holds at least `values.len()` slots.
+        unsafe {
+            *out.add(position) = item;
+        }
+    }
+}
+
+/// Raises the same unpack length errors as `container::unpack_seq`.
+fn check_unpack_length(len: usize, expected: usize) -> bool {
+    if len > expected {
+        exc::raise_with_message(
+            exc::VALUE_ERROR,
+            &format!("too many values to unpack (expected {})", expected),
+        );
+        return false;
+    }
+    if len < expected {
+        exc::raise_with_message(
+            exc::VALUE_ERROR,
+            &format!(
+                "not enough values to unpack (expected {}, got {})",
+                expected, len
+            ),
+        );
+        return false;
+    }
+    true
+}
+
+/// Unpacks one `item` yielded by an iterator into `count` slots at `out`.
+///
+/// Exact list/tuple/str/bytes (and bytearray) values are length-checked and
+/// read in place. Every other value goes through `container::unpack_seq` so
+/// iterators, generators, custom iterables, memoryviews, native-container
+/// subclass instances and non-iterables keep the exact existing unpack
+/// behavior, errors and side effects.
+fn unpack_item_into_slots(item: i64, count: usize, out: *mut i64) -> bool {
+    if exc::pending() {
+        return false;
+    }
+    if value::as_instance(item).is_none()
+        && (value::as_list(item).is_some()
+            || value::as_tuple(item).is_some()
+            || value::as_bytes(item).is_some()
+            || value::str_len(item).is_some())
+    {
+        return write_sequence_out(item, count, out);
+    }
+    let sequence = crate::core::container::unpack_seq(item, count);
+    if exc::pending() {
+        return false;
+    }
+    crate::heap::push_scoped_root(sequence);
+    if value::as_instance(sequence).is_some() {
+        // A native container subclass owns a payload, but a Python
+        // `__getitem__` override still takes precedence for element reads.
+        return write_instance_sequence_out(sequence, count, out);
+    }
+    write_sequence_out(sequence, count, out)
+}
+
+/// Writes the first `count` elements of an unpacked sequence to `out`.
+fn write_sequence_out(sequence: i64, count: usize, out: *mut i64) -> bool {
+    if exc::pending() {
+        return false;
+    }
+    if let Some(items) = value::as_list(sequence) {
+        if !check_unpack_length(items.len(), count) {
+            return false;
+        }
+        write_out_slots(out, items);
+        return true;
+    }
+    if let Some(items) = value::as_tuple(sequence) {
+        if !check_unpack_length(items.len(), count) {
+            return false;
+        }
+        write_out_slots(out, items);
+        return true;
+    }
+    if let Some(bytes) = value::as_bytes(sequence) {
+        if !check_unpack_length(bytes.len(), count) {
+            return false;
+        }
+        for (position, &byte) in bytes.iter().enumerate() {
+            // SAFETY: `bytes.len() == count` was just checked, and `out` is
+            // non-null whenever `count > 0`.
+            unsafe {
+                *out.add(position) = crate::ops::int_result(i64::from(byte));
+            }
+        }
+        return true;
+    }
+    if let Some(len) = value::str_len(sequence) {
+        if !check_unpack_length(len, count) {
+            return false;
+        }
+        return write_str_out(sequence, count, out);
+    }
+    if let Some(view) = value::as_memoryview(sequence) {
+        if !check_unpack_length(view.len(), count) {
+            return false;
+        }
+        return write_memoryview_out(view, count, out);
+    }
+    exc::raise_with_message(
+        TYPE_ERROR,
+        &format!(
+            "cannot unpack non-iterable {} object",
+            value::type_name(sequence)
+        ),
+    );
+    false
+}
+
+/// Reads `count` elements through the sequence protocol for a native
+/// container subclass instance, matching `unpack_seq` followed by subscript
+/// reads used by ordinary unpacking.
+fn write_instance_sequence_out(sequence: i64, count: usize, out: *mut i64) -> bool {
+    if count == 0 {
+        return true;
+    }
+    let roots = crate::heap::root_values(&[]);
+    let mut values = Vec::with_capacity(count);
+    for position in 0..count {
+        // `iter_next_unpack` bounds `count` below the pointer-size limit, so
+        // every position fits `i64`.
+        let index = crate::ops::int_result(position as i64);
+        let index_roots = crate::heap::root_values(std::slice::from_ref(&index));
+        let item = crate::core::container::subscript(sequence, index);
+        let failed = exc::pending();
+        crate::heap::release_roots(index_roots);
+        if failed {
+            crate::heap::release_roots(roots);
+            return false;
+        }
+        crate::heap::push_scoped_root(item);
+        values.push(item);
+    }
+    write_out_slots(out, &values);
+    crate::heap::release_roots(roots);
+    true
+}
+
+/// Converts `count` string code points into rooted values, then writes them.
+fn write_str_out(text: i64, count: usize, out: *mut i64) -> bool {
+    if count == 0 {
+        return true;
+    }
+    let roots = crate::heap::root_values(&[]);
+    let mut values = Vec::with_capacity(count);
+    for position in 0..count {
+        let Some(item) = value::str_char_at(text, position) else {
+            crate::heap::release_roots(roots);
+            exc::raise_with_message(INDEX_ERROR, "string index out of range");
+            return false;
+        };
+        // A non-Latin-1 character allocates a fresh string object, so keep
+        // earlier characters rooted across later conversions.
+        crate::heap::push_scoped_root(item);
+        values.push(item);
+    }
+    write_out_slots(out, &values);
+    crate::heap::release_roots(roots);
+    true
+}
+
+/// Reads `count` memoryview elements into rooted values, then writes them.
+fn write_memoryview_out(view: &value::MemoryViewState, count: usize, out: *mut i64) -> bool {
+    if count == 0 {
+        return true;
+    }
+    let roots = crate::heap::root_values(&[]);
+    let mut values = Vec::with_capacity(count);
+    for position in 0..count {
+        match value::memoryview_get(view, position) {
+            Ok(item) => {
+                crate::heap::push_scoped_root(item);
+                values.push(item);
+            }
+            Err(message) => {
+                crate::heap::release_roots(roots);
+                crate::core::container::memoryview_error(message);
+                return false;
+            }
+        }
+    }
+    write_out_slots(out, &values);
+    crate::heap::release_roots(roots);
+    true
 }
 
 /// Steps a callable iterator: calls the zero-argument callable and compares
@@ -1891,7 +2461,7 @@ fn native_next(iter: i64, kind: usize, target: i64, exhausted: bool, out: *mut i
     };
     match step {
         Step::Item(item) => {
-            if let Some(state) = value::iter_state_mut(iter) {
+            if let Some(state) = native_iter_state_mut(iter) {
                 state.index += 1;
             }
             // SAFETY: every `iter_next` caller supplies a writable slot.
@@ -1899,7 +2469,7 @@ fn native_next(iter: i64, kind: usize, target: i64, exhausted: bool, out: *mut i
             1
         }
         Step::Exhausted => {
-            if let Some(state) = value::iter_state_mut(iter) {
+            if let Some(state) = native_iter_state_mut(iter) {
                 state.exhausted = true;
             }
             0
@@ -2173,30 +2743,42 @@ fn map_strict_length_error(order: &str, index: usize) {
 }
 
 fn zip_step(state: i64) -> Step {
-    let iterators = state_slot(state, 0);
-    let strict = state_slot(state, 1) == value::TRUE;
-    let sources = state_items(iterators);
+    let slots = list_slice(state);
+    let iterators = slots
+        .and_then(|slots| slots.first())
+        .copied()
+        .unwrap_or(value::NONE);
+    let strict = slots.is_some_and(|slots| slots.get(1).copied() == Some(value::TRUE));
+    // The source list is private and immutable after `zip()` creation and is
+    // rooted through the iterator state, so read its slice in place instead of
+    // cloning it into a `Vec` on every row.
+    let sources = list_slice(iterators).unwrap_or(&[]);
     // `zip()` with no iterables yields no rows; without this check the empty
     // loop below would produce `()` forever.
     if sources.is_empty() {
         return Step::Exhausted;
     }
-    let row = value::list_new(Vec::new());
-    let roots = crate::heap::root_values(&[row, iterators]);
-    for (position, iterator) in sources.iter().enumerate() {
+    // Collect the row in a Rust vector instead of an intermediate list. Root
+    // each produced item while the remaining sources step (they may allocate
+    // or collect), and root the source list itself through the state slots.
+    let roots = crate::heap::root_values(std::slice::from_ref(&iterators));
+    let mut values = Vec::with_capacity(sources.len());
+    for (position, &iterator) in sources.iter().enumerate() {
         let mut item = value::NONE;
-        if iter_next(*iterator, &mut item) == 0 {
+        if iter_next(iterator, &mut item) == 0 {
             let failed = exc::pending();
             if failed {
                 crate::heap::release_roots(roots);
                 return Step::Failed;
             }
             if strict {
-                crate::heap::release_roots(roots);
-                zip_strict_ended(&sources, position);
+                zip_strict_ended(sources, position);
                 // The probe either raised (a length mismatch) or confirmed
-                // that every remaining source is exhausted too.
-                return if exc::pending() {
+                // that every remaining source is exhausted too. Keep the
+                // collected items rooted while those probes may run user code.
+                let failed = exc::pending();
+                crate::heap::release_roots(roots);
+                return if failed {
                     Step::Failed
                 } else {
                     Step::Exhausted
@@ -2205,9 +2787,9 @@ fn zip_step(state: i64) -> Step {
             crate::heap::release_roots(roots);
             return Step::Exhausted;
         }
-        push_state_item(row, item);
+        crate::heap::push_scoped_root(item);
+        values.push(item);
     }
-    let values = state_items(row);
     let tuple = value::tuple_new(values);
     crate::heap::release_roots(roots);
     Step::Item(tuple)

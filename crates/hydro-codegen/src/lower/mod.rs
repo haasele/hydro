@@ -318,6 +318,10 @@ struct Runtime {
     str_builder_new: FuncId,
     str_builder_append: FuncId,
     str_builder_finish: FuncId,
+    /// Capacity-initialised string builder for fused f-string chains
+    /// (`hydro_str_builder_new_capacity`/`hydro_str_builder_append_text`).
+    str_builder_new_capacity: FuncId,
+    str_builder_append_text: FuncId,
     bigint_from_str: FuncId,
     bytes_build: FuncId,
     float_new: FuncId,
@@ -342,6 +346,9 @@ struct Runtime {
     to_repr: FuncId,
     hash: FuncId,
     format: FuncId,
+    /// Appends one f-string field into a native string builder with a static
+    /// spec (`hydro_format_append`).
+    format_append: FuncId,
     /// PEP 750 template construction: `Template` from ordered strings and
     /// interpolation objects.
     template_new: FuncId,
@@ -418,6 +425,11 @@ struct Runtime {
     list_get: FuncId,
     list_set: FuncId,
     str_index: FuncId,
+    /// Typed slice/index paths for statically known list/tuple receivers; each
+    /// falls back to the generic runtime path for other dynamic receivers.
+    list_slice: FuncId,
+    tuple_slice: FuncId,
+    tuple_get: FuncId,
     delete_subscript: FuncId,
     slice: FuncId,
     slice_set: FuncId,
@@ -461,6 +473,8 @@ struct Runtime {
     iter_new: FuncId,
     iter_next: FuncId,
     iter_of: FuncId,
+    /// Phase-2 iteration unpacking helper (`hydro_iter_next_unpack`).
+    iter_next_unpack: FuncId,
     next_value: FuncId,
     set_file: FuncId,
     set_line: FuncId,
@@ -551,6 +565,20 @@ impl Runtime {
                 &[i64t],
                 Some(i64t),
             )?,
+            // Capacity is an `i64` in the ABI; the append text pointer/length
+            // pair has a `size_t` length (pointer-width).
+            str_builder_new_capacity: declare_runtime(
+                module,
+                "hydro_str_builder_new_capacity",
+                &[i64t],
+                Some(i64t),
+            )?,
+            str_builder_append_text: declare_runtime(
+                module,
+                "hydro_str_builder_append_text",
+                &[i64t, ptr, ptr],
+                Some(i64t),
+            )?,
             // Decimal literal bytes (the ABI parses an optional leading `-`);
             // the result is a tagged `int` or a heap `BigInt` value.
             bigint_from_str: declare_runtime(
@@ -593,6 +621,15 @@ impl Runtime {
                 module,
                 "hydro_format_value",
                 &[i64t, ptr, ptr, i32t],
+                Some(i64t),
+            )?,
+            // Fused f-string field append: builder, value, static spec bytes
+            // (ptr+len, `size_t`) and a `uint8_t` conversion in a 32-bit
+            // register.
+            format_append: declare_runtime(
+                module,
+                "hydro_format_append",
+                &[i64t, i64t, ptr, ptr, i32t],
                 Some(i64t),
             )?,
             // `strings_len`/`interpolations_len` are `size_t` in the ABI
@@ -790,6 +827,21 @@ impl Runtime {
             list_get: declare_runtime(module, "hydro_list_get", &[i64t, i64t], Some(i64t))?,
             list_set: declare_runtime(module, "hydro_list_set", &[i64t, i64t, i64t], Some(i64t))?,
             str_index: declare_runtime(module, "hydro_str_index", &[i64t, i64t], Some(i64t))?,
+            // Typed slice/index fast paths; each falls back to the generic
+            // runtime entry point for any other dynamic receiver.
+            list_slice: declare_runtime(
+                module,
+                "hydro_list_slice",
+                &[i64t, i64t, i64t, i64t],
+                Some(i64t),
+            )?,
+            tuple_slice: declare_runtime(
+                module,
+                "hydro_tuple_slice",
+                &[i64t, i64t, i64t, i64t],
+                Some(i64t),
+            )?,
+            tuple_get: declare_runtime(module, "hydro_tuple_get", &[i64t, i64t], Some(i64t))?,
             // `del object[index]`: removes a list element or a dict entry.
             // Returns the runtime `None`; errors are reported through the
             // pending exception.
@@ -1002,6 +1054,14 @@ impl Runtime {
             iter_new: declare_runtime(module, "hydro_iter_new", &[i64t], Some(i64t))?,
             iter_next: declare_runtime(module, "hydro_iter_next", &[i64t, ptr], Some(i64t))?,
             iter_of: declare_runtime(module, "hydro_iter", &[i64t], Some(i64t))?,
+            // `out` points to `count` tagged output slots; `count` is
+            // `size_t` (pointer-width).
+            iter_next_unpack: declare_runtime(
+                module,
+                "hydro_iter_next_unpack",
+                &[i64t, ptr, ptr],
+                Some(i64t),
+            )?,
             // `has_default` is a plain `i64` flag (1/0).
             next_value: declare_runtime(module, "hydro_next", &[i64t, i64t, i64t], Some(i64t))?,
             set_file: declare_runtime(module, "hydro_set_file", &[ptr, ptr], None)?,
@@ -3470,6 +3530,123 @@ enum FusedCombineMode {
     Inplace,
 }
 
+/// One operand of a flattened unboxed float expression.
+enum FlatFloatLeaf {
+    /// A dynamically typed local guarded as a plain heap `float`.
+    Local(LocalId),
+    /// A numeric constant converted once at compile time.
+    Value(f64),
+}
+
+/// A pure nested arithmetic tree lowered to unboxed `f64` values.
+enum FlatFloatNode {
+    Leaf(usize),
+    Bin {
+        op: BinOp,
+        lhs: Box<FlatFloatNode>,
+        rhs: Box<FlatFloatNode>,
+    },
+}
+
+/// Collects a pure nested `+`/`-`/`*`/`/` tree over float-capable locals and
+/// numeric constants. Returns the node and whether the node's fast result is
+/// a float (the fused fast condition requires at least one float operand at
+/// every operator, matching the guarded per-operator fast path).
+fn flat_float_node(expr: &Expr, leaves: &mut Vec<FlatFloatLeaf>) -> Option<(FlatFloatNode, bool)> {
+    match &expr.kind {
+        ExprKind::Local(id) => {
+            // Statically int/bigint/bool locals always take the tagged-int or
+            // generic path; only `Any` or proven float locals can be plain
+            // heap floats at runtime.
+            if !matches!(expr.ty, Type::Any | Type::Float) {
+                return None;
+            }
+            let index = leaves.len();
+            leaves.push(FlatFloatLeaf::Local(*id));
+            Some((FlatFloatNode::Leaf(index), true))
+        }
+        ExprKind::Const(Const::Float(value)) => {
+            let index = leaves.len();
+            leaves.push(FlatFloatLeaf::Value(*value));
+            Some((FlatFloatNode::Leaf(index), true))
+        }
+        ExprKind::Const(Const::Int(value)) if (TAGGED_INT_MIN..=TAGGED_INT_MAX).contains(value) => {
+            let index = leaves.len();
+            // Tagged ints fit in 60 bits; converting to `f64` is the same
+            // correctly-rounded conversion CPython and the guarded int fast
+            // path perform for mixed int/float arithmetic.
+            leaves.push(FlatFloatLeaf::Value(*value as f64));
+            Some((FlatFloatNode::Leaf(index), false))
+        }
+        ExprKind::Bin { op, lhs, rhs }
+            if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) =>
+        {
+            let (left, left_float) = flat_float_node(lhs, leaves)?;
+            let (right, right_float) = flat_float_node(rhs, leaves)?;
+            if !(left_float || right_float) {
+                return None;
+            }
+            Some((
+                FlatFloatNode::Bin {
+                    op: *op,
+                    lhs: Box::new(left),
+                    rhs: Box::new(right),
+                },
+                true,
+            ))
+        }
+        // Every other expression can have side effects, raise, or produce a
+        // non-numeric value; keep the existing guarded lowering instead.
+        _ => None,
+    }
+}
+
+/// Builds a flattened plan for a top-level arithmetic operation. Only pure
+/// arithmetic trees containing at least one dynamically typed local operand
+/// are eligible; everything else keeps the generic guarded lowering.
+fn flat_float_plan(
+    op: BinOp,
+    lhs_expr: &Expr,
+    rhs_expr: &Expr,
+) -> Option<(Vec<FlatFloatLeaf>, FlatFloatNode)> {
+    if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+        return None;
+    }
+    let mut leaves = Vec::new();
+    let (left, left_float) = flat_float_node(lhs_expr, &mut leaves)?;
+    let (right, right_float) = flat_float_node(rhs_expr, &mut leaves)?;
+    if (!left_float && !right_float)
+        || !leaves
+            .iter()
+            .any(|leaf| matches!(leaf, FlatFloatLeaf::Local(_)))
+    {
+        return None;
+    }
+    let tree = FlatFloatNode::Bin {
+        op,
+        lhs: Box::new(left),
+        rhs: Box::new(right),
+    };
+    Some((leaves, tree))
+}
+
+/// Whether `expr` is a pure arithmetic read tree that cannot rebind a local
+/// variable. Used to skip scratch-root bookkeeping when an already-rooted
+/// local operand is only evaluated alongside such a tree.
+fn expr_is_pure_arith_reads(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Local(_) | ExprKind::Const(Const::Float(_)) | ExprKind::Const(Const::Int(_)) => {
+            true
+        }
+        ExprKind::Bin {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div,
+            lhs,
+            rhs,
+        } => expr_is_pure_arith_reads(lhs) && expr_is_pure_arith_reads(rhs),
+        _ => false,
+    }
+}
+
 /// The fused `**` fast paths, recognised only for these literal exponents.
 fn fused_pow_exponent(rhs: &Expr) -> Option<FusedPowExp> {
     match &rhs.kind {
@@ -3581,6 +3758,10 @@ struct Lower<'a, 'b, M: Module> {
     needs_handler_unwind: bool,
     /// Explicit, 8-byte-aligned stack slot backing the precise shadow frame.
     root_slot: StackSlot,
+    /// Root slot base address computed once in the entry block so every root
+    /// write addresses it with a small offset instead of materialising and
+    /// spilling a separate stack address per slot.
+    root_base: Option<Value>,
     /// Token returned by `hydro_frame_enter_full`; valid until the epilogue.
     root_token: Variable,
     /// Last line number reported to the runtime. Loops execute the same
@@ -3736,6 +3917,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             handler_base,
             needs_handler_unwind: body_has_handler(&function.body),
             root_slot,
+            root_base: None,
             root_token,
             line_cache,
             trace_line_cache,
@@ -3787,6 +3969,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.builder
                 .declare_var(Variable::from_u32(index as u32), types::I64);
         }
+        let root_base = self
+            .builder
+            .ins()
+            .stack_addr(self.ptr_ty, self.root_slot, 0);
+        self.root_base = Some(root_base);
         // Initialise every shadow-frame slot to tagged `None` before
         // publishing parameters: the fused entry helper registers this
         // already-initialised array without zero-filling it.
@@ -3850,9 +4037,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .ins()
             .iconst(self.ptr_ty, self.root_capacity as i64);
         let base = self
-            .builder
-            .ins()
-            .stack_addr(self.ptr_ty, self.root_slot, 0);
+            .root_base
+            .ok_or_else(|| CodegenError::new("internal error: root slot base not initialised"))?;
         let (sp, stack_high) = self.native_frame_extent();
         let meta = self.data_addr(self.frame_meta);
         let token = self.call_rt_nosync(
@@ -4168,9 +4354,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 self.name
             ))
         })?;
+        let base = self
+            .root_base
+            .ok_or_else(|| CodegenError::new("internal error: root slot base not initialised"))?;
         self.builder
             .ins()
-            .stack_store(value, self.root_slot, offset);
+            .store(MemFlags::new(), value, base, offset);
         Ok(())
     }
 
@@ -4516,14 +4705,13 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.builder.ins().uextend(types::I64, byte)
     }
 
-    /// Branches to `slow` unless the decoded tagged-int index is in `0..len`.
+    /// Branches to `slow` unless the decoded tagged-int index is in bounds,
+    /// normalising negative immediate indices like Python (`index + len`).
     ///
-    /// Negative indices are huge unsigned values and route to the existing
-    /// slow runtime paths, which normalize them exactly (same results/errors);
-    /// this removes three instructions per hot list/str view access.
-    ///
-    /// Returns the decoded raw index, which dominates `valid` because it is
-    /// computed in the caller's block before the branch.
+    /// The non-negative path keeps the same three-instruction guard as before;
+    /// only a negative or out-of-range index enters the extra block. `valid`
+    /// receives the normalised position as a block parameter, so callers use
+    /// the returned value inside `valid` exactly as before.
     fn guard_index_bounds(
         &mut self,
         index: Value,
@@ -4532,9 +4720,35 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         valid: Block,
     ) -> Result<Value, CodegenError> {
         let raw = self.builder.ins().sshr_imm(index, INT_TAG_SHIFT);
+        let position = self.builder.append_block_param(valid, types::I64);
         let in_bounds = self.builder.ins().icmp(IntCC::UnsignedLessThan, raw, len);
-        self.builder.ins().brif(in_bounds, valid, &[], slow, &[]);
-        Ok(raw)
+        let negative_block = self.builder.create_block();
+        self.builder.ins().brif(
+            in_bounds,
+            valid,
+            &[ir::BlockArg::from(raw)],
+            negative_block,
+            &[],
+        );
+
+        self.switch_to(negative_block);
+        // Normalise a negative immediate index the way Python list/str
+        // indexing does (`index + len`); a still-negative result is a huge
+        // unsigned value and fails the bounds check into the slow path. A
+        // non-negative out-of-range raw index also lands here and is rejected
+        // by the sign guard. Negative immediate payloads are at least -2^60
+        // and lengths are non-negative, so the adjustment cannot overflow.
+        let negative = self.builder.ins().icmp_imm(IntCC::SignedLessThan, raw, 0);
+        let adjusted = self.builder.ins().iadd(raw, len);
+        let negative_in_bounds = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, adjusted, len);
+        let ok = self.builder.ins().band(negative, negative_in_bounds);
+        self.builder
+            .ins()
+            .brif(ok, valid, &[ir::BlockArg::from(adjusted)], slow, &[]);
+        Ok(position)
     }
 
     fn fast_view_for(&self, id: LocalId) -> Option<FastView> {
@@ -4720,11 +4934,17 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         object_ty: Type,
         view: Option<FastView>,
     ) -> Result<Value, CodegenError> {
+        if matches!(object_ty, Type::Tuple) {
+            let result = self.call_rt(self.runtime.tuple_get, &[object, index])?;
+            self.emit_exc_check()?;
+            return Ok(result);
+        }
         if let Some(view) = view {
             return self.lower_subscript_view(view, object, index, object_ty);
         }
         let try_list = matches!(object_ty, Type::List | Type::Any);
         let try_str = matches!(object_ty, Type::Str | Type::Any);
+        let try_tuple = matches!(object_ty, Type::Any);
         let slow_id = match object_ty {
             Type::List | Type::Any => self.runtime.list_get,
             Type::Str => self.runtime.str_index,
@@ -4766,21 +4986,52 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         } else {
             None
         };
+        let tuple_check = if try_tuple {
+            Some(self.builder.create_block())
+        } else {
+            None
+        };
+        let tuple_fast = if try_tuple {
+            Some(self.builder.create_block())
+        } else {
+            None
+        };
 
         self.switch_to(dispatch);
         let object_ptr = self.builder.ins().band_imm(object, !TAG_MASK);
         let kind = self.load_kind(object_ptr, OBJ_KIND_OFFSET);
+        let after_list = if let Some(tuple_check) = tuple_check {
+            tuple_check
+        } else if let Some(str_check) = str_check {
+            str_check
+        } else {
+            slow
+        };
         if let Some(list_fast) = list_fast {
             let is_list = self
                 .builder
                 .ins()
                 .icmp_imm(IntCC::Equal, kind, i64::from(KIND_LIST));
-            let next = if try_str { str_check.unwrap() } else { slow };
-            self.builder.ins().brif(is_list, list_fast, &[], next, &[]);
-        } else if let Some(str_check) = str_check {
-            self.jump(str_check);
+            self.builder
+                .ins()
+                .brif(is_list, list_fast, &[], after_list, &[]);
         } else {
-            self.jump(slow);
+            self.jump(after_list);
+        }
+        if let Some(tuple_check) = tuple_check {
+            self.switch_to(tuple_check);
+            let is_tuple = self
+                .builder
+                .ins()
+                .icmp_imm(IntCC::Equal, kind, i64::from(KIND_TUPLE));
+            let next = if let Some(str_check) = str_check {
+                str_check
+            } else {
+                slow
+            };
+            self.builder
+                .ins()
+                .brif(is_tuple, tuple_fast.unwrap(), &[], next, &[]);
         }
 
         if let Some(list_fast) = list_fast {
@@ -4832,6 +5083,16 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.switch_to(char_cached);
             self.builder.ins().jump(join, &[ir::BlockArg::from(cached)]);
             self.terminated = true;
+        }
+
+        if let Some(tuple_fast) = tuple_fast {
+            self.switch_to(tuple_fast);
+            let result = self.call_rt(self.runtime.tuple_get, &[object, index])?;
+            self.emit_exc_check()?;
+            if !self.terminated {
+                self.builder.ins().jump(join, &[ir::BlockArg::from(result)]);
+                self.terminated = true;
+            }
         }
 
         // Slow path: exact runtime semantics, including exception checks.
@@ -5639,10 +5900,19 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     }
 
     fn lower_stmts(&mut self, body: &'a [Stmt]) -> Result<(), CodegenError> {
+        self.lower_stmts_with_trace(body, None)
+    }
+
+    /// Lower `body` statements, suppressing the leading trace-line check when
+    /// the previous statement already reported the same physical line.
+    fn lower_stmts_with_trace(
+        &mut self,
+        body: &'a [Stmt],
+        mut last_trace_line: Option<u32>,
+    ) -> Result<(), CodegenError> {
         // Statements sharing a physical line (for example the frontend's
         // synthetic read/augmented-assign/subscript-store sequence) produce a
         // single line event: only the first needs the inline trace-flag check.
-        let mut last_trace_line: Option<u32> = None;
         for stmt in body {
             let previous = self.suppress_trace_line;
             self.suppress_trace_line = last_trace_line == Some(stmt.line);
@@ -5757,7 +6027,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 // CPython's `__iadd__`/`__add__` protocol for exact ints.
                 // Statically float (or otherwise typed) targets take the fused
                 // unboxed float path below.
-                let result = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+                let result = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod)
                     && matches!(target_ty, Some(Type::Int) | Some(Type::Any) | None)
                     && matches!(value_ty, Type::Int | Type::Any)
                 {
@@ -7950,6 +8220,26 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     ) -> Result<(), CodegenError> {
         let local = self.local_var(var)?;
 
+        // The frontend lowers `for x, y in iterable:` into a loop over a
+        // hidden local whose first body statement unpacks that local into the
+        // user's targets. When the unpack is flat (names/cells only), step
+        // the iterator straight into the target slots and skip the
+        // intermediate row tuple allocation.
+        let fused_unpack = match body.first() {
+            Some(first) => match &first.kind {
+                StmtKind::Unpack { targets, value }
+                    if matches!(&value.kind, ExprKind::Local(id) if *id == var)
+                        && targets.iter().all(|target| {
+                            matches!(target, UnpackTarget::Name(_) | UnpackTarget::Cell(_))
+                        }) =>
+                {
+                    Some((targets.as_slice(), first.line))
+                }
+                _ => None,
+            },
+            None => None,
+        };
+
         let mark = self.scratch_mark();
         let iterable = self.lower_expr(iterable)?;
         self.scratch_push(iterable)?;
@@ -7959,13 +8249,28 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.scratch_release(mark)?;
         self.emit_exc_check()?;
 
-        // Slot for the yielded value, created once before the loop starts.
-        let out_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            8,
-            3,
-        ));
-        let out_addr = self.builder.ins().stack_addr(self.ptr_ty, out_slot, 0);
+        // The yielded value or unpacked element slots live in a stack array
+        // created once before the loop starts and cleared after it ends. The
+        // unpack slots are pre-filled with tagged `None` so a GC scan before
+        // the first iteration never sees uninitialised words.
+        let (out_addr, unpack_addr, slot_to_clear) = match fused_unpack {
+            Some((targets, _)) => {
+                let slot = self.stack_array_slot(targets.len(), "for-each unpack")?;
+                let count = targets.len().max(1);
+                self.clear_stack_array(slot, count)?;
+                let addr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                (None, Some(addr), Some((slot, count)))
+            }
+            None => {
+                let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let addr = self.builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                (Some(addr), None, Some((slot, 1)))
+            }
+        };
 
         let next_block = self.builder.create_block();
         let body_block = self.builder.create_block();
@@ -7985,14 +8290,45 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // Loop head / backedge (also the `continue` target).
         self.emit_loop_safepoint();
         let iterator = self.builder.use_var(iter_var);
-        let id = self.runtime.iter_next;
-        let produced = self.call_rt(id, &[iterator, out_addr])?;
-        self.emit_exc_check()?;
-        // `0` means the iterator is exhausted.
+        let produced = match fused_unpack {
+            Some((targets, _)) => {
+                let addr = unpack_addr.ok_or_else(|| {
+                    CodegenError::new("internal error: missing for-each unpack slots")
+                })?;
+                let count = self.builder.ins().iconst(self.ptr_ty, targets.len() as i64);
+                let id = self.runtime.iter_next_unpack;
+                self.call_rt(id, &[iterator, addr, count])?
+            }
+            None => {
+                let addr = out_addr.ok_or_else(|| {
+                    CodegenError::new("internal error: missing for-each output slot")
+                })?;
+                let id = self.runtime.iter_next;
+                self.call_rt(id, &[iterator, addr])?
+            }
+        };
+        // `0` means the iterator is exhausted or failed. The unpack ABI
+        // returns `1` only on a successful row with no pending exception, so
+        // the exception query only runs on the exhausted/cold edge rather
+        // than on every hot iteration.
         let exhausted = self.builder.ins().icmp_imm(IntCC::Equal, produced, 0);
-        self.builder
-            .ins()
-            .brif(exhausted, else_block, &[], body_block, &[]);
+        if fused_unpack.is_some() {
+            let check_error = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(exhausted, check_error, &[], body_block, &[]);
+            self.switch_to(check_error);
+            self.emit_exc_check()?;
+            if !self.terminated {
+                self.builder.ins().jump(else_block, &[]);
+                self.terminated = true;
+            }
+        } else {
+            self.emit_exc_check()?;
+            self.builder
+                .ins()
+                .brif(exhausted, else_block, &[], body_block, &[]);
+        }
 
         self.loops.push(LoopTargets {
             break_block: after,
@@ -8000,12 +8336,55 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             handler_depth,
         });
         self.switch_to(body_block);
-        let value = self
-            .builder
-            .ins()
-            .load(types::I64, MemFlags::new(), out_addr, 0);
-        self.define_var(local, value)?;
-        self.lower_stmts(body)?;
+        match fused_unpack {
+            Some((targets, first_line)) => {
+                let addr = unpack_addr.ok_or_else(|| {
+                    CodegenError::new("internal error: missing for-each unpack slots")
+                })?;
+                let previous_line = self.current_line;
+                self.current_line = first_line;
+                self.emit_trace_line(first_line)?;
+                for (index, target) in targets.iter().enumerate() {
+                    let offset = i32::try_from(index * 8).map_err(|_| {
+                        CodegenError::new("internal error: unpack element offset out of range")
+                    })?;
+                    let value = self
+                        .builder
+                        .ins()
+                        .load(types::I64, MemFlags::new(), addr, offset);
+                    match target {
+                        UnpackTarget::Name(id) => {
+                            let var = self.local_var(*id)?;
+                            self.define_var(var, value)?;
+                        }
+                        UnpackTarget::Cell(id) => {
+                            let var = self.local_var(*id)?;
+                            let cell = self.builder.use_var(var);
+                            let set_cell = self.runtime.cell_set;
+                            self.call_void(set_cell, &[cell, value]);
+                        }
+                        _ => {
+                            return Err(CodegenError::new(
+                                "internal error: filtered unpack target",
+                            ));
+                        }
+                    }
+                }
+                self.current_line = previous_line;
+                self.lower_stmts_with_trace(&body[1..], Some(first_line))?;
+            }
+            None => {
+                let addr = out_addr.ok_or_else(|| {
+                    CodegenError::new("internal error: missing for-each output slot")
+                })?;
+                let value = self
+                    .builder
+                    .ins()
+                    .load(types::I64, MemFlags::new(), addr, 0);
+                self.define_var(local, value)?;
+                self.lower_stmts(body)?;
+            }
+        }
         if !self.terminated {
             self.jump(next_block);
         }
@@ -8021,9 +8400,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             }
         }
         self.switch_to(after);
-        // The last yielded value only lived in the loop's output slot; drop
-        // the dead copy so the conservative stack scan cannot retain it.
-        self.clear_stack_array(out_slot, 1)?;
+        // The last yielded value(s) only lived in the loop's output array;
+        // drop the dead copies so the conservative stack scan cannot retain
+        // them.
+        if let Some((slot, count)) = slot_to_clear {
+            self.clear_stack_array(slot, count)?;
+        }
         Ok(())
     }
 
@@ -9291,6 +9673,15 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 Ok(result)
             }
             ExprKind::Bin { op, lhs, rhs } => {
+                // Fuse an f-string `... + ...` chain into one native string
+                // builder only when it carries at least one static format
+                // field; ordinary string addition and every unsupported shape
+                // keep the exact existing lowering.
+                if matches!(op, BinOp::Add) && expr.ty == Type::Str {
+                    if let Some(result) = self.lower_fstring_chain(lhs, rhs)? {
+                        return Ok(result);
+                    }
+                }
                 // Both operands are evaluated left to right before the
                 // operation itself, as in Python. The left operand is a root
                 // while the right one runs, and both stay in the frame while
@@ -9301,8 +9692,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 if !both_static_int {
                     match op {
                         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
-                            let fused = self.lower_fused_op(*op, lhs, rhs)?;
-                            return self.finish_fused(fused);
+                            return self.lower_fused_top_op(*op, lhs, rhs);
                         }
                         BinOp::Pow => {
                             if let Some(exponent) = fused_pow_exponent(rhs) {
@@ -9332,6 +9722,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         BinOp::Add | BinOp::Sub | BinOp::Mul if expr.ty == Type::Int => {
                             self.lower_int_arith(*op, lhs, rhs)
                         }
+                        // `int % int` always yields an `int`, so the guarded
+                        // fast path is exact regardless of the static result
+                        // annotation.
+                        BinOp::Mod => self.lower_int_arith(*op, lhs, rhs),
                         BinOp::Eq | BinOp::Ne => self.lower_equality(*op, lhs, rhs),
                         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                             self.lower_int_comparison(*op, lhs, rhs)
@@ -9340,7 +9734,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     }
                 } else {
                     match op {
-                        BinOp::Add | BinOp::Sub | BinOp::Mul => self.lower_int_arith(*op, lhs, rhs),
+                        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod => {
+                            self.lower_int_arith(*op, lhs, rhs)
+                        }
                         BinOp::Eq | BinOp::Ne => self.lower_equality(*op, lhs, rhs),
                         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                             self.lower_int_comparison(*op, lhs, rhs)
@@ -9557,6 +9953,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 // Python evaluates the sliced object before the bounds, then
                 // the bounds in source order (start, stop, step). Every
                 // evaluated operand stays rooted until the call returns.
+                let object_ty = object.ty;
                 let mark = self.scratch_mark();
                 let object = self.lower_expr(object)?;
                 self.scratch_push(object)?;
@@ -9584,7 +9981,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     }
                     None => self.none(),
                 };
-                let id = self.runtime.slice;
+                let id = match object_ty {
+                    Type::List => self.runtime.list_slice,
+                    Type::Tuple => self.runtime.tuple_slice,
+                    _ => self.runtime.slice,
+                };
                 let result = self.call_rt(id, &[object, start, stop, step])?;
                 self.scratch_release(mark)?;
                 self.emit_exc_check()?;
@@ -9932,6 +10333,143 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.lower_fused_leaf(expr)
     }
 
+    /// Top-level guarded arithmetic: when the whole tree is pure local/
+    /// constant `+`/`-`/`*`/`/` arithmetic with a float-capable operand at
+    /// every operator, lower all leaves once, check they are plain heap
+    /// floats in one straight-line guard chain, and compute the entire tree
+    /// in unboxed `f64` registers before boxing the single final result.
+    /// Any failed guard (int, bool, subclass, instance, mixed value) or a
+    /// zero divisor falls into the existing guarded/generic lowering, which
+    /// preserves exact int fast paths, reflected methods, errors and NaN or
+    /// signed-zero IEEE behavior. Non-pure trees keep the existing lowering.
+    fn lower_fused_top_op(
+        &mut self,
+        op: BinOp,
+        lhs_expr: &'a Expr,
+        rhs_expr: &'a Expr,
+    ) -> Result<Value, CodegenError> {
+        if let Some((leaves, tree)) = flat_float_plan(op, lhs_expr, rhs_expr) {
+            return self.lower_flat_float_tree(op, lhs_expr, rhs_expr, &leaves, &tree);
+        }
+        let fused = self.lower_fused_op(op, lhs_expr, rhs_expr)?;
+        self.finish_fused(fused)
+    }
+
+    /// Emits the straight-line all-float fast path for a pure arithmetic
+    /// tree and an exact generic fallback block. Leaf local reads return the
+    /// same values in both paths (no leaf can call or rebind anything), so
+    /// the fallback can re-lower the original expressions directly.
+    fn lower_flat_float_tree(
+        &mut self,
+        op: BinOp,
+        lhs_expr: &'a Expr,
+        rhs_expr: &'a Expr,
+        leaves: &[FlatFloatLeaf],
+        tree: &FlatFloatNode,
+    ) -> Result<Value, CodegenError> {
+        let fallback = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+
+        let mut values = Vec::with_capacity(leaves.len());
+        for leaf in leaves {
+            match leaf {
+                FlatFloatLeaf::Local(id) => {
+                    let var = self.local_var(*id)?;
+                    let value = self.builder.use_var(var);
+                    let tag = self.builder.ins().band_imm(value, TAG_MASK);
+                    let is_heap = self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_HEAP);
+                    let heap_block = self.builder.create_block();
+                    self.builder
+                        .ins()
+                        .brif(is_heap, heap_block, &[], fallback, &[]);
+                    self.switch_to(heap_block);
+                    let ptr = self.builder.ins().band_imm(value, !TAG_MASK);
+                    let kind = self.load_kind(ptr, OBJ_KIND_OFFSET);
+                    let is_float =
+                        self.builder
+                            .ins()
+                            .icmp_imm(IntCC::Equal, kind, i64::from(KIND_FLOAT));
+                    let float_block = self.builder.create_block();
+                    self.builder
+                        .ins()
+                        .brif(is_float, float_block, &[], fallback, &[]);
+                    self.switch_to(float_block);
+                    // Every heap payload block is at least 8 bytes and
+                    // 8-byte aligned; the kind check above rejects every
+                    // non-float before the payload is read.
+                    let data = self.load_word(ptr, OBJ_DATA_OFFSET);
+                    let float_val = self
+                        .builder
+                        .ins()
+                        .load(types::F64, MemFlags::new(), data, 0);
+                    values.push(float_val);
+                }
+                FlatFloatLeaf::Value(value) => {
+                    values.push(self.builder.ins().f64const(*value));
+                }
+            }
+        }
+
+        let result = self.emit_flat_float_node(tree, &values, fallback)?;
+        let id = self.runtime.float_new;
+        let boxed = self.call_rt(id, &[result])?;
+        self.builder.ins().jump(join, &[ir::BlockArg::from(boxed)]);
+        self.terminated = true;
+
+        self.switch_to(fallback);
+        let slow_mark = self.scratch_mark();
+        let fused = self.lower_fused_op(op, lhs_expr, rhs_expr)?;
+        let slow_value = self.finish_fused(fused)?;
+        self.scratch_release(slow_mark)?;
+        self.builder
+            .ins()
+            .jump(join, &[ir::BlockArg::from(slow_value)]);
+        self.terminated = true;
+
+        self.switch_to(join);
+        self.block_param(join)
+    }
+
+    /// Evaluates a flat arithmetic node in `f64`, branching to `fallback`
+    /// when a division divisor is zero (including `-0.0`) so the runtime
+    /// reports Python's exact ZeroDivisionError.
+    fn emit_flat_float_node(
+        &mut self,
+        node: &FlatFloatNode,
+        values: &[Value],
+        fallback: Block,
+    ) -> Result<Value, CodegenError> {
+        match node {
+            FlatFloatNode::Leaf(index) => values
+                .get(*index)
+                .copied()
+                .ok_or_else(|| CodegenError::new("internal error: missing flat float leaf")),
+            FlatFloatNode::Bin { op, lhs, rhs } => {
+                let left = self.emit_flat_float_node(lhs.as_ref(), values, fallback)?;
+                let right = self.emit_flat_float_node(rhs.as_ref(), values, fallback)?;
+                match op {
+                    BinOp::Add => Ok(self.builder.ins().fadd(left, right)),
+                    BinOp::Sub => Ok(self.builder.ins().fsub(left, right)),
+                    BinOp::Mul => Ok(self.builder.ins().fmul(left, right)),
+                    BinOp::Div => {
+                        let zero = self.builder.ins().f64const(0.0);
+                        let nonzero = self.builder.ins().fcmp(FloatCC::NotEqual, right, zero);
+                        let divide_block = self.builder.create_block();
+                        self.builder
+                            .ins()
+                            .brif(nonzero, divide_block, &[], fallback, &[]);
+                        self.switch_to(divide_block);
+                        Ok(self.builder.ins().fdiv(left, right))
+                    }
+                    _ => Err(CodegenError::new(
+                        "internal error: non-arithmetic flat float operator",
+                    )),
+                }
+            }
+        }
+    }
+
     fn lower_fused_op(
         &mut self,
         op: BinOp,
@@ -9940,13 +10478,14 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     ) -> Result<FusedResult, CodegenError> {
         let mark = self.scratch_mark();
         let lhs = self.lower_fused(lhs_expr)?;
-        if lhs.needs_root {
+        // A local read already lives in its shadow-frame slot, and nothing in
+        // a pure arithmetic RHS can rebind it, so no scratch push is needed.
+        let lhs_rooted =
+            matches!(&lhs_expr.kind, ExprKind::Local(_)) && expr_is_pure_arith_reads(rhs_expr);
+        if lhs.needs_root && !lhs_rooted {
             self.scratch_push(lhs.boxed)?;
         }
         let rhs = self.lower_fused(rhs_expr)?;
-        if rhs.needs_root {
-            self.scratch_push(rhs.boxed)?;
-        }
         let result = self.lower_fused_combine(op, lhs, rhs, FusedCombineMode::Binary)?;
         self.scratch_release(mark)?;
         Ok(result)
@@ -10052,6 +10591,17 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.terminated = true;
 
         self.switch_to(slow_block);
+        // Root the original boxed operands before materialising either one;
+        // materialisation of a computed fast operand allocates a float and
+        // can collect. The scratch slots are released inside this cold block
+        // so the hot fast/join path pays no clearing stores.
+        let slow_mark = self.scratch_mark();
+        if lhs.needs_root {
+            self.scratch_push(lhs.boxed)?;
+        }
+        if rhs.needs_root {
+            self.scratch_push(rhs.boxed)?;
+        }
         let lhs_box = self.materialize_fused(lhs)?;
         self.scratch_push(lhs_box)?;
         let rhs_box = self.materialize_fused(rhs)?;
@@ -10070,6 +10620,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             },
             FusedCombineMode::Inplace => self.lower_inplace_binop(op, lhs_box, rhs_box)?,
         };
+        self.scratch_release(slow_mark)?;
         let not_ok = self.builder.ins().iconst(types::I8, 0);
         let zero = self.builder.ins().f64const(0.0);
         let not_float = self.builder.ins().iconst(types::I8, 0);
@@ -10109,11 +10660,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         base_expr: &'a Expr,
         exponent: FusedPowExp,
     ) -> Result<FusedResult, CodegenError> {
-        let mark = self.scratch_mark();
         let base = self.lower_fused(base_expr)?;
-        if base.needs_root {
-            self.scratch_push(base.boxed)?;
-        }
 
         let join = self.builder.create_block();
         self.builder.append_block_param(join, types::I8);
@@ -10213,6 +10760,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.terminated = true;
 
         self.switch_to(slow_block);
+        let slow_mark = self.scratch_mark();
+        if base.needs_root {
+            self.scratch_push(base.boxed)?;
+        }
         let base_box = self.materialize_fused(base)?;
         self.scratch_push(base_box)?;
         let exp_box = match exponent {
@@ -10230,6 +10781,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         };
         self.scratch_push(exp_box)?;
         let slow_val = self.lower_binop(BinOp::Pow, base_box, exp_box)?;
+        self.scratch_release(slow_mark)?;
         let not_ok = self.builder.ins().iconst(types::I8, 0);
         let zero = self.builder.ins().f64const(0.0);
         let not_float = self.builder.ins().iconst(types::I8, 0);
@@ -10254,7 +10806,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             }
             (params[0], params[1], params[2], params[3])
         };
-        self.scratch_release(mark)?;
         Ok(FusedResult {
             fast_ok,
             fast_val,
@@ -10307,12 +10858,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     ) -> Result<Value, CodegenError> {
         let mark = self.scratch_mark();
         let rhs = self.lower_fused(value)?;
-        if rhs.needs_root {
-            self.scratch_push(rhs.boxed)?;
-        }
         let lhs_value = self.builder.use_var(var);
         let lhs = self.fused_guard_boxed(lhs_value, true)?;
-        self.scratch_push(lhs.boxed)?;
+        // Both operands are materialised and rooted inside the combine's slow
+        // block; the hot fast path needs no scratch roots and the combine
+        // releases its own before joining.
         let combined = self.lower_fused_combine(op, lhs, rhs, FusedCombineMode::Inplace)?;
         self.scratch_release(mark)?;
         self.finish_fused(combined)
@@ -10350,10 +10900,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_INT)
     }
 
-    /// `int op int` for `+`, `-` and `*` with statically `int` operands and
-    /// result. Untags, checks overflow and the tagged-immediate range, then
-    /// retags; a heap operand or out-of-range result branches to `hydro_binop`,
-    /// whose `value::int_result` promotes to a heap `BigInt`.
+    /// `int op int` for `+`, `-`, `*` and `%` with tagged-int operands.
+    /// Untags, checks overflow and the tagged-immediate range (and for `%`
+    /// guards a zero divisor and applies Python's floor-sign correction),
+    /// then retags; a heap operand, zero divisor, or out-of-range result
+    /// branches to `hydro_binop`, whose `value::int_result` promotes to a
+    /// heap `BigInt` or raises the exact runtime error.
     fn lower_int_arith(
         &mut self,
         op: BinOp,
@@ -10366,9 +10918,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
 
     /// Guarded tagged-int fast path for an in-place arithmetic operator on a
     /// statically-`int` target with an `Any` right side. Both tagged operands
-    /// use the same overflow-checked fast path as [`Self::lower_int_arith`];
-    /// heap/BigInt/other operands and out-of-range results fall back to
-    /// `hydro_inplace_binop` so CPython's in-place protocol is preserved.
+    /// use the same checked fast path as [`Self::lower_int_arith`];
+    /// heap/BigInt/other operands, a zero modulo divisor, and out-of-range
+    /// results fall back to `hydro_inplace_binop` so CPython's in-place
+    /// protocol is preserved.
     fn lower_inplace_int_arith(
         &mut self,
         op: BinOp,
@@ -10388,7 +10941,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         rhs: Value,
         slow_id: FuncId,
     ) -> Result<Value, CodegenError> {
-        if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+        if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod) {
             return Err(CodegenError::new(
                 "internal error: non-arithmetic operator on the int fast path",
             ));
@@ -10407,57 +10960,92 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.switch_to(fast_block);
         let a = self.untag_int(lhs);
         let b = self.untag_int(rhs);
-        // Both tagged payloads lie in `-2^60..=2^60-1`, so an add/sub cannot
-        // overflow i64; only the tagged-result range matters. The unsigned
-        // offset check tests both bounds in one compare. Multiplication can
-        // overflow i64 and keeps the checked multiply.
-        let (result, in_range) = match op {
-            BinOp::Add => {
-                let result = self.builder.ins().iadd(a, b);
-                let shifted = self.builder.ins().iadd_imm(result, TAGGED_INT_OFFSET);
-                let spans = TAGGED_INT_SPAN;
-                let ok =
+        let fast_arg = match op {
+            BinOp::Mod => {
+                // A zero divisor must raise through the runtime operator.
+                let nonzero_divisor = self.builder.ins().icmp_imm(IntCC::NotEqual, b, 0);
+                let remainder_block = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(nonzero_divisor, remainder_block, &[], slow_block, &[]);
+                self.switch_to(remainder_block);
+                // Cranelift `srem` is truncating like Rust `%`; Python's
+                // floor-modulo remainder takes the divisor's sign, so adjust
+                // when the truncating remainder is nonzero and the signs
+                // differ. |result| < |b| <= 2^60, so the result always fits
+                // the tagged-immediate range and never needs promotion.
+                let remainder = self.builder.ins().srem(a, b);
+                let nonzero = self.builder.ins().icmp_imm(IntCC::NotEqual, remainder, 0);
+                let different_signs = self.builder.ins().bxor(remainder, b);
+                let different_signs =
                     self.builder
                         .ins()
-                        .icmp_imm(IntCC::UnsignedLessThanOrEqual, shifted, spans);
-                (result, ok)
+                        .icmp_imm(IntCC::SignedLessThan, different_signs, 0);
+                let adjust = self.builder.ins().band(nonzero, different_signs);
+                let corrected = self.builder.ins().iadd(remainder, b);
+                let result = self.builder.ins().select(adjust, corrected, remainder);
+                let tagged = self.builder.ins().ishl_imm(result, INT_TAG_SHIFT);
+                [ir::BlockArg::from(tagged)]
             }
-            BinOp::Sub => {
-                let result = self.builder.ins().isub(a, b);
-                let shifted = self.builder.ins().iadd_imm(result, TAGGED_INT_OFFSET);
-                let spans = TAGGED_INT_SPAN;
-                let ok =
-                    self.builder
-                        .ins()
-                        .icmp_imm(IntCC::UnsignedLessThanOrEqual, shifted, spans);
-                (result, ok)
+            _ => {
+                // Both tagged payloads lie in `-2^60..=2^60-1`, so an add/sub
+                // cannot overflow i64; only the tagged-result range matters.
+                // The unsigned offset check tests both bounds in one compare.
+                // Multiplication can overflow i64 and keeps the checked
+                // multiply.
+                let (result, in_range) = match op {
+                    BinOp::Add => {
+                        let result = self.builder.ins().iadd(a, b);
+                        let shifted = self.builder.ins().iadd_imm(result, TAGGED_INT_OFFSET);
+                        let spans = TAGGED_INT_SPAN;
+                        let ok = self.builder.ins().icmp_imm(
+                            IntCC::UnsignedLessThanOrEqual,
+                            shifted,
+                            spans,
+                        );
+                        (result, ok)
+                    }
+                    BinOp::Sub => {
+                        let result = self.builder.ins().isub(a, b);
+                        let shifted = self.builder.ins().iadd_imm(result, TAGGED_INT_OFFSET);
+                        let spans = TAGGED_INT_SPAN;
+                        let ok = self.builder.ins().icmp_imm(
+                            IntCC::UnsignedLessThanOrEqual,
+                            shifted,
+                            spans,
+                        );
+                        (result, ok)
+                    }
+                    BinOp::Mul => {
+                        let (result, overflowed) = self.builder.ins().smul_overflow(a, b);
+                        let no_i64_overflow =
+                            self.builder.ins().icmp_imm(IntCC::Equal, overflowed, 0);
+                        let shifted = self.builder.ins().iadd_imm(result, TAGGED_INT_OFFSET);
+                        let spans = TAGGED_INT_SPAN;
+                        let tagged_range = self.builder.ins().icmp_imm(
+                            IntCC::UnsignedLessThanOrEqual,
+                            shifted,
+                            spans,
+                        );
+                        let ok = self.builder.ins().band(no_i64_overflow, tagged_range);
+                        (result, ok)
+                    }
+                    _ => unreachable!("operator was checked above"),
+                };
+
+                let retag_block = self.builder.create_block();
+                // Out-of-range results join the heap-guard slow path, so the
+                // runtime promotion (`value::int_result`) is the single
+                // authority for values that do not fit a tagged immediate.
+                self.builder
+                    .ins()
+                    .brif(in_range, retag_block, &[], slow_block, &[]);
+
+                self.switch_to(retag_block);
+                let tagged = self.builder.ins().ishl_imm(result, INT_TAG_SHIFT);
+                [ir::BlockArg::from(tagged)]
             }
-            BinOp::Mul => {
-                let (result, overflowed) = self.builder.ins().smul_overflow(a, b);
-                let no_i64_overflow = self.builder.ins().icmp_imm(IntCC::Equal, overflowed, 0);
-                let shifted = self.builder.ins().iadd_imm(result, TAGGED_INT_OFFSET);
-                let spans = TAGGED_INT_SPAN;
-                let tagged_range =
-                    self.builder
-                        .ins()
-                        .icmp_imm(IntCC::UnsignedLessThanOrEqual, shifted, spans);
-                let ok = self.builder.ins().band(no_i64_overflow, tagged_range);
-                (result, ok)
-            }
-            _ => unreachable!("operator was checked above"),
         };
-
-        let retag_block = self.builder.create_block();
-        // Out-of-range results join the heap-guard slow path, so the runtime
-        // promotion (`value::int_result`) is the single authority for values
-        // that do not fit a tagged immediate.
-        self.builder
-            .ins()
-            .brif(in_range, retag_block, &[], slow_block, &[]);
-
-        self.switch_to(retag_block);
-        let tagged = self.builder.ins().ishl_imm(result, INT_TAG_SHIFT);
-        let fast_arg = [ir::BlockArg::from(tagged)];
         self.builder.ins().jump(join, &fast_arg);
         self.terminated = true;
 
@@ -12938,6 +13526,121 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         Ok(result)
     }
 
+    /// Lowers an f-string Add chain (`"..." + format(...) + ...`) into one
+    /// native string builder. Returns `None` when the chain has no format
+    /// field or any part is outside the supported static `str` shape, so the
+    /// caller keeps the ordinary `BinOp::Add` lowering.
+    fn lower_fstring_chain(
+        &mut self,
+        lhs: &'a Expr,
+        rhs: &'a Expr,
+    ) -> Result<Option<Value>, CodegenError> {
+        const PART_ESTIMATE: i64 = 16;
+        const CAPACITY_LIMIT: i64 = 4096;
+
+        let mut parts: Vec<&'a Expr> = Vec::new();
+        flatten_fstring_add(lhs, &mut parts);
+        flatten_fstring_add(rhs, &mut parts);
+
+        let mut capacity: i64 = 0;
+        let mut has_format_field = false;
+        for &part in &parts {
+            match &part.kind {
+                ExprKind::Const(Const::Str(text)) => {
+                    capacity = capacity.saturating_add(text.len() as i64);
+                }
+                ExprKind::Call {
+                    callee: Callee::Builtin(Builtin::Format),
+                    args,
+                } if is_format_field(args) => {
+                    has_format_field = true;
+                    capacity = capacity.saturating_add(PART_ESTIMATE);
+                }
+                _ if part.ty == Type::Str => {
+                    capacity = capacity.saturating_add(PART_ESTIMATE);
+                }
+                _ => return Ok(None),
+            }
+        }
+        if !has_format_field {
+            return Ok(None);
+        }
+        let capacity = capacity.clamp(0, CAPACITY_LIMIT);
+
+        let mark = self.scratch_mark();
+        let capacity = self.builder.ins().iconst(types::I64, capacity);
+        let id = self.runtime.str_builder_new_capacity;
+        let mut builder = self.call_rt(id, &[capacity])?;
+        self.emit_exc_check()?;
+        self.scratch_push(builder)?;
+
+        for &part in &parts {
+            match &part.kind {
+                ExprKind::Const(Const::Str(text)) => {
+                    let (text_ptr, text_len) = self.static_bytes(text.as_bytes())?;
+                    let id = self.runtime.str_builder_append_text;
+                    let next = self.call_rt(id, &[builder, text_ptr, text_len])?;
+                    self.scratch_release(mark)?;
+                    self.emit_exc_check()?;
+                    builder = next;
+                    self.scratch_push(builder)?;
+                }
+                ExprKind::Call {
+                    callee: Callee::Builtin(Builtin::Format),
+                    args,
+                } if is_format_field(args) => {
+                    let spec = match &args[1].kind {
+                        ExprKind::Const(Const::Str(spec)) => spec.as_str(),
+                        _ => {
+                            return Err(CodegenError::new(
+                                "internal error: f-string format spec is not a constant string",
+                            ));
+                        }
+                    };
+                    let conversion = match &args[2].kind {
+                        ExprKind::Const(Const::Int(conversion)) if (0..=3).contains(conversion) => {
+                            *conversion
+                        }
+                        _ => {
+                            return Err(CodegenError::new(
+                                "internal error: f-string conversion flag is not 0..=3",
+                            ));
+                        }
+                    };
+                    let value = self.lower_expr(&args[0])?;
+                    self.scratch_push(value)?;
+                    let (spec_ptr, spec_len) = self.static_bytes(spec.as_bytes())?;
+                    let conversion = self.builder.ins().iconst(types::I32, conversion);
+                    let id = self.runtime.format_append;
+                    let next =
+                        self.call_rt(id, &[builder, value, spec_ptr, spec_len, conversion])?;
+                    self.scratch_release(mark)?;
+                    self.emit_exc_check()?;
+                    builder = next;
+                    self.scratch_push(builder)?;
+                }
+                _ => {
+                    // A statically `str` part keeps exact `+` semantics (and
+                    // errors) through the builder's append path.
+                    let value = self.lower_expr(part)?;
+                    self.scratch_push(value)?;
+                    let id = self.runtime.str_builder_append;
+                    let next = self.call_rt(id, &[builder, value])?;
+                    self.scratch_release(mark)?;
+                    self.emit_exc_check()?;
+                    builder = next;
+                    self.scratch_push(builder)?;
+                }
+            }
+        }
+
+        let id = self.runtime.str_builder_finish;
+        let result = self.call_rt(id, &[builder])?;
+        self.scratch_release(mark)?;
+        self.emit_exc_check()?;
+        Ok(Some(result))
+    }
+
     /// Lowers one f-string interpolation field to `hydro_format_value`.
     fn lower_format_call(&mut self, args: &'a [Expr]) -> Result<Value, CodegenError> {
         if args.len() != 3 {
@@ -13782,6 +14485,26 @@ fn is_format_field(args: &[Expr]) -> bool {
     args.len() == 3
         && matches!(&args[1].kind, ExprKind::Const(Const::Str(_)))
         && matches!(&args[2].kind, ExprKind::Const(Const::Int(flag)) if (0..=3).contains(flag))
+}
+
+/// Flattens a left-associative string `+` chain into its parts in source
+/// evaluation order. A nested `+` is only flattened when it is itself a
+/// static `str` expression; anything else stays a single part for the caller
+/// to validate.
+fn flatten_fstring_add<'a>(expr: &'a Expr, parts: &mut Vec<&'a Expr>) {
+    if expr.ty == Type::Str {
+        if let ExprKind::Bin {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } = &expr.kind
+        {
+            flatten_fstring_add(lhs, parts);
+            flatten_fstring_add(rhs, parts);
+            return;
+        }
+    }
+    parts.push(expr);
 }
 
 #[allow(clippy::explicit_auto_deref, clippy::needless_borrow)]

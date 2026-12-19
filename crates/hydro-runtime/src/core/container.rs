@@ -10,6 +10,8 @@
 //! several threads requires a user lock (`_thread.allocate_lock`); the
 //! runtime only keeps its own registry and heap metadata mutex-protected.
 
+use std::borrow::Cow;
+
 use num_bigint::{BigInt, Sign};
 
 use crate::exc::{self, INDEX_ERROR, TYPE_ERROR, VALUE_ERROR};
@@ -3317,6 +3319,170 @@ pub(crate) fn list_get(obj: i64, index: i64) -> i64 {
     subscript(obj, index)
 }
 
+/// Whether every byte of `source` is zero, scanned in 16-byte blocks.
+fn bytes_all_zero(source: &[u8]) -> bool {
+    let mut index = 0usize;
+    let mut seen = 0u64;
+    let ptr = source.as_ptr();
+    while index + 16 <= source.len() {
+        // SAFETY: `index + 16 <= source.len()` and the unaligned reads stay
+        // within the slice for both words.
+        unsafe {
+            seen |= std::ptr::read_unaligned(ptr.add(index) as *const u64);
+            seen |= std::ptr::read_unaligned(ptr.add(index + 8) as *const u64);
+        }
+        index += 16;
+    }
+    while index + 8 <= source.len() {
+        // SAFETY: `index + 8 <= source.len()`, as above.
+        unsafe {
+            seen |= std::ptr::read_unaligned(ptr.add(index) as *const u64);
+        }
+        index += 8;
+    }
+    while index < source.len() {
+        // SAFETY: `index < source.len()`.
+        seen |= u64::from(unsafe { *ptr.add(index) });
+        index += 1;
+    }
+    seen == 0
+}
+
+#[cfg(target_arch = "x86_64")]
+/// Clears every `stride`-th byte (stride 2 or 3) starting at `start`, for the
+/// zero-source bytearray idiom; returns the number of positions handled.
+///
+/// # Safety
+/// `dst` must point at the start of a writable allocation with at least
+/// `start + (valid - 1) * stride + 1` bytes.
+unsafe fn zero_small_stride(dst: *mut u8, start: usize, stride: usize, valid: usize) -> usize {
+    use std::arch::x86_64::{__m128i, _mm_and_si128, _mm_loadu_si128, _mm_storeu_si128};
+    if valid == 0 || stride == 0 {
+        return 0;
+    }
+    let span = (valid - 1) * stride + 1;
+    let blocks = span / 16;
+    if blocks == 0 {
+        return 0;
+    }
+    let mut masks = [[0xFFu8; 16]; 3];
+    for (phase, mask) in masks.iter_mut().enumerate().take(stride) {
+        let shift = (phase * 16) % stride;
+        for (offset, byte) in mask.iter_mut().enumerate() {
+            if (shift + offset).is_multiple_of(stride) {
+                *byte = 0;
+            }
+        }
+    }
+    let base = unsafe { dst.add(start) };
+    let apply = |ptr: *mut u8, mask: __m128i| {
+        // SAFETY: the block lies fully inside the validated destination range.
+        unsafe {
+            let value = _mm_loadu_si128(ptr as *const __m128i);
+            let kept = _mm_and_si128(value, mask);
+            _mm_storeu_si128(ptr as *mut __m128i, kept);
+        }
+    };
+    let mut block = 0usize;
+    let mut ptr = base;
+    if stride == 2 {
+        let mask = unsafe { _mm_loadu_si128(masks[0].as_ptr() as *const __m128i) };
+        while block + 4 <= blocks {
+            apply(ptr, mask);
+            apply(ptr.wrapping_add(16), mask);
+            apply(ptr.wrapping_add(32), mask);
+            apply(ptr.wrapping_add(48), mask);
+            ptr = ptr.wrapping_add(64);
+            block += 4;
+        }
+        while block < blocks {
+            apply(ptr, mask);
+            ptr = ptr.wrapping_add(16);
+            block += 1;
+        }
+    } else {
+        let m0 = unsafe { _mm_loadu_si128(masks[0].as_ptr() as *const __m128i) };
+        let m1 = unsafe { _mm_loadu_si128(masks[1].as_ptr() as *const __m128i) };
+        let m2 = unsafe { _mm_loadu_si128(masks[2].as_ptr() as *const __m128i) };
+        while block + 3 <= blocks {
+            apply(ptr, m0);
+            apply(ptr.wrapping_add(16), m1);
+            apply(ptr.wrapping_add(32), m2);
+            ptr = ptr.wrapping_add(48);
+            block += 3;
+        }
+        let mut phase = 0usize;
+        while block < blocks {
+            let mask = match phase {
+                0 => m0,
+                1 => m1,
+                _ => m2,
+            };
+            apply(ptr, mask);
+            ptr = ptr.wrapping_add(16);
+            phase += 1;
+            if phase == 3 {
+                phase = 0;
+            }
+            block += 1;
+        }
+    }
+    let full = blocks * 16;
+    (full - 1) / stride + 1
+}
+
+/// `list[start:stop:step]` for an operand the frontend proved is a `list`.
+///
+/// The typed fast path handles an exact list whose bounds are immediate
+/// integers or `None`; every other receiver (a list subclass, a custom
+/// `__getitem__`, a lazy range, a string, ...) and every bound that needs
+/// `__index__` or arbitrary-precision conversion falls back to [`slice`] so
+/// the protocol, error precedence and messages are unchanged.
+pub(crate) fn list_slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
+    if value::as_instance(obj).is_none() {
+        if let Some(items) = value::as_list(obj) {
+            return match slice_sequence_values(items, start, stop, step) {
+                Ok(values) => value::list_new(values),
+                Err(err) => slice_error(err),
+            };
+        }
+    }
+    slice(obj, start, stop, step)
+}
+
+/// `tuple[start:stop:step]` for an operand the frontend proved is a `tuple`.
+///
+/// Mirrors [`list_slice`]: only exact tuples take the native payload path,
+/// everything else falls back to [`slice`].
+pub(crate) fn tuple_slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
+    if value::as_instance(obj).is_none() {
+        if let Some(items) = value::as_tuple(obj) {
+            return match slice_sequence_values(items, start, stop, step) {
+                Ok(values) => value::tuple_new(values),
+                Err(err) => slice_error(err),
+            };
+        }
+    }
+    slice(obj, start, stop, step)
+}
+
+/// `tuple[index]` for an operand the frontend proved is a `tuple`.
+///
+/// An immediate integer index into an exact tuple reads the payload directly;
+/// out-of-range indices and every other receiver fall back to [`subscript`]
+/// so the exact error wording and `__getitem__`/`__index__` protocols stay
+/// unchanged.
+pub(crate) fn tuple_get(obj: i64, index: i64) -> i64 {
+    if value::is_int(index) && value::as_instance(obj).is_none() {
+        if let Some(items) = value::as_tuple(obj) {
+            if let Some(pos) = normalize_index(index >> 3, items.len()) {
+                return items[pos];
+            }
+        }
+    }
+    subscript(obj, index)
+}
+
 /// `list[index] = value` for a proved `list` operand.
 pub(crate) fn list_set(obj: i64, index: i64, new_value: i64) -> i64 {
     if value::is_int(index) {
@@ -3429,28 +3595,16 @@ pub(crate) fn slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
         return range_slice(&bounds, start, stop, step);
     }
     if let Some(items) = value::as_list(obj) {
-        let len = items.len();
-        let (start, stop, step) = match slice_indices(start, stop, step, len) {
-            Ok(bounds) => bounds,
-            Err(err) => return slice_error(err),
+        return match slice_sequence_values(items, start, stop, step) {
+            Ok(values) => value::list_new(values),
+            Err(err) => slice_error(err),
         };
-        let mut out = Vec::new();
-        for pos in slice_positions(start, stop, step) {
-            out.push(items[pos]);
-        }
-        return value::list_new(out);
     }
     if let Some(items) = value::as_tuple(obj) {
-        let len = items.len();
-        let (start, stop, step) = match slice_indices(start, stop, step, len) {
-            Ok(bounds) => bounds,
-            Err(err) => return slice_error(err),
+        return match slice_sequence_values(items, start, stop, step) {
+            Ok(values) => value::tuple_new(values),
+            Err(err) => slice_error(err),
         };
-        let mut out = Vec::new();
-        for pos in slice_positions(start, stop, step) {
-            out.push(items[pos]);
-        }
-        return value::tuple_new(out);
     }
     if let Some(data) = value::as_str_data(obj) {
         let (start, stop, step) = match slice_indices(start, stop, step, data.char_len()) {
@@ -3687,39 +3841,17 @@ pub(crate) fn slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i
             let _ = slice_error(err);
             return NONE;
         }
-        // `bytes`/`bytearray` sources (the sieve idiom `a[i*i::i] = bytes(n)`)
-        // are copied directly; the generic path would box every byte and walk
-        // the iterator protocol one element at a time.
-        let direct = value::as_bytes(new_value)
-            .map(<[u8]>::to_vec)
-            .or_else(|| value::as_bytearray(new_value).map(|source| source.to_vec()));
-        let bytes = if let Some(bytes) = direct {
-            bytes
-        } else {
-            let Some(values) = slice_assignment_values(new_value) else {
-                return NONE;
-            };
-            let mut bytes = Vec::with_capacity(values.len());
-            for item in values {
-                let Some(byte) = byte_value(item) else {
-                    let _ = if value::as_integer(item).is_some() {
-                        exc::raise_with_message(VALUE_ERROR, "byte must be in range(0, 256)")
-                    } else {
-                        type_error(format!(
-                            "'{}' object cannot be interpreted as an integer",
-                            value::type_name(item)
-                        ))
-                    };
-                    return NONE;
-                };
-                bytes.push(byte);
-            }
-            bytes
+        // `bytes`/`bytearray`/buffer sources (the sieve idiom
+        // `a[i*i::i] = bytes(n)`) are used directly; the generic path would
+        // box every byte and walk the iterator protocol one element at a time.
+        let bytes = match bytearray_slice_rhs_bytes(new_value, obj) {
+            Some(bytes) => bytes,
+            None => return NONE,
         };
         let Some(len) = value::as_bytearray(obj).map(|bytes| bytes.len()) else {
             return NONE;
         };
-        let Ok((start, stop, step)) = slice_indices(start, stop, step, len) else {
+        let Ok((start, stop, step)) = slice_indices_for_len(start, stop, step, len) else {
             return NONE;
         };
         let Some(target) = value::bytearray_bytes_mut(obj) else {
@@ -3729,7 +3861,11 @@ pub(crate) fn slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i
             let stop = stop.max(start);
             let low = (start as usize).min(target.len());
             let high = (stop as usize).min(target.len()).max(low);
-            target.splice(low..high, bytes);
+            if bytes.len() == high - low {
+                target[low..high].copy_from_slice(&bytes);
+            } else {
+                target.splice(low..high, bytes.iter().copied());
+            }
             return NONE;
         }
         let count = slice_position_count(start, stop, step);
@@ -3744,17 +3880,107 @@ pub(crate) fn slice_set(obj: i64, start: i64, stop: i64, step: i64, new_value: i
             );
             return NONE;
         }
-        // Walk the positions in place instead of materialising them first.
-        let mut position = start;
-        for &byte in &bytes {
-            if position < 0 || position as usize >= target.len() {
-                break;
+        // Matching the position count means every position computed from the
+        // clamped bounds is inside the target. Recompute how many leading
+        // positions also fit the length observed under the mutable borrow, so
+        // a defensive shrink still stops at the first out-of-range slot like
+        // the previous `get_mut` loop did. The write loop then needs no
+        // per-byte bounds check: `position` stays in `0..available` for every
+        // written index (ascending for `step > 0`, descending for `step < 0`).
+        let available = target.len();
+        let valid = if step > 0 {
+            if start < 0 || start as usize >= available {
+                0
+            } else {
+                let fits = ((available - 1 - start as usize) / step as usize) + 1;
+                count.min(fits)
             }
-            target[position as usize] = byte;
-            position = match position.checked_add(step) {
-                Some(next) => next,
-                None => break,
-            };
+        } else if start < 0 || start as usize >= available {
+            0
+        } else {
+            let stride = -(step as i128);
+            let fits = (i128::from(start) / stride + 1).min(usize::MAX as i128) as usize;
+            count.min(fits)
+        };
+        let source: &[u8] = &bytes;
+        if valid > 0 {
+            let dst = target.as_mut_ptr();
+            let mut position = start;
+            let mut index = 0usize;
+            if bytes_all_zero(source) {
+                // `bytes(count)` zero fills dominate the sieve idiom: skip
+                // loading the source for every strided destination write.
+                let delta = step as isize;
+                #[cfg(target_arch = "x86_64")]
+                if (step == 2 || step == 3) && valid > 0 {
+                    // SAFETY: `start` and every selected stride position are
+                    // within the validated target range (see `valid` above).
+                    index = unsafe { zero_small_stride(dst, start as usize, step as usize, valid) };
+                }
+                if index < valid {
+                    let offset = if step > 0 {
+                        start as usize + index * step as usize
+                    } else {
+                        start as usize
+                    };
+                    let mut ptr = unsafe { dst.add(offset) };
+                    while index + 4 <= valid {
+                        // SAFETY: `ptr` starts at a validated destination index and
+                        // each advance lands on the next validated index (see
+                        // `valid` above); the final wrapping_offset is unused.
+                        unsafe {
+                            *ptr = 0;
+                            ptr = ptr.wrapping_offset(delta);
+                            *ptr = 0;
+                            ptr = ptr.wrapping_offset(delta);
+                            *ptr = 0;
+                            ptr = ptr.wrapping_offset(delta);
+                            *ptr = 0;
+                            ptr = ptr.wrapping_offset(delta);
+                        }
+                        index += 4;
+                    }
+                    while index < valid {
+                        // SAFETY: `ptr` is a validated destination index.
+                        unsafe {
+                            *ptr = 0;
+                        }
+                        ptr = ptr.wrapping_offset(delta);
+                        index += 1;
+                    }
+                }
+            } else {
+                let src = source.as_ptr();
+                // Four writes per iteration keep the loop tight without the old
+                // per-byte `get_mut` bounds check. `wrapping_add` is safe because
+                // every written position is proven in range and the final add is
+                // never dereferenced.
+                while index + 4 <= valid {
+                    // SAFETY: `position` is a validated destination index for each
+                    // of the four positions (see `valid` above), and `index + 3 <
+                    // valid <= source.len()`.
+                    unsafe {
+                        *dst.add(position as usize) = *src.add(index);
+                        position = position.wrapping_add(step);
+                        *dst.add(position as usize) = *src.add(index + 1);
+                        position = position.wrapping_add(step);
+                        *dst.add(position as usize) = *src.add(index + 2);
+                        position = position.wrapping_add(step);
+                        *dst.add(position as usize) = *src.add(index + 3);
+                        position = position.wrapping_add(step);
+                    }
+                    index += 4;
+                }
+                while index < valid {
+                    // SAFETY: `position` is in range and `index < valid <=
+                    // source.len()`, as above.
+                    unsafe {
+                        *dst.add(position as usize) = *src.add(index);
+                    }
+                    position = position.wrapping_add(step);
+                    index += 1;
+                }
+            }
         }
         return NONE;
     }
@@ -3952,6 +4178,19 @@ pub(crate) fn delete_slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
 /// Validates the raw slice arguments like CPython's `PySlice_Unpack`: every
 /// bound is an integer or `None`, and `step != 0`.
 fn validate_slice_args(start: i64, stop: i64, step: i64) -> Result<(), SliceError> {
+    // Immediate integers and `None` cannot invoke `__index__` or raise while
+    // converting, so the fast path only has to reject a zero step.
+    if let (Some(_), Some(_), Some(step)) = (
+        immediate_slice_arg(start),
+        immediate_slice_arg(stop),
+        immediate_slice_arg(step),
+    ) {
+        return if step == Some(0) {
+            Err(SliceError::Step)
+        } else {
+            Ok(())
+        };
+    }
     let _ = slice_bound(start).map_err(|()| SliceError::Type)?;
     let _ = slice_bound(stop).map_err(|()| SliceError::Type)?;
     match slice_bound(step).map_err(|()| SliceError::Type)? {
@@ -3959,6 +4198,136 @@ fn validate_slice_args(start: i64, stop: i64, step: i64) -> Result<(), SliceErro
         Some(0) => Err(SliceError::Step),
         Some(_) => Ok(()),
     }
+}
+
+/// Whether a bytearray slice right-hand side is a numeric value or string.
+///
+/// CPython's `bytearray_ass_subscript` rejects those before it converts the
+/// value through the bytearray constructor (`PyNumber_Check`/`PyUnicode_Check`).
+fn bytearray_rhs_is_numeric_or_str(v: i64) -> bool {
+    if value::as_str(v).is_some()
+        || value::as_integer(v).is_some()
+        || value::as_bigint(v).is_some()
+        || value::as_float(v).is_some()
+        || value::as_complex(v).is_some()
+    {
+        return true;
+    }
+    if value::scalar_payload(v)
+        .is_some_and(|payload| payload != v && value::as_complex(payload).is_some())
+    {
+        return true;
+    }
+    value::as_instance(v).is_some_and(|state| {
+        let class = state.class;
+        value::class_lookup(class, "__index__").is_some()
+            || value::class_lookup(class, "__int__").is_some()
+            || value::class_lookup(class, "__float__").is_some()
+    })
+}
+
+/// Type name used in bytearray conversion/element diagnostics
+/// (`Py_TYPE(obj)->tp_name`: a class object reports its metaclass, `type`).
+fn bytearray_rhs_type_name(v: i64) -> String {
+    if value::as_class(v).is_some() || value::builtin_type_class(v).is_some() {
+        "type".to_string()
+    } else {
+        value::type_name_of(v)
+    }
+}
+
+/// Converts the right-hand side of a bytearray slice assignment to the bytes
+/// written into the target, raising CPython's errors and preserving their
+/// precedence (`slice_indices`/kind errors before the RHS conversion, element
+/// errors after it).
+fn bytearray_slice_rhs_bytes(new_value: i64, target: i64) -> Option<Cow<'static, [u8]>> {
+    // `PyByteArray_Check` (exact or subclass) takes the direct-copy branch;
+    // the value may alias the target, so snapshot it before mutating.
+    if value::as_bytearray(new_value).is_some() {
+        return Some(Cow::Owned(value::as_bytes(new_value)?.to_vec()));
+    }
+    if bytearray_rhs_is_numeric_or_str(new_value) {
+        let _ = exc::raise_with_message(
+            TYPE_ERROR,
+            "can assign only bytes, buffers, or iterables of ints in range(0, 256)",
+        );
+        return None;
+    }
+    if let Some(bytes) = value::as_bytes(new_value) {
+        // An exact immutable `bytes` object cannot share storage with a
+        // bytearray target; borrow it instead of copying. A bytes subclass
+        // may carry extra behavior and is snapshotted.
+        if value::as_instance(new_value).is_none() && new_value != target {
+            return Some(Cow::Borrowed(bytes));
+        }
+        return Some(Cow::Owned(bytes.to_vec()));
+    }
+    match crate::core::methods::bytes_like_bytes(new_value) {
+        Ok(Some(bytes)) => return Some(Cow::Owned(bytes)),
+        Err(_) => return None,
+        Ok(None) => {}
+    }
+    let iterator = crate::iter::iter_of(new_value);
+    if exc::pending() {
+        // CPython's bytearray constructor replaces a `GetIter` TypeError with
+        // its conversion message; other failures (including runtime errors
+        // from user code) propagate.
+        if exc::pending_tag() == i64::from(TYPE_ERROR) {
+            exc::clear();
+            let _ = type_error(format!(
+                "cannot convert '{}' object to bytearray",
+                bytearray_rhs_type_name(new_value)
+            ));
+        }
+        return None;
+    }
+    let mut bytes = Vec::new();
+    loop {
+        let mut item = NONE;
+        let status = crate::iter::iter_next(iterator, &mut item);
+        if exc::pending() {
+            return None;
+        }
+        if status == 0 {
+            break;
+        }
+        let n = if let Some(n) = value::as_integer(item) {
+            n
+        } else if value::as_bigint(item).is_some() {
+            let _ = exc::raise_with_message(VALUE_ERROR, "byte must be in range(0, 256)");
+            return None;
+        } else {
+            match crate::core::container::index_or_none(item) {
+                Some(n) => n,
+                None => {
+                    if exc::pending() {
+                        if exc::pending_tag() == i64::from(exc::OVERFLOW_ERROR)
+                            && value::to_string(exc::pending_value())
+                                == "Python int too large to convert to C ssize_t"
+                        {
+                            exc::clear();
+                            let _ = exc::raise_with_message(
+                                VALUE_ERROR,
+                                "byte must be in range(0, 256)",
+                            );
+                        }
+                        return None;
+                    }
+                    let _ = type_error(format!(
+                        "'{}' object cannot be interpreted as an integer",
+                        bytearray_rhs_type_name(item)
+                    ));
+                    return None;
+                }
+            }
+        };
+        let Ok(byte) = u8::try_from(n) else {
+            let _ = exc::raise_with_message(VALUE_ERROR, "byte must be in range(0, 256)");
+            return None;
+        };
+        bytes.push(byte);
+    }
+    Some(Cow::Owned(bytes))
 }
 
 /// Materialises the right-hand side of a list slice assignment into a
@@ -4111,6 +4480,148 @@ fn slice_bound(v: i64) -> Result<Option<i128>, ()> {
     }
 }
 
+/// Decodes a slice argument without calling user code when it is `None` or an
+/// immediate tagged integer. `None` outside means the generic `__index__` /
+/// arbitrary-precision path must run.
+#[inline]
+fn immediate_slice_arg(v: i64) -> Option<Option<i64>> {
+    if v == NONE {
+        Some(None)
+    } else if value::is_int(v) {
+        Some(Some(v >> 3))
+    } else {
+        None
+    }
+}
+
+/// `slice.indices(len)` for already-decoded immediate integers (or `None`).
+/// Clamping matches `slice_indices` exactly: `len` fits `i64` for every real
+/// sequence and the negative branch uses saturating addition like the i128
+/// version.
+#[inline]
+fn immediate_slice_indices(
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: Option<i64>,
+    len: i64,
+) -> Result<(i64, i64, i64), SliceError> {
+    let step = match step {
+        None => 1,
+        Some(0) => return Err(SliceError::Step),
+        Some(step) => step,
+    };
+    let (lower, upper) = if step > 0 { (0, len) } else { (-1, len - 1) };
+    let clamp = |value: i64| {
+        if value < 0 {
+            value.saturating_add(len).max(lower)
+        } else {
+            value.min(upper)
+        }
+    };
+    let start = match start {
+        None => {
+            if step < 0 {
+                upper
+            } else {
+                lower
+            }
+        }
+        Some(value) => clamp(value),
+    };
+    let stop = match stop {
+        None => {
+            if step < 0 {
+                lower
+            } else {
+                upper
+            }
+        }
+        Some(value) => clamp(value),
+    };
+    Ok((start, stop, step))
+}
+
+/// Fast slice-bound resolution with a fallback to the generic conversion when
+/// any bound is a bool, BigInt, int subclass, `__index__` object, or invalid
+/// value.
+#[inline]
+fn slice_indices_for_len(
+    start: i64,
+    stop: i64,
+    step: i64,
+    len: usize,
+) -> Result<(i64, i64, i64), SliceError> {
+    if len <= i64::MAX as usize {
+        if let (Some(start), Some(stop), Some(step)) = (
+            immediate_slice_arg(start),
+            immediate_slice_arg(stop),
+            immediate_slice_arg(step),
+        ) {
+            return immediate_slice_indices(start, stop, step, len as i64);
+        }
+    }
+    slice_indices(start, stop, step, len)
+}
+
+/// Copies the selected elements of a list/tuple payload into a fresh vector
+/// with exact capacity. The caller owns the source object and keeps it rooted;
+/// this function performs no runtime allocation until the final constructor
+/// roots the produced elements (via `value::list_new`/`value::tuple_new`), so
+/// no element can be collected while the copy is assembled.
+fn slice_sequence_values(
+    items: &[i64],
+    start: i64,
+    stop: i64,
+    step: i64,
+) -> Result<Vec<i64>, SliceError> {
+    let (start, stop, step) = slice_indices_for_len(start, stop, step, items.len())?;
+    if step == 1 {
+        let low = (start.max(0) as usize).min(items.len());
+        let high = (stop.max(0) as usize).min(items.len()).max(low);
+        if low >= high {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(high - low);
+        out.extend_from_slice(&items[low..high]);
+        return Ok(out);
+    }
+    let count = slice_position_count(start, stop, step);
+    let mut out = Vec::with_capacity(count);
+    let mut position = start;
+    if step > 0 {
+        while position < stop {
+            if position < 0 {
+                break;
+            }
+            let index = position as usize;
+            if index >= items.len() {
+                break;
+            }
+            out.push(items[index]);
+            position = match position.checked_add(step) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+    } else {
+        while position > stop {
+            if position < 0 {
+                break;
+            }
+            let index = position as usize;
+            if index >= items.len() {
+                break;
+            }
+            out.push(items[index]);
+            position = match position.checked_add(step) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+    }
+    Ok(out)
+}
+
 /// `slice.indices(len)` (CPython `PySlice_GetIndicesEx`) as `(start, stop,
 /// step)`.
 fn slice_indices(
@@ -4188,7 +4699,7 @@ fn slice_position_count(start: i64, stop: i64, step: i64) -> usize {
 }
 
 fn slice_positions(start: i64, stop: i64, step: i64) -> Vec<usize> {
-    let mut positions = Vec::new();
+    let mut positions = Vec::with_capacity(slice_position_count(start, stop, step));
     let mut index = start;
     if step > 0 {
         while index < stop {
