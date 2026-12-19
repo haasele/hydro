@@ -178,6 +178,13 @@ pub extern "C" fn hydro_const_str(ptr: *const c_uchar, len: usize) -> i64 {
     value::const_str_from_ptr(ptr, len)
 }
 
+/// Bytes literal: the interned `bytes` object for the buffer, shared by every
+/// evaluation of the literal and kept alive for the whole run.
+#[no_mangle]
+pub extern "C" fn hydro_const_bytes(ptr: *const c_uchar, len: usize) -> i64 {
+    value::const_bytes_from_ptr(ptr, len)
+}
+
 /// Complex literal constructor: one native `complex` instance carrying `real`
 /// and `imag` (both binary64, signs preserved).
 #[no_mangle]
@@ -1525,6 +1532,18 @@ fn global_get_cached(
         if let Some(slot) = cached {
             if slot.is_for(module_bytes, name_bytes) {
                 if let Some(value) = slot.get() {
+                    // With no materialised `globals()` view for this module
+                    // this is the hot path: one slot load plus one per-slot
+                    // atomic view-flag load, with no RwLock or hash lookup
+                    // even when another module has a `globals()` view.
+                    if slot.module_has_view() {
+                        if let (Ok(module), Ok(name)) = (
+                            std::str::from_utf8(module_bytes),
+                            std::str::from_utf8(name_bytes),
+                        ) {
+                            return crate::core::globals::view_read(module, name, Some(value));
+                        }
+                    }
                     return Some(value);
                 }
             }
@@ -1535,6 +1554,15 @@ fn global_get_cached(
         ) {
             if let Some(slot) = crate::core::globals::slot(module, name) {
                 if let Some(value) = slot.get() {
+                    if slot.module_has_view() {
+                        if let Some(value) =
+                            crate::core::globals::view_read(module, name, Some(value))
+                        {
+                            GLOBAL_SITE_CACHE.with(|cache| cache[index].set(Some(slot)));
+                            return Some(value);
+                        }
+                        return None;
+                    }
                     GLOBAL_SITE_CACHE.with(|cache| cache[index].set(Some(slot)));
                     return Some(value);
                 }
@@ -1584,7 +1612,16 @@ pub extern "C" fn hydro_global_get(
     // approximately), run it now, exactly like CPython's import of the module
     // the name came from. Outside module initialisation every linked body has
     // already run, so the check is one atomic load.
-    if let Some(value) = crate::core::globals::try_get(&module, &name) {
+    // With a live `globals()` view for this module the view is authoritative
+    // for this name (direct dict writes/deletions must win over the side
+    // store); without one this stays the plain store read, even if another
+    // module has a view.
+    let stored = if crate::core::globals::module_has_view(&module) {
+        crate::core::globals::lookup(&module, &name)
+    } else {
+        crate::core::globals::try_get(&module, &name)
+    };
+    if let Some(value) = stored {
         return value;
     }
     {
@@ -1600,7 +1637,12 @@ pub extern "C" fn hydro_global_get(
         // PEP 562 `__getattr__` (anyio's lazy importer). A same-module read is
         // an ordinary global load and stays a `NameError` when unbound.
         let same_module = exc::frame_module_at(0).as_deref() == Some(&*module);
-        if !same_module && crate::core::globals::lookup(&module, "__getattr__").is_some() {
+        let has_getattr = if crate::core::globals::module_has_view(&module) {
+            crate::core::globals::lookup(&module, "__getattr__").is_some()
+        } else {
+            crate::core::globals::try_get(&module, "__getattr__").is_some()
+        };
+        if !same_module && has_getattr {
             let value = crate::modules::module_get_by_name(&module, &name);
             if exc::pending() && exc::pending_tag() == exc::ATTRIBUTE_ERROR as i64 {
                 exc::clear();
@@ -1751,6 +1793,19 @@ pub extern "C" fn hydro_dict_set(dict: i64, key: i64, value: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn hydro_dict_merge(left: i64, right: i64) -> i64 {
     builtins::dict_merge(left, right)
+}
+
+/// `dict.get(key, default=...)` for an operand statically typed `dict`: the
+/// native plain-dict lookup when the receiver is a plain `dict`, otherwise the
+/// ordinary dynamic method call.
+#[no_mangle]
+pub extern "C" fn hydro_dict_get_method(
+    dict: i64,
+    key: i64,
+    default: i64,
+    has_default: i64,
+) -> i64 {
+    value::dict_get_method(dict, key, default, has_default)
 }
 
 // Indexing and iteration

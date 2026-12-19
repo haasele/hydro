@@ -1,0 +1,35 @@
+surface 95 []
+queue [0, 1, 2, 3, 4, 5, 6, 7]
+priority [1, 3, 5]
+lifo [3, 2, 1]
+sem 2 2
+condition ['ready', None]
+barrier ['done', 'done']
+fair_lock ['first', 'second', 'third']
+fair_queue [('g1', 10), ('g2', 20), ('g3', 30)]
+cancel_wait (1, 0, 0) True
+cancel_lock_release False
+pingpong [('ping', 0), ('pong', 0), ('ping', 1), ('pong', 1), ('ping', 2), ('pong', 2)]
+wait_for timeout
+timeout expired
+shield kept
+gather [1, 2]
+wait 1 0
+as_completed ['a', 'b']
+shutdown put
+incomplete b'abc' 5
+lock cancel True
+lock False
+server True True
+echo b'HELLO'
+server_close b'kept:after-close\n'
+unix b'line:unix\n'
+dgram b'dgram'
+subprocess b'subproc\n' b'' 0
+task True True
+all_tasks True
+context ['a', 'b']
+to_thread 42
+threadsafe threadsafe
+callbacks ['soon', 'later']
+done

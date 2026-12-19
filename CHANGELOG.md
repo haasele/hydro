@@ -24,8 +24,14 @@ initial state of the first runnable core.
   after; CPython 3.14.9 in brackets for the three acceptance programs):
   `deque: append / popleft` 41.55 -> **13.06 ms** [7.04]; `Counter +
   defaultdict` 11 987.4 -> **28.76 ms** [12.75]; `isinstance / getattr /
-  hasattr` 15.30 -> **6.55 ms** [3.97]. Acceptance: at most 25 ms, 30 ms,
-  10 ms.
+  `hasattr` 15.30 -> **6.55 ms** [3.97]. Acceptance: at most 25 ms, 30 ms,
+  10 ms. After integrating `origin/main` (P41/P42, 2026-12-19), the same
+  release AOT binary re-measured at best of three: `deque` **12.99 ms**
+  [7.73], `Counter + defaultdict` **27.88 ms** [13.75], `isinstance /
+  getattr / hasattr` **7.06 ms** [4.89]; acceptance still met, and
+  `containers_fast.py`, `semantics_fixes.py`, `native_calls.py`,
+  `call_fast.py` and `instance_fast.py` match CPython 3.14.9 under JIT/AOT
+  with default GC, `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
 - `tests/modules/containers_fast.py` differentially covers deque
   operations/rotation/maxlen/subclasses and syntax-vs-dunder errors, Counter
   arithmetic and missing/lookups, defaultdict factories and `__missing__`,
@@ -63,6 +69,70 @@ initial state of the first runnable core.
   `float_fast.py`, `complex_fast.py`, `instance_fast.py`, `call_fast.py` and
   `exc_fast.py` all match CPython 3.14.9 under JIT and AOT with default GC,
   `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
+
+## Unreleased (P42 native method calls)
+
+### Performance
+- Bytes literals are now interned/cached like string and float constants, and
+  native method calls take a per-call-site inline cache keyed by receiver
+  kind/class and interned method name, bypassing name allocation, decoding,
+  argument `Vec`s and per-call GC root pushes on the non-allocating paths.
+  Direct fast handlers cover the hot BytesIO/StringIO, list, dict, str, bytes
+  and bytearray methods; memory-IO operations use a cached state handle and
+  single-lock reads/writes, and static `dict.get` calls lower directly. Arity
+  and type errors, subclasses/overrides, `__getattr__`, closed-file checks and
+  buffer-export checks keep CPython semantics.
+- Before/after (`benchmarks/hydro/native_calls.py`, release AOT,
+  `taskset -c 2`, best of 3; baseline binary from the start of this slice;
+  pybench reported 82.9 ms before P38): `b_memio` 37.3 / 10.0 ms (acceptance
+  <=20 ms; 3.7x from the measured baseline), `list.append` 11.1 / 9.9 ns per
+  op (acceptance <=25), `dict.get` 88.0 / 22.0 ns per op (acceptance <=30).
+  Extended micros before/after (ns/op, best of 3): `str.upper`
+  104.9/44.8, bytes literal 48.5/15.6, BytesIO write 168.4/36.8, BytesIO read
+  143.6/57.0, bytearray extend 144.9/27.7, file write 34.8/32.5.
+- `tests/modules/native_calls.py` differentially covers the BytesIO/StringIO,
+  list, dict, str, bytes and bytearray method surfaces (including subclasses
+  and error cases) against CPython 3.14.9 under JIT and AOT with default GC,
+  `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`. It also pins CPython
+  behavior found while adding the fast paths (`dict.pop` on an empty mapping
+  raises `KeyError` before hashing, `dict.get` arity messages, `list.sort`
+  positional-argument rejection, unbound `bytes` descriptors,
+  `dict.fromkeys` subclass construction, `BytesIO.fileno`, `readlines` argument
+  errors and `StringIO` relative-seek errors). Existing `memio_fast.py`,
+  `instantiate_fast.py` and `call_fast.py` remain unchanged and match CPython
+  under the same JIT/AOT and GC variants.
+
+## Unreleased (P41 correctness fixes)
+
+### Correctness
+- Zero-argument `super()` now validates its receiver against the running
+  method's defining class even inside metaclass `@staticmethod` hooks, and
+  `__new__` follows CPython's implicit-static binding when reached through
+  `super()`/class-member dispatch. Normal function descriptors bind their
+  receiver only when the receiver's type is a subtype of the lookup owner,
+  matching CPython for `super(Meta, Meta)`-style calls while still binding
+  metaclass methods accessed on a class (`C.helper`, `EnumType._add_member_`).
+- Native class instantiation and the plain-class fast-path classifier now key
+  on native class markers/registry identity instead of display names. User
+  classes named `socket`, `deque`, `Counter`, `dict`, `Lock`, `Path`, etc.
+  instantiate as ordinary user classes; genuine native classes and their
+  subclasses keep their native constructors.
+- Module-level function calls no longer bypass later rebinding in entry units.
+  The frontend computes names that a duplicate/assignment/decorator/`global`
+  write/`globals()`/self-module `setattr` can replace, publishes every binding
+  in source order through the global table, removes those names from static
+  `fn_ids` linking (and exports them as live globals to importers), and keeps
+  single-definition, never-rebound functions on the direct `Callee::Function`
+  path. Duplicate top-level `def`s now follow CPython's last-definition-wins
+  rule instead of emitting a declaration error. The runtime exposes
+  `globals()` dict writes/deletions to global reads with a per-slot view flag,
+  so modules without a materialized `globals()` view keep the cached hot path.
+- `tests/modules/semantics_fixes.py` differentially covers the three areas
+  (metaclass chains, classmethod/staticmethod/metaclass `super()` variants,
+  user classes named like native classes, and rebinding via assignment/lambda,
+  duplicate `def`, `global`, `globals()`, `setattr(sys.modules[__name__], ...)`,
+  decorators and conditional definitions) against CPython 3.14.9 under JIT and
+  AOT, including `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
 
 ## Unreleased (P37 cheap instances)
 
@@ -142,6 +212,40 @@ initial state of the first runnable core.
   default GC, `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
   `tests/modules/call_fast.py` and `tests/modules/exc_fast.py` remain
   unchanged and match CPython 3.14.9 under JIT and AOT.
+
+## Unreleased (P39 asyncio module gate)
+
+### Fixed
+- The native `socket` module supports `AF_UNIX` stream sockets
+  (`socket(AF_UNIX, SOCK_STREAM)`, `bind`, `listen`, `accept`, `connect`,
+  `getsockname`/`getpeername` for filesystem and abstract paths), so asyncio
+  unix servers and `open_unix_connection` work instead of failing with
+  `EAFNOSUPPORT`.
+- Context class identity (`ContextVar`, `Context`, `Token`) is shared across
+  threads once `_thread` switches the heap to shared mode, so
+  `run_in_executor`/`to_thread`, `call_soon_threadsafe`,
+  `run_coroutine_threadsafe` and the subprocess child watcher pass the same
+  `Context` type between threads instead of raising
+  `TypeError: argument must be a Context object` and stalling the loop.
+- `tests/modules/asyncio_api.py` closes the client before awaiting
+  `closing_server.wait_closed()`: CPython 3.12+ documents and implements
+  `Server.wait_closed()` as waiting for active connections, so the previous
+  ordering deadlocked CPython 3.14.9 itself. With the corrected ordering its
+  normal-mode output matches CPython 3.14.9 byte for byte.
+
+### Testing
+- Added the nextest gate `crates/hydro-runtime/tests/module_compat.rs`: a fixed
+  set of cheap `tests/modules/*.py` programs (`asyncio_api`,
+  `asyncio_threadsafe`, `asyncio_fast`, `asyncio_lock_contention`, `exc_fast`,
+  `call_fast`, `textio_fast`, `complex_fast`, `instantiate_fast`) is
+  AOT-compiled with `tea brew`, linked
+  against the freshly built runtime, run with a 120 s timeout for the build and
+  the process, and compared byte for byte with stored CPython 3.14.9
+  transcripts under `tests/modules/expected/`. `asyncio_threadsafe.py` covers
+  `run_in_executor` and `to_thread` context copies plus
+  `call_soon_threadsafe`/`run_coroutine_threadsafe` from worker threads;
+  `asyncio_api.py` also matches CPython 3.14.9 under
+  `HYDRO_GC_THRESHOLD=50`.
 
 ## Unreleased (P29 cheaper calls)
 ### Performance

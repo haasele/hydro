@@ -1,0 +1,15 @@
+[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)]
+[(0, 0, 3), (1, 2, 3), (2, 4, 3)]
+7 ['new', 'init']
+4 ['meta']
+{'n': 3} D
+5 (5,) True
+raised boom
+raised boom
+raised boom
+abstract Can't instantiate abstract class Abstract without an implementation for abstract method 'f'
+arity TypeError
+[0, 1, 2] [0, 10, 20] [0, -1, -2]
+1 1 ['late-new']
+45150
+1200

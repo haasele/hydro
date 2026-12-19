@@ -1,0 +1,177 @@
+plain_pos 7 12 8
+mixed1 (1, 2, 3, (), 4, [])
+mixed2 (1, 5, 6, (7, 8), 9, [('x', 10), ('y', 11)])
+mixed_star (1, 2, 3, (), 6, [('z', 7)])
+kwonly (1, 2, 3) (5, 6, 7)
+varargs (1, ()) (1, (2, 3))
+varkw (1, []) (1, [('x', 2), ('y', 3)])
+lambda 6 12 4
+closure 7 13 ('n',) 3
+nonlocal 11 16 17
+factorial 720
+recursion RecursionError maximum recursion depth exceeded
+method_plain 15
+method_defaults (10, 1, 2, 3) (10, 1, 5, 3) (10, 1, 2, 9) (10, 1, 7, 8)
+method_shapes (1, 2, (), 3, []) (1, 4, (5, 6), 7, [('d', 8), ('e', 9)])
+classmethod ('Ops', 1, 2) ('Ops', 1, 3) ('SubOps', 2, 2)
+staticmethod 5 9
+callable True 13 19
+partial 8 20 12 14 scale (2,) [('z', 10)]
+partial_method (10, 4, 5, 3) (10, 4, 5, 9)
+wraps original_named original_named documentation True original_named original_named
+wraps_call 3 5
+wraps_method meth WrappedMethod.meth method documentation True meth WrappedMethod.meth
+wraps_method_call 12 7
+super_single dog>animal
+super_multi ['Diamond', 'Left', 'Right', 'BaseA', 'BaseB', 'object'] D>L>R>A
+defining_class mid-super:base sub
+class_cell ('__class__',) 1 True DefMid
+property_get 3
+property_set 10 10
+desc_class ('class', 'DescHost', 3) ('nd_class', 'DescHost')
+desc_instance ('get', 3) ('nd_get',)
+data_desc_set ('get', 40) ('class', 'DescHost', 40)
+nondata_shadow shadow ('nd_class', 'DescHost') [('plain', 'shadow')]
+nondata_restored ('nd_get',)
+set_name [('NamedHost', 'field')] ('named_class', 'NamedHost', 'field') ('named_instance', 'field')
+attr_hooks 5 attribute-hook getattr:missing getattr:other
+metaclass_call (1, 2, 9) [('MetaProduct', (1,), (('c', 9),))]
+gen_created True trace_gen
+gen_first 1
+gen_frame1 True 408
+gen_send1 11
+gen_frame2 True 409
+gen_stop StopIteration 6 True False
+gen_g2_first 1 True
+gen_g2_before_close True 408
+gen_g2_after_close True
+coro_created True async_outer
+coro_result 42
+coro_closed True True
+bind_defaults_ok (1, 2, 3, 4) (1, 9, 8, 7)
+ERROR too_many_pos TypeError | bind_simple() takes from 1 to 2 positional arguments but 3 were given
+ERROR too_many_pos_kwonly1 TypeError | bind_defaults() takes from 1 to 2 positional arguments but 3 positional arguments (and 1 keyword-only argument) were given
+ERROR too_many_pos_kwonly2 TypeError | bind_defaults() takes from 1 to 2 positional arguments but 3 positional arguments (and 2 keyword-only arguments) were given
+ERROR missing_pos TypeError | bind_simple() missing 1 required positional argument: 'x'
+ERROR missing_pos2 TypeError | bind_two() missing 2 required positional arguments: 'a' and 'b'
+ERROR multiple_values TypeError | bind_simple() got multiple values for argument 'x'
+ERROR unexpected_kw TypeError | bind_simple() got an unexpected keyword argument 'z'
+ERROR posonly_kw TypeError | bind_posonly() got some positional-only arguments passed as keyword arguments: 'a'
+ERROR missing_kwonly TypeError | bind_required_kw() missing 1 required keyword-only argument: 'req'
+ERROR class_missing TypeError | BindMethods.__init__() missing 1 required positional argument: 'x'
+ERROR class_too_many TypeError | BindMethods.__init__() takes from 2 to 3 positional arguments but 4 were given
+ERROR class_unexpected TypeError | BindMethods.__init__() got an unexpected keyword argument 'z'
+ERROR method_missing TypeError | BindMethods.m() missing 1 required positional argument: 'a'
+ERROR method_too_many TypeError | BindMethods.m() takes from 2 to 3 positional arguments but 4 were given
+ERROR method_unexpected TypeError | BindMethods.m() got an unexpected keyword argument 'z'
+ERROR classmethod_too_many TypeError | BindMethods.cm() takes 2 positional arguments but 3 were given
+ERROR staticmethod_missing TypeError | BindMethods.sm() missing 1 required positional argument: 'x'
+ERROR lambda_missing TypeError | <lambda>.<locals>.<lambda>() missing 1 required positional argument: 'q'
+ERROR partial_too_many TypeError | bind_simple() takes from 1 to 2 positional arguments but 3 were given
+ERROR prop_set AttributeError | property 'p' of 'PropErr' object has no setter
+ERROR prop_del AttributeError | property 'p' of 'PropErr' object has no deleter
+ERROR missing_attr_method AttributeError | 'PropErr' object has no attribute 'nope'
+TRACE_NESTED
+Traceback (most recent call last):
+  File "program.py", line 526, in <module>
+    trace_outer()
+  File "program.py", line 522, in trace_outer
+    return trace_inner("nested failure")
+  File "program.py", line 518, in trace_inner
+    raise ValueError(message)
+ValueError: nested failure
+TRACE_METHOD
+Traceback (most recent call last):
+  File "program.py", line 540, in <module>
+    TraceMethods().outer()
+  File "program.py", line 533, in outer
+    return self.inner()
+  File "program.py", line 536, in inner
+    return trace_inner("method failure")
+  File "program.py", line 518, in trace_inner
+    raise ValueError(message)
+ValueError: method failure
+TRACE_PROPERTY
+Traceback (most recent call last):
+  File "program.py", line 552, in <module>
+    TraceProps().bad
+  File "program.py", line 548, in bad
+    return trace_inner("property failure")
+  File "program.py", line 518, in trace_inner
+    raise ValueError(message)
+ValueError: property failure
+TRACE_CLOSURE
+Traceback (most recent call last):
+  File "program.py", line 566, in <module>
+    trace_closure()
+  File "program.py", line 559, in closure_inner
+    raise ValueError("closure failure")
+ValueError: closure failure
+TRACE_INIT
+Traceback (most recent call last):
+  File "program.py", line 579, in <module>
+    TraceInit(-1)
+  File "program.py", line 574, in __init__
+    raise ValueError("init failure")
+ValueError: init failure
+TRACE_FINALLY
+Traceback (most recent call last):
+  File "program.py", line 594, in <module>
+    trace_finally()
+  File "program.py", line 588, in trace_finally
+    trace_inner("finally failure")
+  File "program.py", line 518, in trace_inner
+    raise ValueError(message)
+ValueError: finally failure
+finally_log ['finally ran']
+TRACE_CHAIN
+Traceback (most recent call last):
+  File "program.py", line 602, in trace_chain_outer
+    trace_inner("cause failure")
+  File "program.py", line 518, in trace_inner
+    raise ValueError(message)
+ValueError: cause failure
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "program.py", line 608, in <module>
+    trace_chain_outer()
+  File "program.py", line 604, in trace_chain_outer
+    raise RuntimeError("wrapper failure") from exc
+RuntimeError: wrapper failure
+TRACE_SUPER
+Traceback (most recent call last):
+  File "program.py", line 629, in <module>
+    TraceLeaf().go()
+  File "program.py", line 625, in go
+    return super().go()
+  File "program.py", line 620, in go
+    return super().go()
+  File "program.py", line 615, in go
+    return trace_inner("super failure")
+  File "program.py", line 518, in trace_inner
+    raise ValueError(message)
+ValueError: super failure
+trace_gen_first 1
+TRACE_GENERATOR
+Traceback (most recent call last):
+  File "program.py", line 642, in <module>
+    next(gen)
+  File "program.py", line 636, in trace_generator
+    trace_inner("generator failure")
+  File "program.py", line 518, in trace_inner
+    raise ValueError(message)
+ValueError: generator failure
+frame_names ['collect_frame_names', 'frame_caller', 'frame_outer', '<module>']
+lineno_function 672
+lineno_property ('where', 682, '<module>')
+sig_unbound (self, a, b=2, *, c=3)
+sig_bound (a, b=2, *, c=3)
+sig_cm (x, y=2)
+sig_cm_instance (x, y=2)
+sig_sm (x, y=1)
+sig_wraps (a, b=1)
+sig_wraps_method_unbound (self, k, z=9)
+sig_wraps_method_bound (k, z=9)
+inspect_kinds True True False True False False True True False True True

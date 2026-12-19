@@ -1,0 +1,398 @@
+construct empty 0j 0j complex 0.0 0.0
+construct int (1+0j) (1+0j) complex 1.0 0.0
+construct two ints (1+2j) (1+2j) complex 1.0 2.0
+construct two floats (1.5-2.25j) (1.5-2.25j) complex 1.5 -2.25
+construct string basic (1+2j) (1+2j) complex 1.0 2.0
+construct string '1+2j' (1+2j) (1+2j) complex 1.0 2.0
+construct string ' (1e-3-2.5e+2j) ' (0.001-250j) (0.001-250j) complex 0.001 -250.0
+construct string '(1+2j)' (1+2j) (1+2j) complex 1.0 2.0
+construct string '(+1-2j)' (1-2j) (1-2j) complex 1.0 -2.0
+construct string '(-2j)' -2j -2j complex 0.0 -2.0
+construct string '  3.5  ' (3.5+0j) (3.5+0j) complex 3.5 0.0
+construct string 'j' 1j 1j complex 0.0 1.0
+construct string '-j' -1j -1j complex 0.0 -1.0
+construct string '+j' 1j 1j complex 0.0 1.0
+construct string '3J' 3j 3j complex 0.0 3.0
+construct string '1e3+2e-3j' (1000+0.002j) (1000+0.002j) complex 1000.0 0.002
+construct string '(+inf-infj)' (inf-infj) (inf-infj) complex inf -inf
+construct string 'nanj' nanj nanj complex 0.0 nan
+construct string '-infj' -infj -infj complex 0.0 -inf
+construct string 'infinity' (inf+0j) (inf+0j) complex inf 0.0
+construct malformed '' error ValueError complex() arg is a malformed string
+construct malformed '   ' error ValueError complex() arg is a malformed string
+construct malformed '1+2' error ValueError complex() arg is a malformed string
+construct malformed '1 + 2j' error ValueError complex() arg is a malformed string
+construct malformed '1+2i' error ValueError complex() arg is a malformed string
+construct malformed 'j+1' error ValueError complex() arg is a malformed string
+construct malformed '(1+2j' error ValueError complex() arg is a malformed string
+construct malformed '1+2j)' error ValueError complex() arg is a malformed string
+construct malformed '1+2jj' error ValueError complex() arg is a malformed string
+construct malformed '++j' error ValueError complex() arg is a malformed string
+construct malformed '( 1 +2j )' error ValueError complex() arg is a malformed string
+construct bool true (1+0j) (1+0j) complex 1.0 0.0
+construct bool false 0j 0j complex 0.0 0.0
+construct boolean pair (1+1j) (1+1j) complex 1.0 1.0
+construct from int (42+0j) (42+0j) complex 42.0 0.0
+construct from negative int (-5+0j) (-5+0j) complex -5.0 0.0
+construct from float (-2.5+0j) (-2.5+0j) complex -2.5 0.0
+construct from negative zero float (-0+0j) (-0+0j) complex -0.0 0.0
+construct from string real (3.5+0j) (3.5+0j) complex 3.5 0.0
+construct from string exponent (0.001+0j) (0.001+0j) complex 0.001 0.0
+construct copy complex (1+2j) (1+2j) complex 1.0 2.0
+construct copy signed complex (-0+4.5j) (-0+4.5j) complex -0.0 4.5
+construct copy literal (1+2j) (1+2j) complex 1.0 2.0
+construct kw real (1+0j) (1+0j) complex 1.0 0.0
+construct kw imag 2j 2j complex 0.0 2.0
+construct kw both (1+2j) (1+2j) complex 1.0 2.0
+construct kw reverse order (1+2j) (1+2j) complex 1.0 2.0
+construct positional real kw imag (1+2j) (1+2j) complex 1.0 2.0
+construct bad list error TypeError complex() argument must be a string or a number, not list
+construct bad none error TypeError complex() argument must be a string or a number, not NoneType
+construct bad imag list error TypeError complex() argument 'imag' must be a real number, not list
+construct bad three args error TypeError complex() takes at most 2 arguments (3 given)
+construct bad duplicate real error TypeError argument for complex() given by name ('real') and position (1)
+construct bad extra kw error TypeError complex() takes at most 2 keyword arguments (3 given)
+construct bad z kw error TypeError complex() got an unexpected keyword argument 'z'
+construct bad real str kw error TypeError complex() argument 'real' must be a real number, not str
+construct bad imag list kw error TypeError complex() argument 'imag' must be a real number, not list
+construct bad string with positional imag error TypeError complex() argument 'real' must be a real number, not str
+value 1+2j repr (1+2j) str (1+2j) real 1.0 float imag 2.0 float
+value 0j repr 0j str 0j real 0.0 float imag 0.0 float
+value unary -0j repr (-0-0j) str (-0-0j) real -0.0 float imag -0.0 float
+value string -0j repr -0j str -0j real 0.0 float imag -0.0 float
+value complex(0,-0.0) repr -0j str -0j real 0.0 float imag -0.0 float
+value complex(-0.0,0.0) repr (-0+0j) str (-0+0j) real -0.0 float imag 0.0 float
+value complex(-0.0,-0.0) repr (-0-0j) str (-0-0j) real -0.0 float imag -0.0 float
+value integral components repr (1+2j) str (1+2j) real 1.0 float imag 2.0 float
+value halves repr (1.5-2.5j) str (1.5-2.5j) real 1.5 float imag -2.5 float
+value nan inf repr (nan+infj) str (nan+infj) real nan float imag inf float
+value -inf -nan repr (-inf+nanj) str (-inf+nanj) real -inf float imag nan float
+value nan inf stored repr (nan+infj) str (nan+infj) real nan float imag inf float
+attr set real error AttributeError readonly attribute
+attr set imag error AttributeError readonly attribute
+attr del real error AttributeError readonly attribute
+attr del imag error AttributeError readonly attribute
+attr still intact (1+2j) 1.0 2.0
+method conjugate ok (1-2j) complex
+abs 3+4j ok 5.0 float
+abs z ok 2.23606797749979 float
+abs special ok inf float
+add complex ok (4-2j) complex
+sub complex ok (-2+6j) complex
+mul complex ok (11+2j) complex
+div complex ok (-0.2+0.4j) complex
+div by 0j error ZeroDivisionError division by zero
+div by 0.0 error ZeroDivisionError division by zero
+div by 0 error ZeroDivisionError division by zero
+div zero by zero error ZeroDivisionError division by zero
+z + 1 ok (2+2j) complex
+1 + z ok (2+2j) complex
+z * 2.5 ok (2.5+5j) complex
+2.5 * z ok (2.5+5j) complex
+1j * x ok 3j complex
+1j * z ok (-2+1j) complex
+unary minus z ok (-1-2j) complex
+unary minus zero ok (-0-0j) complex
+unary plus z ok (1+2j) complex
+unary plus signed zero ok (-0-0j) complex
+z ** 2 ok (-3+4j) complex
+z ** 3 ok (-11-2j) complex
+z ** -1 ok (0.2-0.4j) complex
+z ** 0.5 ok (1.272019649514069+0.7861513777574233j) complex
+z ** 1j ok (0.2291401859804338+0.23817011512167555j) complex
+z ** 2.0 ok (-3+4j) complex
+z ** complex(1,1) ok (-0.24720004426291722+0.6964504870825432j) complex
+complex(2,0) ** 3 ok (8+0j) complex
+complex(2,0) ** 3.0 ok (8+0j) complex
+complex(2,0) ** complex(1,0) ok (2+0j) complex
+2 ** 1j ok (0.7692389013639721+0.6389612763136348j) complex
+2.0 ** 1j ok (0.7692389013639721+0.6389612763136348j) complex
+0j ** 0 ok (1+0j) complex
+0j ** 0.0 ok (1+0j) complex
+0j ** 0j ok (1+0j) complex
+0j ** -1 error ZeroDivisionError zero to a negative or complex power
+0j ** -1.0 error ZeroDivisionError zero to a negative or complex power
+0j ** complex(-1,0) error ZeroDivisionError zero to a negative or complex power
+0j ** -1j error ZeroDivisionError zero to a negative or complex power
+ordering complex < error TypeError '<' not supported between instances of 'complex' and 'complex'
+ordering complex <= error TypeError '<=' not supported between instances of 'complex' and 'complex'
+ordering complex > error TypeError '>' not supported between instances of 'complex' and 'complex'
+ordering complex >= error TypeError '>=' not supported between instances of 'complex' and 'complex'
+ordering complex < float error TypeError '<' not supported between instances of 'complex' and 'float'
+ordering complex <= float error TypeError '<=' not supported between instances of 'complex' and 'float'
+ordering complex > float error TypeError '>' not supported between instances of 'complex' and 'float'
+ordering complex >= float error TypeError '>=' not supported between instances of 'complex' and 'float'
+ordering float < complex error TypeError '<' not supported between instances of 'float' and 'complex'
+equality equal True
+equality not equal False
+equality different equals False
+equality different not equals True
+equality complex(3,0) == 3 True
+equality complex(1,0) == 1.0 True
+equality complex(1,2) != 1 True
+equality complex(0,0) == False True
+equality complex(1,0) == True True
+equality 3 == complex(3,0) True
+equality 1.0 == complex(1,0) True
+equality signed zero equal True
+equality nan not equal False
+equality inf equal True
+hash raw [('0j', 0), ('1+0j', 1), ('1+2j', 2000007), ('3+0j', 3), ('halves', 4611686018429387911), ('integral float', 1152921504606846977), ('signed zero', 0), ('signed imag zero', 0)]
+hash real pairs [('int zero', 0, 0, True), ('int one', 1, 1, True), ('int negative', -2, -2, True), ('int three', 3, 3, True), ('float', 1152921504606846977, 1152921504606846977, True), ('float negative', -2, -2, True), ('bool true', 1, 1, True), ('bool false', 0, 0, True)]
+hash numeric interop True True
+dict lookup (3+0j) int
+dict lookup 3 int
+dict lookup (1+0j) float
+dict lookup 1 float
+dict lookup True float
+dict lookup (1+2j) complex
+dict lookup (4+0j) missing
+dict complex insert four 4
+set membership [('(3+0j)', True), ('3', True), ('(1+0j)', True), ('True', True), ('(1+2j)', True), ('(4+0j)', False)]
+set equality True 3 3
+format str 1+2j '(1+2j)'
+format default 1+2j '(1+2j)'
+format 1+2j '' '(1+2j)'
+format 1+2j 'g' '1+2j'
+format 1+2j '.2f' '1.00+2.00j'
+format 1+2j '>10' '    (1+2j)'
+format 1+2j '+.1f' '+1.0+2.0j'
+format 1+2j '10.1f' '  1.0+2.0j'
+format 1+2j ',' '(1+2j)'
+format 1+2j '_' '(1+2j)'
+format 1+2j '#' '(1.+2.j)'
+format 1+2j 'e' '1.000000e+00+2.000000e+00j'
+format 1+2j '.3g' '1+2j'
+format 1+2j 'n' '1+2j'
+format 1+2j 'f' '1.000000+2.000000j'
+format 1+2j 'F' '1.000000+2.000000j'
+format 1+2j 'G' '1+2j'
+format 1+2j 'E' '1.000000E+00+2.000000E+00j'
+format str halves '(1.5-2.5j)'
+format default halves '(1.5-2.5j)'
+format halves '' '(1.5-2.5j)'
+format halves 'g' '1.5-2.5j'
+format halves '.2f' '1.50-2.50j'
+format halves '>10' '(1.5-2.5j)'
+format halves '+.1f' '+1.5-2.5j'
+format halves '10.1f' '  1.5-2.5j'
+format halves ',' '(1.5-2.5j)'
+format halves '_' '(1.5-2.5j)'
+format halves '#' '(1.5-2.5j)'
+format halves 'e' '1.500000e+00-2.500000e+00j'
+format halves '.3g' '1.5-2.5j'
+format halves 'n' '1.5-2.5j'
+format halves 'f' '1.500000-2.500000j'
+format halves 'F' '1.500000-2.500000j'
+format halves 'G' '1.5-2.5j'
+format halves 'E' '1.500000E+00-2.500000E+00j'
+format str negzero '(-0-0j)'
+format default negzero '(-0-0j)'
+format negzero '' '(-0-0j)'
+format negzero 'g' '-0-0j'
+format negzero '.2f' '-0.00-0.00j'
+format negzero '>10' '   (-0-0j)'
+format negzero '+.1f' '-0.0-0.0j'
+format negzero '10.1f' ' -0.0-0.0j'
+format negzero ',' '(-0-0j)'
+format negzero '_' '(-0-0j)'
+format negzero '#' '(-0.-0.j)'
+format negzero 'e' '-0.000000e+00-0.000000e+00j'
+format negzero '.3g' '-0-0j'
+format negzero 'n' '-0-0j'
+format negzero 'f' '-0.000000-0.000000j'
+format negzero 'F' '-0.000000-0.000000j'
+format negzero 'G' '-0-0j'
+format negzero 'E' '-0.000000E+00-0.000000E+00j'
+format str negzero imag '-0j'
+format default negzero imag '-0j'
+format negzero imag '' '-0j'
+format negzero imag 'g' '0-0j'
+format negzero imag '.2f' '0.00-0.00j'
+format negzero imag '>10' '       -0j'
+format negzero imag '+.1f' '+0.0-0.0j'
+format negzero imag '10.1f' '  0.0-0.0j'
+format negzero imag ',' '-0j'
+format negzero imag '_' '-0j'
+format negzero imag '#' '-0.j'
+format negzero imag 'e' '0.000000e+00-0.000000e+00j'
+format negzero imag '.3g' '0-0j'
+format negzero imag 'n' '0-0j'
+format negzero imag 'f' '0.000000-0.000000j'
+format negzero imag 'F' '0.000000-0.000000j'
+format negzero imag 'G' '0-0j'
+format negzero imag 'E' '0.000000E+00-0.000000E+00j'
+format str nan inf '(nan+infj)'
+format default nan inf '(nan+infj)'
+format nan inf '' '(nan+infj)'
+format nan inf 'g' 'nan+infj'
+format nan inf '.2f' 'nan+infj'
+format nan inf '>10' '(nan+infj)'
+format nan inf '+.1f' '+nan+infj'
+format nan inf '10.1f' '  nan+infj'
+format nan inf ',' '(nan+infj)'
+format nan inf '_' '(nan+infj)'
+format nan inf '#' '(nan+infj)'
+format nan inf 'e' 'nan+infj'
+format nan inf '.3g' 'nan+infj'
+format nan inf 'n' 'nan+infj'
+format nan inf 'f' 'nan+infj'
+format nan inf 'F' 'NAN+INFj'
+format nan inf 'G' 'NAN+INFj'
+format nan inf 'E' 'NAN+INFj'
+format str neg inf nan '(-inf+nanj)'
+format default neg inf nan '(-inf+nanj)'
+format neg inf nan '' '(-inf+nanj)'
+format neg inf nan 'g' '-inf+nanj'
+format neg inf nan '.2f' '-inf+nanj'
+format neg inf nan '>10' '(-inf+nanj)'
+format neg inf nan '+.1f' '-inf+nanj'
+format neg inf nan '10.1f' ' -inf+nanj'
+format neg inf nan ',' '(-inf+nanj)'
+format neg inf nan '_' '(-inf+nanj)'
+format neg inf nan '#' '(-inf+nanj)'
+format neg inf nan 'e' '-inf+nanj'
+format neg inf nan '.3g' '-inf+nanj'
+format neg inf nan 'n' '-inf+nanj'
+format neg inf nan 'f' '-inf+nanj'
+format neg inf nan 'F' '-INF+NANj'
+format neg inf nan 'G' '-INF+NANj'
+format neg inf nan 'E' '-INF+NANj'
+format error 1+2j '%' ValueError Unknown format code '%' for object of type 'complex'
+format error 1+2j 's' ValueError Unknown format code 's' for object of type 'complex'
+format error 1+2j '0>10' ValueError Zero padding is not allowed in complex format specifier
+format error 1+2j '010' ValueError Zero padding is not allowed in complex format specifier
+format error 1+2j '=10' ValueError '=' alignment flag is not allowed in complex format specifier
+format error 1+2j '0=10' ValueError Zero padding is not allowed in complex format specifier
+format error halves '%' ValueError Unknown format code '%' for object of type 'complex'
+format error halves 's' ValueError Unknown format code 's' for object of type 'complex'
+format error halves '0>10' ValueError Zero padding is not allowed in complex format specifier
+format error halves '010' ValueError Zero padding is not allowed in complex format specifier
+format error halves '=10' ValueError '=' alignment flag is not allowed in complex format specifier
+format error halves '0=10' ValueError Zero padding is not allowed in complex format specifier
+format error negzero '%' ValueError Unknown format code '%' for object of type 'complex'
+format error negzero 's' ValueError Unknown format code 's' for object of type 'complex'
+format error negzero '0>10' ValueError Zero padding is not allowed in complex format specifier
+format error negzero '010' ValueError Zero padding is not allowed in complex format specifier
+format error negzero '=10' ValueError '=' alignment flag is not allowed in complex format specifier
+format error negzero '0=10' ValueError Zero padding is not allowed in complex format specifier
+format error negzero imag '%' ValueError Unknown format code '%' for object of type 'complex'
+format error negzero imag 's' ValueError Unknown format code 's' for object of type 'complex'
+format error negzero imag '0>10' ValueError Zero padding is not allowed in complex format specifier
+format error negzero imag '010' ValueError Zero padding is not allowed in complex format specifier
+format error negzero imag '=10' ValueError '=' alignment flag is not allowed in complex format specifier
+format error negzero imag '0=10' ValueError Zero padding is not allowed in complex format specifier
+format error nan inf '%' ValueError Unknown format code '%' for object of type 'complex'
+format error nan inf 's' ValueError Unknown format code 's' for object of type 'complex'
+format error nan inf '0>10' ValueError Zero padding is not allowed in complex format specifier
+format error nan inf '010' ValueError Zero padding is not allowed in complex format specifier
+format error nan inf '=10' ValueError '=' alignment flag is not allowed in complex format specifier
+format error nan inf '0=10' ValueError Zero padding is not allowed in complex format specifier
+format error neg inf nan '%' ValueError Unknown format code '%' for object of type 'complex'
+format error neg inf nan 's' ValueError Unknown format code 's' for object of type 'complex'
+format error neg inf nan '0>10' ValueError Zero padding is not allowed in complex format specifier
+format error neg inf nan '010' ValueError Zero padding is not allowed in complex format specifier
+format error neg inf nan '=10' ValueError '=' alignment flag is not allowed in complex format specifier
+format error neg inf nan '0=10' ValueError Zero padding is not allowed in complex format specifier
+subclass exact type True
+subclass isinstance C True
+subclass isinstance complex True
+subclass type is complex False
+subclass repr str (1+2j) (1+2j)
+subclass real imag 1.0 2.0 float float
+subclass conjugate (1-2j) complex
+subclass add 1 (2+2j) complex
+subclass format .1f '1.0+2.0j'
+subclass format empty '(1+2j)'
+subclass equality True True False
+subclass hash True
+subclass getnewargs (1.0, 2.0)
+subclass from string (1+2j) C
+subclass empty 0j C
+subclass one arg (3.5+0j) C
+construct subclass kw (1+2j) (1+2j) C 1.0 2.0
+subclass attr set real error AttributeError readonly attribute
+subclass bad three args error TypeError complex() takes at most 2 arguments (3 given)
+subclass bad list error TypeError complex() argument must be a string or a number, not list
+subclass bad none error TypeError complex() argument must be a string or a number, not NoneType
+subclass bad string error ValueError complex() arg is a malformed string
+subclass bad kw error TypeError complex() argument 'real' must be a real number, not str
+subclass mro ('C', 'complex', 'object')
+subclass bases ('complex',)
+protocol type is complex True
+protocol type is builtins.complex True
+protocol isinstance complex True
+protocol isinstance Number True
+protocol isinstance Complex True
+protocol isinstance tuple True
+protocol isinstance object True
+protocol class is complex True
+protocol complex name module complex builtins
+protocol complex mro ('complex', 'object')
+protocol complex bases ('object',)
+protocol issubclass Number True
+protocol issubclass Complex True
+newargs normal (1.0, 2.0) tuple True
+newargs zero (0.0, 0.0) tuple True
+newargs negzero both (-0.0, -0.0) tuple True
+newargs negzero imag (0.0, -0.0) tuple True
+newargs nan inf (nan, inf) tuple True
+newargs neg inf nan (-inf, nan) tuple True
+newargs large small (1e+300, -1e-300) tuple True
+copy normal (1+2j) True True True
+deepcopy normal (1+2j) True True True
+pickle normal (1+2j) True True True 1.0 2.0
+copy zero 0j True True True
+deepcopy zero 0j True True True
+pickle zero 0j True True True 0.0 0.0
+copy negzero both (-0-0j) True True True
+deepcopy negzero both (-0-0j) True True True
+pickle negzero both (-0-0j) True True True -0.0 -0.0
+copy negzero imag -0j True True True
+deepcopy negzero imag -0j True True True
+pickle negzero imag -0j True True True 0.0 -0.0
+copy nan inf (nan+infj) False True True
+deepcopy nan inf (nan+infj) False True True
+pickle nan inf (nan+infj) False True True nan inf
+copy neg inf nan (-inf+nanj) False True True
+deepcopy neg inf nan (-inf+nanj) False True True
+pickle neg inf nan (-inf+nanj) False True True -inf nan
+copy large small (1e+300-1e-300j) True True True
+deepcopy large small (1e+300-1e-300j) True True True
+pickle large small (1e+300-1e-300j) True True True 1e+300 -1e-300
+pickle container equal True
+pickle container list (1+2j) ((3+4j), 0j) (3+4j)
+pickle container dict (-1-2j) (5.5-0.5j)
+pickle container set ['(-0+0j)', '(1+2j)', '(3+4j)']
+deepcopy container equal True
+deepcopy container list (1+2j) ((3+4j), 0j) (3+4j)
+deepcopy container dict (-1-2j) (5.5-0.5j)
+deepcopy container set ['(-0+0j)', '(1+2j)', '(3+4j)']
+deepcopy container no alias (-1-2j) 99
+pickle special list ['(nan+infj)', '(-inf+nanj)', '(-0-0j)']
+deepcopy special list ['(nan+infj)', '(-inf+nanj)', '(-0-0j)']
+cmath sqrt -1 ok 1j complex
+cmath sqrt z ok (1.272019649514069+0.7861513777574233j) complex
+cmath sqrt neg real ok 2j complex
+cmath exp 1j ok (0.5403023058681398+0.8414709848078965j) complex
+cmath log -1 ok 3.141592653589793j complex
+cmath phase ok 0.7853981633974483 float
+cmath phase zero ok 0.0 float
+cmath polar (1.4142135623730951, 0.7853981633974483) tuple float 1.4142135623730951 float 0.7853981633974483
+cmath rect ok (-0.4161468365471424+0.9092974268256817j) complex
+cmath rect zero ok 0j complex
+cmath isnan normal ok False bool
+cmath isnan nan ok True bool
+cmath isnan inf ok False bool
+cmath isfinite normal ok True bool
+cmath isfinite inf ok False bool
+cmath isfinite nan ok False bool
+cmath isinf normal ok False bool
+cmath isinf inf ok True bool
+cmath isinf neg imag ok True bool
+cmath isclose equal ok True bool
+cmath isclose abs tol ok True bool
+cmath isclose far ok False bool
+cmath isclose nan ok False bool
+cmath isclose rel tol ok True bool
+cmath isclose int ok True bool

@@ -2797,14 +2797,15 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
             }
         }
         // Mapping views are not constructible from Python:
-        // `type({}.keys())()` raises TypeError in CPython.
-        if let Some(name) = value::class_display_name(function) {
-            if matches!(name, "dict_keys" | "dict_items" | "dict_values") {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    &format!("cannot create '{name}' instances"),
-                );
-            }
+        // `type({}.keys())()` raises TypeError in CPython. Only the native
+        // view classes carry the marker; a user class with the same name is
+        // an ordinary constructible class.
+        if value::is_native_dict_view_class(function) {
+            let name = value::class_display_name(function).unwrap_or("dict_keys");
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!("cannot create '{name}' instances"),
+            );
         }
         // `type(f)(code, globals[, name])` is `types.FunctionType`: the cached
         // `function` class is callable as a constructor, not only through the
@@ -4452,7 +4453,7 @@ pub(crate) fn call_kw(
         // blank `KIND_INSTANCE` with no scalar payload (whose repr recurses).
         // A subclass inheriting `complex.__new__` shares the same payload and
         // then runs its own `__init__` when it defines one.
-        if complex_class() == class {
+        if value::is_native_complex_class(class) {
             return complex_new_keyword(argc, argv, kwargc, kw_argv);
         }
         if let Some(("complex", native)) = value::native_scalar_base(class) {
@@ -4600,12 +4601,10 @@ pub(crate) fn call_kw(
             return value::partial_new_with_keywords(target, bound.to_vec(), keywords);
         }
         // `datetime.date(...)`, `datetime.timedelta(days=...)`, ... bind their
-        // declared parameters by name. The name check keeps the registry
-        // lookups off the hot path for ordinary user classes.
-        if matches!(
-            value::class_display_name(class),
-            Some("date" | "time" | "datetime" | "timedelta" | "timezone" | "tzinfo")
-        ) {
+        // declared parameters by name. The marker identifies the native value
+        // classes without consulting a display name or the registry for an
+        // ordinary user class.
+        if value::is_native_date_class(class) {
             if let Some(result) = crate::modules::datetime::instantiate_kw(class, args, &keywords) {
                 return result;
             }
@@ -4614,30 +4613,17 @@ pub(crate) fn call_kw(
         // and `type()` identity), so calling a stored `io.FileIO` runs the
         // matching module-level factory. A user subclass is not the cached
         // class and keeps the ordinary class path.
-        if matches!(
-            value::class_display_name(class),
-            Some(
-                "FileIO"
-                    | "BufferedReader"
-                    | "BufferedWriter"
-                    | "BufferedRandom"
-                    | "StringIO"
-                    | "BytesIO"
-                    | "TextIOWrapper"
-                    | "IncrementalNewlineDecoder"
-            )
-        ) {
+        if value::is_native_io_class(class) {
             if let Some(result) = crate::modules::io_instantiate(class, args, &keywords) {
                 return result;
             }
         }
         // `socket.SocketType`/`socket.socket` is the cached class `type()`
         // reports for sockets; its constructor is the socket factory, with
-        // `family`/`type`/`proto` bound by name. The native class cache is
-        // per-thread, so a value stored in the module namespace can name an
-        // equivalent sibling class from the importing thread; accept any
-        // native class spelled `socket` rather than one cached instance.
-        if value::class_display_name(class) == Some("socket") {
+        // `family`/`type`/`proto` bound by name. The class carries a marker
+        // so any native sibling class minted by another thread's cache is
+        // recognized while a user class named `socket` is not.
+        if crate::modules::socket::is_socket_class(class) {
             return crate::modules::socket::call_kw("socket", "socket", args, keywords);
         }
         if value::is_semlock_class(class) {
@@ -4648,32 +4634,23 @@ pub(crate) fn call_kw(
         // The cached `builtins.frozendict` class builds an immutable mapping
         // instance (its keywords are data entries) instead of a blank native
         // instance.
-        if value::class_display_name(class) == Some("frozendict")
-            && globals::registry_get("builtins.frozendict") == Some(class)
-        {
+        if value::is_native_frozendict_class(class) {
             return crate::modules::builtins::frozendict_instantiate(args, &keywords);
         }
         // `collections.defaultdict`'s module value is a class (it carries the
         // `__repr__` that `pprint` keys its dispatch table by), so calling the
         // value must still run the real constructor.
-        if value::class_display_name(class) == Some("defaultdict")
-            && globals::registry_get("collections.defaultdict.class") == Some(class)
-        {
+        if value::is_native_defaultdict_class(class) {
             return crate::modules::collections::call_kw("defaultdict", args, &keywords);
         }
         // `codecs.CodecInfo(...)` builds the native codec-registry entry.
-        if value::class_display_name(class) == Some("CodecInfo")
-            && globals::registry_get("codecs.CodecInfo.class") == Some(class)
-        {
+        if value::is_native_codecinfo_class(class) {
             return crate::modules::codecs_codecinfo_new(args, &keywords);
         }
         // The `pathlib` pure-path classes construct the same native `Path`
         // value as `pathlib.Path`; the helper validates the identity and the
         // platform-specific `PosixPath`/`WindowsPath` rules.
-        if matches!(
-            value::class_display_name(class),
-            Some("PurePath" | "PosixPath" | "WindowsPath" | "PurePosixPath" | "PureWindowsPath")
-        ) {
+        if value::is_native_pathlib_class(class) {
             if let Some(result) = modules::pathlib_instantiate(class, args, &keywords) {
                 return result;
             }
@@ -6865,20 +6842,25 @@ impl ContainerNew {
 /// namespace materialisation clears a swallowed exception through
 /// `exc::init`). A second class object for the same type then exists, and a
 /// subclass created before that point keeps the first one in its MRO. Both
-/// are the same Python type: they carry the identical native `__new__` slot,
-/// which no Python-level class can reproduce under the type's name.
+/// are the same Python type: they carry the identical native `__new__` slot
+/// and the native builtin marker, which a user class sharing the type's name
+/// does not.
 fn is_native_container_class(class: i64, kind: ContainerNew) -> bool {
-    if class == value::native_class(kind.name()) {
+    if value::native_builtin_class_name(class) != Some(kind.name()) {
+        return false;
+    }
+    // `bytearray` carries no `__new__` slot in `builtin_new_function`; its
+    // own builtin marker plus the native class's frozen name is its identity.
+    if matches!(kind, ContainerNew::ByteArray) {
         return true;
     }
-    value::class_display_name(class) == Some(kind.name())
-        && value::class_own_lookup(class, "__new__").is_some_and(|entry| {
-            let function = match entry {
-                value::ClassEntry::Method(_, function) => function,
-                value::ClassEntry::Attr(item) => item,
-            };
-            value::function_full_entry(function) == kind.new_entry()
-        })
+    value::class_own_lookup(class, "__new__").is_some_and(|entry| {
+        let function = match entry {
+            value::ClassEntry::Method(_, function) => function,
+            value::ClassEntry::Attr(item) => item,
+        };
+        value::function_full_entry(function) == kind.new_entry()
+    })
 }
 
 /// Resolves the `cls` operand of a builtin `__new__` slot.
@@ -7400,22 +7382,22 @@ fn call_user_new(class: i64, args: &[i64], keywords: &[(String, i64)]) -> Option
 pub(crate) fn container_instance_new(class: i64, argc: usize, argv: *const i64) -> Option<i64> {
     let state = value::as_class(class)?;
     let base = state.mro.iter().find_map(|&ancestor| {
-        let name = value::class_display_name(ancestor)?;
-        match name {
-            "tuple" => Some(ContainerNew::Tuple),
-            "list" => Some(ContainerNew::List),
-            "set" => Some(ContainerNew::Set),
-            "frozenset" => Some(ContainerNew::Frozenset),
-            "bytearray" => Some(ContainerNew::ByteArray),
-            _ => None,
-        }
+        [
+            ContainerNew::Tuple,
+            ContainerNew::List,
+            ContainerNew::Set,
+            ContainerNew::Frozenset,
+            ContainerNew::ByteArray,
+        ]
+        .into_iter()
+        .find(|&kind| is_native_container_class(ancestor, kind))
     })?;
     // Subclasses without their own `__new__` share the native storage.
     // namedtuple and friends define `__new__`, so the guard below keeps their
     // generated construction path while a plain `class A(tuple)` allocates
     // tuple storage like CPython.
     // The exact native class takes the normal builtin constructor path.
-    if value::class_display_name(class) == Some(base.name()) {
+    if is_native_container_class(class, base) {
         return None;
     }
     // A subclass with its own compiled `__new__` (namedtuple, dataclass-like
@@ -7707,53 +7689,6 @@ thread_local! {
         const { [const { std::cell::Cell::new(NO_PLAN) }; INIT_PLAN_SLOTS] };
 }
 
-/// Names the generic path dispatches to native factories (by display name).
-fn is_special_native_class_name(name: &str) -> bool {
-    matches!(
-        name,
-        "complex"
-            | "slice"
-            | "SSLContext"
-            | "frozendict"
-            | "defaultdict"
-            | "CodecInfo"
-            | "PurePath"
-            | "PosixPath"
-            | "WindowsPath"
-            | "PurePosixPath"
-            | "PureWindowsPath"
-            | "socket"
-            | "date"
-            | "time"
-            | "datetime"
-            | "timedelta"
-            | "timezone"
-            | "tzinfo"
-            | "FileIO"
-            | "BufferedReader"
-            | "BufferedWriter"
-            | "BufferedRandom"
-            | "StringIO"
-            | "BytesIO"
-            | "TextIOWrapper"
-            | "IncrementalNewlineDecoder"
-            | "Pattern"
-            | "Match"
-            | "list"
-            | "tuple"
-            | "set"
-            | "frozenset"
-            | "dict"
-            | "bytearray"
-            | "bytes"
-            | "str"
-            | "int"
-            | "float"
-            | "bool"
-            | "type"
-    )
-}
-
 /// Computed plain-construction plan before it is keyed by class/epoch.
 #[derive(Clone, Copy)]
 struct ComputedInitPlan {
@@ -7838,25 +7773,20 @@ fn compute_init_plan(class: i64) -> Option<ComputedInitPlan> {
         return None;
     }
     // Every ancestor must be `object` or another user class (no native base,
-    // no inherited metaclass, no special factory name).
+    // no inherited metaclass, no native special-class marker).
     for &ancestor in state.mro.iter() {
         if value::is_object_class(ancestor) {
             continue;
         }
-        if value::is_cached_type_class(ancestor) || value::class_metaclass(ancestor) != NONE {
+        if value::is_cached_type_class(ancestor)
+            || value::class_metaclass(ancestor) != NONE
+            || value::is_semlock_class(ancestor)
+        {
             return None;
         }
     }
-    let name = value::class_display_name(class)?;
-    if is_special_native_class_name(name)
-        || matches!(name, "dict_keys" | "dict_items" | "dict_values")
-    {
+    if value::is_special_native_class(class) {
         return None;
-    }
-    for &ancestor in state.mro.iter() {
-        if value::class_display_name(ancestor).is_some_and(is_special_native_class_name) {
-            return None;
-        }
     }
     if crate::modules::typing::is_typeddict_class(class)
         || crate::modules::typing::is_namedtuple_placeholder_class(class)
@@ -8123,11 +8053,6 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
         };
         return modules::types::call("CellType", args);
     }
-    // `complex` and `slice` are native instances of cached classes; calling
-    // the class value must run their constructors instead of allocating a
-    // blank instance. The name check keeps the registry lookup off the hot
-    // path for ordinary user classes.
-    let native_name = value::class_display_name(class);
     // `functools.partial`'s module value is a class so type checks and unions
     // work; calling it constructs the real partial function object.
     if value::is_partial_class(class) {
@@ -8145,7 +8070,11 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
         };
         return value::partial_new(target, bound.to_vec());
     }
-    if native_name == Some("complex") && complex_class() == class {
+    // `complex` and `slice` are native instances of cached classes; calling
+    // the class value must run their constructors instead of allocating a
+    // blank instance. The marker identifies the native class without a
+    // display-name match or a registry lookup on ordinary user classes.
+    if value::is_native_complex_class(class) {
         let args: &[i64] = if argc == 0 {
             &[]
         } else {
@@ -8154,7 +8083,7 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
         };
         return complex_new(args);
     }
-    if native_name == Some("slice") && cached_slice_class() == Some(class) {
+    if value::is_native_slice_class(class) {
         let args: &[i64] = if argc == 0 {
             &[]
         } else {
@@ -8166,7 +8095,7 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
     // `ssl.SSLContext(...)` is a class value (so its classattributes resolve),
     // but calling it must build a context instance, exactly like CPython's
     // `_ssl._SSLContext`.
-    if native_name == Some("SSLContext") && crate::modules::socket::ssl_context_class() == class {
+    if value::is_native_sslcontext_class(class) {
         let args: &[i64] = if argc == 0 {
             &[]
         } else {
@@ -8177,9 +8106,7 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
     }
     // `builtins.frozendict` is a cached native class whose constructor builds
     // an immutable mapping instance instead of allocating a blank instance.
-    if native_name == Some("frozendict")
-        && globals::registry_get("builtins.frozendict") == Some(class)
-    {
+    if value::is_native_frozendict_class(class) {
         let args: &[i64] = if argc == 0 {
             &[]
         } else {
@@ -8190,9 +8117,7 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
     }
     // The `collections.defaultdict` module value is a class for `pprint`'s
     // dispatch keys; calling it runs the real constructor.
-    if native_name == Some("defaultdict")
-        && globals::registry_get("collections.defaultdict.class") == Some(class)
-    {
+    if value::is_native_defaultdict_class(class) {
         let args: &[i64] = if argc == 0 {
             &[]
         } else {
@@ -8202,9 +8127,7 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
         return modules::collections::call("defaultdict", args);
     }
     // `codecs.CodecInfo(...)` builds the native codec-registry entry.
-    if native_name == Some("CodecInfo")
-        && globals::registry_get("codecs.CodecInfo.class") == Some(class)
-    {
+    if value::is_native_codecinfo_class(class) {
         let args: &[i64] = if argc == 0 {
             &[]
         } else {
@@ -8216,10 +8139,7 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
     // The `pathlib` pure-path classes construct the same native `Path` value
     // as `pathlib.Path`; the helper validates the identity and the
     // platform-specific `PosixPath`/`WindowsPath` rules.
-    if matches!(
-        native_name,
-        Some("PurePath" | "PosixPath" | "WindowsPath" | "PurePosixPath" | "PureWindowsPath")
-    ) {
+    if value::is_native_pathlib_class(class) {
         let args: &[i64] = if argc == 0 {
             &[]
         } else {
@@ -8232,9 +8152,10 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
     }
     // `socket.SocketType`/`socket.socket` is the cached class `type()` reports
     // for sockets; calling it runs the socket factory instead of allocating a
-    // blank instance. The native class cache is per-thread, so accept any
-    // class spelled `socket`, not only this thread's cached instance.
-    if native_name == Some("socket") {
+    // blank instance. The class carries a marker so any native sibling class
+    // minted by another thread's cache is recognized while a user class named
+    // `socket` is not.
+    if crate::modules::socket::is_socket_class(class) {
         let args: &[i64] = if argc == 0 {
             &[]
         } else {
@@ -8255,12 +8176,8 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
     // The `datetime` value classes are cached native classes whose instances
     // carry the date/time fields as attributes. Calling the class value runs
     // the CPython constructor (range validation included) instead of
-    // allocating a blank instance. The name check keeps the registry lookups
-    // off the hot path for ordinary user classes.
-    if matches!(
-        native_name,
-        Some("date" | "time" | "datetime" | "timedelta" | "timezone" | "tzinfo")
-    ) {
+    // allocating a blank instance.
+    if value::is_native_date_class(class) {
         let args: &[i64] = if argc == 0 {
             &[]
         } else {
@@ -8273,19 +8190,7 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
     }
     // `io` stream classes are cached class values whose call runs the
     // module-level factory (see the keyword path above).
-    if matches!(
-        native_name,
-        Some(
-            "FileIO"
-                | "BufferedReader"
-                | "BufferedWriter"
-                | "BufferedRandom"
-                | "StringIO"
-                | "BytesIO"
-                | "TextIOWrapper"
-                | "IncrementalNewlineDecoder"
-        )
-    ) {
+    if value::is_native_io_class(class) {
         let args: &[i64] = if argc == 0 {
             &[]
         } else {
@@ -8298,15 +8203,11 @@ fn instantiate(class: i64, argc: usize, argv: *const i64) -> i64 {
     }
     // CPython's `re.Pattern`/`re.Match` are abstract: they exist for
     // `isinstance` and class identity, and cannot be instantiated.
-    if (native_name == Some("Pattern") && value::pattern_class() == class)
-        || (native_name == Some("Match") && value::match_class() == class)
-    {
+    if value::is_native_pattern_class(class) {
+        let name = value::class_display_name(class).unwrap_or("Pattern");
         return exc::raise_with_message(
             TYPE_ERROR,
-            &format!(
-                "cannot create 're.{}' instances",
-                native_name.unwrap_or("Pattern")
-            ),
+            &format!("cannot create 're.{name}' instances"),
         );
     }
     // A user class derived from a native exception class instantiates as a
@@ -14221,7 +14122,7 @@ fn instance_of(value: i64, class: i64) -> bool {
     }
     // `_multiprocessing.SemLock` is not necessarily in the native class cache
     // yet (its class is cached in the module registry), so recognize the
-    // semaphore payload against any class spelled `SemLock` directly.
+    // semaphore payload against the registry class identity.
     if value::as_semlock(value).is_some() && value::is_semlock_class(class) {
         return true;
     }
@@ -14245,9 +14146,13 @@ fn instance_of(value: i64, class: i64) -> bool {
             }
         }
     }
-    // Modules are native objects whose type is the cached `types.ModuleType`
-    // class; they are not `KIND_INSTANCE` values.
-    if value::class_display_name(class) == Some("module") && value::type_name(value) == "module" {
+    // Modules are native objects whose type is the `types.ModuleType` class;
+    // they are not `KIND_INSTANCE` values. The display-name probe only avoids
+    // a registry lookup; the class must be that registry entry.
+    if value::class_display_name(class) == Some("module")
+        && globals::registry_get("types.ModuleType") == Some(class)
+        && value::type_name(value) == "module"
+    {
         return true;
     }
     // Instances (and native scalars registered through their builtin spelling)
@@ -14294,16 +14199,14 @@ fn instance_of(value: i64, class: i64) -> bool {
     if is_protocol_class(class) {
         return protocol_instance_of(value, class);
     }
-    if value::class_display_name(class) == Some("tuple")
+    if value::native_builtin_class_name(class) == Some("tuple")
         && (crate::modules::collections::is_namedtuple_instance(value)
             || crate::modules::time::is_struct_time(value))
     {
         return true;
     }
     if value::as_defaultdict(value).is_some()
-        && (value::is_native_dict_class(class)
-            || (value::is_cached_type_class(class)
-                && value::class_display_name(class) == Some("defaultdict")))
+        && (value::is_native_dict_class(class) || value::is_native_defaultdict_class(class))
     {
         return true;
     }
@@ -14510,7 +14413,7 @@ pub(crate) fn slice_class() -> i64 {
     if let Some(class) = globals::registry_get("builtins.slice") {
         return class;
     }
-    let class = value::class_new(
+    let class = value::class_new_full(
         "slice".to_string(),
         NONE,
         vec![
@@ -14538,7 +14441,11 @@ pub(crate) fn slice_class() -> i64 {
                 "__reduce_ex__".to_string(),
                 native_method(slice_reduce_ex_method, 2, "__reduce_ex__"),
             ),
-        ],
+        ]
+        .into_iter()
+        .map(|(name, function)| (name, function, MethodKind::Normal))
+        .collect(),
+        vec![(value::NATIVE_SLICE_CLASS_MARKER.to_string(), value::TRUE)],
     );
     globals::registry_set("builtins.slice", class);
     class

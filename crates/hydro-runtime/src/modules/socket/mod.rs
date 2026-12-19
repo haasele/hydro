@@ -32,6 +32,12 @@
 //! scopeid)` 4-tuple; host strings in brackets (`[::1]`) are accepted
 //! everywhere a host is accepted.
 //!
+//! `AF_UNIX` supports stream sockets (`SOCK_STREAM`, `proto=0`) bound to
+//! filesystem paths (`str`/`bytes`) and Linux abstract-namespace paths
+//! (leading NUL byte). `AF_UNIX` datagram sockets and any nonzero protocol
+//! with `AF_UNIX` are rejected explicitly (`EOPNOTSUPP` /
+//! `EPROTONOSUPPORT`) because only the stream data path is implemented.
+//!
 //! `ssl.SSLContext` follows CPython's rules: `verify_mode` and
 //! `check_hostname` stay consistent (`CERT_NONE` is rejected while host-name
 //! checking is enabled), `load_cert_chain`/`load_verify_locations` read real
@@ -217,10 +223,10 @@ fn no_raw_socket() -> RawSocket {}
 #[cfg(unix)]
 fn open_raw_socket(family: i64, sock_type: i64) -> io::Result<RawSocket> {
     use std::os::fd::FromRawFd;
-    let domain = if family == AF_INET6 {
-        libc::AF_INET6
-    } else {
-        libc::AF_INET
+    let domain = match family {
+        AF_UNIX => libc::AF_UNIX,
+        AF_INET6 => libc::AF_INET6,
+        _ => libc::AF_INET,
     };
     let kind = if sock_type == SOCK_DGRAM {
         libc::SOCK_DGRAM
@@ -909,6 +915,204 @@ fn scope_address(addr: SocketAddr, scope_id: u32) -> SocketAddr {
         other => other,
     }
 }
+// --- AF_UNIX address handling -------------------------------------------
+
+/// Decodes an `AF_UNIX` address argument into raw path bytes.
+///
+/// `str` addresses use the platform filesystem encoding (no lossy step), and
+/// `bytes`/`bytearray` addresses are taken verbatim so non-UTF-8 paths and
+/// abstract-namespace names survive unchanged.
+#[cfg(unix)]
+fn unix_path_from_value(v: i64) -> Result<Vec<u8>, i64> {
+    use std::os::unix::ffi::OsStrExt;
+    if let Some(text) = value::as_str(v) {
+        return Ok(std::ffi::OsStr::new(text).as_bytes().to_vec());
+    }
+    if let Some(bytes) = value::as_bytes(v) {
+        return Ok(bytes.to_vec());
+    }
+    Err(type_error(&format!(
+        "AF_UNIX address must be str or bytes, not {}",
+        value::type_name(v)
+    )))
+}
+
+/// Builds the `(host, port)`/IPv6 4-tuple-style Python address for an
+/// `AF_UNIX` socket name.
+///
+/// Filesystem pathnames become `str` (matching CPython's fs-decoding of
+/// `getsockname`/`getpeername`); Linux abstract names are binary and become
+/// `bytes` including their leading NUL; an unnamed endpoint is `""`.
+#[cfg(unix)]
+fn unix_name_value(raw: Vec<u8>) -> i64 {
+    if raw.is_empty() {
+        return value::str_alloc(String::new());
+    }
+    if raw[0] == 0 {
+        return value::bytes_new(raw);
+    }
+    value::str_alloc(String::from_utf8_lossy(&raw).into_owned())
+}
+
+/// Fills a `sockaddr_un` from `path` and returns it (cast into a
+/// `sockaddr_storage`) plus the address length for `bind`/`connect`.
+///
+/// A leading NUL selects Linux's abstract namespace, where the full byte
+/// string is significant and the length includes the leading NUL. Otherwise
+/// the path is a filesystem pathname and is copied as a NUL-terminated C
+/// string; a path longer than `sun_path` (with its terminator) fails with
+/// CPython's `AF_UNIX path too long` message.
+#[cfg(unix)]
+fn unix_sockaddr_storage(path: &[u8]) -> io::Result<(libc::sockaddr_storage, libc::socklen_t)> {
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut sun: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let max = sun.sun_path.len();
+    let (copy_len, address_len) = if path.is_empty() {
+        // An empty pathname lets Linux autobind an abstract name; include the
+        // empty C-string byte in the address length like CPython does.
+        (0, offset + 1)
+    } else if path[0] == 0 {
+        if path.len() > max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "AF_UNIX path too long",
+            ));
+        }
+        (path.len(), offset + path.len())
+    } else {
+        let end = path.iter().position(|&byte| byte == 0).unwrap_or(path.len());
+        let filesystem = &path[..end];
+        if filesystem.len() > max - 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "AF_UNIX path too long",
+            ));
+        }
+        (filesystem.len(), offset + filesystem.len() + 1)
+    };
+    sun.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in sun.sun_path.iter_mut().take(copy_len).zip(&path[..copy_len]) {
+        *slot = *byte as libc::c_char;
+    }
+    // SAFETY: `sockaddr_storage` is large enough and suitably aligned for
+    // `sockaddr_un`; its remaining bytes stay zeroed.
+    unsafe {
+        std::ptr::write(
+            &mut storage as *mut libc::sockaddr_storage as *mut libc::sockaddr_un,
+            sun,
+        );
+    }
+    Ok((storage, address_len as libc::socklen_t))
+}
+
+/// Converts a kernel `sockaddr_un` back into raw address bytes.
+///
+/// Empty pathnames stay empty; abstract names keep their leading NUL; a
+/// filesystem pathname is truncated at its C-string terminator.
+#[cfg(unix)]
+fn decode_unix_sockaddr(
+    storage: &libc::sockaddr_storage,
+    length: libc::socklen_t,
+) -> io::Result<Vec<u8>> {
+    // SAFETY: `storage` was filled by the kernel with a `sockaddr` of at most
+    // `length` bytes and `sockaddr_un` is the union member for AF_UNIX.
+    let sun = unsafe {
+        &*(storage as *const libc::sockaddr_storage as *const libc::sockaddr_un)
+    };
+    if sun.sun_family != libc::AF_UNIX as libc::sa_family_t {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid argument",
+        ));
+    }
+    let offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let total = (length as usize)
+        .saturating_sub(offset)
+        .min(sun.sun_path.len());
+    // SAFETY: `sun.sun_path` holds `total` initialized bytes; `c_char` and
+    // `u8` have the same size.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(sun.sun_path.as_ptr() as *const u8, total) };
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes[0] == 0 {
+        return Ok(bytes.to_vec());
+    }
+    let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+    Ok(bytes[..end].to_vec())
+}
+
+/// Reads `getsockname`/`getpeername` from `fd` as raw `AF_UNIX` name bytes.
+#[cfg(unix)]
+fn unix_name_bytes(fd: i32, peer: bool) -> io::Result<Vec<u8>> {
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: both out-parameters are valid for `storage`'s size; `fd` is an
+    // open socket descriptor owned by the caller.
+    let result = unsafe {
+        if peer {
+            libc::getpeername(
+                fd,
+                &mut storage as *mut _ as *mut libc::sockaddr,
+                &mut length,
+            )
+        } else {
+            libc::getsockname(
+                fd,
+                &mut storage as *mut _ as *mut libc::sockaddr,
+                &mut length,
+            )
+        }
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    decode_unix_sockaddr(&storage, length)
+}
+
+/// Whether `fd` is an `AF_UNIX` stream that has a connected peer.
+#[cfg(unix)]
+fn unix_peer_connected(fd: i32) -> bool {
+    unix_name_bytes(fd, true).is_ok()
+}
+
+#[cfg(not(unix))]
+fn unix_peer_connected(_fd: i32) -> bool {
+    false
+}
+
+/// Opens a fresh `AF_UNIX`/`SOCK_STREAM` descriptor when a socket object did
+/// not already carry the eagerly opened one.
+#[cfg(unix)]
+fn open_unix_stream_fd() -> io::Result<i32> {
+    // SAFETY: `socket` returns an owned descriptor or -1.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(fd)
+    }
+}
+
+/// Non-blocking `AF_UNIX` connects may report `EINPROGRESS`, `EAGAIN` or
+/// `EWOULDBLOCK`; all mean the connection is still in progress.
+#[cfg(unix)]
+fn connect_pending(error: &io::Error) -> bool {
+    match error.raw_os_error() {
+        Some(code) => {
+            code == libc::EINPROGRESS || code == libc::EAGAIN || code == libc::EWOULDBLOCK
+        }
+        None => false,
+    }
+}
 
 /// Runs `operation` while parked for the collector unless the timeout is zero
 /// (a zero timeout makes the descriptor non-blocking, so the call returns
@@ -1270,6 +1474,68 @@ fn connect_with_descriptor(
     }
 }
 
+/// Connects an `AF_UNIX` descriptor opened by `socket.socket()` to
+/// `sockaddr_un`-prepared `storage`, keeping `fileno()` stable and following
+/// the same timeout contract as [`connect_with_descriptor`].
+#[cfg(unix)]
+fn connect_unix_with_descriptor(
+    raw: i32,
+    storage: &libc::sockaddr_storage,
+    length: libc::socklen_t,
+    timeout: Option<Duration>,
+) -> io::Result<NonblockingConnect> {
+    use std::os::unix::io::FromRawFd;
+    // SAFETY: `raw` is an owned stream descriptor transferred by the caller.
+    let stream = unsafe { TcpStream::from_raw_fd(raw) };
+    // SAFETY: `storage` holds an initialized `sockaddr_un` of `length` bytes.
+    let connect = || unsafe {
+        libc::connect(
+            raw,
+            storage as *const libc::sockaddr_storage as *const libc::sockaddr,
+            length,
+        )
+    };
+    match timeout {
+        None => {
+            heap::blocking_enter();
+            let result = connect();
+            heap::blocking_leave();
+            if result == 0 {
+                Ok(NonblockingConnect::Connected(stream))
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+        Some(limit) if limit.is_zero() => {
+            stream.set_nonblocking(true)?;
+            if connect() == 0 {
+                Ok(NonblockingConnect::Connected(stream))
+            } else {
+                let error = io::Error::last_os_error();
+                if connect_pending(&error) {
+                    Ok(NonblockingConnect::Pending(stream))
+                } else {
+                    Err(error)
+                }
+            }
+        }
+        Some(limit) => {
+            stream.set_nonblocking(true)?;
+            if connect() != 0 {
+                let error = io::Error::last_os_error();
+                if !connect_pending(&error) {
+                    return Err(error);
+                }
+                wait_connected(raw, limit)?;
+            }
+            // Match the TCP path: a finite-timeout connect leaves the stream
+            // blocking after the poll completes.
+            stream.set_nonblocking(false)?;
+            Ok(NonblockingConnect::Connected(stream))
+        }
+    }
+}
+
 /// Creates a socket, binds it to `source`, then connects to `addr`, preserving
 /// the timeout semantics of [`connect_stream`] (`None` blocks, zero parks the
 /// connection in the returned [`NonblockingConnect::Pending`], a finite limit
@@ -1494,11 +1760,23 @@ fn setdefaulttimeout(args: &[i64]) -> i64 {
 /// Progress view of `socket()` validation.
 fn construct_kind(family: i64, sock_type: i64, proto: i64, timeout: Option<Duration>) -> i64 {
     let base_type = sock_type & 0xF;
-    if family != AF_INET && family != AF_INET6 {
+    if family != AF_INET && family != AF_INET6 && family != AF_UNIX {
         return os_error("[Errno 97] Address family not supported by protocol");
     }
     if base_type != SOCK_STREAM && base_type != SOCK_DGRAM {
         return os_error("[Errno 93] Protocol not supported");
+    }
+    if family == AF_UNIX {
+        // Only AF_UNIX stream sockets are implemented. Explicit errors keep a
+        // datagram or nonzero-protocol request from silently becoming a
+        // connected-looking stream (CPython implements AF_UNIX datagrams;
+        // this runtime intentionally does not).
+        if base_type != SOCK_STREAM {
+            return os_error("[Errno 95] Operation not supported");
+        }
+        if proto != 0 {
+            return os_error("[Errno 93] Protocol not supported");
+        }
     }
     let expected = if base_type == SOCK_DGRAM {
         IPPROTO_UDP
@@ -3157,21 +3435,37 @@ pub(crate) fn method(obj: i64, name: &str, args: &[i64]) -> i64 {
             if let Some(err) = arity(name, args, 1, 1) {
                 return err;
             }
-            let address = match address_argument(args[0]) {
-                Ok(address) => address,
-                Err(err) => return err,
+            let unix = {
+                let inner = state.lock();
+                inner.family == AF_UNIX
             };
-            connect(state, address)
+            if unix {
+                connect_unix(state, args[0])
+            } else {
+                let address = match address_argument(args[0]) {
+                    Ok(address) => address,
+                    Err(err) => return err,
+                };
+                connect(state, address)
+            }
         }
         "connect_ex" => {
             if let Some(err) = arity(name, args, 1, 1) {
                 return err;
             }
-            let address = match address_argument(args[0]) {
-                Ok(address) => address,
-                Err(_) => return encode_int(libc_einval()),
+            let unix = {
+                let inner = state.lock();
+                inner.family == AF_UNIX
             };
-            connect_ex(state, address)
+            if unix {
+                connect_ex_unix(state, args[0])
+            } else {
+                let address = match address_argument(args[0]) {
+                    Ok(address) => address,
+                    Err(_) => return encode_int(libc_einval()),
+                };
+                connect_ex(state, address)
+            }
         }
         "send" => {
             if let Some(err) = arity(name, args, 1, 2) {
@@ -4625,7 +4919,95 @@ fn apply_stored_options(fd: i32, options: &[((i32, i32), i64)]) -> io::Result<()
     Ok(())
 }
 
+/// Binds an `AF_UNIX` stream socket to a filesystem or abstract path and
+/// starts listening.
+#[cfg(unix)]
+fn bind_unix(state: &SocketState, address_value: i64) -> i64 {
+    use std::os::unix::io::{FromRawFd, IntoRawFd};
+    let path = match unix_path_from_value(address_value) {
+        Ok(path) => path,
+        Err(err) => return err,
+    };
+    let (storage, length) = match unix_sockaddr_storage(&path) {
+        Ok(value) => value,
+        Err(error) => return io_error(error),
+    };
+    let mut inner = state.lock();
+    if inner.closed {
+        drop(inner);
+        return descriptor_error();
+    }
+    if !matches!(&inner.kind, SocketKind::Unbound) {
+        drop(inner);
+        return invalid_argument_error();
+    }
+    if inner.sock_type != SOCK_STREAM {
+        drop(inner);
+        return os_error("[Errno 95] Operation not supported");
+    }
+    let options = inner.options.clone();
+    let owns_raw = inner.raw_fd().is_some();
+    let fd = match inner.raw_fd() {
+        Some(fd) => fd,
+        None => match open_unix_stream_fd() {
+            Ok(fd) => fd,
+            Err(error) => return io_error(error),
+        },
+    };
+    // SAFETY: `storage` holds an initialized `sockaddr_un` of `length` bytes
+    // and `fd` is a live descriptor owned here or by `inner.raw`.
+    if unsafe { libc::bind(fd, &storage as *const _ as *const libc::sockaddr, length) } != 0 {
+        let error = io::Error::last_os_error();
+        if !owns_raw {
+            // SAFETY: `fd` was opened above and is not stored anywhere else.
+            unsafe { libc::close(fd) };
+        }
+        drop(inner);
+        return io_error(error);
+    }
+    // Match the stream `bind` path, where binding a listener implicitly starts
+    // listening with the default backlog; `listen()` remains a validation call.
+    // SAFETY: `fd` is a live stream descriptor.
+    if unsafe { libc::listen(fd, 128) } != 0 {
+        let error = io::Error::last_os_error();
+        if !owns_raw {
+            // SAFETY: `fd` was opened above and is not stored anywhere else.
+            unsafe { libc::close(fd) };
+        }
+        drop(inner);
+        return io_error(error);
+    }
+    if owns_raw {
+        if let Some(raw) = inner.raw.take() {
+            // Ownership moves from `raw` into `TcpListener` below.
+            let _ = raw.into_raw_fd();
+        }
+    }
+    // SAFETY: `fd` is an owned AF_UNIX stream descriptor bound and listening;
+    // ownership is transferred here.
+    let listener = unsafe { TcpListener::from_raw_fd(fd) };
+    if let Err(error) = apply_stored_options(fd, &options) {
+        drop(listener);
+        drop(inner);
+        return io_error(error);
+    }
+    inner.kind = SocketKind::Listener(listener);
+    NONE
+}
+
+#[cfg(not(unix))]
+fn bind_unix(_state: &SocketState, _address_value: i64) -> i64 {
+    os_error("[Errno 95] Operation not supported")
+}
+
 fn bind(state: &SocketState, address: i64) -> i64 {
+    let unix = {
+        let inner = state.lock();
+        inner.family == AF_UNIX
+    };
+    if unix {
+        return bind_unix(state, address);
+    }
     let address = match address_argument(address) {
         Ok(address) => address,
         Err(err) => return err,
@@ -4770,6 +5152,9 @@ fn bind(state: &SocketState, address: i64) -> i64 {
 
 fn ensure_datagram_bound(inner: &mut SocketInner) -> io::Result<()> {
     if let SocketKind::Datagram(None) = &inner.kind {
+        if inner.family == AF_UNIX {
+            return Err(io::Error::from_raw_os_error(95));
+        }
         // Binding a wildcard literal needs no resolver, and this runs under
         // the socket mutex: never park (or allocate through DNS) here.
         let addr = if inner.family == AF_INET6 {
@@ -4829,20 +5214,38 @@ fn accept(state: &SocketState) -> i64 {
         Some(Ok(snapshot)) => snapshot,
         Some(Err(error)) => return io_error(error),
     };
-    let result = match timeout {
-        None => parked(None, || listener.accept()),
-        Some(limit) if limit.is_zero() => {
-            let _ = listener.set_nonblocking(true);
-            let result = listener.accept();
-            // The duplicate shares the listening descriptor, so a zero-timeout
-            // accept must not leave it permanently non-blocking.
-            let _ = listener.set_nonblocking(false);
-            result
+    let result: io::Result<(TcpStream, i64)> = if family == AF_UNIX {
+        #[cfg(unix)]
+        {
+            accept_unix(&listener, timeout)
+                .map(|(stream, raw)| (stream, unix_name_value(raw)))
         }
-        Some(limit) => accept_with_timeout(&listener, limit),
+        #[cfg(not(unix))]
+        {
+            let _ = (&listener, timeout);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "AF_UNIX sockets are not supported on this platform",
+            ))
+        }
+    } else {
+        let outcome = match timeout {
+            None => parked(None, || listener.accept()),
+            Some(limit) if limit.is_zero() => {
+                let _ = listener.set_nonblocking(true);
+                let result = listener.accept();
+                // The duplicate shares the listening descriptor, so a
+                // zero-timeout accept must not leave it permanently
+                // non-blocking.
+                let _ = listener.set_nonblocking(false);
+                result
+            }
+            Some(limit) => accept_with_timeout(&listener, limit),
+        };
+        outcome.map(|(stream, addr)| (stream, tuple_addr(addr)))
     };
     match result {
-        Ok((stream, addr)) => {
+        Ok((stream, address)) => {
             let sock = if let Some(config) = server_config {
                 let connection = match ServerConnection::new(config) {
                     Ok(connection) => TlsConn::Server(connection),
@@ -4862,10 +5265,84 @@ fn accept(state: &SocketState) -> i64 {
             } else {
                 allocate_socket(SocketState::stream(stream, family, None))
             };
-            let address = tuple_addr(addr);
             value::tuple_new(vec![sock, address])
         }
         Err(error) => map_net_error(error, timeout),
+    }
+}
+
+/// Accepts one `AF_UNIX` connection from `listener`, returning the connected
+/// stream and the peer's raw address bytes.
+#[cfg(unix)]
+fn accept_unix(
+    listener: &TcpListener,
+    timeout: Option<Duration>,
+) -> io::Result<(TcpStream, Vec<u8>)> {
+    let fd = raw_fd_listener(listener);
+    match timeout {
+        None => parked(None, || accept_unix_fd(fd)),
+        Some(limit) if limit.is_zero() => {
+            let _ = listener.set_nonblocking(true);
+            let result = accept_unix_fd(fd);
+            // The duplicate shares the listening descriptor's status flags.
+            let _ = listener.set_nonblocking(false);
+            result
+        }
+        Some(limit) => {
+            let deadline = Instant::now().checked_add(limit);
+            loop {
+                let wait = match deadline {
+                    Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                    None => limit,
+                };
+                if let Some(deadline) = deadline {
+                    if Instant::now() >= deadline && !limit.is_zero() {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+                    }
+                }
+                let ready = poll_readable(listener, wait)?;
+                if ready {
+                    return parked(None, || accept_unix_fd(fd));
+                }
+                if limit.is_zero() {
+                    return Err(io::Error::from_raw_os_error(11));
+                }
+            }
+        }
+    }
+}
+
+/// Performs the raw `accept(2)` on an `AF_UNIX` listener descriptor.
+#[cfg(unix)]
+fn accept_unix_fd(fd: i32) -> io::Result<(TcpStream, Vec<u8>)> {
+    use std::os::unix::io::FromRawFd;
+    loop {
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut length = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        // SAFETY: `storage`/`length` are valid out-parameters and `fd` is an
+        // open listening socket descriptor.
+        let accepted = unsafe {
+            libc::accept(
+                fd,
+                &mut storage as *mut _ as *mut libc::sockaddr,
+                &mut length,
+            )
+        };
+        if accepted < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        // Keep accepted descriptors close-on-exec; CPython sets `SOCK_CLOEXEC`
+        // atomically where the platform supports `accept4`.
+        // SAFETY: `accepted` is a fresh descriptor owned by this call.
+        let _ = unsafe { libc::fcntl(accepted, libc::F_SETFD, libc::FD_CLOEXEC) };
+        // SAFETY: `accepted` is an owned AF_UNIX stream descriptor.
+        let stream = unsafe { TcpStream::from_raw_fd(accepted) };
+        let address = decode_unix_sockaddr(&storage, length)?;
+        return Ok((stream, address));
     }
 }
 
@@ -4941,6 +5418,80 @@ fn poll_readable(listener: &TcpListener, timeout: Duration) -> io::Result<bool> 
         parked(Some(timeout), || std::thread::sleep(timeout));
         Ok(true)
     }
+}
+
+/// Connects an `AF_UNIX` stream socket to a filesystem or abstract path.
+#[cfg(unix)]
+fn connect_unix(state: &SocketState, address_value: i64) -> i64 {
+    let (kind, timeout) = {
+        let inner = state.lock();
+        if inner.closed {
+            drop(inner);
+            return descriptor_error();
+        }
+        let kind = match &inner.kind {
+            SocketKind::Unbound => 0,
+            SocketKind::Datagram(_) => 1,
+            SocketKind::Stream(_) => 2,
+            SocketKind::Listener(_) | SocketKind::TlsListener(..) => 3,
+            SocketKind::Connecting(_) => 4,
+            SocketKind::Tls(_) | SocketKind::Busy => 5,
+        };
+        (kind, inner.timeout)
+    };
+    match kind {
+        2 => return os_error("[Errno 106] Transport endpoint is already connected"),
+        3 => return os_error("[Errno 95] Operation not supported"),
+        4 => return os_error("[Errno 114] Operation already in progress"),
+        5 => {
+            return exc::raise_with_message(
+                crate::exc::RUNTIME_ERROR,
+                "socket is busy with a TLS operation",
+            )
+        }
+        1 => return os_error("[Errno 95] Operation not supported"),
+        _ => {}
+    }
+    let path = match unix_path_from_value(address_value) {
+        Ok(path) => path,
+        Err(err) => return err,
+    };
+    let (storage, length) = match unix_sockaddr_storage(&path) {
+        Ok(value) => value,
+        Err(error) => return io_error(error),
+    };
+    let fd = match state.lock().take_raw_fd() {
+        Some(fd) => fd,
+        None => match open_unix_stream_fd() {
+            Ok(fd) => fd,
+            Err(error) => return io_error(error),
+        },
+    };
+    let outcome = connect_unix_with_descriptor(fd, &storage, length, timeout);
+    match outcome {
+        Ok(NonblockingConnect::Connected(stream)) => {
+            let mut inner = state.lock();
+            if inner.closed {
+                return descriptor_error();
+            }
+            inner.kind = SocketKind::Stream(stream);
+            NONE
+        }
+        Ok(NonblockingConnect::Pending(stream)) => {
+            let mut inner = state.lock();
+            if inner.closed {
+                return descriptor_error();
+            }
+            inner.kind = SocketKind::Connecting(stream);
+            connect_in_progress_error()
+        }
+        Err(error) => io_error(error),
+    }
+}
+
+#[cfg(not(unix))]
+fn connect_unix(_state: &SocketState, _address_value: i64) -> i64 {
+    os_error("[Errno 95] Operation not supported")
 }
 
 fn connect(state: &SocketState, address: Address) -> i64 {
@@ -5043,6 +5594,96 @@ fn connect_datagram(state: &SocketState, address: &Address) -> i64 {
         Ok(()) => NONE,
         Err(error) => map_net_error(error, timeout),
     }
+}
+
+/// `AF_UNIX` counterpart of [`connect_ex`]: returns the errno instead of
+/// raising on a failed connection.
+#[cfg(unix)]
+fn connect_ex_unix(state: &SocketState, address_value: i64) -> i64 {
+    let (kind, timeout) = {
+        let inner = state.lock();
+        if inner.closed {
+            return encode_int(9);
+        }
+        let kind = match &inner.kind {
+            SocketKind::Unbound => 0,
+            SocketKind::Datagram(_) => 1,
+            SocketKind::Stream(_) => 2,
+            SocketKind::Listener(_) | SocketKind::TlsListener(..) => 3,
+            SocketKind::Connecting(_) => 4,
+            SocketKind::Tls(_) | SocketKind::Busy => 5,
+        };
+        (kind, inner.timeout)
+    };
+    match kind {
+        2 => return encode_int(106),
+        3 => return encode_int(95),
+        5 => return encode_int(16),
+        4 => {
+            let mut inner = state.lock();
+            let previous = std::mem::replace(&mut inner.kind, SocketKind::Unbound);
+            match previous {
+                SocketKind::Connecting(stream) => {
+                    if let Some(error) = stream.take_error().ok().flatten() {
+                        let code = errno_of(&error);
+                        inner.kind = SocketKind::Unbound;
+                        return encode_int(code);
+                    }
+                    if unix_peer_connected(raw_fd_stream(&stream)) {
+                        inner.kind = SocketKind::Stream(stream);
+                        return encode_int(0);
+                    }
+                    inner.kind = SocketKind::Connecting(stream);
+                    return encode_int(libc_einprogress());
+                }
+                other => {
+                    inner.kind = other;
+                    return encode_int(22);
+                }
+            }
+        }
+        1 => return encode_int(95),
+        _ => {}
+    }
+    let path = match unix_path_from_value(address_value) {
+        Ok(path) => path,
+        Err(_) => return encode_int(22),
+    };
+    let (storage, length) = match unix_sockaddr_storage(&path) {
+        Ok(value) => value,
+        Err(error) => return encode_int(errno_of(&error)),
+    };
+    let fd = match state.lock().take_raw_fd() {
+        Some(fd) => fd,
+        None => match open_unix_stream_fd() {
+            Ok(fd) => fd,
+            Err(error) => return encode_int(errno_of(&error)),
+        },
+    };
+    match connect_unix_with_descriptor(fd, &storage, length, timeout) {
+        Ok(NonblockingConnect::Connected(stream)) => {
+            let mut inner = state.lock();
+            if inner.closed {
+                return encode_int(9);
+            }
+            inner.kind = SocketKind::Stream(stream);
+            encode_int(0)
+        }
+        Ok(NonblockingConnect::Pending(stream)) => {
+            let mut inner = state.lock();
+            if inner.closed {
+                return encode_int(9);
+            }
+            inner.kind = SocketKind::Connecting(stream);
+            encode_int(libc_einprogress())
+        }
+        Err(error) => encode_int(errno_of(&error)),
+    }
+}
+
+#[cfg(not(unix))]
+fn connect_ex_unix(_state: &SocketState, _address_value: i64) -> i64 {
+    encode_int(95)
 }
 
 fn connect_ex(state: &SocketState, address: Address) -> i64 {
@@ -5168,6 +5809,7 @@ fn take_target(state: &SocketState) -> Result<Target, i64> {
         return Err(descriptor_error());
     }
     let timeout = inner.timeout;
+    let family = inner.family;
     let tls = matches!(&inner.kind, SocketKind::Tls(_));
     if tls {
         let previous = std::mem::replace(&mut inner.kind, SocketKind::Busy);
@@ -5190,10 +5832,17 @@ fn take_target(state: &SocketState) -> Result<Target, i64> {
         },
         SocketKind::Datagram(None) => Err(io_error(not_connected_io())),
         SocketKind::Tls(_) | SocketKind::Busy => Err(blocking_error()),
-        // A non-blocking connect may have completed at the TCP level without a
-        // second `connect_ex` call; a successful `peer_addr` proves it.
+        // A non-blocking connect may have completed without a second
+        // `connect_ex` call; a successful peer lookup proves it. `AF_UNIX`
+        // addresses need the raw `getpeername`, since `TcpStream::peer_addr`
+        // only understands IP sockaddrs.
         SocketKind::Connecting(stream) => {
-            if stream.peer_addr().is_err() {
+            let connected = if family == AF_UNIX {
+                unix_peer_connected(raw_fd_stream(stream))
+            } else {
+                stream.peer_addr().is_ok()
+            };
+            if !connected {
                 return Err(io_error(not_connected_io()));
             }
             match stream.try_clone() {
@@ -5696,6 +6345,20 @@ fn send_to(state: &SocketState, args: &[i64]) -> i64 {
         ));
     };
     let data = data.to_vec();
+    {
+        let inner = state.lock();
+        if inner.family == AF_UNIX {
+            if inner.closed {
+                return descriptor_error();
+            }
+            return match &inner.kind {
+                SocketKind::Stream(_) | SocketKind::Connecting(_) => {
+                    os_error("[Errno 106] Transport endpoint is already connected")
+                }
+                _ => os_error("[Errno 95] Operation not supported"),
+            };
+        }
+    }
     let address = match address_argument(address_arg) {
         Ok(address) => address,
         Err(err) => return err,
@@ -5853,6 +6516,13 @@ fn shutdown(state: &SocketState, how: i64) -> i64 {
 }
 
 fn getsockname(state: &SocketState) -> i64 {
+    let unix = {
+        let inner = state.lock();
+        inner.family == AF_UNIX
+    };
+    if unix {
+        return getsockname_unix(state);
+    }
     let result: Result<SocketAddr, Option<io::Error>> = {
         let inner = state.lock();
         if inner.closed {
@@ -5885,7 +6555,68 @@ fn getsockname(state: &SocketState) -> i64 {
     }
 }
 
+/// `getsockname()` for an `AF_UNIX` socket: queries the live descriptor so
+/// bound listeners and connected streams report their kernel-assigned name.
+#[cfg(unix)]
+fn getsockname_unix(state: &SocketState) -> i64 {
+    let result: Result<Vec<u8>, Option<io::Error>> = {
+        let inner = state.lock();
+        if inner.closed {
+            Err(None)
+        } else if let Some(fd) = inner.fd() {
+            unix_name_bytes(fd, false).map_err(Some)
+        } else if matches!(&inner.kind, SocketKind::Unbound) {
+            Ok(Vec::new())
+        } else {
+            Err(Some(not_connected_io()))
+        }
+    };
+    match result {
+        Ok(raw) => unix_name_value(raw),
+        Err(None) => descriptor_error(),
+        Err(Some(error)) => io_error(error),
+    }
+}
+
+#[cfg(not(unix))]
+fn getsockname_unix(_state: &SocketState) -> i64 {
+    os_error("[Errno 95] Operation not supported")
+}
+
+/// `getpeername()` for an `AF_UNIX` socket: returns the peer path/abstract
+/// name, or `ENOTCONN` when no peer is connected.
+#[cfg(unix)]
+fn getpeername_unix(state: &SocketState) -> i64 {
+    let result: Result<Vec<u8>, Option<io::Error>> = {
+        let inner = state.lock();
+        if inner.closed {
+            Err(None)
+        } else if let Some(fd) = inner.fd() {
+            unix_name_bytes(fd, true).map_err(Some)
+        } else {
+            Err(Some(not_connected_io()))
+        }
+    };
+    match result {
+        Ok(raw) => unix_name_value(raw),
+        Err(None) => descriptor_error(),
+        Err(Some(error)) => io_error(error),
+    }
+}
+
+#[cfg(not(unix))]
+fn getpeername_unix(_state: &SocketState) -> i64 {
+    os_error("[Errno 95] Operation not supported")
+}
+
 fn getpeername(state: &SocketState) -> i64 {
+    let unix = {
+        let inner = state.lock();
+        inner.family == AF_UNIX
+    };
+    if unix {
+        return getpeername_unix(state);
+    }
     let result: Result<SocketAddr, Option<io::Error>> = {
         let inner = state.lock();
         if inner.closed {
@@ -6728,7 +7459,7 @@ pub(crate) fn ssl_context_class() -> i64 {
             MethodKind::Normal,
         ),
     ];
-    let attrs = vec![
+    let mut attrs = vec![
         (
             "verify_mode".to_string(),
             value::property_new(
@@ -6782,9 +7513,21 @@ pub(crate) fn ssl_context_class() -> i64 {
             ),
         ),
     ];
+    attrs.push((value::NATIVE_SSLCONTEXT_CLASS_MARKER.to_string(), value::TRUE));
     let class = value::class_new_full("SSLContext".to_string(), NONE, methods, attrs);
     globals::registry_set("ssl.SSLContext", class);
     class
+}
+
+/// Whether `class` is a native socket class.
+///
+/// The native socket class carries a marker instead of matching on the
+/// display name, so a user class named `socket` is never routed to the
+/// socket factory while a sibling class minted by another thread's class
+/// cache still is.
+#[inline]
+pub(crate) fn is_socket_class(class: i64) -> bool {
+    value::is_native_socket_class(class)
 }
 
 /// The cached `ssl.SSLSocket` class. Hydro's TLS state lives inside the same

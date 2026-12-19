@@ -2588,12 +2588,330 @@ fn complex_defaults_lower_to_complex_constants() {
 }
 
 #[test]
-fn declaration_errors_use_the_decl_code() {
-    let source = "def f():\n    pass\ndef f():\n    pass\n";
-    let (_, _, diags) = lower_source(source, &parse(source));
-    assert_eq!(diags.len(), 1, "{diags:?}");
-    assert_eq!(diags[0].code, codes::DECL);
-    assert_eq!(diags[0].message, "duplicate function definition 'f'");
+fn duplicate_function_definitions_last_binding_wins() {
+    let source = "\
+def f(x):
+    return x + 1
+def caller():
+    return f(1)
+def f(x):
+    return x + 2
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    // Both compiled definitions are published in source order: the later
+    // `def` replaces the earlier binding in the module global table.
+    let mut stored = Vec::new();
+    for stmt in &hir.functions[0].body {
+        if let HStmtKind::GlobalSet { name, value, .. } = &stmt.kind {
+            if name == "f" {
+                let HExprKind::FunctionRef(id) = &value.kind else {
+                    panic!("expected a function reference, got {:?}", value.kind);
+                };
+                stored.push(*id);
+            }
+        }
+    }
+    assert_eq!(
+        stored.len(),
+        2,
+        "both duplicate definitions must be mirrored: {:#?}",
+        hir.functions[0].body
+    );
+    assert_ne!(stored[0], stored[1]);
+    assert!(
+        hir.functions
+            .iter()
+            .filter(|function| function.name == "f")
+            .count()
+            == 2,
+        "both definitions must be compiled: {:?}",
+        hir.functions
+            .iter()
+            .map(|function| function.name.as_str())
+            .collect::<Vec<_>>()
+    );
+    // Calls inside `caller` re-read the global table instead of linking the
+    // first function statically, so the second definition wins at runtime.
+    let body = function_body(&hir, "caller");
+    let HStmtKind::Return(Some(value)) = &body[0].kind else {
+        panic!("expected a return statement");
+    };
+    let HExprKind::IndirectCall { callee, .. } = &value.kind else {
+        panic!("expected an indirect call, got {:?}", value.kind);
+    };
+    assert!(
+        matches!(
+            &callee.kind,
+            HExprKind::GlobalGet { module, name } if module == "__main__" && name == "f"
+        ),
+        "the callee must read the module global table, got {:?}",
+        callee.kind
+    );
+}
+
+#[test]
+fn rebound_module_function_reads_and_calls_use_the_global_table() {
+    let source = "\
+def helper(x):
+    return x + 1
+def caller():
+    return helper(1)
+helper = lambda x: x + 100
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let body = function_body(&hir, "caller");
+    let HStmtKind::Return(Some(value)) = &body[0].kind else {
+        panic!("expected a return statement");
+    };
+    let HExprKind::IndirectCall { callee, .. } = &value.kind else {
+        panic!("expected an indirect call, got {:?}", value.kind);
+    };
+    assert!(
+        matches!(
+            &callee.kind,
+            HExprKind::GlobalGet { module, name } if module == "__main__" && name == "helper"
+        ),
+        "a rebound function must be called through the global table, got {:?}",
+        callee.kind
+    );
+    let module_body = &hir.functions[0].body;
+    let mut stored = Vec::new();
+    for (index, stmt) in module_body.iter().enumerate() {
+        if let HStmtKind::GlobalSet { name, value, .. } = &stmt.kind {
+            if name == "helper" {
+                // The lambda assignment publishes the local it just stored;
+                // resolve it through the preceding assignment, not an unbound
+                // prologue store of the same local.
+                let resolved = match &value.kind {
+                    HExprKind::Local(local) => module_body[..index]
+                        .iter()
+                        .rev()
+                        .find_map(|prior| match &prior.kind {
+                            HStmtKind::Assign { target, value } if target == local => Some(value),
+                            _ => None,
+                        })
+                        .unwrap_or(value),
+                    _ => value,
+                };
+                stored.push(resolved);
+            }
+        }
+    }
+    assert_eq!(
+        stored.len(),
+        2,
+        "the def and lambda assignment must both publish helper"
+    );
+    let first = match &stored[0].kind {
+        HExprKind::FunctionRef(id) => *id,
+        other => panic!("the first definition must publish a function ref: {other:?}"),
+    };
+    let second = match &stored[1].kind {
+        HExprKind::FunctionRef(id) => *id,
+        other => panic!("the lambda assignment must publish a function ref: {other:?}"),
+    };
+    assert_ne!(first, second);
+    assert_ne!(
+        hir.functions[first as usize].name,
+        hir.functions[second as usize].name
+    );
+}
+
+#[test]
+fn global_declaration_rebinds_a_module_function() {
+    let source = "\
+def helper(x):
+    return x + 1
+def caller():
+    return helper(1)
+def replace():
+    global helper
+    helper = lambda x: x + 100
+replace()
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let body = function_body(&hir, "caller");
+    let HStmtKind::Return(Some(value)) = &body[0].kind else {
+        panic!("expected a return statement");
+    };
+    let HExprKind::IndirectCall { callee, .. } = &value.kind else {
+        panic!("expected an indirect call, got {:?}", value.kind);
+    };
+    assert!(
+        matches!(
+            &callee.kind,
+            HExprKind::GlobalGet { module, name } if module == "__main__" && name == "helper"
+        ),
+        "a `global` write must force the global read, got {:?}",
+        callee.kind
+    );
+    assert!(
+        function_body(&hir, "replace").iter().any(|stmt| matches!(
+            &stmt.kind,
+            HStmtKind::GlobalSet { name, .. } if name == "helper"
+        )),
+        "the function must publish the rebound helper: {:#?}",
+        function_body(&hir, "replace")
+    );
+}
+
+#[test]
+fn dynamic_globals_and_self_module_writes_rebind_module_functions() {
+    // `globals()[...] = ...` at function scope can replace any module
+    // binding, so every module-level function of the unit must go through the
+    // global table.
+    let source = "\
+def helper(x):
+    return x + 1
+def caller():
+    return helper(1)
+def replace():
+    globals()['helper'] = lambda x: x + 100
+replace()
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_call_reads_global(&hir, "caller", "helper");
+
+    // `setattr(sys.modules[__name__], ...)` is the self-module spelling of
+    // the same arbitrary namespace write.
+    let source = "\
+import sys
+def helper(x):
+    return x + 1
+def caller():
+    return helper(1)
+def replace():
+    setattr(sys.modules[__name__], 'helper', lambda x: x + 100)
+replace()
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_call_reads_global(&hir, "caller", "helper");
+    assert!(
+        hir.functions[0].body.iter().any(|stmt| matches!(
+            &stmt.kind,
+            HStmtKind::GlobalSet { name, .. } if name == "helper"
+        )),
+        "the module must publish the rebound helper: {:#?}",
+        hir.functions[0].body
+    );
+}
+
+#[test]
+fn conditional_definition_rebinds_earlier_module_function() {
+    let source = "\
+flag = True
+def helper(x):
+    return x + 1
+if flag:
+    def helper(x):
+        return x + 100
+def caller():
+    return helper(1)
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_call_reads_global(&hir, "caller", "helper");
+}
+
+#[test]
+fn decorated_definition_plus_replacement_uses_the_global_table() {
+    let source = "\
+def passthrough(f):
+    return f
+@passthrough
+def helper(x):
+    return x + 1
+def caller():
+    return helper(1)
+helper = lambda x: x + 100
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_call_reads_global(&hir, "caller", "helper");
+}
+
+/// Asserts the returned call in `name` invokes `callee` through the module
+/// global table rather than a static function link.
+fn assert_call_reads_global(hir: &LHir, name: &str, callee: &str) {
+    let body = function_body(hir, name);
+    let HStmtKind::Return(Some(value)) = &body[0].kind else {
+        panic!("expected a return statement");
+    };
+    let HExprKind::IndirectCall { callee: got, .. } = &value.kind else {
+        panic!("expected an indirect call, got {:?}", value.kind);
+    };
+    assert!(
+        matches!(
+            &got.kind,
+            HExprKind::GlobalGet { module, name }
+                if module == "__main__" && name == callee
+        ),
+        "the callee must read the module global table, got {:?}",
+        got.kind
+    );
+}
+
+#[test]
+fn rebound_module_functions_export_as_globals() {
+    let source = "\
+def helper(x):
+    return x + 1
+def plain(x):
+    return x
+helper = lambda x: x + 100
+";
+    let mut infer = Infer::new();
+    let mut lowerer = Lowerer::new(source, "test.py", &mut infer);
+    let hir = lowerer.lower_module(&parse(source));
+    let exports = lowerer.exported_names();
+    let diags = std::mem::take(&mut lowerer.diags);
+    drop(lowerer);
+    assert!(diags.is_empty(), "{diags:?}");
+    assert!(
+        matches!(exports.get("helper"), Some(UserExport::Global)),
+        "a rebound function exports its live global: {exports:?}"
+    );
+    assert!(
+        matches!(exports.get("plain"), Some(UserExport::Function(_))),
+        "a stable single definition still exports its function id: {exports:?}"
+    );
+    let body = function_body(&hir, "plain");
+    assert!(
+        matches!(&body[0].kind, HStmtKind::Return(Some(_))),
+        "the stable function must keep its body: {body:#?}"
+    );
+}
+
+#[test]
+fn dynamically_rewritten_module_exports_every_function_as_global() {
+    let source = "\
+import sys
+def first():
+    return 1
+def second():
+    return 2
+setattr(sys.modules[__name__], 'first', lambda: 3)
+";
+    let mut infer = Infer::new();
+    let mut lowerer = Lowerer::new(source, "test.py", &mut infer);
+    lowerer.lower_module(&parse(source));
+    let exports = lowerer.exported_names();
+    let dynamic = lowerer.exports_dynamic_globals();
+    let diags = std::mem::take(&mut lowerer.diags);
+    drop(lowerer);
+    assert!(diags.is_empty(), "{diags:?}");
+    assert!(dynamic, "a self-module write makes the namespace dynamic");
+    for name in ["first", "second"] {
+        assert!(
+            matches!(exports.get(name), Some(UserExport::Global)),
+            "every function of a rewritten module must export its live global: {name}: {exports:?}"
+        );
+    }
 }
 
 #[test]
