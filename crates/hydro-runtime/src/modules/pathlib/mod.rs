@@ -5,17 +5,18 @@ use hydro_ir::{MethodKind, ParamKind};
 use super::ModuleDef;
 use super::*;
 
-/// Names of the pure-path class family pydantic 2.14 looks up by identity.
+/// Python-visible names and registry keys of the pure-path class family
+/// pydantic 2.14 looks up by identity.
 ///
 /// `Path` is deliberately absent: it stays the module-level constructor
-/// function. The five names below are cached class values (see
+/// function. The five classes below are cached class values (see
 /// [`pathlib_class_value`]).
-const PATHLIB_CLASSES: [&str; 5] = [
-    "PurePath",
-    "PosixPath",
-    "WindowsPath",
-    "PurePosixPath",
-    "PureWindowsPath",
+const PATHLIB_CLASSES: [(&str, &str); 5] = [
+    ("PurePath", "pathlib.PurePath"),
+    ("PosixPath", "pathlib.PosixPath"),
+    ("WindowsPath", "pathlib.WindowsPath"),
+    ("PurePosixPath", "pathlib.PurePosixPath"),
+    ("PureWindowsPath", "pathlib.PureWindowsPath"),
 ];
 
 /// Returns the cached class value for a `pathlib` name, if it is one.
@@ -26,11 +27,10 @@ const PATHLIB_CLASSES: [&str; 5] = [
 /// arithmetic, `str()`/`os.fspath()` and the existing filesystem helpers
 /// working while pydantic's class-identity comparisons hold.
 pub(crate) fn pathlib_class_value(name: &str) -> Option<i64> {
-    if !PATHLIB_CLASSES.contains(&name) {
-        return None;
-    }
-    let key = format!("pathlib.{name}");
-    if let Some(class) = globals::registry_get(&key) {
+    let (name, key) = PATHLIB_CLASSES
+        .iter()
+        .find_map(|&(candidate, key)| (candidate == name).then_some((candidate, key)))?;
+    if let Some(class) = globals::registry_get(key) {
         return Some(class);
     }
     // A user subclass (`class PackagePath(PurePosixPath)`) is an ordinary
@@ -58,9 +58,9 @@ pub(crate) fn pathlib_class_value(name: &str) -> Option<i64> {
         name.to_string(),
         NONE,
         vec![("__init__".to_string(), init, MethodKind::Normal)],
-        Vec::new(),
+        vec![(value::NATIVE_PATHLIB_CLASS_MARKER.to_string(), value::TRUE)],
     );
-    globals::registry_set(&key, class);
+    globals::registry_set(key, class);
     crate::heap::release_roots(roots);
     Some(class)
 }
@@ -93,15 +93,12 @@ pub(crate) fn pathlib_instantiate(
     args: &[i64],
     keywords: &[(String, i64)],
 ) -> Option<i64> {
-    let name = value::class_display_name(class)?;
-    if !PATHLIB_CLASSES.contains(&name) {
-        return None;
-    }
-    // Only the cached class value may take this path: a user class that
-    // happens to be named `PurePath` keeps the generic constructor rules.
-    if globals::registry_get(&format!("pathlib.{name}")) != Some(class) {
-        return None;
-    }
+    // Key on the registry class object: a user class that happens to be named
+    // `PurePath` (or a cached sibling class is never one of these entries)
+    // keeps the generic constructor rules.
+    let name = PATHLIB_CLASSES
+        .iter()
+        .find_map(|&(name, key)| (globals::registry_get(key) == Some(class)).then_some(name))?;
     if !keywords.is_empty() {
         return Some(exc::raise_with_message(
             TYPE_ERROR,

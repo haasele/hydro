@@ -13536,25 +13536,13 @@ pub(crate) fn class_has_native_base(class: i64) -> bool {
     let Some(state) = as_class(class) else {
         return false;
     };
-    state.mro.iter().any(|&ancestor| {
-        matches!(
-            class_display_name(ancestor),
-            Some(
-                "list"
-                    | "tuple"
-                    | "set"
-                    | "frozenset"
-                    | "dict"
-                    | "bytearray"
-                    | "bytes"
-                    | "str"
-                    | "int"
-                    | "float"
-                    | "complex"
-                    | "bool"
-            )
-        )
-    })
+    // Identity comes from the marker the native builtin class builders stamp
+    // on their own class and that every subclass inherits; a user class that
+    // merely shares the name (or derives from one) is not a native builtin.
+    if state.own_markers & CLASS_MARKER_NATIVE_BUILTIN != 0 {
+        return false;
+    }
+    state.marker_bits & CLASS_MARKER_NATIVE_BUILTIN != 0
 }
 
 pub(crate) fn class_has_custom_new(class: i64) -> bool {
@@ -21790,7 +21778,10 @@ pub(crate) fn native_class(name: &str) -> i64 {
             vec![native_class("int")],
             NONE,
             Vec::new(),
-            vec![(SCALAR_CLASS_MARKER.to_string(), TRUE)],
+            vec![
+                (SCALAR_CLASS_MARKER.to_string(), TRUE),
+                (NATIVE_BUILTIN_CLASS_MARKER.to_string(), TRUE),
+            ],
         )
     } else if matches!(
         name,
@@ -21841,6 +21832,34 @@ pub(crate) fn native_class(name: &str) -> i64 {
     } else if name == "super" {
         // The base of `class mysuper(super)`.
         super_native_class()
+    } else if name == "socket" {
+        // A socket class constructed by another thread's class cache carries
+        // the same marker, so dispatching on the marker accepts every native
+        // socket class without matching a user class by name.
+        class_new_full(
+            "socket".to_string(),
+            NONE,
+            Vec::new(),
+            vec![(NATIVE_SOCKET_CLASS_MARKER.to_string(), TRUE)],
+        )
+    } else if matches!(name, "Pattern" | "Match") {
+        // `re.Pattern`/`re.Match` are abstract native classes; mark them so
+        // the constructor ladder rejects only the native class objects.
+        class_new_full(
+            name.to_string(),
+            NONE,
+            Vec::new(),
+            vec![(NATIVE_PATTERN_CLASS_MARKER.to_string(), TRUE)],
+        )
+    } else if matches!(name, "dict_keys" | "dict_items" | "dict_values") {
+        // Native mapping view types are not constructible from Python; the
+        // marker lets the constructor ladder reject them by identity.
+        class_new_full(
+            name.to_string(),
+            NONE,
+            Vec::new(),
+            vec![(NATIVE_DICT_VIEW_CLASS_MARKER.to_string(), TRUE)],
+        )
     } else {
         class_new(name.to_string(), NONE, Vec::new())
     };
@@ -21920,6 +21939,24 @@ const ENUMERATE_INDEX_ATTR: &str = "\u{0}hydro_enumerate_index";
 /// instance subclasses instead of every ordinary object.
 const PROPERTY_CLASS_MARKER: &str = "\u{0}hydro_native_property";
 const SUPER_CLASS_MARKER: &str = "\u{0}hydro_native_super";
+/// Marker attribute carried by every native builtin type (`list`, `tuple`,
+/// `dict`, scalars, ...) and inherited by subclasses.
+pub(crate) const NATIVE_BUILTIN_CLASS_MARKER: &str = "\u{0}hydro_native_builtin";
+/// Marker attributes for native classes that install a native constructor
+/// (so the class-call ladders dispatch on identity rather than a display
+/// name). A native module stamps the marker on the class it creates; the
+/// inherited marker bit also keeps user subclasses on the generic path.
+pub(crate) const NATIVE_DATE_CLASS_MARKER: &str = "\u{0}hydro_native_date";
+pub(crate) const NATIVE_IO_CLASS_MARKER: &str = "\u{0}hydro_native_io";
+pub(crate) const NATIVE_PATHLIB_CLASS_MARKER: &str = "\u{0}hydro_native_pathlib";
+pub(crate) const NATIVE_SOCKET_CLASS_MARKER: &str = "\u{0}hydro_native_socket";
+pub(crate) const NATIVE_FROZENDICT_CLASS_MARKER: &str = "\u{0}hydro_native_frozendict";
+pub(crate) const NATIVE_DEFAULTDICT_CLASS_MARKER: &str = "\u{0}hydro_native_defaultdict";
+pub(crate) const NATIVE_CODECINFO_CLASS_MARKER: &str = "\u{0}hydro_native_codecinfo";
+pub(crate) const NATIVE_SLICE_CLASS_MARKER: &str = "\u{0}hydro_native_slice";
+pub(crate) const NATIVE_SSLCONTEXT_CLASS_MARKER: &str = "\u{0}hydro_native_sslcontext";
+pub(crate) const NATIVE_PATTERN_CLASS_MARKER: &str = "\u{0}hydro_native_pattern";
+pub(crate) const NATIVE_DICT_VIEW_CLASS_MARKER: &str = "\u{0}hydro_native_dict_view";
 
 // Frozen-class-attribute marker bits cached on [`ClassState`]. Probes that
 // previously hashed into `state.attr_positions` on every method call now test
@@ -21930,6 +21967,30 @@ const CLASS_MARKER_PROPERTY: u32 = 1 << 2;
 const CLASS_MARKER_SUPER: u32 = 1 << 3;
 const CLASS_MARKER_NATIVE_DICT: u32 = 1 << 4;
 const CLASS_MARKER_DICT_METHODS: u32 = 1 << 5;
+const CLASS_MARKER_NATIVE_BUILTIN: u32 = 1 << 6;
+const CLASS_MARKER_DATE: u32 = 1 << 7;
+const CLASS_MARKER_IO: u32 = 1 << 8;
+const CLASS_MARKER_PATHLIB: u32 = 1 << 9;
+const CLASS_MARKER_SOCKET: u32 = 1 << 10;
+const CLASS_MARKER_FROZENDICT: u32 = 1 << 11;
+const CLASS_MARKER_DEFAULTDICT: u32 = 1 << 12;
+const CLASS_MARKER_CODECINFO: u32 = 1 << 13;
+const CLASS_MARKER_SLICE: u32 = 1 << 14;
+const CLASS_MARKER_SSLCONTEXT: u32 = 1 << 15;
+const CLASS_MARKER_PATTERN: u32 = 1 << 16;
+const CLASS_MARKER_DICT_VIEW: u32 = 1 << 17;
+const CLASS_MARKER_SPECIAL_ALL: u32 = CLASS_MARKER_NATIVE_BUILTIN
+    | CLASS_MARKER_DATE
+    | CLASS_MARKER_IO
+    | CLASS_MARKER_PATHLIB
+    | CLASS_MARKER_SOCKET
+    | CLASS_MARKER_FROZENDICT
+    | CLASS_MARKER_DEFAULTDICT
+    | CLASS_MARKER_CODECINFO
+    | CLASS_MARKER_SLICE
+    | CLASS_MARKER_SSLCONTEXT
+    | CLASS_MARKER_PATTERN
+    | CLASS_MARKER_DICT_VIEW;
 
 /// Marker bits carried by a class's own frozen attribute names.
 fn class_attr_markers(attrs: &[(String, i64)]) -> u32 {
@@ -21942,6 +22003,18 @@ fn class_attr_markers(attrs: &[(String, i64)]) -> u32 {
             SUPER_CLASS_MARKER => CLASS_MARKER_SUPER,
             NATIVE_DICT_MARKER => CLASS_MARKER_NATIVE_DICT,
             DICT_METHODS_MARKER => CLASS_MARKER_DICT_METHODS,
+            NATIVE_BUILTIN_CLASS_MARKER => CLASS_MARKER_NATIVE_BUILTIN,
+            NATIVE_DATE_CLASS_MARKER => CLASS_MARKER_DATE,
+            NATIVE_IO_CLASS_MARKER => CLASS_MARKER_IO,
+            NATIVE_PATHLIB_CLASS_MARKER => CLASS_MARKER_PATHLIB,
+            NATIVE_SOCKET_CLASS_MARKER => CLASS_MARKER_SOCKET,
+            NATIVE_FROZENDICT_CLASS_MARKER => CLASS_MARKER_FROZENDICT,
+            NATIVE_DEFAULTDICT_CLASS_MARKER => CLASS_MARKER_DEFAULTDICT,
+            NATIVE_CODECINFO_CLASS_MARKER => CLASS_MARKER_CODECINFO,
+            NATIVE_SLICE_CLASS_MARKER => CLASS_MARKER_SLICE,
+            NATIVE_SSLCONTEXT_CLASS_MARKER => CLASS_MARKER_SSLCONTEXT,
+            NATIVE_PATTERN_CLASS_MARKER => CLASS_MARKER_PATTERN,
+            NATIVE_DICT_VIEW_CLASS_MARKER => CLASS_MARKER_DICT_VIEW,
             _ => 0,
         };
     }
@@ -21952,6 +22025,104 @@ fn class_attr_markers(attrs: &[(String, i64)]) -> u32 {
 #[inline]
 fn class_has_marker(class: i64, markers: u32) -> bool {
     as_class(class).is_some_and(|state| state.marker_bits & markers != 0)
+}
+
+/// Whether `class` itself (not only an ancestor) carries `markers`.
+#[inline]
+fn class_has_own_marker(class: i64, markers: u32) -> bool {
+    as_class(class).is_some_and(|state| state.own_markers & markers != 0)
+}
+
+/// Frozen name of a native builtin type class itself, `None` for user classes
+/// (including subclasses) that merely inherit the native builtin marker.
+#[inline]
+pub(crate) fn native_builtin_class_name(class: i64) -> Option<&'static str> {
+    as_class(class)
+        .filter(|state| state.own_markers & CLASS_MARKER_NATIVE_BUILTIN != 0)
+        .map(|state| state.name.as_str())
+}
+
+/// Whether `class` or one of its ancestors is a native class whose
+/// construction a builtin call ladder must handle.
+#[inline]
+pub(crate) fn is_special_native_class(class: i64) -> bool {
+    class_has_marker(class, CLASS_MARKER_SPECIAL_ALL)
+}
+
+/// Whether `class` is the native `complex` class itself (a user subclass is
+/// not, so its inherited scalar marker does not dispatch here).
+#[inline]
+pub(crate) fn is_native_complex_class(class: i64) -> bool {
+    as_class(class).is_some_and(|state| {
+        state.own_markers & CLASS_MARKER_SCALAR != 0 && state.name == "complex"
+    })
+}
+
+/// Whether `class` is the native `slice` class itself.
+#[inline]
+pub(crate) fn is_native_slice_class(class: i64) -> bool {
+    class_has_own_marker(class, CLASS_MARKER_SLICE)
+}
+
+/// Whether `class` is a native `datetime`/`time` value class itself.
+#[inline]
+pub(crate) fn is_native_date_class(class: i64) -> bool {
+    class_has_own_marker(class, CLASS_MARKER_DATE)
+}
+
+/// Whether `class` is a native `io` stream class itself.
+#[inline]
+pub(crate) fn is_native_io_class(class: i64) -> bool {
+    class_has_own_marker(class, CLASS_MARKER_IO)
+}
+
+/// Whether `class` is a native `ssl.SSLContext` class itself.
+#[inline]
+pub(crate) fn is_native_sslcontext_class(class: i64) -> bool {
+    class_has_own_marker(class, CLASS_MARKER_SSLCONTEXT)
+}
+
+/// Whether `class` is a native `pathlib` pure-path class itself.
+#[inline]
+pub(crate) fn is_native_pathlib_class(class: i64) -> bool {
+    class_has_own_marker(class, CLASS_MARKER_PATHLIB)
+}
+
+/// Whether `class` is the native socket class itself (a sibling class minted
+/// by another thread's cache still carries the marker).
+#[inline]
+pub(crate) fn is_native_socket_class(class: i64) -> bool {
+    class_has_own_marker(class, CLASS_MARKER_SOCKET)
+}
+
+/// Whether `class` is the native `builtins.frozendict` class itself.
+#[inline]
+pub(crate) fn is_native_frozendict_class(class: i64) -> bool {
+    class_has_own_marker(class, CLASS_MARKER_FROZENDICT)
+}
+
+/// Whether `class` is the native `collections.defaultdict` class itself.
+#[inline]
+pub(crate) fn is_native_defaultdict_class(class: i64) -> bool {
+    class_has_own_marker(class, CLASS_MARKER_DEFAULTDICT)
+}
+
+/// Whether `class` is the native `codecs.CodecInfo` class itself.
+#[inline]
+pub(crate) fn is_native_codecinfo_class(class: i64) -> bool {
+    class_has_own_marker(class, CLASS_MARKER_CODECINFO)
+}
+
+/// Whether `class` is one of the native `re.Pattern`/`re.Match` classes.
+#[inline]
+pub(crate) fn is_native_pattern_class(class: i64) -> bool {
+    class_has_own_marker(class, CLASS_MARKER_PATTERN)
+}
+
+/// Whether `class` is one of the cached native `dict` view classes.
+#[inline]
+pub(crate) fn is_native_dict_view_class(class: i64) -> bool {
+    class_has_own_marker(class, CLASS_MARKER_DICT_VIEW)
 }
 
 /// The native `dict` class, as `type({})` reports it.
@@ -22185,7 +22356,10 @@ fn dict_native_class() -> i64 {
         "dict".to_string(),
         NONE,
         methods,
-        vec![(NATIVE_DICT_MARKER.to_string(), TRUE)],
+        vec![
+            (NATIVE_DICT_MARKER.to_string(), TRUE),
+            (NATIVE_BUILTIN_CLASS_MARKER.to_string(), TRUE),
+        ],
     );
     if let Some(start) = roots_start {
         crate::heap::release_roots(start);
@@ -22252,7 +22426,10 @@ fn scalar_native_class(name: &str) -> i64 {
         vec![object_class()],
         NONE,
         methods,
-        vec![(SCALAR_CLASS_MARKER.to_string(), TRUE)],
+        vec![
+            (SCALAR_CLASS_MARKER.to_string(), TRUE),
+            (NATIVE_BUILTIN_CLASS_MARKER.to_string(), TRUE),
+        ],
     )
 }
 
@@ -22329,11 +22506,15 @@ fn container_native_class(name: &str) -> i64 {
     let root = crate::heap::root_values(&roots_source);
     // The marker is an own class attribute, so subclasses inherit the frozen
     // behavior while `is_exact_frozenset` still distinguishes the native type.
-    let attrs = if name == "frozenset" {
-        vec![(FROZENSET_CLASS_MARKER.to_string(), TRUE)]
-    } else {
-        Vec::new()
-    };
+    // Only the builtin types whose native allocator/initializer matters carry
+    // the builtin marker; `range`/`memoryview` keep their historical path.
+    let mut attrs = Vec::new();
+    if name == "frozenset" {
+        attrs.push((FROZENSET_CLASS_MARKER.to_string(), TRUE));
+    }
+    if matches!(name, "list" | "tuple" | "set" | "frozenset" | "bytearray") {
+        attrs.push((NATIVE_BUILTIN_CLASS_MARKER.to_string(), TRUE));
+    }
     let class = class_new_multi(name.to_string(), vec![object_class()], NONE, methods, attrs);
     crate::heap::release_roots(root);
     class
@@ -23367,11 +23548,15 @@ pub(crate) fn is_partial_class(v: i64) -> bool {
 }
 
 /// Whether `class` is the `_multiprocessing.SemLock` class.
+///
+/// The registry entry is the module's identity key; the display-name
+/// pre-check only keeps the registry lock off ordinary user-class calls and
+/// is always followed by the identity comparison.
 pub(crate) fn is_semlock_class(class: i64) -> bool {
     if class_display_name(class) != Some("SemLock") {
         return false;
     }
-    class == crate::modules::multiprocessing::semlock::semlock_class()
+    crate::core::globals::registry_get("multiprocessing.SemLock.class") == Some(class)
 }
 
 /// Cached native `frozenset` class.

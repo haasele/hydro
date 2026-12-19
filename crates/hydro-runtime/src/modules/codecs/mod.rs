@@ -4692,7 +4692,10 @@ pub(crate) fn codecs_codecinfo_class() -> i64 {
         Vec::new(),
         // CPython's class-level default: codecs are text encodings unless a
         // constructor argument overrides it.
-        vec![("_is_text_encoding".to_string(), value::TRUE)],
+        vec![
+            ("_is_text_encoding".to_string(), value::TRUE),
+            (value::NATIVE_CODECINFO_CLASS_MARKER.to_string(), value::TRUE),
+        ],
     );
     globals::registry_set(KEY, class);
     class

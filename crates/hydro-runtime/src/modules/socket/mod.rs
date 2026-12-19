@@ -7459,7 +7459,7 @@ pub(crate) fn ssl_context_class() -> i64 {
             MethodKind::Normal,
         ),
     ];
-    let attrs = vec![
+    let mut attrs = vec![
         (
             "verify_mode".to_string(),
             value::property_new(
@@ -7513,9 +7513,21 @@ pub(crate) fn ssl_context_class() -> i64 {
             ),
         ),
     ];
+    attrs.push((value::NATIVE_SSLCONTEXT_CLASS_MARKER.to_string(), value::TRUE));
     let class = value::class_new_full("SSLContext".to_string(), NONE, methods, attrs);
     globals::registry_set("ssl.SSLContext", class);
     class
+}
+
+/// Whether `class` is a native socket class.
+///
+/// The native socket class carries a marker instead of matching on the
+/// display name, so a user class named `socket` is never routed to the
+/// socket factory while a sibling class minted by another thread's class
+/// cache still is.
+#[inline]
+pub(crate) fn is_socket_class(class: i64) -> bool {
+    value::is_native_socket_class(class)
 }
 
 /// The cached `ssl.SSLSocket` class. Hydro's TLS state lives inside the same

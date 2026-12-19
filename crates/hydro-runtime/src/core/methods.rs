@@ -1350,21 +1350,32 @@ fn super_init(obj: i64, args: &[i64], keywords: &[(String, i64)]) -> i64 {
 /// [`defining_class`]). An explicit class argument is validated against the
 /// receiver's linearization.
 pub(crate) fn super_proxy(obj: i64, argc: usize, argv: *const i64) -> i64 {
-    // `__self__` may be an instance (ordinary method) or a class object
-    // (`classmethod` calling `super()`), matching CPython's second argument.
-    let start = match value::instance_class_value(obj) {
-        Some(class) => class,
-        None if value::as_class(obj).is_some() => obj,
-        None => return type_error("super(): no arguments".to_string()),
-    };
     if argc == 0 {
         let defining = defining_class();
         if defining != NONE {
-            let owner = super_owner(obj, defining);
-            if owner.is_some_and(|owner| value::class_mro(owner).contains(&defining)) {
-                return value::super_new(defining, obj);
+            // The method guard names the class whose body contains this
+            // `super()`, so the receiver must still pass `supercheck` for that
+            // class (a `staticmethod` called with an unrelated scalar has a
+            // valid defining class but an invalid second operand).
+            let Some(owner) = super_owner(obj, defining) else {
+                return type_error(
+                    "super(type, obj): obj must be an instance or subtype of type".to_string(),
+                );
+            };
+            if !value::class_mro(owner).contains(&defining) {
+                return type_error(
+                    "super(type, obj): obj must be an instance or subtype of type".to_string(),
+                );
             }
+            return value::super_new(defining, obj);
         }
+        // `__self__` may be an instance (ordinary method) or a class object
+        // (`classmethod` calling `super()`), matching CPython's second argument.
+        let start = match value::instance_class_value(obj) {
+            Some(class) => class,
+            None if value::as_class(obj).is_some() => obj,
+            None => return type_error("super(): no arguments".to_string()),
+        };
         return value::super_new(start, obj);
     }
     if argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>() {
@@ -1618,7 +1629,7 @@ fn super_getattr(proxy: i64, attr: &str) -> Option<i64> {
             // Bind the entry that resolution actually found. Returning a
             // name-bound method would re-resolve from the receiver's class
             // and pick up the override this `super()` call runs past.
-            Some(super_bound_value(kind, function, state.object, owner))
+            Some(super_bound_value(kind, attr, function, state.object, owner))
         }
         value::ClassEntry::Attr(value) => {
             if let Some(result) = descriptor_get(value, state.object, owner) {
@@ -1635,13 +1646,35 @@ fn super_getattr(proxy: i64, attr: &str) -> Option<i64> {
 /// Callable for a method resolved through `super(...)`.
 ///
 /// Static methods stay unbound, classmethods bind the owner class, and normal
-/// methods bind the receiver, matching [`call_bound_entry`] without
-/// re-resolving the name.
-fn super_bound_value(kind: MethodKind, function: i64, receiver: i64, owner: i64) -> i64 {
-    match kind {
+/// methods bind the receiver only when the descriptor binding rule applies,
+/// matching [`call_bound_entry`] without re-resolving the name.
+fn super_bound_value(
+    kind: MethodKind,
+    method: &str,
+    function: i64,
+    receiver: i64,
+    owner: i64,
+) -> i64 {
+    match method_binding_kind(kind, method) {
         MethodKind::Staticmethod => function,
         MethodKind::Classmethod => value::partial_new(function, vec![owner]),
         MethodKind::Normal | MethodKind::Property => value::partial_new(function, vec![receiver]),
+    }
+}
+
+/// The binding kind a method entry behaves as when called.
+///
+/// CPython's class namespace turns a plain `def __new__` into an implicit
+/// staticmethod, while Hydro stores it as [`MethodKind::Normal`]. Binding
+/// sites reached through `super()`/class-member dispatch therefore treat a
+/// normal `__new__` as static; direct construction calls `call_user_method`
+/// directly and keeps passing the class as receiver.
+#[inline]
+fn method_binding_kind(kind: MethodKind, method: &str) -> MethodKind {
+    if kind == MethodKind::Normal && method.len() == 7 && method.as_bytes() == b"__new__" {
+        MethodKind::Staticmethod
+    } else {
+        kind
     }
 }
 
@@ -1745,6 +1778,7 @@ fn call_bound_entry(
         }
         value::ClassEntry::Method(kind, function) => (kind, function),
     };
+    let kind = method_binding_kind(kind, method);
     let bound = match kind {
         MethodKind::Normal | MethodKind::Property => Some(receiver),
         MethodKind::Classmethod => Some(owner),
@@ -2356,7 +2390,11 @@ pub(crate) fn call_bound_snapshot(
         unsafe { std::slice::from_raw_parts(argv, argc) }
     };
     let owner = if value::as_class(receiver).is_some() {
-        receiver
+        // A descriptor read on a class receives `obj=receiver`,
+        // `objtype=type(receiver)`, so a function defined on the metaclass
+        // binds the receiver class only when the lookup owner is that
+        // metaclass, as in CPython.
+        value::type_class(receiver)
     } else {
         value::instance_class_value(receiver).unwrap_or(receiver)
     };
@@ -4460,11 +4498,10 @@ pub(crate) fn call_kw(
     // `super().name(...)` keyword calls resolve through the proxy's MRO
     // position, exactly like the positional path.
     if let Some(state) = value::as_super(obj) {
-        let owner = if let Some(class) = value::instance_class_value(state.object) {
-            class
-        } else if value::as_class(state.object).is_some() {
-            state.object
-        } else {
+        if state.object == NONE {
+            return attribute_error(obj, method);
+        }
+        let Some(owner) = super_owner(state.object, state.class) else {
             return attribute_error(obj, method);
         };
         let Some(entry) = value::class_lookup_after(owner, state.class, method) else {

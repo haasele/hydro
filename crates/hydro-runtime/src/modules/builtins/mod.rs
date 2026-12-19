@@ -416,10 +416,7 @@ pub(crate) fn frozendict_class() -> i64 {
     if let Some(class) = globals::registry_get("builtins.frozendict") {
         return class;
     }
-    let class = value::class_new(
-        "frozendict".to_string(),
-        NONE,
-        vec![
+    let methods: Vec<(String, i64, hydro_ir::MethodKind)> = vec![
             (
                 "__len__".to_string(),
                 native_method(frozendict_len, 1, "__len__"),
@@ -486,7 +483,15 @@ pub(crate) fn frozendict_class() -> i64 {
                 "clear".to_string(),
                 native_method(frozendict_immutable, 1, "clear"),
             ),
-        ],
+    ]
+    .into_iter()
+    .map(|(name, function)| (name, function, hydro_ir::MethodKind::Normal))
+    .collect();
+    let class = value::class_new_full(
+        "frozendict".to_string(),
+        NONE,
+        methods,
+        vec![(value::NATIVE_FROZENDICT_CLASS_MARKER.to_string(), value::TRUE)],
     );
     globals::registry_set("builtins.frozendict", class);
     class

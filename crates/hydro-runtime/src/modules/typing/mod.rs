@@ -2553,14 +2553,21 @@ pub(crate) fn is_typeddict_class(tp: i64) -> bool {
     }
     // Construction must dispatch to the dict factory only for real TypedDicts.
     // The metaclass name alone is not enough: a regular class constructed under
-    // `_TypedDictMeta` still calls the metaclass `__call__`.
+    // `_TypedDictMeta` still calls the metaclass `__call__`. The TypedDict key
+    // sets are installed by every TypedDict builder and inherited by subclasses,
+    // so they identify real TypedDicts without matching a user class named
+    // `TypedDict` or `_TypedDict` through its base chain. Metadata-less
+    // TypedDict subclasses created directly under the native `_TypedDictMeta`
+    // are accepted only through that base chain and their metaclass, so a plain
+    // user class named `TypedDict` (metaclass `type`) stays a regular class.
     if value::class_display_name(tp) == Some("TypedDict") {
         return false;
     }
-    class_chain_contains(tp, "TypedDict")
-        || class_chain_contains(tp, "_TypedDict")
-        || value::class_lookup(tp, "__required_keys__").is_some()
+    value::class_lookup(tp, "__required_keys__").is_some()
         || value::class_lookup(tp, "__optional_keys__").is_some()
+        || (is_typed_dict_metaclass(value::class_metaclass(tp))
+            && (class_chain_contains(tp, "TypedDict")
+                || class_chain_contains(tp, "_TypedDict")))
 }
 
 fn is_typeddict(tp: i64) -> bool {
@@ -3541,14 +3548,22 @@ pub(crate) fn generic_alias_class_value() -> i64 {
 pub(crate) fn is_generic_alias_class(class: i64) -> bool {
     // `types.GenericAlias` is a thin subclass of `_GenericAlias` whose display
     // name is the public spelling; calling either builds an alias.
-    // The name check keeps the registry lookup (and its key formatting) off
-    // the instantiation path of every ordinary class.
-    matches!(
-        value::class_display_name(class),
-        Some("_GenericAlias" | "GenericAlias")
-    ) && value::as_class(class).is_some()
-        && (class == cached_class("_GenericAlias")
-            || value::class_display_name(class) == Some("GenericAlias"))
+    // The name check keeps the registry lookups off the instantiation path of
+    // every ordinary class, and the registry comparison identifies the native
+    // class objects rather than a user class that merely shares the name.
+    if value::as_class(class).is_none() {
+        return false;
+    }
+    match value::class_display_name(class) {
+        Some("_GenericAlias") => {
+            crate::core::globals::registry_get("typing._GenericAlias") == Some(class)
+        }
+        Some("GenericAlias") => {
+            crate::core::globals::registry_get("types.GenericAlias.class") == Some(class)
+                || crate::core::globals::registry_get("typing._GenericAlias") == Some(class)
+        }
+        _ => false,
+    }
 }
 
 /// Whether `class` is the `typing.NamedTuple` special-form class.

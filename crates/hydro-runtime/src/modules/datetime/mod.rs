@@ -454,7 +454,15 @@ fn entry(
 fn build_class(name: &str, base: i64, methods: &[(String, i64, MethodKind)]) -> i64 {
     let roots: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
     let roots = crate::heap::root_values(&roots);
-    let class = value::class_new_full(name.to_string(), base, methods.to_vec(), Vec::new());
+    let attrs = if matches!(
+        name,
+        "date" | "time" | "datetime" | "timedelta" | "tzinfo" | "timezone"
+    ) {
+        vec![(value::NATIVE_DATE_CLASS_MARKER.to_string(), value::TRUE)]
+    } else {
+        Vec::new()
+    };
+    let class = value::class_new_full(name.to_string(), base, methods.to_vec(), attrs);
     crate::heap::release_roots(roots);
     class
 }
@@ -1156,7 +1164,7 @@ fn is_tzinfo(candidate: i64) -> bool {
     let Some(class) = value::instance_class_value(candidate) else {
         return false;
     };
-    value::class_display_name(class) == Some(TZINFO_CLASS)
+    globals::registry_get(TZINFO_KEY).is_some_and(|native| value::is_subclass_of(class, native))
         || value::class_lookup(class, "utcoffset").is_some()
 }
 

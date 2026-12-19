@@ -2638,6 +2638,13 @@ pub struct Lowerer<'a> {
     run_def_offsets: HashSet<usize>,
     functions: Vec<HFunction>,
     fn_ids: HashMap<String, FunctionId>,
+    /// Module-level function names that may be rebound at runtime: repeated or
+    /// conditional definitions, a non-definition module binding
+    /// (assignment/class/type alias/import/delete/global declaration), or a
+    /// dynamic write to this module's namespace. Calls and value reads of such
+    /// a name re-read the runtime global table instead of linking the
+    /// function id statically.
+    rebound_functions: HashSet<String>,
     /// Source offset of each top-level `def`, so a star import only binds a
     /// name that the module does not redefine later in the same body.
     fn_definition_starts: HashMap<String, usize>,
@@ -2904,6 +2911,12 @@ pub struct Lowerer<'a> {
     /// lowers to a [`HExprKind::GlobalGet`]: the value may exist when the read
     /// runs, and a missing one raises at runtime exactly like CPython.
     dynamic_module_globals: bool,
+    /// Whether the unit writes its own namespace through a construct that can
+    /// bind arbitrary names (`globals()[...] = ...`, `.update(...)`,
+    /// `setattr(sys.modules[__name__], ...)`, self-module attribute stores).
+    /// Every module-level function of such a unit is rebound and its exports
+    /// are read from the runtime global table.
+    module_namespace_rewritten: bool,
     /// The unit reads `globals()`/`vars()` or the `builtins` module anywhere,
     /// so CPython's `LOAD_GLOBAL` fallback (module namespace, then builtins)
     /// can observe a rebound builtin at runtime. Bare builtin calls whose
@@ -3610,6 +3623,7 @@ impl<'a> Lowerer<'a> {
                 col: 1,
             }],
             fn_ids: HashMap::new(),
+            rebound_functions: HashSet::new(),
             fn_definition_starts: HashMap::new(),
             module_local_names: HashSet::new(),
             module_aliases: HashMap::new(),
@@ -3669,6 +3683,7 @@ impl<'a> Lowerer<'a> {
             session_globals: HashSet::new(),
             module_getattr: false,
             dynamic_module_globals: false,
+            module_namespace_rewritten: false,
             dynamic_builtin_lookup: false,
             imported_functions: HashMap::new(),
             imported_constants: HashMap::new(),
@@ -4082,9 +4097,14 @@ impl<'a> Lowerer<'a> {
         let mut exports = HashMap::with_capacity(self.fn_ids.len() + self.global_names.len());
         for (name, id) in &self.fn_ids {
             // A decorated function is replaced by the decorator's result at
-            // runtime, so importers read the mirrored module global instead
-            // of linking the raw function id.
-            if self.decorated_functions.contains_key(name) {
+            // runtime, and a rebound name or a module whose namespace can be
+            // rewritten at runtime may hold a different value by the time an
+            // importer reads it. Importers must read the runtime global table
+            // instead of linking the raw function id.
+            if self.decorated_functions.contains_key(name)
+                || self.rebound_functions.contains(name)
+                || self.module_namespace_rewritten
+            {
                 exports.insert(name.clone(), UserExport::Global);
                 continue;
             }
@@ -4170,6 +4190,8 @@ impl<'a> Lowerer<'a> {
         // Declared-global writes are a property of this unit's functions; the
         // set is repopulated before the module body is lowered.
         self.mutated_globals.clear();
+        self.rebound_functions.clear();
+        self.module_namespace_rewritten = false;
         // `from __future__ import annotations` turns every annotation into
         // its source text when it reaches `__annotations__`, so annotation
         // expressions are never evaluated (and a forward reference to a
@@ -4244,7 +4266,7 @@ impl<'a> Lowerer<'a> {
         // binds the missing name to a runtime module-attribute read.
         self.module_getattr =
             self.module_def_names.contains("__getattr__") || module_globals.contains("__getattr__");
-        self.global_names.extend(module_globals);
+        self.global_names.extend(module_globals.iter().cloned());
         // Functions may read module globals, so those names must be mirrored
         // even when the assignment is lowered before the function body. Scan
         // the function and method bodies up front; this also keeps the entry
@@ -4256,16 +4278,18 @@ impl<'a> Lowerer<'a> {
         // runtime global table to be its home.
         let mut declared_globals = HashSet::new();
         collect_declared_globals(&module.body, &mut declared_globals);
-        for name in declared_globals {
+        let mut all_declared_globals = declared_globals.clone();
+        collect_all_module_declared_globals(&module.body, &mut all_declared_globals);
+        for name in &declared_globals {
             // A name the module body never binds only comes into existence
             // when a function that assigns it runs. It must not be treated as
             // a name the module always has (see
             // [`Self::declared_only_globals`]).
-            if !self.unit_bound_names.contains(&name) {
+            if !self.unit_bound_names.contains(name) {
                 self.declared_only_globals.insert(name.clone());
             }
             self.global_names.insert(name.clone());
-            self.used_globals.insert(name);
+            self.used_globals.insert(name.clone());
         }
         // A module that writes its own namespace through `globals()`/`vars()`
         // (inspect.py builds its `CO_*` constants that way) installs names the
@@ -4284,8 +4308,29 @@ impl<'a> Lowerer<'a> {
         let mut module_bound = self.global_names.clone();
         module_bound.extend(self.module_def_names.iter().cloned());
         collect_import_bindings(&module.body, &mut module_bound);
+        // Module-level definitions that may be rebound at runtime must keep
+        // their calls and reads on the runtime global table: a later
+        // assignment, repeated `def`, decorator, `global` write, `globals()`
+        // store or self-module `setattr` replaces the binding, and a static
+        // `Callee::Function` link would keep observing the original function.
+        self.module_namespace_rewritten =
+            module_writes_namespace_dynamically(&module.body, &module_bound, &self.dunder_name);
+        let rebound = module_rebound_functions(
+            &module.body,
+            &module_globals,
+            &all_declared_globals,
+            self.module_namespace_rewritten,
+        );
+        for name in &rebound {
+            self.fn_ids.remove(name);
+            self.declared_only_globals.remove(name);
+            self.global_names.insert(name.clone());
+            self.used_globals.insert(name.clone());
+        }
+        self.rebound_functions = rebound;
         self.dynamic_module_globals = self.module_getattr
             || !self.declared_only_globals.is_empty()
+            || self.module_namespace_rewritten
             || module_uses_dynamic_globals(&module.body, &module_bound);
         // A unit that mentions the namespace helpers anywhere (module, class
         // or function body) can rebind a builtin at runtime, either through
@@ -4524,7 +4569,8 @@ impl<'a> Lowerer<'a> {
                 ast::Stmt::Import(_) | ast::Stmt::ImportFrom(_)
                     if !self.session_mode
                         && !self.mirrors_module_globals()
-                        && !self.import_statement_runs_at_runtime(stmt) =>
+                        && !self.import_statement_runs_at_runtime(stmt)
+                        && !self.import_statement_binds_rebound(stmt) =>
                 {
                     // A linked import normally runs at compile time and emits
                     // no IR. An extension star import is the exception: the
@@ -4741,6 +4787,21 @@ impl<'a> Lowerer<'a> {
     /// the statement still marks the boundary where the package body stops and
     /// the submodule initializes (see
     /// [`crate::reversed_cycle_imports`]).
+    /// Whether a module-level import statement binds a name that a module-level
+    /// definition uses and that may be rebound at runtime. Such an import must
+    /// execute and publish its value into the runtime global table so later
+    /// reads of the rebound name observe it.
+    fn import_statement_binds_rebound(&self, stmt: &ast::Stmt) -> bool {
+        let names: &[ast::Alias] = match stmt {
+            ast::Stmt::Import(s) => &s.names,
+            ast::Stmt::ImportFrom(s) => &s.names,
+            _ => return false,
+        };
+        names.iter().any(|alias| {
+            alias.name.as_str() != "*" && self.rebound_functions.contains(&import_binding(alias))
+        })
+    }
+
     /// Whether a module-level import statement must execute at runtime.
     ///
     /// A statically linked import is resolved while lowering and emits no IR.
@@ -5738,6 +5799,8 @@ impl<'a> Lowerer<'a> {
         let annotations_needed =
             fn_decl_has_annotations(decl) && module_references_name(module_body, decl.name);
         if !self.mirrors_module_globals()
+            && !self.module_namespace_rewritten
+            && !self.rebound_functions.contains(decl.name)
             && decl.type_params.is_empty()
             && decl.name != "load_tests"
             && !self.builtin_shadowed_names.contains(decl.name)
@@ -8479,6 +8542,12 @@ impl<'a> Lowerer<'a> {
     /// `from . import name` inside a package `__init__.py`.
     fn self_export(&self, name: &str) -> Option<UserExport> {
         if let Some(&id) = self.fn_ids.get(name) {
+            if self.module_namespace_rewritten
+                || self.rebound_functions.contains(name)
+                || self.decorated_functions.contains_key(name)
+            {
+                return Some(UserExport::Global);
+            }
             return Some(UserExport::Function(id));
         }
         // Every module has the identity dunders: the dunder binding in the
@@ -8724,7 +8793,9 @@ impl<'a> Lowerer<'a> {
         line: u32,
         col: u32,
     ) {
-        let mirror = self.session_mode || self.mirrors_module_globals();
+        let mirror = self.session_mode
+            || self.mirrors_module_globals()
+            || self.rebound_functions.contains(binding);
         // A linked function imported inside an `ImportError` try binds
         // directly: the compiler checks `infallible_import_functions` before
         // any local slot, so the module body never reads the local and the
@@ -9820,9 +9891,15 @@ impl<'a> Lowerer<'a> {
             && self
                 .run_def_offsets
                 .contains(&(u32::from(decl.range.start()) as usize));
+        let rebound = self.rebound_functions.contains(&name);
         let decorated_rebind = self.decorated_functions.contains_key(&name)
             || self.has_runtime_function_decorators(decl.decorators);
-        if global && self.fn_ids.contains_key(&name) && !decorated_rebind && !run_redefinition {
+        if global
+            && self.fn_ids.contains_key(&name)
+            && !decorated_rebind
+            && !run_redefinition
+            && !rebound
+        {
             self.error_at_code(
                 decl.range,
                 codes::DECL,
@@ -9830,11 +9907,18 @@ impl<'a> Lowerer<'a> {
             );
             return None;
         }
-        if decorated_rebind || run_redefinition {
+        if (decorated_rebind || run_redefinition) && !rebound {
             // Drop the previous statically linked value before the new
             // definition registers its own.
             self.fn_ids.remove(&name);
             self.decorated_functions.remove(&name);
+        }
+        if rebound {
+            // The name never keeps a static link: every call re-reads the
+            // runtime global table so the latest definition wins. Keep a
+            // decorated entry, though: it reserves the module local slot the
+            // decorated definition writes.
+            self.fn_ids.remove(&name);
         }
         // A user function may shadow a builtin (`def print(...)`): name
         // resolution prefers `fn_ids` over the builtin table.
@@ -10242,7 +10326,9 @@ impl<'a> Lowerer<'a> {
                 .insert(self.fid_base + id, signature);
         }
         if global {
-            self.fn_ids.insert(name.clone(), self.fid_base + id);
+            if !self.rebound_functions.contains(&name) {
+                self.fn_ids.insert(name.clone(), self.fid_base + id);
+            }
             if self.has_runtime_function_decorators(decl.decorators) {
                 // The name binds the decorator's result, not the function
                 // value: reads and calls resolve through the module local
@@ -13505,11 +13591,13 @@ impl<'a> Lowerer<'a> {
                     let name = target.id.as_str();
                     if fs.is_module
                         && (self.mutated_globals.contains(name)
+                            || self.rebound_functions.contains(name)
                             || (self.session_mode && self.session_globals.contains(name)))
                     {
-                        // A function wrote the runtime global, so the module
-                        // local may be stale. Read and write the table; a
-                        // later plain assignment refreshes the local slot.
+                        // A function wrote the runtime global or the binding
+                        // may be rebound, so the module local may be stale.
+                        // Read and write the table; a later plain assignment
+                        // refreshes the local slot.
                         self.used_globals.insert(name.to_string());
                         let lhs = HExpr {
                             kind: HExprKind::GlobalGet {
@@ -24217,6 +24305,7 @@ impl<'a> Lowerer<'a> {
                     // the function's write.
                     if fs.is_module
                         && (self.mutated_globals.contains(name)
+                            || self.rebound_functions.contains(name)
                             || (self.session_mode && self.session_globals.contains(name)))
                     {
                         self.used_globals.insert(name.to_string());
@@ -24268,9 +24357,12 @@ impl<'a> Lowerer<'a> {
                         line,
                         col,
                     }
-                } else if self.decorated_functions.contains_key(name) {
-                    // The name binds the decorator's result, mirrored into the
-                    // runtime global table when the module body ran.
+                } else if self.decorated_functions.contains_key(name)
+                    || self.rebound_functions.contains(name)
+                {
+                    // The name binds the decorator's result or a rebound
+                    // module-level binding, both mirrored into the runtime
+                    // global table when the module body ran.
                     self.used_globals.insert(name.to_string());
                     HExpr {
                         kind: HExprKind::GlobalGet {
@@ -27626,10 +27718,11 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        if let Some(local) = fs
-            .lookup(name)
-            .filter(|_| !(fs.is_module && self.infallible_import_functions.contains_key(name)))
-        {
+        if let Some(local) = fs.lookup(name).filter(|_| {
+            !(fs.is_module
+                && (self.infallible_import_functions.contains_key(name)
+                    || self.rebound_functions.contains(name)))
+        }) {
             {
                 let (guard_line, guard_col) = self.span(name_expr.range);
                 self.push_unbound_guard(fs, local, guard_line, guard_col);
@@ -27764,9 +27857,10 @@ impl<'a> Lowerer<'a> {
             };
         }
 
-        if self.decorated_functions.contains_key(name) {
+        if self.decorated_functions.contains_key(name) || self.rebound_functions.contains(name) {
             // The decorator may have replaced the function with any callable,
-            // so the call goes through the module global and the runtime call
+            // or a module-level definition may be rebound at runtime; either
+            // way the call goes through the module global and the runtime call
             // protocol (keywords included).
             self.used_globals.insert(name.to_string());
             let (callee_line, callee_col) = self.span(name_expr.range);
@@ -29393,6 +29487,7 @@ impl<'a> Lowerer<'a> {
     /// shadows the class and makes this false.
     fn class_callee_resolvable(&self, name: &str, fs: &FuncState) -> bool {
         self.resolve_class(name).is_some()
+            && !self.rebound_functions.contains(name)
             && ((fs.is_module && fs.lookup(name).is_some())
                 || (!fs.lookup(name).is_some()
                     && (self.global_names.contains(name)
@@ -32944,6 +33039,10 @@ fn collect_module_def_names(stmts: &[ast::Stmt], out: &mut HashSet<String>) {
                 collect_module_def_names(&s.body, out);
                 collect_module_def_names(&s.orelse, out);
             }
+            ast::Stmt::AsyncFor(s) => {
+                collect_module_def_names(&s.body, out);
+                collect_module_def_names(&s.orelse, out);
+            }
             ast::Stmt::Try(s) => {
                 collect_module_def_names(&s.body, out);
                 for handler in &s.handlers {
@@ -32953,7 +33052,22 @@ fn collect_module_def_names(stmts: &[ast::Stmt], out: &mut HashSet<String>) {
                 collect_module_def_names(&s.orelse, out);
                 collect_module_def_names(&s.finalbody, out);
             }
+            ast::Stmt::TryStar(s) => {
+                collect_module_def_names(&s.body, out);
+                for handler in &s.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    collect_module_def_names(&handler.body, out);
+                }
+                collect_module_def_names(&s.orelse, out);
+                collect_module_def_names(&s.finalbody, out);
+            }
             ast::Stmt::With(s) => collect_module_def_names(&s.body, out),
+            ast::Stmt::AsyncWith(s) => collect_module_def_names(&s.body, out),
+            ast::Stmt::Match(s) => {
+                for case in &s.cases {
+                    collect_module_def_names(&case.body, out);
+                }
+            }
             _ => {}
         }
     }
@@ -35438,6 +35552,1102 @@ fn walk_free_comp(
     for element in elements {
         walk_free_expr(element, &bound, out, seen);
     }
+}
+
+/// Module-level definition occurrences and non-definition bindings used to
+/// decide which module functions can be rebound at runtime.
+#[derive(Default)]
+struct ModuleDefinitionScan {
+    def_counts: HashMap<String, usize>,
+    non_def_bindings: HashSet<String>,
+}
+
+/// Collects module-level definitions (including conditional ones) and every
+/// other binding form that shares the module namespace.
+fn collect_module_definition_scan(stmts: &[ast::Stmt], scan: &mut ModuleDefinitionScan) {
+    for stmt in stmts {
+        match stmt {
+            ast::Stmt::FunctionDef(f) => {
+                // `@overload` stubs declare types only and bind nothing.
+                if !f.decorator_list.iter().any(is_overload_decorator) {
+                    *scan.def_counts.entry(f.name.to_string()).or_insert(0) += 1;
+                }
+            }
+            ast::Stmt::AsyncFunctionDef(f) => {
+                if !f.decorator_list.iter().any(is_overload_decorator) {
+                    *scan.def_counts.entry(f.name.to_string()).or_insert(0) += 1;
+                }
+            }
+            ast::Stmt::ClassDef(c) => {
+                scan.non_def_bindings.insert(c.name.to_string());
+            }
+            ast::Stmt::Assign(s) => {
+                for target in &s.targets {
+                    collect_target_bound_names(target, &mut scan.non_def_bindings);
+                }
+            }
+            ast::Stmt::AnnAssign(s) => {
+                if s.value.is_some() {
+                    collect_target_bound_names(&s.target, &mut scan.non_def_bindings);
+                }
+            }
+            ast::Stmt::AugAssign(s) => {
+                collect_target_bound_names(&s.target, &mut scan.non_def_bindings);
+            }
+            ast::Stmt::TypeAlias(s) => {
+                if let ast::Expr::Name(name) = &*s.name {
+                    scan.non_def_bindings.insert(name.id.to_string());
+                }
+            }
+            ast::Stmt::Delete(s) => {
+                for target in &s.targets {
+                    collect_target_bound_names(target, &mut scan.non_def_bindings);
+                }
+            }
+            ast::Stmt::Import(s) => {
+                for alias in &s.names {
+                    scan.non_def_bindings.insert(import_binding(alias));
+                }
+            }
+            ast::Stmt::ImportFrom(s) => {
+                if !s
+                    .module
+                    .as_ref()
+                    .is_some_and(|module| module.as_str() == "__future__")
+                {
+                    for alias in &s.names {
+                        if alias.name.as_str() != "*" {
+                            scan.non_def_bindings.insert(import_binding(alias));
+                        }
+                    }
+                }
+            }
+            ast::Stmt::If(s) => {
+                if is_type_checking(&s.test) {
+                    collect_module_definition_scan(&s.orelse, scan);
+                } else if negated_type_checking(&s.test) {
+                    collect_module_definition_scan(&s.body, scan);
+                } else {
+                    collect_module_definition_scan(&s.body, scan);
+                    collect_module_definition_scan(&s.orelse, scan);
+                }
+            }
+            ast::Stmt::While(s) => {
+                collect_module_definition_scan(&s.body, scan);
+                collect_module_definition_scan(&s.orelse, scan);
+            }
+            ast::Stmt::For(s) => {
+                collect_target_bound_names(&s.target, &mut scan.non_def_bindings);
+                collect_module_definition_scan(&s.body, scan);
+                collect_module_definition_scan(&s.orelse, scan);
+            }
+            ast::Stmt::AsyncFor(s) => {
+                collect_target_bound_names(&s.target, &mut scan.non_def_bindings);
+                collect_module_definition_scan(&s.body, scan);
+                collect_module_definition_scan(&s.orelse, scan);
+            }
+            ast::Stmt::With(s) => {
+                for item in &s.items {
+                    if let Some(target) = &item.optional_vars {
+                        collect_target_bound_names(target, &mut scan.non_def_bindings);
+                    }
+                }
+                collect_module_definition_scan(&s.body, scan);
+            }
+            ast::Stmt::AsyncWith(s) => {
+                for item in &s.items {
+                    if let Some(target) = &item.optional_vars {
+                        collect_target_bound_names(target, &mut scan.non_def_bindings);
+                    }
+                }
+                collect_module_definition_scan(&s.body, scan);
+            }
+            ast::Stmt::Try(s) => {
+                collect_module_definition_scan(&s.body, scan);
+                for handler in &s.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    if let Some(name) = &handler.name {
+                        scan.non_def_bindings.insert(name.to_string());
+                    }
+                    collect_module_definition_scan(&handler.body, scan);
+                }
+                collect_module_definition_scan(&s.orelse, scan);
+                collect_module_definition_scan(&s.finalbody, scan);
+            }
+            ast::Stmt::TryStar(s) => {
+                collect_module_definition_scan(&s.body, scan);
+                for handler in &s.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    if let Some(name) = &handler.name {
+                        scan.non_def_bindings.insert(name.to_string());
+                    }
+                    collect_module_definition_scan(&handler.body, scan);
+                }
+                collect_module_definition_scan(&s.orelse, scan);
+                collect_module_definition_scan(&s.finalbody, scan);
+            }
+            ast::Stmt::Match(s) => {
+                for case in &s.cases {
+                    let mut names = Vec::new();
+                    collect_pattern_binding_names(&case.pattern, &mut names);
+                    scan.non_def_bindings.extend(names);
+                    collect_module_definition_scan(&case.body, scan);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Module-level function names that may hold a value other than the compiled
+/// function id while the program runs.
+fn module_rebound_functions(
+    stmts: &[ast::Stmt],
+    module_globals: &HashSet<String>,
+    declared_globals: &HashSet<String>,
+    namespace_rewritten: bool,
+) -> HashSet<String> {
+    let mut scan = ModuleDefinitionScan::default();
+    scan.non_def_bindings.extend(module_globals.iter().cloned());
+    collect_module_definition_scan(stmts, &mut scan);
+    let mut rebound = HashSet::new();
+    for (name, count) in &scan.def_counts {
+        if *count > 1 || scan.non_def_bindings.contains(name) || declared_globals.contains(name) {
+            rebound.insert(name.clone());
+        }
+    }
+    if namespace_rewritten {
+        rebound.extend(scan.def_counts.keys().cloned());
+    }
+    rebound
+}
+
+/// Module-level function names that may not be a stable compiled function
+/// handle at runtime. Used by the loader's initializer-order pass to avoid
+/// treating a rebound definition as an immutable callable export.
+pub(crate) fn module_rebound_function_names(
+    stmts: &[ast::Stmt],
+    module_name: &str,
+) -> HashSet<String> {
+    let mut module_globals = HashSet::new();
+    collect_global_names(stmts, &mut module_globals);
+    let mut declared_globals = HashSet::new();
+    collect_declared_globals(stmts, &mut declared_globals);
+    collect_all_module_declared_globals(stmts, &mut declared_globals);
+    let mut module_bound = module_globals.clone();
+    collect_module_def_names(stmts, &mut module_bound);
+    collect_import_bindings(stmts, &mut module_bound);
+    module_bound.extend(declared_globals.iter().cloned());
+    let namespace_rewritten =
+        module_writes_namespace_dynamically(stmts, &module_bound, module_name);
+    module_rebound_functions(
+        stmts,
+        &module_globals,
+        &declared_globals,
+        namespace_rewritten,
+    )
+}
+
+/// Every `global` name declared by a function, method, or nested definition
+/// of this module (including definitions inside module-level control flow).
+fn collect_all_module_declared_globals(stmts: &[ast::Stmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            ast::Stmt::FunctionDef(f) => collect_declarations_in_scope(&f.body, out),
+            ast::Stmt::AsyncFunctionDef(f) => collect_declarations_in_scope(&f.body, out),
+            ast::Stmt::ClassDef(c) => collect_declarations_in_scope(&c.body, out),
+            ast::Stmt::If(s) => {
+                collect_all_module_declared_globals(&s.body, out);
+                collect_all_module_declared_globals(&s.orelse, out);
+            }
+            ast::Stmt::While(s) => {
+                collect_all_module_declared_globals(&s.body, out);
+                collect_all_module_declared_globals(&s.orelse, out);
+            }
+            ast::Stmt::For(s) => {
+                collect_all_module_declared_globals(&s.body, out);
+                collect_all_module_declared_globals(&s.orelse, out);
+            }
+            ast::Stmt::AsyncFor(s) => {
+                collect_all_module_declared_globals(&s.body, out);
+                collect_all_module_declared_globals(&s.orelse, out);
+            }
+            ast::Stmt::With(s) => collect_all_module_declared_globals(&s.body, out),
+            ast::Stmt::AsyncWith(s) => collect_all_module_declared_globals(&s.body, out),
+            ast::Stmt::Try(s) => {
+                collect_all_module_declared_globals(&s.body, out);
+                for handler in &s.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    collect_all_module_declared_globals(&handler.body, out);
+                }
+                collect_all_module_declared_globals(&s.orelse, out);
+                collect_all_module_declared_globals(&s.finalbody, out);
+            }
+            ast::Stmt::TryStar(s) => {
+                collect_all_module_declared_globals(&s.body, out);
+                for handler in &s.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    collect_all_module_declared_globals(&handler.body, out);
+                }
+                collect_all_module_declared_globals(&s.orelse, out);
+                collect_all_module_declared_globals(&s.finalbody, out);
+            }
+            ast::Stmt::Match(s) => {
+                for case in &s.cases {
+                    collect_all_module_declared_globals(&case.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `global` declarations reachable from one function/class body, descending
+/// into nested definitions (which all share this module's global namespace).
+fn collect_declarations_in_scope(stmts: &[ast::Stmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            ast::Stmt::Global(s) => {
+                for name in &s.names {
+                    out.insert(name.to_string());
+                }
+            }
+            ast::Stmt::FunctionDef(f) => collect_declarations_in_scope(&f.body, out),
+            ast::Stmt::AsyncFunctionDef(f) => collect_declarations_in_scope(&f.body, out),
+            ast::Stmt::ClassDef(c) => collect_declarations_in_scope(&c.body, out),
+            ast::Stmt::If(s) => {
+                collect_declarations_in_scope(&s.body, out);
+                collect_declarations_in_scope(&s.orelse, out);
+            }
+            ast::Stmt::While(s) => {
+                collect_declarations_in_scope(&s.body, out);
+                collect_declarations_in_scope(&s.orelse, out);
+            }
+            ast::Stmt::For(s) => {
+                collect_declarations_in_scope(&s.body, out);
+                collect_declarations_in_scope(&s.orelse, out);
+            }
+            ast::Stmt::AsyncFor(s) => {
+                collect_declarations_in_scope(&s.body, out);
+                collect_declarations_in_scope(&s.orelse, out);
+            }
+            ast::Stmt::With(s) => collect_declarations_in_scope(&s.body, out),
+            ast::Stmt::AsyncWith(s) => collect_declarations_in_scope(&s.body, out),
+            ast::Stmt::Try(s) => {
+                collect_declarations_in_scope(&s.body, out);
+                for handler in &s.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    collect_declarations_in_scope(&handler.body, out);
+                }
+                collect_declarations_in_scope(&s.orelse, out);
+                collect_declarations_in_scope(&s.finalbody, out);
+            }
+            ast::Stmt::TryStar(s) => {
+                collect_declarations_in_scope(&s.body, out);
+                for handler in &s.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    collect_declarations_in_scope(&handler.body, out);
+                }
+                collect_declarations_in_scope(&s.orelse, out);
+                collect_declarations_in_scope(&s.finalbody, out);
+            }
+            ast::Stmt::Match(s) => {
+                for case in &s.cases {
+                    collect_declarations_in_scope(&case.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Builtin availability and namespace aliases of one lexical scope while
+/// scanning for dynamic module-namespace writes.
+#[derive(Clone, Default)]
+struct NamespaceWriteContext {
+    globals_builtin: bool,
+    vars_builtin: bool,
+    locals_builtin: bool,
+    setattr_builtin: bool,
+    exec_builtin: bool,
+    /// True only at module scope (including module-level control flow), where
+    /// no-argument `vars()`/`locals()`/`exec(src)` name this module's dict.
+    module_namespace_scope: bool,
+    /// Local/module names assigned from this module's namespace dict.
+    aliases: HashSet<String>,
+    /// Local/module names assigned the self module object.
+    self_modules: HashSet<String>,
+}
+
+/// Bound parameter names of one function or lambda `def` header.
+fn argument_names(args: &ast::Arguments, out: &mut HashSet<String>) {
+    for argument in args
+        .posonlyargs
+        .iter()
+        .chain(args.args.iter())
+        .chain(args.kwonlyargs.iter())
+    {
+        out.insert(argument.def.arg.to_string());
+    }
+    if let Some(vararg) = &args.vararg {
+        out.insert(vararg.arg.to_string());
+    }
+    if let Some(kwarg) = &args.kwarg {
+        out.insert(kwarg.arg.to_string());
+    }
+}
+
+/// Child scan context for one function body: builtin availability follows the
+/// free names the body actually loads, and inherited namespace aliases are
+/// dropped when a parameter or local rebinds that name.
+fn child_namespace_context(
+    parent: &NamespaceWriteContext,
+    body: &[ast::Stmt],
+    args: &ast::Arguments,
+    module_name: &str,
+) -> NamespaceWriteContext {
+    let free: HashSet<String> = function_free_names(body, args).into_iter().collect();
+    let mut bound = HashSet::new();
+    argument_names(args, &mut bound);
+    let mut names = Vec::new();
+    collect_names(body, &mut names, true, true);
+    bound.extend(names);
+    collect_import_bindings(body, &mut bound);
+    let mut declared_globals = HashSet::new();
+    collect_scope_globals(body, &mut declared_globals);
+    bound.retain(|name| !declared_globals.contains(name));
+    let mut nonlocals = Vec::new();
+    collect_scope_nonlocals(body, &mut nonlocals);
+    for (name, _) in nonlocals {
+        bound.remove(&name);
+    }
+    let mut child = NamespaceWriteContext {
+        globals_builtin: parent.globals_builtin && free.contains("globals"),
+        vars_builtin: parent.vars_builtin && free.contains("vars"),
+        locals_builtin: false,
+        setattr_builtin: parent.setattr_builtin && free.contains("setattr"),
+        exec_builtin: parent.exec_builtin && free.contains("exec"),
+        module_namespace_scope: false,
+        aliases: parent
+            .aliases
+            .iter()
+            .filter(|name| !bound.contains(*name))
+            .cloned()
+            .collect(),
+        self_modules: parent
+            .self_modules
+            .iter()
+            .filter(|name| !bound.contains(*name))
+            .cloned()
+            .collect(),
+    };
+    collect_scope_namespace_aliases(body, &mut child, module_name);
+    child
+}
+
+fn is_sys_modules_expression(expr: &ast::Expr) -> bool {
+    matches!(
+        expr,
+        ast::Expr::Attribute(attribute)
+            if attribute.attr.as_str() == "modules"
+                && matches!(&*attribute.value, ast::Expr::Name(name) if name.id.as_str() == "sys")
+    )
+}
+
+fn is_self_module_key(expr: &ast::Expr, module_name: &str) -> bool {
+    match expr {
+        ast::Expr::Name(name) => name.id.as_str() == "__name__",
+        ast::Expr::Constant(constant) => {
+            matches!(&constant.value, ast::Constant::Str(text) if text.as_str() == module_name)
+        }
+        _ => false,
+    }
+}
+
+fn is_self_module_expression(
+    expr: &ast::Expr,
+    ctx: &NamespaceWriteContext,
+    module_name: &str,
+) -> bool {
+    match expr {
+        ast::Expr::Subscript(subscript) => {
+            is_sys_modules_expression(&subscript.value)
+                && is_self_module_key(&subscript.slice, module_name)
+        }
+        ast::Expr::Name(name) => ctx.self_modules.contains(name.id.as_str()),
+        _ => false,
+    }
+}
+
+fn is_module_namespace_call(expr: &ast::Expr, ctx: &NamespaceWriteContext) -> bool {
+    let ast::Expr::Call(call) = expr else {
+        return false;
+    };
+    if !call.args.is_empty() || !call.keywords.is_empty() {
+        return false;
+    }
+    let ast::Expr::Name(name) = &*call.func else {
+        return false;
+    };
+    match name.id.as_str() {
+        "globals" => ctx.globals_builtin,
+        "vars" => ctx.vars_builtin && ctx.module_namespace_scope,
+        "locals" => ctx.locals_builtin && ctx.module_namespace_scope,
+        _ => false,
+    }
+}
+
+fn is_self_module_dict(expr: &ast::Expr, ctx: &NamespaceWriteContext, module_name: &str) -> bool {
+    match expr {
+        ast::Expr::Attribute(attribute) if attribute.attr.as_str() == "__dict__" => {
+            is_self_module_expression(&attribute.value, ctx, module_name)
+        }
+        ast::Expr::Call(call) if call.args.len() == 1 && call.keywords.is_empty() => {
+            matches!(&*call.func, ast::Expr::Name(name) if name.id.as_str() == "vars")
+                && ctx.vars_builtin
+                && is_self_module_expression(&call.args[0], ctx, module_name)
+        }
+        _ => false,
+    }
+}
+
+fn is_namespace_mapping_expression(
+    expr: &ast::Expr,
+    ctx: &NamespaceWriteContext,
+    module_name: &str,
+) -> bool {
+    is_module_namespace_call(expr, ctx)
+        || is_self_module_dict(expr, ctx, module_name)
+        || matches!(expr, ast::Expr::Name(name) if ctx.aliases.contains(name.id.as_str()))
+}
+
+fn target_writes_namespace(
+    target: &ast::Expr,
+    ctx: &NamespaceWriteContext,
+    module_name: &str,
+) -> bool {
+    match target {
+        ast::Expr::Name(_) => false,
+        ast::Expr::Tuple(tuple) => tuple
+            .elts
+            .iter()
+            .any(|element| target_writes_namespace(element, ctx, module_name)),
+        ast::Expr::List(list) => list
+            .elts
+            .iter()
+            .any(|element| target_writes_namespace(element, ctx, module_name)),
+        ast::Expr::Starred(starred) => target_writes_namespace(&starred.value, ctx, module_name),
+        ast::Expr::Subscript(subscript) => {
+            is_namespace_mapping_expression(&subscript.value, ctx, module_name)
+                || target_writes_namespace(&subscript.value, ctx, module_name)
+                || expr_writes_namespace(&subscript.slice, ctx, module_name)
+        }
+        ast::Expr::Attribute(attribute) => {
+            is_self_module_expression(&attribute.value, ctx, module_name)
+                || target_writes_namespace(&attribute.value, ctx, module_name)
+        }
+        other => expr_writes_namespace(other, ctx, module_name),
+    }
+}
+
+fn exec_uses_module_namespace(
+    call: &ast::ExprCall,
+    ctx: &NamespaceWriteContext,
+    module_name: &str,
+) -> bool {
+    let mut has_namespace_operand = false;
+    for arg in call.args.iter().skip(1) {
+        has_namespace_operand = true;
+        if is_namespace_mapping_expression(arg, ctx, module_name) {
+            return true;
+        }
+    }
+    for keyword in &call.keywords {
+        if matches!(
+            keyword.arg.as_ref().map(|arg| arg.as_str()),
+            Some("globals") | Some("locals")
+        ) {
+            has_namespace_operand = true;
+            if is_namespace_mapping_expression(&keyword.value, ctx, module_name) {
+                return true;
+            }
+        }
+    }
+    ctx.module_namespace_scope && !has_namespace_operand
+}
+
+fn call_writes_namespace(
+    call: &ast::ExprCall,
+    ctx: &NamespaceWriteContext,
+    module_name: &str,
+) -> bool {
+    match &*call.func {
+        ast::Expr::Name(name)
+            if matches!(name.id.as_str(), "setattr" | "delattr") && ctx.setattr_builtin =>
+        {
+            if call
+                .args
+                .first()
+                .is_some_and(|arg| is_self_module_expression(arg, ctx, module_name))
+            {
+                return true;
+            }
+        }
+        ast::Expr::Attribute(attribute)
+            if matches!(attribute.attr.as_str(), "setattr" | "delattr")
+                && matches!(&*attribute.value, ast::Expr::Name(name) if name.id.as_str() == "builtins") =>
+        {
+            if call
+                .args
+                .first()
+                .is_some_and(|arg| is_self_module_expression(arg, ctx, module_name))
+            {
+                return true;
+            }
+        }
+        ast::Expr::Name(name)
+            if name.id.as_str() == "exec"
+                && ctx.exec_builtin
+                && exec_uses_module_namespace(call, ctx, module_name) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    if let ast::Expr::Attribute(attribute) = &*call.func {
+        if matches!(
+            attribute.attr.as_str(),
+            "update" | "setdefault" | "pop" | "popitem" | "clear" | "__setitem__"
+        ) && is_namespace_mapping_expression(&attribute.value, ctx, module_name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn comprehension_writes_namespace(
+    generators: &[ast::Comprehension],
+    elements: &[&ast::Expr],
+    ctx: &NamespaceWriteContext,
+    module_name: &str,
+) -> bool {
+    generators.iter().any(|generator| {
+        expr_writes_namespace(&generator.iter, ctx, module_name)
+            || generator
+                .ifs
+                .iter()
+                .any(|condition| expr_writes_namespace(condition, ctx, module_name))
+    }) || elements
+        .iter()
+        .any(|element| expr_writes_namespace(element, ctx, module_name))
+}
+
+fn expr_writes_namespace(expr: &ast::Expr, ctx: &NamespaceWriteContext, module_name: &str) -> bool {
+    match expr {
+        ast::Expr::Call(call) => {
+            call_writes_namespace(call, ctx, module_name)
+                || expr_writes_namespace(&call.func, ctx, module_name)
+                || call
+                    .args
+                    .iter()
+                    .any(|arg| expr_writes_namespace(arg, ctx, module_name))
+                || call
+                    .keywords
+                    .iter()
+                    .any(|keyword| expr_writes_namespace(&keyword.value, ctx, module_name))
+        }
+        ast::Expr::Lambda(lambda) => {
+            let free: HashSet<String> = lambda_free_names(lambda).into_iter().collect();
+            let mut bound = HashSet::new();
+            argument_names(lambda.args.as_ref(), &mut bound);
+            let mut child = ctx.clone();
+            child.globals_builtin = ctx.globals_builtin && free.contains("globals");
+            child.vars_builtin = ctx.vars_builtin && free.contains("vars");
+            child.locals_builtin = false;
+            child.module_namespace_scope = false;
+            child.setattr_builtin = ctx.setattr_builtin && free.contains("setattr");
+            child.exec_builtin = ctx.exec_builtin && free.contains("exec");
+            child.aliases.retain(|name| !bound.contains(name));
+            child.self_modules.retain(|name| !bound.contains(name));
+            expr_writes_namespace(&lambda.body, &child, module_name)
+        }
+        ast::Expr::BoolOp(operation) => operation
+            .values
+            .iter()
+            .any(|value| expr_writes_namespace(value, ctx, module_name)),
+        ast::Expr::BinOp(operation) => {
+            expr_writes_namespace(&operation.left, ctx, module_name)
+                || expr_writes_namespace(&operation.right, ctx, module_name)
+        }
+        ast::Expr::UnaryOp(operation) => {
+            expr_writes_namespace(&operation.operand, ctx, module_name)
+        }
+        ast::Expr::Compare(compare) => {
+            expr_writes_namespace(&compare.left, ctx, module_name)
+                || compare
+                    .comparators
+                    .iter()
+                    .any(|comparator| expr_writes_namespace(comparator, ctx, module_name))
+        }
+        ast::Expr::IfExp(conditional) => {
+            expr_writes_namespace(&conditional.test, ctx, module_name)
+                || expr_writes_namespace(&conditional.body, ctx, module_name)
+                || expr_writes_namespace(&conditional.orelse, ctx, module_name)
+        }
+        ast::Expr::NamedExpr(named) => expr_writes_namespace(&named.value, ctx, module_name),
+        ast::Expr::Await(await_expr) => expr_writes_namespace(&await_expr.value, ctx, module_name),
+        ast::Expr::Yield(yield_expr) => yield_expr
+            .value
+            .as_deref()
+            .is_some_and(|value| expr_writes_namespace(value, ctx, module_name)),
+        ast::Expr::YieldFrom(yield_expr) => {
+            expr_writes_namespace(&yield_expr.value, ctx, module_name)
+        }
+        ast::Expr::JoinedStr(joined) => joined
+            .values
+            .iter()
+            .any(|value| expr_writes_namespace(value, ctx, module_name)),
+        ast::Expr::FormattedValue(value) => {
+            expr_writes_namespace(&value.value, ctx, module_name)
+                || value
+                    .format_spec
+                    .as_deref()
+                    .is_some_and(|spec| expr_writes_namespace(spec, ctx, module_name))
+        }
+        ast::Expr::Attribute(attribute) => {
+            expr_writes_namespace(&attribute.value, ctx, module_name)
+        }
+        ast::Expr::Subscript(subscript) => {
+            expr_writes_namespace(&subscript.value, ctx, module_name)
+                || expr_writes_namespace(&subscript.slice, ctx, module_name)
+        }
+        ast::Expr::Slice(slice) => [
+            slice.lower.as_deref(),
+            slice.upper.as_deref(),
+            slice.step.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|part| expr_writes_namespace(part, ctx, module_name)),
+        ast::Expr::Starred(starred) => expr_writes_namespace(&starred.value, ctx, module_name),
+        ast::Expr::Tuple(tuple) => tuple
+            .elts
+            .iter()
+            .any(|element| expr_writes_namespace(element, ctx, module_name)),
+        ast::Expr::List(list) => list
+            .elts
+            .iter()
+            .any(|element| expr_writes_namespace(element, ctx, module_name)),
+        ast::Expr::Set(set) => set
+            .elts
+            .iter()
+            .any(|element| expr_writes_namespace(element, ctx, module_name)),
+        ast::Expr::Dict(dict) => {
+            dict.keys
+                .iter()
+                .filter_map(|key| key.as_ref())
+                .any(|key| expr_writes_namespace(key, ctx, module_name))
+                || dict
+                    .values
+                    .iter()
+                    .any(|value| expr_writes_namespace(value, ctx, module_name))
+        }
+        ast::Expr::ListComp(comp) => {
+            comprehension_writes_namespace(&comp.generators, &[comp.elt.as_ref()], ctx, module_name)
+        }
+        ast::Expr::SetComp(comp) => {
+            comprehension_writes_namespace(&comp.generators, &[comp.elt.as_ref()], ctx, module_name)
+        }
+        ast::Expr::DictComp(comp) => comprehension_writes_namespace(
+            &comp.generators,
+            &[comp.key.as_ref(), comp.value.as_ref()],
+            ctx,
+            module_name,
+        ),
+        ast::Expr::GeneratorExp(comp) => {
+            comprehension_writes_namespace(&comp.generators, &[comp.elt.as_ref()], ctx, module_name)
+        }
+        ast::Expr::Constant(_) | ast::Expr::Name(_) => false,
+    }
+}
+
+fn function_defaults_write_namespace(
+    args: &ast::Arguments,
+    ctx: &NamespaceWriteContext,
+    module_name: &str,
+) -> bool {
+    args.posonlyargs
+        .iter()
+        .chain(args.args.iter())
+        .chain(args.kwonlyargs.iter())
+        .any(|argument| {
+            argument
+                .default
+                .as_deref()
+                .is_some_and(|default| expr_writes_namespace(default, ctx, module_name))
+        })
+}
+
+fn collect_scope_namespace_aliases(
+    stmts: &[ast::Stmt],
+    ctx: &mut NamespaceWriteContext,
+    module_name: &str,
+) {
+    loop {
+        let before = (ctx.aliases.len(), ctx.self_modules.len());
+        collect_scope_namespace_aliases_pass(stmts, ctx, module_name);
+        if before == (ctx.aliases.len(), ctx.self_modules.len()) {
+            break;
+        }
+    }
+}
+
+fn collect_scope_namespace_aliases_pass(
+    stmts: &[ast::Stmt],
+    ctx: &mut NamespaceWriteContext,
+    module_name: &str,
+) {
+    for stmt in stmts {
+        match stmt {
+            ast::Stmt::Assign(s) => {
+                let mapping = is_namespace_mapping_expression(&s.value, ctx, module_name);
+                let self_module = is_self_module_expression(&s.value, ctx, module_name);
+                if mapping || self_module {
+                    for target in &s.targets {
+                        if let ast::Expr::Name(name) = target {
+                            if mapping {
+                                ctx.aliases.insert(name.id.to_string());
+                            }
+                            if self_module {
+                                ctx.self_modules.insert(name.id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            ast::Stmt::AnnAssign(s) => {
+                if let Some(value) = &s.value {
+                    let mapping = is_namespace_mapping_expression(value, ctx, module_name);
+                    let self_module = is_self_module_expression(value, ctx, module_name);
+                    if let ast::Expr::Name(name) = &*s.target {
+                        if mapping {
+                            ctx.aliases.insert(name.id.to_string());
+                        }
+                        if self_module {
+                            ctx.self_modules.insert(name.id.to_string());
+                        }
+                    }
+                }
+            }
+            ast::Stmt::If(s) => {
+                collect_scope_namespace_aliases_pass(&s.body, ctx, module_name);
+                collect_scope_namespace_aliases_pass(&s.orelse, ctx, module_name);
+            }
+            ast::Stmt::While(s) => {
+                collect_scope_namespace_aliases_pass(&s.body, ctx, module_name);
+                collect_scope_namespace_aliases_pass(&s.orelse, ctx, module_name);
+            }
+            ast::Stmt::For(s) => {
+                collect_scope_namespace_aliases_pass(&s.body, ctx, module_name);
+                collect_scope_namespace_aliases_pass(&s.orelse, ctx, module_name);
+            }
+            ast::Stmt::AsyncFor(s) => {
+                collect_scope_namespace_aliases_pass(&s.body, ctx, module_name);
+                collect_scope_namespace_aliases_pass(&s.orelse, ctx, module_name);
+            }
+            ast::Stmt::With(s) => {
+                collect_scope_namespace_aliases_pass(&s.body, ctx, module_name);
+            }
+            ast::Stmt::AsyncWith(s) => {
+                collect_scope_namespace_aliases_pass(&s.body, ctx, module_name);
+            }
+            ast::Stmt::Try(s) => {
+                collect_scope_namespace_aliases_pass(&s.body, ctx, module_name);
+                for handler in &s.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    collect_scope_namespace_aliases_pass(&handler.body, ctx, module_name);
+                }
+                collect_scope_namespace_aliases_pass(&s.orelse, ctx, module_name);
+                collect_scope_namespace_aliases_pass(&s.finalbody, ctx, module_name);
+            }
+            ast::Stmt::TryStar(s) => {
+                collect_scope_namespace_aliases_pass(&s.body, ctx, module_name);
+                for handler in &s.handlers {
+                    let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                    collect_scope_namespace_aliases_pass(&handler.body, ctx, module_name);
+                }
+                collect_scope_namespace_aliases_pass(&s.orelse, ctx, module_name);
+                collect_scope_namespace_aliases_pass(&s.finalbody, ctx, module_name);
+            }
+            ast::Stmt::Match(s) => {
+                for case in &s.cases {
+                    collect_scope_namespace_aliases_pass(&case.body, ctx, module_name);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn scope_writes_namespace_dynamically(
+    stmts: &[ast::Stmt],
+    ctx: &NamespaceWriteContext,
+    module_name: &str,
+) -> bool {
+    for stmt in stmts {
+        match stmt {
+            ast::Stmt::Expr(s) => {
+                if expr_writes_namespace(&s.value, ctx, module_name) {
+                    return true;
+                }
+            }
+            ast::Stmt::Assign(s) => {
+                if expr_writes_namespace(&s.value, ctx, module_name)
+                    || s.targets
+                        .iter()
+                        .any(|target| target_writes_namespace(target, ctx, module_name))
+                {
+                    return true;
+                }
+            }
+            ast::Stmt::AnnAssign(s) => {
+                if s.value
+                    .as_deref()
+                    .is_some_and(|value| expr_writes_namespace(value, ctx, module_name))
+                    || target_writes_namespace(&s.target, ctx, module_name)
+                {
+                    return true;
+                }
+            }
+            ast::Stmt::AugAssign(s) => {
+                if expr_writes_namespace(&s.value, ctx, module_name)
+                    || target_writes_namespace(&s.target, ctx, module_name)
+                {
+                    return true;
+                }
+            }
+            ast::Stmt::Delete(s) => {
+                if s.targets
+                    .iter()
+                    .any(|target| target_writes_namespace(target, ctx, module_name))
+                {
+                    return true;
+                }
+            }
+            ast::Stmt::Return(s) => {
+                if s.value
+                    .as_deref()
+                    .is_some_and(|value| expr_writes_namespace(value, ctx, module_name))
+                {
+                    return true;
+                }
+            }
+            ast::Stmt::Raise(s) => {
+                if s.exc
+                    .as_deref()
+                    .is_some_and(|exc| expr_writes_namespace(exc, ctx, module_name))
+                    || s.cause
+                        .as_deref()
+                        .is_some_and(|cause| expr_writes_namespace(cause, ctx, module_name))
+                {
+                    return true;
+                }
+            }
+            ast::Stmt::Assert(s) => {
+                if expr_writes_namespace(&s.test, ctx, module_name)
+                    || s.msg
+                        .as_deref()
+                        .is_some_and(|msg| expr_writes_namespace(msg, ctx, module_name))
+                {
+                    return true;
+                }
+            }
+            ast::Stmt::If(s) => {
+                if expr_writes_namespace(&s.test, ctx, module_name)
+                    || scope_writes_namespace_dynamically(&s.body, ctx, module_name)
+                    || scope_writes_namespace_dynamically(&s.orelse, ctx, module_name)
+                {
+                    return true;
+                }
+            }
+            ast::Stmt::While(s) => {
+                if expr_writes_namespace(&s.test, ctx, module_name)
+                    || scope_writes_namespace_dynamically(&s.body, ctx, module_name)
+                    || scope_writes_namespace_dynamically(&s.orelse, ctx, module_name)
+                {
+                    return true;
+                }
+            }
+            ast::Stmt::For(s) => {
+                if expr_writes_namespace(&s.iter, ctx, module_name)
+                    || target_writes_namespace(&s.target, ctx, module_name)
+                    || scope_writes_namespace_dynamically(&s.body, ctx, module_name)
+                    || scope_writes_namespace_dynamically(&s.orelse, ctx, module_name)
+                {
+                    return true;
+                }
+            }
+            ast::Stmt::AsyncFor(s) => {
+                if expr_writes_namespace(&s.iter, ctx, module_name)
+                    || target_writes_namespace(&s.target, ctx, module_name)
+                    || scope_writes_namespace_dynamically(&s.body, ctx, module_name)
+                    || scope_writes_namespace_dynamically(&s.orelse, ctx, module_name)
+                {
+                    return true;
+                }
+            }
+            ast::Stmt::With(s) => {
+                for item in &s.items {
+                    if expr_writes_namespace(&item.context_expr, ctx, module_name)
+                        || item
+                            .optional_vars
+                            .as_deref()
+                            .is_some_and(|target| target_writes_namespace(target, ctx, module_name))
+                    {
+                        return true;
+                    }
+                }
+                if scope_writes_namespace_dynamically(&s.body, ctx, module_name) {
+                    return true;
+                }
+            }
+            ast::Stmt::AsyncWith(s) => {
+                for item in &s.items {
+                    if expr_writes_namespace(&item.context_expr, ctx, module_name)
+                        || item
+                            .optional_vars
+                            .as_deref()
+                            .is_some_and(|target| target_writes_namespace(target, ctx, module_name))
+                    {
+                        return true;
+                    }
+                }
+                if scope_writes_namespace_dynamically(&s.body, ctx, module_name) {
+                    return true;
+                }
+            }
+            ast::Stmt::Try(s) => {
+                if scope_writes_namespace_dynamically(&s.body, ctx, module_name)
+                    || s.handlers.iter().any(|handler| {
+                        let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                        scope_writes_namespace_dynamically(&handler.body, ctx, module_name)
+                    })
+                    || scope_writes_namespace_dynamically(&s.orelse, ctx, module_name)
+                    || scope_writes_namespace_dynamically(&s.finalbody, ctx, module_name)
+                {
+                    return true;
+                }
+            }
+            ast::Stmt::TryStar(s) => {
+                if scope_writes_namespace_dynamically(&s.body, ctx, module_name)
+                    || s.handlers.iter().any(|handler| {
+                        let ast::ExceptHandler::ExceptHandler(handler) = handler;
+                        scope_writes_namespace_dynamically(&handler.body, ctx, module_name)
+                    })
+                    || scope_writes_namespace_dynamically(&s.orelse, ctx, module_name)
+                    || scope_writes_namespace_dynamically(&s.finalbody, ctx, module_name)
+                {
+                    return true;
+                }
+            }
+            ast::Stmt::Match(s) => {
+                if expr_writes_namespace(&s.subject, ctx, module_name)
+                    || s.cases.iter().any(|case| {
+                        case.guard
+                            .as_deref()
+                            .is_some_and(|guard| expr_writes_namespace(guard, ctx, module_name))
+                            || scope_writes_namespace_dynamically(&case.body, ctx, module_name)
+                    })
+                {
+                    return true;
+                }
+            }
+            ast::Stmt::FunctionDef(s) => {
+                if s.decorator_list
+                    .iter()
+                    .any(|decorator| expr_writes_namespace(decorator, ctx, module_name))
+                    || function_defaults_write_namespace(s.args.as_ref(), ctx, module_name)
+                {
+                    return true;
+                }
+                let child = child_namespace_context(ctx, &s.body, s.args.as_ref(), module_name);
+                if scope_writes_namespace_dynamically(&s.body, &child, module_name) {
+                    return true;
+                }
+            }
+            ast::Stmt::AsyncFunctionDef(s) => {
+                if s.decorator_list
+                    .iter()
+                    .any(|decorator| expr_writes_namespace(decorator, ctx, module_name))
+                    || function_defaults_write_namespace(s.args.as_ref(), ctx, module_name)
+                {
+                    return true;
+                }
+                let child = child_namespace_context(ctx, &s.body, s.args.as_ref(), module_name);
+                if scope_writes_namespace_dynamically(&s.body, &child, module_name) {
+                    return true;
+                }
+            }
+            ast::Stmt::ClassDef(s) => {
+                if s.decorator_list.iter().any(class_decorator_exports_members)
+                    || s.decorator_list
+                        .iter()
+                        .any(|decorator| expr_writes_namespace(decorator, ctx, module_name))
+                    || s.bases
+                        .iter()
+                        .any(|base| expr_writes_namespace(base, ctx, module_name))
+                    || s.keywords
+                        .iter()
+                        .any(|keyword| expr_writes_namespace(&keyword.value, ctx, module_name))
+                {
+                    return true;
+                }
+                let mut names = Vec::new();
+                collect_names(&s.body, &mut names, true, true);
+                let mut class_bound: HashSet<String> = names.into_iter().collect();
+                collect_import_bindings(&s.body, &mut class_bound);
+                let mut child = ctx.clone();
+                child.globals_builtin = ctx.globals_builtin && !class_bound.contains("globals");
+                child.vars_builtin = ctx.vars_builtin && !class_bound.contains("vars");
+                child.locals_builtin = false;
+                child.setattr_builtin = ctx.setattr_builtin && !class_bound.contains("setattr");
+                child.exec_builtin = ctx.exec_builtin && !class_bound.contains("exec");
+                child.module_namespace_scope = false;
+                child.aliases.retain(|name| !class_bound.contains(name));
+                child
+                    .self_modules
+                    .retain(|name| !class_bound.contains(name));
+                collect_scope_namespace_aliases(&s.body, &mut child, module_name);
+                if scope_writes_namespace_dynamically(&s.body, &child, module_name) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether any scope writes this module's namespace through a construct that
+/// can bind arbitrary names.
+fn module_writes_namespace_dynamically(
+    stmts: &[ast::Stmt],
+    module_bound: &HashSet<String>,
+    module_name: &str,
+) -> bool {
+    let mut ctx = NamespaceWriteContext {
+        globals_builtin: !module_bound.contains("globals"),
+        vars_builtin: !module_bound.contains("vars"),
+        locals_builtin: !module_bound.contains("locals"),
+        setattr_builtin: !module_bound.contains("setattr"),
+        exec_builtin: !module_bound.contains("exec"),
+        module_namespace_scope: true,
+        aliases: HashSet::new(),
+        self_modules: HashSet::new(),
+    };
+    collect_scope_namespace_aliases(stmts, &mut ctx, module_name);
+    scope_writes_namespace_dynamically(stmts, &ctx, module_name)
 }
 
 /// Whether module-level code can install names into the module namespace
