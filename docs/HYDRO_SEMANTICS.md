@@ -141,8 +141,20 @@ run startup():                                              # define and execute
 it may run repeatedly within the file, any use from another file (import, registry, `run ns.name`)
 is an error telling the user to write a composable instead.
 
-`executors/main.py` is the predefined global entry point (`[app] entry` in `hydro.toml`), so `tea
+`executors/main.hy` is the predefined global entry point (`[app] entry` in `hydro.toml`), so `tea
 build`/`tea brew` can build the whole application from it.
+
+## Source extension `.hy`
+
+Inside a Hydro Semantics project (a directory with `hydro.toml` or `composables/`) sources use the
+`.hy` extension: `composables/greeting.hy`, `executors/main.hy`, `models/classes/user.hy`.
+`tea init --use-hydro-semantics` scaffolds `.hy` files. The extension is reserved for this mode:
+registry, layer checker, naming conventions, entry resolution (`[app] entry`, targets) and module
+imports all accept `.hy`, preferring it over `.py` for the same module; plain `.py` files stay valid
+inside a project. `tea fmt` formats `.py` as Python and `.hy` with the additional rule that `run`
+is followed by exactly one space. The IDE extensions (`tea-editors`: VS Code, IntelliJ IDEA, Zed)
+highlight `.hy`, complete composable addresses after `run`, and complete `hydro.toml` sections,
+keys and values.
 
 ## `hydro.toml`
 
@@ -516,10 +528,10 @@ its pipeline output is byte-for-byte unchanged.
   {
     "version": 1,
     "kept": [
-      {"name": "composables.greeting.greeting", "file": "composables/greeting.py", "reason": "reachable"}
+      {"name": "composables.greeting.greeting", "file": "composables/greeting.hy", "reason": "reachable"}
     ],
     "removed": [
-      {"name": "composables.greeting.unused", "file": "composables/greeting.py", "reason": "unreachable"}
+      {"name": "composables.greeting.unused", "file": "composables/greeting.hy", "reason": "unreachable"}
     ]
   }
   ```
