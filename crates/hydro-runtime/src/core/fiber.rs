@@ -3856,6 +3856,15 @@ pub(crate) fn await_value(value: i64) -> i64 {
             if crate::modules::asyncio::is_hydro_sleep_awaitable(value) {
                 return crate::modules::asyncio::await_hydro_sleep(value);
             }
+            if crate::modules::asyncio::stream_await::is_stream_wait_awaitable(value) {
+                return crate::modules::asyncio::stream_await::await_stream_wait(value);
+            }
+            if crate::modules::asyncio::stream_await::is_read_exactly_awaitable(value) {
+                return crate::modules::asyncio::stream_await::await_read_exactly(value);
+            }
+            if crate::modules::asyncio::stream_await::is_immediate_awaitable(value) {
+                return crate::modules::asyncio::stream_await::await_immediate(value);
+            }
         }
         if let Some(result) = crate::core::methods::await_asyncgen_method(value) {
             return result;

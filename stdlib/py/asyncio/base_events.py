@@ -103,10 +103,20 @@ try:
     import _asyncio as _aio_helpers
     _deque_popleft = _aio_helpers._hydro_deque_popleft
     _run_ready_batch = _aio_helpers._hydro_run_ready_batch
+    try:
+        _run_once_io = _aio_helpers._hydro_run_once_io
+    except AttributeError:
+        _run_once_io = None
+    try:
+        _run_forever_io = _aio_helpers._hydro_run_forever_io
+    except (AttributeError, ImportError):
+        _run_forever_io = None
 except (ImportError, AttributeError):
     def _deque_popleft(ready):
         return ready.popleft()
     _run_ready_batch = None
+    _run_once_io = None
+    _run_forever_io = None
 
 
 def _process_events_is_noop(loop):
@@ -483,6 +493,7 @@ class BaseEventLoop(events.AbstractEventLoop):
 
     def __init__(self):
         self._hydro_fast_poll = False
+        self._hydro_native_epoll = False
         self._hydro_process_events_overridden = False
         self._timer_cancelled_count = 0
         self._closed = False
@@ -519,7 +530,21 @@ class BaseEventLoop(events.AbstractEventLoop):
         if name == '_process_events':
             object.__setattr__(self, '_hydro_process_events_overridden', True)
             object.__setattr__(self, '_hydro_fast_poll', False)
+            object.__setattr__(self, '_hydro_native_epoll', False)
+        elif name == '_debug':
+            object.__setattr__(self, name, value)
+            self._refresh_native_epoll()
+            return
+        elif name == '_selector':
+            object.__setattr__(self, '_hydro_fast_poll', False)
+            object.__setattr__(self, '_hydro_native_epoll', False)
+            object.__setattr__(self, name, value)
+            self._refresh_native_epoll()
+            return
         object.__setattr__(self, name, value)
+
+    def _refresh_native_epoll(self):
+        self._hydro_native_epoll = False
 
     def __repr__(self):
         return (
@@ -746,8 +771,22 @@ class BaseEventLoop(events.AbstractEventLoop):
         """Run until stop() is called."""
         self._run_forever_setup()
         run_once = self._run_once
+        canonical_run_once = (
+            getattr(type(self), '_run_once', None) is BaseEventLoop._run_once and
+            getattr(run_once, '__func__', None) is BaseEventLoop._run_once and
+            getattr(run_once, '__self__', None) is self)
         try:
             while True:
+                if (_run_forever_io is not None and canonical_run_once and
+                        not self._debug and
+                        not self._scheduled and
+                        getattr(self, '_hydro_native_epoll', False) and
+                        not getattr(self, '_hydro_fast_poll', False) and
+                        not getattr(self, '_hydro_process_events_overridden', False) and
+                        self._selector is not None):
+                    _run_forever_io(self, _Handle, _TimerHandle)
+                    if self._stopping:
+                        break
                 run_once()
                 if self._stopping:
                     break
@@ -2070,6 +2109,18 @@ class BaseEventLoop(events.AbstractEventLoop):
         scheduled = self._scheduled
         debug = self._debug
 
+        # Hydro fast path: run one whole turn natively when the loop has no
+        # timers, debug is off, the selector is present and neither the
+        # fast-poll sentinel nor an instance `_process_events` override can
+        # change the polling semantics. The helper polls the selector, updates
+        # ready callbacks and runs the ready batch (and honours `_stopping`).
+        if (_run_once_io is not None and not debug and not scheduled and
+                not getattr(self, '_hydro_fast_poll', False) and
+                self._selector is not None and
+                not getattr(self, '_hydro_process_events_overridden', False)):
+            _run_once_io(self, _Handle, _TimerHandle)
+            return
+
         # Hydro fast path: ready work, no timers, non-debug and an idle
         # canonical selector. Run the batch natively and return without the
         # selector/timer bookkeeping below.
@@ -2236,6 +2287,7 @@ class BaseEventLoop(events.AbstractEventLoop):
 
     def set_debug(self, enabled):
         self._debug = enabled
+        self._refresh_native_epoll()
 
         if self.is_running():
             self.call_soon_threadsafe(self._set_coroutine_origin_tracking, enabled)

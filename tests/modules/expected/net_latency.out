@@ -1,0 +1,10 @@
+echo 200 0
+partial b'ab' b'cdef' b'' True
+overrun IncompleteReadError b'ghijkl' 10
+half_close data=half-close eof=True at_eof=True
+backpressure True ack True True
+cancel_mid_read CancelledError
+threadsafe [('args', 0, 'one'), ('args', 0, 'two'), ('args', 1, 'one'), ('args', 1, 'two'), ('args', 2, 'one'), ('args', 2, 'two'), ('noargs', 0, 'thread-0'), ('noargs', 1, 'thread-1'), ('noargs', 2, 'thread-2')]
+mp_pipe 50 15575 0 0
+subprocess 0 390 True True
+pool_map [-15, -12, -9, -6, -3, 0, 3, 6, 9, 12, 15]

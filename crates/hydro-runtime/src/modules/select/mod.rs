@@ -20,6 +20,8 @@
 use super::ModuleDef;
 
 use std::io;
+#[cfg(unix)]
+use std::mem::MaybeUninit;
 use std::time::{Duration, Instant};
 
 use crate::core::methods;
@@ -333,23 +335,55 @@ fn poll_entries(
     entries: &[(i32, i16)],
     timeout: Option<Duration>,
 ) -> Result<Vec<(i32, i16)>, io::Error> {
-    let mut fds: Vec<libc::pollfd> = entries
-        .iter()
-        .map(|&(fd, events)| libc::pollfd {
-            fd,
-            events,
-            revents: 0,
-        })
-        .collect();
-    let deadline = timeout.and_then(|limit| Instant::now().checked_add(limit));
+    // Small poll sets are the common case (an asyncio loop, a selector or a
+    // process connection); keep their `pollfd` vector on the stack so a poll
+    // turn never allocates for the syscall argument.
+    const STACK_POLLFDS: usize = 64;
+    let len = entries.len();
+    let mut stack_fds = [const { MaybeUninit::<libc::pollfd>::uninit() }; STACK_POLLFDS];
+    let mut heap_fds: Vec<libc::pollfd> = Vec::new();
+    let fds_ptr: *mut libc::pollfd = if len <= STACK_POLLFDS {
+        let ptr = stack_fds.as_mut_ptr().cast::<libc::pollfd>();
+        for (index, &(fd, events)) in entries.iter().enumerate() {
+            // SAFETY: `index < len <= STACK_POLLFDS`; each slot is written
+            // once before `poll()` reads it.
+            unsafe {
+                ptr.add(index).write(libc::pollfd {
+                    fd,
+                    events,
+                    revents: 0,
+                });
+            }
+        }
+        ptr
+    } else {
+        heap_fds.reserve_exact(len);
+        for &(fd, events) in entries {
+            heap_fds.push(libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            });
+        }
+        heap_fds.as_mut_ptr()
+    };
+    let zero_timeout = timeout == Some(Duration::ZERO);
+    let deadline = if timeout.is_some_and(|limit| !limit.is_zero()) {
+        timeout.and_then(|limit| Instant::now().checked_add(limit))
+    } else {
+        None
+    };
     loop {
         let millis = match timeout {
             None => -1,
             Some(limit) if limit.is_zero() => 0,
-            Some(_) => {
+            Some(limit) => {
                 let remaining = match deadline {
                     Some(deadline) => deadline.saturating_duration_since(Instant::now()),
-                    None => Duration::ZERO,
+                    // A timeout too large for `Instant` falls back to the
+                    // requested millisecond value, clamped like the loop
+                    // below.
+                    None => limit,
                 };
                 if remaining.is_zero() {
                     return Ok(Vec::new());
@@ -366,8 +400,8 @@ fn poll_entries(
         if blocking {
             heap::blocking_enter();
         }
-        // SAFETY: `fds` is a valid mutable array of `len` pollfd elements.
-        let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
+        // SAFETY: `fds_ptr` points to `len` initialised `pollfd` entries.
+        let result = unsafe { libc::poll(fds_ptr, len as libc::nfds_t, millis) };
         if blocking {
             heap::blocking_leave();
         }
@@ -376,11 +410,14 @@ fn poll_entries(
             if error.kind() == io::ErrorKind::Interrupted {
                 // PEP 475: a signal interrupted the wait. Run the pending
                 // Python handlers; if one raised, surface that exception
-                // instead of blocking again. Otherwise retry with the
-                // recomputed remaining timeout.
+                // instead of blocking again. A zero timeout has no budget
+                // left to retry with, like CPython's deadline check.
                 crate::modules::signal_mod::dispatch_pending();
                 if exc::pending() {
                     return Err(error);
+                }
+                if zero_timeout {
+                    return Ok(Vec::new());
                 }
                 continue;
             }
@@ -389,7 +426,9 @@ fn poll_entries(
         if result == 0 {
             return Ok(Vec::new());
         }
-        let mut ready = Vec::new();
+        let mut ready = Vec::with_capacity(result as usize);
+        // SAFETY: `fds_ptr` points to `len` initialised `pollfd` entries.
+        let fds = unsafe { std::slice::from_raw_parts(fds_ptr, len) };
         for (index, entry) in fds.iter().enumerate() {
             if entry.revents != 0 {
                 ready.push((entries[index].0, entry.revents));
@@ -518,11 +557,10 @@ fn select_call(args: &[i64]) -> i64 {
     value::tuple_new(vec![read, write, exceptional])
 }
 
-fn instance_list(obj: i64, name: &str) -> Vec<i64> {
+fn instance_list(obj: i64, name: &str) -> &'static [i64] {
     value::instance_attr(obj, name)
         .and_then(value::as_list)
-        .map(|items| items.to_vec())
-        .unwrap_or_default()
+        .unwrap_or(&[])
 }
 
 fn set_instance_attr(obj: i64, name: &str, item: i64) {
@@ -546,7 +584,7 @@ fn is_closed(obj: i64) -> bool {
 /// at them.
 fn rooted_list(elements: impl Iterator<Item = i64>) -> i64 {
     let mark = heap::root_values(&[]);
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(elements.size_hint().0);
     for element in elements {
         heap::push_scoped_root(element);
         items.push(element);
@@ -557,8 +595,9 @@ fn rooted_list(elements: impl Iterator<Item = i64>) -> i64 {
 }
 
 fn poll_entries_attr(obj: i64) -> Vec<(i32, i16)> {
-    let mut entries = Vec::new();
-    for item in instance_list(obj, "_entries") {
+    let items = instance_list(obj, "_entries");
+    let mut entries = Vec::with_capacity(items.len());
+    for &item in items {
         let Some(pair) = value::as_list(item) else {
             continue;
         };
@@ -835,6 +874,9 @@ fn epoll_fd(object: i64) -> Result<i32, i64> {
 /// Converts `epoll.poll`'s timeout (seconds) to milliseconds.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn epoll_timeout(value_arg: i64) -> Result<i32, i64> {
+    fn too_large() -> i64 {
+        exc::raise_with_message(OVERFLOW_ERROR, "timeout is too large")
+    }
     if value_arg == NONE {
         return Ok(-1);
     }
@@ -842,23 +884,37 @@ fn epoll_timeout(value_arg: i64) -> Result<i32, i64> {
         if integer < 0 {
             return Ok(-1);
         }
-        return Ok(integer.min(i64::from(i32::MAX)) as i32);
+        let Some(millis) = integer.checked_mul(1000) else {
+            return Err(too_large());
+        };
+        if millis > i64::from(i32::MAX) {
+            return Err(too_large());
+        }
+        return Ok(millis as i32);
     }
     if value::as_bigint(value_arg).is_some() {
-        return Ok(i32::MAX);
+        return Err(too_large());
     }
     let Some(seconds) = value::as_float(value_arg) else {
-        return Err(type_error("timeout must be an int, float or None"));
+        return Err(type_error("timeout must be an integer or None"));
     };
-    if seconds <= 0.0 || seconds.is_nan() {
+    if seconds.is_nan() {
+        return Err(value_error("Invalid value NaN (not a number)"));
+    }
+    if !seconds.is_finite() {
+        return Err(too_large());
+    }
+    if seconds < 0.0 {
         return Ok(-1);
     }
+    if seconds == 0.0 {
+        return Ok(0);
+    }
     let millis = (seconds * 1000.0).ceil();
-    Ok(if millis >= f64::from(i32::MAX) {
-        i32::MAX
-    } else {
-        millis as i32
-    })
+    if millis > f64::from(i32::MAX) {
+        return Err(too_large());
+    }
+    Ok(millis as i32)
 }
 
 /// `epoll.__init__(sizehint=-1, flags=0)`.
@@ -1033,8 +1089,21 @@ fn epoll_poll(args: &[i64]) -> i64 {
         }
         _ => 128,
     };
-    let mut events = vec![unsafe { std::mem::zeroed::<libc::epoll_event>() }; maxevents];
-    let deadline = if timeout >= 0 {
+    // Keep common small poll batches on the stack; larger batches allocate
+    // exactly `maxevents` uninitialised slots that the kernel fills (no
+    // zero-initialisation of the whole vector).
+    const STACK_EPOLL_EVENTS: usize = 128;
+    let mut stack_events =
+        [const { MaybeUninit::<libc::epoll_event>::uninit() }; STACK_EPOLL_EVENTS];
+    let mut heap_events: Vec<MaybeUninit<libc::epoll_event>> = Vec::new();
+    let events_ptr: *mut libc::epoll_event = if maxevents <= STACK_EPOLL_EVENTS {
+        stack_events.as_mut_ptr().cast()
+    } else {
+        heap_events.reserve_exact(maxevents);
+        heap_events.as_mut_ptr().cast()
+    };
+    let zero_timeout = timeout == 0;
+    let deadline = if timeout > 0 {
         Instant::now().checked_add(Duration::from_millis(timeout as u64))
     } else {
         None
@@ -1042,6 +1111,8 @@ fn epoll_poll(args: &[i64]) -> i64 {
     let count = loop {
         let wait = if timeout < 0 {
             -1
+        } else if zero_timeout {
+            0
         } else {
             match deadline {
                 Some(deadline) => {
@@ -1049,7 +1120,12 @@ fn epoll_poll(args: &[i64]) -> i64 {
                     if remaining.is_zero() {
                         break 0;
                     }
-                    remaining.as_millis().min(i32::MAX as u128) as i32
+                    remaining
+                        .as_nanos()
+                        .saturating_add(999_999)
+                        .checked_div(1_000_000)
+                        .unwrap_or(0)
+                        .min(i32::MAX as u128) as i32
                 }
                 None => timeout,
             }
@@ -1058,9 +1134,11 @@ fn epoll_poll(args: &[i64]) -> i64 {
         if blocking {
             heap::blocking_enter();
         }
-        // SAFETY: `events` has room for `maxevents` entries.
-        let result =
-            unsafe { libc::epoll_wait(epfd, events.as_mut_ptr(), maxevents as libc::c_int, wait) };
+        // SAFETY: `events_ptr` points to `maxevents` writable `epoll_event`
+        // slots; the kernel initialises the first `result` entries.
+        let result = unsafe {
+            libc::epoll_wait(epfd, events_ptr, maxevents as libc::c_int, wait)
+        };
         if blocking {
             heap::blocking_leave();
         }
@@ -1068,10 +1146,13 @@ fn epoll_poll(args: &[i64]) -> i64 {
             let error = std::io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
                 // PEP 475: run pending signal handlers and retry unless one
-                // raised.
+                // raised. A zero timeout has no remaining budget to retry.
                 crate::modules::signal_mod::dispatch_pending();
                 if exc::pending() {
                     return NONE;
+                }
+                if zero_timeout {
+                    break 0;
                 }
                 continue;
             }
@@ -1079,16 +1160,14 @@ fn epoll_poll(args: &[i64]) -> i64 {
         }
         break result;
     };
-    let items: Vec<i64> = events[..count as usize]
-        .iter()
-        .map(|event| {
-            value::tuple_new(vec![
-                encode_int(event.u64 as i64),
-                encode_int(i64::from(event.events)),
-            ])
-        })
-        .collect();
-    value::list_new(items)
+    // SAFETY: the kernel wrote `count` initialised `epoll_event` entries.
+    let events = unsafe { std::slice::from_raw_parts(events_ptr, count as usize) };
+    rooted_list(events.iter().map(|event| {
+        value::tuple_new(vec![
+            encode_int(event.u64 as i64),
+            encode_int(i64::from(event.events)),
+        ])
+    }))
 }
 
 /// `epoll.fileno()`.
@@ -1191,8 +1270,9 @@ fn new_key(selector: i64, fd: i32, fileobj: i64, events: i64, data: i64) -> i64 
 }
 
 fn selector_entries(selector: i64) -> Vec<Registration> {
-    let mut entries = Vec::new();
-    for item in instance_list(selector, "_entries") {
+    let items = instance_list(selector, "_entries");
+    let mut entries = Vec::with_capacity(items.len());
+    for &item in items {
         let Some(entry) = value::as_list(item) else {
             continue;
         };
@@ -1393,7 +1473,10 @@ fn selector_select(args: &[i64]) -> i64 {
     };
     rooted_list(ready.into_iter().filter_map(|(fd, revents)| {
         entries.iter().find(|entry| entry.fd == fd).map(|entry| {
-            value::tuple_new(vec![entry.key, encode_int(selector_revents(revents))])
+            value::tuple_new(vec![
+                entry.key,
+                encode_int(selector_revents(revents) & entry.events as i64),
+            ])
         })
     }))
 }

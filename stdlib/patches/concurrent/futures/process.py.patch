@@ -1,0 +1,678 @@
+--- a/concurrent/futures/process.py
++++ b/concurrent/futures/process.py
+@@ -45,6 +45,7 @@
+ 
+ __author__ = 'Brian Quinlan (brian@sweetapp.com)'
+ 
++import collections
+ import os
+ from concurrent.futures import _base
+ import queue
+@@ -58,16 +59,108 @@
+ from functools import partial
+ import itertools
+ import sys
++import time
+ from traceback import format_exception
+ 
+ 
+ _threads_wakeups = weakref.WeakKeyDictionary()
+ _global_shutdown = False
++_connection_wait = multiprocessing.connection.wait
++_NO_WORK_ID = object()
+ 
+ 
++class _WorkIds:
++    """Unbounded work-id queue for the executor manager thread.
++
++    Only the executor's internal producer/consumer use this queue, so it
++    avoids the general-purpose queue.Queue condition bookkeeping on the
++    submit and manager hot paths while keeping the same public methods.
++    """
++    __slots__ = ('_cond', '_items')
++
++    def __init__(self):
++        self._cond = threading.Condition(threading.Lock())
++        self._items = collections.deque()
++
++    def put(self, item, block=True, timeout=None):
++        cond = self._cond
++        cond.acquire()
++        try:
++            self._items.append(item)
++            if cond._waiters:
++                cond.notify()
++        finally:
++            cond.release()
++
++    def put_nowait(self, item):
++        self.put(item, False)
++
++    def get(self, block=True, timeout=None):
++        cond = self._cond
++        if not block:
++            cond.acquire()
++            try:
++                if self._items:
++                    return self._items.popleft()
++            finally:
++                cond.release()
++            raise queue.Empty
++        cond.acquire()
++        try:
++            if timeout is None:
++                while not self._items:
++                    cond.wait()
++                return self._items.popleft()
++            if timeout < 0:
++                raise ValueError("'timeout' must be a non-negative number")
++            endtime = time.monotonic() + timeout
++            while not self._items:
++                remaining = endtime - time.monotonic()
++                if remaining <= 0.0:
++                    raise queue.Empty
++                cond.wait(remaining)
++            return self._items.popleft()
++        finally:
++            cond.release()
++
++    def get_nowait(self):
++        return self.get(False)
++
++    def _pop(self):
++        cond = self._cond
++        cond.acquire()
++        try:
++            items = self._items
++            if items:
++                return items.popleft()
++            return _NO_WORK_ID
++        finally:
++            cond.release()
++
++    def qsize(self):
++        cond = self._cond
++        cond.acquire()
++        try:
++            return len(self._items)
++        finally:
++            cond.release()
++
++    def empty(self):
++        cond = self._cond
++        cond.acquire()
++        try:
++            return not self._items
++        finally:
++            cond.release()
++
++    def full(self):
++        return False
++
++
+ class _ThreadWakeup:
+     def __init__(self):
+         self._closed = False
++        self._pending = False
+         self._lock = threading.Lock()
+         self._reader, self._writer = mp.Pipe(duplex=False)
+ 
+@@ -84,15 +177,44 @@
+                 self._reader.close()
+ 
+     def wakeup(self):
+-        with self._lock:
+-            if not self._closed:
+-                self._writer.send_bytes(b"")
++        lock = self._lock
++        lock.acquire()
++        try:
++            if not self._closed and not self._pending:
++                # Only one pipe byte needs to be in flight at a time:
++                # the manager thread checks all queues again after
++                # clear(), so extra wakeups while one is pending are
++                # redundant. This also keeps the wakeup pipe from
++                # filling up under heavy submit() bursts.
++                self._pending = True
++                try:
++                    self._writer.send_bytes(b"")
++                except BaseException:
++                    self._pending = False
++                    raise
++        finally:
++            lock.release()
+ 
+     def clear(self):
+-        if self._closed:
+-            raise RuntimeError('operation on closed _ThreadWakeup')
+-        while self._reader.poll():
+-            self._reader.recv_bytes()
++        lock = self._lock
++        lock.acquire()
++        try:
++            if self._closed:
++                raise RuntimeError('operation on closed _ThreadWakeup')
++            # reader.poll() is non-blocking and wakeup() only writes while
++            # holding self._lock, so draining under the lock cannot block
++            # and keeps _pending consistent with the pipe contents. Any
++            # wakeup racing with this clear either sent a byte that is
++            # drained here (and is covered by the manager's post-clear
++            # queue scan) or will observe _pending == False and send a
++            # new byte.
++            reader = self._reader
++            recv_bytes = reader.recv_bytes
++            while reader.poll():
++                recv_bytes()
++            self._pending = False
++        finally:
++            lock.release()
+ 
+ 
+ def _python_exit():
+@@ -172,8 +294,10 @@
+ 
+ class _SafeQueue(Queue):
+     """Safe Queue set exception to the future object linked to a job"""
+-    def __init__(self, max_size=0, *, ctx, pending_work_items, thread_wakeup):
++    def __init__(self, max_size=0, *, ctx, pending_work_items,
++                 pending_work_items_lock, thread_wakeup):
+         self.pending_work_items = pending_work_items
++        self.pending_work_items_lock = pending_work_items_lock
+         self.thread_wakeup = thread_wakeup
+         super().__init__(max_size, ctx=ctx)
+ 
+@@ -181,7 +305,8 @@
+         if isinstance(obj, _CallItem):
+             tb = format_exception(type(e), e, e.__traceback__)
+             e.__cause__ = _RemoteTraceback('\n"""\n{}"""'.format(''.join(tb)))
+-            work_item = self.pending_work_items.pop(obj.work_id, None)
++            with self.pending_work_items_lock:
++                work_item = self.pending_work_items.pop(obj.work_id, None)
+             self.thread_wakeup.wakeup()
+             # work_item can be None if another process terminated. In this
+             # case, the executor_manager_thread fails all work_items
+@@ -201,6 +326,8 @@
+     This function is run in a separate process.
+ 
+     """
++    if len(chunk) == 1:
++        return [fn(*chunk[0])]
+     return [fn(*args) for args in chunk]
+ 
+ 
+@@ -208,12 +335,10 @@
+                      exit_pid=None):
+     """Safely send back the given result or exception"""
+     try:
+-        result_queue.put(_ResultItem(work_id, result=result,
+-                                     exception=exception, exit_pid=exit_pid))
++        result_queue.put(_ResultItem(work_id, exception, result, exit_pid))
+     except BaseException as e:
+         exc = _ExceptionWithTraceback(e, e.__traceback__)
+-        result_queue.put(_ResultItem(work_id, exception=exc,
+-                                     exit_pid=exit_pid))
++        result_queue.put(_ResultItem(work_id, exc, None, exit_pid))
+ 
+ 
+ def _process_worker(call_queue, result_queue, initializer, initargs, max_tasks=None):
+@@ -239,11 +364,13 @@
+             return
+     num_tasks = 0
+     exit_pid = None
++    call_get = call_queue.get
++    result_put = result_queue.put
+     while True:
+-        call_item = call_queue.get(block=True)
++        call_item = call_get(True)
+         if call_item is None:
+             # Wake up queue management thread
+-            result_queue.put(os.getpid())
++            result_put(os.getpid())
+             return
+ 
+         if max_tasks is not None:
+@@ -258,8 +385,11 @@
+             _sendback_result(result_queue, call_item.work_id, exception=exc,
+                              exit_pid=exit_pid)
+         else:
+-            _sendback_result(result_queue, call_item.work_id, result=r,
+-                             exit_pid=exit_pid)
++            try:
++                result_put(_ResultItem(call_item.work_id, None, r, exit_pid))
++            except BaseException as e:
++                exc = _ExceptionWithTraceback(e, e.__traceback__)
++                result_put(_ResultItem(call_item.work_id, exc, None, exit_pid))
+             del r
+ 
+         # Liberate the resource as soon as possible, to avoid holding onto
+@@ -348,63 +478,114 @@
+         # A dict mapping work ids to _WorkItems e.g.
+         #     {5: <_WorkItem...>, 6: <_WorkItem...>, ...}
+         self.pending_work_items = executor._pending_work_items
++        self.pending_work_items_lock = executor._pending_work_items_lock
+ 
+         super().__init__()
+ 
+     def run(self):
+         # Main loop for the executor manager thread.
++        add_call = self.add_call_item_to_queue
++        wait_result = self.wait_result_broken_or_wakeup
++        process_result = self.process_result_item
++        executor_reference = self.executor_reference
++        result_reader = self.result_queue._reader
++        # With multiple workers several results can be queued at once;
++        # drain them without re-entering connection.wait() for each one.
++        drain_results = self.max_workers > 2
+ 
++        # gh-109047: During Python finalization, self.call_queue.put()
++        # creation of a thread can fail with RuntimeError.
++        try:
++            add_call()
++        except BaseException as exc:
++            cause = format_exception(exc)
++            self.terminate_broken(cause)
++            return
++
+         while True:
+-            # gh-109047: During Python finalization, self.call_queue.put()
+-            # creation of a thread can fail with RuntimeError.
+-            try:
+-                self.add_call_item_to_queue()
+-            except BaseException as exc:
+-                cause = format_exception(exc)
+-                self.terminate_broken(cause)
+-                return
++            result_item, is_broken, cause = wait_result()
+ 
+-            result_item, is_broken, cause = self.wait_result_broken_or_wakeup()
+-
+             if is_broken:
+                 self.terminate_broken(cause)
+                 return
+-            if result_item is not None:
+-                self.process_result_item(result_item)
+ 
+-                process_exited = result_item.exit_pid is not None
+-                if process_exited:
+-                    p = self.processes.pop(result_item.exit_pid)
+-                    p.join()
++            # Snapshot under shutdown_lock: submit() can spawn new workers
++            # concurrently for dynamic pools, and dict iteration/len must
++            # not race with spawning processes.
++            with self.shutdown_lock:
++                can_drain = drain_results and len(self.processes) > 1
++            while True:
++                had_result = result_item is not None
++                if had_result:
++                    process_result(result_item)
+ 
+-                # Delete reference to result_item to avoid keeping references
+-                # while waiting on new results.
+-                del result_item
++                    process_exited = result_item.exit_pid is not None
++                    if process_exited:
++                        with self.shutdown_lock:
++                            p = self.processes.pop(result_item.exit_pid)
++                        p.join()
+ 
+-                if process_exited:
+-                    with self.shutdown_lock:
+-                        broken = self._replace_dead_worker()
+-                    if broken is not None:
+-                        self.terminate_broken(*broken)
+-                        return
+-                elif executor := self.executor_reference():
+-                    executor._idle_worker_semaphore.release()
+-                    del executor
++                    # Delete reference to result_item to avoid keeping
++                    # references while waiting on new results.
++                    del result_item
+ 
+-            if self.is_shutting_down():
+-                self.flag_executor_shutting_down()
++                    if process_exited:
++                        with self.shutdown_lock:
++                            broken = self._replace_dead_worker()
++                        if broken is not None:
++                            self.terminate_broken(*broken)
++                            return
++                    else:
++                        executor = executor_reference()
++                        if executor is not None:
++                            # Only dynamically spawning pools consume this
++                            # completion token.
++                            if executor._safe_to_dynamically_spawn_children:
++                                executor._idle_worker_semaphore.release()
++                            del executor
+ 
+-                # When only canceled futures remain in pending_work_items, our
+-                # next call to wait_result_broken_or_wakeup would hang forever.
+-                # This makes sure we have some running futures or none at all.
+-                self.add_call_item_to_queue()
++                executor = executor_reference()
++                shutting_down = (_global_shutdown or executor is None
++                                 or executor._shutdown_thread)
++                del executor
+ 
+-                # Since no new work items can be added, it is safe to shutdown
+-                # this thread if there are no pending work items.
+-                if not self.pending_work_items:
+-                    self.join_executor_internals()
+-                    return
++                if shutting_down:
++                    self.flag_executor_shutting_down()
+ 
++                    # When only canceled futures remain in pending_work_items,
++                    # our next call to wait_result_broken_or_wakeup would hang
++                    # forever. This makes sure we have some running futures or
++                    # none at all.
++                    try:
++                        add_call()
++                    except BaseException as exc:
++                        self.terminate_broken(format_exception(exc))
++                        return
++
++                    # Since no new work items can be added, it is safe to
++                    # shutdown this thread if there are no pending work items.
++                    if not self._has_pending_work_items():
++                        self.join_executor_internals()
++                        return
++                else:
++                    try:
++                        add_call()
++                    except BaseException as exc:
++                        self.terminate_broken(format_exception(exc))
++                        return
++
++                if had_result and can_drain:
++                    try:
++                        more_results = result_reader.poll()
++                        if more_results:
++                            result_item = result_reader.recv()
++                    except BaseException as exc:
++                        self.terminate_broken(format_exception(exc))
++                        return
++                    if more_results:
++                        continue
++                break
++
+     def _replace_dead_worker(self):
+         """Spawn a replacement for a worker that exited at its
+         max_tasks_per_child limit.  Called under self.shutdown_lock.
+@@ -431,7 +612,7 @@
+             message = ("A worker process exited while the pool was being "
+                        "forcefully shut down; work that was still enqueued "
+                        "will not be run.")
+-        elif self.pending_work_items or not self.is_shutting_down():
++        elif self._has_pending_work_items() or not self.is_shutting_down():
+             # gh-115634: Do not consult the executor's
+             # _idle_worker_semaphore here: it counts task completions, not
+             # idle workers, so it can hold a stale token released by the
+@@ -460,7 +641,7 @@
+                                "to run the remaining work.")
+         del executor
+ 
+-        if not self.processes and (self.pending_work_items
++        if not self.processes and (self._has_pending_work_items()
+                                    or cause is not None):
+             # No worker processes remain and no replacement can be
+             # spawned: any remaining work items can never run.  A spawn
+@@ -473,26 +654,34 @@
+     def add_call_item_to_queue(self):
+         # Fills call_queue with _WorkItems from pending_work_items.
+         # This function never blocks.
++        call_queue = self.call_queue
++        work_ids = self.work_ids_queue
++        pending = self.pending_work_items
++        pending_lock = self.pending_work_items_lock
++        full = call_queue.full
++        put = call_queue.put
+         while True:
+-            if self.call_queue.full():
++            if full():
+                 return
+-            try:
+-                work_id = self.work_ids_queue.get(block=False)
+-            except queue.Empty:
++            work_id = work_ids._pop()
++            if work_id is _NO_WORK_ID:
+                 return
++            # Copy the work item under the lock, then run the future
++            # transition and enqueue outside it: both may invoke user code
++            # or block (future completion callbacks / call_queue.put).
++            with pending_lock:
++                work_item = pending[work_id]
++
++            if work_item.future.set_running_or_notify_cancel():
++                put(_CallItem(work_id,
++                              work_item.fn,
++                              work_item.args,
++                              work_item.kwargs))
+             else:
+-                work_item = self.pending_work_items[work_id]
++                with pending_lock:
++                    del pending[work_id]
++                continue
+ 
+-                if work_item.future.set_running_or_notify_cancel():
+-                    self.call_queue.put(_CallItem(work_id,
+-                                                  work_item.fn,
+-                                                  work_item.args,
+-                                                  work_item.kwargs),
+-                                        block=True)
+-                else:
+-                    del self.pending_work_items[work_id]
+-                    continue
+-
+     def wait_result_broken_or_wakeup(self):
+         # Wait for a result to be ready in the result_queue while checking
+         # that all worker processes are still running, or for a wake up
+@@ -500,11 +689,17 @@
+         # submitted, from the executor being shutdown/gc-ed, or from the
+         # shutdown of the python interpreter.
+         result_reader = self.result_queue._reader
+-        assert not self.thread_wakeup._closed
+-        wakeup_reader = self.thread_wakeup._reader
++        wakeup = self.thread_wakeup
++        assert not wakeup._closed
++        wakeup_reader = wakeup._reader
+         readers = [result_reader, wakeup_reader]
+-        worker_sentinels = [p.sentinel for p in list(self.processes.values())]
+-        ready = mp.connection.wait(readers + worker_sentinels)
++        # Snapshot under shutdown_lock so concurrent dynamic spawning in
++        # submit() cannot mutate self.processes while it is iterated.
++        with self.shutdown_lock:
++            worker_sentinels = [p.sentinel
++                                for p in self.processes.values()]
++        readers += worker_sentinels
++        ready = _connection_wait(readers)
+ 
+         cause = None
+         is_broken = True
+@@ -519,7 +714,8 @@
+         elif wakeup_reader in ready:
+             is_broken = False
+ 
+-        self.thread_wakeup.clear()
++        if wakeup_reader in ready:
++            wakeup.clear()
+ 
+         return result_item, is_broken, cause
+ 
+@@ -528,13 +724,16 @@
+         # worker that exited gracefully or a _ResultItem
+ 
+         # Received a _ResultItem so mark the future as completed.
+-        work_item = self.pending_work_items.pop(result_item.work_id, None)
++        with self.pending_work_items_lock:
++            work_item = self.pending_work_items.pop(result_item.work_id, None)
+         # work_item can be None if another process terminated (see above)
+         if work_item is not None:
+-            if result_item.exception is not None:
+-                work_item.future.set_exception(result_item.exception)
++            future = work_item.future
++            exception = result_item.exception
++            if exception is not None:
++                future.set_exception(exception)
+             else:
+-                work_item.future.set_result(result_item.result)
++                future.set_result(result_item.result)
+ 
+     def is_shutting_down(self):
+         # Check whether we should start shutting down the executor.
+@@ -546,6 +745,10 @@
+         return (_global_shutdown or executor is None
+                 or executor._shutdown_thread)
+ 
++    def _has_pending_work_items(self):
++        with self.pending_work_items_lock:
++            return bool(self.pending_work_items)
++
+     def _terminate_broken(self, cause, bpe_message=None):
+         # Terminate the executor because it is in a broken state. The cause
+         # argument can be used to display more information on the error that
+@@ -571,8 +774,15 @@
+         if bpe_message is None:
+             bpe_message = ("A process in the process pool was terminated "
+                            "abruptly while the future was running or pending.")
+-        # Mark pending tasks as failed.
+-        for work_id, work_item in self.pending_work_items.items():
++        # Mark pending tasks as failed. Snapshot and clear under the pending
++        # lock so concurrent submit() insertions or queue feeder removals
++        # cannot race with iteration; future.set_exception() runs outside
++        # the lock because it invokes done callbacks.
++        pending = self.pending_work_items
++        with self.pending_work_items_lock:
++            pending_items = list(pending.items())
++            pending.clear()
++        for work_id, work_item in pending_items:
+             bpe = BrokenProcessPool(bpe_message)
+             if cause_tb is not None:
+                 bpe.__cause__ = _RemoteTraceback(cause_tb)
+@@ -586,7 +796,7 @@
+                 pass
+             # Delete references to object. See issue16284
+             del work_item
+-        self.pending_work_items.clear()
++        del pending_items
+ 
+         # Terminate remaining workers forcibly: the queues or their
+         # locks may be in a dirty state and block forever.
+@@ -607,16 +817,30 @@
+         # requested as early as possible if it is not gc-ed yet.
+         executor = self.executor_reference()
+         if executor is not None:
+-            executor._shutdown_thread = True
++            # Serialize marking the executor as shutting down with submit(),
++            # which holds shutdown_lock while inserting into pending_work_items
++            # and enqueueing work ids. Once we release shutdown_lock, no new
++            # work item can be submitted for this executor.
++            with self.shutdown_lock:
++                executor._shutdown_thread = True
++                cancel_pending = executor._cancel_pending_futures
+             # Cancel pending work items if requested.
+-            if executor._cancel_pending_futures:
+-                # Cancel all pending futures and update pending_work_items
+-                # to only have futures that are currently running.
+-                new_pending_work_items = {}
+-                for work_id, work_item in self.pending_work_items.items():
+-                    if not work_item.future.cancel():
+-                        new_pending_work_items[work_id] = work_item
+-                self.pending_work_items = new_pending_work_items
++            if cancel_pending:
++                pending = self.pending_work_items
++                pending_lock = self.pending_work_items_lock
++                # Take a snapshot, then call future.cancel() outside the lock
++                # because cancellation invokes done callbacks.
++                with pending_lock:
++                    pending_items = list(pending.items())
++                for work_id, work_item in pending_items:
++                    if work_item.future.cancel():
++                        # Remove canceled work entries in place so every
++                        # holder of the pending_work_items dict reference
++                        # (executor, manager, _SafeQueue) stays in sync.
++                        with pending_lock:
++                            if pending.get(work_id) is work_item:
++                                del pending[work_id]
++                del pending_items
+                 # Drain work_ids_queue since we no longer need to
+                 # add items to the call queue.
+                 while True:
+@@ -626,7 +850,8 @@
+                         break
+                 # Make sure we do this only once to not waste time looping
+                 # on running processes over and over.
+-                executor._cancel_pending_futures = False
++                with self.shutdown_lock:
++                    executor._cancel_pending_futures = False
+ 
+     def shutdown_workers(self):
+         n_children_to_stop = self.get_n_children_alive()
+@@ -711,6 +936,9 @@
+     careful not to keep references to yielded objects.
+     """
+     for element in iterable:
++        if len(element) == 1:
++            yield element.pop()
++            continue
+         element.reverse()
+         while element:
+             yield element.pop()
+@@ -811,6 +1039,7 @@
+         self._idle_worker_semaphore = threading.Semaphore(0)
+         self._broken = False
+         self._queue_count = 0
++        self._pending_work_items_lock = threading.Lock()
+         self._pending_work_items = {}
+         self._cancel_pending_futures = False
+         self._force_shutting_down = False
+@@ -823,8 +1052,8 @@
+         # _result_queue write lock still acquired.
+         #
+         # Care must be taken to only call clear and close from the
+-        # executor_manager_thread, since _ThreadWakeup.clear() is not protected
+-        # by a lock.
++        # executor_manager_thread: clear() drains the wakeup pipe and is the
++        # pipe's single consumer.
+         self._executor_manager_thread_wakeup = _ThreadWakeup()
+ 
+         # Create communication channels for the executor
+@@ -835,13 +1064,14 @@
+         self._call_queue = _SafeQueue(
+             max_size=queue_size, ctx=self._mp_context,
+             pending_work_items=self._pending_work_items,
++            pending_work_items_lock=self._pending_work_items_lock,
+             thread_wakeup=self._executor_manager_thread_wakeup)
+         # Killed worker processes can produce spurious "broken pipe"
+         # tracebacks in the queue's own worker thread. But we detect killed
+         # processes anyway, so silence the tracebacks.
+         self._call_queue._ignore_epipe = True
+         self._result_queue = mp_context.SimpleQueue()
+-        self._work_ids = queue.Queue()
++        self._work_ids = _WorkIds()
+ 
+     def _start_executor_manager_thread(self):
+         if self._executor_manager_thread is None:
+@@ -905,15 +1135,18 @@
+             f = _base.Future()
+             w = _WorkItem(f, fn, args, kwargs)
+ 
+-            self._pending_work_items[self._queue_count] = w
+-            self._work_ids.put(self._queue_count)
+-            self._queue_count += 1
++            queue_count = self._queue_count
++            with self._pending_work_items_lock:
++                self._pending_work_items[queue_count] = w
++            self._work_ids.put(queue_count)
++            self._queue_count = queue_count + 1
+             # Wake up queue management thread
+             self._executor_manager_thread_wakeup.wakeup()
+ 
+             if self._safe_to_dynamically_spawn_children:
+                 self._adjust_process_count()
+-            self._start_executor_manager_thread()
++            if self._executor_manager_thread is None:
++                self._start_executor_manager_thread()
+             return f
+     submit.__doc__ = _base.Executor.submit.__doc__
+ 
