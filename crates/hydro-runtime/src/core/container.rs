@@ -3835,9 +3835,6 @@ fn str_slice_ascii(data: &value::StrData, start: i64, stop: i64, step: i64) -> i
         out.push(bytes[index as usize]);
         index += step;
     }
-    if out.len() <= value::INLINE_STR_CAP {
-        return value::str_alloc_ascii_bytes(&out);
-    }
     // SAFETY: every byte comes from ASCII text.
     let text = unsafe { String::from_utf8_unchecked(out) };
     value::str_alloc_known_ascii(text)
