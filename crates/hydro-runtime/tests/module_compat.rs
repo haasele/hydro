@@ -19,6 +19,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(120);
+/// `HYDRO_GC_STRESS=1` collects on every allocation: programs with process
+/// pools and sockets legitimately need several times the default budget.
+const STRESS_TIMEOUT: Duration = Duration::from_secs(480);
 static WORKDIR_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
 struct RunResult {
@@ -352,7 +355,12 @@ fn run_module_variants(
             run.env(key, value);
         }
         let stem = format!("run-{variant_index}");
-        let run_result = match run_with_timeout(run, module, &workdir, &stem, TIMEOUT) {
+        let run_timeout = if extra_env.iter().any(|&(key, _)| key == "HYDRO_GC_STRESS") {
+            STRESS_TIMEOUT
+        } else {
+            TIMEOUT
+        };
+        let run_result = match run_with_timeout(run, module, &workdir, &stem, run_timeout) {
             Ok(result) => result,
             Err(error) => {
                 cleanup(&workdir);
@@ -372,7 +380,7 @@ fn run_module_variants(
             cleanup(&workdir);
             return Err(format!(
                 "{module}: program timed out after {}s under {environment} (stdout tail: {})",
-                TIMEOUT.as_secs(),
+                run_timeout.as_secs(),
                 tail(&run_result.stdout, 8)
             ));
         }
