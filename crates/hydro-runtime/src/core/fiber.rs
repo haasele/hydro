@@ -2730,8 +2730,15 @@ unsafe fn yield_generator_ptr(ptr: *mut FiberState, value: i64) -> i64 {
             (*ptr).yielded = value;
             debug_assert!((*ptr).request.is_none());
             suspend_switch_generator(ptr);
-            (*ptr).fast_resumed = false;
-            return (*ptr).sent;
+            // Resumed by the lean path (`fast_resumed` set again): nothing
+            // was injected. A slow resume (`close()`, `throw()`, task
+            // cancellation) clears the flag and may carry an injected
+            // exception, which must fall through to the delivery below.
+            if (*ptr).fast_resumed {
+                (*ptr).fast_resumed = false;
+                return (*ptr).sent;
+            }
+            return yield_resumed_slow(ptr);
         }
         if exc::pending() {
             // A pending exception (e.g. an ignored `GeneratorExit`) finishes
@@ -2744,6 +2751,21 @@ unsafe fn yield_generator_ptr(ptr: *mut FiberState, value: i64) -> i64 {
         // enum stays empty without a per-yield branch.
         debug_assert!((*ptr).request.is_none());
         suspend_switch_generator(ptr);
+        yield_resumed_slow(ptr)
+    }
+}
+
+/// Tail of a generator suspension that was resumed through the full path:
+/// delivers an injected exception, rejects a yield while closing, and returns
+/// the sent value.
+///
+/// # Safety
+///
+/// `ptr` must be the running generator just switched back into.
+#[inline(always)]
+unsafe fn yield_resumed_slow(ptr: *mut FiberState) -> i64 {
+    // SAFETY: caller contract.
+    unsafe {
         // An exception thrown, injected by `close()` or queued by task
         // cancellation is raised at the suspension point, so codegen routes
         // it through the generator's handlers and `finally` blocks.
