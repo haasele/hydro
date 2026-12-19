@@ -1414,7 +1414,13 @@ pub(crate) fn iter_next_non_generator(iter: i64, out: *mut i64) -> i64 {
                 }
                 // A generator target runs user code on resume, so the
                 // borrow ends here and the switch happens without it.
-                value::KIND_FIBER => return generator_next(target, out),
+                value::KIND_FIBER => {
+                    if let Some(ptr) = crate::fiber::fiber_ptr(target) {
+                        // SAFETY: `fiber_ptr` returned a live fiber payload and
+                        // `out` is non-null (checked by the caller).
+                        return unsafe { generator_next_consumed(ptr, out) };
+                    }
+                }
                 _ => {}
             }
         }
