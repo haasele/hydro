@@ -1,0 +1,10 @@
+module_attrs True True
+running_const RUNNING
+instance concurrent.futures.process _CallItem 7 42 (6, 7) []
+class concurrent.futures.process _CallItem True
+future_new False False False
+future_run True True False
+future_result 5 True
+future_cancel True True False True
+pool_map [-6, -3, 0, 3, 6]
+pool_submit 49

@@ -444,6 +444,7 @@ module_test!(textio_fast_matches_cpython, "textio_fast");
 module_test!(complex_fast_matches_cpython, "complex_fast");
 module_test!(instantiate_fast_matches_cpython, "instantiate_fast");
 module_test!(net_latency_matches_cpython, "net_latency");
+module_test!(process_pool_pickle_matches_cpython, "process_pool_pickle");
 
 #[test]
 fn net_latency_gc_modes_matches_cpython() {

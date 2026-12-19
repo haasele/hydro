@@ -82,6 +82,27 @@ initial state of the first runnable core.
   under `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1` in the
   `module_compat` nextest gate.
 
+## Unreleased (P48 net_latency harness fixes)
+
+### Fixed
+- Module `globals()` views are populated and baselined before publication and
+  view reconciliation is serialized (with GC-safe lock waiting and a lock-free
+  in-sync read fast path), so concurrent view creation and global reads can no
+  longer delete live module bindings (`concurrent.futures.process._CallItem`,
+  `concurrent.futures._base.RUNNING`) and break pickling/`ProcessPoolExecutor`.
+- `atexit` releases inherited persistent-root slots with the value-checked
+  `release_persistent_root` after fork, and `hydro_module_call` /
+  `hydro_module_call_kw` convert Rust panics into pending `RuntimeError`s
+  instead of aborting across the `extern "C"` boundary.
+
+### Testing
+- Added `tests/modules/process_pool_pickle.py` and its CPython 3.14.9
+  transcript (`tests/modules/expected/process_pool_pickle.out`) covering module
+  globals visibility, `ForkingPickler` round trips of `_CallItem` and its
+  class, `Future` state methods and `ProcessPoolExecutor` map/submit under the
+  `module_compat` harness environment; unit tests pin concurrent globals view
+  creation, post-fork stale atexit slots and the module-call panic boundary.
+
 ## Unreleased (P31 floats without boxes)
 
 ### Performance

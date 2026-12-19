@@ -1389,11 +1389,31 @@ pub extern "C" fn hydro_filter(function: i64, iterable: i64) -> i64 {
 
 // Builtin modules
 
+/// Runs a module-call body without letting a Rust panic unwind across the
+/// `extern "C"` ABI boundary. A panic becomes a pending `RuntimeError` whose
+/// message carries the panic text; an ordinary result (including `None` with
+/// a pending Python exception) is returned unchanged.
+fn guard_module_call(call: impl FnOnce() -> i64) -> i64 {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic payload".to_string());
+            exc::raise_with_message(exc::RUNTIME_ERROR, &format!("runtime panic: {detail}"))
+        }
+    }
+}
+
 /// `module.function(args...)` for a name from `hydro_ir::stdlib`.
 ///
 /// Names are decoded as UTF-8, arity is validated against the central
 /// spec, and unknown modules/members raise `AttributeError`. Returns the
-/// result value or `None` with a pending exception.
+/// result value or `None` with a pending exception. A runtime panic is
+/// caught and converted into a pending `RuntimeError` instead of unwinding
+/// into generated code.
 #[no_mangle]
 pub extern "C" fn hydro_module_call(
     module: *const c_uchar,
@@ -1403,7 +1423,9 @@ pub extern "C" fn hydro_module_call(
     argc: usize,
     argv: *const i64,
 ) -> i64 {
-    modules::module_call(module, module_len, function, function_len, argc, argv)
+    guard_module_call(|| {
+        modules::module_call(module, module_len, function, function_len, argc, argv)
+    })
 }
 
 /// Fast-path fallback for `math.floor(math.sqrt(x))` with an `int` `x`.
@@ -1420,7 +1442,8 @@ pub extern "C" fn hydro_math_floor_sqrt_int(value: i64) -> i64 {
 /// Keyword variant of [`hydro_module_call`]: `kw_argv` holds `2 * kwargc` tagged
 /// values in `[name, value, ...]` order. Only specs that declare dynamic
 /// keywords (`functools.partial`) accept them; every other spec raises
-/// `TypeError` instead of dropping the names.
+/// `TypeError` instead of dropping the names. Like [`hydro_module_call`],
+/// panics are contained and reported as a pending `RuntimeError`.
 #[no_mangle]
 pub extern "C" fn hydro_module_call_kw(
     module: *const c_uchar,
@@ -1432,16 +1455,18 @@ pub extern "C" fn hydro_module_call_kw(
     kwargc: usize,
     kw_argv: *const i64,
 ) -> i64 {
-    modules::module_call_kw(
-        module,
-        module_len,
-        function,
-        function_len,
-        argc,
-        argv,
-        kwargc,
-        kw_argv,
-    )
+    guard_module_call(|| {
+        modules::module_call_kw(
+            module,
+            module_len,
+            function,
+            function_len,
+            argc,
+            argv,
+            kwargc,
+            kw_argv,
+        )
+    })
 }
 
 /// `module.name`: a constant value or a native function object.
@@ -4985,6 +5010,33 @@ mod tests {
         assert_eq!(hydro_exc_tag(), exc::TYPE_ERROR as i64);
         hydro_exc_clear();
         assert_eq!(hydro_exc_pending(), 0);
+    }
+
+    /// A Rust panic inside a module-call body becomes a pending `RuntimeError`
+    /// instead of unwinding across the `extern "C"` boundary; normal results
+    /// and ordinary Python exceptions pass through unchanged.
+    #[test]
+    fn module_call_panic_boundary_converts_panic_to_runtime_error() {
+        test_init();
+        exc::clear();
+        let result = guard_module_call(|| -> i64 { panic!("boom") });
+        assert_eq!(result, value::NONE);
+        assert!(exc::pending());
+        assert_eq!(exc::pending_tag(), exc::RUNTIME_ERROR as i64);
+        assert!(
+            value::to_string(exc::pending_value()).contains("boom"),
+            "panic message must reach the Python exception"
+        );
+        exc::clear();
+
+        assert_eq!(guard_module_call(|| 1234), 1234);
+        assert!(!exc::pending());
+
+        let result = guard_module_call(|| exc::raise_with_message(exc::TYPE_ERROR, "bad"));
+        assert_eq!(result, value::NONE);
+        assert_eq!(exc::pending_tag(), exc::TYPE_ERROR as i64);
+        assert_eq!(value::to_string(exc::pending_value()), "bad");
+        exc::clear();
     }
 
     /// The raising helpers use the canonical exception tags.
