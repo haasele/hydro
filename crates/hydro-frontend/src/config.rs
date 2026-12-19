@@ -116,6 +116,10 @@ pub struct DiscoveredConfig {
 ///
 /// `start` may be a file or a directory. The function does not read the file.
 pub fn find_project_root(start: &Path) -> Option<PathBuf> {
+    // A relative `start` (`main.hy`, `executors/main.hy`) must walk up from
+    // its absolute location: `Path::parent` of a bare name is empty.
+    let absolute = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    let start = absolute.as_path();
     let mut current = if start.is_file() || crate::source_ext::is_source_path(start) {
         start.parent()
     } else {
