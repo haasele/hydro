@@ -3202,19 +3202,14 @@ pub(crate) fn set_line(line: u32) {
             if let Some(cached) = &activation.cached {
                 cached.line.store(line, Ordering::Relaxed);
             }
-            if !location.frame.is_empty() {
-                location.frame = SourceFile::EMPTY;
-            }
-            if !location.file.same(&activation.file) {
-                location.file = activation.file;
-            }
-            if location.line != line {
-                location.line = line;
-            }
-        } else if !location.frame.is_empty() || location.line != line {
-            if !location.frame.is_empty() {
-                location.frame = SourceFile::EMPTY;
-            }
+            // Unconditional copies are cheaper than compare/branch pairs and
+            // preserve the published state exactly: generated code takes over
+            // the active activation's file and drops any synthetic frame.
+            location.frame = SourceFile::EMPTY;
+            location.file = activation.file;
+            location.line = line;
+        } else {
+            location.frame = SourceFile::EMPTY;
             location.line = line;
         }
     });

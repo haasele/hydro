@@ -111,6 +111,27 @@ pub extern "C" fn hydro_str_new(ptr: *const c_uchar, len: usize) -> i64 {
     value::str_from_ptr(ptr, len)
 }
 
+/// Starts a mutable string accumulator with at least `capacity` bytes of
+/// initial room and an empty value. Used by fused f-string lowering so one
+/// allocation holds the whole interpolation result.
+#[no_mangle]
+pub extern "C" fn hydro_str_builder_new_capacity(capacity: i64) -> i64 {
+    value::str_builder_new_capacity(capacity)
+}
+
+/// Appends `len` bytes from `ptr` to a string builder without materialising an
+/// intermediate `str` (static literal parts of an f-string). Returns the
+/// builder, or `None` with a pending exception when the builder is invalid.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI contract: caller passes a readable byte slot.
+pub extern "C" fn hydro_str_builder_append_text(
+    builder: i64,
+    ptr: *const c_uchar,
+    len: usize,
+) -> i64 {
+    value::str_builder_append_text(builder, ptr, len)
+}
+
 /// Starts a mutable string accumulator for a proved `s = ""` / `s += ...`
 /// loop and returns it. `init` is a `str`; the value never reaches user code,
 /// [`hydro_str_builder_finish`] turns it back into a normal `str`.
@@ -1857,6 +1878,29 @@ pub extern "C" fn hydro_list_get(obj: i64, index: i64) -> i64 {
     container::list_get(obj, index)
 }
 
+/// `list[start:stop:step]` for an operand statically typed `list`: the slice
+/// bounds are tagged values (`None` for an omitted bound) and follow
+/// `slice.indices`. Falls back to [`hydro_slice`] for any other receiver, so
+/// the slice-object protocol for user `__getitem__` types is unchanged.
+#[no_mangle]
+pub extern "C" fn hydro_list_slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
+    container::list_slice(obj, start, stop, step)
+}
+
+/// `tuple[start:stop:step]` for an operand statically typed `tuple`; falls back
+/// to [`hydro_slice`] for other receivers.
+#[no_mangle]
+pub extern "C" fn hydro_tuple_slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
+    container::tuple_slice(obj, start, stop, step)
+}
+
+/// `tuple[index]` for an operand statically typed `tuple`; falls back to
+/// [`hydro_subscript`] for other receivers.
+#[no_mangle]
+pub extern "C" fn hydro_tuple_get(obj: i64, index: i64) -> i64 {
+    container::tuple_get(obj, index)
+}
+
 /// `list[index] = value` for an operand statically typed `list`.
 ///
 /// Successful stores return `None` like [`hydro_subscript_set`]. A failed
@@ -1910,6 +1954,17 @@ pub extern "C" fn hydro_str_index(obj: i64, index: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn hydro_delete_subscript(obj: i64, index: i64) -> i64 {
     container::delete_subscript(obj, index)
+}
+
+/// Steps `iterator` and unpacks its next item into `count` output slots at
+/// `out`, all-or-nothing: returns `1` with every slot written, or `0` on
+/// exhaustion or a pending exception (length/type mismatch uses the normal
+/// unpack diagnostics). `zip` sources are stepped directly into the slots
+/// without allocating a row tuple; every already-written value stays rooted
+/// while later sources run user code.
+#[no_mangle]
+pub extern "C" fn hydro_iter_next_unpack(iterator: i64, out: *mut i64, count: usize) -> i64 {
+    iter::iter_next_unpack(iterator, out, count)
 }
 
 /// `object[start:stop:step]` for lists, strings, tuples, bytes-likes and user
@@ -2352,6 +2407,25 @@ pub extern "C" fn hydro_format_value(
         Ok(text) => value::str_alloc(text),
         Err(error) => exc::raise_with_message(error.tag, &error.message),
     }
+}
+
+/// Appends one f-string field to a string builder: `value` with the static
+/// `spec` and a conversion flag (`0` none, `1` `!s`, `2` `!r`, `3` `!a`).
+///
+/// The static spec is parsed once per pointer/thread and cached; known simple
+/// specs render directly into the builder's buffer without intermediate
+/// strings. Invalid specs raise `ValueError`, wrong operand types `TypeError`;
+/// returns the builder on success and `None` with a pending exception on error.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // ABI contract: caller passes a readable byte slot.
+pub extern "C" fn hydro_format_append(
+    builder: i64,
+    value: i64,
+    spec: *const c_uchar,
+    spec_len: usize,
+    conversion: u8,
+) -> i64 {
+    format::format_append(builder, value, spec, spec_len, conversion)
 }
 
 // Source location and frames

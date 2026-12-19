@@ -2781,9 +2781,59 @@ pub(crate) fn throw_value(generator: i64, exception: i64) -> i64 {
     }
 }
 
+thread_local! {
+    /// Nesting depth of generator/coroutine close operations on this thread.
+    /// Only the outermost close triggers the follow-up collection that
+    /// finalizes generators dropped by the cleared frame; a delegate closed
+    /// from inside a running body waits for the outer close to finish.
+    static CLOSE_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Tracks one close scope and restores the nesting depth on every return.
+struct CloseScope {
+    outermost: bool,
+}
+
+impl CloseScope {
+    fn enter() -> Self {
+        let outermost = CLOSE_DEPTH.with(|depth| {
+            let current = depth.get();
+            depth.set(current + 1);
+            current == 0
+        });
+        Self { outermost }
+    }
+}
+
+impl Drop for CloseScope {
+    fn drop(&mut self) {
+        CLOSE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Roots `extra` and the generator itself while the close-triggered
+/// collection runs, then finalizes the generators the closed frame dropped.
+///
+/// The generator is rooted so a collection inside `close()` cannot reclaim
+/// the cell while the caller still holds it; `extra` is the return value or
+/// pending error that must survive until `close()` returns or raises it.
+fn collect_dropped_after_close(generator: i64, extra: i64) {
+    let roots = crate::heap::root_values(&[generator, extra]);
+    crate::heap::collect_after_close();
+    crate::heap::release_roots(roots);
+}
+
 /// `generator.close()`: runs the generator's `finally` blocks by raising
 /// `GeneratorExit` at its suspension point.
 pub(crate) fn close_value(generator: i64) -> i64 {
+    let scope = CloseScope::enter();
+    close_value_inner(generator, scope.outermost)
+}
+
+/// Shared body of [`close_value`]. `collect_dropped` is true only for the
+/// outermost explicit close (never for a collector finalizer, which calls
+/// this through [`finalize_unreachable`] while a finalizer drain is running).
+fn close_value_inner(generator: i64, collect_dropped: bool) -> i64 {
     let Some(ptr) = value::fiber_raw(generator) else {
         return exc::raise_with_message(TYPE_ERROR, "close() requires a generator object");
     };
@@ -2803,6 +2853,9 @@ pub(crate) fn close_value(generator: i64) -> i64 {
             (*ptr).done = true;
             (*ptr).finish_seq = next_finish_seq();
             (*ptr).release_finished_storage();
+            if collect_dropped {
+                collect_dropped_after_close(generator, NONE);
+            }
             return NONE;
         }
         exc::raise_with_message(exc::GENERATOR_EXIT, "");
@@ -2818,7 +2871,13 @@ pub(crate) fn close_value(generator: i64) -> i64 {
             if tag == Some(exc::GENERATOR_EXIT) {
                 // The injected GeneratorExit propagated out of the body:
                 // this is the normal `close()` outcome.
+                if collect_dropped {
+                    collect_dropped_after_close(generator, NONE);
+                }
                 return NONE;
+            }
+            if collect_dropped {
+                collect_dropped_after_close(generator, error);
             }
             exc::raise_value_unchained(error);
             return NONE;
@@ -2829,7 +2888,11 @@ pub(crate) fn close_value(generator: i64) -> i64 {
             // hands its return value back through `close()` (CPython's
             // `gen_close` fetches it from the `StopIteration` `gen_send_ex`
             // raised). The frame is cleared, so the value is consumed here.
-            return std::mem::replace(&mut (*ptr).result, NONE);
+            let result = std::mem::replace(&mut (*ptr).result, NONE);
+            if collect_dropped {
+                collect_dropped_after_close(generator, result);
+            }
+            return result;
         }
         // The generator yielded while closing: CPython treats it as closed
         // and reports the ignored GeneratorExit with the kind's wording.
@@ -2842,6 +2905,9 @@ pub(crate) fn close_value(generator: i64) -> i64 {
         (*ptr).closing = false;
         (*ptr).finish_seq = next_finish_seq();
         (*ptr).release_finished_storage();
+        if collect_dropped {
+            collect_dropped_after_close(generator, NONE);
+        }
         exc::raise_with_message(RUNTIME_ERROR, message)
     }
 }
@@ -2870,7 +2936,10 @@ pub(crate) fn finalize_unreachable(value: i64) -> bool {
     if !needs_finalization(value) {
         return false;
     }
-    close_value(value);
+    // A collector-driven close never runs another collection: it is already
+    // inside the finalizer drain (and might be running inside one).
+    let _scope = CloseScope::enter();
+    close_value_inner(value, false);
     if exc::pending() {
         let error = exc::pending_value();
         let _ = exc::clear();

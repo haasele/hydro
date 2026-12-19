@@ -20,6 +20,10 @@
 //! [`FormatError`] carrying the exception tag (`ValueError` for invalid
 //! specs, `TypeError` for wrong operand types).
 
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::fmt::Write as _;
+
 use crate::exc;
 use crate::value;
 
@@ -252,8 +256,30 @@ fn unknown_code(ty: char, type_name: &str) -> FormatError {
 
 // Public entry points
 
+/// Largest precision the direct float formatter renders; beyond this the
+/// fixed-decimal path formats the exact expansion and appends zeros.
+const EXACT_FRACTION_DIGITS: usize = 1100;
+
 /// Decimal pairs `00`..`99`, used to emit two digits per division.
 const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+/// Largest precision the exact integer fixed-decimal float renderer accepts.
+const FLOAT_FIXED_MAX_PRECISION: usize = 18;
+
+/// Stack buffer for the exact fixed-decimal float renderer: a `u128` scaled
+/// value needs at most 39 digits plus an optional sign and decimal point.
+const FLOAT_FIXED_BUF: usize = 48;
+
+/// Powers of ten up to [`FLOAT_FIXED_MAX_PRECISION`], exact in `u128`.
+const POW10_U128: [u128; FLOAT_FIXED_MAX_PRECISION + 1] = {
+    let mut table = [1u128; FLOAT_FIXED_MAX_PRECISION + 1];
+    let mut i = 1;
+    while i <= FLOAT_FIXED_MAX_PRECISION {
+        table[i] = table[i - 1] * 10;
+        i += 1;
+    }
+    table
+};
 
 /// Writes `value` in decimal into `buf`, returning the start offset of the
 /// filled tail.
@@ -302,6 +328,31 @@ pub(crate) fn int_value(value: i64) -> i64 {
     value::str_alloc_ascii_bytes(&buf[start..])
 }
 
+/// Attaches CPython 3.14's object type to a malformed trailing format spec.
+fn with_object_type(mut error: FormatError, type_name: &str) -> FormatError {
+    if error.message.starts_with("Invalid format specifier '") {
+        error.message.push_str(" for object of type '");
+        error.message.push_str(type_name);
+        error.message.push('\'');
+    }
+    error
+}
+
+/// Borrows a pre-parsed spec, or parses `spec_text` at the point where the
+/// uncached formatter would.
+fn resolve_spec<'a>(
+    parsed: Option<&'a Spec>,
+    spec_text: &str,
+    type_name: &str,
+) -> Result<Cow<'a, Spec>, FormatError> {
+    match parsed {
+        Some(spec) => Ok(Cow::Borrowed(spec)),
+        None => Ok(Cow::Owned(
+            parse_spec(spec_text).map_err(|error| with_object_type(error, type_name))?,
+        )),
+    }
+}
+
 /// Formats one value for an f-string field.
 ///
 /// `conversion` is `0` (none), `1` (`!s`), `2` (`!r`) or `3` (`!a`); the
@@ -311,18 +362,821 @@ pub(crate) fn format_value(
     spec_text: &str,
     conversion: u8,
 ) -> Result<String, FormatError> {
+    format_value_parsed(value, spec_text, conversion, None)
+}
+
+/// Shared formatter implementation with an optionally pre-parsed spec.
+fn format_value_parsed(
+    value: i64,
+    spec_text: &str,
+    conversion: u8,
+    parsed: Option<&Spec>,
+) -> Result<String, FormatError> {
     // Empty-spec plain `int` fields are the hot f-string case; skip the
     // instance/spec machinery entirely.
     if conversion == CONVERSION_NONE && spec_text.is_empty() && value::is_int(value) {
         return Ok(int_decimal(value >> 3));
     }
     match conversion {
-        CONVERSION_NONE => format_native(value, spec_text),
-        CONVERSION_STR => format_text(&value::to_string(value), &parse_spec(spec_text)?),
-        CONVERSION_REPR => format_text(&value::repr(value), &parse_spec(spec_text)?),
-        CONVERSION_ASCII => format_text(&ascii_repr(&value::repr(value)), &parse_spec(spec_text)?),
+        CONVERSION_NONE => format_native(value, spec_text, parsed),
+        CONVERSION_STR => {
+            let text = value::to_string(value);
+            let spec = resolve_spec(parsed, spec_text, "str")?;
+            format_text(&text, spec.as_ref())
+        }
+        CONVERSION_REPR => {
+            let text = value::repr(value);
+            let spec = resolve_spec(parsed, spec_text, "str")?;
+            format_text(&text, spec.as_ref())
+        }
+        CONVERSION_ASCII => {
+            let text = ascii_repr(&value::repr(value));
+            let spec = resolve_spec(parsed, spec_text, "str")?;
+            format_text(&text, spec.as_ref())
+        }
         _ => Err(FormatError::value_error("invalid conversion specifier")),
     }
+}
+
+// Parsed static format specs kept per thread, keyed by the ABI's
+// `(spec pointer, byte length)`. The raw text sits beside the parsed form
+// and is compared on every hit, so a recycled buffer address never serves a
+// stale parse. A small linear Vec avoids hashing the hot call sites (there
+// are only a handful per program).
+struct SpecCacheEntry {
+    key: (usize, usize),
+    text: String,
+    spec: Spec,
+}
+
+thread_local! {
+    static SPEC_CACHE: RefCell<Vec<SpecCacheEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Upper bound on cached call sites; clearing bounds memory if arbitrary ABI
+/// pointers reach the cache.
+const SPEC_CACHE_LIMIT: usize = 1024;
+
+fn cached_spec(key: (usize, usize), text: &str) -> Option<Spec> {
+    SPEC_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let entry = cache.iter().find(|entry| entry.key == key)?;
+        (entry.text == text).then(|| entry.spec.clone())
+    })
+}
+
+fn store_spec(key: (usize, usize), text: &str, spec: &Spec) {
+    SPEC_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(entry) = cache.iter_mut().find(|entry| entry.key == key) {
+            if entry.text != text {
+                entry.text.clear();
+                entry.text.push_str(text);
+            }
+            entry.spec = spec.clone();
+            return;
+        }
+        if cache.len() >= SPEC_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.push(SpecCacheEntry {
+            key,
+            text: text.to_string(),
+            spec: spec.clone(),
+        });
+    });
+}
+
+enum FastAppend {
+    Return(i64),
+    Fallback,
+}
+
+fn direct_append(builder: i64, write: impl FnOnce(&mut String)) -> FastAppend {
+    match value::str_builder_append_in_place(builder, write) {
+        Some(true) => FastAppend::Return(builder),
+        Some(false) => FastAppend::Fallback,
+        None => FastAppend::Return(value::invalid_str_builder()),
+    }
+}
+
+fn push_ascii(out: &mut String, bytes: &[u8]) {
+    // SAFETY: every caller passes ASCII bytes assembled in this module.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(bytes) });
+}
+
+fn push_fill(out: &mut String, fill: char, count: usize) {
+    debug_assert!(fill.is_ascii());
+    if count == 0 {
+        return;
+    }
+    let byte = fill as u8;
+    let chunk = [byte; 64];
+    let mut remaining = count;
+    while remaining >= chunk.len() {
+        push_ascii(out, &chunk);
+        remaining -= chunk.len();
+    }
+    if remaining > 0 {
+        push_ascii(out, &chunk[..remaining]);
+    }
+}
+
+fn int_spec_is_direct(spec: &Spec) -> bool {
+    if spec.precision.is_some()
+        || spec.grouping != Grouping::None
+        || !spec.fill.is_ascii()
+        || spec.width.is_some_and(|width| width > 4096)
+    {
+        return false;
+    }
+    matches!(spec.ty, None | Some('d' | 'b' | 'o' | 'x' | 'X'))
+}
+
+/// Renders an immediate `int` directly into the builder buffer, matching
+/// [`format_int`] for the simple presentation shapes.
+fn write_int_direct(out: &mut String, number: i64, spec: &Spec) {
+    let ty = spec.ty.unwrap_or('d');
+    let negative = number < 0;
+    let magnitude = number.unsigned_abs();
+
+    let mut prefix = [0u8; 4];
+    let mut prefix_len = 0;
+    if negative {
+        prefix[prefix_len] = b'-';
+        prefix_len += 1;
+    } else {
+        match spec.sign {
+            Some('+') => {
+                prefix[prefix_len] = b'+';
+                prefix_len += 1;
+            }
+            Some(' ') => {
+                prefix[prefix_len] = b' ';
+                prefix_len += 1;
+            }
+            _ => {}
+        }
+    }
+    if spec.alternate {
+        let base = match ty {
+            'b' => Some("0b"),
+            'o' => Some("0o"),
+            'x' => Some("0x"),
+            'X' => Some("0X"),
+            _ => None,
+        };
+        if let Some(base) = base {
+            let bytes = base.as_bytes();
+            prefix[prefix_len] = bytes[0];
+            prefix[prefix_len + 1] = bytes[1];
+            prefix_len += 2;
+        }
+    }
+
+    let mut digits = [0u8; 64];
+    let mut digit_start = digits.len();
+    let upper = ty == 'X';
+    let mut remaining = magnitude;
+    if remaining == 0 {
+        digit_start -= 1;
+        digits[digit_start] = b'0';
+    } else {
+        let store = |digit: u8, digits: &mut [u8; 64], start: &mut usize| {
+            *start -= 1;
+            digits[*start] = if digit < 10 {
+                b'0' + digit
+            } else if upper {
+                b'A' + (digit - 10)
+            } else {
+                b'a' + (digit - 10)
+            };
+        };
+        match ty {
+            'b' => {
+                while remaining != 0 {
+                    let digit = (remaining & 1) as u8;
+                    remaining >>= 1;
+                    store(digit, &mut digits, &mut digit_start);
+                }
+            }
+            'o' => {
+                while remaining != 0 {
+                    let digit = (remaining & 7) as u8;
+                    remaining >>= 3;
+                    store(digit, &mut digits, &mut digit_start);
+                }
+            }
+            'x' | 'X' => {
+                while remaining != 0 {
+                    let digit = (remaining & 15) as u8;
+                    remaining >>= 4;
+                    store(digit, &mut digits, &mut digit_start);
+                }
+            }
+            _ => {
+                while remaining != 0 {
+                    let digit = (remaining % 10) as u8;
+                    remaining /= 10;
+                    store(digit, &mut digits, &mut digit_start);
+                }
+            }
+        }
+    }
+    let body = &digits[digit_start..];
+    let prefix = &prefix[..prefix_len];
+    let total = prefix.len() + body.len();
+    let width = spec.width.unwrap_or(0);
+    if width <= total {
+        push_ascii(out, prefix);
+        push_ascii(out, body);
+        return;
+    }
+    let padding = width - total;
+    let mut align = spec.align.unwrap_or('>');
+    let mut fill = spec.fill;
+    if spec.zero && spec.align.is_none() {
+        fill = '0';
+        align = '=';
+    }
+    match align {
+        '<' => {
+            push_ascii(out, prefix);
+            push_ascii(out, body);
+            push_fill(out, fill, padding);
+        }
+        '>' => {
+            push_fill(out, fill, padding);
+            push_ascii(out, prefix);
+            push_ascii(out, body);
+        }
+        '^' => {
+            let left = padding / 2;
+            push_fill(out, fill, left);
+            push_ascii(out, prefix);
+            push_ascii(out, body);
+            push_fill(out, fill, padding - left);
+        }
+        _ => {
+            push_ascii(out, prefix);
+            push_fill(out, fill, padding);
+            push_ascii(out, body);
+        }
+    }
+}
+
+fn float_spec_is_direct(spec: &Spec) -> bool {
+    if spec.grouping != Grouping::None
+        || spec.zero
+        || spec.width.is_some()
+        || spec.align.is_some()
+        || spec.sign.is_some()
+        || spec.alternate
+    {
+        return false;
+    }
+    match spec.ty {
+        Some('f' | 'F') => spec
+            .precision
+            .is_none_or(|precision| precision <= EXACT_FRACTION_DIGITS),
+        None => spec.precision.is_none(),
+        _ => false,
+    }
+}
+
+/// Exact integer scaled value of `magnitude * 10^precision`, rounded to
+/// nearest with ties to even. Returns `None` when the scaled value does not
+/// fit safely in `u128` (or when `precision` is beyond the table).
+#[inline]
+fn fixed_scaled_u128(magnitude: f64, precision: usize) -> Option<u128> {
+    let power = *POW10_U128.get(precision)?;
+    let bits = magnitude.to_bits();
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1u64 << 52) - 1);
+    let (mantissa, exponent) = if exp_bits == 0 {
+        (u128::from(fraction), -1074)
+    } else {
+        (u128::from(fraction | (1u64 << 52)), exp_bits - 1075)
+    };
+    if mantissa == 0 {
+        return Some(0);
+    }
+    let scaled = mantissa.checked_mul(power)?;
+    if exponent >= 0 {
+        let shift = exponent as u32;
+        if shift >= 128 || scaled > (u128::MAX >> shift) {
+            return None;
+        }
+        return Some(scaled << shift);
+    }
+    let shift = (-exponent) as u32;
+    if shift >= 128 {
+        return if shift == 128 && scaled > (1u128 << 127) {
+            Some(1)
+        } else {
+            Some(0)
+        };
+    }
+    let quotient = scaled >> shift;
+    let remainder = scaled & ((1u128 << shift) - 1);
+    let half = 1u128 << (shift - 1);
+    if remainder > half || (remainder == half && quotient & 1 == 1) {
+        Some(quotient + 1)
+    } else {
+        Some(quotient)
+    }
+}
+
+/// Writes `value / 10^precision` with exactly `precision` fractional digits
+/// into the tail of `buf`, returning the filled range.
+#[inline]
+fn write_fixed_scaled_u64(
+    mut value: u64,
+    precision: usize,
+    negative: bool,
+    buf: &mut [u8; FLOAT_FIXED_BUF],
+) -> (usize, usize) {
+    let mut pos = buf.len();
+    if precision > 0 {
+        let mut remaining = precision;
+        if remaining & 1 == 1 {
+            let digit = (value % 10) as u8;
+            value /= 10;
+            pos -= 1;
+            buf[pos] = b'0' + digit;
+            remaining -= 1;
+        }
+        while remaining != 0 {
+            let pair = (value % 100) as usize;
+            value /= 100;
+            pos -= 2;
+            buf[pos] = DIGIT_PAIRS[pair * 2];
+            buf[pos + 1] = DIGIT_PAIRS[pair * 2 + 1];
+            remaining -= 2;
+        }
+        pos -= 1;
+        buf[pos] = b'.';
+    }
+    while value >= 100 {
+        let pair = (value % 100) as usize;
+        value /= 100;
+        pos -= 2;
+        buf[pos] = DIGIT_PAIRS[pair * 2];
+        buf[pos + 1] = DIGIT_PAIRS[pair * 2 + 1];
+    }
+    if value >= 10 {
+        let pair = value as usize;
+        pos -= 2;
+        buf[pos] = DIGIT_PAIRS[pair * 2];
+        buf[pos + 1] = DIGIT_PAIRS[pair * 2 + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + value as u8;
+    }
+    if negative {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    (pos, buf.len())
+}
+
+/// `u128` counterpart of [`write_fixed_scaled_u64`] for large rounded values.
+fn write_fixed_scaled_u128(
+    mut value: u128,
+    precision: usize,
+    negative: bool,
+    buf: &mut [u8; FLOAT_FIXED_BUF],
+) -> (usize, usize) {
+    let mut pos = buf.len();
+    if precision > 0 {
+        for _ in 0..precision {
+            let digit = (value % 10) as u8;
+            value /= 10;
+            pos -= 1;
+            buf[pos] = b'0' + digit;
+        }
+        pos -= 1;
+        buf[pos] = b'.';
+    }
+    if value == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while value != 0 {
+            let digit = (value % 10) as u8;
+            value /= 10;
+            pos -= 1;
+            buf[pos] = b'0' + digit;
+        }
+    }
+    if negative {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    (pos, buf.len())
+}
+
+/// Renders a finite `f64` in fixed-decimal notation into `buf`, returning the
+/// filled range, or `None` when the exact scaled value does not fit `u128`.
+///
+/// The conversion rounds the exact binary value to `precision` fractional
+/// digits with round-half-even, matching CPython's `%.*f` / `.Nf` formatting.
+#[inline]
+fn render_fixed_decimal(
+    number: f64,
+    precision: usize,
+    buf: &mut [u8; FLOAT_FIXED_BUF],
+) -> Option<(usize, usize)> {
+    if !number.is_finite() || precision > FLOAT_FIXED_MAX_PRECISION {
+        return None;
+    }
+    let negative = number.is_sign_negative();
+    let scaled = fixed_scaled_u128(number.abs(), precision)?;
+    Some(if let Ok(value) = u64::try_from(scaled) {
+        write_fixed_scaled_u64(value, precision, negative, buf)
+    } else {
+        write_fixed_scaled_u128(scaled, precision, negative, buf)
+    })
+}
+
+/// Recognizes the simple fixed-float specs `f`, `F`, `.<digits>f`, and
+/// `.<digits>F` whose precision fits the exact integer renderer, returning
+/// the effective precision (default 6).
+#[inline]
+fn simple_fixed_float_spec(bytes: &[u8]) -> Option<usize> {
+    let (start, explicit) = if bytes.first() == Some(&b'.') {
+        (1, true)
+    } else {
+        (0, false)
+    };
+    let mut i = start;
+    let mut precision = None;
+    if explicit {
+        let digits_start = i;
+        let mut value = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            value = value
+                .checked_mul(10)?
+                .checked_add((bytes[i] - b'0') as usize)?;
+            i += 1;
+        }
+        if i == digits_start || value > FLOAT_FIXED_MAX_PRECISION {
+            return None;
+        }
+        precision = Some(value);
+    }
+    if i + 1 != bytes.len() || !matches!(bytes[i], b'f' | b'F') {
+        return None;
+    }
+    Some(precision.unwrap_or(6))
+}
+
+/// Minimal presentation description for direct integer specs recognized from
+/// raw spec bytes: zero-padded width and radix type.
+#[derive(Clone, Copy)]
+struct SimpleIntSpec {
+    width: Option<usize>,
+    ty: u8,
+}
+
+/// Recognizes the simple integer specs `d`, `b`, `o`, `x`, `X` and their
+/// zero-padded fixed-width forms (`0` + digits + optional type) without
+/// parsing the full mini-language.
+#[inline]
+fn simple_int_spec(bytes: &[u8]) -> Option<SimpleIntSpec> {
+    let first = *bytes.first()?;
+    if bytes.len() == 1 {
+        return match first {
+            b'd' | b'b' | b'o' | b'x' | b'X' => Some(SimpleIntSpec {
+                width: None,
+                ty: first,
+            }),
+            b'0' => Some(SimpleIntSpec {
+                width: None,
+                ty: b'd',
+            }),
+            _ => None,
+        };
+    }
+    if first != b'0' {
+        return None;
+    }
+    let mut i = 1;
+    let digits_start = i;
+    let mut width = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        width = width
+            .checked_mul(10)?
+            .checked_add((bytes[i] - b'0') as usize)?;
+        i += 1;
+    }
+    let width = if i > digits_start { Some(width) } else { None };
+    if width.is_some_and(|width| width > 64) {
+        return None;
+    }
+    if i >= bytes.len() {
+        return Some(SimpleIntSpec { width, ty: b'd' });
+    }
+    if i + 1 != bytes.len() {
+        return None;
+    }
+    let ty = match bytes[i] {
+        b'd' | b'b' | b'o' | b'x' | b'X' => bytes[i],
+        _ => return None,
+    };
+    Some(SimpleIntSpec { width, ty })
+}
+
+/// Renders an immediate `int` for a [`SimpleIntSpec`] into the tail of `buf`,
+/// returning the filled range.
+#[inline]
+fn write_simple_int(buf: &mut [u8; 72], number: i64, spec: SimpleIntSpec) -> (usize, usize) {
+    let mut pos = buf.len();
+    let mut remaining = number.unsigned_abs();
+    if remaining == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        match spec.ty {
+            b'b' => {
+                while remaining != 0 {
+                    let digit = (remaining & 1) as u8;
+                    remaining >>= 1;
+                    pos -= 1;
+                    buf[pos] = b'0' + digit;
+                }
+            }
+            b'o' => {
+                while remaining != 0 {
+                    let digit = (remaining & 7) as u8;
+                    remaining >>= 3;
+                    pos -= 1;
+                    buf[pos] = b'0' + digit;
+                }
+            }
+            b'x' => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                while remaining != 0 {
+                    let digit = (remaining & 15) as usize;
+                    remaining >>= 4;
+                    pos -= 1;
+                    buf[pos] = HEX[digit];
+                }
+            }
+            b'X' => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                while remaining != 0 {
+                    let digit = (remaining & 15) as usize;
+                    remaining >>= 4;
+                    pos -= 1;
+                    buf[pos] = HEX[digit];
+                }
+            }
+            _ => {
+                while remaining != 0 {
+                    let digit = (remaining % 10) as u8;
+                    remaining /= 10;
+                    pos -= 1;
+                    buf[pos] = b'0' + digit;
+                }
+            }
+        }
+    }
+    let digits_start = pos;
+    let negative = number < 0;
+    let prefix_len = usize::from(negative);
+    let digit_len = buf.len() - digits_start;
+    let body_len = prefix_len + digit_len;
+    let total = spec.width.unwrap_or(0).max(body_len);
+    let start = buf.len() - total;
+    if negative {
+        buf[start] = b'-';
+    }
+    if total > body_len {
+        buf[start + prefix_len..digits_start].fill(b'0');
+    }
+    (start, buf.len())
+}
+
+/// Renders a finite plain `float` directly into the builder buffer for the
+/// simple fixed-decimal and shortest-repr shapes.
+fn write_float_direct(out: &mut String, number: f64, spec: &Spec) {
+    let negative = number.is_sign_negative() && !number.is_nan();
+    match spec.ty {
+        Some('f' | 'F') => {
+            let precision = spec.precision.unwrap_or(6);
+            let mut buf = [0u8; FLOAT_FIXED_BUF];
+            if let Some((start, end)) = render_fixed_decimal(number, precision, &mut buf) {
+                push_ascii(out, &buf[start..end]);
+                return;
+            }
+            if negative {
+                out.push('-');
+            }
+            // Same Rust primitive as `fixed_decimal`, so rounding is identical.
+            let _ = write!(out, "{:.*}", precision, number.abs());
+        }
+        _ => {
+            if negative {
+                out.push('-');
+            }
+            out.push_str(&value::format_float(number.abs()));
+        }
+    }
+}
+
+/// Decodes and formats one f-string field, appending it to a string builder.
+///
+/// Semantics and errors are identical to [`format_value`], including user
+/// `__format__`/`__str__`/`__repr__` hooks. Common simple shapes (empty spec,
+/// fixed-width integer presentations, and `.Nf` fixed floats) are rendered
+/// directly from the raw spec bytes; other static specs are parsed once per
+/// pointer/thread and only successful parses are cached. Failed parses fall
+/// back to the uncached path so hook side effects and error precedence stay at
+/// their original points. The builder and value stay rooted across formatting
+/// and appending, and no builder lock is held while user code runs. Returns
+/// the builder, or `None` with a pending exception when the builder is
+/// invalid or formatting fails.
+pub(crate) fn format_append(
+    builder: i64,
+    value: i64,
+    spec: *const u8,
+    spec_len: usize,
+    conversion: u8,
+) -> i64 {
+    let spec_missing = spec.is_null() || spec_len == 0 || spec_len > isize::MAX as usize;
+    if conversion == CONVERSION_NONE {
+        if spec_missing {
+            if value::is_int(value) {
+                let number = value >> 3;
+                let mut buf = [0u8; 20];
+                let start = write_decimal(number, &mut buf);
+                // SAFETY: `write_decimal` fills only ASCII digits and an optional '-'.
+                let text = unsafe { std::str::from_utf8_unchecked(&buf[start..]) };
+                match value::str_builder_append_str(builder, text) {
+                    Some(true) => return builder,
+                    Some(false) => {}
+                    None => return value::invalid_str_builder(),
+                }
+            } else if let Some(view) = value::plain_str_view(value) {
+                // SAFETY: a plain `str` payload is always valid UTF-8.
+                let text = unsafe { std::str::from_utf8_unchecked(view.bytes) };
+                match value::str_builder_append_str(builder, text) {
+                    Some(true) => return builder,
+                    Some(false) => {}
+                    None => return value::invalid_str_builder(),
+                }
+            }
+        } else {
+            // SAFETY: ABI contract: `spec..spec+spec_len` is readable; length checked above.
+            let bytes = unsafe { std::slice::from_raw_parts(spec, spec_len) };
+            if value::is_int(value) {
+                if let Some(simple) = simple_int_spec(bytes) {
+                    let number = value >> 3;
+                    let mut buf = [0u8; 72];
+                    let (start, end) = write_simple_int(&mut buf, number, simple);
+                    // SAFETY: the renderer writes only ASCII digits and an optional '-'.
+                    let text = unsafe { std::str::from_utf8_unchecked(&buf[start..end]) };
+                    match value::str_builder_append_str(builder, text) {
+                        Some(true) => return builder,
+                        Some(false) => {}
+                        None => return value::invalid_str_builder(),
+                    }
+                    return format_append_slow(builder, value, spec, spec_len, conversion);
+                }
+            } else if let Some(number) = value::as_plain_float(value) {
+                let precision = if number.is_finite() {
+                    simple_fixed_float_spec(bytes)
+                } else {
+                    None
+                };
+                if let Some(precision) = precision {
+                    let mut buf = [0u8; FLOAT_FIXED_BUF];
+                    if let Some((start, end)) = render_fixed_decimal(number, precision, &mut buf) {
+                        // SAFETY: the renderer writes only ASCII digits, '.', and '-'.
+                        let text = unsafe { std::str::from_utf8_unchecked(&buf[start..end]) };
+                        match value::str_builder_append_str(builder, text) {
+                            Some(true) => return builder,
+                            Some(false) => {}
+                            None => return value::invalid_str_builder(),
+                        }
+                        return format_append_slow(builder, value, spec, spec_len, conversion);
+                    }
+                }
+            }
+            if value::is_int(value) || value::as_plain_float(value).is_some() {
+                if let Some(result) =
+                    append_cached_spec_direct(builder, value, spec, spec_len, bytes)
+                {
+                    return result;
+                }
+            }
+        }
+    }
+    format_append_slow(builder, value, spec, spec_len, conversion)
+}
+
+/// Tries the cached direct append path for an ASCII spec that was not one of
+/// the raw simple shapes. Returns `Some(result)` when the direct path handled
+/// the field, or `None` to continue on the slow path.
+#[inline(never)]
+fn append_cached_spec_direct(
+    builder: i64,
+    value: i64,
+    spec: *const u8,
+    spec_len: usize,
+    bytes: &[u8],
+) -> Option<i64> {
+    if !bytes.is_ascii() {
+        return None;
+    }
+    // SAFETY: ASCII is valid UTF-8.
+    let spec_text = unsafe { std::str::from_utf8_unchecked(bytes) };
+    let key = (spec as usize, spec_len);
+    let parsed = match cached_spec(key, spec_text) {
+        Some(parsed) => Some(parsed),
+        None => match parse_spec(spec_text) {
+            Ok(parsed) => {
+                store_spec(key, spec_text, &parsed);
+                Some(parsed)
+            }
+            // Malformed specs replay the slow path so error precedence and
+            // user-hook behaviour stay identical.
+            Err(_) => None,
+        },
+    };
+    let parsed = parsed?;
+    if value::is_int(value) {
+        if !int_spec_is_direct(&parsed) {
+            return None;
+        }
+        let number = value >> 3;
+        match direct_append(builder, |out| write_int_direct(out, number, &parsed)) {
+            FastAppend::Return(result) => Some(result),
+            FastAppend::Fallback => None,
+        }
+    } else if let Some(number) = value::as_plain_float(value) {
+        if !number.is_finite() || !float_spec_is_direct(&parsed) {
+            return None;
+        }
+        match direct_append(builder, |out| write_float_direct(out, number, &parsed)) {
+            FastAppend::Return(result) => Some(result),
+            FastAppend::Fallback => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Cold path for [`format_append`]: validates/roots, parses or replays the
+/// uncached spec path, then appends the rendered text.
+#[inline(never)]
+fn format_append_slow(
+    builder: i64,
+    value: i64,
+    spec: *const u8,
+    spec_len: usize,
+    conversion: u8,
+) -> i64 {
+    if !value::is_str_builder(builder) {
+        return value::invalid_str_builder();
+    }
+    let roots = crate::heap::root_values(&[builder, value]);
+    let spec_missing = spec.is_null() || spec_len == 0 || spec_len > isize::MAX as usize;
+    let spec_text: Cow<'_, str> = if spec_missing {
+        Cow::Borrowed("")
+    } else {
+        // SAFETY: ABI contract: `spec..spec+spec_len` is readable; length checked above.
+        let bytes = unsafe { std::slice::from_raw_parts(spec, spec_len) };
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Cow::Borrowed(text),
+            Err(_) => Cow::Owned(String::from_utf8_lossy(bytes).into_owned()),
+        }
+    };
+    let key = if spec_missing {
+        (0usize, 0usize)
+    } else {
+        (spec as usize, spec_len)
+    };
+    let result = match cached_spec(key, &spec_text) {
+        Some(parsed) => format_value_parsed(value, &spec_text, conversion, Some(&parsed)),
+        None => match parse_spec(&spec_text) {
+            Ok(parsed) => {
+                store_spec(key, &spec_text, &parsed);
+                format_value_parsed(value, &spec_text, conversion, Some(&parsed))
+            }
+            // An invalid spec may be consumed by a user `__format__` hook or
+            // rejected only after a conversion hook runs; replay the uncached
+            // path so error order and hook side effects are unchanged.
+            Err(_) => format_value(value, &spec_text, conversion),
+        },
+    };
+    let outcome = match result {
+        Ok(text) => value::str_builder_append_text(builder, text.as_ptr(), text.len()),
+        Err(error) => crate::exc::raise_with_message(error.tag, &error.message),
+    };
+    crate::heap::release_roots(roots);
+    outcome
 }
 
 /// `"template".format(args...)`.
@@ -1322,7 +2176,11 @@ fn percent_pad_bytes(body: &[u8], width: usize, flags: &str) -> Result<Vec<u8>, 
 
 // Native value formatting
 
-fn format_native(value: i64, spec_text: &str) -> Result<String, FormatError> {
+fn format_native(
+    value: i64,
+    spec_text: &str,
+    parsed: Option<&Spec>,
+) -> Result<String, FormatError> {
     // Instance-like values (class instances and user exception instances)
     // dispatch through their class's `__format__`. The native
     // `object.__format__` slot is skipped here: calling it would route back
@@ -1352,7 +2210,7 @@ fn format_native(value: i64, spec_text: &str) -> Result<String, FormatError> {
 
     if let Some(data) = value::as_complex(value) {
         let (real, imag) = (data.real, data.imag);
-        return format_complex(real, imag, spec_text);
+        return format_complex(real, imag, spec_text, parsed);
     }
 
     if value::is_special(value) {
@@ -1360,29 +2218,33 @@ fn format_native(value: i64, spec_text: &str) -> Result<String, FormatError> {
             // `False`/`True`: an empty spec renders the name, any other spec
             // formats the underlying integer.
             1 | 2 => {
-                let spec = parse_spec(spec_text)?;
+                let spec = resolve_spec(parsed, spec_text, "bool")?;
                 if spec.is_empty() {
                     Ok(value::to_string(value))
                 } else if spec.ty == Some('s') {
                     Err(unknown_code('s', "bool"))
                 } else {
-                    format_int(value::as_integer(value).unwrap_or(0), &spec, "bool")
+                    format_int(value::as_integer(value).unwrap_or(0), spec.as_ref(), "bool")
                 }
             }
             _ => format_other(value, spec_text),
         };
     }
     if value::is_int(value) {
-        return format_int(value >> 3, &parse_spec(spec_text)?, "int");
+        let spec = resolve_spec(parsed, spec_text, "int")?;
+        return format_int(value >> 3, spec.as_ref(), "int");
     }
     if let Some(number) = value::as_bigint(value) {
-        return format_bigint(number, &parse_spec(spec_text)?);
+        let spec = resolve_spec(parsed, spec_text, "int")?;
+        return format_bigint(number, spec.as_ref());
     }
     if let Some(f) = value::as_float(value) {
-        return format_float_value(f, &parse_spec(spec_text)?);
+        let spec = resolve_spec(parsed, spec_text, "float")?;
+        return format_float_value(f, spec.as_ref());
     }
     if let Some(s) = value::as_str(value) {
-        return format_text(s, &parse_spec(spec_text)?);
+        let spec = resolve_spec(parsed, spec_text, "str")?;
+        return format_text(s, spec.as_ref());
     }
     format_other(value, spec_text)
 }
@@ -1741,11 +2603,16 @@ fn format_float_value(number: f64, spec: &Spec) -> Result<String, FormatError> {
 /// The real and imaginary components share the float formatter; only the
 /// imaginary sign, the optional parentheses and whole-value padding are
 /// complex-specific.
-fn format_complex(real: f64, imag: f64, spec_text: &str) -> Result<String, FormatError> {
+fn format_complex(
+    real: f64,
+    imag: f64,
+    spec_text: &str,
+    parsed: Option<&Spec>,
+) -> Result<String, FormatError> {
     if spec_text.is_empty() {
         return Ok(crate::core::builtins::complex_repr_text(real, imag));
     }
-    let spec = parse_spec(spec_text)?;
+    let spec = resolve_spec(parsed, spec_text, "complex")?;
     if spec.fill == '0' || spec.zero {
         return Err(FormatError::value_error(
             "Zero padding is not allowed in complex format specifier",
@@ -1768,7 +2635,7 @@ fn format_complex(real: f64, imag: f64, spec_text: &str) -> Result<String, Forma
     let skip_re = spec.ty.is_none() && real == 0.0 && !real.is_sign_negative();
     let add_parens = spec.ty.is_none() && !skip_re;
 
-    let mut component_spec = spec.clone();
+    let mut component_spec = spec.as_ref().clone();
     component_spec.fill = ' ';
     component_spec.align = None;
     component_spec.width = None;
@@ -1813,7 +2680,7 @@ fn format_complex(real: f64, imag: f64, spec_text: &str) -> Result<String, Forma
     if add_parens {
         body.push(')');
     }
-    pad("", &body, "", &spec, '>', true)
+    pad("", &body, "", spec.as_ref(), '>', true)
 }
 
 /// Inserts the decimal point `#` requests when a rendered float component
@@ -1857,7 +2724,6 @@ fn ensure_decimal_point(text: String) -> String {
 /// 1074 fractional digits, so formatting to that many places and appending
 /// zeros yields the same digits while keeping the Rust precision bounded.
 fn fixed_decimal(magnitude: f64, precision: usize) -> String {
-    const EXACT_FRACTION_DIGITS: usize = 1100;
     if precision <= EXACT_FRACTION_DIGITS {
         return format!("{:.*}", precision, magnitude);
     }

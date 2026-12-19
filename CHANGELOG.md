@@ -150,6 +150,64 @@ initial state of the first runnable core.
   `module_compat` harness environment; unit tests pin concurrent globals view
   creation, post-fork stale atexit slots and the module-call panic boundary.
 
+## Unreleased (P45 comprehension/slice/format hot paths)
+
+### Performance
+- Generator expressions passed directly to `sum`, `min`, `max`, `any`,
+  `all`, `list` or `tuple` now lower to eager synthetic helpers instead of a
+  resumable generator fiber (captures, cells, range-loop lowering, exception
+  propagation and early exit preserved; escaping, async, await/yield and
+  walrus generator expressions keep the existing lazy generator lowering).
+  `for x, y in zip(...)` unpacks straight into caller slots through
+  `hydro_iter_next_unpack` with borrowed zip state, direct exact-list/tuple
+  iterator steps and a count-2/no-strict preflight fast path, removing the
+  intermediate zip row list/tuple; `zip_step` no longer builds a temporary
+  list. `sum` walks exact bytes/bytearray/list/tuple integers without an
+  iterator or per-element boxing (SSE2 byte sum on x86_64), `bytes(n)` skips
+  the `__bytes__` lookup for exact integers, and bytearray repetition uses
+  bulk fill/copy.
+- Slicing and indexing from codegen use typed native paths for proven
+  list/tuple operands (`hydro_list_slice`, `hydro_tuple_slice`,
+  `hydro_tuple_get`) with a shared `slice.indices` fast path for immediate
+  bounds; codegen also inlines guarded tagged-int `%`, normalises negative
+  immediate indexes before the runtime guard, and `hydro_set_line` is a lean
+  pointer/word update. Containers/slices keep the generic protocol for
+  subclasses, custom `__getitem__`/`__index__` and `__index__` subclasses.
+- f-strings: combined `FormattedValue`/literal Add chains lower into one
+  preallocated native string builder (`hydro_str_builder_new_capacity`,
+  `hydro_str_builder_append_text`, `hydro_format_append`,
+  `hydro_str_builder_finish`) instead of per-part `format()` + `str` objects.
+  Static specs are validated and cached per thread with a small linear cache
+  (simple `d`/`b`/`o`/`x`/`X`/`08x`/`.3f`/empty specs bypass parsing), exact
+  ints and finite plain floats render directly into the builder (an exact
+  integer-based round-half-even fixed-decimal renderer replaces flt2dec for
+  `.Nf`), and malformed trailing specs report CPython 3.14's
+  `for object of type '<name>'` suffix. All conversion/override/error paths
+  fall back to the unchanged formatter.
+- Bytearray extended-slice assignment uses one validated strided write loop
+  (including a zero-fill SIMD path for stride 2/3) and matches CPython 3.14
+  RHS/element error precedence and messages. Closing a generator now runs an
+  explicit precise-root collection after clearing its frame, synchronously
+  finalizing suspended inner generators dropped by the frame (their `finally`
+  runs like CPython, without recursive collection/finalizer re-entry). Binary
+  operator type errors report the qualified `decimal.Decimal` name.
+- Before/after (release AOT, `taskset -c 2`, best of 3; baseline measured on
+  this host from the pre-P45 tree before the slice; CPython 3.14.9 in
+  brackets): matmul 35 -> **7.4 ms** (target <=8; [16]); slicing 50 ->
+  **9.7 ms** (<=12; [28]); f-string 119 -> **22.5 ms** (<=35; [56]); sieve
+  23 -> **2.87-3.20 ms** across runs (target <=3; [14], best 2.87 ms observed;
+  ~2.5-2.8 ms is process/loader startup on this shared host). Reproducer:
+  `python3 benchmarks/hydro/p45/run.py`.
+- New `tests/modules/comprehension_fast.py` and its CPython 3.14.9 transcript
+  (`tests/modules/expected/comprehension_fast.out`) cover genexp/zip/sum edge
+  cases (early exit, exceptions, close/finalization, subclasses, mixed
+  int/float/complex/Decimal/Fraction), slice/index protocols and errors,
+  format specs/conversions/overrides/errors, and list/bytearray/memoryview
+  extended slice assignment including length mismatches. The program matches
+  CPython byte-for-byte under JIT and AOT with default GC,
+  `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`; the workspace suite, clippy
+  and fmt remain green.
+
 ## Unreleased (P31 floats without boxes)
 
 ### Performance

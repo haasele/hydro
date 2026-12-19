@@ -18584,7 +18584,38 @@ pub(crate) fn str_builder_new(init: i64) -> i64 {
         Some(text) => StrBuilderState::Building(text.to_string()),
         None => StrBuilderState::Materialized(init),
     };
-    alloc(KIND_STR_BUILDER, ObjData::StrBuilder(state))
+    alloc_typed(KIND_STR_BUILDER, state)
+}
+
+/// Starts a string builder with an empty buffer pre-sized for at least
+/// `capacity` bytes of text.
+///
+/// Generated f-string code caps its estimate at 4096; this clamps positive
+/// estimates to the same bound and reserves fallibly so invalid or huge ABI
+/// inputs never panic or attempt an enormous allocation. Negative or
+/// unrepresentable capacities start from an empty buffer.
+pub(crate) fn str_builder_new_capacity(capacity: i64) -> i64 {
+    const MAX_INITIAL_CAPACITY: usize = 4096;
+    let requested = usize::try_from(capacity)
+        .map(|cap| cap.min(MAX_INITIAL_CAPACITY))
+        .unwrap_or(0);
+    let mut buffer = String::new();
+    if requested > 0 {
+        // Fallible so an allocation failure starts empty instead of aborting.
+        let _ = buffer.try_reserve_exact(requested);
+    }
+    alloc_typed(KIND_STR_BUILDER, StrBuilderState::Building(buffer))
+}
+
+/// Whether `builder` is a heap object of [`KIND_STR_BUILDER`].
+pub(crate) fn is_str_builder(builder: i64) -> bool {
+    with_str_builder(builder, |_| ()).is_some()
+}
+
+/// Raises the invalid-builder `TypeError` and returns `None` for the ABI.
+pub(crate) fn invalid_str_builder() -> i64 {
+    crate::exc::raise_with_message(crate::exc::TYPE_ERROR, "invalid string builder");
+    NONE
 }
 
 /// Runs `f` with exclusive access to a builder payload.
@@ -18592,15 +18623,54 @@ pub(crate) fn str_builder_new(init: i64) -> i64 {
 /// The caller keeps `builder` reachable (generated code holds it in a
 /// GC-scanned local) and performs no allocation, user call or safepoint
 /// inside `f` (container-guard contract).
+#[inline]
 fn with_str_builder<R>(builder: i64, f: impl FnOnce(&mut StrBuilderState) -> R) -> Option<R> {
     let _graph = lock_container(builder, KIND_STR_BUILDER)?;
     // SAFETY: heap tag and kind checked under the graph lock; the calling
-    // ABI entry keeps the value rooted for the borrow.
+    // ABI entry keeps the value rooted for the borrow, and the allocator
+    // stores the `StrBuilderState` payload directly for this kind.
     let obj = unsafe { &mut *((builder & !TAG_MASK) as *mut HydroObj) };
-    match obj.data_mut() {
-        ObjDataMut::StrBuilder(state) => Some(f(state)),
-        _ => None,
-    }
+    let state = unsafe { &mut *(obj.data as *mut StrBuilderState) };
+    Some(f(state))
+}
+
+/// Attempts an in-place append into a builder's live buffer under a single
+/// lock, validating the builder kind in the same acquisition.
+///
+/// Returns `None` for an invalid builder, `Some(false)` without running
+/// `write` when the builder is materialised, and `Some(true)` after `write`
+/// appended to the accumulated buffer. Callers must not run user code or
+/// allocate Hydro values inside `write`.
+#[inline]
+pub(crate) fn str_builder_append_in_place(
+    builder: i64,
+    write: impl FnOnce(&mut String),
+) -> Option<bool> {
+    with_str_builder(builder, |state| match state {
+        StrBuilderState::Building(buffer) => {
+            write(buffer);
+            true
+        }
+        StrBuilderState::Materialized(_) => false,
+    })
+}
+
+/// Appends validated UTF-8 `text` to a builder's live buffer under one lock.
+///
+/// Returns `None` for an invalid builder, `Some(false)` without appending
+/// when the builder is materialised, and `Some(true)` after appending to the
+/// accumulated buffer. Callers must not pass text that requires allocation
+/// beyond growing the builder buffer; it performs no Hydro allocation or
+/// user code while the lock is held.
+#[inline]
+pub(crate) fn str_builder_append_str(builder: i64, text: &str) -> Option<bool> {
+    with_str_builder(builder, |state| match state {
+        StrBuilderState::Building(buffer) => {
+            buffer.push_str(text);
+            true
+        }
+        StrBuilderState::Materialized(_) => false,
+    })
 }
 
 /// The accumulated value extracted for one append/finish step.
@@ -18613,6 +18683,7 @@ enum BuilderCurrent {
 }
 
 /// Moves the accumulated value out of the builder, leaving an empty buffer.
+#[inline]
 fn take_builder_value(builder: i64) -> Option<BuilderCurrent> {
     with_str_builder(builder, |state| match state {
         StrBuilderState::Building(buffer) => BuilderCurrent::Text(std::mem::take(buffer)),
@@ -18686,6 +18757,82 @@ pub(crate) fn str_builder_append(builder: i64, value: i64) -> i64 {
     crate::heap::release_roots(inner);
     crate::heap::release_roots(start);
     builder
+}
+
+/// Appends static UTF-8 bytes to a string builder.
+///
+/// On the hot [`StrBuilderState::Building`] path the bytes are copied into
+/// the accumulated buffer with no intermediate Hydro `str`. A
+/// [`StrBuilderState::Materialized`] builder keeps exact `+` semantics by
+/// materialising the text as a Hydro string and delegating to
+/// [`str_builder_append`]. NULL/empty input appends nothing; invalid UTF-8 is
+/// converted lossily. Invalid builders raise `TypeError` and return `None`.
+#[inline]
+pub(crate) fn str_builder_append_text(builder: i64, ptr: *const u8, len: usize) -> i64 {
+    let bytes: &[u8] = if ptr.is_null() || len == 0 || len > isize::MAX as usize {
+        &[]
+    } else {
+        // SAFETY: ABI contract: `ptr..ptr+len` is readable.
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
+    if bytes.len() == 1 && bytes[0] < 0x80 {
+        // SAFETY: ASCII is valid UTF-8.
+        let text = unsafe { std::str::from_utf8_unchecked(bytes) };
+        return append_valid_text(builder, text);
+    }
+    if bytes.len() != 1 && bytes.is_ascii() {
+        // SAFETY: ASCII is valid UTF-8.
+        let text = unsafe { std::str::from_utf8_unchecked(bytes) };
+        return append_valid_text(builder, text);
+    }
+    str_builder_append_text_non_ascii(builder, bytes)
+}
+
+/// Appends already-validated UTF-8 text on the builder's fast path.
+#[inline]
+fn append_valid_text(builder: i64, text: &str) -> i64 {
+    match str_builder_append_str(builder, text) {
+        Some(true) => builder,
+        Some(false) => append_materialized_borrowed_text(builder, text),
+        None => invalid_str_builder(),
+    }
+}
+
+/// Cold path for non-ASCII text: valid UTF-8 borrows and appends directly;
+/// malformed bytes are converted lossily before the builder is touched.
+#[cold]
+fn str_builder_append_text_non_ascii(builder: i64, bytes: &[u8]) -> i64 {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => append_valid_text(builder, text),
+        Err(_) => {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            match str_builder_append_str(builder, &text) {
+                Some(true) => builder,
+                Some(false) => append_materialized_text(builder, text),
+                None => invalid_str_builder(),
+            }
+        }
+    }
+}
+
+/// Materialises borrowed text for a builder that is already non-building.
+#[cold]
+fn append_materialized_borrowed_text(builder: i64, text: &str) -> i64 {
+    append_materialized_text(builder, text.to_owned())
+}
+
+/// Materialises `text` for a builder that is already non-building and
+/// delegates to the generic `+` path, keeping the builder rooted while the
+/// text value is allocated.
+#[cold]
+fn append_materialized_text(builder: i64, text: String) -> i64 {
+    let start = crate::heap::root_values(&[builder]);
+    let text_value = str_alloc(text);
+    let inner = crate::heap::root_values(&[text_value]);
+    let result = str_builder_append(builder, text_value);
+    crate::heap::release_roots(inner);
+    crate::heap::release_roots(start);
+    result
 }
 
 /// Ends a builder and returns the accumulated text as a normal `str`.

@@ -6941,7 +6941,7 @@ fn comprehension_result_types_are_static_containers() {
 
 #[test]
 fn generator_expression_captures_and_laziness_are_structural() {
-    let source = "def f(xs, n):\n    return sum(x + n for x in xs if x)\n";
+    let source = "def f(xs, n):\n    return (x + n for x in xs if x)\n";
     let program = crate::check_source(source, "test.py").expect("valid program");
     let genexpr = program
         .functions

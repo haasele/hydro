@@ -480,6 +480,55 @@ impl<'a> AsyncCompKind<'a> {
     }
 }
 
+/// Builtin that eagerly consumes a generator expression, fused into a plain
+/// synthetic helper function when the generator is non-escaping.
+#[derive(Clone, Copy)]
+enum FusedGenexpConsumer {
+    Sum,
+    Min,
+    Max,
+    Any,
+    All,
+    List,
+    Tuple,
+}
+
+impl FusedGenexpConsumer {
+    fn from_builtin(builtin: Builtin) -> Option<Self> {
+        Some(match builtin {
+            Builtin::Sum => Self::Sum,
+            Builtin::Min => Self::Min,
+            Builtin::Max => Self::Max,
+            Builtin::AnyValue => Self::Any,
+            Builtin::All => Self::All,
+            Builtin::List => Self::List,
+            Builtin::Tuple => Self::Tuple,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sum => "sum",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Any => "any",
+            Self::All => "all",
+            Self::List => "list",
+            Self::Tuple => "tuple",
+        }
+    }
+
+    fn result_type(self) -> Type {
+        match self {
+            Self::Sum | Self::Min | Self::Max => Type::Any,
+            Self::Any | Self::All => Type::Bool,
+            Self::List => Type::List,
+            Self::Tuple => Type::Tuple,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HExpr {
     pub kind: HExprKind,
@@ -20706,7 +20755,7 @@ impl<'a> Lowerer<'a> {
 
         let element_line = element.line;
         let element_col = element.col;
-        let mut body = self.comp_body(
+        let body = self.comp_body(
             clauses,
             vec![HStmt {
                 kind: HStmtKind::Yield {
@@ -20717,14 +20766,38 @@ impl<'a> Lowerer<'a> {
             }],
             &mut gfs,
         );
-        // `(elt for x in range(...))` is overwhelmingly common and the
-        // iterative range kernel is much cheaper than allocating a range
-        // iterator and stepping it through `hydro_iter_next`. The range object
-        // was already built (with its validation and side effects) in the
-        // enclosing frame; reading its three read-only bounds once at the
-        // start of the generator body lets the first clause use `ForRange`.
-        // Only steps statically known to be non-zero literals take this path
-        // so the tagged-int fast loop and direction are available.
+        let range_step = Self::genexp_range_step(first, &outer_iterable);
+        let body = self.apply_genexp_range_loops(body, range_step, iter_local, line, col);
+        let body = self.prepend_frame_cell_inits(&gfs, body, line, col);
+        self.functions[fid as usize].body = body;
+        // A frame that awaits is an async generator even without an
+        // `async for` clause, e.g. `(await f(x) for x in xs)`.
+        self.functions[fid as usize].is_async =
+            async_for_clause || self.await_frames.contains(&fid);
+
+        let mut args = Vec::with_capacity(captures.len() + 1);
+        args.push(outer_iterable);
+        args.extend(captures);
+        HExpr {
+            kind: HExprKind::Call {
+                callee: Callee::Function(self.fid_base + fid),
+                args,
+            },
+            ty: self.infer.fresh(),
+            line,
+            col,
+        }
+    }
+
+    /// Whether a generator expression whose outermost iterable is a builtin
+    /// `range` call can use the iterative range kernel for its first clause.
+    ///
+    /// Returns `None` when the range loop optimization does not apply, and
+    /// otherwise the explicit literal step (`None` for the implicit step 1).
+    fn genexp_range_step(
+        first: &ast::Comprehension,
+        outer_iterable: &HExpr,
+    ) -> Option<Option<i64>> {
         let range_loop = !first.is_async
             && matches!(
                 &outer_iterable.kind,
@@ -20752,77 +20825,566 @@ impl<'a> Lowerer<'a> {
                 },
                 _ => false,
             };
-        let range_step = if range_loop {
-            match &first.iter {
-                ast::Expr::Call(call) if call.args.len() == 3 => match &call.args[2] {
-                    ast::Expr::Constant(constant) => match &constant.value {
-                        ast::Constant::Int(value) => {
-                            value.to_str_radix(10).parse::<i64>().ok().map(Some)
-                        }
-                        ast::Constant::Bool(true) => Some(Some(1)),
-                        _ => None,
-                    },
+        if !range_loop {
+            return None;
+        }
+        match &first.iter {
+            ast::Expr::Call(call) if call.args.len() == 3 => match &call.args[2] {
+                ast::Expr::Constant(constant) => match &constant.value {
+                    ast::Constant::Int(value) => {
+                        value.to_str_radix(10).parse::<i64>().ok().map(Some)
+                    }
+                    ast::Constant::Bool(true) => Some(Some(1)),
                     _ => None,
                 },
-                _ => Some(None),
-            }
-        } else {
-            None
+                _ => None,
+            },
+            _ => Some(None),
+        }
+    }
+
+    /// Replace a single-clause comprehension `ForEach` over the range object
+    /// with `ForRange` when [`Self::genexp_range_step`] selected the kernel.
+    fn apply_genexp_range_loops(
+        &mut self,
+        mut body: Vec<HStmt>,
+        range_step: Option<Option<i64>>,
+        iter_local: LocalId,
+        line: u32,
+        col: u32,
+    ) -> Vec<HStmt> {
+        let Some(step_const) = range_step else {
+            return body;
         };
-        if let Some(step_const) = range_step {
-            if body.len() == 1 && matches!(&body[0].kind, HStmtKind::ForEach { .. }) {
-                let old = std::mem::replace(&mut body[0].kind, HStmtKind::Pass);
-                if let HStmtKind::ForEach {
+        if body.len() == 1 && matches!(&body[0].kind, HStmtKind::ForEach { .. }) {
+            let old = std::mem::replace(&mut body[0].kind, HStmtKind::Pass);
+            if let HStmtKind::ForEach {
+                var,
+                body: inner,
+                else_body,
+                ..
+            } = old
+            {
+                let mut range_attr = |name: &str| HExpr {
+                    kind: HExprKind::GetAttr {
+                        object: Box::new(HExpr {
+                            kind: HExprKind::Local(iter_local),
+                            ty: Ty::Concrete(Type::Any),
+                            line,
+                            col,
+                        }),
+                        name: name.to_string(),
+                    },
+                    ty: self.infer.fresh(),
+                    line,
+                    col,
+                };
+                let start = range_attr("start");
+                let stop = range_attr("stop");
+                let step = step_const.map(|value| HExpr {
+                    kind: HExprKind::Const(Const::Int(value)),
+                    ty: Ty::Concrete(Type::Int),
+                    line,
+                    col,
+                });
+                body[0].kind = HStmtKind::ForRange {
                     var,
+                    start,
+                    stop,
+                    step,
                     body: inner,
                     else_body,
-                    ..
-                } = old
-                {
-                    let mut range_attr = |name: &str| HExpr {
-                        kind: HExprKind::GetAttr {
-                            object: Box::new(HExpr {
-                                kind: HExprKind::Local(iter_local),
-                                ty: Ty::Concrete(Type::Any),
-                                line,
-                                col,
-                            }),
-                            name: name.to_string(),
+                };
+            }
+        }
+        body
+    }
+
+    /// Lower a direct consumer (`sum(g)`, `min(g)`, ...) of a non-escaping
+    /// generator expression as an eager synthetic helper function.
+    ///
+    /// Normally every generator expression becomes a synthetic generator
+    /// function driven through fiber resume/yield. A builtin that immediately
+    /// consumes the whole generator can instead run the same clauses in a
+    /// plain function and return the consumed result directly. Anything that
+    /// needs generator machinery or enclosing-frame cells (asynchronous
+    /// clauses, `await`/`yield`, assignment expressions, class bodies) returns
+    /// `None`, leaving the ordinary generator lowering in place.
+    fn lower_fused_genexp_consumer(
+        &mut self,
+        builtin: Builtin,
+        c: &ast::ExprGeneratorExp,
+        fs: &mut FuncState,
+        line: u32,
+        col: u32,
+    ) -> Option<HExpr> {
+        let consumer = FusedGenexpConsumer::from_builtin(builtin)?;
+        // A class body has no closure frame, and its namespace lookup needs
+        // the ordinary lowering.
+        if fs.class_ns.is_some() || !self.class_attr_scopes.is_empty() {
+            return None;
+        }
+        let first = c.generators.first()?;
+        if c.generators.iter().any(|generator| generator.is_async)
+            || genexp_has_unsupported_control(&c.generators, &c.elt)
+        {
+            return None;
+        }
+        let (capture_names, captures, capture_cells, globals) =
+            self.comp_captures(&c.generators, &[c.elt.as_ref()], fs, line, col);
+        // The outermost iterable belongs to the enclosing frame and is
+        // evaluated before the synthetic helper is called.
+        let outer_iterable = self.expr(&first.iter, fs);
+
+        let fid = self.functions.len() as FunctionId;
+        let mut params = Vec::with_capacity(capture_names.len() + 1);
+        let mut locals = Vec::with_capacity(capture_names.len() + 4);
+        let push_param = |name: &str, params: &mut Vec<HParam>, locals: &mut Vec<HLocal>| {
+            let local = locals.len() as LocalId;
+            locals.push(HLocal {
+                name: name.to_string(),
+                ty: Ty::Concrete(Type::Any),
+            });
+            params.push(HParam {
+                local,
+                name: name.to_string(),
+                ty: Ty::Concrete(Type::Any),
+                declared: false,
+                default: None,
+                default_expr: None,
+                kind: ParamKind::Positional,
+            });
+            local
+        };
+        let iter_local = push_param("$geniter", &mut params, &mut locals);
+        let mut frame_cells = HashSet::new();
+        for (index, name) in capture_names.iter().enumerate() {
+            let local = push_param(name, &mut params, &mut locals);
+            if capture_cells.get(index).copied().unwrap_or(false) {
+                frame_cells.insert(local);
+            }
+        }
+        let accum_type = match consumer {
+            FusedGenexpConsumer::Sum | FusedGenexpConsumer::Min | FusedGenexpConsumer::Max => {
+                Some(Type::Any)
+            }
+            FusedGenexpConsumer::List | FusedGenexpConsumer::Tuple => Some(Type::List),
+            FusedGenexpConsumer::Any | FusedGenexpConsumer::All => None,
+        };
+        let accum = accum_type.map(|ty| {
+            let local = locals.len() as LocalId;
+            locals.push(HLocal {
+                name: "$accum".to_string(),
+                ty: Ty::Concrete(ty),
+            });
+            local
+        });
+        let extremum = matches!(
+            consumer,
+            FusedGenexpConsumer::Min | FusedGenexpConsumer::Max
+        );
+        let extremum_has = extremum.then(|| {
+            let local = locals.len() as LocalId;
+            locals.push(HLocal {
+                name: "$has".to_string(),
+                ty: Ty::Concrete(Type::Bool),
+            });
+            local
+        });
+        let extremum_elem = extremum.then(|| {
+            let local = locals.len() as LocalId;
+            locals.push(HLocal {
+                name: "$elem".to_string(),
+                ty: Ty::Concrete(Type::Any),
+            });
+            local
+        });
+
+        // Names declared `global` in the enclosing scope stay global inside
+        // the helper frame too, exactly as in `lower_generator_exp`.
+        let mut globals = globals;
+        globals.extend(fs.globals.iter().cloned());
+        let (fid_line, fid_col) = self.span(c.range);
+        self.functions.push(HFunction {
+            name: format!("<genexpr-{}>", consumer.name()),
+            params,
+            capture_count: 0,
+            ret_ty: Ty::Concrete(consumer.result_type()),
+            locals: locals.clone(),
+            body: Vec::new(),
+            is_async: false,
+            is_generator: false,
+            is_module: false,
+            class_method: false,
+            line: fid_line,
+            col: fid_col,
+        });
+
+        let mut gfs = FuncState {
+            fid,
+            is_module: false,
+            locals: locals
+                .iter()
+                .enumerate()
+                .map(|(index, local)| (local.name.clone(), index as LocalId))
+                .collect(),
+            cells: frame_cells.clone(),
+            cell_aliases: frame_cells,
+            comp_shadowed: HashMap::new(),
+            type_param_locals: HashMap::new(),
+            globals,
+            loop_depth: 0,
+            in_lambda: fs.in_lambda,
+            is_async: false,
+            is_generator: false,
+            genexp_frame: true,
+            class_ns: None,
+            unbound: HashSet::new(),
+            deleted: HashSet::new(),
+            pending_guards: Vec::new(),
+            first_arg: None,
+            first_arg_deleted: None,
+        };
+
+        let mut saved = Vec::new();
+        let mut clauses = Vec::with_capacity(c.generators.len());
+        let first_iterable = HExpr {
+            kind: HExprKind::Local(iter_local),
+            ty: Ty::Concrete(Type::Any),
+            line,
+            col,
+        };
+        clauses.push(self.lower_comp_clause_from(
+            first,
+            &mut gfs,
+            &mut saved,
+            first_iterable,
+            true,
+        ));
+        for generator in &c.generators[1..] {
+            let clause = self.lower_comp_clause(generator, &mut gfs, &mut saved, true);
+            clauses.push(clause);
+        }
+        let element = self.expr(&c.elt, &mut gfs);
+        self.restore_comp_bindings(&mut gfs, saved);
+
+        let mut init_body: Vec<HStmt> = Vec::new();
+        let mut final_body: Vec<HStmt> = Vec::new();
+        let innermost: Vec<HStmt> = match consumer {
+            FusedGenexpConsumer::Sum => {
+                let acc = accum.expect("sum accumulator");
+                init_body.push(HStmt {
+                    kind: HStmtKind::Assign {
+                        target: acc,
+                        value: HExpr {
+                            kind: HExprKind::Const(Const::Int(0)),
+                            ty: Ty::Concrete(Type::Int),
+                            line,
+                            col,
                         },
-                        ty: self.infer.fresh(),
-                        line,
-                        col,
-                    };
-                    let start = range_attr("start");
-                    let stop = range_attr("stop");
-                    let step = step_const.map(|value| HExpr {
-                        kind: HExprKind::Const(Const::Int(value)),
-                        ty: Ty::Concrete(Type::Int),
+                    },
+                    line,
+                    col,
+                });
+                let acc_ref = HExpr {
+                    kind: HExprKind::Local(acc),
+                    ty: Ty::Concrete(Type::Any),
+                    line,
+                    col,
+                };
+                let sum = HExpr {
+                    kind: HExprKind::Bin {
+                        op: BinOp::Add,
+                        lhs: Box::new(acc_ref.clone()),
+                        rhs: Box::new(element),
+                    },
+                    ty: self.infer.fresh(),
+                    line,
+                    col,
+                };
+                final_body.push(HStmt {
+                    kind: HStmtKind::Return(Some(acc_ref)),
+                    line,
+                    col,
+                });
+                vec![HStmt {
+                    kind: HStmtKind::Assign {
+                        target: acc,
+                        value: sum,
+                    },
+                    line,
+                    col,
+                }]
+            }
+            FusedGenexpConsumer::List | FusedGenexpConsumer::Tuple => {
+                let acc = accum.expect("list accumulator");
+                init_body.push(HStmt {
+                    kind: HStmtKind::Assign {
+                        target: acc,
+                        value: HExpr {
+                            kind: HExprKind::Call {
+                                callee: Callee::Builtin(Builtin::List),
+                                args: Vec::new(),
+                            },
+                            ty: Ty::Concrete(Type::List),
+                            line,
+                            col,
+                        },
+                    },
+                    line,
+                    col,
+                });
+                let acc_ref = HExpr {
+                    kind: HExprKind::Local(acc),
+                    ty: Ty::Concrete(Type::List),
+                    line,
+                    col,
+                };
+                let append =
+                    self.method_call_expr(acc_ref.clone(), "append", vec![element], line, col);
+                if matches!(consumer, FusedGenexpConsumer::List) {
+                    final_body.push(HStmt {
+                        kind: HStmtKind::Return(Some(acc_ref)),
                         line,
                         col,
                     });
-                    body[0].kind = HStmtKind::ForRange {
-                        var,
-                        start,
-                        stop,
-                        step,
-                        body: inner,
-                        else_body,
-                    };
+                } else {
+                    final_body.push(HStmt {
+                        kind: HStmtKind::Return(Some(HExpr {
+                            kind: HExprKind::Call {
+                                callee: Callee::Builtin(Builtin::Tuple),
+                                args: vec![acc_ref],
+                            },
+                            ty: Ty::Concrete(Type::Tuple),
+                            line,
+                            col,
+                        })),
+                        line,
+                        col,
+                    });
                 }
+                vec![HStmt {
+                    kind: HStmtKind::Expr(append),
+                    line,
+                    col,
+                }]
             }
-        }
-        let body = self.prepend_frame_cell_inits(&gfs, body, line, col);
-        self.functions[fid as usize].body = body;
-        // A frame that awaits is an async generator even without an
-        // `async for` clause, e.g. `(await f(x) for x in xs)`.
-        self.functions[fid as usize].is_async =
-            async_for_clause || self.await_frames.contains(&fid);
+            FusedGenexpConsumer::Any => {
+                final_body.push(HStmt {
+                    kind: HStmtKind::Return(Some(HExpr {
+                        kind: HExprKind::Const(Const::Bool(false)),
+                        ty: Ty::Concrete(Type::Bool),
+                        line,
+                        col,
+                    })),
+                    line,
+                    col,
+                });
+                vec![HStmt {
+                    kind: HStmtKind::If {
+                        cond: element,
+                        then_body: vec![HStmt {
+                            kind: HStmtKind::Return(Some(HExpr {
+                                kind: HExprKind::Const(Const::Bool(true)),
+                                ty: Ty::Concrete(Type::Bool),
+                                line,
+                                col,
+                            })),
+                            line,
+                            col,
+                        }],
+                        else_body: Vec::new(),
+                    },
+                    line,
+                    col,
+                }]
+            }
+            FusedGenexpConsumer::All => {
+                final_body.push(HStmt {
+                    kind: HStmtKind::Return(Some(HExpr {
+                        kind: HExprKind::Const(Const::Bool(true)),
+                        ty: Ty::Concrete(Type::Bool),
+                        line,
+                        col,
+                    })),
+                    line,
+                    col,
+                });
+                let cond = self.not_expr(element, line, col);
+                vec![HStmt {
+                    kind: HStmtKind::If {
+                        cond,
+                        then_body: vec![HStmt {
+                            kind: HStmtKind::Return(Some(HExpr {
+                                kind: HExprKind::Const(Const::Bool(false)),
+                                ty: Ty::Concrete(Type::Bool),
+                                line,
+                                col,
+                            })),
+                            line,
+                            col,
+                        }],
+                        else_body: Vec::new(),
+                    },
+                    line,
+                    col,
+                }]
+            }
+            FusedGenexpConsumer::Min | FusedGenexpConsumer::Max => {
+                let acc = accum.expect("extremum accumulator");
+                let has = extremum_has.expect("extremum has flag");
+                let elem = extremum_elem.expect("extremum element temp");
+                init_body.push(HStmt {
+                    kind: HStmtKind::Assign {
+                        target: acc,
+                        value: self.none_expr(line, col),
+                    },
+                    line,
+                    col,
+                });
+                init_body.push(HStmt {
+                    kind: HStmtKind::Assign {
+                        target: has,
+                        value: HExpr {
+                            kind: HExprKind::Const(Const::Bool(false)),
+                            ty: Ty::Concrete(Type::Bool),
+                            line,
+                            col,
+                        },
+                    },
+                    line,
+                    col,
+                });
+                let acc_ref = HExpr {
+                    kind: HExprKind::Local(acc),
+                    ty: Ty::Concrete(Type::Any),
+                    line,
+                    col,
+                };
+                let has_ref = HExpr {
+                    kind: HExprKind::Local(has),
+                    ty: Ty::Concrete(Type::Bool),
+                    line,
+                    col,
+                };
+                let elem_ref = || HExpr {
+                    kind: HExprKind::Local(elem),
+                    ty: Ty::Concrete(Type::Any),
+                    line,
+                    col,
+                };
+                let compare = HExpr {
+                    kind: HExprKind::Bin {
+                        op: if matches!(consumer, FusedGenexpConsumer::Min) {
+                            BinOp::Lt
+                        } else {
+                            BinOp::Gt
+                        },
+                        lhs: Box::new(elem_ref()),
+                        rhs: Box::new(acc_ref.clone()),
+                    },
+                    ty: self.infer.fresh(),
+                    line,
+                    col,
+                };
+                let assign_elem = || HStmt {
+                    kind: HStmtKind::Assign {
+                        target: acc,
+                        value: elem_ref(),
+                    },
+                    line,
+                    col,
+                };
+                let body = vec![
+                    HStmt {
+                        kind: HStmtKind::Assign {
+                            target: elem,
+                            value: element,
+                        },
+                        line,
+                        col,
+                    },
+                    HStmt {
+                        kind: HStmtKind::If {
+                            cond: self.not_expr(has_ref.clone(), line, col),
+                            then_body: vec![
+                                assign_elem(),
+                                HStmt {
+                                    kind: HStmtKind::Assign {
+                                        target: has,
+                                        value: HExpr {
+                                            kind: HExprKind::Const(Const::Bool(true)),
+                                            ty: Ty::Concrete(Type::Bool),
+                                            line,
+                                            col,
+                                        },
+                                    },
+                                    line,
+                                    col,
+                                },
+                            ],
+                            else_body: vec![HStmt {
+                                kind: HStmtKind::If {
+                                    cond: compare,
+                                    then_body: vec![assign_elem()],
+                                    else_body: Vec::new(),
+                                },
+                                line,
+                                col,
+                            }],
+                        },
+                        line,
+                        col,
+                    },
+                ];
+                final_body.push(HStmt {
+                    kind: HStmtKind::If {
+                        cond: self.not_expr(has_ref, line, col),
+                        then_body: vec![HStmt {
+                            kind: HStmtKind::Raise {
+                                exc: Some(ExcKind::ValueError),
+                                msg: Some(HExpr {
+                                    kind: HExprKind::Const(Const::Str(format!(
+                                        "{}() iterable argument is empty",
+                                        consumer.name()
+                                    ))),
+                                    ty: Ty::Concrete(Type::Str),
+                                    line,
+                                    col,
+                                }),
+                                cause: None,
+                            },
+                            line,
+                            col,
+                        }],
+                        else_body: Vec::new(),
+                    },
+                    line,
+                    col,
+                });
+                final_body.push(HStmt {
+                    kind: HStmtKind::Return(Some(acc_ref)),
+                    line,
+                    col,
+                });
+                body
+            }
+        };
+
+        let mut loops = self.comp_body(clauses, innermost, &mut gfs);
+        let range_step = Self::genexp_range_step(first, &outer_iterable);
+        loops = self.apply_genexp_range_loops(loops, range_step, iter_local, line, col);
+        let mut helper_body = Vec::with_capacity(init_body.len() + loops.len() + final_body.len());
+        helper_body.extend(init_body);
+        helper_body.extend(loops);
+        helper_body.extend(final_body);
+        let helper_body = self.prepend_frame_cell_inits(&gfs, helper_body, line, col);
+        self.functions[fid as usize].body = helper_body;
 
         let mut args = Vec::with_capacity(captures.len() + 1);
         args.push(outer_iterable);
         args.extend(captures);
-        HExpr {
+        Some(HExpr {
             kind: HExprKind::Call {
                 callee: Callee::Function(self.fid_base + fid),
                 args,
@@ -20830,7 +21392,7 @@ impl<'a> Lowerer<'a> {
             ty: self.infer.fresh(),
             line,
             col,
-        }
+        })
     }
 
     /// Lower a list/set/dict comprehension that contains at least one
@@ -28511,6 +29073,18 @@ impl<'a> Lowerer<'a> {
                 };
                 return self.lower_dynamic_callee_call(callee, call, fs, line, col);
             }
+            // A direct single-argument call over a generator expression is
+            // consumed eagerly by a fused helper instead of creating a
+            // suspended generator fiber.
+            if call.keywords.is_empty() && call.args.len() == 1 {
+                if let ast::Expr::GeneratorExp(genexp) = &call.args[0] {
+                    if let Some(result) =
+                        self.lower_fused_genexp_consumer(builtin, genexp, fs, line, col)
+                    {
+                        return result;
+                    }
+                }
+            }
             let Some(operands) = self.builtin_call_arguments(builtin, call, fs, line, col) else {
                 return self.error_expr(call.range);
             };
@@ -32948,6 +33522,88 @@ fn expr_contains_named_expr(expr: &ast::Expr) -> bool {
     }
     let mut finder = Finder { found: false };
     finder.visit_expr(expr.clone());
+    finder.found
+}
+
+/// Whether a generator expression uses syntax that cannot run in a plain eager
+/// helper frame: `await`, `yield`/`yield from` or an assignment expression.
+///
+/// Nested comprehensions and lambdas are scanned too; the fused lowering is
+/// only an optimization, so falling back to the ordinary generator path is
+/// always safe.
+fn genexp_has_unsupported_control(generators: &[ast::Comprehension], element: &ast::Expr) -> bool {
+    use ast::Visitor as _;
+
+    struct Finder {
+        found: bool,
+    }
+    impl ast::Visitor for Finder {
+        fn visit_expr_named_expr(&mut self, _node: ast::ExprNamedExpr) {
+            self.found = true;
+        }
+        fn visit_expr_await(&mut self, _node: ast::ExprAwait) {
+            self.found = true;
+        }
+        fn visit_expr_yield(&mut self, _node: ast::ExprYield) {
+            self.found = true;
+        }
+        fn visit_expr_yield_from(&mut self, _node: ast::ExprYieldFrom) {
+            self.found = true;
+        }
+        // The generated visitor leaves keyword values unvisited too.
+        fn visit_keyword(&mut self, node: ast::Keyword) {
+            self.visit_expr(node.value);
+        }
+        // Lambda defaults and annotations are evaluated where the lambda is
+        // created, inside this frame; the generated visitor leaves arguments
+        // unvisited.
+        fn visit_arguments(&mut self, node: ast::Arguments) {
+            let ast::Arguments {
+                posonlyargs,
+                args,
+                vararg,
+                kwonlyargs,
+                kwarg,
+                ..
+            } = node;
+            for argument in posonlyargs
+                .iter()
+                .chain(args.iter())
+                .chain(kwonlyargs.iter())
+            {
+                if let Some(annotation) = &argument.def.annotation {
+                    self.visit_expr((**annotation).clone());
+                }
+                if let Some(default) = &argument.default {
+                    self.visit_expr((**default).clone());
+                }
+            }
+            for argument in [vararg, kwarg].into_iter().flatten() {
+                if let Some(annotation) = &argument.annotation {
+                    self.visit_expr((**annotation).clone());
+                }
+            }
+        }
+        // The generated visitor leaves comprehension clauses unvisited; check
+        // the target, iterable and filters as well as the element. An `async
+        // for` clause nested in the expression also needs the generator
+        // frame's async-capable lowering.
+        fn visit_comprehension(&mut self, node: ast::Comprehension) {
+            if node.is_async {
+                self.found = true;
+            }
+            self.visit_expr(node.target);
+            self.visit_expr(node.iter);
+            for condition in node.ifs {
+                self.visit_expr(condition);
+            }
+        }
+    }
+    let mut finder = Finder { found: false };
+    finder.visit_expr(element.clone());
+    for generator in generators {
+        finder.visit_comprehension(generator.clone());
+    }
     finder.found
 }
 

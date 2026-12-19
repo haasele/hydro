@@ -1,0 +1,259 @@
+== generators ==
+matmul single: 32.0
+matmul matrix: [[58, 64], [139, 154]]
+matmul float format: '2.0000'
+sum simple: 45
+sum start: 110
+sum empty: 0
+sum empty start: 7
+sum floats: 7.5
+sum complex: (4+1j)
+sum bools: 2
+sum decimal: Decimal('3.75')
+sum decimal start: Decimal('3.75')
+sum fraction: Fraction(5, 6)
+sum mixed int float: 3.5
+sum mixed int complex: (2+1j)
+sum mix int Decimal: Decimal('1.5')
+sum dict keys: 6
+sum zip shortest: 14
+list genexp: [0, 1, 4, 9, 16]
+tuple genexp: (1, 2, 3, 4)
+any genexp: True
+any genexp false: False
+all genexp: True
+all genexp false: False
+min genexp: 4
+max genexp: 25
+next genexp: 0
+next genexp default: 'fallback'
+sum empty min: ValueError: min() iterable argument is empty
+sum empty max: ValueError: max() iterable argument is empty
+next empty genexp: StopIteration: 
+nested sum: 36
+nested filtered: 8
+nested display: [(0, 0), (1, 0), (1, 1), (2, 0), (2, 1), (2, 2)]
+nested tuple: (3, 12)
+nested list of gen: [0, 0, 1, 3, 6]
+scope result: [100]
+scope unchanged: 99
+any early: True
+any early log: [0, 1, 2, 3]
+all early: False
+all early log: [0]
+next early: 0
+next early log: [0]
+min consumes: 0
+min log: [0, 1, 2, 3]
+list consumes: [0, 2, 4, 6]
+list log: [0, 1, 2, 3]
+gen exception list: ValueError: gen-boom
+gen exception sum: ValueError: gen-boom
+gen exception any: no-error: bool: True
+gen exception next: no-error: int: 1
+gen stopiteration list: RuntimeError: generator raised StopIteration
+gen stopiteration sum: RuntimeError: generator raised StopIteration
+gen direct first: 1
+gen direct stopiteration: RuntimeError: generator raised StopIteration
+close first two: (10, 20)
+close return: None
+close events: ['source-closed']
+close exhausted: StopIteration: 
+close again: None
+close plain first: 0
+close plain return: None
+close plain next: StopIteration: 
+explicit first: 'a'
+explicit close: None
+explicit events: ['explicit-closed']
+explicit next: StopIteration: 
+sum str start: TypeError: sum() can't sum strings [use ''.join(seq) instead]
+sum bytes start: TypeError: sum() can't sum bytes [use b''.join(seq) instead]
+sum empty str start: TypeError: sum() can't sum strings [use ''.join(seq) instead]
+sum empty bytes start: TypeError: sum() can't sum bytes [use b''.join(seq) instead]
+sum strings no start: TypeError: unsupported operand type(s) for +: 'int' and 'str'
+sum bytes no start: TypeError: unsupported operand type(s) for +: 'int' and 'bytes'
+sum str start int: TypeError: sum() can't sum strings [use ''.join(seq) instead]
+sum int start str items: TypeError: sum() can't sum strings [use ''.join(seq) instead]
+sum non-iterable: TypeError: 'int' object is not iterable
+sum mixed Decimal float: TypeError
+sum mixed float Decimal: TypeError
+sum invalid start none: TypeError: unsupported operand type(s) for +: 'NoneType' and 'int'
+sum list subclass 6 ListSub
+sum tuple subclass 15 TupleSub
+sum int subclass 7 IntSub
+sum float subclass 3.75 FloatSub
+sum custom iterator 10
+list custom iterable [2, 4, 6]
+any custom iterator True
+max custom iterator 4
+sum subclass genexp 6
+list genexp subclass [0.0, 1.0, 2.0] FloatSub
+== slicing ==
+slice full: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+slice basic: [2, 3, 4, 5, 6, 7]
+slice step: [2, 4, 6]
+slice reverse: [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+slice neg step: [7, 5, 3]
+slice negative bounds: [6, 7, 8]
+slice oversized: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+slice oversized reverse: [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+slice empty: []
+slice last: [9]
+slice all but last: [0, 1, 2, 3, 4, 5, 6, 7, 8]
+slice big bounds: []
+slice bool bounds: [1, 2]
+index first: 0
+index last: 9
+index bool 1 0
+tuple slice: (2, 4, 6)
+tuple reverse: (9, 8, 7, 6, 5, 4, 3, 2, 1, 0)
+tuple slice negative: (7, 8, 9)
+tuple index: 8
+list index out of range: IndexError: list index out of range
+list index negative out of range: IndexError: list index out of range
+tuple index out of range: IndexError: tuple index out of range
+slice zero step: ValueError: slice step cannot be zero
+slice full zero step: ValueError: slice step cannot be zero
+slice float bound: TypeError: slice indices must be integers or None or have an __index__ method
+slice str bound: TypeError: slice indices must be integers or None or have an __index__ method
+slice float step: TypeError: slice indices must be integers or None or have an __index__ method
+list index float: TypeError: list indices must be integers or slices, not float
+list index str: TypeError: list indices must be integers or slices, not str
+list index None: TypeError: list indices must be integers or slices, not NoneType
+index protocol get: 3
+index protocol negative: 8
+slice index protocol: [1, 3, 5]
+slice assignment index protocol: [0, 1, 90, 91, 6, 7]
+index protocol bad str: TypeError: __index__ returned non-int (type str)
+index protocol bad float: TypeError: __index__ returned non-int (type float)
+slice index protocol bad: TypeError: __index__ returned non-int (type str)
+getitem slice: ('slice', 1, 8, 2, 'slice')
+getitem open slice: ('slice', None, None, None, 'slice')
+getitem index: ('index', 3, 'int')
+getitem negative index: ('index', -1, 'int')
+setitem probe: [('slice', 1, 5, 2, [10], 'slice'), ('index', 3, 7), ('slice', None, None, None, (1, 2), 'slice')]
+list subclass slice: [1, 2, 3]
+list subclass slice type list
+list subclass step: [4, 2, 0]
+list subclass step type list
+tuple subclass slice: (1, 2, 3)
+tuple subclass slice type tuple
+tuple subclass reverse: (4, 3, 2, 1, 0)
+tuple subclass reverse type tuple
+list subclass extended assign: [0, 8, 2, 9, 4]
+list assign splice: [0, 1, 20, 21, 5, 6, 7, 8, 9]
+list assign insert: [0, 1, 99, 2, 3, 4, 5, 6, 7, 8, 9]
+list assign delete: [0, 1, 5, 6, 7, 8, 9]
+list extended assign: [10, 1, 11, 3, 12, 5, 13, 7, 14, 9]
+list negative extended assign: [0, 104, 2, 103, 4, 102, 6, 101, 8, 100]
+list assign tuple: [0, 7, 8, 5, 6, 7, 8, 9]
+list assign string: [0, 'a', 'b', 'c', 4, 5, 6, 7, 8, 9]
+list extended delete: [1, 2, 4, 5, 7, 8]
+list slice delete: [0, 1, 5, 6, 7, 8, 9]
+list extended mismatch short: ValueError: attempt to assign sequence of size 2 to extended slice of size 5
+list extended mismatch long: ValueError: attempt to assign sequence of size 3 to extended slice of size 2
+list assign noniterable: TypeError: must assign iterable to extended slice
+list assign none: TypeError: must assign iterable to extended slice
+list assign zero step: ValueError: slice step cannot be zero
+list assign bad bound: TypeError: slice indices must be integers or None or have an __index__ method
+== formatting ==
+fstring simple bench:7:00000015-2.333
+fstring empty spec 42:
+fstring d 42 -7 0
+fstring s text text
+fstring x X o b ff FF 0xff 0XFF 377 0o377 101 0b101
+fstring width align [x    ] [    x] [  x  ] [***x***] [x-----]
+fstring numeric width [   12] [12   ] [   12] [ 12  ] [00012] [-0012]
+fstring sign [+42] [-42] [42] [ 42] [-42]
+fstring sign width [+00042] [-00042] [+0001.50]
+fstring alt width [0x0000ff] [0b0101]
+fstring grouping 1,234,567 1_234_567 1,234.57 1_234.57
+fstring grouping hex ffff 123_456_789
+fstring precision 3.142 3.1 1.234e+04 abc
+fstring precision zero 2 2 4
+fstring float special      inf -inf     nan
+fstring bool True False 1 0     1
+fstring none None
+fstring bytes b'abc'
+fstring complex (1+2j) 1.5+2.5j
+fstring decimal 1,234.50 1.234 1E+3
+fstring bigint 123456789012345678901234567890 1,208,925,819,614,629,174,706,176 0x100000000000000000000
+fstring dynamic width [     42] [   3.14]
+fstring dynamic fill [**abc**]
+fstring nested spec expression 00000042
+fstring conversion repr 'héllo' 'h\xe9llo' 12 None
+fstring conversion str    12345.678 **abc**
+fstring conversion ascii width   '\xe9'      'é'
+fstring conversion spec      'abc'
+fstring format override empty fmt(p:)
+fstring format override spec fmt(p:>10)
+fstring format override dynamic fmt(p:>7)
+fstring format override repr Probe(p)
+fstring format override str probe-str-p
+fstring format override repr spec     Probe(p)
+format builtin override fmt(p:.2f)
+fstring literal just text
+fstring empty 
+fstring escaped braces {literal} {42} before { after
+fstring concatenated a1bc02d
+fstring concat plain bench:tail head:bench
+fstring unicode naïve ☃
+format int s: ValueError: Unknown format code 's' for object of type 'int'
+format str d: ValueError: Unknown format code 'd' for object of type 'str'
+format int q: ValueError: Unknown format code 'q' for object of type 'int'
+format int precision: ValueError: Precision not allowed in integer format specifier
+format bad width: ValueError: Invalid format specifier '5.2.3d' for object of type 'int'
+format str sign: ValueError: Sign not allowed in string format specifier
+format none s: TypeError: unsupported format string passed to NoneType.__format__
+format bytes width: TypeError: unsupported format string passed to bytes.__format__
+format bool s: ValueError: Unknown format code 's' for object of type 'bool'
+format float d: ValueError: Unknown format code 'd' for object of type 'float'
+format complex s: ValueError: Unknown format code 's' for object of type 'complex'
+format decimal d: ValueError
+format invalid comma hex: ValueError: Cannot specify ',' with 'x'.
+fstring int s spec: ValueError: Unknown format code 's' for object of type 'int'
+fstring str d spec: ValueError: Unknown format code 'd' for object of type 'str'
+fstring none d spec: TypeError: unsupported format string passed to NoneType.__format__
+fstring bad spec: ValueError: Unknown format code 'q' for object of type 'int'
+== slice assignment ==
+bytearray basic replace: b'aXYZef'
+bytearray insert: b'ab++cdef'
+bytearray shrink: b'axf'
+bytearray delete: b'adef'
+bytearray grow: b'ablongeref'
+bytearray rhs bytearray: b'axyzef'
+bytearray rhs list: b'aABCef'
+bytearray rhs memoryview: b'aXYf'
+bytearray step 2: b'a2b4c6d8e0'
+bytearray offset step: b'1A3B5C7D9E'
+bytearray reverse assign: b'jihgfedcba'
+bytearray negative step: b'1E3D5C7B9A'
+bytearray negative step short: b'Y23X567890'
+bytearray extended delete: b'24680'
+bytearray negative delete: b'13579'
+bytes zero fill: b'\x00\x00\x00\x00\x00'
+bytearray zero fill slice: [1, 1, 0, 0, 0, 0, 1, 1]
+sieve 50: [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47]
+sieve 100 len: 25
+sieve 200 sum: 4227
+sieve 1000 count: 168
+bytearray extended short: ValueError: attempt to assign bytes of size 2 to extended slice of size 3
+bytearray extended long: ValueError: attempt to assign bytes of size 4 to extended slice of size 3
+bytearray negative extended mismatch: ValueError: attempt to assign bytes of size 2 to extended slice of size 3
+bytearray zero step: ValueError: slice step cannot be zero
+bytearray noniterable: TypeError: can assign only bytes, buffers, or iterables of ints in range(0, 256)
+bytearray str rhs: TypeError: can assign only bytes, buffers, or iterables of ints in range(0, 256)
+bytearray list str element: TypeError: 'str' object cannot be interpreted as an integer
+bytearray list float element: TypeError: 'float' object cannot be interpreted as an integer
+bytearray value 256: ValueError: byte must be in range(0, 256)
+bytearray value negative: ValueError: byte must be in range(0, 256)
+bytearray slice bad bound: TypeError: slice indices must be integers or None or have an __index__ method
+bytes slice assign: TypeError: 'bytes' object does not support item assignment
+memoryview assign: b'aXYZef'
+memoryview extended assign: b'1X2Z3f'
+memoryview extended mismatch: ValueError: memoryview assignment: lvalue and rvalue have different structures
+memoryview index assign: b'1X2_3f'
+memoryview read slice: b'X2_3'
+bytearray subclass assign: b'aXYZef'
+bytearray subclass type ByteArraySub bytearray

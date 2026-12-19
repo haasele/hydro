@@ -94,10 +94,17 @@ fn zero_div(message: &str) -> i64 {
 /// into an operator error.
 fn operand_type_name(v: i64) -> String {
     if value::as_class(v).is_some() || is_extension_type(v) {
-        "type".to_string()
-    } else {
-        value::type_name_of(v)
+        return "type".to_string();
     }
+    // CPython's native `decimal.Decimal` type carries the qualified name
+    // `decimal.Decimal` in C-operator TypeError text, while Python classes
+    // (including `Fraction` and user subclasses) use their bare class name.
+    if value::instance_class_value(v)
+        .is_some_and(|class| crate::core::globals::registry_get("decimal.Decimal") == Some(class))
+    {
+        return "decimal.Decimal".to_string();
+    }
+    value::type_name_of(v)
 }
 
 fn arithmetic_type_error(op: &str, a: i64, b: i64) -> i64 {
@@ -1891,8 +1898,24 @@ fn repeat_bytearray(bytes: &[u8], n: i64) -> i64 {
             if out.try_reserve_exact(total).is_err() {
                 return memory_error();
             }
-            for _ in 0..count {
+            if bytes.len() == 1 {
+                // Single-byte fills dominate `bytearray([x]) * n`; one
+                // capacity-checked fill replaces `n` slice copies.
+                // SAFETY: `try_reserve_exact(total)` reserved `total` writable
+                // bytes, and the fill initialises exactly those bytes.
+                unsafe {
+                    out.set_len(total);
+                    std::ptr::write_bytes(out.as_mut_ptr(), bytes[0], total);
+                }
+            } else {
                 out.extend_from_slice(bytes);
+                // Grow by copying the filled prefix into the spare capacity:
+                // O(log n) bulk copies instead of `count` small extensions.
+                while out.len() < total {
+                    let remaining = total - out.len();
+                    let chunk = remaining.min(out.len());
+                    out.extend_from_within(..chunk);
+                }
             }
             value::bytearray_new(out)
         }

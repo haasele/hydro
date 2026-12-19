@@ -1562,6 +1562,37 @@ pub(crate) fn bytes_build(argc: usize, argv: *const i64) -> i64 {
     }
     // SAFETY: ABI contract: `argv` points at `argc` readable values; length checked above.
     let args = unsafe { std::slice::from_raw_parts(argv, argc) };
+    // Exact immediate integers cannot override `__bytes__`; skip the attribute
+    // lookup and its raised/cleared AttributeError for the `bytes(n)` loop idiom.
+    if argc == 1 && value::is_int(args[0]) {
+        let count = args[0] >> 3;
+        if count < 0 {
+            return exc::raise_with_message(VALUE_ERROR, "negative count");
+        }
+        let Ok(count) = usize::try_from(count) else {
+            return exc::raise_with_message(
+                VALUE_ERROR,
+                "bytes length exceeds the runtime allocation limit",
+            );
+        };
+        if count > MAX_BYTES_ALLOC {
+            return exc::raise_with_message(
+                VALUE_ERROR,
+                "bytes length exceeds the runtime allocation limit",
+            );
+        }
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(count).is_err() {
+            return exc::raise_with_message(exc::MEMORY_ERROR, "");
+        }
+        // SAFETY: `try_reserve_exact(count)` reserved `count` writable bytes,
+        // and the fill initialises exactly those bytes before exposing the Vec.
+        unsafe {
+            bytes.set_len(count);
+            std::ptr::write_bytes(bytes.as_mut_ptr(), 0, count);
+        }
+        return value::bytes_new(bytes);
+    }
     if argc >= 2 {
         if value::as_str(args[0]).is_none() {
             return exc::raise_with_message(TYPE_ERROR, "encoding without a string argument");
@@ -1643,7 +1674,17 @@ pub(crate) fn bytes_build(argc: usize, argv: *const i64) -> i64 {
                 "bytes length exceeds the runtime allocation limit",
             );
         }
-        return value::bytes_new(vec![0; count]);
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(count).is_err() {
+            return exc::raise_with_message(exc::MEMORY_ERROR, "");
+        }
+        // SAFETY: `try_reserve_exact(count)` reserved `count` writable bytes,
+        // and the fill initialises exactly those bytes before exposing the Vec.
+        unsafe {
+            bytes.set_len(count);
+            std::ptr::write_bytes(bytes.as_mut_ptr(), 0, count);
+        }
+        return value::bytes_new(bytes);
     }
     if exc::pending() {
         return NONE;
@@ -2421,6 +2462,67 @@ pub(crate) fn sum(iterable: i64, start: i64) -> i64 {
         .unwrap_or(false)
     {
         return sum_generator(iterable, start);
+    }
+    // Exact byte sequences and lists/tuples of immediate integers are the
+    // hottest `sum` inputs (`sum(bytearray(...))`, `sum([1, 2, 3])`): walk
+    // them directly without allocating an iterator or boxing each element.
+    // Subclass instances may override `__iter__`, so they take the generic
+    // path; a non-int element or an `i64` overflow also falls through to the
+    // generic loop from the original start.
+    if value::is_int(start) && value::as_instance(iterable).is_none() {
+        if let Some(bytes) = value::as_bytes(iterable) {
+            let mut total = i128::from(start >> 3);
+            #[cfg(target_arch = "x86_64")]
+            {
+                use std::arch::x86_64::{
+                    __m128i, _mm_add_epi64, _mm_loadu_si128, _mm_sad_epu8, _mm_setzero_si128,
+                };
+                let zero = unsafe { _mm_setzero_si128() };
+                let mut acc = zero;
+                let (chunks, remainder) = bytes.as_chunks::<16>();
+                // SAFETY: every chunk is 16 readable bytes and `zero` is a
+                // register-only zero vector.
+                for chunk in chunks {
+                    let v = unsafe { _mm_loadu_si128(chunk.as_ptr() as *const __m128i) };
+                    let sad = unsafe { _mm_sad_epu8(v, zero) };
+                    acc = unsafe { _mm_add_epi64(acc, sad) };
+                }
+                // SAFETY: reading a register vector as two u64 lanes is a
+                // plain bit reinterpretation.
+                let lanes: [u64; 2] = unsafe { std::mem::transmute(acc) };
+                total += i128::from(lanes[0]) + i128::from(lanes[1]);
+                for &byte in remainder {
+                    total += i128::from(byte);
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                for &byte in bytes {
+                    total += i128::from(byte);
+                }
+            }
+            if let Ok(total) = i64::try_from(total) {
+                return ops::int_result(total);
+            }
+        } else if let Some(items) = value::as_list(iterable).or_else(|| value::as_tuple(iterable)) {
+            let mut total = i128::from(start >> 3);
+            let mut all_ints = true;
+            for &item in items {
+                if !value::is_int(item) {
+                    all_ints = false;
+                    break;
+                }
+                total += i128::from(item >> 3);
+            }
+            let converted = if all_ints {
+                i64::try_from(total).ok()
+            } else {
+                None
+            };
+            if let Some(total) = converted {
+                return ops::int_result(total);
+            }
+        }
     }
     let iterator = iter::iter_new(iterable);
     if exc::pending() {

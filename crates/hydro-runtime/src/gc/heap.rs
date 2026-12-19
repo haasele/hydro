@@ -1938,6 +1938,14 @@ thread_local! {
     static RUNNING_FINALIZERS: Cell<bool> = const { Cell::new(false) };
 }
 
+thread_local! {
+    /// Re-entrancy guard for the follow-up collection an explicit generator
+    /// `close()` runs after releasing its frame storage. A finalizer or
+    /// weakref callback reached from that collection may close another
+    /// generator; it must not start a nested collection from inside it.
+    static CLOSE_COLLECTING: Cell<bool> = const { Cell::new(false) };
+}
+
 fn lock_finalizers() -> MutexGuard<'static, FinalizerState> {
     FINALIZERS
         .lock()
@@ -4768,6 +4776,40 @@ fn collect_pass() -> i64 {
     } else {
         collect_with_root(None) as i64
     }
+}
+
+/// Runs one collection after an explicit generator/coroutine `close()`
+/// released its frame storage.
+///
+/// CPython deallocates the object a cleared generator frame owned immediately,
+/// which finalizes any suspended generator it held (running that generator's
+/// `finally` blocks). Hydro's collector normally finalizes unreachable
+/// generators during its next cycle; running a cycle here makes that happen
+/// synchronously with `close()` while the closed frame has already dropped
+/// its locals. Only explicit closes call this: normal generator exhaustion
+/// and return never do.
+///
+/// Skipped while a finalizer drain is already running (the drain itself calls
+/// `close_value` through `finalize_unreachable`) and when a close-triggered
+/// collection is already in progress on this thread, so user code executed by
+/// the collection cannot recursively collect.
+pub(crate) fn collect_after_close() {
+    if RUNNING_FINALIZERS.with(Cell::get) || CLOSE_COLLECTING.with(Cell::get) {
+        return;
+    }
+    CLOSE_COLLECTING.with(|flag| flag.set(true));
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            CLOSE_COLLECTING.with(|flag| flag.set(false));
+        }
+    }
+    let _guard = ResetGuard;
+    // Closing is an explicit collection point reached from generated code:
+    // live generated-frame values are precise roots, so the conservative
+    // stack scan must not resurrect a dead spill word holding the generator
+    // whose frame just cleared (the same rule `gc.collect()` uses).
+    let _ = collect_explicit();
 }
 
 /// Forces a collection (ABI `hydro_gc_collect`). Returns the number of freed
