@@ -16,6 +16,7 @@ fn test_guard() -> std::sync::MutexGuard<'static, ()> {
 const NONE: i64 = 1;
 const VALUE_ERROR: i64 = 0;
 const TYPE_ERROR: i64 = 1;
+const OS_ERROR: i64 = 10;
 
 fn int(n: i64) -> i64 {
     n << 3
@@ -144,7 +145,12 @@ fn string_io_write_read_getvalue_seek_tell() {
     assert_str(method(lines, "readline", &[]), "a\n");
     assert_str(method(lines, "readline", &[]), "bc\n");
     assert_str(method(lines, "readline", &[]), "");
-    assert_int(method(stream, "seek", &[int(-1), int(2)]), 13);
+    assert_error(
+        method(stream, "seek", &[int(-1), int(2)]),
+        OS_ERROR,
+        "Can't do nonzero cur-relative seeks",
+    );
+    assert_int(method(stream, "seek", &[int(13)]), 13);
     assert_str(method(stream, "read", &[]), "!");
 
     // Non-string writes and negative absolute seeks raise the CPython errors.
@@ -156,7 +162,7 @@ fn string_io_write_read_getvalue_seek_tell() {
     assert_error(
         method(stream, "seek", &[int(-1)]),
         VALUE_ERROR,
-        "negative seek position -1",
+        "Negative seek position -1",
     );
     assert_str(method(stream, "getvalue", &[]), "HELLO WORLD\0\0!");
 }

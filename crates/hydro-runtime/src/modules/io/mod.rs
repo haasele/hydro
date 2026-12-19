@@ -1102,6 +1102,10 @@ fn bytes_io_class() -> i64 {
                 value::native_function_new("io", "BytesIO.flush", 1),
             ),
             (
+                "fileno".to_string(),
+                value::native_function_new("io", "BytesIO.fileno", 1),
+            ),
+            (
                 "readable".to_string(),
                 value::native_function_new("io", "BytesIO.readable", 1),
             ),
@@ -1308,8 +1312,98 @@ fn string_io_instance(obj: i64) -> bool {
     STRING_IO_CACHE.instance_class(class)
 }
 
+const MEMIO_STATE_CACHE_SLOTS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct MemIoStateCacheEntry {
+    instance: i64,
+    handle: i64,
+    generation: u64,
+    class: i64,
+    epoch: u64,
+    attrs_generation: u64,
+}
+
+const EMPTY_MEMIO_STATE_ENTRY: MemIoStateCacheEntry = MemIoStateCacheEntry {
+    instance: 0,
+    handle: 0,
+    generation: u64::MAX,
+    class: 0,
+    epoch: u64::MAX,
+    attrs_generation: 0,
+};
+
+thread_local! {
+    /// Direct-mapped cache of the hidden memio state handle. The reserved
+    /// attribute lookup locks the instance's generic attribute table, so the
+    /// handle is memoised per instance and validated against the heap
+    /// generation, class, class epoch and attribute generation.
+    static MEMIO_STATE_CACHE: std::cell::RefCell<[MemIoStateCacheEntry; MEMIO_STATE_CACHE_SLOTS]> =
+        const { std::cell::RefCell::new([EMPTY_MEMIO_STATE_ENTRY; MEMIO_STATE_CACHE_SLOTS]) };
+}
+
+fn memio_state_cache_slot(instance: i64) -> usize {
+    let mixed = (instance as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((mixed >> 58) as usize) & (MEMIO_STATE_CACHE_SLOTS - 1)
+}
+
+fn memio_state_cache_store(instance: i64, handle: i64) {
+    let Some(state) = value::as_instance(instance) else {
+        return;
+    };
+    let slot = memio_state_cache_slot(instance);
+    let entry = MemIoStateCacheEntry {
+        instance,
+        handle,
+        generation: heap::generation(),
+        class: state.class,
+        epoch: value::class_epoch(),
+        attrs_generation: state.attrs.generation(),
+    };
+    MEMIO_STATE_CACHE.with(|cache| cache.borrow_mut()[slot] = entry);
+}
+
 fn memio_state_handle(instance: i64) -> Option<i64> {
-    value::instance_attr(instance, MEMIO_STATE_ATTR)
+    let Some(state) = value::as_instance(instance) else {
+        return value::instance_attr(instance, MEMIO_STATE_ATTR);
+    };
+    let class = state.class;
+    let attrs_generation = state.attrs.generation();
+    let generation = heap::generation();
+    let epoch = value::class_epoch();
+    let slot = memio_state_cache_slot(instance);
+    let cached = MEMIO_STATE_CACHE.with(|cache| {
+        let entries = cache.borrow();
+        entries[slot]
+    });
+    if cached.instance == instance
+        && cached.generation == generation
+        && cached.class == class
+        && cached.epoch == epoch
+        && cached.attrs_generation == attrs_generation
+    {
+        return Some(cached.handle);
+    }
+    let found = value::instance_attr(instance, MEMIO_STATE_ATTR);
+    if let Some(handle) = found {
+        let entry = MemIoStateCacheEntry {
+            instance,
+            handle,
+            generation,
+            class,
+            epoch,
+            attrs_generation,
+        };
+        MEMIO_STATE_CACHE.with(|cache| cache.borrow_mut()[slot] = entry);
+    } else {
+        MEMIO_STATE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache[slot].instance == instance {
+                cache[slot] = EMPTY_MEMIO_STATE_ENTRY;
+            }
+        });
+    }
+    found
 }
 
 /// Creates and stores the hidden state attribute, rooting `instance` across
@@ -1320,6 +1414,7 @@ fn memio_create_state(instance: i64, state: MemIoState) -> Option<i64> {
     let handle = value::memio_state_new(state);
     heap::push_scoped_root(handle);
     value::instance_setattr_str(instance, MEMIO_STATE_ATTR, handle);
+    memio_state_cache_store(instance, handle);
     heap::release_roots(roots);
     Some(handle)
 }
@@ -1755,6 +1850,7 @@ fn bytes_io_op(method: &str) -> Option<MemIoOp> {
         "truncate" => MemIoOp::Truncate,
         "close" => MemIoOp::Close,
         "flush" => MemIoOp::Flush,
+        "fileno" => MemIoOp::Fileno,
         "readable" => MemIoOp::Readable,
         "writable" => MemIoOp::Writable,
         "seekable" => MemIoOp::Seekable,
@@ -1818,7 +1914,7 @@ fn bytes_io_arity(op: MemIoOp, argc: usize) -> bool {
         | MemIoOp::Iter
         | MemIoOp::Next
         | MemIoOp::Getstate => argc == 0,
-        MemIoOp::Fileno => false,
+        MemIoOp::Fileno => argc == 0,
     }
 }
 
@@ -1863,6 +1959,7 @@ static BYTES_IO_NATIVE_METHODS: &[(&str, &str, MemIoOp)] = &[
     ("truncate", "BytesIO.truncate", MemIoOp::Truncate),
     ("close", "BytesIO.close", MemIoOp::Close),
     ("flush", "BytesIO.flush", MemIoOp::Flush),
+    ("fileno", "BytesIO.fileno", MemIoOp::Fileno),
     ("readable", "BytesIO.readable", MemIoOp::Readable),
     ("writable", "BytesIO.writable", MemIoOp::Writable),
     ("seekable", "BytesIO.seekable", MemIoOp::Seekable),
@@ -2253,6 +2350,25 @@ fn memio_size_arg(value: i64, overflow: &str) -> Result<i64, i64> {
     io_size_arg(value)
 }
 
+/// A read/truncate-style size argument. Plain ints and `None` are converted
+/// without allocation or user code so the conversion can run while the state
+/// guard is held; anything else is deferred to [`memio_size_arg`] after the
+/// guard is released.
+enum MemioSizeQuick {
+    Ready(i64),
+    Deferred(i64),
+}
+
+fn memio_size_quick(arg: Option<i64>) -> MemioSizeQuick {
+    match arg {
+        None | Some(NONE) => MemioSizeQuick::Ready(-1),
+        Some(value) => match value::as_integer(value) {
+            Some(integer) => MemioSizeQuick::Ready(integer),
+            None => MemioSizeQuick::Deferred(value),
+        },
+    }
+}
+
 fn bytes_truncate_arg(value: i64) -> Result<i64, i64> {
     if let Some(integer) = value::as_integer(value) {
         return Ok(integer);
@@ -2278,114 +2394,222 @@ fn bytes_truncate_arg(value: i64) -> Result<i64, i64> {
     ))
 }
 
-/// `io` seek offset: a heap `BigInt` is an integer but does not fit the
-/// platform position type, so it raises `OverflowError` like CPython rather
-/// than the generic "expected integer" `TypeError`.
-fn io_seek_int(value: i64) -> Result<i64, i64> {
-    if let Some(integer) = value::as_integer(value) {
-        return Ok(integer);
-    }
-    if value::as_bigint(value).is_some() {
-        return Err(exc::raise_with_message(
-            OVERFLOW_ERROR,
-            "Python int too large to convert to C ssize_t",
-        ));
-    }
-    Err(exc::raise_with_message(
-        TYPE_ERROR,
-        &format!(
-            "'{}' object cannot be interpreted as an integer",
-            value::type_name(value)
-        ),
-    ))
+/// `io` seek offset parsing without raising: a heap `BigInt` is an integer
+/// but does not fit the platform position type, so it raises `OverflowError`
+/// like CPython rather than the generic "expected integer" `TypeError`.
+#[derive(Clone, Copy)]
+enum MemioSeekError {
+    MissingPos,
+    Overflow,
+    Type(i64),
+    InvalidWhence { whence: i64, text: bool },
+    Negative { offset: i64, text: bool },
+    NonzeroRelative,
 }
 
-fn io_seek_common(instance: i64, args: &[i64], length: usize, text: bool) -> i64 {
-    if let Some(error) = io_open_check(instance) {
-        return error;
+fn memio_seek_parse_error(value: i64) -> MemioSeekError {
+    if value::as_bigint(value).is_some() {
+        MemioSeekError::Overflow
+    } else {
+        MemioSeekError::Type(value)
     }
-    let offset = match args.get(1).copied() {
-        Some(value) => match io_seek_int(value) {
-            Ok(offset) => offset,
-            Err(error) => return error,
+}
+
+fn memio_seek_parse(
+    offset_arg: Option<i64>,
+    whence_arg: Option<i64>,
+    text: bool,
+) -> Result<(i64, i64), MemioSeekError> {
+    let offset = match offset_arg {
+        None => return Err(MemioSeekError::MissingPos),
+        Some(value) => match value::as_integer(value) {
+            Some(offset) => offset,
+            None => return Err(memio_seek_parse_error(value)),
         },
-        None => {
-            return exc::raise_with_message(TYPE_ERROR, "seek() missing required argument 'pos'")
-        }
     };
-    let whence = match args.get(2).copied() {
+    let whence = match whence_arg {
         None => 0,
-        Some(value) => match io_seek_int(value) {
-            Ok(whence) => whence,
-            Err(error) => return error,
+        Some(value) => match value::as_integer(value) {
+            Some(whence) => whence,
+            None => return Err(memio_seek_parse_error(value)),
         },
     };
     if !(0..=2).contains(&whence) {
-        return exc::raise_with_message(
-            VALUE_ERROR,
-            &format!("invalid whence ({whence}, should be 0, 1 or 2)"),
-        );
+        return Err(MemioSeekError::InvalidWhence { whence, text });
     }
-    let target = if text {
-        let base = match whence {
-            0 => 0,
-            1 => io_pos(instance) as i64,
-            _ => length as i64,
-        };
-        let target = base.saturating_add(offset);
-        if target < 0 {
-            if whence == 0 {
-                return exc::raise_with_message(
-                    VALUE_ERROR,
-                    &format!("negative seek position {offset}"),
-                );
-            }
-            0
-        } else {
-            target
-        }
-    } else {
-        let base = match whence {
-            0 => 0,
-            1 => io_pos(instance) as i64,
-            _ => length as i64,
-        };
-        let target = base.saturating_add(offset);
-        if target < 0 {
-            if whence == 0 {
-                return exc::raise_with_message(
-                    VALUE_ERROR,
-                    &format!("negative seek value {offset}"),
-                );
-            }
-            0
-        } else {
-            target
-        }
-    };
-    io_set_pos(instance, usize::try_from(target).unwrap_or(0));
-    ops::int_result(target)
+    Ok((offset, whence))
 }
 
-fn io_tell(instance: i64) -> i64 {
+fn memio_seek_target(
+    offset: i64,
+    whence: i64,
+    pos: usize,
+    length: usize,
+    text: bool,
+) -> Result<i64, MemioSeekError> {
+    if text && offset != 0 && (whence == 1 || whence == 2) {
+        return Err(MemioSeekError::NonzeroRelative);
+    }
+    let base = match whence {
+        0 => 0,
+        1 => pos as i64,
+        _ => length as i64,
+    };
+    let target = base.saturating_add(offset);
+    if target < 0 {
+        if whence == 0 {
+            return Err(MemioSeekError::Negative { offset, text });
+        }
+        return Ok(0);
+    }
+    Ok(target)
+}
+
+fn memio_raise_seek_error(error: MemioSeekError) -> i64 {
+    match error {
+        MemioSeekError::MissingPos => {
+            exc::raise_with_message(TYPE_ERROR, "seek() missing required argument 'pos'")
+        }
+        MemioSeekError::Overflow => exc::raise_with_message(
+            OVERFLOW_ERROR,
+            "Python int too large to convert to C ssize_t",
+        ),
+        MemioSeekError::Type(value) => exc::raise_with_message(
+            TYPE_ERROR,
+            &format!(
+                "'{}' object cannot be interpreted as an integer",
+                value::type_name(value)
+            ),
+        ),
+        MemioSeekError::InvalidWhence { whence, text } => {
+            if text {
+                exc::raise_with_message(
+                    VALUE_ERROR,
+                    &format!("Invalid whence ({whence}, should be 0, 1 or 2)"),
+                )
+            } else {
+                exc::raise_with_message(
+                    VALUE_ERROR,
+                    &format!("invalid whence ({whence}, should be 0, 1 or 2)"),
+                )
+            }
+        }
+        MemioSeekError::Negative { offset, text } => {
+            if text {
+                exc::raise_with_message(VALUE_ERROR, &format!("Negative seek position {offset}"))
+            } else {
+                exc::raise_with_message(VALUE_ERROR, &format!("negative seek value {offset}"))
+            }
+        }
+        MemioSeekError::NonzeroRelative => exc::raise_with_message(
+            exc::OS_ERROR,
+            "Can't do nonzero cur-relative seeks",
+        ),
+    }
+}
+
+fn io_seek_value(
+    instance: i64,
+    offset_arg: Option<i64>,
+    whence_arg: Option<i64>,
+    text: bool,
+) -> i64 {
+    let parsed = memio_seek_parse(offset_arg, whence_arg, text);
+    if let Some(handle) = memio_state_handle(instance) {
+        if let Some(mut state) = value::memio_state_mut(handle) {
+            if state.closed {
+                drop(state);
+                return raise_closed_file();
+            }
+            let (offset, whence) = match parsed {
+                Ok(pair) => pair,
+                Err(error) => {
+                    drop(state);
+                    return memio_raise_seek_error(error);
+                }
+            };
+            let pos = state.pos;
+            let length = if text {
+                match &state.payload {
+                    MemIoPayload::Text { char_len, .. } => *char_len,
+                    _ => 0,
+                }
+            } else {
+                match &state.payload {
+                    MemIoPayload::Bytes(bytes) => bytes.len(),
+                    _ => 0,
+                }
+            };
+            let target = match memio_seek_target(offset, whence, pos, length, text) {
+                Ok(target) => target,
+                Err(error) => {
+                    drop(state);
+                    return memio_raise_seek_error(error);
+                }
+            };
+            state.pos = usize::try_from(target).unwrap_or(0);
+            drop(state);
+            return ops::int_result(target);
+        }
+        return match parsed {
+            Ok((offset, whence)) => match memio_seek_target(offset, whence, 0, 0, text) {
+                Ok(target) => ops::int_result(target),
+                Err(error) => memio_raise_seek_error(error),
+            },
+            Err(error) => memio_raise_seek_error(error),
+        };
+    }
     if let Some(error) = io_open_check(instance) {
         return error;
     }
-    ops::int_result(io_pos(instance) as i64)
+    match parsed {
+        Ok((offset, whence)) => match memio_seek_target(offset, whence, 0, 0, text) {
+            Ok(target) => {
+                io_set_pos(instance, usize::try_from(target).unwrap_or(0));
+                ops::int_result(target)
+            }
+            Err(error) => memio_raise_seek_error(error),
+        },
+        Err(error) => memio_raise_seek_error(error),
+    }
+}
+
+fn io_tell(instance: i64) -> i64 {
+    if let Some(handle) = memio_state_handle(instance) {
+        if let Some(state) = value::memio_state_mut(handle) {
+            if state.closed {
+                drop(state);
+                return raise_closed_file();
+            }
+            let pos = state.pos;
+            drop(state);
+            return ops::int_result(pos as i64);
+        }
+        return ops::int_result(0);
+    }
+    if let Some(error) = io_open_check(instance) {
+        return error;
+    }
+    ops::int_result(0)
+}
+
+fn raise_buffer_exports() -> i64 {
+    exc::raise_with_message(
+        exc::BUFFER_ERROR,
+        "Existing exports of data: object cannot be re-sized",
+    )
 }
 
 fn io_close(instance: i64) -> i64 {
-    if memio_state_handle(instance).is_some()
-        || memio_bytes_instance(instance)
-        || string_io_instance(instance)
-    {
-        if memio_bytes_instance(instance) && value::buffer_has_exports(instance) {
-            return exc::raise_with_message(
-                exc::BUFFER_ERROR,
-                "Existing exports of data: object cannot be re-sized",
-            );
+    let bytes = memio_bytes_instance(instance);
+    let text = !bytes && string_io_instance(instance);
+    let handle = memio_state_handle(instance);
+    if handle.is_some() || bytes || text {
+        if bytes && value::buffer_has_exports(instance) {
+            return raise_buffer_exports();
         }
-        if let Some(handle) = memio_ensure_state(instance) {
+        let handle = handle.or_else(|| memio_ensure_state(instance));
+        if let Some(handle) = handle {
             if let Some(mut state) = value::memio_state_mut(handle) {
                 state.closed = true;
             }
@@ -2754,20 +2978,42 @@ fn string_io_write_value(instance: i64, value: i64) -> i64 {
     ops::int_result(input_chars as i64)
 }
 
-fn string_io_read_value(instance: i64, limit: i64, line: bool) -> i64 {
+fn string_io_read_value(instance: i64, arg: Option<i64>, line: bool) -> i64 {
     let Some(handle) = memio_ensure_state(instance) else {
         return io_open_check(instance).unwrap_or(NONE);
     };
-    if let Some(error) = memio_check_open_handle(handle) {
-        return error;
+    match memio_size_quick(arg) {
+        MemioSizeQuick::Ready(limit) => {
+            let Some(mut state) = value::memio_state_mut(handle) else {
+                return NONE;
+            };
+            if state.closed {
+                drop(state);
+                return raise_closed_file();
+            }
+            let Some(result) = string_io_read_in_state(&mut state, limit, line) else {
+                return NONE;
+            };
+            drop(state);
+            value::str_alloc(result)
+        }
+        MemioSizeQuick::Deferred(value) => {
+            if let Some(error) = memio_check_open_handle(handle) {
+                return error;
+            }
+            let limit = match memio_size_arg(
+                value,
+                "cannot fit 'int' into an index-sized integer",
+            ) {
+                Ok(limit) => limit,
+                Err(error) => return error,
+            };
+            string_io_read_state(handle, limit, line)
+        }
     }
-    string_io_read_state(handle, limit, line)
 }
 
-fn string_io_read_state(handle: i64, limit: i64, line: bool) -> i64 {
-    let Some(mut state) = value::memio_state_mut(handle) else {
-        return NONE;
-    };
+fn string_io_read_in_state(state: &mut MemIoState, limit: i64, line: bool) -> Option<String> {
     let mode = state.newline;
     let pos = state.pos;
     let limit_usize = if limit < 0 {
@@ -2777,7 +3023,7 @@ fn string_io_read_state(handle: i64, limit: i64, line: bool) -> i64 {
     };
     let (result, end) = {
         let MemIoPayload::Text { text, char_len } = &state.payload else {
-            return NONE;
+            return None;
         };
         let len = *char_len;
         if pos >= len || (line && limit_usize == 0) {
@@ -2794,6 +3040,16 @@ fn string_io_read_state(handle: i64, limit: i64, line: bool) -> i64 {
     if end > pos {
         state.pos = end;
     }
+    Some(result)
+}
+
+fn string_io_read_state(handle: i64, limit: i64, line: bool) -> i64 {
+    let Some(mut state) = value::memio_state_mut(handle) else {
+        return NONE;
+    };
+    let Some(result) = string_io_read_in_state(&mut state, limit, line) else {
+        return NONE;
+    };
     drop(state);
     value::str_alloc(result)
 }
@@ -2807,7 +3063,7 @@ fn string_io_readlines_value(instance: i64, hint: i64) -> i64 {
         if hint > 0 && total > hint_limit {
             break;
         }
-        let line = string_io_read_value(instance, -1, true);
+        let line = string_io_read_value(instance, Some(ops::int_result(-1)), true);
         if exc::pending() {
             break;
         }
@@ -2827,6 +3083,44 @@ fn string_io_readlines_value(instance: i64, hint: i64) -> i64 {
 }
 
 fn string_io_truncate_value(instance: i64, arg: Option<i64>) -> i64 {
+    let quick: Option<Option<i64>> = match arg {
+        None | Some(NONE) => Some(None),
+        Some(value) => value::as_integer(value).map(Some),
+    };
+    if let Some(quick) = quick {
+        if let Some(handle) = memio_state_handle(instance) {
+            if let Some(mut state) = value::memio_state_mut(handle) {
+                if state.closed {
+                    drop(state);
+                    return raise_closed_file();
+                }
+                let size = match quick {
+                    Some(size) => size,
+                    None => state.pos as i64,
+                };
+                if size < 0 {
+                    drop(state);
+                    return exc::raise_with_message(
+                        VALUE_ERROR,
+                        &format!("Negative size value {size}"),
+                    );
+                }
+                let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
+                if let MemIoPayload::Text { text, char_len } = &mut state.payload {
+                    if size_usize < *char_len {
+                        let end = char_to_byte(text, size_usize);
+                        text.truncate(end);
+                        *char_len = size_usize;
+                    }
+                }
+                drop(state);
+                return ops::int_result(size);
+            }
+        }
+    }
+    if let Some(error) = io_open_check(instance) {
+        return error;
+    }
     let size = match arg {
         None => io_pos(instance) as i64,
         Some(value) if value == NONE => io_pos(instance) as i64,
@@ -2860,12 +3154,13 @@ fn string_io_truncate_value(instance: i64, arg: Option<i64>) -> i64 {
 }
 
 fn string_io_getstate_value(instance: i64) -> i64 {
-    if let Some(error) = io_open_check(instance) {
-        return error;
-    }
-    let (text, mode, pos) = match memio_state_handle(instance) {
-        Some(handle) => match value::memio_state_mut(handle) {
+    let (text, mode, pos) = if let Some(handle) = memio_state_handle(instance) {
+        match value::memio_state_mut(handle) {
             Some(state) => {
+                if state.closed {
+                    drop(state);
+                    return raise_closed_file();
+                }
                 let text = match &state.payload {
                     MemIoPayload::Text { text, .. } => text.clone(),
                     _ => String::new(),
@@ -2873,8 +3168,12 @@ fn string_io_getstate_value(instance: i64) -> i64 {
                 (text, state.newline, state.pos)
             }
             None => (String::new(), NewlineMode::Lf, 0),
-        },
-        None => (String::new(), NewlineMode::Lf, 0),
+        }
+    } else {
+        if let Some(error) = io_open_check(instance) {
+            return error;
+        }
+        (String::new(), NewlineMode::Lf, 0)
     };
     let mark = heap::root_values(&[instance]);
     let value_val = value::str_alloc(text);
@@ -2962,6 +3261,82 @@ fn string_io_setstate_value(instance: i64, state: i64) -> i64 {
     NONE
 }
 
+fn string_io_readlines_op(instance: i64, arg: Option<i64>) -> i64 {
+    if let Some(error) = io_open_check(instance) {
+        return error;
+    }
+    let hint = match arg {
+        None | Some(NONE) => -1,
+        Some(value) => match memio_size_arg(
+            value,
+            "cannot fit 'int' into an index-sized integer",
+        ) {
+            Ok(hint) => hint,
+            Err(error) => return error,
+        },
+    };
+    string_io_readlines_value(instance, hint)
+}
+
+fn string_io_getvalue_value(instance: i64) -> i64 {
+    let text = if let Some(handle) = memio_state_handle(instance) {
+        match value::memio_state_mut(handle) {
+            Some(state) => {
+                if state.closed {
+                    drop(state);
+                    return raise_closed_file();
+                }
+                match &state.payload {
+                    MemIoPayload::Text { text, .. } => text.clone(),
+                    _ => String::new(),
+                }
+            }
+            None => String::new(),
+        }
+    } else {
+        if let Some(error) = io_open_check(instance) {
+            return error;
+        }
+        String::new()
+    };
+    value::str_alloc(text)
+}
+
+fn string_io_newlines_value(instance: i64) -> i64 {
+    let (mode, mask) = if let Some(handle) = memio_state_handle(instance) {
+        match value::memio_state_mut(handle) {
+            Some(state) => {
+                if state.closed {
+                    drop(state);
+                    return raise_closed_file();
+                }
+                (state.newline, state.newlines)
+            }
+            None => (NewlineMode::Lf, 0),
+        }
+    } else {
+        if let Some(error) = io_open_check(instance) {
+            return error;
+        }
+        (NewlineMode::Lf, 0)
+    };
+    newlines_value(mode, mask)
+}
+
+fn string_io_next_value(instance: i64) -> i64 {
+    if let Some(error) = io_open_check(instance) {
+        return error;
+    }
+    let line = string_io_read_value(instance, Some(ops::int_result(-1)), true);
+    if exc::pending() {
+        return line;
+    }
+    match value::as_str(line) {
+        Some("") => exc::raise_with_message(exc::STOP_ITERATION, ""),
+        _ => line,
+    }
+}
+
 fn string_io_method(method: &str, args: &[i64]) -> i64 {
     let Some(&instance) = args.first() else {
         return exc::raise_with_message(TYPE_ERROR, &format!("StringIO.{method}() missing self"));
@@ -2979,93 +3354,23 @@ fn string_io_method(method: &str, args: &[i64]) -> i64 {
             string_io_write_value(instance, value)
         }
         "read" | "readline" => {
-            let Some(handle) = memio_ensure_state(instance) else {
-                return io_open_check(instance).unwrap_or(NONE);
-            };
-            if let Some(error) = memio_check_open_handle(handle) {
-                return error;
-            }
-            let limit = match args.get(1).copied() {
-                None | Some(NONE) => -1,
-                Some(value) => match memio_size_arg(
-                    value,
-                    "cannot fit 'int' into an index-sized integer",
-                ) {
-                    Ok(limit) => limit,
-                    Err(error) => return error,
-                },
-            };
-            string_io_read_state(handle, limit, method == "readline")
+            string_io_read_value(instance, args.get(1).copied(), method == "readline")
         }
-        "readlines" => {
-            if let Some(error) = io_open_check(instance) {
-                return error;
-            }
-            let hint = match args.get(1).copied() {
-                None | Some(NONE) => -1,
-                Some(value) => match memio_size_arg(
-                    value,
-                    "cannot fit 'int' into an index-sized integer",
-                ) {
-                    Ok(hint) => hint,
-                    Err(error) => return error,
-                },
-            };
-            string_io_readlines_value(instance, hint)
-        }
-        "getvalue" => {
-            if let Some(error) = io_open_check(instance) {
-                return error;
-            }
-            let text = match memio_state_handle(instance) {
-                Some(handle) => match value::memio_state_mut(handle) {
-                    Some(state) => match &state.payload {
-                        MemIoPayload::Text { text, .. } => text.clone(),
-                        _ => String::new(),
-                    },
-                    None => String::new(),
-                },
-                None => String::new(),
-            };
-            value::str_alloc(text)
-        }
-        "truncate" => {
-            if let Some(error) = io_open_check(instance) {
-                return error;
-            }
-            string_io_truncate_value(instance, args.get(1).copied())
-        }
-        "seek" => {
-            let length = match memio_state_handle(instance) {
-                Some(handle) => match value::memio_state_mut(handle) {
-                    Some(state) => match &state.payload {
-                        MemIoPayload::Text { char_len, .. } => *char_len,
-                        _ => 0,
-                    },
-                    None => 0,
-                },
-                None => 0,
-            };
-            io_seek_common(instance, args, length, true)
-        }
+        "readlines" => string_io_readlines_op(instance, args.get(1).copied()),
+        "getvalue" => string_io_getvalue_value(instance),
+        "truncate" => string_io_truncate_value(instance, args.get(1).copied()),
+        "seek" => io_seek_value(
+            instance,
+            args.get(1).copied(),
+            args.get(2).copied(),
+            true,
+        ),
         "tell" => io_tell(instance),
         "close" => io_close(instance),
         "flush" => NONE,
         "fileno" => tw_raise_class(io_unsupported_operation_class(), "fileno"),
         "readable" | "writable" | "seekable" => io_probe(instance),
-        "newlines" => {
-            if let Some(error) = io_open_check(instance) {
-                return error;
-            }
-            let (mode, mask) = match memio_state_handle(instance) {
-                Some(handle) => match value::memio_state_mut(handle) {
-                    Some(state) => (state.newline, state.newlines),
-                    None => (NewlineMode::Lf, 0),
-                },
-                None => (NewlineMode::Lf, 0),
-            };
-            newlines_value(mode, mask)
-        }
+        "newlines" => string_io_newlines_value(instance),
         "__getstate__" => string_io_getstate_value(instance),
         "__setstate__" => {
             let Some(state) = args.get(1).copied() else {
@@ -3079,19 +3384,7 @@ fn string_io_method(method: &str, args: &[i64]) -> i64 {
         "__enter__" => io_enter(instance),
         "__exit__" => io_exit(instance),
         "__iter__" => io_enter(instance),
-        "__next__" => {
-            if let Some(error) = io_open_check(instance) {
-                return error;
-            }
-            let line = string_io_read_value(instance, -1, true);
-            if exc::pending() {
-                return line;
-            }
-            match value::as_str(line) {
-                Some("") => exc::raise_with_message(exc::STOP_ITERATION, ""),
-                _ => line,
-            }
-        }
+        "__next__" => string_io_next_value(instance),
         _ => missing_attribute("io", method),
     }
 }
@@ -3124,32 +3417,16 @@ fn bytes_io_init_attrs(instance: i64, initial: Option<i64>) -> i64 {
     instance
 }
 
-fn bytes_io_write_value(instance: i64, value: i64) -> i64 {
-    let Some(handle) = memio_ensure_state(instance) else {
-        return io_open_check(instance).unwrap_or(NONE);
-    };
-    if let Some(error) = memio_check_open_handle(handle) {
-        return error;
-    }
-    let data = match bytes_like_data(value) {
-        Ok(data) => data,
-        Err(error) => return error,
-    };
-    if value::buffer_has_exports(instance) {
-        return exc::raise_with_message(
-            exc::BUFFER_ERROR,
-            "Existing exports of data: object cannot be re-sized",
-        );
-    }
-    let Some(mut state) = value::memio_state_mut(handle) else {
-        return NONE;
-    };
-    let slice = data.as_slice();
+fn bytes_io_is_plain_bytes(value: i64) -> bool {
+    value::as_bytes(value).is_some() && value::as_bytearray(value).is_none()
+}
+
+fn bytes_io_write_in_state(state: &mut MemIoState, slice: &[u8]) -> bool {
     let written = slice.len();
     let pos = state.pos;
     let new_pos = {
         let MemIoPayload::Bytes(buffer) = &mut state.payload else {
-            return NONE;
+            return false;
         };
         if written != 0 {
             if pos == buffer.len() {
@@ -3170,24 +3447,96 @@ fn bytes_io_write_value(instance: i64, value: i64) -> i64 {
         }
     };
     state.pos = new_pos;
+    true
+}
+
+fn bytes_io_write_value(instance: i64, value: i64) -> i64 {
+    let Some(handle) = memio_ensure_state(instance) else {
+        return io_open_check(instance).unwrap_or(NONE);
+    };
+    if bytes_io_is_plain_bytes(value) {
+        let Some(slice) = value::as_bytes(value) else {
+            return NONE;
+        };
+        let written = slice.len();
+        let Some(mut state) = value::memio_state_mut(handle) else {
+            if value::buffer_has_exports(instance) {
+                return raise_buffer_exports();
+            }
+            return NONE;
+        };
+        if state.closed {
+            drop(state);
+            return raise_closed_file();
+        }
+        if value::buffer_has_exports(instance) {
+            drop(state);
+            return raise_buffer_exports();
+        }
+        if !bytes_io_write_in_state(&mut state, slice) {
+            return NONE;
+        }
+        drop(state);
+        return ops::int_result(written as i64);
+    }
+    if let Some(error) = memio_check_open_handle(handle) {
+        return error;
+    }
+    let data = match bytes_like_data(value) {
+        Ok(data) => data,
+        Err(error) => return error,
+    };
+    if value::buffer_has_exports(instance) {
+        return raise_buffer_exports();
+    }
+    let slice = data.as_slice();
+    let written = slice.len();
+    let Some(mut state) = value::memio_state_mut(handle) else {
+        return NONE;
+    };
+    if !bytes_io_write_in_state(&mut state, slice) {
+        return NONE;
+    }
     drop(state);
     ops::int_result(written as i64)
 }
 
-fn bytes_io_read_value(instance: i64, limit: i64, line: bool) -> i64 {
+fn bytes_io_read_value(instance: i64, arg: Option<i64>, line: bool) -> i64 {
     let Some(handle) = memio_ensure_state(instance) else {
         return io_open_check(instance).unwrap_or_else(|| value::bytes_new(Vec::new()));
     };
-    if let Some(error) = memio_check_open_handle(handle) {
-        return error;
+    match memio_size_quick(arg) {
+        MemioSizeQuick::Ready(limit) => {
+            let Some(mut state) = value::memio_state_mut(handle) else {
+                return value::bytes_new(Vec::new());
+            };
+            if state.closed {
+                drop(state);
+                return raise_closed_file();
+            }
+            let Some(result) = bytes_io_read_in_state(&mut state, limit, line) else {
+                return NONE;
+            };
+            drop(state);
+            value::bytes_new(result)
+        }
+        MemioSizeQuick::Deferred(value) => {
+            if let Some(error) = memio_check_open_handle(handle) {
+                return error;
+            }
+            let limit = match memio_size_arg(
+                value,
+                "cannot fit 'int' into an index-sized integer",
+            ) {
+                Ok(limit) => limit,
+                Err(error) => return error,
+            };
+            bytes_io_read_state(handle, limit, line)
+        }
     }
-    bytes_io_read_state(handle, limit, line)
 }
 
-fn bytes_io_read_state(handle: i64, limit: i64, line: bool) -> i64 {
-    let Some(mut state) = value::memio_state_mut(handle) else {
-        return value::bytes_new(Vec::new());
-    };
+fn bytes_io_read_in_state(state: &mut MemIoState, limit: i64, line: bool) -> Option<Vec<u8>> {
     let limit_usize = if limit < 0 {
         usize::MAX
     } else {
@@ -3196,7 +3545,7 @@ fn bytes_io_read_state(handle: i64, limit: i64, line: bool) -> i64 {
     let pos = state.pos;
     let (result, end) = {
         let MemIoPayload::Bytes(buffer) = &state.payload else {
-            return NONE;
+            return None;
         };
         let len = buffer.len();
         if pos >= len || (line && limit_usize == 0) {
@@ -3216,6 +3565,16 @@ fn bytes_io_read_state(handle: i64, limit: i64, line: bool) -> i64 {
     if end > pos {
         state.pos = end;
     }
+    Some(result)
+}
+
+fn bytes_io_read_state(handle: i64, limit: i64, line: bool) -> i64 {
+    let Some(mut state) = value::memio_state_mut(handle) else {
+        return value::bytes_new(Vec::new());
+    };
+    let Some(result) = bytes_io_read_in_state(&mut state, limit, line) else {
+        return NONE;
+    };
     drop(state);
     value::bytes_new(result)
 }
@@ -3229,7 +3588,7 @@ fn bytes_io_readlines_value(instance: i64, hint: i64) -> i64 {
         if hint > 0 && total >= hint_limit {
             break;
         }
-        let line = bytes_io_read_value(instance, -1, true);
+        let line = bytes_io_read_value(instance, Some(ops::int_result(-1)), true);
         if exc::pending() {
             break;
         }
@@ -3254,85 +3613,159 @@ enum ReadintoTarget {
     MemoryView(&'static value::MemoryViewState),
 }
 
-fn bytes_io_readinto_value(instance: i64, buffer: i64) -> i64 {
-    let target = if let Some(_bytes) = value::as_bytearray(buffer) {
-        ReadintoTarget::ByteArray(buffer)
+fn bytes_io_readinto_target(buffer: i64) -> Result<(ReadintoTarget, usize), ()> {
+    if value::as_bytearray(buffer).is_some() {
+        let capacity = value::as_bytearray(buffer)
+            .map(|bytes| bytes.len())
+            .unwrap_or(0);
+        Ok((ReadintoTarget::ByteArray(buffer), capacity))
     } else if let Some(view) = value::as_memoryview(buffer) {
         if view.released || view.readonly || view.stride != 1 {
-            return exc::raise_with_message(
-                TYPE_ERROR,
-                &format!(
-                    "readinto() argument must be read-write bytes-like object, not {}",
-                    value::type_name(buffer)
-                ),
-            );
+            Err(())
+        } else {
+            Ok((ReadintoTarget::MemoryView(view), view.nbytes()))
         }
-        ReadintoTarget::MemoryView(view)
     } else {
-        return exc::raise_with_message(
-            TYPE_ERROR,
-            &format!(
-                "readinto() argument must be read-write bytes-like object, not {}",
-                value::type_name(buffer)
-            ),
-        );
-    };
-    let capacity = match target {
-        ReadintoTarget::ByteArray(buffer) => value::as_bytearray(buffer)
-            .map(|bytes| bytes.len())
-            .unwrap_or(0),
-        ReadintoTarget::MemoryView(view) => view.nbytes(),
-    };
-    let (data, count) = match memio_state_handle(instance) {
-        Some(handle) => match value::memio_state_mut(handle) {
-            Some(mut state) => {
-                let (data, count, new_pos) = {
-                    let MemIoPayload::Bytes(bytes) = &state.payload else {
-                        return NONE;
-                    };
-                    let pos = state.pos;
-                    let len = bytes.len();
-                    if pos >= len || capacity == 0 {
-                        (Vec::new(), 0, pos)
-                    } else {
-                        let count = (len - pos).min(capacity);
-                        (bytes[pos..pos + count].to_vec(), count, pos + count)
-                    }
-                };
-                if count > 0 {
-                    state.pos = new_pos;
-                }
-                (data, count)
-            }
-            None => (Vec::new(), 0),
-        },
-        None => (Vec::new(), 0),
-    };
-    if count > 0 {
-        match target {
-            ReadintoTarget::ByteArray(buffer) => {
-                if let Some(target) = value::bytearray_bytes_mut(buffer) {
-                    target[..count].copy_from_slice(&data[..count]);
-                }
-            }
-            ReadintoTarget::MemoryView(view) => {
-                if let Err(message) =
-                    value::memoryview_write_bytes(view, 0, &data[..count])
-                {
-                    return crate::core::container::memoryview_error(message);
-                }
-            }
-        }
+        Err(())
     }
-    ops::int_result(count as i64)
+}
+
+fn bytes_io_readinto_type_error(buffer: i64) -> i64 {
+    exc::raise_with_message(
+        TYPE_ERROR,
+        &format!(
+            "readinto() argument must be read-write bytes-like object, not {}",
+            value::type_name(buffer)
+        ),
+    )
+}
+
+fn bytes_io_readinto_value(instance: i64, buffer: Option<i64>) -> i64 {
+    let target_info = buffer.map(bytes_io_readinto_target);
+    if let Some(handle) = memio_state_handle(instance) {
+        if let Some(mut state) = value::memio_state_mut(handle) {
+            if state.closed {
+                drop(state);
+                return raise_closed_file();
+            }
+            let Some(buffer) = buffer else {
+                drop(state);
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    "readinto() missing required argument 'buffer'",
+                );
+            };
+            let (target, capacity) = match target_info {
+                Some(Ok(info)) => info,
+                _ => {
+                    drop(state);
+                    return bytes_io_readinto_type_error(buffer);
+                }
+            };
+            let (data, count, new_pos) = {
+                let MemIoPayload::Bytes(bytes) = &state.payload else {
+                    return NONE;
+                };
+                let pos = state.pos;
+                let len = bytes.len();
+                if pos >= len || capacity == 0 {
+                    (Vec::new(), 0, None)
+                } else {
+                    let count = (len - pos).min(capacity);
+                    (bytes[pos..pos + count].to_vec(), count, Some(pos + count))
+                }
+            };
+            if let Some(new_pos) = new_pos {
+                state.pos = new_pos;
+            }
+            drop(state);
+            if count > 0 {
+                match target {
+                    ReadintoTarget::ByteArray(buffer) => {
+                        if let Some(target) = value::bytearray_bytes_mut(buffer) {
+                            target[..count].copy_from_slice(&data[..count]);
+                        }
+                    }
+                    ReadintoTarget::MemoryView(view) => {
+                        if let Err(message) =
+                            value::memoryview_write_bytes(view, 0, &data[..count])
+                        {
+                            return crate::core::container::memoryview_error(message);
+                        }
+                    }
+                }
+            }
+            return ops::int_result(count as i64);
+        }
+        return match buffer {
+            None => exc::raise_with_message(
+                TYPE_ERROR,
+                "readinto() missing required argument 'buffer'",
+            ),
+            Some(buffer) => match target_info {
+                Some(Ok(_)) => ops::int_result(0),
+                _ => bytes_io_readinto_type_error(buffer),
+            },
+        };
+    }
+    if let Some(error) = io_open_check(instance) {
+        return error;
+    }
+    match buffer {
+        None => exc::raise_with_message(
+            TYPE_ERROR,
+            "readinto() missing required argument 'buffer'",
+        ),
+        Some(buffer) => match target_info {
+            Some(Ok(_)) => ops::int_result(0),
+            _ => bytes_io_readinto_type_error(buffer),
+        },
+    }
 }
 
 fn bytes_io_truncate_value(instance: i64, arg: Option<i64>) -> i64 {
+    let quick: Option<Option<i64>> = match arg {
+        None | Some(NONE) => Some(None),
+        Some(value) => value::as_integer(value).map(Some),
+    };
+    if let Some(quick) = quick {
+        if let Some(handle) = memio_state_handle(instance) {
+            if let Some(mut state) = value::memio_state_mut(handle) {
+                if state.closed {
+                    drop(state);
+                    return raise_closed_file();
+                }
+                if value::buffer_has_exports(instance) {
+                    drop(state);
+                    return raise_buffer_exports();
+                }
+                let size = match quick {
+                    Some(size) => size,
+                    None => state.pos as i64,
+                };
+                if size < 0 {
+                    drop(state);
+                    return exc::raise_with_message(
+                        VALUE_ERROR,
+                        &format!("negative size value {size}"),
+                    );
+                }
+                let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
+                if let MemIoPayload::Bytes(bytes) = &mut state.payload {
+                    if size_usize < bytes.len() {
+                        bytes.truncate(size_usize);
+                    }
+                }
+                drop(state);
+                return ops::int_result(size);
+            }
+        }
+    }
+    if let Some(error) = io_open_check(instance) {
+        return error;
+    }
     if value::buffer_has_exports(instance) {
-        return exc::raise_with_message(
-            exc::BUFFER_ERROR,
-            "Existing exports of data: object cannot be re-sized",
-        );
+        return raise_buffer_exports();
     }
     let size = match arg {
         None => io_pos(instance) as i64,
@@ -3362,12 +3795,13 @@ fn bytes_io_truncate_value(instance: i64, arg: Option<i64>) -> i64 {
 }
 
 fn bytes_io_getstate_value(instance: i64) -> i64 {
-    if let Some(error) = io_open_check(instance) {
-        return error;
-    }
-    let (data_bytes, pos) = match memio_state_handle(instance) {
-        Some(handle) => match value::memio_state_mut(handle) {
+    let (data_bytes, pos) = if let Some(handle) = memio_state_handle(instance) {
+        match value::memio_state_mut(handle) {
             Some(state) => {
+                if state.closed {
+                    drop(state);
+                    return raise_closed_file();
+                }
                 let data = match &state.payload {
                     MemIoPayload::Bytes(bytes) => bytes.clone(),
                     _ => Vec::new(),
@@ -3375,8 +3809,12 @@ fn bytes_io_getstate_value(instance: i64) -> i64 {
                 (data, state.pos)
             }
             None => (Vec::new(), 0),
-        },
-        None => (Vec::new(), 0),
+        }
+    } else {
+        if let Some(error) = io_open_check(instance) {
+            return error;
+        }
+        (Vec::new(), 0)
     };
     let mark = heap::root_values(&[instance]);
     let data = value::bytes_new(data_bytes);
@@ -3437,6 +3875,87 @@ fn bytes_io_setstate_value(instance: i64, state: i64) -> i64 {
     NONE
 }
 
+fn bytes_io_readlines_op(instance: i64, arg: Option<i64>) -> i64 {
+    if let Some(error) = io_open_check(instance) {
+        return error;
+    }
+    let hint = match arg {
+        None | Some(NONE) => -1,
+        Some(value) => {
+            if let Some(integer) = value::as_integer(value) {
+                integer
+            } else if memio_is_big_integer(value) {
+                return exc::raise_with_message(
+                    OVERFLOW_ERROR,
+                    "Python int too large to convert to C ssize_t",
+                );
+            } else if let Some(integer) = container::index_or_none(value) {
+                integer
+            } else if exc::pending() {
+                return NONE;
+            } else {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "integer argument expected, got '{}'",
+                        value::type_name(value)
+                    ),
+                );
+            }
+        }
+    };
+    bytes_io_readlines_value(instance, hint)
+}
+
+fn bytes_io_getvalue_value(instance: i64) -> i64 {
+    let bytes = if let Some(handle) = memio_state_handle(instance) {
+        match value::memio_state_mut(handle) {
+            Some(state) => {
+                if state.closed {
+                    drop(state);
+                    return raise_closed_file();
+                }
+                match &state.payload {
+                    MemIoPayload::Bytes(bytes) => bytes.clone(),
+                    _ => Vec::new(),
+                }
+            }
+            None => Vec::new(),
+        }
+    } else {
+        if let Some(error) = io_open_check(instance) {
+            return error;
+        }
+        Vec::new()
+    };
+    value::bytes_new(bytes)
+}
+
+fn bytes_io_getbuffer_value(instance: i64) -> i64 {
+    if let Some(error) = io_open_check(instance) {
+        return error;
+    }
+    value::memio_memoryview_new(instance)
+}
+
+fn bytes_io_flush_value(instance: i64) -> i64 {
+    io_open_check(instance).unwrap_or(NONE)
+}
+
+fn bytes_io_next_value(instance: i64) -> i64 {
+    if let Some(error) = io_open_check(instance) {
+        return error;
+    }
+    let line = bytes_io_read_value(instance, Some(ops::int_result(-1)), true);
+    if exc::pending() {
+        return line;
+    }
+    match value::as_bytes(line) {
+        Some([]) => exc::raise_with_message(exc::STOP_ITERATION, ""),
+        _ => line,
+    }
+}
+
 fn bytes_io_method(method: &str, args: &[i64]) -> i64 {
     let Some(&instance) = args.first() else {
         return exc::raise_with_message(TYPE_ERROR, &format!("BytesIO.{method}() missing self"));
@@ -3450,99 +3969,23 @@ fn bytes_io_method(method: &str, args: &[i64]) -> i64 {
             bytes_io_write_value(instance, value)
         }
         "read" | "readline" | "read1" => {
-            let Some(handle) = memio_ensure_state(instance) else {
-                return io_open_check(instance).unwrap_or_else(|| value::bytes_new(Vec::new()));
-            };
-            if let Some(error) = memio_check_open_handle(handle) {
-                return error;
-            }
-            let limit = match args.get(1).copied() {
-                None | Some(NONE) => -1,
-                Some(value) => match memio_size_arg(
-                    value,
-                    "cannot fit 'int' into an index-sized integer",
-                ) {
-                    Ok(limit) => limit,
-                    Err(error) => return error,
-                },
-            };
-            bytes_io_read_state(handle, limit, method == "readline")
+            bytes_io_read_value(instance, args.get(1).copied(), method == "readline")
         }
-        "readinto" => {
-            if let Some(error) = io_open_check(instance) {
-                return error;
-            }
-            let Some(buffer) = args.get(1).copied() else {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    "readinto() missing required argument 'buffer'",
-                );
-            };
-            bytes_io_readinto_value(instance, buffer)
-        }
-        "readlines" => {
-            if let Some(error) = io_open_check(instance) {
-                return error;
-            }
-            let hint = match args.get(1).copied() {
-                None | Some(NONE) => -1,
-                Some(value) => match memio_size_arg(
-                    value,
-                    "Python int too large to convert to C ssize_t",
-                ) {
-                    Ok(hint) => hint,
-                    Err(error) => return error,
-                },
-            };
-            bytes_io_readlines_value(instance, hint)
-        }
-        "getvalue" => {
-            if let Some(error) = io_open_check(instance) {
-                return error;
-            }
-            let bytes = match memio_state_handle(instance) {
-                Some(handle) => match value::memio_state_mut(handle) {
-                    Some(state) => match &state.payload {
-                        MemIoPayload::Bytes(bytes) => bytes.clone(),
-                        _ => Vec::new(),
-                    },
-                    None => Vec::new(),
-                },
-                None => Vec::new(),
-            };
-            value::bytes_new(bytes)
-        }
-        "getbuffer" => {
-            if let Some(error) = io_open_check(instance) {
-                return error;
-            }
-            value::memio_memoryview_new(instance)
-        }
-        "seek" => {
-            let length = match memio_state_handle(instance) {
-                Some(handle) => match value::memio_state_mut(handle) {
-                    Some(state) => match &state.payload {
-                        MemIoPayload::Bytes(bytes) => bytes.len(),
-                        _ => 0,
-                    },
-                    None => 0,
-                },
-                None => 0,
-            };
-            io_seek_common(instance, args, length, false)
-        }
+        "readinto" => bytes_io_readinto_value(instance, args.get(1).copied()),
+        "readlines" => bytes_io_readlines_op(instance, args.get(1).copied()),
+        "getvalue" => bytes_io_getvalue_value(instance),
+        "getbuffer" => bytes_io_getbuffer_value(instance),
+        "seek" => io_seek_value(
+            instance,
+            args.get(1).copied(),
+            args.get(2).copied(),
+            false,
+        ),
         "tell" => io_tell(instance),
-        "truncate" => {
-            if let Some(error) = io_open_check(instance) {
-                return error;
-            }
-            bytes_io_truncate_value(instance, args.get(1).copied())
-        }
+        "truncate" => bytes_io_truncate_value(instance, args.get(1).copied()),
         "close" => io_close(instance),
-        "flush" => match io_open_check(instance) {
-            Some(error) => error,
-            None => NONE,
-        },
+        "flush" => bytes_io_flush_value(instance),
+        "fileno" => tw_raise_class(io_unsupported_operation_class(), "fileno"),
         "readable" | "writable" | "seekable" => io_probe(instance),
         "__getstate__" => bytes_io_getstate_value(instance),
         "__setstate__" => {
@@ -3557,20 +4000,232 @@ fn bytes_io_method(method: &str, args: &[i64]) -> i64 {
         "__enter__" => io_enter(instance),
         "__exit__" => io_exit(instance),
         "__iter__" => io_enter(instance),
-        "__next__" => {
-            if let Some(error) = io_open_check(instance) {
-                return error;
-            }
-            let line = bytes_io_read_value(instance, -1, true);
-            if exc::pending() {
-                return line;
-            }
-            match value::as_bytes(line) {
-                Some([]) => exc::raise_with_message(exc::STOP_ITERATION, ""),
-                _ => line,
-            }
-        }
+        "__next__" => bytes_io_next_value(instance),
         _ => missing_attribute("io", method),
+    }
+}
+
+pub(crate) type MemIoFastHandler = fn(i64, &[i64]) -> Option<i64>;
+
+fn memio_fast_probe(obj: i64, _args: &[i64]) -> Option<i64> {
+    Some(io_probe(obj))
+}
+
+fn memio_fast_enter(obj: i64, _args: &[i64]) -> Option<i64> {
+    Some(io_enter(obj))
+}
+
+fn memio_fast_exit(obj: i64, _args: &[i64]) -> Option<i64> {
+    Some(io_exit(obj))
+}
+
+fn memio_fast_bytes_write(obj: i64, args: &[i64]) -> Option<i64> {
+    let value = *args.first()?;
+    Some(bytes_io_write_value(obj, value))
+}
+
+fn memio_fast_bytes_read(obj: i64, args: &[i64]) -> Option<i64> {
+    Some(bytes_io_read_value(obj, args.first().copied(), false))
+}
+
+fn memio_fast_bytes_readline(obj: i64, args: &[i64]) -> Option<i64> {
+    Some(bytes_io_read_value(obj, args.first().copied(), true))
+}
+
+fn memio_fast_bytes_readlines(obj: i64, args: &[i64]) -> Option<i64> {
+    Some(bytes_io_readlines_op(obj, args.first().copied()))
+}
+
+fn memio_fast_bytes_readinto(obj: i64, args: &[i64]) -> Option<i64> {
+    Some(bytes_io_readinto_value(obj, args.first().copied()))
+}
+
+fn memio_fast_bytes_truncate(obj: i64, args: &[i64]) -> Option<i64> {
+    Some(bytes_io_truncate_value(obj, args.first().copied()))
+}
+
+fn memio_fast_bytes_seek(obj: i64, args: &[i64]) -> Option<i64> {
+    Some(io_seek_value(
+        obj,
+        args.first().copied(),
+        args.get(1).copied(),
+        false,
+    ))
+}
+
+fn memio_fast_bytes_getvalue(obj: i64, _args: &[i64]) -> Option<i64> {
+    Some(bytes_io_getvalue_value(obj))
+}
+
+fn memio_fast_bytes_getbuffer(obj: i64, _args: &[i64]) -> Option<i64> {
+    Some(bytes_io_getbuffer_value(obj))
+}
+
+fn memio_fast_bytes_tell(obj: i64, _args: &[i64]) -> Option<i64> {
+    Some(io_tell(obj))
+}
+
+fn memio_fast_bytes_close(obj: i64, _args: &[i64]) -> Option<i64> {
+    Some(io_close(obj))
+}
+
+fn memio_fast_bytes_flush(obj: i64, _args: &[i64]) -> Option<i64> {
+    Some(bytes_io_flush_value(obj))
+}
+
+fn memio_fast_bytes_next(obj: i64, _args: &[i64]) -> Option<i64> {
+    Some(bytes_io_next_value(obj))
+}
+
+fn memio_fast_bytes_getstate(obj: i64, _args: &[i64]) -> Option<i64> {
+    Some(bytes_io_getstate_value(obj))
+}
+
+fn memio_fast_bytes_setstate(obj: i64, args: &[i64]) -> Option<i64> {
+    let state = *args.first()?;
+    Some(bytes_io_setstate_value(obj, state))
+}
+
+fn memio_fast_string_write(obj: i64, args: &[i64]) -> Option<i64> {
+    let value = *args.first()?;
+    Some(string_io_write_value(obj, value))
+}
+
+fn memio_fast_string_read(obj: i64, args: &[i64]) -> Option<i64> {
+    Some(string_io_read_value(obj, args.first().copied(), false))
+}
+
+fn memio_fast_string_readline(obj: i64, args: &[i64]) -> Option<i64> {
+    Some(string_io_read_value(obj, args.first().copied(), true))
+}
+
+fn memio_fast_string_readlines(obj: i64, args: &[i64]) -> Option<i64> {
+    Some(string_io_readlines_op(obj, args.first().copied()))
+}
+
+fn memio_fast_string_truncate(obj: i64, args: &[i64]) -> Option<i64> {
+    Some(string_io_truncate_value(obj, args.first().copied()))
+}
+
+fn memio_fast_string_seek(obj: i64, args: &[i64]) -> Option<i64> {
+    Some(io_seek_value(
+        obj,
+        args.first().copied(),
+        args.get(1).copied(),
+        true,
+    ))
+}
+
+fn memio_fast_string_getvalue(obj: i64, _args: &[i64]) -> Option<i64> {
+    Some(string_io_getvalue_value(obj))
+}
+
+fn memio_fast_string_tell(obj: i64, _args: &[i64]) -> Option<i64> {
+    Some(io_tell(obj))
+}
+
+fn memio_fast_string_close(obj: i64, _args: &[i64]) -> Option<i64> {
+    Some(io_close(obj))
+}
+
+fn memio_fast_string_flush(_obj: i64, _args: &[i64]) -> Option<i64> {
+    Some(NONE)
+}
+
+fn memio_fast_string_fileno(_obj: i64, _args: &[i64]) -> Option<i64> {
+    Some(tw_raise_class(io_unsupported_operation_class(), "fileno"))
+}
+
+fn memio_fast_string_next(obj: i64, _args: &[i64]) -> Option<i64> {
+    Some(string_io_next_value(obj))
+}
+
+fn memio_fast_string_getstate(obj: i64, _args: &[i64]) -> Option<i64> {
+    Some(string_io_getstate_value(obj))
+}
+
+fn memio_fast_string_setstate(obj: i64, args: &[i64]) -> Option<i64> {
+    let state = *args.first()?;
+    Some(string_io_setstate_value(obj, state))
+}
+
+fn bytes_io_fast_entry(op: MemIoOp) -> Option<(MemIoFastHandler, u8, u8)> {
+    let entry: (MemIoFastHandler, u8, u8) = match op {
+        MemIoOp::Write => (memio_fast_bytes_write, 1, 1),
+        MemIoOp::Read | MemIoOp::Read1 => (memio_fast_bytes_read, 0, 1),
+        MemIoOp::Readline => (memio_fast_bytes_readline, 0, 1),
+        MemIoOp::Readlines => (memio_fast_bytes_readlines, 0, 1),
+        MemIoOp::Readinto => (memio_fast_bytes_readinto, 1, 1),
+        MemIoOp::Getvalue => (memio_fast_bytes_getvalue, 0, 0),
+        MemIoOp::Getbuffer => (memio_fast_bytes_getbuffer, 0, 0),
+        MemIoOp::Seek => (memio_fast_bytes_seek, 1, 2),
+        MemIoOp::Tell => (memio_fast_bytes_tell, 0, 0),
+        MemIoOp::Truncate => (memio_fast_bytes_truncate, 0, 1),
+        MemIoOp::Close => (memio_fast_bytes_close, 0, 0),
+        MemIoOp::Flush => (memio_fast_bytes_flush, 0, 0),
+        MemIoOp::Fileno => (memio_fast_string_fileno, 0, 0),
+        MemIoOp::Readable | MemIoOp::Writable | MemIoOp::Seekable => {
+            (memio_fast_probe, 0, 0)
+        }
+        MemIoOp::Enter | MemIoOp::Iter => (memio_fast_enter, 0, 0),
+        MemIoOp::Exit => (memio_fast_exit, 3, 3),
+        MemIoOp::Next => (memio_fast_bytes_next, 0, 0),
+        MemIoOp::Getstate => (memio_fast_bytes_getstate, 0, 0),
+        MemIoOp::Setstate => (memio_fast_bytes_setstate, 1, 1),
+        _ => return None,
+    };
+    Some(entry)
+}
+
+fn string_io_fast_entry(op: MemIoOp) -> Option<(MemIoFastHandler, u8, u8)> {
+    let entry: (MemIoFastHandler, u8, u8) = match op {
+        MemIoOp::Write => (memio_fast_string_write, 1, 1),
+        MemIoOp::Read => (memio_fast_string_read, 0, 1),
+        MemIoOp::Readline => (memio_fast_string_readline, 0, 1),
+        MemIoOp::Readlines => (memio_fast_string_readlines, 0, 1),
+        MemIoOp::Truncate => (memio_fast_string_truncate, 0, 1),
+        MemIoOp::Seek => (memio_fast_string_seek, 1, 2),
+        MemIoOp::Getvalue => (memio_fast_string_getvalue, 0, 0),
+        MemIoOp::Tell => (memio_fast_string_tell, 0, 0),
+        MemIoOp::Close => (memio_fast_string_close, 0, 0),
+        MemIoOp::Flush => (memio_fast_string_flush, 0, 0),
+        MemIoOp::Fileno => (memio_fast_string_fileno, 0, 0),
+        MemIoOp::Readable | MemIoOp::Writable | MemIoOp::Seekable => {
+            (memio_fast_probe, 0, 0)
+        }
+        MemIoOp::Enter | MemIoOp::Iter => (memio_fast_enter, 0, 0),
+        MemIoOp::Exit => (memio_fast_exit, 3, 3),
+        MemIoOp::Next => (memio_fast_string_next, 0, 0),
+        MemIoOp::Getstate => (memio_fast_string_getstate, 0, 0),
+        MemIoOp::Setstate => (memio_fast_string_setstate, 1, 1),
+        _ => return None,
+    };
+    Some(entry)
+}
+
+pub(crate) fn memio_fast_lookup(
+    obj: i64,
+    method: &[u8],
+) -> Option<(MemIoFastHandler, u8, u8)> {
+    let class = value::as_instance(obj)?.class;
+    let bytes_exact = BYTES_IO_CACHE.exact(class);
+    let string_exact = !bytes_exact && STRING_IO_CACHE.exact(class);
+    if !bytes_exact && !string_exact {
+        return None;
+    }
+    let method = std::str::from_utf8(method).ok()?;
+    if bytes_exact {
+        let op = bytes_io_op(method)?;
+        if !bytes_io_method_valid(op) {
+            return None;
+        }
+        bytes_io_fast_entry(op)
+    } else {
+        let op = string_io_op(method)?;
+        if !string_io_method_valid(op) {
+            return None;
+        }
+        string_io_fast_entry(op)
     }
 }
 

@@ -13,6 +13,7 @@ pub(crate) mod format;
 pub(crate) mod globals;
 pub(crate) mod iter;
 pub(crate) mod methods;
+pub(crate) mod native_fast;
 pub(crate) mod ops;
 pub(crate) mod sort;
 pub(crate) mod template;

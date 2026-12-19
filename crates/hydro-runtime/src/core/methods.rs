@@ -120,6 +120,35 @@ fn complex_reduce_value(real: f64, imag: f64) -> i64 {
     result
 }
 
+/// Runs a cached native fast plan for a dynamic call. `None` means no plan
+/// matched, the argument count is outside the plan's range, the argument
+/// buffer is malformed, or the handler declined; the caller falls through to
+/// the generic dispatcher so exact errors and oddities are preserved.
+#[inline]
+fn try_native_fast_call(
+    obj: i64,
+    bytes: &[u8],
+    raw_name_ptr: usize,
+    argc: usize,
+    argv: *const i64,
+) -> Option<i64> {
+    let (handler, min_args, max_args) =
+        crate::core::native_fast::lookup_plan(obj, bytes, raw_name_ptr)?;
+    if argc < usize::from(min_args) || argc > usize::from(max_args) {
+        return None;
+    }
+    let args: &[i64] = if argc == 0 {
+        &[]
+    } else {
+        if argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>() {
+            return None;
+        }
+        // SAFETY: argc/argv validated above; caller contract.
+        unsafe { std::slice::from_raw_parts(argv, argc) }
+    };
+    handler(obj, args)
+}
+
 pub(crate) fn call(
     obj: i64,
     name: *const u8,
@@ -135,11 +164,154 @@ pub(crate) fn call(
             return match try_cached_plain_method_call(obj, state, bytes, name as usize, argc, argv)
             {
                 Ok(result) => result,
-                Err(probe) => call_slow(obj, name, name_len, argc, argv, instance_state, probe),
+                Err(probe) => {
+                    if name_len <= crate::core::native_fast::MAX_NAME {
+                        if let Some(result) =
+                            try_native_fast_call(obj, bytes, name as usize, argc, argv)
+                        {
+                            return result;
+                        }
+                    }
+                    call_slow(obj, name, name_len, argc, argv, instance_state, probe)
+                }
             };
+        }
+    } else if !name.is_null()
+        && name_len > 0
+        && name_len <= crate::core::native_fast::MAX_NAME
+        && value::is_plain_builtin(obj)
+    {
+        // SAFETY: the ABI contract guarantees `name..name+name_len` readable.
+        let bytes = unsafe { std::slice::from_raw_parts(name, name_len) };
+        if let Some(result) = try_native_fast_call(obj, bytes, name as usize, argc, argv) {
+            return result;
         }
     }
     call_slow(obj, name, name_len, argc, argv, instance_state, 0)
+}
+
+// Native fast handlers (`native_fast::resolve_plan`). Each mirrors the
+// corresponding generic method arm exactly; `None` falls back to the generic
+// dispatcher for exact diagnostics or unusual operands.
+
+/// `list.append(value)`: exactly one argument, plain list receiver.
+pub(crate) fn native_list_append(obj: i64, args: &[i64]) -> Option<i64> {
+    if args.len() != 1 {
+        return None;
+    }
+    if let Some(mut items) = value::list_items_mut(obj) {
+        items.push(args[0]);
+        crate::heap::write_barrier_edge(obj, args[0]);
+    }
+    Some(NONE)
+}
+
+/// `dict.get(key, default=None)`: 1 or 2 arguments, plain dict receiver. Runs
+/// under the call-budget guard because key hashing/equality can invoke user
+/// `__hash__`/`__eq__`; a pending exception from them is left untouched.
+pub(crate) fn native_dict_get(obj: i64, args: &[i64]) -> Option<i64> {
+    if args.is_empty() || args.len() > 2 {
+        return None;
+    }
+    let Some(_recursion) = crate::fiber::enter_python_call() else {
+        return Some(crate::fiber::recursion_error());
+    };
+    if let Some(err) = check_hashable(args[0]) {
+        return Some(err);
+    }
+    let found = value::dict_data(obj).and_then(|dict| {
+        dict.find(args[0])
+            .map(|position| dict.entries()[position].1)
+    });
+    Some(match found {
+        Some(value) => value,
+        None => {
+            if args.len() == 2 {
+                args[1]
+            } else {
+                NONE
+            }
+        }
+    })
+}
+
+/// `str.upper()`: zero arguments, plain str receiver; owns the result before
+/// the `str` allocation so no borrowed payload survives it.
+pub(crate) fn native_str_upper(obj: i64, args: &[i64]) -> Option<i64> {
+    if !args.is_empty() {
+        return None;
+    }
+    let upper = {
+        let text = value::as_str(obj)?;
+        text.to_uppercase()
+    };
+    Some(value::str_alloc(upper))
+}
+
+/// `str.lower()`: zero arguments, plain str receiver.
+pub(crate) fn native_str_lower(obj: i64, args: &[i64]) -> Option<i64> {
+    if !args.is_empty() {
+        return None;
+    }
+    let lower = {
+        let text = value::as_str(obj)?;
+        text.to_lowercase()
+    };
+    Some(value::str_alloc(lower))
+}
+
+enum BytearrayExtendSource {
+    Borrowed(&'static [u8]),
+    Owned(Vec<u8>),
+}
+
+impl BytearrayExtendSource {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            BytearrayExtendSource::Borrowed(bytes) => bytes,
+            BytearrayExtendSource::Owned(bytes) => bytes.as_slice(),
+        }
+    }
+}
+
+/// `bytearray.extend(source)`: exactly one argument, plain bytearray receiver.
+/// Only a plain `bytes`/`bytearray` operand uses the fast path; every other
+/// operand (memoryview, iterable, `__buffer__` instance, `str`, ...) declines
+/// so the generic buffer-protocol/iteration/error path runs unchanged.
+pub(crate) fn native_bytearray_extend(obj: i64, args: &[i64]) -> Option<i64> {
+    if args.len() != 1 {
+        return None;
+    }
+    let arg = args[0];
+    let original_len = value::as_bytearray(obj).map(Vec::len)?;
+    let source = if let Some(bytes) = value::plain_bytes(arg) {
+        BytearrayExtendSource::Borrowed(bytes)
+    } else if value::as_instance(arg).is_none() {
+        let bytes = value::as_bytearray(arg)?;
+        if arg == obj {
+            // `ba.extend(ba)` appends one snapshot of the original contents.
+            BytearrayExtendSource::Owned(bytes.clone())
+        } else {
+            BytearrayExtendSource::Borrowed(bytes.as_slice())
+        }
+    } else {
+        return None;
+    };
+    let bytes = source.as_slice();
+    let current_len = value::as_bytearray(obj).map(Vec::len).unwrap_or(0);
+    match value::bytearray_bytes_mut(obj) {
+        Some(target) => {
+            if current_len > original_len {
+                let at = original_len.min(target.len());
+                target.splice(at..at, bytes.iter().copied());
+            } else {
+                target.extend_from_slice(bytes);
+            }
+            Some(NONE)
+        }
+        None => None,
+    }
 }
 
 /// `plain_probe` records what the cached plain-instance prelude observed:
@@ -4308,8 +4480,16 @@ pub(crate) fn call_kw(
             "sort" => (&["key", "reverse"], 0),
             _ => return keywords.reject("list", method),
         };
+        if method == "sort" && !args.is_empty() {
+            return type_error("sort() takes no positional arguments".to_string());
+        }
         if let Err(err) = keywords.bind("list", method, params, min_args, &mut args) {
             return err;
+        }
+        if method == "sort" {
+            let key = args.first().copied().unwrap_or(NONE);
+            let reverse = args.get(1).copied().unwrap_or(value::FALSE);
+            return crate::core::sort::list_sort(obj, key, reverse);
         }
         return list_method(obj, method, args.as_slice());
     }
@@ -8146,6 +8326,19 @@ fn plain_method_receiver_tail(obj: i64, bytes: &[u8]) -> bool {
     crate::modules::io::memio_plain_method(obj, name)
 }
 
+/// Cached wrapper around [`plain_method_receiver_tail`] for receivers whose
+/// method surface depends only on class/kind and the name bytes (exact
+/// `deque`/memory-io classes). Only positive answers are stored here so a
+/// cached negative never bypasses the plain receiver cache's shape
+/// revalidation for a user-defined class. User-instance paths that already
+/// hit the plain receiver cache never probe this cache.
+#[inline]
+fn plain_method_receiver_tail_cached(obj: i64, bytes: &[u8]) -> bool {
+    crate::core::native_fast::predicate_tail_or_compute(obj, bytes, || {
+        plain_method_receiver_tail(obj, bytes)
+    })
+}
+
 /// Plain-instance cache miss for `plain_method_receiver_bytes`.
 #[cold]
 #[inline(never)]
@@ -8161,7 +8354,8 @@ fn plain_method_receiver_instance_miss(
         // semantics in getattr that a direct method dispatch must preserve.
         return false;
     }
-    if plain_class_epoch(class, epoch) {
+    let plain = plain_class_epoch(class, epoch);
+    if plain {
         let raw_name_ptr = bytes.as_ptr() as usize;
         let plan = method_dispatch_plan_for_bytes(class, raw_name_ptr, bytes);
         let answer = plan.plain && plan.receiver_plain;
@@ -8171,6 +8365,7 @@ fn plain_method_receiver_instance_miss(
         if answer {
             return true;
         }
+        return plain_method_receiver_tail_cached(obj, bytes);
     }
     plain_method_receiver_tail(obj, bytes)
 }
@@ -8199,13 +8394,31 @@ fn plain_method_receiver_instance_miss(
 /// observably identical to evaluating them before the method call.
 pub(crate) fn plain_method_receiver_bytes(obj: i64, bytes: &[u8]) -> bool {
     let Some(state) = value::as_instance(obj) else {
-        return plain_method_receiver_non_instance(obj, bytes);
+        return crate::core::native_fast::predicate_or_compute(obj, bytes, || {
+            plain_method_receiver_non_instance(obj, bytes)
+        });
     };
-    if instance_has_special_payload_attrs(obj, &state.attrs) {
-        if is_special_receiver_name(bytes) {
-            return false;
+    let has_reserved = state.attrs.may_have_reserved_attrs();
+    if has_reserved {
+        // Instances carrying reserved attributes include exact `BytesIO`/
+        // `StringIO` and `deque` instances plus builtin subclass payloads.
+        // Their predicate answers are class-keyed, so a cached entry skips
+        // the payload probes, plain-class lookup and name decoding entirely.
+        // Reserved-attribute-free user instances take the unchanged plain
+        // cache path below without probing this cache.
+        if let Some(answer) = crate::core::native_fast::predicate_lookup(obj, bytes) {
+            return answer;
         }
-        return plain_method_receiver_tail(obj, bytes);
+        if instance_native_payload_present(obj) {
+            if is_special_receiver_name(bytes) {
+                return false;
+            }
+            // For payload instances the answer is the native tail surface;
+            // class/epoch/name keying makes caching both answers safe.
+            return crate::core::native_fast::predicate_or_compute(obj, bytes, || {
+                plain_method_receiver_tail(obj, bytes)
+            });
+        }
     }
     let class = state.class;
     let heap_generation = crate::heap::generation();
@@ -8218,7 +8431,7 @@ pub(crate) fn plain_method_receiver_bytes(obj: i64, bytes: &[u8]) -> bool {
         epoch,
     ) {
         Some(true) => true,
-        Some(false) => plain_method_receiver_tail(obj, bytes),
+        Some(false) => plain_method_receiver_tail_cached(obj, bytes),
         None => plain_method_receiver_instance_miss(obj, class, bytes, heap_generation, epoch),
     }
 }
@@ -9529,6 +9742,8 @@ fn container_subclass_type_name(obj: i64) -> Option<&'static str> {
         Some("tuple")
     } else if value::set_data(obj).is_some() {
         Some("set")
+    } else if value::as_bytearray(obj).is_some() {
+        Some("bytearray")
     } else {
         None
     }
@@ -9540,6 +9755,7 @@ fn container_method(type_name: &str, receiver: i64, method: &str, args: &[i64]) 
     match type_name {
         "list" => list_method(receiver, method, args),
         "tuple" => tuple_method(receiver, method, args),
+        "bytearray" => bytearray_method(receiver, method, args),
         _ => set_method(receiver, method, args),
     }
 }
@@ -15013,31 +15229,53 @@ fn fast_slice_bound_default(arg: Option<&i64>, length: usize, default: usize) ->
     }
 }
 
-/// Borrowed-argument fast paths for the read-only `str` searches and prefix
+/// Shared operation selector for the borrowed `str` search/prefix fast path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StrSearchOp {
+    Startswith,
+    Endswith,
+    Find,
+    Index,
+    Rfind,
+    Rindex,
+    Count,
+}
+
+impl StrSearchOp {
+    #[inline]
+    fn from_method(method: &str) -> Option<StrSearchOp> {
+        match method {
+            "startswith" => Some(StrSearchOp::Startswith),
+            "endswith" => Some(StrSearchOp::Endswith),
+            "find" => Some(StrSearchOp::Find),
+            "index" => Some(StrSearchOp::Index),
+            "rfind" => Some(StrSearchOp::Rfind),
+            "rindex" => Some(StrSearchOp::Rindex),
+            "count" => Some(StrSearchOp::Count),
+            _ => None,
+        }
+    }
+}
+
+fn str_search_result_op(op: StrSearchOp, position: i64) -> i64 {
+    if position < 0 && matches!(op, StrSearchOp::Index | StrSearchOp::Rindex) {
+        return exc::raise_with_message(VALUE_ERROR, "substring not found");
+    }
+    ops::int_result(position)
+}
+
+/// Borrowed-argument fast path for the read-only `str` searches and prefix
 /// tests. The generic `str_method` copies the receiver into an owned `String`
-/// and materialises `Vec<char>` windows on every call; these methods run on
-/// the borrowed `StrData` and avoid per-call copies for the overwhelmingly
-/// common ASCII/plain-string case. Anything unusual (str subclasses, tuple
-/// prefixes, invalid bounds) returns `None` so the full dispatcher keeps
-/// exact CPython diagnostics.
-fn fast_str_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> Option<i64> {
-    if !matches!(
-        method,
-        "startswith" | "endswith" | "find" | "index" | "rfind" | "rindex" | "count"
-    ) || value::as_instance(obj).is_some()
-    {
+/// and materialises `Vec<char>` windows on every call; this runs on the
+/// borrowed `StrData` and avoids per-call copies for the overwhelmingly common
+/// ASCII/plain-string case. Anything unusual (str subclasses, tuple prefixes,
+/// invalid bounds) returns `None` so the full dispatcher keeps exact CPython
+/// diagnostics.
+fn fast_str_search(obj: i64, op: StrSearchOp, args: &[i64]) -> Option<i64> {
+    if value::as_instance(obj).is_some() || args.is_empty() || args.len() > 3 {
         return None;
     }
     let text_data = value::as_str_data(obj)?;
-    if argc == 0 || argc > 3 {
-        return None;
-    }
-    if argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>() {
-        return None;
-    }
-    // SAFETY: the ABI guarantees `argv..argv+argc` is readable for positional
-    // calls; the bounds above mirror the generic wrapper's validation.
-    let args = unsafe { std::slice::from_raw_parts(argv, argc) };
     let text = text_data.as_str();
     let ascii = text_data.is_ascii();
     let length = text_data.char_len();
@@ -15048,8 +15286,8 @@ fn fast_str_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> Opt
             char_offset(text, index)
         }
     };
-    match method {
-        "startswith" | "endswith" => {
+    match op {
+        StrSearchOp::Startswith | StrSearchOp::Endswith => {
             let prefix_data = value::as_str_data(args[0])?;
             let start = fast_slice_bound_default(args.get(1), length, 0)?;
             let end = fast_slice_bound_default(args.get(2), length, length)?;
@@ -15057,17 +15295,21 @@ fn fast_str_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> Opt
                 return Some(value::FALSE);
             }
             let window = &text[char_to_byte(start)..char_to_byte(end)];
-            let matched = if method == "startswith" {
+            let matched = if op == StrSearchOp::Startswith {
                 window.starts_with(prefix_data.as_str())
             } else {
                 window.ends_with(prefix_data.as_str())
             };
             Some(value::bool_value(matched))
         }
-        "find" | "index" | "rfind" | "rindex" | "count" => {
+        StrSearchOp::Find
+        | StrSearchOp::Index
+        | StrSearchOp::Rfind
+        | StrSearchOp::Rindex
+        | StrSearchOp::Count => {
             let pattern_data = value::as_str_data(args[0])?;
             let pattern = pattern_data.as_str();
-            let from_right = matches!(method, "rfind" | "rindex");
+            let from_right = matches!(op, StrSearchOp::Rfind | StrSearchOp::Rindex);
             let limit = i64::try_from(length).unwrap_or(i64::MAX);
             let parse_bound = |value: i64| -> Option<i64> {
                 let index = value::as_integer(value)?;
@@ -15088,14 +15330,14 @@ fn fast_str_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> Opt
             };
             let (start, end) = (start as usize, end as usize);
             if start > end {
-                return Some(if method == "count" {
+                return Some(if op == StrSearchOp::Count {
                     ops::int_result(0)
                 } else {
-                    str_search_result(method, -1)
+                    str_search_result_op(op, -1)
                 });
             }
             let window = &text[char_to_byte(start)..char_to_byte(end)];
-            if method == "count" {
+            if op == StrSearchOp::Count {
                 let total = window.matches(pattern).count();
                 return Some(ops::int_result(total as i64));
             }
@@ -15112,10 +15354,58 @@ fn fast_str_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> Opt
                         window[..byte].chars().count()
                     }) as i64
             });
-            Some(str_search_result(method, position))
+            Some(str_search_result_op(op, position))
         }
-        _ => None,
     }
+}
+
+/// Borrowed-argument fast path wrapper used by the generic dispatcher.
+fn fast_str_method(obj: i64, method: &str, argc: usize, argv: *const i64) -> Option<i64> {
+    let op = StrSearchOp::from_method(method)?;
+    if value::as_instance(obj).is_some() || argc == 0 || argc > 3 {
+        return None;
+    }
+    if argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>() {
+        return None;
+    }
+    // SAFETY: the ABI guarantees `argv..argv+argc` is readable for positional
+    // calls; the bounds above mirror the generic wrapper's validation.
+    let args = unsafe { std::slice::from_raw_parts(argv, argc) };
+    fast_str_search(obj, op, args)
+}
+
+macro_rules! str_search_handler {
+    ($name:ident, $op:ident) => {
+        fn $name(obj: i64, args: &[i64]) -> Option<i64> {
+            fast_str_search(obj, StrSearchOp::$op, args)
+        }
+    };
+}
+
+str_search_handler!(native_str_startswith, Startswith);
+str_search_handler!(native_str_endswith, Endswith);
+str_search_handler!(native_str_find, Find);
+str_search_handler!(native_str_index, Index);
+str_search_handler!(native_str_rfind, Rfind);
+str_search_handler!(native_str_rindex, Rindex);
+str_search_handler!(native_str_count, Count);
+
+/// Resolves a cached plan for one of the seven read-only `str` search/prefix
+/// methods over raw method-name bytes.
+pub(crate) fn native_str_search_plan(
+    bytes: &[u8],
+) -> Option<(crate::core::native_fast::NativeFastHandler, u8, u8)> {
+    let handler = match bytes {
+        b"startswith" => native_str_startswith as crate::core::native_fast::NativeFastHandler,
+        b"endswith" => native_str_endswith as crate::core::native_fast::NativeFastHandler,
+        b"find" => native_str_find as crate::core::native_fast::NativeFastHandler,
+        b"index" => native_str_index as crate::core::native_fast::NativeFastHandler,
+        b"rfind" => native_str_rfind as crate::core::native_fast::NativeFastHandler,
+        b"rindex" => native_str_rindex as crate::core::native_fast::NativeFastHandler,
+        b"count" => native_str_count as crate::core::native_fast::NativeFastHandler,
+        _ => return None,
+    };
+    Some((handler, 1, 3))
 }
 
 fn str_method(obj: i64, s: String, method: &str, args: &[i64]) -> i64 {
@@ -16918,19 +17208,19 @@ fn bytes_class_method(obj: i64, method: &str, args: &[i64], keywords: &[(String,
                         "descriptor '{method}' of 'bytes' object needs an argument"
                     ));
                 };
-                if value::as_bytes(receiver).is_none() {
-                    return type_error(format!(
+                let roots = crate::heap::root_values(args);
+                let result = match value::as_bytes(receiver) {
+                    Some(bytes) => {
+                        let snapshot = value::as_bytearray(receiver).map(|_| bytes.to_vec());
+                        bytes_method(receiver, snapshot.as_deref().unwrap_or(bytes), method, rest)
+                    }
+                    None => type_error(format!(
                         "descriptor '{method}' for 'bytes' objects doesn't apply to a '{}' object",
                         value::type_name_of(receiver)
-                    ));
-                }
-                return call(
-                    receiver,
-                    method.as_ptr(),
-                    method.len(),
-                    rest.len(),
-                    rest.as_ptr(),
-                );
+                    )),
+                };
+                crate::heap::release_roots(roots);
+                return result;
             }
             attribute_error(obj, method)
         }
@@ -19259,14 +19549,13 @@ fn list_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             obj
         }
         "sort" => {
-            if let Some(err) = check_arity("list", method, args.len(), 0, 2) {
-                return err;
+            if !args.is_empty() {
+                return type_error("sort() takes no positional arguments".to_string());
             }
-            let key = args.first().copied().unwrap_or(NONE);
-            let reverse = args.get(1).copied().unwrap_or(value::FALSE);
             // In-place, stable, with CPython's mutation detection around the
-            // callbacks (the receiver is empty while they run).
-            crate::core::sort::list_sort(obj, key, reverse)
+            // callbacks (the receiver is empty while they run). Keyword
+            // sorting is handled by `call_kw`, which binds `key`/`reverse`.
+            crate::core::sort::list_sort(obj, NONE, value::FALSE)
         }
         "append" => {
             if let Some(err) = check_arity("list", method, args.len(), 1, 1) {
@@ -19997,8 +20286,14 @@ fn dict_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             crate::ops::int_result(value::dict_data(obj).map_or(0, |dict| dict.len() as i64))
         }
         "get" => {
-            if let Some(err) = check_arity("dict", method, args.len(), 1, 2) {
-                return err;
+            if args.is_empty() {
+                return type_error("get expected at least 1 argument, got 0".to_string());
+            }
+            if args.len() > 2 {
+                return type_error(format!(
+                    "get expected at most 2 arguments, got {}",
+                    args.len()
+                ));
             }
             if let Some(err) = check_hashable(args[0]) {
                 return err;
@@ -20053,6 +20348,15 @@ fn dict_method(obj: i64, method: &str, args: &[i64]) -> i64 {
         "pop" => {
             if let Some(err) = check_arity("dict", method, args.len(), 1, 2) {
                 return err;
+            }
+            // CPython reports the missing key before hashing it when the dict
+            // is empty: `{}.pop([])` raises `KeyError([])`, not TypeError.
+            if value::dict_data(obj).is_some_and(|dict| dict.live_entries().next().is_none()) {
+                return if args.len() == 2 {
+                    args[1]
+                } else {
+                    exc::raise_key_error(args[0])
+                };
             }
             if let Some(err) = check_hashable(args[0]) {
                 return err;
@@ -20494,7 +20798,14 @@ fn dict_fromkeys(receiver: i64, rest: &[i64]) -> i64 {
         ));
     };
     if class != NONE {
-        let instance = value::instance_new(class);
+        // CPython constructs the subclass through `cls()`, running its
+        // `__init__`, and then fills the resulting mapping.
+        let class_roots = crate::heap::root_values(std::slice::from_ref(&class));
+        let instance = crate::builtins::call(class, 0, std::ptr::null());
+        crate::heap::release_roots(class_roots);
+        if exc::pending() {
+            return instance;
+        }
         let roots = crate::heap::root_values(std::slice::from_ref(&instance));
         let storage = value::native_dict_data(instance, true).unwrap_or(NONE);
         let filled = dict_store_keys(storage, source, default);
@@ -26096,7 +26407,9 @@ mod tests {
         );
 
         reset();
-        invoke(dict(&[]), "pop", &[dict(&[])]);
+        // A non-empty dict hashes the key before looking it up; an empty dict
+        // raises KeyError first, like CPython.
+        invoke(dict(&[(string("a"), int(1))]), "pop", &[dict(&[])]);
         assert_eq!(error_tag(), crate::exc::TYPE_ERROR as i64);
         assert_eq!(
             message(),
