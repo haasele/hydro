@@ -1,6 +1,6 @@
 --- a/asyncio/base_events.py
 +++ b/asyncio/base_events.py
-@@ -67,7 +67,71 @@
+@@ -67,7 +67,81 @@
  # Maximum timeout passed to select to avoid OS limitations
  MAXIMUM_SELECT_TIMEOUT = 24 * 3600
  
@@ -40,10 +40,20 @@
 +    import _asyncio as _aio_helpers
 +    _deque_popleft = _aio_helpers._hydro_deque_popleft
 +    _run_ready_batch = _aio_helpers._hydro_run_ready_batch
++    try:
++        _run_once_io = _aio_helpers._hydro_run_once_io
++    except AttributeError:
++        _run_once_io = None
++    try:
++        _run_forever_io = _aio_helpers._hydro_run_forever_io
++    except (AttributeError, ImportError):
++        _run_forever_io = None
 +except (ImportError, AttributeError):
 +    def _deque_popleft(ready):
 +        return ready.popleft()
 +    _run_ready_batch = None
++    _run_once_io = None
++    _run_forever_io = None
 +
 +
 +def _process_events_is_noop(loop):
@@ -72,16 +82,17 @@
  def _format_handle(handle):
      cb = handle._callback
      if isinstance(getattr(cb, '__self__', None), tasks.Task):
-@@ -418,6 +482,8 @@
+@@ -418,6 +492,9 @@
  class BaseEventLoop(events.AbstractEventLoop):
  
      def __init__(self):
 +        self._hydro_fast_poll = False
++        self._hydro_native_epoll = False
 +        self._hydro_process_events_overridden = False
          self._timer_cancelled_count = 0
          self._closed = False
          self._stopping = False
-@@ -449,6 +515,12 @@
+@@ -449,6 +526,26 @@
          # Set to True when `loop.shutdown_default_executor` is called.
          self._executor_shutdown_called = False
  
@@ -89,12 +100,26 @@
 +        if name == '_process_events':
 +            object.__setattr__(self, '_hydro_process_events_overridden', True)
 +            object.__setattr__(self, '_hydro_fast_poll', False)
++            object.__setattr__(self, '_hydro_native_epoll', False)
++        elif name == '_debug':
++            object.__setattr__(self, name, value)
++            self._refresh_native_epoll()
++            return
++        elif name == '_selector':
++            object.__setattr__(self, '_hydro_fast_poll', False)
++            object.__setattr__(self, '_hydro_native_epoll', False)
++            object.__setattr__(self, name, value)
++            self._refresh_native_epoll()
++            return
 +        object.__setattr__(self, name, value)
++
++    def _refresh_native_epoll(self):
++        self._hydro_native_epoll = False
 +
      def __repr__(self):
          return (
              f'<{self.__class__.__name__} running={self.is_running()} '
-@@ -457,9 +529,9 @@
+@@ -457,9 +554,9 @@
  
      def create_future(self):
          """Create a Future object attached to the loop."""
@@ -106,19 +131,33 @@
          """Schedule or begin executing a coroutine object.
  
          Return a task object.
-@@ -673,9 +745,10 @@
+@@ -673,9 +770,24 @@
      def run_forever(self):
          """Run until stop() is called."""
          self._run_forever_setup()
 +        run_once = self._run_once
++        canonical_run_once = (
++            getattr(type(self), '_run_once', None) is BaseEventLoop._run_once and
++            getattr(run_once, '__func__', None) is BaseEventLoop._run_once and
++            getattr(run_once, '__self__', None) is self)
          try:
              while True:
 -                self._run_once()
++                if (_run_forever_io is not None and canonical_run_once and
++                        not self._debug and
++                        not self._scheduled and
++                        getattr(self, '_hydro_native_epoll', False) and
++                        not getattr(self, '_hydro_fast_poll', False) and
++                        not getattr(self, '_hydro_process_events_overridden', False) and
++                        self._selector is not None):
++                    _run_forever_io(self, _Handle, _TimerHandle)
++                    if self._stopping:
++                        break
 +                run_once()
                  if self._stopping:
                      break
          finally:
-@@ -695,8 +768,8 @@
+@@ -695,8 +807,8 @@
          self._check_closed()
          self._check_running()
  
@@ -129,7 +168,7 @@
          if new_task:
              # An exception is raised if the future didn't complete, so there
              # is no need to log the "destroy pending task" message
-@@ -793,8 +866,9 @@
+@@ -793,8 +905,9 @@
              raise TypeError('delay must not be None')
          timer = self.call_at(self.time() + delay, callback, *args,
                               context=context)
@@ -141,7 +180,7 @@
          return timer
  
      def call_at(self, when, callback, *args, context=None):
-@@ -808,10 +882,11 @@
+@@ -808,10 +921,11 @@
          if self._debug:
              self._check_thread()
              self._check_callback(callback, 'call_at')
@@ -157,7 +196,7 @@
          timer._scheduled = True
          return timer
  
-@@ -830,8 +905,9 @@
+@@ -830,8 +944,9 @@
              self._check_thread()
              self._check_callback(callback, 'call_soon')
          handle = self._call_soon(callback, args, context)
@@ -169,7 +208,7 @@
          return handle
  
      def _check_callback(self, callback, method):
-@@ -845,9 +921,10 @@
+@@ -845,9 +960,10 @@
                  f'got {callback!r}')
  
      def _call_soon(self, callback, args, context):
@@ -183,7 +222,7 @@
          self._ready.append(handle)
          return handle
  
-@@ -873,12 +950,13 @@
+@@ -873,12 +989,13 @@
          self._check_closed()
          if self._debug:
              self._check_callback(callback, 'call_soon_threadsafe')
@@ -202,7 +241,7 @@
          self._write_to_self()
          return handle
  
-@@ -1988,55 +2066,96 @@
+@@ -1988,55 +2105,108 @@
          schedules the resulting callbacks, and finally schedules
          'call_later' callbacks.
          """
@@ -222,12 +261,16 @@
 -                    handle._scheduled = False
 -                else:
 -                    new_scheduled.append(handle)
-+        # Hydro fast path: ready work, no timers, non-debug and an idle
-+        # canonical selector. Run the batch natively and return without the
-+        # selector/timer bookkeeping below.
-+        if (_run_ready_batch is not None and not debug and ready and
-+                not scheduled and getattr(self, '_hydro_fast_poll', False)):
-+            _run_ready_batch(ready, _Handle, _TimerHandle)
++        # Hydro fast path: run one whole turn natively when the loop has no
++        # timers, debug is off, the selector is present and neither the
++        # fast-poll sentinel nor an instance `_process_events` override can
++        # change the polling semantics. The helper polls the selector, updates
++        # ready callbacks and runs the ready batch (and honours `_stopping`).
++        if (_run_once_io is not None and not debug and not scheduled and
++                not getattr(self, '_hydro_fast_poll', False) and
++                self._selector is not None and
++                not getattr(self, '_hydro_process_events_overridden', False)):
++            _run_once_io(self, _Handle, _TimerHandle)
 +            return
  
 -            heapq.heapify(new_scheduled)
@@ -239,6 +282,23 @@
 -                self._timer_cancelled_count -= 1
 -                handle = heapq.heappop(self._scheduled)
 -                handle._scheduled = False
++        # Hydro fast path: ready work, no timers, non-debug and an idle
++        # canonical selector. Run the batch natively and return without the
++        # selector/timer bookkeeping below.
++        if (_run_ready_batch is not None and not debug and ready and
++                not scheduled and getattr(self, '_hydro_fast_poll', False)):
++            _run_ready_batch(ready, _Handle, _TimerHandle)
++            return
+ 
+-        timeout = None
+-        if self._ready or self._stopping:
+-            timeout = 0
+-        elif self._scheduled:
+-            # Compute the desired timeout.
+-            timeout = self._scheduled[0]._when - self.time()
+-            if timeout > MAXIMUM_SELECT_TIMEOUT:
+-                timeout = MAXIMUM_SELECT_TIMEOUT
+-            elif timeout < 0:
 +        selector = self._selector
 +        selector_empty = False
 +        if not debug and getattr(self, '_hydro_fast_poll', False):
@@ -256,16 +316,7 @@
 +                    # self-pipe and it has no pending wakeup, so polling it
 +                    # cannot produce I/O events this turn.
 +                    selector_empty = _process_events_is_noop(self)
- 
--        timeout = None
--        if self._ready or self._stopping:
--            timeout = 0
--        elif self._scheduled:
--            # Compute the desired timeout.
--            timeout = self._scheduled[0]._when - self.time()
--            if timeout > MAXIMUM_SELECT_TIMEOUT:
--                timeout = MAXIMUM_SELECT_TIMEOUT
--            elif timeout < 0:
++
 +        # Hydro fast path: with debug off, no registered I/O descriptors and a
 +        # canonical no-op _process_events, polling an empty selector yields no
 +        # events. If there are no timers either, run the ready batch directly
@@ -342,7 +393,7 @@
  
          # This is the only place where callbacks are actually *called*.
          # All other places just add them to ready.
-@@ -2044,24 +2163,57 @@
+@@ -2044,24 +2214,57 @@
          # callbacks scheduled by callbacks run this time around --
          # they will be run the next time (after another I/O poll).
          # Use an idiom that is thread-safe without using locks.
@@ -416,7 +467,11 @@
          handle = None  # Needed to break cycles when an exception occurs.
  
      def _set_coroutine_origin_tracking(self, enabled):
-@@ -2087,3 +2239,10 @@
+@@ -2084,6 +2287,14 @@
+ 
+     def set_debug(self, enabled):
+         self._debug = enabled
++        self._refresh_native_epoll()
  
          if self.is_running():
              self.call_soon_threadsafe(self._set_coroutine_origin_tracking, enabled)

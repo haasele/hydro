@@ -742,20 +742,17 @@ fn clear_cloexec(fd: i32) {
     }
 }
 
-/// Reads exactly `buffer.len()` bytes, blocking. A peer that closed before
-/// sending anything is `Closed`; one that closed mid-frame is an I/O error.
-fn read_exact(fd: i32, buffer: &mut [u8], at_frame_start: bool) -> Result<(), MpError> {
+/// Reads exactly `len` bytes into `ptr`, which points at writable storage of
+/// at least `len` bytes. The storage need not be initialized: every byte is
+/// initialized before this returns `Ok`. A peer that closed before sending
+/// anything is `Closed`; one that closed mid-frame is an I/O error.
+fn read_exact_raw(fd: i32, ptr: *mut u8, len: usize, at_frame_start: bool) -> Result<(), MpError> {
     let mut filled = 0usize;
-    while filled < buffer.len() {
-        // SAFETY: the destination range lies inside `buffer`.
-        let read = unsafe {
-            libc::recv(
-                fd,
-                buffer[filled..].as_mut_ptr().cast::<libc::c_void>(),
-                buffer.len() - filled,
-                0,
-            )
-        };
+    while filled < len {
+        // SAFETY: the destination range lies inside the caller-provided
+        // writable buffer of `len` bytes.
+        let read =
+            unsafe { libc::recv(fd, ptr.add(filled).cast::<libc::c_void>(), len - filled, 0) };
         if read > 0 {
             filled += read as usize;
             continue;
@@ -776,15 +773,23 @@ fn read_exact(fd: i32, buffer: &mut [u8], at_frame_start: bool) -> Result<(), Mp
     Ok(())
 }
 
+/// Reads exactly `buffer.len()` bytes into an initialized buffer.
+fn read_exact(fd: i32, buffer: &mut [u8], at_frame_start: bool) -> Result<(), MpError> {
+    read_exact_raw(fd, buffer.as_mut_ptr(), buffer.len(), at_frame_start)
+}
+
 /// Waits until `fd` is ready. Returns `false` on timeout.
+///
+/// The wait is computed from the absolute deadline on every iteration, so an
+/// `EINTR` retry never restarts the full timeout. A zero remaining time still
+/// calls `poll(2)` with timeout `0` to report readiness without sleeping;
+/// non-zero remaining time is rounded up to whole milliseconds so the call
+/// waits at least until the deadline.
 fn poll_until(fd: i32, events: i16, deadline: Instant) -> Result<bool, MpError> {
     loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return Ok(false);
-        }
-        let remaining = deadline - now;
-        let timeout_ms = (remaining.as_millis().min(i32::MAX as u128) as i32).max(1);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout_ms =
+            (remaining.as_nanos().saturating_add(999_999) / 1_000_000).min(i32::MAX as u128) as i32;
         let mut pollfd = libc::pollfd {
             fd,
             events,
@@ -820,7 +825,9 @@ pub(crate) fn read_frame(
     timeout: Option<Duration>,
 ) -> Result<Vec<u8>, MpError> {
     if !block {
-        if !poll_until(fd, libc::POLLIN, Instant::now() + Duration::from_millis(1))? {
+        // Probe readiness immediately: a zero-length deadline makes
+        // `poll_until` issue `poll(2)` with timeout 0 instead of sleeping.
+        if !poll_until(fd, libc::POLLIN, Instant::now())? {
             return Err(MpError::Empty);
         }
     } else if let Some(limit) = timeout {
@@ -834,17 +841,29 @@ pub(crate) fn read_frame(
     if len > MAX_FRAME {
         return Err(MpError::Io("queue frame is too large".to_string()));
     }
-    let mut frame = Vec::new();
+    // Allocate the payload capacity without zeroing it first; `read_exact_raw`
+    // initializes every byte before `set_len` exposes the slice.
+    let mut frame: Vec<u8> = Vec::new();
     frame
         .try_reserve_exact(len)
         .map_err(|_| MpError::Io("queue frame is too large".to_string()))?;
-    frame.resize(len, 0);
-    read_exact(fd, &mut frame, false)?;
+    {
+        let spare = frame.spare_capacity_mut();
+        debug_assert!(spare.len() >= len);
+        // SAFETY: `spare` provides `len` writable bytes; `read_exact_raw`
+        // initializes all of them before returning `Ok`.
+        read_exact_raw(fd, spare.as_mut_ptr().cast::<u8>(), len, false)?;
+    }
+    // SAFETY: every byte of the payload was initialized above.
+    unsafe {
+        frame.set_len(len);
+    }
     Ok(frame)
 }
 
 /// Sends one chunk, retrying `EINTR`/partial writes. `nonblock` surfaces
 /// `EAGAIN` as [`MpError::Full`].
+#[cfg(not(unix))]
 fn send_chunk(fd: i32, data: &[u8], nonblock: bool) -> Result<usize, MpError> {
     let flags = send_flags(nonblock);
     loop {
@@ -901,6 +920,80 @@ fn send_flags(nonblock: bool) -> i32 {
     }
 }
 
+/// Sends one portion of a framed payload (`header` followed by `payload`)
+/// starting at the logical byte `offset`. On Unix this uses a scatter/gather
+/// `sendmsg(2)` so the payload is never concatenated into a temporary frame;
+/// partial writes return the number of bytes consumed at the front of the
+/// header+payload stream.
+#[cfg(unix)]
+fn send_frame_chunk(
+    fd: i32,
+    header: &[u8; 4],
+    payload: &[u8],
+    offset: usize,
+    nonblock: bool,
+) -> Result<usize, MpError> {
+    let flags = send_flags(nonblock);
+    let mut iov = [
+        libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        },
+        libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        },
+    ];
+    let mut count = 0usize;
+    if offset < header.len() {
+        iov[count].iov_base = header[offset..].as_ptr() as *mut libc::c_void;
+        iov[count].iov_len = header.len() - offset;
+        count += 1;
+    }
+    let payload_offset = offset.saturating_sub(header.len());
+    if payload_offset < payload.len() {
+        iov[count].iov_base = payload[payload_offset..].as_ptr() as *mut libc::c_void;
+        iov[count].iov_len = payload.len() - payload_offset;
+        count += 1;
+    }
+    loop {
+        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+        message.msg_iov = iov.as_mut_ptr();
+        message.msg_iovlen = count as _;
+        // SAFETY: every iovec points at readable bytes in `header`/`payload`
+        // for the duration of the call; the kernel validates the descriptor.
+        let written = unsafe { libc::sendmsg(fd, &message, flags) };
+        if written > 0 {
+            return Ok(written as usize);
+        }
+        if written == 0 {
+            return Err(MpError::Closed);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
+                return Err(MpError::Full)
+            }
+            _ => return Err(MpError::Io(format!("queue write: {error}"))),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn send_frame_chunk(
+    fd: i32,
+    header: &[u8; 4],
+    payload: &[u8],
+    offset: usize,
+    nonblock: bool,
+) -> Result<usize, MpError> {
+    let mut frame = Vec::with_capacity(header.len() + payload.len());
+    frame.extend_from_slice(header);
+    frame.extend_from_slice(payload);
+    send_chunk(fd, &frame[offset..], nonblock)
+}
+
 /// Writes one complete frame (header + payload). `state` must be locked by
 /// the caller.
 pub(crate) fn write_frame(
@@ -913,9 +1006,8 @@ pub(crate) fn write_frame(
         return Err(MpError::Io("queue frame is too large".to_string()));
     }
     let len = payload.len() as u32;
-    let mut frame = Vec::with_capacity(4 + payload.len());
-    frame.extend_from_slice(&len.to_le_bytes());
-    frame.extend_from_slice(payload);
+    let header = len.to_le_bytes();
+    let total = header.len() + payload.len();
 
     let mut offset = 0usize;
     // A non-blocking write (or one with a timeout) probes the socket without
@@ -927,10 +1019,10 @@ pub(crate) fn write_frame(
         None
     };
     loop {
-        match send_chunk(fd, &frame[offset..], send_nonblock) {
+        match send_frame_chunk(fd, &header, payload, offset, send_nonblock) {
             Ok(written) => {
                 offset += written;
-                if offset >= frame.len() {
+                if offset >= total {
                     return Ok(());
                 }
             }

@@ -15,9 +15,11 @@ use std::env;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(120);
+static WORKDIR_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
 struct RunResult {
     timed_out: bool,
@@ -255,7 +257,13 @@ fn first_difference(expected: &[u8], actual: &[u8]) -> String {
     )
 }
 
-fn run_module(root: &Path, tea: &Path, runtime: &Path, module: &str) -> Result<(), String> {
+fn run_module_variants(
+    root: &Path,
+    tea: &Path,
+    runtime: &Path,
+    module: &str,
+    env_variants: &[&[(&str, &str)]],
+) -> Result<(), String> {
     let program = root
         .join("tests")
         .join("modules")
@@ -268,7 +276,8 @@ fn run_module(root: &Path, tea: &Path, runtime: &Path, module: &str) -> Result<(
     let expected = fs::read(&expected_path)
         .map_err(|error| format!("{module}: cannot read {}: {error}", expected_path.display()))?;
 
-    let workdir = temp_root().join(format!("{module}-{}", std::process::id()));
+    let sequence = WORKDIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let workdir = temp_root().join(format!("{module}-{}-{sequence}", std::process::id()));
     let tmp = workdir.join("tmp");
     let cleanup = |workdir: &Path| {
         let _ = fs::remove_dir_all(workdir);
@@ -329,41 +338,70 @@ fn run_module(root: &Path, tea: &Path, runtime: &Path, module: &str) -> Result<(
         ));
     }
 
-    let mut run = Command::new("./program");
-    run.current_dir(&workdir);
-    module_env(root, &tmp, &mut run);
-    let run_result = match run_with_timeout(run, module, &workdir, "run", TIMEOUT) {
-        Ok(result) => result,
-        Err(error) => {
-            cleanup(&workdir);
-            return Err(format!("{module}: compiled program failed to run: {error}"));
-        }
+    let default_variant: &[(&str, &str)] = &[];
+    let variants: &[&[(&str, &str)]] = if env_variants.is_empty() {
+        std::slice::from_ref(&default_variant)
+    } else {
+        env_variants
     };
+    for (variant_index, extra_env) in variants.iter().enumerate() {
+        let mut run = Command::new("./program");
+        run.current_dir(&workdir);
+        module_env(root, &tmp, &mut run);
+        for &(key, value) in *extra_env {
+            run.env(key, value);
+        }
+        let stem = format!("run-{variant_index}");
+        let run_result = match run_with_timeout(run, module, &workdir, &stem, TIMEOUT) {
+            Ok(result) => result,
+            Err(error) => {
+                cleanup(&workdir);
+                return Err(format!("{module}: compiled program failed to run: {error}"));
+            }
+        };
+        let environment = if extra_env.is_empty() {
+            "default environment".to_string()
+        } else {
+            extra_env
+                .iter()
+                .map(|&(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        if run_result.timed_out {
+            cleanup(&workdir);
+            return Err(format!(
+                "{module}: program timed out after {}s under {environment} (stdout tail: {})",
+                TIMEOUT.as_secs(),
+                tail(&run_result.stdout, 8)
+            ));
+        }
+        if run_result.code != Some(0) {
+            cleanup(&workdir);
+            return Err(format!(
+                "{module}: program exited {:?} after {:.2}s under {environment}\nstderr:\n{}\nstdout:\n{}",
+                run_result.code,
+                run_result.elapsed.as_secs_f64(),
+                tail(&run_result.stderr, 20),
+                tail(&run_result.stdout, 20)
+            ));
+        }
+        if run_result.stdout != expected {
+            cleanup(&workdir);
+            return Err(format!(
+                "{module}: stdout differs from CPython 3.14.9 under {environment}\n{}\nstderr tail:\n{}",
+                first_difference(&expected, &run_result.stdout),
+                tail(&run_result.stderr, 8)
+            ));
+        }
+    }
     cleanup(&workdir);
-    if run_result.timed_out {
-        return Err(format!(
-            "{module}: program timed out after {}s (stdout tail: {})",
-            TIMEOUT.as_secs(),
-            tail(&run_result.stdout, 8)
-        ));
-    }
-    if run_result.code != Some(0) {
-        return Err(format!(
-            "{module}: program exited {:?} after {:.2}s\nstderr:\n{}\nstdout:\n{}",
-            run_result.code,
-            run_result.elapsed.as_secs_f64(),
-            tail(&run_result.stderr, 20),
-            tail(&run_result.stdout, 20)
-        ));
-    }
-    if run_result.stdout != expected {
-        return Err(format!(
-            "{module}: stdout differs from CPython 3.14.9\n{}\nstderr tail:\n{}",
-            first_difference(&expected, &run_result.stdout),
-            tail(&run_result.stderr, 8)
-        ));
-    }
     Ok(())
+}
+
+fn run_module(root: &Path, tea: &Path, runtime: &Path, module: &str) -> Result<(), String> {
+    let no_env: &[&[(&str, &str)]] = &[];
+    run_module_variants(root, tea, runtime, module, no_env)
 }
 
 fn gate_case(module: &str) {
@@ -371,6 +409,15 @@ fn gate_case(module: &str) {
     let tea = resolve_tea(&root);
     let runtime = runtime_library(&root);
     if let Err(error) = run_module(&root, &tea, &runtime, module) {
+        panic!("{error}");
+    }
+}
+
+fn gate_case_envs(module: &str, env_variants: &[&[(&str, &str)]]) {
+    let root = repo_root();
+    let tea = resolve_tea(&root);
+    let runtime = runtime_library(&root);
+    if let Err(error) = run_module_variants(&root, &tea, &runtime, module, env_variants) {
         panic!("{error}");
     }
 }
@@ -397,3 +444,13 @@ module_test!(textio_fast_matches_cpython, "textio_fast");
 module_test!(complex_fast_matches_cpython, "complex_fast");
 module_test!(instantiate_fast_matches_cpython, "instantiate_fast");
 module_test!(bulk_data_matches_cpython, "bulk_data");
+module_test!(net_latency_matches_cpython, "net_latency");
+module_test!(process_pool_pickle_matches_cpython, "process_pool_pickle");
+
+#[test]
+fn net_latency_gc_modes_matches_cpython() {
+    gate_case_envs(
+        "net_latency",
+        &[&[("HYDRO_GC_THRESHOLD", "50")], &[("HYDRO_GC_STRESS", "1")]],
+    );
+}

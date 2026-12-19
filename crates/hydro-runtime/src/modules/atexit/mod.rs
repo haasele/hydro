@@ -110,14 +110,14 @@ fn unregister(function: i64) -> i64 {
         state.entries.retain(|entry| {
             let keep = tuple_callback(entry.call) != Some(function);
             if !keep {
-                removed.push((entry.slot, entry.thread));
+                removed.push((entry.slot, entry.thread, entry.call));
             }
             keep
         });
         removed
     };
-    for (slot, thread) in removed {
-        release(slot, thread);
+    for (slot, thread, call) in removed {
+        release(slot, thread, call);
     }
     NONE
 }
@@ -129,10 +129,13 @@ fn tuple_callback(call: i64) -> Option<i64> {
 
 /// Releases a registration's root. Persistent slots belong to the thread
 /// that created them, so a foreign slot is left alone (its thread's
-/// registration or the next runtime reset drops it).
-fn release(slot: usize, thread: i64) {
+/// registration or the next runtime reset drops it). After a fork or runtime
+/// reset the slot may be gone or reused by a newer root, so removal is
+/// value-checked: a missing or mismatched slot is ignored instead of tripping
+/// the debug assertion.
+fn release(slot: usize, thread: i64, call: i64) {
     if slot != usize::MAX && heap::current_thread_id() == thread {
-        heap::remove_persistent_root(slot);
+        heap::release_persistent_root(slot, call);
     }
 }
 
@@ -177,7 +180,7 @@ fn run_exitfuncs() -> i64 {
             return NONE;
         };
         invoke(entry.call);
-        release(entry.slot, entry.thread);
+        release(entry.slot, entry.thread, entry.call);
         if exc::pending() {
             report_pending();
         }
@@ -191,7 +194,7 @@ fn clear() -> i64 {
         std::mem::take(&mut state.entries)
     };
     for entry in entries {
-        release(entry.slot, entry.thread);
+        release(entry.slot, entry.thread, entry.call);
     }
     NONE
 }
@@ -221,3 +224,41 @@ pub(crate) static DEF: ModuleDef = ModuleDef {
     call: Some(call),
     ..ModuleDef::EMPTY
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A forked child inherits the Rust-side atexit stack while the heap
+    /// resets its persistent-root tables. Clearing the inherited entries must
+    /// ignore the stale slots (and reused slots holding another value) rather
+    /// than tripping `remove_persistent_root`'s debug assertion.
+    #[test]
+    fn clear_after_fork_ignores_stale_persistent_slots() {
+        let _guard = heap::heap_reset_test_guard();
+        exc::init();
+        heap::reset();
+        exc::clear();
+
+        let function = value::native_function_new("atexit_test", "callback", 0);
+        assert_eq!(register(&[function]), function);
+        assert!(!exc::pending());
+        assert_eq!(state().entries.len(), 1);
+
+        // The child keeps the inherited atexit entries but rebuilds the heap
+        // registry: thread 1 now owns an empty persistent-root table.
+        heap::after_fork_child();
+        assert_eq!(call("_clear", &[]), NONE);
+        assert!(!exc::pending());
+        assert!(state().entries.is_empty());
+
+        // Releasing again is a harmless no-op.
+        assert_eq!(call("_clear", &[]), NONE);
+        assert_eq!(
+            call("_ncallbacks", &[]),
+            value::encode_int(0).expect("zero is a tagged int")
+        );
+        assert!(!exc::pending());
+        exc::clear();
+    }
+}

@@ -1511,7 +1511,9 @@ fn task_init_impl(
         if exc::pending() {
             return NONE;
         }
-        value::truthy(result) || is_hydro_sleep_awaitable(coro)
+        value::truthy(result)
+            || is_hydro_sleep_awaitable(coro)
+            || super::stream_await::is_stream_awaitable_subclass(coro)
     };
     if !is_coroutine {
         let message = format!("a coroutine was expected, got {}", value::repr(coro));

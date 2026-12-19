@@ -1,9 +1,62 @@
 --- a/asyncio/selector_events.py
 +++ b/asyncio/selector_events.py
-@@ -107,6 +107,32 @@
+@@ -20,6 +20,13 @@
+ except ImportError:  # pragma: no cover
+     ssl = None
+ 
++try:
++    _EPOLL_SELECTOR = selectors.EpollSelector
++    _EPOLL_SELECT = _EPOLL_SELECTOR.select
++except AttributeError:
++    _EPOLL_SELECTOR = None
++    _EPOLL_SELECT = None
++
+ from . import base_events
+ from . import constants
+ from . import events
+@@ -30,6 +37,14 @@
+ from . import trsock
+ from .log import logger
+ 
++try:
++    import _asyncio as _aio_helpers
++    _transport_read_ready = _aio_helpers._hydro_transport_read_ready
++    _transport_write = _aio_helpers._hydro_transport_write
++except (ImportError, AttributeError):
++    _transport_read_ready = None
++    _transport_write = None
++
+ _HAS_SENDMSG = hasattr(socket.socket, 'sendmsg')
+ 
+ if _HAS_SENDMSG:
+@@ -102,11 +117,57 @@
+         if self.is_closed():
+             return
+         self._close_self_pipe()
++        self._hydro_native_epoll = False
+         super().close()
+         if self._selector is not None:
              self._selector.close()
              self._selector = None
  
++    def _refresh_native_epoll(self):
++        """Recompute the native epoll polling sentinel."""
++        selector = getattr(self, '_selector', None)
++        if (getattr(self, '_debug', False) or selector is None or
++                _EPOLL_SELECT is None or
++                getattr(self, '_hydro_process_events_overridden', False)):
++            self._hydro_native_epoll = False
++            return
++        self._hydro_native_epoll = bool(
++            type(selector) is _EPOLL_SELECTOR and
++            getattr(type(selector), 'select', None) is _EPOLL_SELECT and
++            getattr(type(self), '_add_callback', None) is
++            base_events.BaseEventLoop._add_callback and
++            base_events._process_events_is_noop(self) and
++            hasattr(selector, '_selector') and
++            hasattr(selector, '_fd_to_key')
++        )
++
 +    def _refresh_fast_poll(self):
 +        """Recompute the empty-selector fast-path flag.
 +
@@ -11,6 +64,7 @@
 +        overridden ``_process_events`` sentinel change. The per-turn loop only
 +        reads ``self._hydro_fast_poll``.
 +        """
++        self._refresh_native_epoll()
 +        if (self._debug or self._selector is None or
 +                getattr(self, '_hydro_process_events_overridden', False)):
 +            self._hydro_fast_poll = False
@@ -33,17 +87,18 @@
      def _close_self_pipe(self):
          self._remove_reader(self._ssock.fileno())
          self._ssock.close()
-@@ -114,6 +140,9 @@
+@@ -114,6 +175,10 @@
          self._csock.close()
          self._csock = None
          self._internal_fds -= 1
 +        self._hydro_selfpipe_fd = None
 +        self._hydro_wakeup_pending = False
 +        self._hydro_fast_poll = False
++        self._hydro_native_epoll = False
  
      def _make_self_pipe(self):
          # A self-socket, really. :-)
-@@ -121,12 +150,18 @@
+@@ -121,12 +186,18 @@
          self._ssock.setblocking(False)
          self._csock.setblocking(False)
          self._internal_fds += 1
@@ -62,7 +117,7 @@
          while True:
              try:
                  data = self._ssock.recv(4096)
-@@ -137,6 +172,7 @@
+@@ -137,6 +208,7 @@
                  continue
              except BlockingIOError:
                  break
@@ -70,7 +125,7 @@
  
      def _write_to_self(self):
          # This may be called from a different thread, possibly after
-@@ -148,8 +184,10 @@
+@@ -148,8 +220,10 @@
          if csock is None:
              return
  
@@ -81,7 +136,7 @@
          except OSError:
              if self._debug:
                  logger.debug("Fail to write a null byte into the "
-@@ -288,6 +326,7 @@
+@@ -288,6 +362,7 @@
                                    (handle, writer))
              if reader is not None:
                  reader.cancel()
@@ -89,7 +144,7 @@
          return handle
  
      def _remove_reader(self, fd):
-@@ -303,6 +342,7 @@
+@@ -303,6 +378,7 @@
          else:
              self._selector.modify(fd, mask, (None, writer))
  
@@ -97,7 +152,7 @@
          if reader is not None:
              reader.cancel()
              return True
-@@ -322,6 +362,7 @@
+@@ -322,6 +398,7 @@
                                    (reader, handle))
              if writer is not None:
                  writer.cancel()
@@ -105,7 +160,7 @@
          return handle
  
      def _remove_writer(self, fd):
-@@ -339,6 +380,7 @@
+@@ -339,6 +416,7 @@
          else:
              self._selector.modify(fd, mask, (reader, None))
  
@@ -113,3 +168,22 @@
          if writer is not None:
              writer.cancel()
              return True
+@@ -965,6 +1043,8 @@
+         super().set_protocol(protocol)
+ 
+     def _read_ready(self):
++        if _transport_read_ready is not None and _transport_read_ready(self):
++            return
+         self._read_ready_cb()
+ 
+     def _read_ready__get_buffer(self):
+@@ -1051,6 +1131,9 @@
+             self.close()
+ 
+     def write(self, data):
++        if _transport_write is not None and _transport_write(self, data):
++            return
++
+         if not isinstance(data, (bytes, bytearray, memoryview)):
+             raise TypeError(f'data argument must be a bytes, bytearray, or memoryview '
+                             f'object, not {type(data).__name__!r}')

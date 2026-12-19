@@ -3,6 +3,8 @@ __all__ = (
     'open_connection', 'start_server')
 
 import collections
+import collections.abc
+import inspect
 import socket
 import sys
 import warnings
@@ -19,8 +21,161 @@ from . import protocols
 from .log import logger
 from .tasks import sleep
 
+try:
+    import _asyncio as _aio_helpers
+    _stream_feed_data = _aio_helpers._hydro_stream_feed_data
+    _protocol_data_received = _aio_helpers._hydro_protocol_data_received
+    _stream_wait_data = _aio_helpers._hydro_stream_wait_data
+    _stream_readexactly = _aio_helpers._hydro_stream_readexactly
+    _stream_drain_ready = _aio_helpers._hydro_stream_drain_ready
+    _stream_writer_write = _aio_helpers._hydro_stream_writer_write
+except (ImportError, AttributeError):
+    _stream_feed_data = None
+    _protocol_data_received = None
+    _stream_wait_data = None
+    _stream_readexactly = None
+    _stream_drain_ready = None
+    _stream_writer_write = None
+
 
 _DEFAULT_LIMIT = 2 ** 16  # 64 KiB
+
+
+class _HydroLazyAwaitable(collections.abc.Coroutine):
+    """Awaitable backed by a lazily created Python fallback coroutine."""
+
+    def _make_inner(self):
+        raise NotImplementedError
+
+    def _start(self):
+        if self._state != 0:
+            raise RuntimeError('cannot reuse already awaited coroutine')
+        self._state = 1
+        self._inner = self._make_inner()
+
+    def send(self, value=None):
+        state = self._state
+        if state == 0:
+            if value is not None:
+                raise TypeError(
+                    "can't send non-None value to a just-started coroutine")
+            try:
+                self._start()
+                return self._inner.send(None)
+            except BaseException:
+                self._state = 2
+                raise
+        if state != 1:
+            raise RuntimeError('cannot reuse already awaited coroutine')
+        try:
+            return self._inner.send(value)
+        except BaseException:
+            self._state = 2
+            raise
+
+    def throw(self, typ, val=None, tb=None):
+        try:
+            if self._state == 0:
+                self._start()
+            elif self._state != 1:
+                raise RuntimeError('cannot reuse already awaited coroutine')
+            inner = self._inner
+            if tb is None:
+                if val is None:
+                    return inner.throw(typ)
+                return inner.throw(typ, val)
+            return inner.throw(typ, val, tb)
+        except BaseException:
+            self._state = 2
+            raise
+
+    def close(self):
+        state = self._state
+        if state == 0:
+            self._state = 2
+            return None
+        if state == 1:
+            inner = self._inner
+            self._state = 2
+            if inner is not None:
+                return inner.close()
+        return None
+
+    def __next__(self):
+        return self.send(None)
+
+    def __iter__(self):
+        return self
+
+    def __await__(self):
+        return self
+
+
+class _HydroStreamWaitAwaitable(_HydroLazyAwaitable):
+    """Awaitable returned by StreamReader._wait_for_data()."""
+
+    def __init__(self, reader, func_name):
+        self.reader = reader
+        self.func_name = func_name
+        self._state = 0
+        self._inner = None
+
+    def _make_inner(self):
+        return self.reader._wait_for_data_slow(self.func_name)
+
+
+class _HydroReadExactlyAwaitable(_HydroLazyAwaitable):
+    """Awaitable returned by StreamReader.readexactly()."""
+
+    def __init__(self, reader, n):
+        self.reader = reader
+        self.n = n
+        self._state = 0
+        self._inner = None
+
+    def _make_inner(self):
+        return self.reader._readexactly_slow(self.n)
+
+
+class _HydroImmediateAwaitable(collections.abc.Coroutine):
+    """Stateless awaitable that completes immediately with ``None``."""
+
+    def send(self, value=None):
+        if value is not None:
+            raise TypeError(
+                "can't send non-None value to a just-started coroutine")
+        raise StopIteration(None)
+
+    def throw(self, typ, val=None, tb=None):
+        if isinstance(typ, BaseException):
+            if val is not None:
+                raise TypeError(
+                    "instance exception may not have a separate value")
+            exc = typ
+        elif val is None:
+            exc = typ()
+        elif isinstance(val, tuple):
+            exc = typ(*val)
+        else:
+            exc = typ(val)
+        if tb is not None:
+            exc = exc.with_traceback(tb)
+        raise exc
+
+    def close(self):
+        return None
+
+    def __next__(self):
+        return self.send(None)
+
+    def __iter__(self):
+        return self
+
+    def __await__(self):
+        return self
+
+
+_IMMEDIATE_AWAITABLE = _HydroImmediateAwaitable()
 
 
 async def open_connection(host=None, port=None, *,
@@ -289,6 +444,9 @@ class StreamReaderProtocol(FlowControlMixin, protocols.Protocol):
         self._transport = None
 
     def data_received(self, data):
+        if (_protocol_data_received is not None and
+                _protocol_data_received(self, data)):
+            return
         reader = self._stream_reader
         if reader is not None:
             reader.feed_data(data)
@@ -350,6 +508,8 @@ class StreamWriter:
         return self._transport
 
     def write(self, data):
+        if _stream_writer_write is not None and _stream_writer_write(self, data):
+            return
         self._transport.write(data)
 
     def writelines(self, data):
@@ -373,7 +533,7 @@ class StreamWriter:
     def get_extra_info(self, name, default=None):
         return self._transport.get_extra_info(name, default)
 
-    async def drain(self):
+    def drain(self):
         """Flush the write buffer.
 
         The intended use is to write
@@ -381,6 +541,11 @@ class StreamWriter:
           w.write(data)
           await w.drain()
         """
+        if _stream_drain_ready is not None and _stream_drain_ready(self):
+            return _IMMEDIATE_AWAITABLE
+        return self._drain_slow()
+
+    async def _drain_slow(self):
         if self._reader is not None:
             exc = self._reader.exception()
             if exc is not None:
@@ -508,6 +673,9 @@ class StreamReader:
         return self._eof and not self._buffer
 
     def feed_data(self, data):
+        if _stream_feed_data is not None and _stream_feed_data(self, data):
+            return
+
         assert not self._eof, 'feed_data after feed_eof'
 
         if not data:
@@ -529,11 +697,18 @@ class StreamReader:
             else:
                 self._paused = True
 
-    async def _wait_for_data(self, func_name):
+    def _wait_for_data(self, func_name):
         """Wait until feed_data() or feed_eof() is called.
 
         If stream was paused, automatically resume it.
         """
+        if _stream_wait_data is not None:
+            awaitable = _stream_wait_data(self, func_name)
+            if awaitable is not None:
+                return awaitable
+        return self._wait_for_data_slow(func_name)
+
+    async def _wait_for_data_slow(self, func_name):
         # StreamReader uses a future to link the protocol feed_data() method
         # to a read coroutine. Running two read coroutines at the same time
         # would have an unexpected behaviour. It would not possible to know
@@ -753,7 +928,7 @@ class StreamReader:
         self._maybe_resume_transport()
         return data
 
-    async def readexactly(self, n):
+    def readexactly(self, n):
         """Read exactly `n` bytes.
 
         Raise an IncompleteReadError if EOF is reached before `n` bytes can be
@@ -768,6 +943,13 @@ class StreamReader:
         If stream was paused, this function will automatically resume it if
         needed.
         """
+        if _stream_readexactly is not None:
+            awaitable = _stream_readexactly(self, n)
+            if awaitable is not None:
+                return awaitable
+        return self._readexactly_slow(n)
+
+    async def _readexactly_slow(self, n):
         if n < 0:
             raise ValueError('readexactly size can not be less than zero')
 
@@ -802,3 +984,19 @@ class StreamReader:
         if val == b'':
             raise StopAsyncIteration
         return val
+
+
+for _hydro_method in (
+        StreamReader._wait_for_data,
+        StreamReader.readexactly,
+        StreamWriter.drain,
+):
+    try:
+        inspect.markcoroutinefunction(_hydro_method)
+    except (AttributeError, TypeError):
+        pass
+    try:
+        _hydro_method._is_coroutine = coroutines._is_coroutine
+    except (AttributeError, TypeError):
+        pass
+del _hydro_method

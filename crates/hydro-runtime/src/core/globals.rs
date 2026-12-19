@@ -19,10 +19,13 @@
 //! same map (see [`MODULE_ATTR_MODULE`]); [`reset`] clears it with the rest of
 //! a program run.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+};
 
 use crate::exc::{self, NAME_ERROR};
 use crate::heap;
@@ -200,6 +203,56 @@ pub static HYDRO_ATTRIBUTE_OVERRIDES: AtomicU64 = AtomicU64::new(0);
 /// called `globals()`. This process-wide flag remains the quick gate for
 /// paths that only need "no views anywhere".
 static GLOBALS_VIEW_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Serialises creation, reconciliation and mutation of `globals()` views
+/// together with their [`VIEW_SYNCED`] baselines and the global store.
+///
+/// Lock order: this lock is always acquired OUTSIDE `GLOBALS`, `ORDER` and
+/// `VIEW_SYNCED`; none of those locks is ever held while taking it. It is
+/// reentrant per thread because a reconciliation holds it while calling
+/// `set`/`remove`, which also synchronise view state.
+static VIEW_LOCK: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static VIEW_LOCK_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Runs `f` while holding [`VIEW_LOCK`] at its outermost call on this thread.
+///
+/// Nested calls only bump a thread-local depth, so the reconciliation helpers
+/// reached from a view read or sync cannot deadlock against their own frame;
+/// the depth is restored by a drop guard even when `f` panics.
+fn with_view_lock<T>(f: impl FnOnce() -> T) -> T {
+    struct Frame {
+        _mutex: Option<MutexGuard<'static, ()>>,
+    }
+    impl Drop for Frame {
+        fn drop(&mut self) {
+            VIEW_LOCK_DEPTH.with(|depth| depth.set(depth.get() - 1));
+        }
+    }
+    let depth = VIEW_LOCK_DEPTH.with(Cell::get);
+    let mutex = if depth == 0 {
+        let guard = match VIEW_LOCK.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                crate::heap::blocking_enter();
+                let guard = VIEW_LOCK
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                crate::heap::blocking_leave();
+                guard
+            }
+        };
+        Some(guard)
+    } else {
+        None
+    };
+    VIEW_LOCK_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let _frame = Frame { _mutex: mutex };
+    f()
+}
 
 /// Next-value baseline for live `globals()` views.
 ///
@@ -419,11 +472,23 @@ pub(crate) fn set(module: &str, name: &str, value: i64) {
     // never observe the map entry before the value is marked reachable.
     heap::add_global_root(value);
     let user_module = is_user_module(module);
+    if user_module && view_active() {
+        with_view_lock(|| set_binding(module, name, value, user_module, true));
+    } else {
+        // With no live view anywhere, the store update needs no view lock: a
+        // racing view creation snapshots the store under this same lock and
+        // copies this binding into both dict and baseline.
+        set_binding(module, name, value, user_module, false);
+    }
+}
+
+/// Performs [`set`] once the caller has decided whether a view lock is held.
+fn set_binding(module: &str, name: &str, value: i64, user_module: bool, locked_view: bool) {
     // Keep a materialised `globals()` view in step with module-scope bindings,
     // module attribute assignments and dynamic `globals()[...]` writes. Update
     // the view before the store so a concurrent reader sees the new value in
     // both copies rather than mistaking the store update for a dict deletion.
-    let view_dict = if user_module && view_active() {
+    let view_dict = if locked_view && user_module && view_active() {
         registry_get_view(module)
     } else {
         None
@@ -554,19 +619,21 @@ pub(crate) fn reset() {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
     crate::value::forget_cell_empty_marker();
-    {
-        let mut globals = write_globals();
-        for slot in globals.values() {
-            slot.value.store(SLOT_MISSING, Ordering::Release);
-            slot.has_view.store(false, Ordering::Release);
+    with_view_lock(|| {
+        {
+            let mut globals = write_globals();
+            for slot in globals.values() {
+                slot.value.store(SLOT_MISSING, Ordering::Release);
+                slot.has_view.store(false, Ordering::Release);
+            }
+            globals.clear();
+            bump_version();
         }
-        globals.clear();
-        bump_version();
-    }
-    write_order().clear();
-    HYDRO_ATTRIBUTE_OVERRIDES.store(0, Ordering::Release);
-    write_view_synced().clear();
-    GLOBALS_VIEW_ACTIVE.store(false, Ordering::Release);
+        write_order().clear();
+        HYDRO_ATTRIBUTE_OVERRIDES.store(0, Ordering::Release);
+        write_view_synced().clear();
+        GLOBALS_VIEW_ACTIVE.store(false, Ordering::Release);
+    });
     {
         let mut user_modules = USER_MODULES
             .write()
@@ -725,6 +792,17 @@ pub(crate) fn attribute_overrides(module: &str) -> Vec<(String, i64)> {
 /// reporting a name the program deleted.
 pub(crate) fn remove(module: &str, name: &str) -> bool {
     let user_module = is_user_module(module);
+    if user_module {
+        // Serialise with view creation/reconciliation: a binding removed from
+        // the store must never be resurrected from a concurrently published
+        // view, and a deleted dict entry must drop its store binding.
+        with_view_lock(|| remove_binding(module, name, user_module))
+    } else {
+        remove_binding(module, name, user_module)
+    }
+}
+
+fn remove_binding(module: &str, name: &str, user_module: bool) -> bool {
     // Update a live view first: a concurrent global read then sees the
     // deletion and cannot mistake a stale store value for a live binding.
     let view_removed = if user_module {
@@ -932,8 +1010,12 @@ fn globals_contains_view(globals: &GlobalMap, module: &str) -> bool {
 /// into the store: `g = globals(); g["x"] = v` is therefore visible to later
 /// static reads and `getattr(module, "x")`.
 pub(crate) fn view(module: &str) -> i64 {
+    with_view_lock(|| view_locked(module))
+}
+
+fn view_locked(module: &str) -> i64 {
     if let Some(cached) = registry_get_view(module) {
-        sync_view(module, cached);
+        sync_view_locked(module, cached);
         return cached;
     }
     // Two threads may race to create the first `globals()` dict of a module.
@@ -943,6 +1025,21 @@ pub(crate) fn view(module: &str) -> i64 {
     // like any replaced global.
     let dict = crate::value::dict_new(Vec::new());
     heap::add_global_root(dict);
+    // Populate the dict and initialise its baseline from the store BEFORE
+    // publishing the registry entry or active flag. A reader can then only
+    // observe a complete view, and a binding added while this creation runs is
+    // either included in this snapshot or arrives afterwards and updates both
+    // the dict and baseline under this same lock.
+    let pairs = entries(module);
+    let mut base = SyncedNames::default();
+    for (name, value) in pairs {
+        let key = crate::value::str_alloc(name.clone());
+        let roots = heap::root_values(&[key, value]);
+        crate::container::dict_set(dict, key, value);
+        heap::release_roots(roots);
+        base.insert(name, value);
+    }
+    view_synced_replace(module, base);
     // Publish the active flag before the registry entry so any reader that
     // observes the view starts consulting it immediately.
     GLOBALS_VIEW_ACTIVE.store(true, Ordering::Release);
@@ -971,12 +1068,20 @@ pub(crate) fn view(module: &str) -> i64 {
             }
         }
     };
-    sync_view(module, existing);
+    if existing != dict {
+        // Defensive: a registry entry that did not come through this locked
+        // path won; reconcile against it before returning its identity.
+        sync_view_locked(module, existing);
+    }
     existing
 }
 
 /// Refreshes `dict` from the global store, then stores view-only keys.
 fn sync_view(module: &str, dict: i64) {
+    with_view_lock(|| sync_view_locked(module, dict));
+}
+
+fn sync_view_locked(module: &str, dict: i64) {
     // Snapshot both sides before mutating either: `set` installs a root and
     // must not run while the dict slice is borrowed through a re-entrant path.
     let view_pairs: Vec<(String, i64)> = crate::value::as_dict(dict)
@@ -1085,6 +1190,26 @@ pub(crate) fn view_read(module: &str, name: &str, stored: Option<i64>) -> Option
     if !view_active() || !is_user_module(module) {
         return stored;
     }
+    // Fast path for modules without a view: no lock is taken.
+    let Some(dict) = registry_get_view(module) else {
+        return stored;
+    };
+    // Lock-free path when the store, view and synced baseline already agree:
+    // the locked path would take the same equality branch and mutate nothing.
+    if let Some(store_value) = stored {
+        if view_entry_value(dict, name) == Some(store_value)
+            && view_synced_get(module, name) == Some(store_value)
+        {
+            return stored;
+        }
+    }
+    with_view_lock(|| view_read_locked(module, name, stored))
+}
+
+fn view_read_locked(module: &str, name: &str, stored: Option<i64>) -> Option<i64> {
+    if !view_active() || !is_user_module(module) {
+        return stored;
+    }
     let Some(dict) = registry_get_view(module) else {
         return stored;
     };
@@ -1145,13 +1270,15 @@ pub(crate) fn view_names(module: &str) -> Vec<String> {
     let Some(dict) = registry_get_view(module) else {
         return Vec::new();
     };
-    let Some(entries) = crate::value::as_dict(dict) else {
-        return Vec::new();
-    };
-    entries
-        .iter()
-        .filter_map(|(key, _)| crate::value::as_str(*key).map(str::to_string))
-        .collect()
+    with_view_lock(|| {
+        let Some(entries) = crate::value::as_dict(dict) else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .filter_map(|(key, _)| crate::value::as_str(*key).map(str::to_string))
+            .collect()
+    })
 }
 
 /// Publishes `name = value` into the cached `globals()` view of `module`, if a
@@ -1163,10 +1290,18 @@ pub(crate) fn set_in_view(module: &str, name: &str, value: i64) {
     if !is_user_module(module) || !view_active() {
         return;
     }
-    let Some(dict) = registry_get_view(module) else {
+    if registry_get_view(module).is_none() {
         return;
-    };
-    write_view_entry(dict, name, value);
+    }
+    with_view_lock(|| {
+        if !view_active() || !is_user_module(module) {
+            return;
+        }
+        let Some(dict) = registry_get_view(module) else {
+            return;
+        };
+        write_view_entry(dict, name, value);
+    });
 }
 
 #[cfg(test)]
@@ -1174,6 +1309,7 @@ mod tests {
     use super::*;
     use crate::container;
     use crate::value::{self, encode_int};
+    use std::sync::{Arc, Barrier};
 
     fn int(n: i64) -> i64 {
         encode_int(n).expect("representable")
@@ -1428,5 +1564,93 @@ mod tests {
         assert!(!heap::global_root_contains(rooted));
         assert_eq!(try_get("rooted", "value"), None);
         assert!(!module_names().contains(&"rooted".to_string()));
+    }
+
+    #[test]
+    fn concurrent_view_creation_preserves_module_globals() {
+        let _guard = test_guard();
+        reset();
+        exc::init();
+
+        // A large unrelated store widens the window between publishing a view
+        // and reconciling it, so concurrent readers reliably land inside it.
+        const NOISE: usize = 8000;
+        for index in 0..NOISE {
+            set("race.noise", &format!("n{index}"), int(index as i64));
+        }
+        const MODULES: usize = 64;
+        const BINDINGS: usize = 24;
+        for module in 0..MODULES {
+            for binding in 0..BINDINGS {
+                set(
+                    &format!("race.mod{module}"),
+                    &format!("g{binding}"),
+                    int((module * BINDINGS + binding) as i64),
+                );
+            }
+        }
+
+        const READERS: usize = 4;
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(READERS + 1));
+        let finish = Arc::new(Barrier::new(READERS + 1));
+        std::thread::scope(|scope| {
+            for reader in 0..READERS {
+                let done = Arc::clone(&done);
+                let start = Arc::clone(&start);
+                let finish = Arc::clone(&finish);
+                scope.spawn(move || {
+                    for module in 0..MODULES {
+                        let module = format!("race.mod{module}");
+                        start.wait();
+                        while !done.load(Ordering::Acquire) {
+                            for binding in 0..BINDINGS {
+                                let name = format!("g{}", (binding + reader) % BINDINGS);
+                                let _ = lookup(&module, &name);
+                            }
+                        }
+                        finish.wait();
+                    }
+                });
+            }
+            for module in 0..MODULES {
+                let module = format!("race.mod{module}");
+                done.store(false, Ordering::Release);
+                start.wait();
+                let _ = view(&module);
+                done.store(true, Ordering::Release);
+                finish.wait();
+            }
+        });
+
+        for module_index in 0..MODULES {
+            let module = format!("race.mod{module_index}");
+            // The freshly published view must already contain every binding,
+            // and no concurrent read may have deleted a live global.
+            let names = view_names(&module);
+            for binding in 0..BINDINGS {
+                let name = format!("g{binding}");
+                assert!(
+                    names.contains(&name),
+                    "{module} view missing {name}: {names:?}"
+                );
+                let expected = int((module_index * BINDINGS + binding) as i64);
+                assert_eq!(try_get(&module, &name), Some(expected), "{module}.{name}");
+                assert_eq!(lookup(&module, &name), Some(expected), "{module}.{name}");
+            }
+        }
+
+        // A freshly created view includes all pre-existing bindings directly.
+        reset();
+        exc::init();
+        set("fresh.view", "alpha", int(1));
+        set("fresh.view", "beta", int(2));
+        let _ = view("fresh.view");
+        let mut fresh = view_names("fresh.view");
+        fresh.sort();
+        assert_eq!(fresh, vec!["alpha".to_string(), "beta".to_string()]);
+        assert_eq!(lookup("fresh.view", "alpha"), Some(int(1)));
+        assert_eq!(lookup("fresh.view", "beta"), Some(int(2)));
+        reset();
     }
 }

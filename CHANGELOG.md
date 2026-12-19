@@ -87,6 +87,69 @@ initial state of the first runnable core.
   `HYDRO_GC_STRESS=1`; `tests/modules/deque_fast.py`, `fast_paths.py`,
   `instance_fast.py`, `collections.py` and `heapq.py` pass unchanged.
 
+## Unreleased (P44 network round-trip latency)
+
+### Performance
+- Release AOT `benchmarks/hydro/net_latency.py` (best of three runs; acceptance
+  limits in parentheses): loopback asyncio TCP echo 2000 x 16-byte messages
+  measured 282-318 ms before this slice (CPython 3.14.9 ~47 ms; pybench
+  baseline 431.7 ms) -> **38.5 ms** (median 38.7 ms; <=60 ms), and the warmed
+  4-worker `ProcessPoolExecutor` IPC map over 200 items measured 82-90 ms
+  (CPython 10-15 ms; pybench baseline 63.6 ms) -> **13.5 ms** (median 18.0 ms;
+  <=20 ms). Repeated runs recorded best values of 36.0 ms TCP and 11.8 ms IPC
+  under shared-host load (latest three-run samples: 35.1-40.2 ms TCP,
+  10.8-13.4 ms IPC).
+- The selector event loop now registers/polls descriptors once and handles
+  epoll readiness directly: `_hydro_run_once_io` bypasses Python
+  `EpollSelector.select`/`_process_events` for canonical stock loops, and
+  `_hydro_run_forever_io` batches whole no-timer turns inside `run_forever`
+  instead of re-entering Python `_run_once` per turn. Fallbacks remain for
+  debug loops, custom selectors/loops, overridden hooks and selftests.
+- Socket transport reads use a bounded 8 KiB stack buffer (no 256 KiB
+  allocation on every nonblocking read/EAGAIN) and writes take a direct
+  `MSG_DONTWAIT|MSG_NOSIGNAL` fast path without constructing Python
+  `BlockingIOError`/result objects on the common full-send path.
+- `StreamReader._wait_for_data`/`readexactly` and `StreamWriter.drain` use
+  native awaitables instead of allocating Python coroutine fibers per
+  operation, and `StreamWriter.write` forwards to the transport write helper
+  directly while preserving exact slow paths for cancellation, EOF/partial
+  reads, backpressure, TLS, custom subclasses and error handling.
+- `ProcessPoolExecutor` now serializes `pending_work_items` and worker-shutdown
+  snapshots across submit/manager/feeder threads and coalesces wakeup-pipe
+  bytes under a lock, removing the intermittent concurrent-dict
+  `KeyError`/`BrokenProcessPool` failure and reducing manager wakeups.
+
+### Testing
+- Added `tests/modules/net_latency.py` and its CPython 3.14.9 transcript in
+  `tests/modules/expected/net_latency.out`, covering asyncio stream echo with
+  many small messages, partial reads and EOF/overrun, half-close,
+  backpressure/`drain`, cancellation mid-read, `call_soon_threadsafe` from
+  worker threads, multiprocessing pipe round trips, subprocess pipe
+  round trips and a process-pool map. It matches CPython 3.14.9 and passes
+  under `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1` in the
+  `module_compat` nextest gate.
+
+## Unreleased (P48 net_latency harness fixes)
+
+### Fixed
+- Module `globals()` views are populated and baselined before publication and
+  view reconciliation is serialized (with GC-safe lock waiting and a lock-free
+  in-sync read fast path), so concurrent view creation and global reads can no
+  longer delete live module bindings (`concurrent.futures.process._CallItem`,
+  `concurrent.futures._base.RUNNING`) and break pickling/`ProcessPoolExecutor`.
+- `atexit` releases inherited persistent-root slots with the value-checked
+  `release_persistent_root` after fork, and `hydro_module_call` /
+  `hydro_module_call_kw` convert Rust panics into pending `RuntimeError`s
+  instead of aborting across the `extern "C"` boundary.
+
+### Testing
+- Added `tests/modules/process_pool_pickle.py` and its CPython 3.14.9
+  transcript (`tests/modules/expected/process_pool_pickle.out`) covering module
+  globals visibility, `ForkingPickler` round trips of `_CallItem` and its
+  class, `Future` state methods and `ProcessPoolExecutor` map/submit under the
+  `module_compat` harness environment; unit tests pin concurrent globals view
+  creation, post-fork stale atexit slots and the module-call panic boundary.
+
 ## Unreleased (P31 floats without boxes)
 
 ### Performance
