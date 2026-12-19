@@ -490,7 +490,6 @@ struct Runtime {
     iter_of: FuncId,
     /// Phase-2 iteration unpacking helper (`hydro_iter_next_unpack`).
     iter_next_unpack: FuncId,
-    next_value: FuncId,
     /// `next(obj[, default])` fast entry: returns the value or
     /// `YIELD_ERROR_TAG` with the exception already pending.
     next_checked: FuncId,
@@ -1117,7 +1116,6 @@ impl Runtime {
                 Some(i64t),
             )?,
             // `has_default` is a plain `i64` flag (1/0).
-            next_value: declare_runtime(module, "hydro_next", &[i64t, i64t, i64t], Some(i64t))?,
             // `has_default` is a plain `i64` flag (1/0). The checked variant
             // returns `YIELD_ERROR_TAG` when an exception is pending instead
             // of forcing generated code to poll the pending flag.

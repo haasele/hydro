@@ -315,9 +315,6 @@ fn run_module_variants(
         .arg("--runtime-lib")
         .arg(runtime);
     module_env(root, &tmp, &mut build);
-    for &(key, value) in extra_env {
-        build.env(key, value);
-    }
     let build_result = match run_with_timeout(build, module, &workdir, "build", TIMEOUT) {
         Ok(result) => result,
         Err(error) => {
