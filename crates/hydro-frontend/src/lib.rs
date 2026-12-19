@@ -4973,7 +4973,8 @@ fn collect_initializer_imports(
 /// and a `def` inside module-level control flow binds only when that block
 /// runs; the lowerer exports both through the module global table, so their
 /// edges must stay hard (see [`initializer_edge_is_soft`]).
-fn module_callable_names(module: &ast::ModModule) -> HashSet<String> {
+fn module_callable_names(module: &ast::ModModule, module_name: &str) -> HashSet<String> {
+    let rebound = lower::module_rebound_function_names(&module.body, module_name);
     module
         .body
         .iter()
@@ -4990,6 +4991,7 @@ fn module_callable_names(module: &ast::ModModule) -> HashSet<String> {
             }
             _ => None,
         })
+        .filter(|name| !rebound.contains(name))
         .collect()
 }
 
@@ -5020,7 +5022,7 @@ fn initializer_callable_names(
             return HashSet::new();
         }
         let unit = &units[index];
-        let mut names = module_callable_names(&unit.module);
+        let mut names = module_callable_names(&unit.module, &unit.name);
         let mut imports = Vec::new();
         collect_initializer_imports(&unit.module.body, &unit.name, &unit.package, &mut imports);
         for (module, kind) in imports {

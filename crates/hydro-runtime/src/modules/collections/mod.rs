@@ -135,10 +135,16 @@ pub(crate) fn defaultdict_native_class() -> i64 {
             ("__init__".to_string(), init, MethodKind::Normal),
             ("__missing__".to_string(), missing, MethodKind::Normal),
         ],
-        vec![(
-            "__module__".to_string(),
-            value::str_alloc("collections".to_string()),
-        )],
+        vec![
+            (
+                "__module__".to_string(),
+                value::str_alloc("collections".to_string()),
+            ),
+            (
+                value::NATIVE_DEFAULTDICT_CLASS_MARKER.to_string(),
+                value::TRUE,
+            ),
+        ],
     );
     heap::release_roots(roots);
     heap::release_roots(base_roots);

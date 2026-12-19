@@ -283,12 +283,21 @@ fn in_memory_class_kinds(
     let module = value::str_alloc("io".to_string());
     method_values.push(module);
     let method_roots = heap::root_values(&method_values);
-    let class = value::class_new_full(
-        name.to_string(),
-        base,
-        methods,
-        vec![("__module__".to_string(), module)],
-    );
+    let mut attrs = vec![("__module__".to_string(), module)];
+    if matches!(
+        name,
+        "FileIO"
+            | "BufferedReader"
+            | "BufferedWriter"
+            | "BufferedRandom"
+            | "StringIO"
+            | "BytesIO"
+            | "TextIOWrapper"
+            | "IncrementalNewlineDecoder"
+    ) {
+        attrs.push((value::NATIVE_IO_CLASS_MARKER.to_string(), value::TRUE));
+    }
+    let class = value::class_new_full(name.to_string(), base, methods, attrs);
     let class_roots = heap::root_values(&[class]);
     globals::registry_set(&key, class);
     heap::release_roots(class_roots);

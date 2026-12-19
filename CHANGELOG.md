@@ -6,6 +6,38 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (P41 correctness fixes)
+
+### Correctness
+- Zero-argument `super()` now validates its receiver against the running
+  method's defining class even inside metaclass `@staticmethod` hooks, and
+  `__new__` follows CPython's implicit-static binding when reached through
+  `super()`/class-member dispatch. Normal function descriptors bind their
+  receiver only when the receiver's type is a subtype of the lookup owner,
+  matching CPython for `super(Meta, Meta)`-style calls while still binding
+  metaclass methods accessed on a class (`C.helper`, `EnumType._add_member_`).
+- Native class instantiation and the plain-class fast-path classifier now key
+  on native class markers/registry identity instead of display names. User
+  classes named `socket`, `deque`, `Counter`, `dict`, `Lock`, `Path`, etc.
+  instantiate as ordinary user classes; genuine native classes and their
+  subclasses keep their native constructors.
+- Module-level function calls no longer bypass later rebinding in entry units.
+  The frontend computes names that a duplicate/assignment/decorator/`global`
+  write/`globals()`/self-module `setattr` can replace, publishes every binding
+  in source order through the global table, removes those names from static
+  `fn_ids` linking (and exports them as live globals to importers), and keeps
+  single-definition, never-rebound functions on the direct `Callee::Function`
+  path. Duplicate top-level `def`s now follow CPython's last-definition-wins
+  rule instead of emitting a declaration error. The runtime exposes
+  `globals()` dict writes/deletions to global reads with a per-slot view flag,
+  so modules without a materialized `globals()` view keep the cached hot path.
+- `tests/modules/semantics_fixes.py` differentially covers the three areas
+  (metaclass chains, classmethod/staticmethod/metaclass `super()` variants,
+  user classes named like native classes, and rebinding via assignment/lambda,
+  duplicate `def`, `global`, `globals()`, `setattr(sys.modules[__name__], ...)`,
+  decorators and conditional definitions) against CPython 3.14.9 under JIT and
+  AOT, including `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
+
 ## Unreleased (P37 cheap instances)
 
 ### Performance
