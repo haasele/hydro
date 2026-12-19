@@ -37,11 +37,11 @@ fn repo_root() -> PathBuf {
         .expect("repository root must be reachable from the runtime crate")
 }
 
-fn resolve_tea(root: &Path) -> PathBuf {
+fn resolve_tea(root: &Path) -> Option<PathBuf> {
     if let Some(value) = env::var_os("HYDRO_BIN").filter(|value| !value.is_empty()) {
         let candidate = PathBuf::from(value);
         if candidate.is_file() {
-            return candidate;
+            return Some(candidate);
         }
         panic!("HYDRO_BIN names a missing file: {}", candidate.display());
     }
@@ -62,16 +62,22 @@ fn resolve_tea(root: &Path) -> PathBuf {
     ];
     for candidate in &candidates {
         if candidate.is_file() {
-            return candidate.clone();
+            return Some(candidate.clone());
         }
     }
     if let Some(path) = env::var_os("PATH") {
         for directory in env::split_paths(&path) {
             let candidate = directory.join("tea");
             if candidate.is_file() {
-                return candidate;
+                return Some(candidate);
             }
         }
+    }
+    // Plain `cargo test` (for example the Hydro-only CI job) has no Tea binary
+    // to compile the programs with; the gate on the build server exports
+    // `HYDRO_BIN` and sets `HYDRO_REQUIRE_TEA=1`, which keeps the lookup fatal.
+    if env::var_os("HYDRO_REQUIRE_TEA").is_none_or(|value| value.is_empty()) {
+        return None;
     }
     panic!(
         "tea executable not found (looked at $HYDRO_BIN, {}, $PATH); \
@@ -414,7 +420,10 @@ fn run_module(root: &Path, tea: &Path, runtime: &Path, module: &str) -> Result<(
 
 fn gate_case(module: &str) {
     let root = repo_root();
-    let tea = resolve_tea(&root);
+    let Some(tea) = resolve_tea(&root) else {
+        eprintln!("skipping {module}: no tea executable (set HYDRO_BIN or HYDRO_REQUIRE_TEA=1)");
+        return;
+    };
     let runtime = runtime_library(&root);
     if let Err(error) = run_module(&root, &tea, &runtime, module) {
         panic!("{error}");
@@ -423,7 +432,10 @@ fn gate_case(module: &str) {
 
 fn gate_case_envs(module: &str, env_variants: &[&[(&str, &str)]]) {
     let root = repo_root();
-    let tea = resolve_tea(&root);
+    let Some(tea) = resolve_tea(&root) else {
+        eprintln!("skipping {module}: no tea executable (set HYDRO_BIN or HYDRO_REQUIRE_TEA=1)");
+        return;
+    };
     let runtime = runtime_library(&root);
     if let Err(error) = run_module_variants(&root, &tea, &runtime, module, env_variants) {
         panic!("{error}");
