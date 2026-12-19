@@ -15,6 +15,8 @@
 //! All functions accept `bytes` only and no input can panic; every failure
 //! reports a pending `ValueError`/`TypeError` and returns `None`.
 
+use std::borrow::Cow;
+
 use super::ModuleDef;
 use super::*;
 mod specs;
@@ -33,6 +35,21 @@ const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 const BASE64_PAD: u8 = b'=';
+
+/// Base64 digit lookup table: values 0-63 are digits, `0xFE` is `=` padding
+/// and `0xFF` marks any non-alphabet byte.
+const fn base64_decode_table() -> [u8; 256] {
+    let mut table = [0xFFu8; 256];
+    let mut index = 0;
+    while index < BASE64_ALPHABET.len() {
+        table[BASE64_ALPHABET[index] as usize] = index as u8;
+        index += 1;
+    }
+    table[BASE64_PAD as usize] = 0xFE;
+    table
+}
+
+static BASE64_DECODE_TABLE: [u8; 256] = base64_decode_table();
 
 /// Table for the reflected IEEE 802.3 polynomial used by `crc32`.
 const fn crc32_table() -> [u32; 256] {
@@ -130,10 +147,13 @@ fn value_error(message: &str) -> i64 {
     exc::raise_value(instance)
 }
 
-/// Copies a bytes-like argument (`PyBUF_SIMPLE` semantics): `bytes`,
+/// Reads a bytes-like argument (`PyBUF_SIMPLE` semantics): `bytes`,
 /// `bytearray`, a C-contiguous `memoryview` or an `array.array`. Strings are
 /// rejected with the `TypeError` `b2a_*` functions raise.
-pub(crate) fn bytes_argument(value_arg: i64, name: &str) -> Result<Vec<u8>, i64> {
+///
+/// Plain immutable `bytes` are borrowed; mutable or wrapped buffers are
+/// materialised into an owned copy.
+pub(crate) fn bytes_argument(value_arg: i64, name: &str) -> Result<Cow<'static, [u8]>, i64> {
     match buffer_argument(value_arg) {
         Some(Ok(bytes)) => Ok(bytes),
         Some(Err(error)) => Err(error),
@@ -146,10 +166,10 @@ pub(crate) fn bytes_argument(value_arg: i64, name: &str) -> Result<Vec<u8>, i64>
 
 /// `a2b_*` arguments also accept an ASCII `str` (CPython decodes it as
 /// ASCII), reporting `UnicodeEncodeError` for non-ASCII text.
-pub(crate) fn data_argument(value_arg: i64, name: &str) -> Result<Vec<u8>, i64> {
+pub(crate) fn data_argument(value_arg: i64, name: &str) -> Result<Cow<'static, [u8]>, i64> {
     if let Some(text) = value::as_str(value_arg) {
         if text.is_ascii() {
-            return Ok(text.as_bytes().to_vec());
+            return Ok(Cow::Owned(text.as_bytes().to_vec()));
         }
         return Err(exc::raise_with_message(
             exc::UNICODE_ENCODE_ERROR,
@@ -160,9 +180,12 @@ pub(crate) fn data_argument(value_arg: i64, name: &str) -> Result<Vec<u8>, i64> 
 }
 
 /// Reads a bytes-like value; `None` means "not a buffer at all".
-fn buffer_argument(value_arg: i64) -> Option<Result<Vec<u8>, i64>> {
+fn buffer_argument(value_arg: i64) -> Option<Result<Cow<'static, [u8]>, i64>> {
+    if let Some(bytes) = value::plain_bytes(value_arg) {
+        return Some(Ok(Cow::Borrowed(bytes)));
+    }
     if let Some(bytes) = value::as_bytes(value_arg) {
-        return Some(Ok(bytes.to_vec()));
+        return Some(Ok(Cow::Owned(bytes.to_vec())));
     }
     if let Some(view) = value::as_memoryview(value_arg) {
         if view.released {
@@ -178,11 +201,11 @@ fn buffer_argument(value_arg: i64) -> Option<Result<Vec<u8>, i64>> {
             )));
         }
         return Some(match value::memoryview_bytes(view) {
-            Ok(bytes) => Ok(bytes),
+            Ok(bytes) => Ok(Cow::Owned(bytes)),
             Err(message) => Err(exc::raise_with_message(VALUE_ERROR, message)),
         });
     }
-    crate::modules::array_mod::buffer_snapshot(value_arg).map(Ok)
+    crate::modules::array_mod::buffer_snapshot(value_arg).map(|bytes| Ok(Cow::Owned(bytes)))
 }
 
 /// Interprets a boolean flag slot: `None` selects the documented default.
@@ -278,36 +301,54 @@ fn hex_digit(byte: u8) -> Option<u8> {
 /// Standard base64 encoding with `=` padding and no newline.
 pub(crate) fn base64_encode(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let first = chunk[0];
-        let second = chunk.get(1).copied();
-        let third = chunk.get(2).copied();
-        out.push(BASE64_ALPHABET[(first >> 2) as usize]);
-        out.push(BASE64_ALPHABET[(((first & 0x03) << 4) | (second.unwrap_or(0) >> 4)) as usize]);
-        match second {
-            Some(second) => out.push(
-                BASE64_ALPHABET[(((second & 0x0f) << 2) | (third.unwrap_or(0) >> 6)) as usize],
-            ),
-            None => out.push(BASE64_PAD),
+    let (chunks, remainder) = data.as_chunks::<3>();
+    for chunk in chunks {
+        let triple =
+            (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.extend_from_slice(&[
+            BASE64_ALPHABET[((triple >> 18) & 0x3f) as usize],
+            BASE64_ALPHABET[((triple >> 12) & 0x3f) as usize],
+            BASE64_ALPHABET[((triple >> 6) & 0x3f) as usize],
+            BASE64_ALPHABET[(triple & 0x3f) as usize],
+        ]);
+    }
+    match remainder {
+        [] => {}
+        [first] => {
+            let first = *first;
+            out.extend_from_slice(&[
+                BASE64_ALPHABET[(first >> 2) as usize],
+                BASE64_ALPHABET[((first & 0x03) << 4) as usize],
+                BASE64_PAD,
+                BASE64_PAD,
+            ]);
         }
-        match third {
-            Some(third) => out.push(BASE64_ALPHABET[(third & 0x3f) as usize]),
-            None => out.push(BASE64_PAD),
+        [first, second] => {
+            let first = *first;
+            let second = *second;
+            out.extend_from_slice(&[
+                BASE64_ALPHABET[(first >> 2) as usize],
+                BASE64_ALPHABET[(((first & 0x03) << 4) | (second >> 4)) as usize],
+                BASE64_ALPHABET[((second & 0x0f) << 2) as usize],
+                BASE64_PAD,
+            ]);
         }
+        _ => unreachable!(),
     }
     out
 }
 
-/// Value of one standard-alphabet base64 character.
-fn base64_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
+/// Builds a decode table for an optional alternative alphabet (decoding-side
+/// translation semantics: `altchars[0]` decodes as `+`, `altchars[1]` as `/`).
+fn base64_decode_table_for(altchars: Option<[u8; 2]>) -> [u8; 256] {
+    let mut table = BASE64_DECODE_TABLE;
+    if let Some([first, second]) = altchars {
+        table[first as usize] = 62;
+        if second != first {
+            table[second as usize] = 63;
+        }
     }
+    table
 }
 
 /// Decodes standard base64. In `strict` mode only alphabet characters and
@@ -315,63 +356,103 @@ fn base64_value(byte: u8) -> Option<u8> {
 /// whitespace) are ignored and excess padding is tolerated. Both modes
 /// enforce CPython's padding rules, so an unpadded quantum is an error.
 pub(crate) fn base64_decode(data: &[u8], strict: bool) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(data.len().div_ceil(4) * 3);
+    base64_decode_with_altchars(data, strict, None, 0)
+}
+
+/// Table-driven Base64 decoder with an optional alternative alphabet and
+/// virtual trailing `=` padding (`trailing_pads` behaves as if that many `=`
+/// bytes had been appended to `data`).
+pub(crate) fn base64_decode_with_altchars(
+    data: &[u8],
+    strict: bool,
+    altchars: Option<[u8; 2]>,
+    trailing_pads: usize,
+) -> Result<Vec<u8>, String> {
+    let table = base64_decode_table_for(altchars);
+    let total = data.len() + trailing_pads;
+    let mut out = Vec::with_capacity(total.div_ceil(4) * 3);
     let mut quad_pos = 0usize;
     let mut leftchar = 0u8;
     let mut pads = 0usize;
-    for (index, &byte) in data.iter().enumerate() {
-        if byte == BASE64_PAD {
+    let mut index = 0usize;
+    loop {
+        // Fast path: full aligned quads of alphabet characters. All four table
+        // entries are < 0x80 exactly when every byte is a valid base64 digit.
+        if quad_pos == 0 && pads == 0 {
+            while index + 4 <= data.len() {
+                let d0 = table[data[index] as usize];
+                let d1 = table[data[index + 1] as usize];
+                let d2 = table[data[index + 2] as usize];
+                let d3 = table[data[index + 3] as usize];
+                if (d0 | d1 | d2 | d3) >= 0x80 {
+                    break;
+                }
+                out.extend_from_slice(&[
+                    (d0 << 2) | (d1 >> 4),
+                    ((d1 & 0x0f) << 4) | (d2 >> 2),
+                    ((d2 & 0x03) << 6) | d3,
+                ]);
+                index += 4;
+            }
+        }
+        if index >= total {
+            break;
+        }
+        let byte = if index < data.len() {
+            data[index]
+        } else {
+            BASE64_PAD
+        };
+        let value = table[byte as usize];
+        if value == 0xFE {
             pads += 1;
             if quad_pos >= 2 && quad_pos + pads <= 4 {
-                continue;
-            }
-            if !strict {
-                continue;
-            }
-            if quad_pos == 1 {
+                // Valid padding within the current quantum.
+            } else if !strict {
+                // Lenient mode tolerates excess padding.
+            } else if quad_pos == 1 {
                 break;
-            }
-            return Err(if quad_pos == 0 && index == 0 {
-                "Leading padding not allowed".to_string()
             } else {
-                "Excess padding not allowed".to_string()
-            });
+                return Err(if quad_pos == 0 && index == 0 {
+                    "Leading padding not allowed".to_string()
+                } else {
+                    "Excess padding not allowed".to_string()
+                });
+            }
+        } else if value < 64 {
+            if pads > 0 && strict {
+                return Err(if quad_pos + pads == 4 {
+                    "Excess data after padding".to_string()
+                } else {
+                    "Discontinuous padding not allowed".to_string()
+                });
+            }
+            pads = 0;
+            match quad_pos {
+                0 => {
+                    quad_pos = 1;
+                    leftchar = value;
+                }
+                1 => {
+                    quad_pos = 2;
+                    out.push((leftchar << 2) | (value >> 4));
+                    leftchar = value & 0x0f;
+                }
+                2 => {
+                    quad_pos = 3;
+                    out.push((leftchar << 4) | (value >> 2));
+                    leftchar = value & 0x03;
+                }
+                _ => {
+                    quad_pos = 0;
+                    out.push((leftchar << 6) | value);
+                    leftchar = 0;
+                }
+            }
+        } else if strict {
+            return Err("Only base64 data is allowed".to_string());
         }
-        let Some(digit) = base64_value(byte) else {
-            if strict {
-                return Err("Only base64 data is allowed".to_string());
-            }
-            continue;
-        };
-        if pads > 0 && strict {
-            return Err(if quad_pos + pads == 4 {
-                "Excess data after padding".to_string()
-            } else {
-                "Discontinuous padding not allowed".to_string()
-            });
-        }
-        pads = 0;
-        match quad_pos {
-            0 => {
-                quad_pos = 1;
-                leftchar = digit;
-            }
-            1 => {
-                quad_pos = 2;
-                out.push((leftchar << 2) | (digit >> 4));
-                leftchar = digit & 0x0f;
-            }
-            2 => {
-                quad_pos = 3;
-                out.push((leftchar << 4) | (digit >> 2));
-                leftchar = digit & 0x03;
-            }
-            _ => {
-                quad_pos = 0;
-                out.push((leftchar << 6) | digit);
-                leftchar = 0;
-            }
-        }
+        index += 1;
     }
     if quad_pos == 1 {
         let count = out.len() / 3 * 4 + 1;
@@ -456,7 +537,7 @@ fn b2a_base64(args: &[i64]) -> i64 {
         Err(error) => return error,
     };
     let newline = flag_argument(argument(args, 1), true);
-    let mut encoded = base64_encode(&data);
+    let mut encoded = base64_encode(data.as_ref());
     if newline {
         encoded.push(b'\n');
     }
@@ -470,7 +551,7 @@ fn a2b_base64(args: &[i64]) -> i64 {
         Err(error) => return error,
     };
     let strict = flag_argument(argument(args, 1), false);
-    match base64_decode(&data, strict) {
+    match base64_decode(data.as_ref(), strict) {
         Ok(decoded) => value::bytes_new(decoded),
         Err(message) => value_error(&message),
     }
@@ -593,7 +674,7 @@ fn crc_hqx(args: &[i64]) -> i64 {
         Err(error) => return error,
     };
     let mut crc = initial as u16;
-    for &byte in &data {
+    for &byte in data.iter() {
         crc ^= u16::from(byte) << 8;
         for _ in 0..8 {
             crc = if crc & 0x8000 != 0 {
@@ -766,7 +847,7 @@ fn crc32(args: &[i64]) -> i64 {
         Err(error) => return error,
     };
     let mut crc = (initial as u64 & 0xFFFF_FFFF) as u32 ^ 0xFFFF_FFFF;
-    for &byte in &data {
+    for &byte in data.iter() {
         let index = ((crc ^ u32::from(byte)) & 0xFF) as usize;
         crc = CRC32_TABLE[index] ^ (crc >> 8);
     }
@@ -786,7 +867,7 @@ fn adler32(args: &[i64]) -> i64 {
     };
     let mut low = (initial & 0xFFFF) as u32;
     let mut high = ((initial >> 16) & 0xFFFF) as u32;
-    for &byte in &data {
+    for &byte in data.iter() {
         low = (low + u32::from(byte)) % MODULUS;
         high = (high + low) % MODULUS;
     }

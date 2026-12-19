@@ -396,3 +396,4 @@ module_test!(call_fast_matches_cpython, "call_fast");
 module_test!(textio_fast_matches_cpython, "textio_fast");
 module_test!(complex_fast_matches_cpython, "complex_fast");
 module_test!(instantiate_fast_matches_cpython, "instantiate_fast");
+module_test!(bulk_data_matches_cpython, "bulk_data");

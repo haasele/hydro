@@ -31,9 +31,12 @@
 //! `_parser.parse`/`parse_template` and the `OPCODES`/`ATCODES`/`CHCODES`
 //! tables are absent rather than fabricated.
 
-use std::collections::VecDeque;
+use std::borrow::Cow;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use regex::{bytes as regex_bytes, Regex, RegexBuilder};
 
@@ -61,16 +64,20 @@ pub(crate) struct PatternState {
     pub(crate) flags: i64,
 }
 
-/// Pattern argument after normalisation.
+/// Pattern argument after normalisation. `str`/`bytes` heap payloads are
+/// borrowed immutably; only a compiled bytes pattern (stored as Latin-1) is
+/// decoded into an owned buffer.
 enum Source {
-    Str(String),
-    Bytes(Vec<u8>),
+    Str(&'static str),
+    Bytes(Cow<'static, [u8]>),
 }
 
 /// Subject argument after normalisation; `Bytes` covers `bytes`/`bytearray`.
+/// Plain `str`/`bytes` payloads are borrowed; a `bytearray` is copied so a
+/// replacement callback cannot mutate the subject under an active scan.
 enum Subject {
-    Str(String),
-    Bytes(Vec<u8>),
+    Str(&'static str),
+    Bytes(Cow<'static, [u8]>),
 }
 
 /// `re.RegexFlag` bits, with CPython's numeric values.
@@ -350,17 +357,20 @@ fn cpython_pattern_message(message: &str, pattern: &str, pos: Option<usize>) -> 
 /// argument.
 fn pattern_source(pattern: i64) -> Result<Source, i64> {
     if let Some(source) = value::as_str(pattern) {
-        return Ok(Source::Str(source.to_string()));
+        return Ok(Source::Str(source));
     }
     if let Some(state) = value::as_pattern(pattern) {
         return Ok(if is_bytes_pattern(state) {
-            Source::Bytes(latin1_bytes(&state.source))
+            Source::Bytes(Cow::Owned(latin1_bytes(&state.source)))
         } else {
-            Source::Str(state.source.clone())
+            Source::Str(state.source.as_str())
         });
     }
     if let Some(bytes) = value::as_bytes(pattern) {
-        return Ok(Source::Bytes(bytes.to_vec()));
+        if value::as_bytearray(pattern).is_some() {
+            return Ok(Source::Bytes(Cow::Owned(bytes.to_vec())));
+        }
+        return Ok(Source::Bytes(Cow::Borrowed(bytes)));
     }
     Err(type_error(&format!(
         "first argument must be str, bytes or Pattern, not {}",
@@ -372,10 +382,16 @@ fn pattern_source(pattern: i64) -> Result<Source, i64> {
 /// `bytes`/`bytearray` argument.
 fn subject_argument(value: i64, position: &str) -> Result<Subject, i64> {
     if let Some(text) = value::as_str(value) {
-        return Ok(Subject::Str(text.to_string()));
+        return Ok(Subject::Str(text));
     }
     if let Some(bytes) = value::as_bytes(value) {
-        return Ok(Subject::Bytes(bytes.to_vec()));
+        // A bytearray can be mutated by a callable replacement while the
+        // iteration borrow is live, so keep the copy CPython's snapshot
+        // semantics require. Immutable bytes are borrowed directly.
+        if value::as_bytearray(value).is_some() {
+            return Ok(Subject::Bytes(Cow::Owned(bytes.to_vec())));
+        }
+        return Ok(Subject::Bytes(Cow::Borrowed(bytes)));
     }
     Err(type_error(&format!(
         "{position} must be str or bytes-like, not {}",
@@ -1136,6 +1152,127 @@ enum Expansion {
     Deferred(String),
 }
 
+// ---------------------------------------------------------------------------
+// Compiled-engine cache
+//
+// Every `Pattern` method and module-level call used to recompile and
+// re-normalise its source. The cache holds only patterns proven backref-free
+// (`Expansion::None`), which are alphabet-independent, keyed by domain,
+// source and flags. Entries own their source text and hold a shared compiled
+// engine; the mutex is taken only for a hash lookup or an insertion. When
+// the bound is reached the cache is cleared rather than evicted piecemeal.
+// ---------------------------------------------------------------------------
+
+/// Maximum number of cached compiled patterns across both domains.
+const MAX_ENGINE_CACHE: usize = 128;
+
+struct StrCacheEntry {
+    source: String,
+    flags: i64,
+    engine: Arc<CompiledStr>,
+}
+
+struct BytesCacheEntry {
+    source: Vec<u8>,
+    flags: i64,
+    engine: Arc<CompiledBytes>,
+}
+
+struct EngineCache {
+    str_entries: HashMap<u64, Vec<StrCacheEntry>>,
+    bytes_entries: HashMap<u64, Vec<BytesCacheEntry>>,
+    entries: usize,
+}
+
+impl EngineCache {
+    fn new() -> Self {
+        Self {
+            str_entries: HashMap::new(),
+            bytes_entries: HashMap::new(),
+            entries: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.str_entries.clear();
+        self.bytes_entries.clear();
+        self.entries = 0;
+    }
+}
+
+static ENGINE_CACHE: LazyLock<Mutex<EngineCache>> = LazyLock::new(|| Mutex::new(EngineCache::new()));
+
+fn hash_cache_key(bytes: &[u8], flags: i64, domain: u8) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    domain.hash(&mut hasher);
+    flags.hash(&mut hasher);
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn cached_str_engine(source: &str, flags: i64) -> Option<Arc<CompiledStr>> {
+    let key = hash_cache_key(source.as_bytes(), flags, 0);
+    let cache = ENGINE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    let bucket = cache.str_entries.get(&key)?;
+    bucket
+        .iter()
+        .find(|entry| entry.flags == flags && entry.source == source)
+        .map(|entry| Arc::clone(&entry.engine))
+}
+
+fn store_str_engine(source: &str, flags: i64, engine: &Arc<CompiledStr>) {
+    let key = hash_cache_key(source.as_bytes(), flags, 0);
+    let mut cache = ENGINE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if cache.entries >= MAX_ENGINE_CACHE {
+        cache.clear();
+    }
+    cache
+        .str_entries
+        .entry(key)
+        .or_default()
+        .push(StrCacheEntry {
+            source: source.to_string(),
+            flags,
+            engine: Arc::clone(engine),
+        });
+    cache.entries += 1;
+}
+
+fn cached_bytes_engine(source: &[u8], flags: i64) -> Option<Arc<CompiledBytes>> {
+    let key = hash_cache_key(source, flags, 1);
+    let cache = ENGINE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    let bucket = cache.bytes_entries.get(&key)?;
+    bucket
+        .iter()
+        .find(|entry| entry.flags == flags && entry.source == source)
+        .map(|entry| Arc::clone(&entry.engine))
+}
+
+fn store_bytes_engine(source: &[u8], flags: i64, engine: &Arc<CompiledBytes>) {
+    let key = hash_cache_key(source, flags, 1);
+    let mut cache = ENGINE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if cache.entries >= MAX_ENGINE_CACHE {
+        cache.clear();
+    }
+    cache
+        .bytes_entries
+        .entry(key)
+        .or_default()
+        .push(BytesCacheEntry {
+            source: source.to_vec(),
+            flags,
+            engine: Arc::clone(engine),
+        });
+    cache.entries += 1;
+}
+
+fn purge_engine_cache() {
+    ENGINE_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+}
+
 /// Compiles a `str` pattern, expanding finite backreferences. `allow_defer`
 /// selects the `re.compile` validation path, which accepts a pattern whose
 /// references cannot be statically expanded.
@@ -1144,22 +1281,30 @@ fn compile_str_engine<F: Fn() -> Vec<char>>(
     flags: i64,
     alphabet: F,
     allow_defer: bool,
-) -> Result<CompiledStr, i64> {
-    match expand_backrefs(source, flags, &alphabet, &render_str_literal, allow_defer)? {
-        Expansion::None => Ok(CompiledStr {
-            variants: vec![compile_source(source, flags)?],
-        }),
+) -> Result<Arc<CompiledStr>, i64> {
+    if let Some(engine) = cached_str_engine(source, flags) {
+        return Ok(engine);
+    }
+    let engine = match expand_backrefs(source, flags, &alphabet, &render_str_literal, allow_defer)? {
+        Expansion::None => {
+            let engine = Arc::new(CompiledStr {
+                variants: vec![compile_source(source, flags)?],
+            });
+            store_str_engine(source, flags, &engine);
+            engine
+        }
         Expansion::Variants(variants) => {
             let mut compiled = Vec::with_capacity(variants.len());
             for variant in variants {
                 compiled.push(compile_source(&variant, flags)?);
             }
-            Ok(CompiledStr { variants: compiled })
+            Arc::new(CompiledStr { variants: compiled })
         }
-        Expansion::Deferred(stripped) => Ok(CompiledStr {
+        Expansion::Deferred(stripped) => Arc::new(CompiledStr {
             variants: vec![compile_source(&stripped, flags)?],
         }),
-    }
+    };
+    Ok(engine)
 }
 
 /// [`compile_str_engine`] for bytes pattern text (see
@@ -1169,22 +1314,31 @@ fn compile_bytes_engine_text<F: Fn() -> Vec<char>>(
     flags: i64,
     alphabet: F,
     allow_defer: bool,
-) -> Result<CompiledBytes, i64> {
-    match expand_backrefs(pattern, flags, &alphabet, &render_bytes_literal, allow_defer)? {
-        Expansion::None => Ok(CompiledBytes {
-            variants: vec![compile_bytes_text(pattern, flags)?],
-        }),
+) -> Result<Arc<CompiledBytes>, i64> {
+    if let Some(engine) = cached_bytes_engine(pattern.as_bytes(), flags) {
+        return Ok(engine);
+    }
+    let engine = match expand_backrefs(pattern, flags, &alphabet, &render_bytes_literal, allow_defer)?
+    {
+        Expansion::None => {
+            let engine = Arc::new(CompiledBytes {
+                variants: vec![compile_bytes_text(pattern, flags)?],
+            });
+            store_bytes_engine(pattern.as_bytes(), flags, &engine);
+            engine
+        }
         Expansion::Variants(variants) => {
             let mut compiled = Vec::with_capacity(variants.len());
             for variant in variants {
                 compiled.push(compile_bytes_text(&variant, flags)?);
             }
-            Ok(CompiledBytes { variants: compiled })
+            Arc::new(CompiledBytes { variants: compiled })
         }
-        Expansion::Deferred(stripped) => Ok(CompiledBytes {
+        Expansion::Deferred(stripped) => Arc::new(CompiledBytes {
             variants: vec![compile_bytes_text(&stripped, flags)?],
         }),
-    }
+    };
+    Ok(engine)
 }
 
 /// Compiles a bytes pattern, expanding finite backreferences in byte mode.
@@ -1193,8 +1347,33 @@ fn compile_bytes_engine<F: Fn() -> Vec<char>>(
     flags: i64,
     alphabet: F,
     allow_defer: bool,
-) -> Result<CompiledBytes, i64> {
-    compile_bytes_engine_text(&bytes_pattern_text(source), flags, alphabet, allow_defer)
+) -> Result<Arc<CompiledBytes>, i64> {
+    if let Some(engine) = cached_bytes_engine(source, flags) {
+        return Ok(engine);
+    }
+    let text = bytes_pattern_text(source);
+    if let Some(engine) = cached_bytes_engine(text.as_bytes(), flags) {
+        return Ok(engine);
+    }
+    match expand_backrefs(&text, flags, &alphabet, &render_bytes_literal, allow_defer)? {
+        Expansion::None => {
+            let engine = Arc::new(CompiledBytes {
+                variants: vec![compile_bytes_text(&text, flags)?],
+            });
+            store_bytes_engine(source, flags, &engine);
+            Ok(engine)
+        }
+        Expansion::Variants(variants) => {
+            let mut compiled = Vec::with_capacity(variants.len());
+            for variant in variants {
+                compiled.push(compile_bytes_text(&variant, flags)?);
+            }
+            Ok(Arc::new(CompiledBytes { variants: compiled }))
+        }
+        Expansion::Deferred(stripped) => Ok(Arc::new(CompiledBytes {
+            variants: vec![compile_bytes_text(&stripped, flags)?],
+        })),
+    }
 }
 
 /// Wraps `source` in a non-capturing anchor; user group numbers are unchanged.
@@ -2536,12 +2715,16 @@ fn slice_bounds_bytes(text: &[u8], pos: usize, endpos: usize) -> Option<(&[u8], 
 fn match_mode(source: &Source, subject: &Subject, full: bool, anchored: bool, flags: i64) -> i64 {
     match (source, subject) {
         (Source::Str(source), Subject::Str(text)) => {
-            let pattern = if anchored {
-                anchored_pattern(source, full, flags)
+            let source: &str = source;
+            let text: &str = text;
+            let anchored_storage;
+            let pattern: &str = if anchored {
+                anchored_storage = anchored_pattern(source, full, flags);
+                &anchored_storage
             } else {
-                source.clone()
+                source
             };
-            let engine = match compile_str_engine(&pattern, flags, || wildcard_alphabet_str(text), false) {
+            let engine = match compile_str_engine(pattern, flags, || wildcard_alphabet_str(text), false) {
                 Ok(engine) => engine,
                 Err(err) => return err,
             };
@@ -2551,12 +2734,17 @@ fn match_mode(source: &Source, subject: &Subject, full: bool, anchored: bool, fl
             }
         }
         (Source::Bytes(source), Subject::Bytes(text)) => {
-            let pattern = if anchored {
-                anchored_pattern(&bytes_pattern_text(source), full, flags)
+            let source: &[u8] = source.as_ref();
+            let text: &[u8] = text.as_ref();
+            let encoded = bytes_pattern_text(source);
+            let anchored_storage;
+            let pattern: &str = if anchored {
+                anchored_storage = anchored_pattern(&encoded, full, flags);
+                &anchored_storage
             } else {
-                bytes_pattern_text(source)
+                &encoded
             };
-            let engine = match compile_bytes_engine_text(&pattern, flags, || {
+            let engine = match compile_bytes_engine_text(pattern, flags, || {
                 wildcard_alphabet_bytes(text)
             }, false) {
                 Ok(engine) => engine,
@@ -2589,8 +2777,61 @@ fn bytes_match_value(
 fn findall(source: &Source, subject: &Subject, flags: i64) -> i64 {
     match (source, subject) {
         (Source::Str(source), Subject::Str(text)) => findall_str(source, text, flags),
-        (Source::Bytes(source), Subject::Bytes(text)) => findall_bytes(source, text, flags),
+        (Source::Bytes(source), Subject::Bytes(text)) => {
+            findall_bytes(source.as_ref(), text.as_ref(), flags)
+        }
         _ => domain_error(source, subject).unwrap_or(NONE),
+    }
+}
+
+/// Visits every non-overlapping match of a single regex by span, applying
+/// CPython's empty-match advance rule (advance one character after an empty
+/// match; a non-empty match resumes at its end).
+fn for_each_span_str<F: FnMut(usize, usize) -> bool>(
+    regex: &Regex,
+    text: &str,
+    mut visit: F,
+) {
+    let mut at = 0usize;
+    while let Some(found) = regex.find_at(text, at) {
+        let (start, end) = (found.start(), found.end());
+        if !visit(start, end) {
+            break;
+        }
+        if start == end {
+            if end >= text.len() {
+                break;
+            }
+            at = match text[end..].chars().next() {
+                Some(ch) => end + ch.len_utf8(),
+                None => break,
+            };
+        } else {
+            at = end;
+        }
+    }
+}
+
+/// [`for_each_span_str`] for bytes matches.
+fn for_each_span_bytes<F: FnMut(usize, usize) -> bool>(
+    regex: &regex_bytes::Regex,
+    text: &[u8],
+    mut visit: F,
+) {
+    let mut at = 0usize;
+    while let Some(found) = regex.find_at(text, at) {
+        let (start, end) = (found.start(), found.end());
+        if !visit(start, end) {
+            break;
+        }
+        if start == end {
+            if end >= text.len() {
+                break;
+            }
+            at = end + 1;
+        } else {
+            at = end;
+        }
     }
 }
 
@@ -2604,35 +2845,51 @@ fn findall_str(source: &str, text: &str, flags: i64) -> i64 {
         .first()
         .map(|regex| regex.captures_len().saturating_sub(1))
         .unwrap_or(0);
-    let result = value::list_new(Vec::new());
+    if groups == 0 && engine.variants.len() == 1 {
+        let mut items = Vec::new();
+        let roots = crate::heap::root_values(&[]);
+        for_each_span_str(&engine.variants[0], text, |start, end| {
+            let item = value::str_alloc_slice(&text[start..end]);
+            crate::heap::root_values(std::slice::from_ref(&item));
+            items.push(item);
+            true
+        });
+        let result = value::list_new(items);
+        crate::heap::release_roots(roots);
+        return result;
+    }
+    let mut items = Vec::new();
+    let roots = crate::heap::root_values(&[]);
     engine.for_each(text, |_regex, captures| {
         let item = if groups == 0 {
             captures
                 .get(0)
-                .map(|m| value::str_alloc(m.as_str().to_string()))
+                .map(|m| value::str_alloc_slice(m.as_str()))
                 .unwrap_or(NONE)
         } else if groups == 1 {
             captures
                 .get(1)
-                .map(|m| value::str_alloc(m.as_str().to_string()))
+                .map(|m| value::str_alloc_slice(m.as_str()))
                 .unwrap_or_else(|| value::str_alloc(String::new()))
         } else {
             let parts: Vec<i64> = (1..=groups)
                 .map(|index| {
-                    captures
+                    let part = captures
                         .get(index)
-                        .map(|m| value::str_alloc(m.as_str().to_string()))
-                        .unwrap_or_else(|| value::str_alloc(String::new()))
+                        .map(|m| value::str_alloc_slice(m.as_str()))
+                        .unwrap_or_else(|| value::str_alloc(String::new()));
+                    crate::heap::root_values(std::slice::from_ref(&part));
+                    part
                 })
                 .collect();
             value::tuple_new(parts)
         };
-        if let Some(mut items) = value::list_items_mut(result) {
-            items.push(item);
-            crate::heap::write_barrier_edge(result, item);
-        }
+        crate::heap::root_values(std::slice::from_ref(&item));
+        items.push(item);
         true
     });
+    let result = value::list_new(items);
+    crate::heap::release_roots(roots);
     result
 }
 
@@ -2646,7 +2903,21 @@ fn findall_bytes(source: &[u8], text: &[u8], flags: i64) -> i64 {
         .first()
         .map(|regex| regex.captures_len().saturating_sub(1))
         .unwrap_or(0);
-    let result = value::list_new(Vec::new());
+    if groups == 0 && engine.variants.len() == 1 {
+        let mut items = Vec::new();
+        let roots = crate::heap::root_values(&[]);
+        for_each_span_bytes(&engine.variants[0], text, |start, end| {
+            let item = value::bytes_new(text[start..end].to_vec());
+            crate::heap::root_values(std::slice::from_ref(&item));
+            items.push(item);
+            true
+        });
+        let result = value::list_new(items);
+        crate::heap::release_roots(roots);
+        return result;
+    }
+    let mut items = Vec::new();
+    let roots = crate::heap::root_values(&[]);
     engine.for_each(text, |_regex, captures| {
         let item = if groups == 0 {
             bytes_match_value(captures, 0, None)
@@ -2654,16 +2925,20 @@ fn findall_bytes(source: &[u8], text: &[u8], flags: i64) -> i64 {
             bytes_match_value(captures, 1, None)
         } else {
             let parts: Vec<i64> = (1..=groups)
-                .map(|index| bytes_match_value(captures, index, None))
+                .map(|index| {
+                    let part = bytes_match_value(captures, index, None);
+                    crate::heap::root_values(std::slice::from_ref(&part));
+                    part
+                })
                 .collect();
             value::tuple_new(parts)
         };
-        if let Some(mut items) = value::list_items_mut(result) {
-            items.push(item);
-            crate::heap::write_barrier_edge(result, item);
-        }
+        crate::heap::root_values(std::slice::from_ref(&item));
+        items.push(item);
         true
     });
+    let result = value::list_new(items);
+    crate::heap::release_roots(roots);
     result
 }
 
@@ -2675,13 +2950,15 @@ fn findall_bytes(source: &[u8], text: &[u8], flags: i64) -> i64 {
 fn finditer(source: &Source, subject: &Subject, flags: i64) -> i64 {
     match (source, subject) {
         (Source::Str(source), Subject::Str(text)) => {
+            let source: &str = source;
+            let text: &str = text;
             let engine = match compile_str_engine(source, flags, || wildcard_alphabet_str(text), false) {
                 Ok(engine) => engine,
                 Err(err) => return err,
             };
             let result = value::list_new(Vec::new());
-            let shared: Arc<str> = Arc::from(text.as_str());
-            let shared_pattern: Arc<str> = Arc::from(source.as_str());
+            let shared: Arc<str> = Arc::from(text);
+            let shared_pattern: Arc<str> = Arc::from(source);
             let names = engine.names();
             engine.for_each(text, |regex, captures| {
                 let item = make_match_shared(&shared_pattern, &shared, &names, regex, captures);
@@ -2694,6 +2971,8 @@ fn finditer(source: &Source, subject: &Subject, flags: i64) -> i64 {
             value::iter_new(result)
         }
         (Source::Bytes(source), Subject::Bytes(text)) => {
+            let source: &[u8] = source.as_ref();
+            let text: &[u8] = text.as_ref();
             let engine = match compile_bytes_engine(source, flags, || wildcard_alphabet_bytes(text), false)
             {
                 Ok(engine) => engine,
@@ -2712,6 +2991,92 @@ fn finditer(source: &Source, subject: &Subject, flags: i64) -> i64 {
         }
         _ => domain_error(source, subject).unwrap_or(NONE),
     }
+}
+
+/// Validates backslash group references in a replacement template against
+/// the compiled pattern's groups, raising `PatternError` eagerly like
+/// CPython's template parser. Other escapes keep the existing substitution
+/// semantics.
+fn validate_replacement_template(
+    template: &str,
+    groups: usize,
+    names: &[Option<String>],
+    pattern: Option<&str>,
+) -> Result<(), i64> {
+    let chars: Vec<char> = template.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] != '\\' {
+            index += 1;
+            continue;
+        }
+        let slash = index;
+        index += 1;
+        let Some(&next) = chars.get(index) else {
+            break;
+        };
+        match next {
+            '\\' => {
+                // Escaped backslash: the following character is literal.
+                index += 1;
+            }
+            'g' if chars.get(index + 1) == Some(&'<') => {
+                let name_start = index + 2;
+                let Some(close) = chars[name_start..]
+                    .iter()
+                    .position(|&ch| ch == '>')
+                    .map(|offset| name_start + offset)
+                else {
+                    // Unterminated name: current expansion consumes the rest.
+                    break;
+                };
+                let name: String = chars[name_start..close].iter().collect();
+                if !name.is_empty() {
+                    let position = slash + 3;
+                    if name.chars().all(|ch| ch.is_ascii_digit()) {
+                        let number = name.parse::<u128>().unwrap_or(u128::MAX);
+                        if number > groups as u128 {
+                            let message = format!("invalid group reference {name}");
+                            return Err(raise_pattern_error(pattern, &message, Some(position)));
+                        }
+                    } else if !names
+                        .iter()
+                        .skip(1)
+                        .any(|candidate| candidate.as_deref() == Some(name.as_str()))
+                    {
+                        let message = format!("unknown group name '{name}'");
+                        return Err(raise_pattern_error(pattern, &message, Some(position)));
+                    }
+                }
+                index = close + 1;
+            }
+            'g' => {
+                // `\g` not followed by `<` is kept literally by `replacement`.
+                index += 1;
+            }
+            digit if digit.is_ascii_digit() => {
+                let start = index;
+                while index < chars.len() && chars[index].is_ascii_digit() {
+                    index += 1;
+                }
+                // `\0...` is an octal/NUL escape rather than a group reference.
+                if digit != '0' {
+                    let digits: String = chars[start..index].iter().collect();
+                    let number = digits.parse::<u128>().unwrap_or(u128::MAX);
+                    if number > groups as u128 {
+                        let message = format!("invalid group reference {digits}");
+                        return Err(raise_pattern_error(pattern, &message, Some(slash + 1)));
+                    }
+                }
+            }
+            _ => {
+                // Leave any other escape exactly as the existing translation
+                // handles it; only advance past the backslash so the escaped
+                // character is still scanned.
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Converts Python replacement syntax (`\1`, `\\`, `$`) to the `regex`
@@ -2877,10 +3242,28 @@ fn substitute(
 ) -> Result<(Replaced, usize), i64> {
     match (source, subject) {
         (Source::Str(source), Subject::Str(text)) => {
+            let source: &str = source;
+            let text: &str = text;
             let engine = compile_str_engine(source, flags, || wildcard_alphabet_str(text), false)?;
-            if let Some(template) = value::as_str(replacement_arg) {
-                let template = replacement(template);
-                let (out, count) = replace_str_template(&engine, text, &template, limit);
+            if let Some(raw_template) = value::as_str(replacement_arg) {
+                let (groups, names) = match engine.variants.first() {
+                    Some(regex) => (
+                        regex.captures_len().saturating_sub(1),
+                        regex_names(regex),
+                    ),
+                    None => (0, Vec::new()),
+                };
+                validate_replacement_template(raw_template, groups, &names, Some(raw_template))?;
+                // Only run the Python-to-Rust template translation when the
+                // template actually contains escape or expansion syntax.
+                let translated;
+                let template = if raw_template.contains('\\') || raw_template.contains('$') {
+                    translated = replacement(raw_template);
+                    translated.as_str()
+                } else {
+                    raw_template
+                };
+                let (out, count) = replace_str_template(engine.as_ref(), text, template, limit);
                 return Ok((Replaced::Str(out), count));
             }
             if value::as_function(replacement_arg).is_none() {
@@ -2889,14 +3272,32 @@ fn substitute(
                     value::type_name(replacement_arg)
                 )));
             }
-            let (out, count) = replace_str_callable(&engine, text, source, replacement_arg, limit)?;
+            let (out, count) =
+                replace_str_callable(engine.as_ref(), text, source, replacement_arg, limit)?;
             Ok((Replaced::Str(out), count))
         }
         (Source::Bytes(source), Subject::Bytes(text)) => {
+            let source: &[u8] = source.as_ref();
+            let text: &[u8] = text.as_ref();
             let engine = compile_bytes_engine(source, flags, || wildcard_alphabet_bytes(text), false)?;
-            if let Some(template) = value::as_bytes(replacement_arg) {
-                let template = replacement_bytes(template);
-                let (out, count) = replace_bytes_template(&engine, text, &template, limit);
+            if let Some(raw_template) = value::as_bytes(replacement_arg) {
+                let (groups, names) = match engine.variants.first() {
+                    Some(regex) => (
+                        regex.captures_len().saturating_sub(1),
+                        regex_names_bytes(regex),
+                    ),
+                    None => (0, Vec::new()),
+                };
+                let decoded = latin1_string(raw_template);
+                validate_replacement_template(&decoded, groups, &names, None)?;
+                let translated;
+                let template = if raw_template.contains(&b'\\') || raw_template.contains(&b'$') {
+                    translated = replacement_bytes(raw_template);
+                    translated.as_slice()
+                } else {
+                    raw_template
+                };
+                let (out, count) = replace_bytes_template(engine.as_ref(), text, template, limit);
                 return Ok((Replaced::Bytes(out), count));
             }
             if value::as_function(replacement_arg).is_none() {
@@ -2906,7 +3307,7 @@ fn substitute(
                 )));
             }
             let (out, count) =
-                replace_bytes_callable(&engine, text, source, replacement_arg, limit)?;
+                replace_bytes_callable(engine.as_ref(), text, source, replacement_arg, limit)?;
             Ok((Replaced::Bytes(out), count))
         }
         _ => Err(domain_error(source, subject).unwrap_or(NONE)),
@@ -2919,9 +3320,25 @@ fn replace_str_template(
     template: &str,
     limit: usize,
 ) -> (String, usize) {
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len());
     let mut last = 0usize;
     let mut count = 0usize;
+    if !template.contains('$') && engine.variants.len() == 1 {
+        // Literal template (no capture references or `$` escapes): a span
+        // scan needs no capture slots at all.
+        for_each_span_str(&engine.variants[0], text, |start, end| {
+            if limit != 0 && count >= limit {
+                return false;
+            }
+            out.push_str(&text[last..start]);
+            out.push_str(template);
+            last = end;
+            count += 1;
+            true
+        });
+        out.push_str(&text[last..]);
+        return (out, count);
+    }
     engine.for_each(text, |_regex, captures| {
         if limit != 0 && count >= limit {
             return false;
@@ -2952,6 +3369,7 @@ fn replace_str_callable(
     let mut out = String::new();
     let mut last = 0usize;
     let mut count = 0usize;
+    let mut pieces = 0usize;
     let mut error = None;
     let shared: Arc<str> = Arc::from(text);
     let shared_pattern: Arc<str> = Arc::from(pattern);
@@ -2963,7 +3381,10 @@ fn replace_str_callable(
         let Some(whole) = captures.get(0) else {
             return true;
         };
-        out.push_str(&text[last..whole.start()]);
+        if last < whole.start() {
+            out.push_str(&text[last..whole.start()]);
+            pieces += 1;
+        }
         let match_object =
             make_match_shared(&shared_pattern, &shared, &names, regex, captures);
         let replacement_value = crate::core::builtins::call(function, 1, [match_object].as_ptr());
@@ -2971,7 +3392,15 @@ fn replace_str_callable(
             error = Some(NONE);
             return false;
         }
-        out.push_str(&value::to_string(replacement_value));
+        let Some(replacement) = value::as_str(replacement_value) else {
+            error = Some(type_error(&format!(
+                "sequence item {pieces}: expected str instance, {} found",
+                value::type_name(replacement_value)
+            )));
+            return false;
+        };
+        out.push_str(replacement);
+        pieces += 1;
         last = whole.end();
         count += 1;
         true
@@ -2991,9 +3420,23 @@ fn replace_bytes_template(
     template: &[u8],
     limit: usize,
 ) -> (Vec<u8>, usize) {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(text.len());
     let mut last = 0usize;
     let mut count = 0usize;
+    if !template.contains(&b'$') && engine.variants.len() == 1 {
+        for_each_span_bytes(&engine.variants[0], text, |start, end| {
+            if limit != 0 && count >= limit {
+                return false;
+            }
+            out.extend_from_slice(&text[last..start]);
+            out.extend_from_slice(template);
+            last = end;
+            count += 1;
+            true
+        });
+        out.extend_from_slice(&text[last..]);
+        return (out, count);
+    }
     engine.for_each(text, |_regex, captures| {
         if limit != 0 && count >= limit {
             return false;
@@ -3124,8 +3567,12 @@ fn split(source: &Source, flags: i64, args: &[i64]) -> i64 {
         return err;
     }
     match (source, &subject) {
-        (Source::Str(source), Subject::Str(text)) => split_str(source, text, flags, maxsplit),
-        (Source::Bytes(source), Subject::Bytes(text)) => split_bytes(source, text, flags, maxsplit),
+        (Source::Str(source), Subject::Str(text)) => {
+            split_str(source, text, flags, maxsplit)
+        }
+        (Source::Bytes(source), Subject::Bytes(text)) => {
+            split_bytes(source.as_ref(), text.as_ref(), flags, maxsplit)
+        }
         _ => domain_error(source, &subject).unwrap_or(NONE),
     }
 }
@@ -3215,9 +3662,12 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         // `re.Scanner`; its methods dispatch here).
         "Scanner.__init__" => scanner_init(args),
         "Scanner.scan" => scanner_scan(args),
-        // `re.purge()` clears the (nonexistent) pattern cache; the engine
-        // compiles on demand and keeps no module-level cache.
-        "purge" => NONE,
+        // `re.purge()` clears every cached compiled engine, like CPython's
+        // pattern cache purge.
+        "purge" => {
+            purge_engine_cache();
+            NONE
+        }
         // The private `_sre` case-folding helpers. `_sre` is an alias of this
         // module, so the names resolve here; `test_re.test_case_helpers`
         // compares them against CPython's Unicode case tables.
@@ -3255,16 +3705,21 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             };
             match source {
                 Source::Str(source) => {
-                    if let Err(err) = compile_str_engine(&source, flags, || vec!['a'], true) {
+                    if let Err(err) = compile_str_engine(source, flags, || vec!['a'], true) {
                         return err;
                     }
-                    value::pattern_new(source, flags)
+                    value::pattern_new(source.to_string(), flags)
                 }
                 Source::Bytes(source) => {
-                    if let Err(err) = compile_bytes_engine(&source, flags, || vec!['a'], true) {
+                    if let Err(err) =
+                        compile_bytes_engine(source.as_ref(), flags, || vec!['a'], true)
+                    {
                         return err;
                     }
-                    value::pattern_new(latin1_string(&source), flags | BYTES_PATTERN)
+                    value::pattern_new(
+                        latin1_string(source.as_ref()),
+                        flags | BYTES_PATTERN,
+                    )
                 }
             }
         }
@@ -3633,12 +4088,13 @@ fn sre_compile(args: &[i64]) -> i64 {
     }
     let flags = flags & !BYTES_PATTERN;
     match pattern {
-        Source::Str(source) => match compile_str_engine(&source, flags, || vec!['a'], true) {
-            Ok(_) => value::pattern_new(source, flags),
+        Source::Str(source) => match compile_str_engine(source, flags, || vec!['a'], true) {
+            Ok(_) => value::pattern_new(source.to_string(), flags),
             Err(error) => error,
         },
-        Source::Bytes(source) => match compile_bytes_engine(&source, flags, || vec!['a'], true) {
-            Ok(_) => value::pattern_new(latin1_string(&source), flags | BYTES_PATTERN),
+        Source::Bytes(source) => match compile_bytes_engine(source.as_ref(), flags, || vec!['a'], true)
+        {
+            Ok(_) => value::pattern_new(latin1_string(source.as_ref()), flags | BYTES_PATTERN),
             Err(error) => error,
         },
     }
@@ -3992,9 +4448,9 @@ pub(crate) fn pattern_method(obj: i64, name: &str, args: &[i64]) -> i64 {
         return attribute_error("Pattern", name);
     };
     let source = if is_bytes_pattern(state) {
-        Source::Bytes(latin1_bytes(&state.source))
+        Source::Bytes(Cow::Owned(latin1_bytes(&state.source)))
     } else {
-        Source::Str(state.source.clone())
+        Source::Str(state.source.as_str())
     };
     let flags = state.flags & !BYTES_PATTERN;
     match name {
@@ -4037,37 +4493,45 @@ pub(crate) fn pattern_method(obj: i64, name: &str, args: &[i64]) -> i64 {
             let endpos = endpos.max(pos);
             match (&source, &subject) {
                 (Source::Str(source), Subject::Str(text)) => {
+                    let source: &str = source;
+                    let text: &str = text;
                     let Some((slice, base)) = slice_bounds(text, pos, endpos) else {
                         return exc::raise_with_message(INDEX_ERROR, "position out of range");
                     };
-                    let pattern = if name == "search" {
-                        source.clone()
+                    let anchored_storage;
+                    let pattern: &str = if name == "search" {
+                        source
                     } else {
-                        anchored_pattern(source, name == "fullmatch", flags)
+                        anchored_storage = anchored_pattern(source, name == "fullmatch", flags);
+                        &anchored_storage
                     };
                     let Ok(engine) =
-                        compile_str_engine(&pattern, flags, || wildcard_alphabet_str(slice), false)
+                        compile_str_engine(pattern, flags, || wildcard_alphabet_str(slice), false)
                     else {
                         return exc::raise_with_message(VALUE_ERROR, "invalid regular expression");
                     };
                     match engine.first(slice, 0) {
                         Some((regex, captures)) => {
-                            make_match_at(source, Arc::from(text.as_str()), regex, &captures, base)
+                            make_match_at(source, Arc::from(text), regex, &captures, base)
                         }
                         None => NONE,
                     }
                 }
                 (Source::Bytes(source), Subject::Bytes(text)) => {
+                    let source: &[u8] = source.as_ref();
+                    let text: &[u8] = text.as_ref();
                     let Some((slice, base)) = slice_bounds_bytes(text, pos, endpos) else {
                         return exc::raise_with_message(INDEX_ERROR, "position out of range");
                     };
                     let encoded = bytes_pattern_text(source);
-                    let pattern = if name == "search" {
-                        encoded
+                    let anchored_storage;
+                    let pattern: &str = if name == "search" {
+                        &encoded
                     } else {
-                        anchored_pattern(&encoded, name == "fullmatch", flags)
+                        anchored_storage = anchored_pattern(&encoded, name == "fullmatch", flags);
+                        &anchored_storage
                     };
-                    let Ok(engine) = compile_bytes_engine_text(&pattern, flags, || {
+                    let Ok(engine) = compile_bytes_engine_text(pattern, flags, || {
                         wildcard_alphabet_bytes(slice)
                     }, false) else {
                         return exc::raise_with_message(VALUE_ERROR, "invalid regular expression");
@@ -4140,12 +4604,12 @@ pub(crate) fn pattern_method(obj: i64, name: &str, args: &[i64]) -> i64 {
             if let Err(err) = subject_argument(args[0], "string") {
                 return err;
             }
-            let text = match &source {
-                Source::Str(text) => text.clone(),
-                Source::Bytes(bytes) => latin1_string(bytes),
+            let pattern_value = match &source {
+                Source::Str(text) => value::str_alloc_slice(text),
+                Source::Bytes(bytes) => value::str_alloc(latin1_string(bytes)),
             };
             value::namespace_new(vec![
-                ("pattern".to_string(), value::str_alloc(text)),
+                ("pattern".to_string(), pattern_value),
                 ("match".to_string(), NONE),
             ])
         }
@@ -4392,22 +4856,23 @@ pub(crate) fn pattern_attr(obj: i64, attr: &str) -> Option<i64> {
             value::str_alloc(state.source.clone())
         }),
         // `flags` reports the `RegexFlag` bits the pattern was compiled with.
-        // CPython always sets `UNICODE` on a `str` pattern (implicit since
-        // 3.6, so `re.compile(p, re.I).flags == re.I | re.U`), while a bytes
-        // pattern never carries it. The internal bytes-domain marker is masked
-        // out of both.
+        // CPython implicitly adds `UNICODE` to a `str` pattern unless `ASCII`
+        // is set, while a bytes pattern never carries it. The internal
+        // bytes-domain marker is masked out of both.
         "flags" => Some(crate::ops::int_result(if is_bytes_pattern(state) {
             state.flags & !BYTES_PATTERN
         } else {
-            (state.flags & !BYTES_PATTERN) | UNICODE
+            let flags = state.flags & !BYTES_PATTERN;
+            flags | if flags & ASCII != 0 { 0 } else { UNICODE }
         })),
         // `Pattern.groups`: the number of capturing groups.
         // `Pattern.groupindex`: `{name: number}` for the named groups.
         "groups" | "groupindex" => {
             let flags = state.flags & !BYTES_PATTERN;
             if is_bytes_pattern(state) {
+                let decoded = latin1_bytes(&state.source);
                 let engine =
-                    compile_bytes_engine(&latin1_bytes(&state.source), flags, || vec!['a'], true).ok()?;
+                    compile_bytes_engine(&decoded, flags, || vec!['a'], true).ok()?;
                 match engine.variants.first() {
                     Some(regex) if attr == "groups" => {
                         Some(crate::ops::int_result((regex.captures_len() - 1) as i64))

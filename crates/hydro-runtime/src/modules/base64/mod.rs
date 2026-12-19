@@ -13,6 +13,8 @@
 //! Base16/32/64 decoders and `ValueError` for the Base85 family, exactly like
 //! CPython. No input can panic.
 
+use std::borrow::Cow;
+
 use super::ModuleDef;
 use crate::modules::array_mod;
 use crate::modules::binascii::{self, argument, flag_argument};
@@ -116,16 +118,22 @@ fn array_typecode(value_arg: i64) -> Option<&'static str> {
     value::as_str(code)
 }
 
-/// Copies any buffer object CPython's modern API accepts.
-fn buffer_bytes(value_arg: i64, name: &str) -> Result<Vec<u8>, i64> {
+/// Borrows plain immutable `bytes`; copies any other buffer object CPython's
+/// modern API accepts (`bytearray`, `memoryview` or `array.array`).
+fn buffer_bytes(value_arg: i64, name: &str) -> Result<Cow<'static, [u8]>, i64> {
+    if let Some(bytes) = value::plain_bytes(value_arg) {
+        return Ok(Cow::Borrowed(bytes));
+    }
     if let Some(bytes) = value::as_bytes(value_arg) {
-        return Ok(bytes.to_vec());
+        return Ok(Cow::Owned(bytes.to_vec()));
     }
     if let Some(view) = value::as_memoryview(value_arg) {
-        return value::memoryview_bytes(view).map_err(value_error);
+        return value::memoryview_bytes(view)
+            .map(Cow::Owned)
+            .map_err(value_error);
     }
     if let Some(bytes) = array_payload(value_arg) {
-        return Ok(bytes);
+        return Ok(Cow::Owned(bytes));
     }
     Err(type_error(&format!(
         "argument '{name}' must be a bytes-like object, not '{}'",
@@ -134,23 +142,26 @@ fn buffer_bytes(value_arg: i64, name: &str) -> Result<Vec<u8>, i64> {
 }
 
 /// CPython's `_bytes_from_decode_data`: ASCII `str`, or any buffer object.
-fn decode_data(value_arg: i64, name: &str) -> Result<Vec<u8>, i64> {
+fn decode_data(value_arg: i64, name: &str) -> Result<Cow<'static, [u8]>, i64> {
     if let Some(text) = value::as_str(value_arg) {
         if !text.is_ascii() {
             return Err(value_error(
                 "string argument should contain only ASCII characters",
             ));
         }
-        return Ok(text.as_bytes().to_vec());
+        return Ok(Cow::Owned(text.as_bytes().to_vec()));
     }
     buffer_bytes(value_arg, name)
 }
 
 /// `_input_type_check`: `encodebytes`/`decodebytes` require single-byte,
 /// one-dimensional buffers (so `str`, lists and multi-byte formats fail).
-fn strict_byte_input(value_arg: i64, _name: &str) -> Result<Vec<u8>, i64> {
+fn strict_byte_input(value_arg: i64, _name: &str) -> Result<Cow<'static, [u8]>, i64> {
+    if let Some(bytes) = value::plain_bytes(value_arg) {
+        return Ok(Cow::Borrowed(bytes));
+    }
     if let Some(bytes) = value::as_bytes(value_arg) {
-        return Ok(bytes.to_vec());
+        return Ok(Cow::Owned(bytes.to_vec()));
     }
     if let Some(view) = value::as_memoryview(value_arg) {
         if !matches!(view.format, 'c' | 'b' | 'B') {
@@ -168,11 +179,13 @@ fn strict_byte_input(value_arg: i64, _name: &str) -> Result<Vec<u8>, i64> {
                 value::type_name(value_arg)
             )));
         }
-        return value::memoryview_bytes(view).map_err(value_error);
+        return value::memoryview_bytes(view)
+            .map(Cow::Owned)
+            .map_err(value_error);
     }
     if let Some(bytes) = array_payload(value_arg) {
         if matches!(array_typecode(value_arg), Some("b" | "B" | "c")) {
-            return Ok(bytes);
+            return Ok(Cow::Owned(bytes));
         }
     }
     Err(type_error(&format!(
@@ -200,7 +213,7 @@ fn altchars_encode(value_arg: i64) -> Result<Option<[u8; 2]>, i64> {
         return Ok(None);
     }
     let bytes = buffer_bytes(value_arg, "altchars")?;
-    match bytes.as_slice() {
+    match &bytes[..] {
         [first, second] => Ok(Some([*first, *second])),
         _ => Err(value_error(
             "altchars must be a bytes-like object of length 2",
@@ -215,7 +228,7 @@ fn altchars_decode(value_arg: i64) -> Result<Option<[u8; 2]>, i64> {
         return Ok(None);
     }
     let bytes = decode_data(value_arg, "altchars")?;
-    match bytes.as_slice() {
+    match &bytes[..] {
         [first, second] => Ok(Some([*first, *second])),
         _ => Err(value_error(
             "altchars must be a bytes-like object of length 2",
@@ -251,14 +264,8 @@ fn urlsafe_b64encode(args: &[i64]) -> i64 {
         Ok(data) => data,
         Err(error) => return error,
     };
-    let mut encoded = binascii::base64_encode(&data);
-    for byte in encoded.iter_mut() {
-        match *byte {
-            b'+' => *byte = b'-',
-            b'/' => *byte = b'_',
-            _ => {}
-        }
-    }
+    let mut encoded = binascii::base64_encode(data.as_ref());
+    translate_altchars(&mut encoded, *b"-_", true);
     value::bytes_new(encoded)
 }
 
@@ -272,7 +279,7 @@ fn b64encode(args: &[i64]) -> i64 {
         Ok(alternative) => alternative,
         Err(error) => return error,
     };
-    let mut encoded = binascii::base64_encode(&data);
+    let mut encoded = binascii::base64_encode(data.as_ref());
     if let Some(alternative) = alternative {
         translate_altchars(&mut encoded, alternative, true);
     }
@@ -281,7 +288,7 @@ fn b64encode(args: &[i64]) -> i64 {
 
 /// `b64decode(s, altchars=None, validate=False)`.
 fn b64decode(args: &[i64]) -> i64 {
-    let mut data = match decode_data(argument(args, 0), "s") {
+    let data = match decode_data(argument(args, 0), "s") {
         Ok(data) => data,
         Err(error) => return error,
     };
@@ -290,10 +297,7 @@ fn b64decode(args: &[i64]) -> i64 {
         Err(error) => return error,
     };
     let validate = flag_argument(argument(args, 2), false);
-    if let Some(alternative) = alternative {
-        translate_altchars(&mut data, alternative, false);
-    }
-    match binascii::base64_decode(&data, validate) {
+    match binascii::base64_decode_with_altchars(data.as_ref(), validate, alternative, 0) {
         Ok(decoded) => value::bytes_new(decoded),
         Err(message) => binascii_error(&message),
     }
@@ -301,7 +305,7 @@ fn b64decode(args: &[i64]) -> i64 {
 
 /// `urlsafe_b64decode(s)`: `-`/`_` are translated before decoding.
 fn urlsafe_b64decode(args: &[i64]) -> i64 {
-    let mut data = match decode_data(argument(args, 0), "s") {
+    let data = match decode_data(argument(args, 0), "s") {
         Ok(data) => data,
         Err(error) => return error,
     };
@@ -309,19 +313,17 @@ fn urlsafe_b64decode(args: &[i64]) -> i64 {
     // branch that is unreachable on the 3.14 target, but the call still has
     // to type-check. Accepting the keyword here keeps that forward-compatible
     // call valid and restores padding only when requested.
-    if flag_argument(argument(args, 1), false) {
-        while !data.len().is_multiple_of(4) {
-            data.push(b'=');
-        }
-    }
-    for byte in data.iter_mut() {
-        match *byte {
-            b'-' => *byte = b'+',
-            b'_' => *byte = b'/',
-            _ => {}
-        }
-    }
-    match binascii::base64_decode(&data, false) {
+    let trailing_pads = if flag_argument(argument(args, 1), false) {
+        (4 - data.len() % 4) % 4
+    } else {
+        0
+    };
+    match binascii::base64_decode_with_altchars(
+        data.as_ref(),
+        false,
+        Some(*b"-_"),
+        trailing_pads,
+    ) {
         Ok(decoded) => value::bytes_new(decoded),
         Err(message) => binascii_error(&message),
     }
@@ -337,6 +339,7 @@ fn encodebytes(args: &[i64]) -> i64 {
         Ok(data) => data,
         Err(error) => return error,
     };
+    let data = &data[..];
     if data.is_empty() {
         return value::bytes_new(Vec::new());
     }
@@ -354,7 +357,7 @@ fn decodebytes(args: &[i64]) -> i64 {
         Ok(data) => data,
         Err(error) => return error,
     };
-    match binascii::base64_decode(&data, false) {
+    match binascii::base64_decode(data.as_ref(), false) {
         Ok(decoded) => value::bytes_new(decoded),
         Err(message) => binascii_error(&message),
     }
@@ -455,7 +458,7 @@ fn b16encode(args: &[i64]) -> i64 {
         Ok(data) => data,
         Err(error) => return error,
     };
-    let encoded = binascii::hex_encode(&data)
+    let encoded = binascii::hex_encode(data.as_ref())
         .into_iter()
         .map(|byte| byte.to_ascii_uppercase())
         .collect();
@@ -469,12 +472,14 @@ fn b16decode(args: &[i64]) -> i64 {
         Err(error) => return error,
     };
     if flag_argument(argument(args, 1), false) {
-        data.make_ascii_uppercase();
+        let mut uppercase = data.into_owned();
+        uppercase.make_ascii_uppercase();
+        data = Cow::Owned(uppercase);
     }
     if data.iter().any(|byte| !is_base16(*byte)) {
         return binascii_error("Non-base16 digit found");
     }
-    match binascii::hex_decode(&data) {
+    match binascii::hex_decode(data.as_ref()) {
         Ok(decoded) => value::bytes_new(decoded),
         Err(message) => binascii_error(message),
     }
@@ -599,7 +604,7 @@ fn b32encode(args: &[i64]) -> i64 {
         Ok(data) => data,
         Err(error) => return error,
     };
-    value::bytes_new(b32_encode_with(B32_ALPHABET, &data))
+    value::bytes_new(b32_encode_with(B32_ALPHABET, data.as_ref()))
 }
 
 /// `b32decode(s, casefold=False, map01=None)`.
@@ -612,14 +617,14 @@ fn b32decode(args: &[i64]) -> i64 {
     let map01 = match argument(args, 2) {
         NONE => None,
         map01 => match decode_data(map01, "map01") {
-            Ok(mapping) => match mapping.as_slice() {
+            Ok(mapping) => match &mapping[..] {
                 [replacement] => Some(*replacement),
                 _ => return value_error("map01 must be a bytes-like object of length 1"),
             },
             Err(error) => return error,
         },
     };
-    match b32_decode_with(B32_ALPHABET, &data, casefold, map01) {
+    match b32_decode_with(B32_ALPHABET, data.as_ref(), casefold, map01) {
         Ok(decoded) => value::bytes_new(decoded),
         Err(message) => binascii_error(&message),
     }
@@ -631,7 +636,7 @@ fn b32hexencode(args: &[i64]) -> i64 {
         Ok(data) => data,
         Err(error) => return error,
     };
-    value::bytes_new(b32_encode_with(B32HEX_ALPHABET, &data))
+    value::bytes_new(b32_encode_with(B32HEX_ALPHABET, data.as_ref()))
 }
 
 /// `b32hexdecode(s, casefold=False)`: no `map01` support.
@@ -641,7 +646,7 @@ fn b32hexdecode(args: &[i64]) -> i64 {
         Err(error) => return error,
     };
     let casefold = flag_argument(argument(args, 1), false);
-    match b32_decode_with(B32HEX_ALPHABET, &data, casefold, None) {
+    match b32_decode_with(B32HEX_ALPHABET, data.as_ref(), casefold, None) {
         Ok(decoded) => value::bytes_new(decoded),
         Err(message) => binascii_error(&message),
     }
@@ -743,7 +748,7 @@ fn b85encode(args: &[i64]) -> i64 {
         Err(error) => return error,
     };
     let pad = flag_argument(argument(args, 1), false);
-    value::bytes_new(encode_85(&data, B85_ALPHABET, false, false, pad))
+    value::bytes_new(encode_85(data.as_ref(), B85_ALPHABET, false, false, pad))
 }
 
 /// `b85decode(b)`.
@@ -752,7 +757,7 @@ fn b85decode(args: &[i64]) -> i64 {
         Ok(data) => data,
         Err(error) => return error,
     };
-    match b85_decode_bytes(&data) {
+    match b85_decode_bytes(data.as_ref()) {
         Ok(decoded) => value::bytes_new(decoded),
         Err(message) => value_error(&message),
     }
@@ -764,7 +769,7 @@ fn z85encode(args: &[i64]) -> i64 {
         Ok(data) => data,
         Err(error) => return error,
     };
-    let mut encoded = encode_85(&data, B85_ALPHABET, false, false, false);
+    let mut encoded = encode_85(data.as_ref(), B85_ALPHABET, false, false, false);
     for byte in encoded.iter_mut() {
         if let Some(index) = b32_value_generic(B85_ALPHABET, *byte) {
             *byte = Z85_ALPHABET[index as usize];
@@ -775,10 +780,11 @@ fn z85encode(args: &[i64]) -> i64 {
 
 /// `z85decode(s)`: translate the ZeroMQ alphabet back to Base85.
 fn z85decode(args: &[i64]) -> i64 {
-    let mut data = match decode_data(argument(args, 0), "s") {
+    let data = match decode_data(argument(args, 0), "s") {
         Ok(data) => data,
         Err(error) => return error,
     };
+    let mut data = data.into_owned();
     for byte in data.iter_mut() {
         if let Some(index) = b32_value_generic(Z85_ALPHABET, *byte) {
             *byte = B85_ALPHABET[index as usize];
@@ -788,7 +794,7 @@ fn z85decode(args: &[i64]) -> i64 {
             *byte = 0;
         }
     }
-    match b85_decode_bytes(&data) {
+    match b85_decode_bytes(data.as_ref()) {
         Ok(decoded) => value::bytes_new(decoded),
         Err(message) => value_error(&message.replace("base85", "z85")),
     }
@@ -807,7 +813,7 @@ fn a85encode(args: &[i64]) -> i64 {
     };
     let pad = flag_argument(argument(args, 3), false);
     let adobe = flag_argument(argument(args, 4), false);
-    let mut result = encode_85(&data, A85_ALPHABET, true, foldspaces, pad);
+    let mut result = encode_85(data.as_ref(), A85_ALPHABET, true, foldspaces, pad);
     if adobe {
         let mut framed = Vec::with_capacity(result.len() + 4);
         framed.extend_from_slice(A85_START);
@@ -837,10 +843,11 @@ fn a85encode(args: &[i64]) -> i64 {
 
 /// `a85decode(b, *, foldspaces=False, adobe=False, ignorechars=b' \t\n\r\v')`.
 fn a85decode(args: &[i64]) -> i64 {
-    let mut data = match decode_data(argument(args, 0), "b") {
+    let data = match decode_data(argument(args, 0), "b") {
         Ok(data) => data,
         Err(error) => return error,
     };
+    let mut data = data.into_owned();
     let foldspaces = flag_argument(argument(args, 1), false);
     let adobe = flag_argument(argument(args, 2), false);
     // An omitted `ignorechars` uses CPython's whitespace default; an explicit
@@ -850,7 +857,7 @@ fn a85decode(args: &[i64]) -> i64 {
         b" \t\n\r\x0b".to_vec()
     } else {
         match buffer_bytes(argument(args, 3), "ignorechars") {
-            Ok(ignorechars) => ignorechars,
+            Ok(ignorechars) => ignorechars.into_owned(),
             Err(error) => return error,
         }
     };

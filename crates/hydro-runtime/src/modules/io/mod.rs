@@ -4373,9 +4373,9 @@ pub(crate) fn tw_file(instance: i64) -> Option<&'static value::FileState> {
     value::as_file(tw_buffer(instance)?)
 }
 
-fn tw_newline(instance: i64) -> Option<String> {
+fn tw_newline(instance: i64) -> Option<&'static str> {
     match value::instance_attr(instance, TW_NEWLINE) {
-        Some(value) if value != NONE => value::as_str(value).map(str::to_string),
+        Some(value) if value != NONE => value::as_str(value),
         _ => None,
     }
 }
@@ -4385,12 +4385,12 @@ fn tw_errors(instance: i64) -> i64 {
 }
 
 /// The wrapper's codec error handler name, defaulting to `"strict"`.
-fn tw_errors_str(instance: i64) -> String {
+fn tw_errors_str(instance: i64) -> &'static str {
     let errors = tw_errors(instance);
     if errors == NONE {
-        "strict".to_string()
+        "strict"
     } else {
-        value::as_str(errors).unwrap_or("strict").to_string()
+        value::as_str(errors).unwrap_or("strict")
     }
 }
 
@@ -5314,16 +5314,25 @@ fn buffered_random_new(args: &[i64]) -> i64 {
 /// `surrogateescape`/`xmlcharrefreplace`/`namereplace`).
 fn tw_decode(instance: i64, data: &[u8]) -> Result<String, i64> {
     let errors = tw_errors_str(instance);
-    value::decode_file_text_errored(data, tw_encoding(instance), &errors)
+    value::decode_file_text_errored(data, tw_encoding(instance), errors)
         .map_err(value::raise_file_error)
+}
+
+/// Encodes text with an already-resolved encoding and the wrapper's error
+/// handler, for binary buffers and byte-length accounting.
+fn tw_encode_for(
+    instance: i64,
+    encoding: value::FileEncoding,
+    text: &str,
+) -> Result<Vec<u8>, i64> {
+    let errors = tw_errors_str(instance);
+    value::encode_file_text_errored(text, encoding, errors).map_err(value::raise_file_error)
 }
 
 /// Encodes text with the wrapper's encoding and error handler, for binary
 /// buffers and byte-length accounting.
 fn tw_encode(instance: i64, text: &str) -> Result<Vec<u8>, i64> {
-    let errors = tw_errors_str(instance);
-    value::encode_file_text_errored(text, tw_encoding(instance), &errors)
-        .map_err(value::raise_file_error)
+    tw_encode_for(instance, tw_encoding(instance), text)
 }
 
 /// Reads the rest of the buffer from the current position. The cursor is left
@@ -5419,7 +5428,7 @@ fn tw_consumed(
     if !read.binary {
         return Ok(chars);
     }
-    if chars == read.text.chars().count() {
+    if prefix.len() == read.text.len() {
         // A full read consumes exactly the bytes the buffer held, including
         // any byte-order mark decoded away by a BOM codec.
         return Ok(read.bytes);
@@ -5433,12 +5442,21 @@ fn tw_consumed(
     tw_encode(instance, prefix).map(|bytes| bytes.len())
 }
 
+/// Counts the code points in `text`, using the ASCII fast path.
+fn tw_char_count(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.chars().count()
+    }
+}
+
 /// Translates universal-newline input for the text layer: `newline=None`
 /// folds `\r\n` and `\r` to `\n`, while `newline=''` and an explicit newline
 /// leave the data untouched (CPython returns it untranslated too).
-fn tw_translate_read(text: &str, newline: Option<&str>) -> String {
-    if newline.is_some() {
-        return text.to_string();
+fn tw_translate_read<'a>(text: &'a str, newline: Option<&str>) -> std::borrow::Cow<'a, str> {
+    if newline.is_some() || !text.contains('\r') {
+        return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -5452,12 +5470,23 @@ fn tw_translate_read(text: &str, newline: Option<&str>) -> String {
             out.push(character);
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
+}
+
+/// Allocates the wrapper's translated read result as a Hydro string.
+fn tw_alloc_translated(text: &str, newline: Option<&str>) -> i64 {
+    match tw_translate_read(text, newline) {
+        std::borrow::Cow::Borrowed(borrowed) => value::str_alloc_slice(borrowed),
+        std::borrow::Cow::Owned(owned) => value::str_alloc(owned),
+    }
 }
 
 /// Applies the write-side newline translation: `None` uses the platform line
 /// separator, `''`/`'\n'` keep `\n`, and explicit `'\r'`/`'\r\n'` replace it.
-fn tw_translate_write(text: &str, newline: Option<&str>) -> String {
+fn tw_translate_write<'a>(
+    text: &'a str,
+    newline: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
     let replacement = match newline {
         None => {
             if cfg!(windows) {
@@ -5472,40 +5501,68 @@ fn tw_translate_write(text: &str, newline: Option<&str>) -> String {
         // Validated by the constructor.
         Some(_) => "\n",
     };
-    text.replace('\n', replacement)
+    if replacement == "\n" || !text.contains('\n') {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(text.replace('\n', replacement))
+    }
 }
 
-/// Index one past the last character of the first line in `chars`.
-fn tw_line_end(chars: &[char], newline: Option<&str>) -> usize {
+/// The first-line prefix of `text`, capped at `cap` characters, along with
+/// its character length.
+fn tw_line_prefix<'a>(
+    text: &'a str,
+    cap: usize,
+    newline: Option<&str>,
+) -> (&'a str, usize) {
     match newline {
         None | Some("") => {
-            for (index, character) in chars.iter().enumerate() {
-                if *character == '\n' {
-                    return index + 1;
+            let mut chars = text.char_indices().take(cap).peekable();
+            let mut byte_end = 0usize;
+            let mut end_chars = 0usize;
+            while let Some((index, character)) = chars.next() {
+                byte_end = index + character.len_utf8();
+                end_chars += 1;
+                if character == '\n' {
+                    return (&text[..byte_end], end_chars);
                 }
-                if *character == '\r' {
-                    return if chars.get(index + 1) == Some(&'\n') {
-                        index + 2
-                    } else {
-                        index + 1
-                    };
+                if character == '\r' {
+                    if let Some(&(next_index, '\n')) = chars.peek() {
+                        byte_end = next_index + 1;
+                        end_chars += 1;
+                    }
+                    return (&text[..byte_end], end_chars);
                 }
             }
-            chars.len()
+            (&text[..byte_end], end_chars)
         }
         Some(separator) => {
-            let target: Vec<char> = separator.chars().collect();
-            if target.is_empty() {
-                return chars.len();
+            let cap_byte = if cap == 0 {
+                0
+            } else if cap >= text.len() {
+                text.len()
+            } else {
+                text.char_indices()
+                    .nth(cap)
+                    .map(|(index, _)| index)
+                    .unwrap_or(text.len())
+            };
+            let capped = &text[..cap_byte];
+            if separator.is_empty() {
+                return (capped, cap);
             }
-            for index in 0..chars.len() {
-                if index + target.len() <= chars.len()
-                    && &chars[index..index + target.len()] == target.as_slice()
-                {
-                    return index + target.len();
+            match capped.find(separator) {
+                Some(position) => {
+                    let end_byte = position + separator.len();
+                    let end_chars = if capped[..end_byte].is_ascii() {
+                        end_byte
+                    } else {
+                        capped[..end_byte].chars().count()
+                    };
+                    (&text[..end_byte], end_chars)
                 }
+                None => (capped, cap),
             }
-            chars.len()
         }
     }
 }
@@ -5524,19 +5581,19 @@ fn tw_record_newlines(instance: i64, text: &str) {
         .and_then(value::as_integer)
         .unwrap_or(0);
     let before = seen;
-    let chars: Vec<char> = text.chars().collect();
+    let bytes = text.as_bytes();
     let mut index = 0;
-    while index < chars.len() {
-        match chars[index] {
-            '\r' => {
-                if chars.get(index + 1) == Some(&'\n') {
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\r' => {
+                if bytes.get(index + 1) == Some(&b'\n') {
                     seen |= 4;
                     index += 1;
                 } else {
                     seen |= 2;
                 }
             }
-            '\n' => seen |= 1,
+            b'\n' => seen |= 1,
             _ => {}
         }
         index += 1;
@@ -5614,7 +5671,7 @@ fn tw_stream_read(instance: i64, limit: i64) -> i64 {
     };
     let newline = tw_newline(instance);
     tw_record_newlines(instance, &text);
-    value::str_alloc(tw_translate_read(&text, newline.as_deref()))
+    tw_alloc_translated(&text, newline)
 }
 
 /// `TextIOWrapper.readline(size)` over a live pipe.
@@ -5647,7 +5704,7 @@ fn tw_stream_readline(instance: i64, limit: i64) -> i64 {
     };
     let newline = tw_newline(instance);
     tw_record_newlines(instance, &text);
-    value::str_alloc(tw_translate_read(&text, newline.as_deref()))
+    tw_alloc_translated(&text, newline)
 }
 
 /// `TextIOWrapper.read(size=-1)`.
@@ -5659,14 +5716,20 @@ fn tw_read(instance: i64, limit: i64) -> i64 {
         Ok(read) => read,
         Err(error) => return error,
     };
-    let total = read.text.chars().count();
+    let total = tw_char_count(&read.text);
     let take = if limit < 0 {
         total
     } else {
         usize::try_from(limit).unwrap_or(usize::MAX).min(total)
     };
-    let prefix: String = read.text.chars().take(take).collect();
-    let consumed = match tw_consumed(instance, &read, &prefix, take) {
+    let partial: String;
+    let prefix: &str = if take == total {
+        &read.text
+    } else {
+        partial = read.text.chars().take(take).collect();
+        &partial
+    };
+    let consumed = match tw_consumed(instance, &read, prefix, take) {
         Ok(consumed) => consumed,
         Err(error) => return error,
     };
@@ -5678,9 +5741,9 @@ fn tw_read(instance: i64, limit: i64) -> i64 {
             return error;
         }
     }
-    tw_record_newlines(instance, &prefix);
+    tw_record_newlines(instance, prefix);
     let newline = tw_newline(instance);
-    value::str_alloc(tw_translate_read(&prefix, newline.as_deref()))
+    tw_alloc_translated(prefix, newline)
 }
 
 /// `TextIOWrapper.readline(size=-1)`.
@@ -5692,29 +5755,26 @@ fn tw_readline(instance: i64, limit: i64) -> i64 {
         Ok(read) => read,
         Err(error) => return error,
     };
-    let total = read.text.chars().count();
     let cap = if limit < 0 {
-        total
+        usize::MAX
     } else {
-        usize::try_from(limit).unwrap_or(usize::MAX).min(total)
+        usize::try_from(limit).unwrap_or(usize::MAX)
     };
-    let chars: Vec<char> = read.text.chars().take(cap).collect();
     let newline = tw_newline(instance);
-    let end = tw_line_end(&chars, newline.as_deref());
-    let prefix: String = chars[..end].iter().collect();
-    let consumed = match tw_consumed(instance, &read, &prefix, end) {
+    let (prefix, end) = tw_line_prefix(&read.text, cap, newline);
+    let consumed = match tw_consumed(instance, &read, prefix, end) {
         Ok(consumed) => consumed,
         Err(error) => return error,
     };
     // A full read already left the buffer at end-of-file; a live pipe cannot
     // be repositioned at all.
-    if end < total {
+    if prefix.len() < read.text.len() {
         if let Some(error) = tw_reposition(instance, read.start, consumed) {
             return error;
         }
     }
-    tw_record_newlines(instance, &prefix);
-    value::str_alloc(tw_translate_read(&prefix, newline.as_deref()))
+    tw_record_newlines(instance, prefix);
+    tw_alloc_translated(prefix, newline)
 }
 
 /// `TextIOWrapper.readlines(hint=-1)`.
@@ -5750,7 +5810,7 @@ fn tw_write(instance: i64, argument: i64) -> i64 {
     if let Some(error) = tw_check_open(instance) {
         return error;
     }
-    let Some(text) = value::as_str(argument) else {
+    let Some(data) = value::as_str_data(argument) else {
         return exc::raise_with_message(
             TYPE_ERROR,
             &format!(
@@ -5759,11 +5819,15 @@ fn tw_write(instance: i64, argument: i64) -> i64 {
             ),
         );
     };
-    let text = text.to_string();
+    let text = data.as_str();
+    let ascii = data.is_ascii();
+    let char_len = data.char_len();
     let newline = tw_newline(instance);
-    let translated = tw_translate_write(&text, newline.as_deref());
-    if let Some(stream) = tw_buffer(instance).and_then(bytes_io_instance) {
-        let mut bytes = match tw_encode(instance, &translated) {
+    let translated = tw_translate_write(text, newline);
+    let buffer = tw_buffer(instance);
+    if let Some(stream) = buffer.and_then(bytes_io_instance) {
+        let encoding = tw_encoding(instance);
+        let mut bytes = match tw_encode_for(instance, encoding, &translated) {
             Ok(bytes) => bytes,
             Err(error) => return error,
         };
@@ -5773,7 +5837,7 @@ fn tw_write(instance: i64, argument: i64) -> i64 {
         // `utf-16` BOMs inside one document).
         let position = value::as_integer(bytes_io_method("tell", &[stream])).unwrap_or(0);
         if position > 0 {
-            let bom = match tw_encoding(instance).name() {
+            let bom = match encoding.name() {
                 "utf-8-sig" => 3,
                 "utf-16" => 2,
                 "utf-32" => 4,
@@ -5818,9 +5882,9 @@ fn tw_write(instance: i64, argument: i64) -> i64 {
         if exc::pending() {
             return result;
         }
-        return encode_int(text.chars().count() as i64);
+        return encode_int(char_len as i64);
     }
-    let Some(file) = tw_file(instance) else {
+    let Some(file) = buffer.and_then(value::as_file) else {
         return exc::raise_with_message(VALUE_ERROR, "I/O operation on closed file.");
     };
     let written = if file.binary() {
@@ -5829,10 +5893,16 @@ fn tw_write(instance: i64, argument: i64) -> i64 {
             Err(error) => return error,
         }
     } else {
-        file.write(&translated)
+        // Newline replacements are ASCII, so translation never changes the
+        // ASCII flag; only `\r\n` changes the character count.
+        let translated_chars = match &translated {
+            std::borrow::Cow::Borrowed(_) => char_len,
+            std::borrow::Cow::Owned(owned) => tw_char_count(owned),
+        };
+        file.write_plain(translated.as_ref(), ascii, translated_chars)
     };
     match written {
-        Ok(_) => encode_int(text.chars().count() as i64),
+        Ok(_) => encode_int(char_len as i64),
         Err(error) => value::raise_file_error(error),
     }
 }

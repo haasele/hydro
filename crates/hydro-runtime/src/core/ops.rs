@@ -508,6 +508,33 @@ pub(crate) fn inplace_binop(op: u32, a: i64, b: i64) -> i64 {
     }
     // `bytearray += bytes` and `bytearray *= n` mutate the receiver in place.
     if value::as_bytearray(a).is_some() {
+        // Plain `bytearray += bytes`/`bytearray += bytearray` appends directly
+        // into the receiver's existing buffer. Instance/subclass receivers
+        // stay on the generic path so an overridden `__iadd__` (or inherited
+        // slot behavior) runs unchanged; other operand types (memoryview,
+        // array, iterables, errors) likewise fall through.
+        if op == OP_ADD && value::as_instance(a).is_none() {
+            if let Some(extra) = value::plain_bytes(b) {
+                if let Some(target) = value::bytearray_bytes_mut(a) {
+                    target.extend_from_slice(extra);
+                }
+                return a;
+            }
+            if value::as_instance(b).is_none() {
+                if let Some(extra) = value::as_bytearray(b) {
+                    if same_bytearray(a, b) {
+                        return exc::raise_with_message(
+                            exc::BUFFER_ERROR,
+                            "Existing exports of data: object cannot be re-sized",
+                        );
+                    }
+                    if let Some(target) = value::bytearray_bytes_mut(a) {
+                        target.extend_from_slice(extra);
+                    }
+                    return a;
+                }
+            }
+        }
         let method: &[u8] = match op {
             OP_ADD => b"__iadd__",
             OP_MUL => b"__imul__",
@@ -531,6 +558,18 @@ pub(crate) fn inplace_binop(op: u32, a: i64, b: i64) -> i64 {
         op
     };
     binop(fallback, a, b)
+}
+
+/// Whether two values refer to the same `bytearray` storage: the same object,
+/// or a subclass instance and its wrapped `bytearray` payload.
+pub(crate) fn same_bytearray(a: i64, b: i64) -> bool {
+    if a == b {
+        return true;
+    }
+    match (value::as_bytearray(a), value::as_bytearray(b)) {
+        (Some(left), Some(right)) => std::ptr::eq(left, right),
+        _ => false,
+    }
 }
 
 /// In-place method name for a `hydro_binop` operator code.

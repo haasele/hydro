@@ -15,6 +15,11 @@
 //! `PySequence_List` + `newlist.sort(...)`, so mutations of the *source*
 //! iterable by the key function are not errors.
 
+use std::cmp::Ordering;
+
+use num_bigint::Sign;
+use num_traits::ToPrimitive;
+
 use crate::core::exc::{self, TYPE_ERROR, VALUE_ERROR};
 use crate::core::ops;
 use crate::heap;
@@ -44,24 +49,35 @@ pub(crate) fn sorted(iterable: i64, key: i64, reverse: i64) -> i64 {
     // `sort` method: the source is never sorted in place.
     let copy = value::list_new(Vec::new());
     let roots = heap::root_values(&[copy]);
-    let iterator = crate::iter::iter_new(iterable);
-    if exc::pending() {
-        heap::release_roots(roots);
-        return NONE;
-    }
-    loop {
-        let mut item = NONE;
-        let status = crate::iter::iter_next(iterator, &mut item);
+    if let Some(items) = plain_list_items(iterable) {
+        // An exact builtin list needs no iterator protocol: copy its items
+        // directly, mirroring `PySequence_List`'s list fast path.
+        if let Some(mut stored) = value::list_items_mut(copy) {
+            stored.extend_from_slice(items);
+        }
+        for &item in items {
+            heap::write_barrier_edge(copy, item);
+        }
+    } else {
+        let iterator = crate::iter::iter_new(iterable);
         if exc::pending() {
             heap::release_roots(roots);
             return NONE;
         }
-        if status == 0 {
-            break;
-        }
-        if let Some(mut stored) = value::list_items_mut(copy) {
-            stored.push(item);
-            heap::write_barrier_edge(copy, item);
+        loop {
+            let mut item = NONE;
+            let status = crate::iter::iter_next(iterator, &mut item);
+            if exc::pending() {
+                heap::release_roots(roots);
+                return NONE;
+            }
+            if status == 0 {
+                break;
+            }
+            if let Some(mut stored) = value::list_items_mut(copy) {
+                stored.push(item);
+                heap::write_barrier_edge(copy, item);
+            }
         }
     }
     let result = list_sort(copy, key, reverse);
@@ -97,20 +113,45 @@ fn sort_rooted(receiver: i64, saved: &[i64], key: i64, keys: i64, reverse: i64) 
         return NONE;
     }
 
-    let order = match sort_indices(
-        (0..saved.len()).collect(),
-        keys,
-        saved,
-        value::truthy(reverse),
-    ) {
-        Ok(order) => order,
-        Err(_) => {
+    let descending = value::truthy(reverse);
+    if exc::pending() && saved.len() > 1 {
+        // Mirrors a comparison failing after a raising `bool(reverse)`: the
+        // input is restored and the original error wins.
+        discard_key_values(keys);
+        write_items(receiver, saved);
+        return NONE;
+    }
+
+    let sorted: Vec<i64> = if keys == NONE
+        && saved.len() > 1
+        && saved
+            .iter()
+            .all(|&item| value::as_plain_float(item).is_some())
+    {
+        // Plain-float no-key sort: compare native `f64` values with Python's
+        // `<` semantics (no total order; NaN compares false either way),
+        // carrying the original objects so identity and stability survive.
+        sort_plain_floats(saved, descending)
+    } else {
+        let key_items: &[i64] = if keys == NONE {
+            saved
+        } else {
+            value::as_list(keys).unwrap_or(&[])
+        };
+        let mut order: Vec<usize> = (0..saved.len()).collect();
+        if let Some(prepared) = PreparedKeys::build(key_items, saved.len()) {
+            sort_prepared_indices(&mut order, &prepared, descending);
+        } else if sort_indices(&mut order, key_items, descending).is_err() {
             // A comparison raised. CPython releases the keys before restoring
             // the input; the pending error suppresses any mutation report.
             discard_key_values(keys);
             write_items(receiver, saved);
             return NONE;
         }
+        order
+            .into_iter()
+            .filter_map(|index| saved.get(index).copied())
+            .collect()
     };
 
     // CPython decrefs the key results before checking for mutations, so a
@@ -125,10 +166,6 @@ fn sort_rooted(receiver: i64, saved: &[i64], key: i64, keys: i64, reverse: i64) 
         heap::release_roots(roots);
     }
 
-    let sorted: Vec<i64> = order
-        .into_iter()
-        .filter_map(|index| saved.get(index).copied())
-        .collect();
     // Any operation on the receiver since it was emptied grew its payload.
     let mutated = receiver_mutated(receiver);
     // CPython publishes the sorted items even when it reports the mutation,
@@ -236,60 +273,710 @@ fn receiver_mutated(list: i64) -> bool {
     }
 }
 
-/// Reads the comparison operand at `index`: the key when `keys` is a list, the
-/// element itself otherwise.
-fn key_at(keys: i64, items: &[i64], index: usize) -> i64 {
-    if keys == NONE {
-        items.get(index).copied().unwrap_or(NONE)
+/// Reads the comparison operand at `index`: the key when `keys` is a slice of
+/// key values, the element itself otherwise.
+#[inline]
+fn key_at(keys: &[i64], index: usize) -> i64 {
+    keys.get(index).copied().unwrap_or(NONE)
+}
+
+/// A tagged value's plain builtin kind for the allocation-free comparison
+/// fast paths. Only exact builtin kinds qualify; subclass instances (whose
+/// dunders may be overridden) classify as `PK_OTHER` and take the full
+/// rich-comparison protocol.
+const PK_OTHER: u8 = 0;
+const PK_INT: u8 = 1;
+const PK_FLOAT: u8 = 2;
+const PK_STR: u8 = 3;
+const PK_TUPLE: u8 = 4;
+
+#[inline]
+fn plain_kind(v: i64) -> u8 {
+    if value::is_int(v) || v == value::TRUE || v == value::FALSE {
+        return PK_INT;
+    }
+    if value::is_heap(v) {
+        if let Some(obj) = unsafe { value::as_obj(v) } {
+            return match obj.kind {
+                value::KIND_BIGINT => PK_INT,
+                value::KIND_FLOAT => PK_FLOAT,
+                value::KIND_STR => PK_STR,
+                value::KIND_TUPLE => PK_TUPLE,
+                _ => PK_OTHER,
+            };
+        }
+    }
+    PK_OTHER
+}
+
+#[inline]
+fn plain_int_i64(v: i64) -> Option<i64> {
+    if value::is_int(v) {
+        Some(v >> 3)
+    } else if v == value::TRUE {
+        Some(1)
+    } else if v == value::FALSE {
+        Some(0)
     } else {
-        value::as_list(keys)
-            .and_then(|stored| stored.get(index).copied())
-            .unwrap_or(NONE)
+        None
     }
 }
 
-/// Stable merge sort of element indices ordered by their keys.
+/// Exact ordering for two plain integers (immediates, booleans or BigInts).
+fn cmp_plain_ints(a: i64, b: i64) -> Ordering {
+    if let (Some(x), Some(y)) = (plain_int_i64(a), plain_int_i64(b)) {
+        return x.cmp(&y);
+    }
+    match (value::as_bigint(a), value::as_bigint(b)) {
+        (Some(x), Some(y)) => x.cmp(y),
+        (Some(x), None) => {
+            let y = plain_int_i64(b).unwrap_or(0);
+            match x.to_i64() {
+                Some(x) => x.cmp(&y),
+                None if x.sign() == Sign::Minus => Ordering::Less,
+                None => Ordering::Greater,
+            }
+        }
+        (None, Some(y)) => {
+            let x = plain_int_i64(a).unwrap_or(0);
+            match y.to_i64() {
+                Some(y) => x.cmp(&y),
+                None if y.sign() == Sign::Minus => Ordering::Greater,
+                None => Ordering::Less,
+            }
+        }
+        (None, None) => Ordering::Equal,
+    }
+}
+
+/// Borrows a plain tuple's payload (excluding tuple subclass instances).
+fn plain_tuple_items(v: i64) -> Option<&'static [i64]> {
+    if !value::is_heap(v) {
+        return None;
+    }
+    let obj = unsafe { value::as_obj(v) }?;
+    if obj.kind != value::KIND_TUPLE {
+        return None;
+    }
+    // SAFETY: a plain tuple's payload is an immutable `Vec<i64>`.
+    Some(unsafe { (*(obj.data as *const Vec<i64>)).as_slice() })
+}
+
+/// Borrows an exact plain list's payload (excluding list subclass instances).
+fn plain_list_items(v: i64) -> Option<&'static [i64]> {
+    if !value::is_heap(v) {
+        return None;
+    }
+    let obj = unsafe { value::as_obj(v) }?;
+    if obj.kind != value::KIND_LIST {
+        return None;
+    }
+    // SAFETY: a plain list's payload is a `Vec<i64>`.
+    Some(unsafe { (*(obj.data as *const Vec<i64>)).as_slice() })
+}
+
+/// Maximum nesting of the plain-tuple fast comparator before handing the
+/// comparison to the full protocol (which enforces CPython's recursion guard).
+const MAX_FAST_TUPLE_DEPTH: u32 = 16;
+
+/// Native ordering of plain builtins, or `None` when the pair must use the
+/// full rich-comparison protocol (mixed types, NaN, subclass instances, any
+/// type with overrides or unsupported kinds).
+fn fast_cmp(a: i64, b: i64) -> Option<Ordering> {
+    fast_cmp_depth(a, b, 0)
+}
+
+fn fast_cmp_depth(a: i64, b: i64, depth: u32) -> Option<Ordering> {
+    if value::is_int(a) && value::is_int(b) {
+        return Some((a >> 3).cmp(&(b >> 3)));
+    }
+    match (plain_kind(a), plain_kind(b)) {
+        (PK_INT, PK_INT) => Some(cmp_plain_ints(a, b)),
+        (PK_FLOAT, PK_FLOAT) => {
+            let x = value::as_plain_float(a)?;
+            let y = value::as_plain_float(b)?;
+            if x.is_nan() || y.is_nan() {
+                return None;
+            }
+            x.partial_cmp(&y)
+        }
+        (PK_STR, PK_STR) => {
+            let x = value::plain_str_view(a)?;
+            let y = value::plain_str_view(b)?;
+            Some(x.bytes.cmp(y.bytes))
+        }
+        (PK_TUPLE, PK_TUPLE) => {
+            if depth >= MAX_FAST_TUPLE_DEPTH {
+                return None;
+            }
+            let x = plain_tuple_items(a)?;
+            let y = plain_tuple_items(b)?;
+            let common = x.len().min(y.len());
+            for index in 0..common {
+                let ordering = fast_cmp_depth(x[index], y[index], depth + 1)?;
+                if ordering != Ordering::Equal {
+                    return Some(ordering);
+                }
+            }
+            Some(x.len().cmp(&y.len()))
+        }
+        _ => None,
+    }
+}
+
+/// Strict Python `<` for one merge step, using the native fast path when the
+/// operands are plain builtins and the rich protocol otherwise. `Err(())`
+/// means a comparison raised and the pending exception is set.
+fn less_key(a: i64, b: i64) -> Result<bool, ()> {
+    if exc::pending() {
+        return Err(());
+    }
+    if let Some(ordering) = fast_cmp(a, b) {
+        return Ok(ordering == Ordering::Less);
+    }
+    let verdict = ops::binop(ops::OP_LT, a, b);
+    if exc::pending() {
+        return Err(());
+    }
+    Ok(value::truthy(verdict))
+}
+
+#[derive(Clone, Copy)]
+struct FloatSortItem {
+    key: f64,
+    item: i64,
+}
+
+/// Stable bottom-up merge sort of a list whose items are all plain
+/// `KIND_FLOAT`, using native `f64` `<` comparisons. One auxiliary buffer is
+/// allocated and reused across the merge passes.
+///
+/// A NaN compares false with `<` in both directions, so the merge split shape
+/// decides its position. CPython's recursive split-half merge (split at
+/// `len / 2`) places NaNs the same way, while the bottom-up passes do not;
+/// lists containing a NaN therefore use that recursive merge instead.
+fn sort_plain_floats(saved: &[i64], descending: bool) -> Vec<i64> {
+    let mut src: Vec<FloatSortItem> = Vec::with_capacity(saved.len());
+    for &item in saved {
+        let key = value::as_plain_float(item).unwrap_or(0.0);
+        src.push(FloatSortItem { key, item });
+    }
+    let n = src.len();
+    if n <= 1 {
+        return src.into_iter().map(|entry| entry.item).collect();
+    }
+    if src.iter().any(|entry| entry.key.is_nan()) {
+        let mut buf = src.clone();
+        merge_sort_floats_with_nan(&mut src, &mut buf, descending);
+        return src.into_iter().map(|entry| entry.item).collect();
+    }
+    let mut dst = src.clone();
+    let mut width = 1usize;
+    let mut in_src = true;
+    while width < n {
+        if in_src {
+            merge_float_pass(&src, &mut dst, width, descending);
+        } else {
+            merge_float_pass(&dst, &mut src, width, descending);
+        }
+        in_src = !in_src;
+        width = width.saturating_mul(2);
+    }
+    if in_src {
+        src.into_iter().map(|entry| entry.item).collect()
+    } else {
+        dst.into_iter().map(|entry| entry.item).collect()
+    }
+}
+/// Stable recursive split-half merge sort preserving CPython's ordering for
+/// NaN values. Comparisons use strict native `f64` `<`; `buf` is the sole
+/// scratch buffer.
+fn merge_sort_floats_with_nan(
+    items: &mut [FloatSortItem],
+    buf: &mut [FloatSortItem],
+    descending: bool,
+) {
+    let n = items.len();
+    if n <= 1 {
+        return;
+    }
+    let mid = n / 2;
+    merge_sort_floats_with_nan(&mut items[..mid], &mut buf[..mid], descending);
+    merge_sort_floats_with_nan(&mut items[mid..], &mut buf[mid..], descending);
+    let (mut left, mut right, mut out) = (0usize, mid, 0usize);
+    while left < mid && right < n {
+        // Like the bottom-up merge, only a strict `<` moves the right run
+        // ahead of the left, keeping equal values (and NaN) stable.
+        let take_right = if descending {
+            items[left].key < items[right].key
+        } else {
+            items[right].key < items[left].key
+        };
+        if take_right {
+            buf[out] = items[right];
+            right += 1;
+        } else {
+            buf[out] = items[left];
+            left += 1;
+        }
+        out += 1;
+    }
+    while left < mid {
+        buf[out] = items[left];
+        left += 1;
+        out += 1;
+    }
+    while right < n {
+        buf[out] = items[right];
+        right += 1;
+        out += 1;
+    }
+    items.copy_from_slice(&buf[..n]);
+}
+
+fn merge_float_pass(
+    src: &[FloatSortItem],
+    dst: &mut [FloatSortItem],
+    width: usize,
+    descending: bool,
+) {
+    let n = src.len();
+    let mut lo = 0usize;
+    while lo < n {
+        let mid = lo.saturating_add(width).min(n);
+        let hi = lo.saturating_add(width.saturating_mul(2)).min(n);
+        if mid >= hi {
+            dst[lo..hi].copy_from_slice(&src[lo..hi]);
+        } else {
+            let (mut left, mut right, mut out) = (lo, mid, lo);
+            while left < mid && right < hi {
+                // Only a strict `<` takes the right run's element ahead, so
+                // equal keys (and NaN, whose `<` is false) stay stable.
+                let take_right = if descending {
+                    src[left].key < src[right].key
+                } else {
+                    src[right].key < src[left].key
+                };
+                if take_right {
+                    dst[out] = src[right];
+                    right += 1;
+                } else {
+                    dst[out] = src[left];
+                    left += 1;
+                }
+                out += 1;
+            }
+            while left < mid {
+                dst[out] = src[left];
+                left += 1;
+                out += 1;
+            }
+            while right < hi {
+                dst[out] = src[right];
+                right += 1;
+                out += 1;
+            }
+        }
+        lo = hi;
+    }
+}
+
+/// Maximum tuple arity that gets flat prepared key columns. Wider tuples and
+/// nested tuples stay on the generic comparison path.
+const MAX_PREPARED_TUPLE_ARITY: usize = 8;
+
+#[derive(Clone, Copy)]
+enum PreparedColumnKind {
+    Int,
+    Float,
+    Str,
+}
+
+/// One flat, homogeneous key column. Strings borrow the immutable bytes of
+/// the rooted plain `str` objects, so merging never reaches into the heap.
+enum KeyColumn {
+    Int(Vec<i64>),
+    Float(Vec<f64>),
+    Str(Vec<&'static [u8]>),
+}
+
+/// Flat key columns prepared once per sort, before any comparison runs.
+struct PreparedKeys {
+    columns: Vec<KeyColumn>,
+}
+
+/// Exact integer that fits the native `i64` column (immediates, booleans and
+/// small `BigInt`s). Larger `BigInt`s make preparation fall back.
+#[inline]
+fn prepared_int_value(v: i64) -> Option<i64> {
+    if let Some(value) = plain_int_i64(v) {
+        Some(value)
+    } else {
+        value::as_bigint(v).and_then(|n| n.to_i64())
+    }
+}
+
+#[inline]
+fn prepared_float_value(v: i64) -> Option<f64> {
+    let number = value::as_plain_float(v)?;
+    if number.is_nan() {
+        None
+    } else {
+        Some(number)
+    }
+}
+
+#[inline]
+fn prepared_str_bytes(v: i64) -> Option<&'static [u8]> {
+    Some(value::plain_str_view(v)?.bytes)
+}
+
+#[inline]
+fn prepared_scalar_kind(v: i64) -> Option<PreparedColumnKind> {
+    match plain_kind(v) {
+        PK_INT => Some(PreparedColumnKind::Int),
+        PK_FLOAT => Some(PreparedColumnKind::Float),
+        PK_STR => Some(PreparedColumnKind::Str),
+        _ => None,
+    }
+}
+
+impl PreparedKeys {
+    /// Builds flat columns when every key has a uniform supported shape.
+    /// Returns `None` for any mixed kind, NaN, subclass instance, nested tuple,
+    /// differing tuple arity, oversized BigInt or other unsupported value, so
+    /// the caller keeps the exact generic comparison protocol.
+    fn build(items: &[i64], expected_len: usize) -> Option<Self> {
+        if expected_len <= 1 || items.len() != expected_len {
+            return None;
+        }
+        let first_kind = plain_kind(items[0]);
+        match first_kind {
+            PK_INT | PK_FLOAT | PK_STR => Self::build_scalar(items, first_kind),
+            PK_TUPLE => Self::build_tuples(items),
+            _ => None,
+        }
+    }
+
+    fn build_scalar(items: &[i64], first_kind: u8) -> Option<Self> {
+        let capacity = items.len();
+        match first_kind {
+            PK_INT => {
+                let mut column = Vec::with_capacity(capacity);
+                for &item in items {
+                    if plain_kind(item) != PK_INT {
+                        return None;
+                    }
+                    column.push(prepared_int_value(item)?);
+                }
+                Some(PreparedKeys {
+                    columns: vec![KeyColumn::Int(column)],
+                })
+            }
+            PK_FLOAT => {
+                let mut column = Vec::with_capacity(capacity);
+                for &item in items {
+                    if plain_kind(item) != PK_FLOAT {
+                        return None;
+                    }
+                    column.push(prepared_float_value(item)?);
+                }
+                Some(PreparedKeys {
+                    columns: vec![KeyColumn::Float(column)],
+                })
+            }
+            PK_STR => {
+                let mut column = Vec::with_capacity(capacity);
+                for &item in items {
+                    if plain_kind(item) != PK_STR {
+                        return None;
+                    }
+                    column.push(prepared_str_bytes(item)?);
+                }
+                Some(PreparedKeys {
+                    columns: vec![KeyColumn::Str(column)],
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn build_tuples(items: &[i64]) -> Option<Self> {
+        let first = plain_tuple_items(items[0])?;
+        let arity = first.len();
+        if arity > MAX_PREPARED_TUPLE_ARITY {
+            return None;
+        }
+        // Every item must be a plain tuple of the same arity, even when the
+        // arity is zero (no column loop below would inspect them).
+        for &item in items {
+            let tuple = plain_tuple_items(item)?;
+            if tuple.len() != arity {
+                return None;
+            }
+        }
+        let mut columns = Vec::with_capacity(arity);
+        for position in 0..arity {
+            let kind = prepared_scalar_kind(first[position])?;
+            let capacity = items.len();
+            match kind {
+                PreparedColumnKind::Int => {
+                    let mut column = Vec::with_capacity(capacity);
+                    for &item in items {
+                        let tuple = plain_tuple_items(item)?;
+                        if tuple.len() != arity {
+                            return None;
+                        }
+                        let component = tuple[position];
+                        if plain_kind(component) != PK_INT {
+                            return None;
+                        }
+                        column.push(prepared_int_value(component)?);
+                    }
+                    columns.push(KeyColumn::Int(column));
+                }
+                PreparedColumnKind::Float => {
+                    let mut column = Vec::with_capacity(capacity);
+                    for &item in items {
+                        let tuple = plain_tuple_items(item)?;
+                        if tuple.len() != arity {
+                            return None;
+                        }
+                        let component = tuple[position];
+                        if plain_kind(component) != PK_FLOAT {
+                            return None;
+                        }
+                        column.push(prepared_float_value(component)?);
+                    }
+                    columns.push(KeyColumn::Float(column));
+                }
+                PreparedColumnKind::Str => {
+                    let mut column = Vec::with_capacity(capacity);
+                    for &item in items {
+                        let tuple = plain_tuple_items(item)?;
+                        if tuple.len() != arity {
+                            return None;
+                        }
+                        let component = tuple[position];
+                        if plain_kind(component) != PK_STR {
+                            return None;
+                        }
+                        column.push(prepared_str_bytes(component)?);
+                    }
+                    columns.push(KeyColumn::Str(column));
+                }
+            }
+        }
+        Some(PreparedKeys { columns })
+    }
+
+    #[inline(always)]
+    fn compare(&self, a: usize, b: usize) -> Ordering {
+        let columns = &self.columns;
+        match columns.len() {
+            0 => Ordering::Equal,
+            1 => column_cmp(&columns[0], a, b),
+            2 => {
+                let first = column_cmp(&columns[0], a, b);
+                if first != Ordering::Equal {
+                    first
+                } else {
+                    column_cmp(&columns[1], a, b)
+                }
+            }
+            _ => {
+                for column in columns {
+                    let ordering = column_cmp(column, a, b);
+                    if ordering != Ordering::Equal {
+                        return ordering;
+                    }
+                }
+                Ordering::Equal
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn less(&self, a: usize, b: usize) -> bool {
+        self.compare(a, b) == Ordering::Less
+    }
+}
+
+#[inline(always)]
+fn column_cmp(column: &KeyColumn, a: usize, b: usize) -> Ordering {
+    match column {
+        KeyColumn::Int(values) => values[a].cmp(&values[b]),
+        KeyColumn::Float(values) => {
+            let x = values[a];
+            let y = values[b];
+            // NaN was rejected during preparation, so `<`/`>` fully orders
+            // the values and `-0.0 == 0.0` compares equal.
+            if x < y {
+                Ordering::Less
+            } else if x > y {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+        KeyColumn::Str(values) => values[a].cmp(values[b]),
+    }
+}
+
+/// Stable bottom-up merge sort of element indices using flat prepared keys.
+fn sort_prepared_indices(order: &mut [usize], keys: &PreparedKeys, descending: bool) {
+    let n = order.len();
+    if n <= 1 {
+        return;
+    }
+    let mut scratch = vec![0usize; n];
+    let mut width = 1usize;
+    let mut in_order = true;
+    while width < n {
+        if in_order {
+            merge_prepared_pass(order, &mut scratch[..], width, keys, descending);
+        } else {
+            merge_prepared_pass(&scratch[..], order, width, keys, descending);
+        }
+        in_order = !in_order;
+        width = width.saturating_mul(2);
+    }
+    if !in_order {
+        order.copy_from_slice(&scratch);
+    }
+}
+
+fn merge_prepared_pass(
+    src: &[usize],
+    dst: &mut [usize],
+    width: usize,
+    keys: &PreparedKeys,
+    descending: bool,
+) {
+    let n = src.len();
+    let mut lo = 0usize;
+    while lo < n {
+        let mid = lo.saturating_add(width).min(n);
+        let hi = lo.saturating_add(width.saturating_mul(2)).min(n);
+        if mid >= hi {
+            dst[lo..hi].copy_from_slice(&src[lo..hi]);
+        } else {
+            let (mut left, mut right, mut out) = (lo, mid, lo);
+            while left < mid && right < hi {
+                let left_item = src[left];
+                let right_item = src[right];
+                // Same strict `<` rule as the generic pass: only a strict less
+                // takes the right run first, preserving stability in both
+                // directions for equal keys.
+                let take_right = if descending {
+                    keys.less(left_item, right_item)
+                } else {
+                    keys.less(right_item, left_item)
+                };
+                if take_right {
+                    dst[out] = right_item;
+                    right += 1;
+                } else {
+                    dst[out] = left_item;
+                    left += 1;
+                }
+                out += 1;
+            }
+            while left < mid {
+                dst[out] = src[left];
+                left += 1;
+                out += 1;
+            }
+            while right < hi {
+                dst[out] = src[right];
+                right += 1;
+                out += 1;
+            }
+        }
+        lo = hi;
+    }
+}
+
+/// Stable bottom-up merge sort of element indices ordered by their keys,
+/// reusing one auxiliary buffer across every pass.
 ///
 /// The keys stay rooted by the caller, so comparisons may allocate freely. A
-/// pending comparison error stops the sort and returns the pending value.
-fn sort_indices(
-    mut indices: Vec<usize>,
-    keys: i64,
-    items: &[i64],
+/// pending comparison error stops the sort with `Err(())`.
+fn sort_indices(order: &mut [usize], keys: &[i64], descending: bool) -> Result<(), ()> {
+    let n = order.len();
+    if n <= 1 {
+        return Ok(());
+    }
+    let mut scratch = vec![0usize; n];
+    let mut width = 1usize;
+    let mut in_order = true;
+    while width < n {
+        if in_order {
+            merge_index_pass(order, &mut scratch[..], width, keys, descending)?;
+        } else {
+            merge_index_pass(&scratch[..], order, width, keys, descending)?;
+        }
+        in_order = !in_order;
+        width = width.saturating_mul(2);
+    }
+    if !in_order {
+        order.copy_from_slice(&scratch);
+    }
+    Ok(())
+}
+
+fn merge_index_pass(
+    src: &[usize],
+    dst: &mut [usize],
+    width: usize,
+    keys: &[i64],
     descending: bool,
-) -> Result<Vec<usize>, i64> {
-    let len = indices.len();
-    if len <= 1 {
-        return Ok(indices);
-    }
-    let right_half = indices.split_off(len / 2);
-    let left = sort_indices(indices, keys, items, descending)?;
-    let right = sort_indices(right_half, keys, items, descending)?;
-    let mut merged = Vec::with_capacity(len);
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < left.len() && j < right.len() {
-        // Only a strict `<` moves the right element ahead of the left one, so
-        // equal keys keep their source order in both directions.
-        let (a, b) = if descending {
-            (key_at(keys, items, left[i]), key_at(keys, items, right[j]))
+) -> Result<(), ()> {
+    let n = src.len();
+    let mut lo = 0usize;
+    while lo < n {
+        let mid = lo.saturating_add(width).min(n);
+        let hi = lo.saturating_add(width.saturating_mul(2)).min(n);
+        if mid >= hi {
+            dst[lo..hi].copy_from_slice(&src[lo..hi]);
         } else {
-            (key_at(keys, items, right[j]), key_at(keys, items, left[i]))
-        };
-        let verdict = ops::binop(ops::OP_LT, a, b);
-        if exc::pending() {
-            return Err(verdict);
+            let (mut left, mut right, mut out) = (lo, mid, lo);
+            while left < mid && right < hi {
+                let left_item = src[left];
+                let right_item = src[right];
+                let left_key = key_at(keys, left_item);
+                let right_key = key_at(keys, right_item);
+                // Only a strict `<` moves the right element ahead of the left
+                // one, so equal keys keep their source order in both
+                // directions.
+                let take_right = if descending {
+                    less_key(left_key, right_key)?
+                } else {
+                    less_key(right_key, left_key)?
+                };
+                if take_right {
+                    dst[out] = right_item;
+                    right += 1;
+                } else {
+                    dst[out] = left_item;
+                    left += 1;
+                }
+                out += 1;
+            }
+            while left < mid {
+                dst[out] = src[left];
+                left += 1;
+                out += 1;
+            }
+            while right < hi {
+                dst[out] = src[right];
+                right += 1;
+                out += 1;
+            }
         }
-        if value::truthy(verdict) {
-            merged.push(right[j]);
-            j += 1;
-        } else {
-            merged.push(left[i]);
-            i += 1;
-        }
+        lo = hi;
     }
-    merged.extend_from_slice(&left[i..]);
-    merged.extend_from_slice(&right[j..]);
-    Ok(merged)
+    Ok(())
 }
 
 /// One rich-comparison dunder on the native `int` type, reached either through

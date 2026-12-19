@@ -107,6 +107,46 @@ fn fast_bytes_method(
     }
 }
 
+/// Hot keyword-free method calls on a live `random.Random`/`SystemRandom`
+/// generator. Matches raw method bytes and required arity before slicing
+/// `argv`; anything unsupported or malformed falls through to the generic
+/// dispatcher so exact error messages and side effects are preserved.
+#[inline]
+fn fast_random_method(
+    obj: i64,
+    name: *const u8,
+    name_len: usize,
+    argc: usize,
+    argv: *const i64,
+) -> Option<i64> {
+    value::as_random(obj)?;
+    if name.is_null() || name_len == 0 || name_len > isize::MAX as usize {
+        return None;
+    }
+    // SAFETY: checked above; the ABI guarantees the name buffer is readable.
+    let bytes = unsafe { std::slice::from_raw_parts(name, name_len) };
+    let (min, max) = match bytes {
+        b"random" => (0, 0),
+        b"randint" => (2, 2),
+        b"randrange" => (1, 3),
+        b"getrandbits" => (1, 1),
+        _ => return None,
+    };
+    if argc < min || argc > max {
+        return None;
+    }
+    let args: &[i64] = if argc == 0 {
+        &[]
+    } else {
+        if argv.is_null() || argc > isize::MAX as usize / std::mem::size_of::<i64>() {
+            return None;
+        }
+        // SAFETY: checked above; caller contract.
+        unsafe { std::slice::from_raw_parts(argv, argc) }
+    };
+    crate::modules::random::fast_method_call(obj, bytes, args)
+}
+
 /// Reconstruction pair for `complex.__reduce__` / `complex.__reduce_ex__`:
 /// `(complex, (real, imag))`.
 fn complex_reduce_value(real: f64, imag: f64) -> i64 {
@@ -213,6 +253,11 @@ pub(crate) fn call(
             // SAFETY: argc is 1 and argv is non-null per the ABI contract.
             let item = unsafe { *argv };
             return container::list_append(obj, item);
+        }
+    }
+    if instance_state.is_none() {
+        if let Some(result) = fast_random_method(obj, name, name_len, argc, argv) {
+            return result;
         }
     }
     call_slow(obj, name, name_len, argc, argv, instance_state, 0)
@@ -8422,6 +8467,9 @@ fn plain_method_receiver_non_instance(obj: i64, bytes: &[u8]) -> bool {
         let receiver_type = value::type_name(obj);
         return builtin_type_method_names(receiver_type)
             .is_some_and(|methods| methods.iter().any(|method| method.as_bytes() == bytes));
+    }
+    if value::as_random(obj).is_some() {
+        return crate::modules::random::method_bytes_known(bytes);
     }
     if is_special_receiver_name(bytes) {
         return false;
@@ -18465,6 +18513,12 @@ fn bytearray_method(obj: i64, method: &str, args: &[i64]) -> i64 {
         "__iadd__" => {
             if let Some(err) = check_arity("bytearray", method, args.len(), 1, 1) {
                 return err;
+            }
+            if ops::same_bytearray(obj, args[0]) {
+                return exc::raise_with_message(
+                    exc::BUFFER_ERROR,
+                    "Existing exports of data: object cannot be re-sized",
+                );
             }
             // Append in place: building `obj + other` and copying it back made
             // every `b += chunk` cost the whole buffer three times over.

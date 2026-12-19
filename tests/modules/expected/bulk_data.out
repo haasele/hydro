@@ -1,0 +1,206 @@
+sort-stability-ints [1, 1, 1, 2, 2]
+sort-stability-reverse [2, 2, 1, 1, 1]
+sort-stability-tuples [(0, 'c'), (0, 'e'), (1, 'a'), (1, 'b'), (1, 'd')]
+sort-stability-tuples-reverse [(1, 'd'), (1, 'b'), (1, 'a'), (0, 'e'), (0, 'c')]
+sort-key-equal ['a', 'b', 'x', 'y', 'z']
+sort-key-equal-reverse ['x', 'y', 'z', 'a', 'b']
+sort-key-neg-reverse ['x', 'y', 'z', 'a', 'b']
+sort-attr-equal ['x', 'y', 'z', 'a', 'b']
+sort-key-count-result [3, 3, 2, 1, 1]
+sort-key-count-calls 5
+sort-key-count-reverse [1, 1, 2, 3, 3]
+sort-key-count-calls-reverse 5
+sort-key-exception RuntimeError
+sort-key-exception-list [4, 3, 2, 1]
+sort-key-modifies-list ValueError
+sort-lt-modifies-list ValueError
+sort-sorted-copy-result [1, 2, 3]
+sort-sorted-copy-source [3, 1, 2, 3, 1, 2]
+sort-sorted-copy-no-error no-error
+sort-mixed-type TypeError
+sort-mixed-key-missing TypeError
+sort-none-with-int TypeError
+nan-lt False False False
+nan-eq False True
+sort-nan-1 ['nan', '1.0', '2.0']
+sort-nan-2 ['2.0', 'nan', '1.0']
+sort-nan-3 ['1.0', 'nan', 'nan', '0.5']
+sort-nan-reverse ['nan', '2.0', '1.0']
+sort-nan-tuples [(0, 'b'), (1, 'a')]
+sort-lt-only [1, 1, 2, 3]
+sort-lt-only-reverse [3, 2, 1, 1]
+sort-no-lt TypeError
+sort-empty []
+sort-one [7]
+sort-empty-reverse []
+sort-one-reverse [5]
+sort-in-place-returns None
+sort-in-place-single [7]
+sort-ints [-10, -1, 0, 3, 5]
+sort-floats ['-1.5', '0.0', '1.0', '2.5']
+sort-strs ['', 'Apple', 'banana', 'pear']
+sort-strs-lower-key ['Apple', 'banana', 'pear']
+sort-bytes [b'a', b'aa', b'b']
+sort-tuples-ints [(1, 9), (2, 1), (2, 2), (2, 3)]
+sort-key-tuple [(0, 'z'), (1, 'b'), (1, 'a')]
+sort-huge 50000 1 50000 1250025000
+sort-huge-reverse 50000 1 50000
+sort-huge-stable 10000 0 9995 True
+b64-len 0 b'' b'' True
+b64-len 1 b'AA==' b'\x00' True
+b64-len 2 b'AAE=' b'\x00\x01' True
+b64-len 3 b'AAEC' b'\x00\x01\x02' True
+b64-len 4 b'AAECAw==' b'\x00\x01\x02\x03' True
+b64-large 344 True
+b64-4bytes b'+/+/AA=='
+b64-urlsafe b'-_-_AA=='
+b64-urlsafe-decode b'\xfb\xff\xbe\x00'
+b64-urlsafe-nopad Error
+b64-altchars b'-_8='
+b64-altchars-decode b'\xfb\xff'
+b64-standard-alphabet b'+/8='
+b64-validate-ok b'abc'
+b64-validate-bad Error
+b64-validate-bad-len Error
+b64-novalidate-ignores b'abc'
+b64-invalid-length Error
+b64-bad-padding Error
+b64-encode-nonascii-str TypeError
+b64-decode-nonascii-str ValueError
+b64-encode-str TypeError
+b64-decode-str-ascii b'abc'
+b64-bytearray bytes b'AAH+/w=='
+b64-memoryview bytes b'AAH+/w=='
+b64-decode-bytearray b'abc'
+b64-decode-memoryview b'abc'
+b64-encode-empty-memoryview b''
+b64-b2a b'YWJj\n'
+b64-b2a-nonewline b'YWJj'
+b64-b2a-empty b'\n'
+b64-a2b b'abc'
+b64-a2b-newline b'abc'
+b64-a2b-empty b''
+b64-a2b-bad Error
+b64-a2b-lenient b'abc'
+b64-a2b-padding Error
+b64-b2a-nonascii-str TypeError
+zlib-level 0 bytes True 580
+zlib-level 1 bytes True 580
+zlib-level 6 bytes True 580
+zlib-level 9 bytes True 580
+zlib-empty bytes b''
+zlib-empty-level b''
+zlib-gzip True
+zlib-gzip-auto True
+zlib-zlib-auto True
+zlib-raw-deflate True
+zlib-dict b'common dictionary phrase repeated; common dictionary phrase repeated!'
+zlib-dict-eof True b''
+zlib-stream True True b''
+zlib-stream-compressed-type bytes
+zlib-stream-length-positive True
+zlib-decompressobj-empty b'' False
+zlib-unused-tail-handled True
+zlib-corrupt error
+zlib-corrupt-2 error
+zlib-bad-wbits error
+zlib-dict-missing error
+zlib-compress-bad-level error
+zlib-compressobj-stream-end error
+pickle-highest 5
+pickle-proto 0 bytes True
+pickle-proto-repr 0 hydro-é ('nested', 7, False) (4, 5) value
+pickle-proto 1 bytes True
+pickle-proto-repr 1 hydro-é ('nested', 7, False) (4, 5) value
+pickle-proto 2 bytes True
+pickle-proto-repr 2 hydro-é ('nested', 7, False) (4, 5) value
+pickle-proto 3 bytes True
+pickle-proto-repr 3 hydro-é ('nested', 7, False) (4, 5) value
+pickle-proto 4 bytes True
+pickle-proto-repr 4 hydro-é ('nested', 7, False) (4, 5) value
+pickle-proto 5 bytes True
+pickle-proto-repr 5 hydro-é ('nested', 7, False) (4, 5) value
+pickle-cycle-list True leaf
+pickle-cycle-dict True [1, 2, 3]
+pickle-memo-identity True True True
+pickle-memo-all 0 True True
+pickle-memo-all 1 True True
+pickle-memo-all 2 True True
+pickle-memo-all 3 True True
+pickle-memo-all 4 True True
+pickle-memo-all 5 True True
+pickle-corrupt UnpicklingError
+pickle-corrupt-empty EOFError
+pickle-corrupt-invalid-op UnpicklingError
+pickle-unsupported-lambda PicklingError
+pickle-unsupported-local-class PicklingError
+pickle-roundtrip-builtins [b'bytes', 1, 2.5, True]
+pickle-gc-ok True
+concat-strings abcd ab False True True
+concat-loop 012345
+concat-empty '' True
+concat-unicode héllo 世界
+concat-unicode-iadd αααβ
+concat-nonstr-add TypeError
+concat-nonstr-iadd TypeError
+concat-nonstr-unchanged keep
+concat-bytearray-shared b'xy' b'xy' True
+concat-bytearray-ba b'xyz' b'xyz' True
+concat-bytearray-mv b'xyzmv' b'xyzmv' True
+concat-bytearray-self BufferError
+concat-bytearray-self-unchanged b'ab' b'ab' True
+concat-bytearray-other-alias b'abcd' b'cd!'
+concat-bytearray-loop b'ababababab'
+concat-bytearray-str TypeError
+concat-bytearray-int TypeError
+concat-bytearray-unchanged b'stay'
+concat-bytearray-operator-str TypeError
+re-pattern-attr (\w+)=(\d+) 258 2
+re-findall-compiled [('A', '10'), ('bb', '200'), ('C', '3')]
+re-findall-one ['A', 'bb', 'C']
+re-findall-zero ['A=', 'bb=', 'C=']
+re-findall-three-groups [('A', '=', '10'), ('b', '=', '2')]
+re-findall-unmatched-group ['', 'a', '']
+re-findall-unmatched-multi [('', 'b'), ('a', 'b')]
+re-findall-named [('A', '10'), ('bb', '200'), ('C', '3')]
+re-findall-str ['1', '23', '456']
+re-findall-bytes [b'1', b'23', b'456']
+re-findall-bytes-group [(b'a', b'b'), (b'a', b'')]
+re-findall-empty ['', '1', '', '']
+re-domain-bytes-pat-str TypeError
+re-domain-str-pat-bytes TypeError
+re-domain-compiled TypeError
+re-empty-star ['', 'aa', '']
+re-empty-star-empty ['']
+re-empty-sub -b--
+re-empty-split ['a', 'b', '', 'c']
+re-sub-basic a#b#c#
+re-sub-count # 34 56
+re-sub-count-zero # # #
+re-subn ('# # 56', 2)
+re-sub-bytes b'a#b#'
+re-sub-bytes-count (b'bXnXna', 2)
+re-sub-template-backref ba ba
+re-sub-template-named [hi] [there]
+re-sub-template-escaped ba\
+re-sub-callable-str ONE TWO
+re-sub-callable-bytes b'ONE TWO'
+re-sub-callable-raises ValueError
+re-sub-callable-wrong-type TypeError
+re-sub-bytes-wrong-type TypeError
+re-finditer [(1, 3, '12'), (4, 7, '345')]
+re-finditer-groups [('a', '1', (0, 2)), ('bc', '23', (3, 7))]
+re-finditer-empty [(0, 0, ''), (1, 3, 'aa'), (3, 3, '')]
+re-attrs (x)(y)? 32 2
+re-fullmatch True False
+re-match hello
+re-search 123
+re-escape a\.b\[c\]\+d
+re-verbose-flags True True
+re-invalid-pattern PatternError
+re-invalid-pattern-bracket PatternError
+re-invalid-pattern-times PatternError
+re-invalid-group-ref PatternError
+re-invalid-bytes-pattern PatternError
+re-invalid-replace-backref PatternError
+done

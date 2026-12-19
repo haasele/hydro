@@ -4,8 +4,6 @@
 //! `pickle` writer, including protocol 4/5 framing, large-payload bypasses,
 //! memoization, reduction hooks, `PickleBuffer`, and persistent ids.
 
-use std::collections::HashMap;
-
 use super::opcodes as op;
 use super::*;
 
@@ -13,6 +11,78 @@ const FRAME_SIZE_TARGET: usize = 64 * 1024;
 const FRAME_SIZE_MIN: usize = 4;
 const FRAME_HEADER_SIZE: usize = 9;
 const BATCHSIZE: usize = 1000;
+
+/// Open-addressed map keyed by raw object identity for the pickler memo.
+///
+/// Memo keys are heap-pointer identities, so a compact linear-probing table
+/// avoids the generic hashing overhead on every memoized string/container.
+struct IdentityMap {
+    slots: Vec<Option<(i64, i64)>>,
+    len: usize,
+}
+
+impl IdentityMap {
+    fn new() -> Self {
+        IdentityMap {
+            slots: vec![None; 16],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn hash(key: i64) -> usize {
+        let mut x = key as u64;
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        (x as usize) & (usize::MAX >> 1)
+    }
+
+    #[inline]
+    fn get(&self, key: i64) -> Option<i64> {
+        let mask = self.slots.len() - 1;
+        let mut index = Self::hash(key) & mask;
+        loop {
+            match self.slots[index] {
+                Some((stored, value)) if stored == key => return Some(value),
+                Some(_) => index = (index + 1) & mask,
+                None => return None,
+            }
+        }
+    }
+
+    fn insert(&mut self, key: i64, value: i64) {
+        if (self.len + 1) * 2 > self.slots.len() {
+            let new_len = self.slots.len() * 2;
+            let mut grown = vec![None; new_len];
+            let mask = new_len - 1;
+            for (stored, stored_value) in self.slots.drain(..).flatten() {
+                let mut index = Self::hash(stored) & mask;
+                while grown[index].is_some() {
+                    index = (index + 1) & mask;
+                }
+                grown[index] = Some((stored, stored_value));
+            }
+            self.slots = grown;
+        }
+        let mask = self.slots.len() - 1;
+        let mut index = Self::hash(key) & mask;
+        loop {
+            match self.slots[index] {
+                Some((stored, _)) if stored == key => {
+                    self.slots[index] = Some((key, value));
+                    return;
+                }
+                Some(_) => index = (index + 1) & mask,
+                None => {
+                    self.slots[index] = Some((key, value));
+                    self.len += 1;
+                    return;
+                }
+            }
+        }
+    }
+}
 
 fn pending() -> bool {
     crate::exc::pending()
@@ -321,10 +391,11 @@ struct Writer {
     copyreg_checked: bool,
     copyreg_table: Option<i64>,
     memo_dict: Option<i64>,
-    memo_entries: HashMap<i64, i64>,
+    memo_entries: IdentityMap,
     memo_next: i64,
     latin1_name: Option<i64>,
     codecs_encode: Option<i64>,
+    scratch: Vec<Vec<i64>>,
 }
 
 impl Writer {
@@ -341,7 +412,11 @@ impl Writer {
             proto,
             bin: proto > 0,
             framing: false,
-            frame: Vec::new(),
+            frame: if proto >= 4 {
+                Vec::with_capacity(FRAME_SIZE_TARGET + FRAME_HEADER_SIZE)
+            } else {
+                Vec::new()
+            },
             frame_active: false,
             fix_imports,
             buffer_callback,
@@ -352,10 +427,11 @@ impl Writer {
             copyreg_checked: false,
             copyreg_table: None,
             memo_dict,
-            memo_entries: HashMap::new(),
+            memo_entries: IdentityMap::new(),
             memo_next: 0,
             latin1_name: None,
             codecs_encode: None,
+            scratch: Vec::new(),
         };
         if let Some(instance) = instance {
             writer.configure_instance(instance)?;
@@ -471,21 +547,27 @@ impl Writer {
         if self.frame.len() < FRAME_SIZE_TARGET && !force {
             return Ok(());
         }
-        let body = std::mem::take(&mut self.frame);
+        let len = self.frame.len();
         self.frame_active = false;
-        if body.is_empty() {
+        if len == 0 {
+            self.frame.clear();
             return Ok(());
         }
-        if body.len() >= FRAME_SIZE_MIN {
+        let result = if len >= FRAME_SIZE_MIN {
             let mut header = [0u8; FRAME_HEADER_SIZE];
             header[0] = op::FRAME;
-            header[1..].copy_from_slice(&(body.len() as u64).to_le_bytes());
-            self.sink.write(&header)?;
-            self.sink.write(&body)?;
+            header[1..].copy_from_slice(&(len as u64).to_le_bytes());
+            let sink = &mut self.sink;
+            let frame = &self.frame;
+            match sink.write(&header) {
+                Ok(()) => sink.write(frame),
+                Err(()) => Err(()),
+            }
         } else {
-            self.sink.write(&body)?;
-        }
-        Ok(())
+            self.sink.write(&self.frame)
+        };
+        self.frame.clear();
+        result
     }
 
     fn boundary(&mut self) -> Result<(), ()> {
@@ -514,7 +596,7 @@ impl Writer {
     }
 
     fn memo_get_slot(&self, obj: i64) -> Option<i64> {
-        self.memo_entries.get(&raw_identity(obj)).copied()
+        self.memo_entries.get(raw_identity(obj))
     }
 
     fn emit_memo_put(&mut self, idx: i64) -> Result<(), ()> {
@@ -629,8 +711,16 @@ impl Writer {
         if value::is_int(obj) || value::is_bigint(obj) {
             return self.save_long(obj);
         }
-        if value::as_instance(obj).is_none() && value::as_float(obj).is_some() {
-            return self.save_float(obj);
+        if value::as_instance(obj).is_none() {
+            if let Some(number) = value::as_float(obj) {
+                if self.bin {
+                    let mut data = [0u8; 9];
+                    data[0] = op::BINFLOAT;
+                    data[1..].copy_from_slice(&number.to_bits().to_be_bytes());
+                    return self.write_bytes_slice(&data);
+                }
+                return self.save_float(obj);
+            }
         }
         if let Some(slot) = self.memo_get_slot(obj) {
             return self.emit_memo_get(slot);
@@ -639,32 +729,68 @@ impl Writer {
             return self.save_bytes(obj, bytes);
         }
         if let Some(text) = value::plain_str_data(obj) {
-            let owned = text.as_str().to_string();
-            return self.save_unicode(obj, &owned);
+            return self.save_unicode(obj, text.as_str());
         }
         if value::as_instance(obj).is_none() {
             if let Some(items) = value::as_list(obj) {
-                let snapshot = items.to_vec();
-                return self.save_list(obj, snapshot);
+                let mut snapshot = self.scratch.pop().unwrap_or_default();
+                snapshot.clear();
+                snapshot.extend_from_slice(items);
+                let mark = crate::heap::root_values(&snapshot);
+                let result = self.save_list(obj, &snapshot);
+                crate::heap::release_roots(mark);
+                self.return_scratch(snapshot);
+                return result;
             }
             if let Some(data) = value::as_dict_data(obj) {
-                let snapshot = data.entries().to_vec();
-                return self.save_dict(obj, snapshot);
+                let entries = data.entries();
+                let mut snapshot = self.scratch.pop().unwrap_or_default();
+                snapshot.clear();
+                snapshot.reserve(entries.len() * 2);
+                for &(key, value) in entries {
+                    snapshot.push(key);
+                    snapshot.push(value);
+                }
+                let mark = crate::heap::root_values(&snapshot);
+                let result = self.save_dict(obj, &snapshot);
+                crate::heap::release_roots(mark);
+                self.return_scratch(snapshot);
+                return result;
             }
             if let Some(items) = value::as_tuple(obj) {
-                let snapshot = items.to_vec();
-                return self.save_tuple(obj, snapshot);
+                let mut snapshot = self.scratch.pop().unwrap_or_default();
+                snapshot.clear();
+                snapshot.extend_from_slice(items);
+                let mark = crate::heap::root_values(&snapshot);
+                let result = self.save_tuple(obj, &snapshot);
+                crate::heap::release_roots(mark);
+                self.return_scratch(snapshot);
+                return result;
             }
             if value::is_plain_set(obj) {
-                let snapshot = value::as_set(obj).map(<[i64]>::to_vec).unwrap_or_default();
-                return self.save_set(obj, snapshot);
+                let mut snapshot = self.scratch.pop().unwrap_or_default();
+                snapshot.clear();
+                if let Some(items) = value::as_set(obj) {
+                    snapshot.extend_from_slice(items);
+                }
+                let mark = crate::heap::root_values(&snapshot);
+                let result = self.save_set(obj, &snapshot);
+                crate::heap::release_roots(mark);
+                self.return_scratch(snapshot);
+                return result;
             }
         }
         if value::is_exact_frozenset(obj) {
-            let snapshot = value::as_frozenset(obj)
-                .map(<[i64]>::to_vec)
-                .unwrap_or_default();
-            return self.save_frozenset(obj, snapshot);
+            let mut snapshot = self.scratch.pop().unwrap_or_default();
+            snapshot.clear();
+            if let Some(items) = value::as_frozenset(obj) {
+                snapshot.extend_from_slice(items);
+            }
+            let mark = crate::heap::root_values(&snapshot);
+            let result = self.save_frozenset(obj, &snapshot);
+            crate::heap::release_roots(mark);
+            self.return_scratch(snapshot);
+            return result;
         }
         if value::as_instance(obj).is_none() {
             if let Some(bytes) = value::as_bytearray(obj) {
@@ -735,6 +861,13 @@ impl Writer {
         Err(())
     }
 
+    fn return_scratch(&mut self, mut buffer: Vec<i64>) {
+        buffer.clear();
+        if self.scratch.len() < 32 {
+            self.scratch.push(buffer);
+        }
+    }
+
     fn lookup_dispatch_reducer(&mut self, obj: i64) -> Result<Option<i64>, ()> {
         let table = if let Some(table) = self.dispatch_table {
             Some(table)
@@ -790,38 +923,54 @@ impl Writer {
     }
 
     fn save_long(&mut self, obj: i64) -> Result<(), ()> {
-        let number = match value::to_bigint(obj) {
-            Some(number) => number,
-            None => {
-                raise_pickling("int too large to pickle");
-                return Err(());
-            }
-        };
-        let signed32 = number >= BigInt::from(i32::MIN) && number <= BigInt::from(i32::MAX);
-        if signed32 {
+        if let Some(val) = value::as_integer(obj) {
             if self.bin {
-                if let Some(val) = number.to_i64() {
-                    if (0..=0xff).contains(&val) {
-                        return self.write_bytes_slice(&[op::BININT1, val as u8]);
-                    }
-                    if (0..=0xffff).contains(&val) {
-                        let mut data = [0u8; 3];
-                        data[0] = op::BININT2;
-                        data[1..].copy_from_slice(&(val as u16).to_le_bytes());
-                        return self.write_bytes_slice(&data);
-                    }
+                if (0..=0xff).contains(&val) {
+                    return self.write_bytes_slice(&[op::BININT1, val as u8]);
+                }
+                if (0..=0xffff).contains(&val) {
+                    let mut data = [0u8; 3];
+                    data[0] = op::BININT2;
+                    data[1..].copy_from_slice(&(val as u16).to_le_bytes());
+                    return self.write_bytes_slice(&data);
+                }
+                if (i32::MIN as i64..=i32::MAX as i64).contains(&val) {
                     let mut data = [0u8; 5];
                     data[0] = op::BININT;
                     data[1..].copy_from_slice(&(val as i32).to_le_bytes());
                     return self.write_bytes_slice(&data);
                 }
-            } else {
-                let text = format!("{number}\n");
+            } else if (i32::MIN as i64..=i32::MAX as i64).contains(&val) {
+                let text = format!("{val}\n");
                 let mut data = Vec::with_capacity(1 + text.len());
                 data.push(op::INT);
                 data.extend_from_slice(text.as_bytes());
                 return self.write_bytes_slice(&data);
+            } else {
+                let text = format!("{val}L\n");
+                let mut data = Vec::with_capacity(1 + text.len());
+                data.push(op::LONG);
+                data.extend_from_slice(text.as_bytes());
+                return self.write_bytes_slice(&data);
             }
+        }
+        let number = match value::as_integer(obj) {
+            Some(val) => BigInt::from(val),
+            None => match value::to_bigint(obj) {
+                Some(number) => number,
+                None => {
+                    raise_pickling("int too large to pickle");
+                    return Err(());
+                }
+            },
+        };
+        let signed32 = number >= BigInt::from(i32::MIN) && number <= BigInt::from(i32::MAX);
+        if signed32 && !self.bin {
+            let text = format!("{number}\n");
+            let mut data = Vec::with_capacity(1 + text.len());
+            data.push(op::INT);
+            data.extend_from_slice(text.as_bytes());
+            return self.write_bytes_slice(&data);
         }
         if self.proto >= 2 {
             let bytes = encode_long(&number);
@@ -1045,113 +1194,96 @@ impl Writer {
             self.write_bytes_slice(b"\n")?;
             return self.memo_put(obj);
         }
-        let encoded = Self::encode_str_surrogatepass(text);
-        let len = encoded.len();
-        let header = if len <= 0xff && self.proto >= 4 {
-            vec![op::SHORT_BINUNICODE, len as u8]
+        let encoded;
+        let bytes: &[u8] = if text.is_ascii() {
+            text.as_bytes()
+        } else {
+            encoded = Self::encode_str_surrogatepass(text);
+            &encoded
+        };
+        let len = bytes.len();
+        if len <= 0xff && self.proto >= 4 {
+            let header = [op::SHORT_BINUNICODE, len as u8];
+            self.write_bytes_slice(&header)?;
+            self.write_bytes_slice(bytes)?;
         } else if len <= 0xffff_ffff {
-            let mut header = vec![op::BINUNICODE];
-            header.extend_from_slice(&(len as u32).to_le_bytes());
-            header
+            let mut header = [0u8; 5];
+            header[0] = op::BINUNICODE;
+            header[1..].copy_from_slice(&(len as u32).to_le_bytes());
+            if len >= FRAME_SIZE_TARGET {
+                self.write_large_payload(&header, bytes)?;
+            } else {
+                self.write_bytes_slice(&header)?;
+                self.write_bytes_slice(bytes)?;
+            }
         } else if self.proto >= 4 {
-            let mut header = vec![op::BINUNICODE8];
-            header.extend_from_slice(&(len as u64).to_le_bytes());
-            header
+            let mut header = [0u8; 9];
+            header[0] = op::BINUNICODE8;
+            header[1..].copy_from_slice(&(len as u64).to_le_bytes());
+            if len >= FRAME_SIZE_TARGET {
+                self.write_large_payload(&header, bytes)?;
+            } else {
+                self.write_bytes_slice(&header)?;
+                self.write_bytes_slice(bytes)?;
+            }
         } else {
             crate::exc::raise_with_message(
                 OVERFLOW_ERROR,
                 "serializing a string larger than 4 GiB requires pickle protocol 4 or higher",
             );
             return Err(());
-        };
-        if len >= FRAME_SIZE_TARGET {
-            self.write_large_payload(&header, &encoded)?;
-        } else {
-            self.write_bytes_slice(&header)?;
-            self.write_bytes_slice(&encoded)?;
         }
         self.memo_put(obj)
     }
 
-    fn save_tuple(&mut self, obj: i64, items: Vec<i64>) -> Result<(), ()> {
-        let mark = crate::heap::root_values(&items);
+    fn save_tuple(&mut self, obj: i64, items: &[i64]) -> Result<(), ()> {
         if items.is_empty() {
-            let result = if self.bin {
+            return if self.bin {
                 self.write_bytes_slice(&[op::EMPTY_TUPLE])
             } else {
                 self.write_bytes_slice(&[op::MARK, op::TUPLE])
             };
-            crate::heap::release_roots(mark);
-            return result;
         }
         let len = items.len();
         if len <= 3 && self.proto >= 2 {
-            for &item in &items {
-                if self.save(item).is_err() {
-                    crate::heap::release_roots(mark);
-                    return Err(());
-                }
+            for &item in items {
+                self.save_inner(item, true)?;
             }
             if let Some(slot) = self.memo_get_slot(obj) {
                 for _ in 0..len {
-                    if self.write_bytes_slice(&[op::POP]).is_err() {
-                        crate::heap::release_roots(mark);
-                        return Err(());
-                    }
+                    self.write_bytes_slice(&[op::POP])?;
                 }
-                let result = self.emit_memo_get(slot);
-                crate::heap::release_roots(mark);
-                return result;
+                return self.emit_memo_get(slot);
             }
             let code = match len {
                 1 => op::TUPLE1,
                 2 => op::TUPLE2,
                 _ => op::TUPLE3,
             };
-            let result = self
+            return self
                 .write_bytes_slice(&[code])
                 .and_then(|_| self.memo_put(obj));
-            crate::heap::release_roots(mark);
-            return result;
         }
-        if let Err(()) = self.write_bytes_slice(&[op::MARK]) {
-            crate::heap::release_roots(mark);
-            return Err(());
-        }
-        for &item in &items {
-            if self.save(item).is_err() {
-                crate::heap::release_roots(mark);
-                return Err(());
-            }
+        self.write_bytes_slice(&[op::MARK])?;
+        for &item in items {
+            self.save_inner(item, true)?;
         }
         if let Some(slot) = self.memo_get_slot(obj) {
-            let result = if self.bin {
+            return if self.bin {
                 self.write_bytes_slice(&[op::POP_MARK])
                     .and_then(|_| self.emit_memo_get(slot))
             } else {
-                let mut result = Ok(());
                 for _ in 0..=len {
-                    result = self.write_bytes_slice(&[op::POP]);
-                    if result.is_err() {
-                        break;
-                    }
+                    self.write_bytes_slice(&[op::POP])?;
                 }
-                if result.is_ok() {
-                    result = self.emit_memo_get(slot);
-                }
-                result
+                self.emit_memo_get(slot)
             };
-            crate::heap::release_roots(mark);
-            return result;
         }
-        let result = self
-            .write_bytes_slice(&[op::TUPLE])
-            .and_then(|_| self.memo_put(obj));
-        crate::heap::release_roots(mark);
-        result
+        self.write_bytes_slice(&[op::TUPLE])
+            .and_then(|_| self.memo_put(obj))
     }
 
-    fn save_list(&mut self, obj: i64, items: Vec<i64>) -> Result<(), ()> {
+    fn save_list(&mut self, obj: i64, items: &[i64]) -> Result<(), ()> {
         if self.bin {
             self.write_bytes_slice(&[op::EMPTY_LIST])?;
         } else {
@@ -1161,119 +1293,75 @@ impl Writer {
         if items.is_empty() {
             return Ok(());
         }
-        let mark = crate::heap::root_values(&items);
-        let result = if self.proto == 0 {
-            let mut result = Ok(());
-            for item in &items {
-                result = self.save(*item).and_then(|_| self.write_bytes_slice(&[op::APPEND]));
-                if result.is_err() {
-                    break;
-                }
+        if self.proto == 0 {
+            for &item in items {
+                self.save_inner(item, true)?;
+                self.write_bytes_slice(&[op::APPEND])?;
             }
-            result
-        } else if items.len() == 1 {
-            self.save(items[0])
-                .and_then(|_| self.write_bytes_slice(&[op::APPEND]))
-        } else {
-            let mut result = Ok(());
-            let mut index = 0;
-            while index < items.len() {
-                result = self.write_bytes_slice(&[op::MARK]);
-                if result.is_err() {
-                    break;
-                }
-                let end = (index + BATCHSIZE).min(items.len());
-                for item in &items[index..end] {
-                    result = self.save(*item);
-                    if result.is_err() {
-                        break;
-                    }
-                }
-                if result.is_err() {
-                    break;
-                }
-                result = self.write_bytes_slice(&[op::APPENDS]);
-                if result.is_err() {
-                    break;
-                }
-                index = end;
+            return Ok(());
+        }
+        if items.len() == 1 {
+            self.save_inner(items[0], true)?;
+            return self.write_bytes_slice(&[op::APPEND]);
+        }
+        let mut index = 0;
+        while index < items.len() {
+            self.write_bytes_slice(&[op::MARK])?;
+            let end = (index + BATCHSIZE).min(items.len());
+            for &item in &items[index..end] {
+                self.save_inner(item, true)?;
             }
-            result
-        };
-        crate::heap::release_roots(mark);
-        result
+            self.write_bytes_slice(&[op::APPENDS])?;
+            index = end;
+        }
+        Ok(())
     }
 
-    fn save_dict(&mut self, obj: i64, pairs: Vec<(i64, i64)>) -> Result<(), ()> {
+    fn save_dict(&mut self, obj: i64, pairs: &[i64]) -> Result<(), ()> {
         if self.bin {
             self.write_bytes_slice(&[op::EMPTY_DICT])?;
         } else {
             self.write_bytes_slice(&[op::MARK, op::DICT])?;
         }
         self.memo_put(obj)?;
-        if pairs.is_empty() {
+        let count = pairs.len() / 2;
+        if count == 0 {
             return Ok(());
         }
-        let mut values = Vec::with_capacity(pairs.len() * 2);
-        for &(key, val) in &pairs {
-            values.push(key);
-            values.push(val);
+        if self.proto == 0 {
+            for pair in pairs.as_chunks::<2>().0 {
+                self.save_inner(pair[0], true)?;
+                self.save_inner(pair[1], true)?;
+                self.write_bytes_slice(&[op::SETITEM])?;
+            }
+            return Ok(());
         }
-        let mark = crate::heap::root_values(&values);
-        let result = if self.proto == 0 {
-            let mut result = Ok(());
-            for &(key, val) in &pairs {
-                result = self
-                    .save(key)
-                    .and_then(|_| self.save(val))
-                    .and_then(|_| self.write_bytes_slice(&[op::SETITEM]));
-                if result.is_err() {
-                    break;
-                }
+        if count == 1 {
+            self.save_inner(pairs[0], true)?;
+            self.save_inner(pairs[1], true)?;
+            return self.write_bytes_slice(&[op::SETITEM]);
+        }
+        let mut index = 0;
+        while index < count {
+            self.write_bytes_slice(&[op::MARK])?;
+            let end = (index + BATCHSIZE).min(count);
+            for pair in pairs[index * 2..end * 2].as_chunks::<2>().0 {
+                self.save_inner(pair[0], true)?;
+                self.save_inner(pair[1], true)?;
             }
-            result
-        } else if pairs.len() == 1 {
-            let (key, val) = pairs[0];
-            self.save(key)
-                .and_then(|_| self.save(val))
-                .and_then(|_| self.write_bytes_slice(&[op::SETITEM]))
-        } else {
-            let mut result = Ok(());
-            let mut index = 0;
-            while index < pairs.len() {
-                result = self.write_bytes_slice(&[op::MARK]);
-                if result.is_err() {
-                    break;
-                }
-                let end = (index + BATCHSIZE).min(pairs.len());
-                for &(key, val) in &pairs[index..end] {
-                    result = self.save(key).and_then(|_| self.save(val));
-                    if result.is_err() {
-                        break;
-                    }
-                }
-                if result.is_err() {
-                    break;
-                }
-                result = self.write_bytes_slice(&[op::SETITEMS]);
-                if result.is_err() {
-                    break;
-                }
-                index = end;
-            }
-            result
-        };
-        crate::heap::release_roots(mark);
-        result
+            self.write_bytes_slice(&[op::SETITEMS])?;
+            index = end;
+        }
+        Ok(())
     }
 
-    fn save_set_reduce(&mut self, obj: i64, items: Vec<i64>, class_name: &str) -> Result<(), ()> {
+    fn save_set_reduce(&mut self, obj: i64, items: &[i64], class_name: &str) -> Result<(), ()> {
         let callable = crate::modules::module_get_by_name("builtins", class_name);
         if pending() {
             return Err(());
         }
         let mark = root(callable);
-        let list = value::list_new(items);
+        let list = value::list_new(items.to_vec());
         crate::heap::push_scoped_root(list);
         let args = value::tuple_new(vec![list]);
         crate::heap::push_scoped_root(args);
@@ -1284,7 +1372,7 @@ impl Writer {
         result
     }
 
-    fn save_set(&mut self, obj: i64, items: Vec<i64>) -> Result<(), ()> {
+    fn save_set(&mut self, obj: i64, items: &[i64]) -> Result<(), ()> {
         if self.proto < 4 {
             return self.save_set_reduce(obj, items, "set");
         }
@@ -1293,58 +1381,34 @@ impl Writer {
         if items.is_empty() {
             return Ok(());
         }
-        let mark = crate::heap::root_values(&items);
-        let mut result = Ok(());
         let mut index = 0;
         while index < items.len() {
-            result = self.write_bytes_slice(&[op::MARK]);
-            if result.is_err() {
-                break;
-            }
+            self.write_bytes_slice(&[op::MARK])?;
             let end = (index + BATCHSIZE).min(items.len());
-            for item in &items[index..end] {
-                result = self.save(*item);
-                if result.is_err() {
-                    break;
-                }
+            for &item in &items[index..end] {
+                self.save_inner(item, true)?;
             }
-            if result.is_err() {
-                break;
-            }
-            result = self.write_bytes_slice(&[op::ADDITEMS]);
-            if result.is_err() {
-                break;
-            }
+            self.write_bytes_slice(&[op::ADDITEMS])?;
             index = end;
         }
-        crate::heap::release_roots(mark);
-        result
+        Ok(())
     }
 
-    fn save_frozenset(&mut self, obj: i64, items: Vec<i64>) -> Result<(), ()> {
+    fn save_frozenset(&mut self, obj: i64, items: &[i64]) -> Result<(), ()> {
         if self.proto < 4 {
             return self.save_set_reduce(obj, items, "frozenset");
         }
         self.write_bytes_slice(&[op::MARK])?;
-        let mark = crate::heap::root_values(&items);
-        for item in &items {
-            if self.save(*item).is_err() {
-                crate::heap::release_roots(mark);
-                return Err(());
-            }
+        for &item in items {
+            self.save_inner(item, true)?;
         }
         if let Some(slot) = self.memo_get_slot(obj) {
-            let result = self
+            return self
                 .write_bytes_slice(&[op::POP_MARK])
                 .and_then(|_| self.emit_memo_get(slot));
-            crate::heap::release_roots(mark);
-            return result;
         }
-        let result = self
-            .write_bytes_slice(&[op::FROZENSET])
-            .and_then(|_| self.memo_put(obj));
-        crate::heap::release_roots(mark);
-        result
+        self.write_bytes_slice(&[op::FROZENSET])
+            .and_then(|_| self.memo_put(obj))
     }
 
     fn save_picklebuffer(&mut self, obj: i64) -> Result<(), ()> {
@@ -2063,7 +2127,7 @@ pub(super) fn dumps_bytes(
     }
     let mark = crate::heap::root_values(&[obj, buffer_callback]);
     let writer = Writer::new(
-        Sink::Memory(Vec::new()),
+        Sink::Memory(Vec::with_capacity(1024)),
         protocol,
         fix_imports,
         buffer_callback,

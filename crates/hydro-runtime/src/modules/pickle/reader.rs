@@ -22,6 +22,20 @@ fn truncated<T>() -> Result<T, ()> {
     fail("pickle data was truncated")
 }
 
+fn wire_str(bytes: &[u8]) -> i64 {
+    if bytes.is_ascii() {
+        value::str_alloc_ascii_bytes(bytes)
+    } else if let Ok(text) = std::str::from_utf8(bytes) {
+        value::str_alloc_slice(text)
+    } else {
+        value::str_from_bytes(bytes)
+    }
+}
+
+fn memo_key_index(key: i64) -> Option<i64> {
+    value::as_integer(key)
+}
+
 fn bytes_from_result(result: i64) -> Result<Vec<u8>, ()> {
     if let Some(bytes) = value::as_bytes(result) {
         return Ok(bytes.to_vec());
@@ -451,7 +465,14 @@ fn legacy_mapping(module: &str, name: &str) -> (String, String) {
 /// Reports whether a `__main__` function name is known to the process
 /// function cache or registered for spawn, so the pickle reader will be able
 /// to resolve a `STACK_GLOBAL`/`GLOBAL` reference after `loads`.
+fn is_synthetic_qualname(name: &str) -> bool {
+    name.split('.').any(|part| part.starts_with('<'))
+}
+
 pub(super) fn main_function_known(name: &str) -> bool {
+    if is_synthetic_qualname(name) {
+        return false;
+    }
     let leaf = name.rsplit('.').next().unwrap_or(name);
     let cached = crate::core::globals::function_cache_values()
         .into_iter()
@@ -475,6 +496,9 @@ fn resolve_global(module: &str, name: &str, proto: i64) -> Result<i64, ()> {
 /// Resolves a top-level `__main__` function through the process function
 /// cache when its module binding was only lowered into JIT locals.
 fn resolve_main_function(name: &str) -> Option<i64> {
+    if is_synthetic_qualname(name) {
+        return None;
+    }
     let leaf = name.rsplit('.').next().unwrap_or(name);
     for value in crate::core::globals::function_cache_values() {
         if value::as_function(value).is_none() {
@@ -649,6 +673,21 @@ fn instantiate(klass: i64, args: &[i64]) -> Result<i64, ()> {
     Ok(result)
 }
 
+enum FrameData<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl<'a> FrameData<'a> {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            FrameData::Borrowed(bytes) => bytes,
+            FrameData::Owned(bytes) => bytes.as_slice(),
+        }
+    }
+}
+
 fn dict_int_lookup(dict: i64, code: i64) -> Option<i64> {
     let entries = value::as_dict(dict)?;
     for &(key, item) in entries {
@@ -666,10 +705,12 @@ fn dict_int_lookup(dict: i64, code: i64) -> Option<i64> {
 
 struct Decoder<'a> {
     input: Input<'a>,
-    frames: Vec<(Vec<u8>, usize)>,
+    frames: Vec<(FrameData<'a>, usize)>,
     stack: Vec<i64>,
     marks: Vec<usize>,
     memo: i64,
+    memo_cache: Vec<Option<i64>>,
+    root_mark: usize,
     instance: Option<i64>,
     proto: i64,
     fix_imports: bool,
@@ -698,12 +739,38 @@ impl<'a> Decoder<'a> {
             crate::heap::push_scoped_root(iterator);
             Some(iterator)
         };
+        let root_mark = crate::heap::root_values(&[]);
+        let mut memo_cache = Vec::new();
+        if instance.is_none() {
+            if let Some(entries) = value::as_dict(memo) {
+                let mut max_index: i64 = -1;
+                for &(key, _) in entries {
+                    if let Some(index) = memo_key_index(key) {
+                        if index > max_index {
+                            max_index = index;
+                        }
+                    }
+                }
+                if (0..=(1 << 20)).contains(&max_index) {
+                    memo_cache.resize(max_index as usize + 1, None);
+                    for &(key, item) in entries {
+                        if let Some(index) = memo_key_index(key) {
+                            if index >= 0 && (index as usize) < memo_cache.len() {
+                                memo_cache[index as usize] = Some(item);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(Decoder {
             input,
             frames: Vec::new(),
             stack: Vec::new(),
             marks: Vec::new(),
             memo,
+            memo_cache,
+            root_mark,
             instance,
             proto: 0,
             fix_imports,
@@ -716,8 +783,9 @@ impl<'a> Decoder<'a> {
     fn read_byte(&mut self) -> Result<Option<u8>, ()> {
         loop {
             if let Some((data, pos)) = self.frames.last_mut() {
-                if *pos < data.len() {
-                    let byte = data[*pos];
+                let slice = data.as_slice();
+                if *pos < slice.len() {
+                    let byte = slice[*pos];
                     *pos += 1;
                     return Ok(Some(byte));
                 }
@@ -732,13 +800,14 @@ impl<'a> Decoder<'a> {
         let mut out = Vec::with_capacity(n);
         while out.len() < n {
             if let Some((data, pos)) = self.frames.last_mut() {
-                let available = data.len().saturating_sub(*pos);
+                let slice = data.as_slice();
+                let available = slice.len().saturating_sub(*pos);
                 if available == 0 {
                     self.frames.pop();
                     continue;
                 }
                 let take = available.min(n - out.len());
-                out.extend_from_slice(&data[*pos..*pos + take]);
+                out.extend_from_slice(&slice[*pos..*pos + take]);
                 *pos += take;
                 continue;
             }
@@ -748,24 +817,44 @@ impl<'a> Decoder<'a> {
         Ok(out)
     }
 
+    fn read_str(&mut self, n: usize) -> Result<i64, ()> {
+        if let Some((data, pos)) = self.frames.last_mut() {
+            let slice = data.as_slice();
+            if slice.len().saturating_sub(*pos) >= n {
+                let start = *pos;
+                *pos = start + n;
+                return Ok(wire_str(&slice[start..start + n]));
+            }
+        } else if let Input::Bytes { data, pos } = &mut self.input {
+            if data.len().saturating_sub(*pos) >= n {
+                let start = *pos;
+                *pos = start + n;
+                return Ok(wire_str(&data[start..start + n]));
+            }
+        }
+        let bytes = self.read_exact(n)?;
+        Ok(wire_str(&bytes))
+    }
+
     fn read_line(&mut self) -> Result<Vec<u8>, ()> {
         let mut out = Vec::new();
         loop {
             if let Some((data, pos)) = self.frames.last_mut() {
-                let available = data.len().saturating_sub(*pos);
+                let slice_all = data.as_slice();
+                let available = slice_all.len().saturating_sub(*pos);
                 if available == 0 {
                     self.frames.pop();
                     continue;
                 }
-                let slice = &data[*pos..];
+                let slice = &slice_all[*pos..];
                 if let Some(index) = slice.iter().position(|&byte| byte == b'\n') {
                     let end = *pos + index + 1;
-                    out.extend_from_slice(&data[*pos..end]);
+                    out.extend_from_slice(&slice_all[*pos..end]);
                     *pos = end;
                     return Ok(out);
                 }
                 out.extend_from_slice(slice);
-                *pos = data.len();
+                *pos = slice_all.len();
                 continue;
             }
             if out.is_empty() {
@@ -793,6 +882,15 @@ impl<'a> Decoder<'a> {
     fn push(&mut self, value: i64) {
         crate::heap::push_scoped_root(value);
         self.stack.push(value);
+    }
+
+    /// Re-synchronises the scoped-root stack with the decoder stack after an
+    /// operation drops/replaces stack entries or interns temporary roots.
+    fn sync_roots(&mut self) {
+        crate::heap::release_roots(self.root_mark);
+        if !self.stack.is_empty() {
+            crate::heap::push_scoped_roots(&self.stack);
+        }
     }
 
     fn pop(&mut self) -> Result<i64, ()> {
@@ -831,11 +929,27 @@ impl<'a> Decoder<'a> {
     }
 
     fn take<const N: usize>(&mut self) -> Result<[u8; N], ()> {
+        let mut array = [0u8; N];
+        if let Some((data, pos)) = self.frames.last_mut() {
+            let slice = data.as_slice();
+            if slice.len().saturating_sub(*pos) >= N {
+                let start = *pos;
+                array.copy_from_slice(&slice[start..start + N]);
+                *pos = start + N;
+                return Ok(array);
+            }
+        } else if let Input::Bytes { data, pos } = &mut self.input {
+            if data.len().saturating_sub(*pos) >= N {
+                let start = *pos;
+                array.copy_from_slice(&data[start..start + N]);
+                *pos = start + N;
+                return Ok(array);
+            }
+        }
         let bytes = self.read_exact(N)?;
         if bytes.len() != N {
             return truncated();
         }
-        let mut array = [0u8; N];
         array.copy_from_slice(&bytes);
         Ok(array)
     }
@@ -859,11 +973,12 @@ impl<'a> Decoder<'a> {
     }
 
     fn read_text_line(&mut self) -> Result<Vec<u8>, ()> {
-        let line = self.read_line()?;
+        let mut line = self.read_line()?;
         if line.is_empty() {
             return truncated();
         }
-        Ok(line[..line.len() - 1].to_vec())
+        line.pop();
+        Ok(line)
     }
 
     fn line_utf8(&mut self) -> Result<String, ()> {
@@ -928,7 +1043,12 @@ impl<'a> Decoder<'a> {
         Err(())
     }
 
-    fn memo_get(&self, index: i64) -> Result<i64, ()> {
+    fn memo_get(&mut self, index: i64) -> Result<i64, ()> {
+        if self.instance.is_none() && index >= 0 {
+            if let Some(Some(item)) = self.memo_cache.get(index as usize).copied() {
+                return Ok(item);
+            }
+        }
         if let Some(entries) = value::as_dict(self.memo) {
             for &(key, item) in entries {
                 if value::as_integer(key) == Some(index) {
@@ -945,12 +1065,21 @@ impl<'a> Decoder<'a> {
     }
 
     fn memo_set(&mut self, index: i64, item: i64) -> Result<(), ()> {
-        let key = value::bigint_new(BigInt::from(index));
+        let key = value::encode_int(index)
+            .unwrap_or_else(|| value::bigint_new(BigInt::from(index)));
         let roots = crate::heap::root_values(&[key, item]);
         crate::container::dict_set(self.memo, key, item);
         crate::heap::release_roots(roots);
         if crate::exc::pending() {
             return Err(());
+        }
+        if self.instance.is_none() && index >= 0 {
+            let position = index as usize;
+            if position == self.memo_cache.len() {
+                self.memo_cache.push(Some(item));
+            } else if position < self.memo_cache.len() {
+                self.memo_cache[position] = Some(item);
+            }
         }
         Ok(())
     }
@@ -1204,6 +1333,7 @@ impl<'a> Decoder<'a> {
                 } else {
                     let _ = self.pop()?;
                 }
+                self.sync_roots();
             }
             op::POP_MARK => {
                 let mark = self.pop_mark()?;
@@ -1211,6 +1341,7 @@ impl<'a> Decoder<'a> {
                     return fail("could not find MARK");
                 }
                 self.stack.truncate(mark);
+                self.sync_roots();
             }
             op::DUP => {
                 let top = self.top()?;
@@ -1225,6 +1356,7 @@ impl<'a> Decoder<'a> {
                     return Err(());
                 }
                 self.push(number);
+                self.sync_roots();
             }
             op::INT => {
                 let line = self.read_line()?;
@@ -1250,20 +1382,23 @@ impl<'a> Decoder<'a> {
             }
             op::BININT => {
                 let bytes: [u8; 4] = self.take()?;
-                let value: i64 =
-                    value::bigint_new(BigInt::from(i32::from_le_bytes(bytes)));
-                self.push(value);
+                let raw = i32::from_le_bytes(bytes) as i64;
+                let item = value::encode_int(raw)
+                    .unwrap_or_else(|| value::bigint_new(BigInt::from(raw)));
+                self.push(item);
             }
             op::BININT1 => {
                 let bytes: [u8; 1] = self.take()?;
-                let value = value::bigint_new(BigInt::from(bytes[0]));
-                self.push(value);
+                let item = value::encode_int(i64::from(bytes[0]))
+                    .unwrap_or_else(|| value::bigint_new(BigInt::from(bytes[0])));
+                self.push(item);
             }
             op::BININT2 => {
                 let bytes: [u8; 2] = self.take()?;
-                let value =
-                    value::bigint_new(BigInt::from(u16::from_le_bytes(bytes)));
-                self.push(value);
+                let raw = i64::from(u16::from_le_bytes(bytes));
+                let item = value::encode_int(raw)
+                    .unwrap_or_else(|| value::bigint_new(BigInt::from(raw)));
+                self.push(item);
             }
             op::LONG1 => {
                 let length_bytes: [u8; 1] = self.take()?;
@@ -1316,6 +1451,7 @@ impl<'a> Decoder<'a> {
                 };
                 let value = self.decode_string_value(decoded)?;
                 self.push(value);
+                self.sync_roots();
             }
             op::BINSTRING => {
                 let length_bytes: [u8; 4] = self.take()?;
@@ -1347,15 +1483,13 @@ impl<'a> Decoder<'a> {
             op::BINUNICODE => {
                 let length_bytes: [u8; 4] = self.take()?;
                 let length = u32::from_le_bytes(length_bytes) as usize;
-                let bytes = self.read_exact(length)?;
-                let value = value::str_from_bytes(&bytes);
+                let value = self.read_str(length)?;
                 self.push(value);
             }
             op::SHORT_BINUNICODE => {
                 let length_bytes: [u8; 1] = self.take()?;
                 let length = length_bytes[0] as usize;
-                let bytes = self.read_exact(length)?;
-                let value = value::str_from_bytes(&bytes);
+                let value = self.read_str(length)?;
                 self.push(value);
             }
             op::BINUNICODE8 => {
@@ -1364,8 +1498,7 @@ impl<'a> Decoder<'a> {
                 if length > i64::MAX as u64 {
                     return fail("BINUNICODE8 exceeds system's maximum size");
                 }
-                let bytes = self.read_exact(length as usize)?;
-                let value = value::str_from_bytes(&bytes);
+                let value = self.read_str(length as usize)?;
                 self.push(value);
             }
             op::BINBYTES => {
@@ -1434,6 +1567,7 @@ impl<'a> Decoder<'a> {
                         }
                     }
                 }
+                self.sync_roots();
             }
             op::EMPTY_TUPLE => {
                 let tuple = value::tuple_new(Vec::new());
@@ -1452,11 +1586,13 @@ impl<'a> Decoder<'a> {
                 let items = self.stack.split_off(self.stack.len() - count);
                 let tuple = value::tuple_new(items);
                 self.push(tuple);
+                self.sync_roots();
             }
             op::TUPLE => {
                 let items = self.take_marked()?;
                 let tuple = value::tuple_new(items);
                 self.push(tuple);
+                self.sync_roots();
             }
             op::EMPTY_LIST => {
                 let list = value::list_new(Vec::new());
@@ -1466,6 +1602,7 @@ impl<'a> Decoder<'a> {
                 let items = self.take_marked()?;
                 let list = value::list_new(items);
                 self.push(list);
+                self.sync_roots();
             }
             op::EMPTY_DICT => {
                 let dict = value::dict_new(Vec::new());
@@ -1487,6 +1624,7 @@ impl<'a> Decoder<'a> {
                     index += 2;
                 }
                 self.push(dict);
+                self.sync_roots();
             }
             op::EMPTY_SET => {
                 let set = value::set_new(Vec::new());
@@ -1500,6 +1638,7 @@ impl<'a> Decoder<'a> {
                     return Err(());
                 }
                 self.push(frozen);
+                self.sync_roots();
             }
             op::ADDITEMS => {
                 let mark = self.pop_mark()?;
@@ -1528,6 +1667,7 @@ impl<'a> Decoder<'a> {
                         }
                     }
                 }
+                self.sync_roots();
             }
             op::APPEND => {
                 let item = self.pop()?;
@@ -1548,6 +1688,7 @@ impl<'a> Decoder<'a> {
                         return Err(());
                     }
                 }
+                self.sync_roots();
             }
             op::APPENDS => {
                 let mark = self.pop_mark()?;
@@ -1610,6 +1751,7 @@ impl<'a> Decoder<'a> {
                         }
                     }
                 }
+                self.sync_roots();
             }
             op::SETITEM => {
                 let item = self.pop()?;
@@ -1619,6 +1761,7 @@ impl<'a> Decoder<'a> {
                 if crate::exc::pending() {
                     return Err(());
                 }
+                self.sync_roots();
             }
             op::SETITEMS => {
                 let mark = self.pop_mark()?;
@@ -1630,17 +1773,27 @@ impl<'a> Decoder<'a> {
                     return fail("odd number of items for SETITEMS");
                 }
                 let container = self.stack[mark - 1];
+                let plain_dict = value::as_instance(container).is_none()
+                    && value::dict_data(container).is_some();
                 let mut index = mark;
                 while index < length {
                     let key = self.stack[index];
                     let item = self.stack[index + 1];
-                    let _ = crate::container::subscript_set(container, key, item);
+                    if plain_dict {
+                        let _ = crate::container::dict_set(container, key, item);
+                        if crate::modules::testinternalcapi::is_builtins_namespace(container) {
+                            crate::modules::testinternalcapi::note_rare_builtin_dict();
+                        }
+                    } else {
+                        let _ = crate::container::subscript_set(container, key, item);
+                    }
                     if crate::exc::pending() {
                         return Err(());
                     }
                     index += 2;
                 }
                 self.stack.truncate(mark);
+                self.sync_roots();
             }
             op::OBJ => {
                 let mark = self.pop_mark()?;
@@ -1654,6 +1807,7 @@ impl<'a> Decoder<'a> {
                 let klass = items[0];
                 let result = self.instantiate_value(klass, &items[1..])?;
                 self.push(result);
+                self.sync_roots();
             }
             op::INST => {
                 let mark = self.pop_mark()?;
@@ -1667,12 +1821,14 @@ impl<'a> Decoder<'a> {
                 let items = self.stack.split_off(mark);
                 let result = self.instantiate_value(klass, &items)?;
                 self.push(result);
+                self.sync_roots();
             }
             op::NEWOBJ => {
                 let args = self.pop()?;
                 let cls = self.pop()?;
                 let result = self.new_object(cls, args, NONE, false)?;
                 self.push(result);
+                self.sync_roots();
             }
             op::NEWOBJ_EX => {
                 let kwargs = self.pop()?;
@@ -1680,6 +1836,7 @@ impl<'a> Decoder<'a> {
                 let cls = self.pop()?;
                 let result = self.new_object(cls, args, kwargs, true)?;
                 self.push(result);
+                self.sync_roots();
             }
             op::REDUCE => {
                 let args = self.pop()?;
@@ -1703,11 +1860,13 @@ impl<'a> Decoder<'a> {
                     return Err(());
                 }
                 self.push(result);
+                self.sync_roots();
             }
             op::BUILD => {
                 let state = self.pop()?;
                 let inst = self.top()?;
                 self.build(inst, state)?;
+                self.sync_roots();
             }
             op::GLOBAL => {
                 let module = self.line_utf8()?;
@@ -1727,24 +1886,28 @@ impl<'a> Decoder<'a> {
                 let name = value::as_str(name_value).unwrap_or("").to_string();
                 let klass = self.find_class(&module, &name)?;
                 self.push(klass);
+                self.sync_roots();
             }
             op::EXT1 => {
                 let bytes: [u8; 1] = self.take()?;
                 let code = i64::from(bytes[0]);
                 let result = self.get_extension(code)?;
                 self.push(result);
+                self.sync_roots();
             }
             op::EXT2 => {
                 let bytes: [u8; 2] = self.take()?;
                 let code = i64::from(u16::from_le_bytes(bytes));
                 let result = self.get_extension(code)?;
                 self.push(result);
+                self.sync_roots();
             }
             op::EXT4 => {
                 let bytes: [u8; 4] = self.take()?;
                 let code = i64::from(i32::from_le_bytes(bytes));
                 let result = self.get_extension(code)?;
                 self.push(result);
+                self.sync_roots();
             }
             op::PERSID => {
                 let line = self.read_line()?;
@@ -1757,11 +1920,13 @@ impl<'a> Decoder<'a> {
                 crate::heap::push_scoped_root(pid);
                 let result = self.persistent_load(pid)?;
                 self.push(result);
+                self.sync_roots();
             }
             op::BINPERSID => {
                 let pid = self.pop()?;
                 let result = self.persistent_load(pid)?;
                 self.push(result);
+                self.sync_roots();
             }
             op::PROTO => {
                 let bytes: [u8; 1] = self.take()?;
@@ -1783,8 +1948,24 @@ impl<'a> Decoder<'a> {
                         "FRAME length exceeds system's maximum of 9223372036854775807 bytes",
                     );
                 }
-                let data = self.read_exact(length as usize)?;
-                self.frames.push((data, 0));
+                let n = length as usize;
+                let frames_empty = self.frames.is_empty();
+                let borrowed: Option<&'a [u8]> = match &mut self.input {
+                    Input::Bytes { data, pos }
+                        if frames_empty && n <= data.len().saturating_sub(*pos) =>
+                    {
+                        let start = *pos;
+                        *pos = start + n;
+                        let all: &'a [u8] = data;
+                        Some(&all[start..start + n])
+                    }
+                    _ => None,
+                };
+                let frame = match borrowed {
+                    Some(slice) => FrameData::Borrowed(slice),
+                    None => FrameData::Owned(self.read_exact(n)?),
+                };
+                self.frames.push((frame, 0));
             }
             op::GET => {
                 let body = self.read_text_line()?;

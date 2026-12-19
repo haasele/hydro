@@ -289,9 +289,14 @@ fn int_argument(value_arg: i64, name: &str, default: i64) -> Result<i64, i64> {
     index_value(value_arg, name)
 }
 
-fn bytes_argument(value_arg: i64, name: &str) -> Result<Vec<u8>, i64> {
+/// Borrows a bytes-like argument without copying its payload.
+///
+/// The runtime guarantees the payload stays alive for the duration of the
+/// native call; callers must not run user code or mutate the receiver while
+/// the slice is in use.
+fn bytes_argument(value_arg: i64, name: &str) -> Result<&'static [u8], i64> {
     match value::as_bytes(value_arg) {
-        Some(bytes) => Ok(bytes.to_vec()),
+        Some(bytes) => Ok(bytes),
         None => Err(type_error(&format!(
             "argument '{name}' must be a bytes-like object, not '{}'",
             value::type_name(value_arg)
@@ -637,6 +642,44 @@ fn store_attributes(instance: i64, unused: Vec<u8>, tail: Vec<u8>, eof: bool) {
 }
 
 // -------------------------------------------------------------------------
+// Output buffer helpers
+// -------------------------------------------------------------------------
+
+/// Runs a libz output-producing call directly into `out`'s spare capacity.
+///
+/// `want` must be non-zero. `call` receives the output pointer and available
+/// capacity, and returns the libz status plus the number of bytes written.
+/// Only the reported prefix is marked initialised; nothing is zeroed first.
+fn with_output_space<R>(
+    out: &mut Vec<u8>,
+    want: usize,
+    call: impl FnOnce(*mut u8, c_uint) -> (R, c_uint),
+) -> (R, c_uint) {
+    let want = want.min(u32::MAX as usize);
+    out.reserve(want);
+    let len = out.len();
+    // SAFETY: `reserve` guarantees `want` writable bytes starting at `len`.
+    // libz writes at most `want` (`avail_out`) bytes, and `set_len` advances
+    // only by the count it reported, so the initialised prefix is exact.
+    let ptr = unsafe { out.as_mut_ptr().add(len) };
+    let (result, produced) = call(ptr, want as c_uint);
+    let produced_len = produced as usize;
+    debug_assert!(produced_len <= want);
+    unsafe { out.set_len(len + produced_len) };
+    (result, produced)
+}
+
+/// Releases excess spare capacity when a small result was written into a
+/// full output chunk, keeping the returned bytes object compact. Large outputs
+/// are left alone so they are not copied again.
+fn compact_output(mut out: Vec<u8>) -> Vec<u8> {
+    if out.capacity() > out.len().saturating_mul(2).saturating_add(1024) {
+        out.shrink_to_fit();
+    }
+    out
+}
+
+// -------------------------------------------------------------------------
 // Deflate
 // -------------------------------------------------------------------------
 
@@ -658,16 +701,15 @@ fn deflate_pump(
             stream.avail_in = take as c_uint;
             input = &input[take..];
         }
-        let mut buffer = vec![0u8; OUT_CHUNK];
-        stream.next_out = buffer.as_mut_ptr();
-        stream.avail_out = OUT_CHUNK as c_uint;
-        // SAFETY: `stream` is initialised; the input and output buffers stay
-        // alive for the duration of the call.
-        let status = unsafe { deflate(stream, flush) };
-        let produced = OUT_CHUNK - stream.avail_out as usize;
-        if produced > 0 {
-            out.extend_from_slice(&buffer[..produced]);
-        }
+        let (status, produced) = with_output_space(out, OUT_CHUNK, |ptr, avail| {
+            stream.next_out = ptr;
+            stream.avail_out = avail;
+            // SAFETY: `stream` is initialised; the input and output buffers
+            // stay alive for the duration of the call.
+            let status = unsafe { deflate(stream, flush) };
+            (status, avail - stream.avail_out)
+        });
+        let produced = produced as usize;
         match status {
             Z_STREAM_END => return Ok(status),
             Z_OK | Z_BUF_ERROR => {
@@ -726,7 +768,7 @@ fn deflate_all(input: &[u8], level: c_int, wbits: c_int) -> Result<Vec<u8>, Fail
         Z_DEFAULT_STRATEGY,
         DEFLATED as c_int,
     )?;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(input.len().min(OUT_CHUNK));
     let status = deflate_pump(&mut stream, input, Z_FINISH, &mut out)?;
     // SAFETY: the stream was initialised above and is not used afterwards.
     unsafe { deflateEnd(&mut *stream) };
@@ -772,7 +814,8 @@ fn inflate_loop(
     hint: usize,
     zdict: Option<&[u8]>,
 ) -> Result<Vec<u8>, InflateFailure> {
-    let mut out = Vec::with_capacity(hint.min(1 << 26));
+    let initial_capacity = hint.clamp(OUT_CHUNK, 1 << 26);
+    let mut out = Vec::with_capacity(initial_capacity);
     let mut cursor = 0usize;
     let mut dictionary_set = false;
     loop {
@@ -783,15 +826,14 @@ fn inflate_loop(
             stream.avail_in = take as c_uint;
             cursor += take;
         }
-        let mut buffer = vec![0u8; OUT_CHUNK];
-        stream.next_out = buffer.as_mut_ptr();
-        stream.avail_out = OUT_CHUNK as c_uint;
-        // SAFETY: the stream is initialised and both buffers are live.
-        let status = unsafe { inflate(stream, Z_NO_FLUSH) };
-        let produced = OUT_CHUNK - stream.avail_out as usize;
-        if produced > 0 {
-            out.extend_from_slice(&buffer[..produced]);
-        }
+        let (status, produced) = with_output_space(&mut out, OUT_CHUNK, |ptr, avail| {
+            stream.next_out = ptr;
+            stream.avail_out = avail;
+            // SAFETY: the stream is initialised and both buffers are live.
+            let status = unsafe { inflate(stream, Z_NO_FLUSH) };
+            (status, avail - stream.avail_out)
+        });
+        let produced = produced as usize;
         match status {
             Z_STREAM_END => return Ok(out),
             Z_OK | Z_BUF_ERROR => {
@@ -838,7 +880,7 @@ fn crc32(args: &[i64]) -> i64 {
         Err(error) => return error,
     };
     let mut crc = (initial as u64 & 0xFFFF_FFFF) as c_ulong;
-    let mut rest: &[u8] = &data;
+    let mut rest: &[u8] = data;
     while !rest.is_empty() {
         let take = rest.len().min(u32::MAX as usize);
         // SAFETY: `rest` is a live slice of `take` bytes.
@@ -858,7 +900,7 @@ fn adler32(args: &[i64]) -> i64 {
         Err(error) => return error,
     };
     let mut adler = (initial as u64 & 0xFFFF_FFFF) as c_ulong;
-    let mut rest: &[u8] = &data;
+    let mut rest: &[u8] = data;
     while !rest.is_empty() {
         let take = rest.len().min(u32::MAX as usize);
         // SAFETY: `rest` is a live slice of `take` bytes.
@@ -895,8 +937,8 @@ fn compress(args: &[i64]) -> i64 {
         Ok(wbits) => wbits,
         Err(error) => return error,
     };
-    match deflate_all(&data, level as c_int, wbits as c_int) {
-        Ok(compressed) => value::bytes_new(compressed),
+    match deflate_all(data, level as c_int, wbits as c_int) {
+        Ok(compressed) => value::bytes_new(compact_output(compressed)),
         // `deflateInit2` rejects an unsupported level, window, memLevel or
         // strategy with `Z_STREAM_ERROR`, which CPython reports with this
         // exact message.
@@ -928,8 +970,8 @@ fn decompress(args: &[i64]) -> i64 {
         return value_error("bufsize must be non-negative");
     }
     let hint = if bufsize == 0 { 1 } else { bufsize as usize };
-    match inflate_all(&data, wbits as c_int, hint) {
-        Ok(plain) => value::bytes_new(plain),
+    match inflate_all(data, wbits as c_int, hint) {
+        Ok(plain) => value::bytes_new(compact_output(plain)),
         Err(InflateFailure::Init(failure)) => {
             stream_error(&failure, "preparing to decompress data")
         }
@@ -963,7 +1005,7 @@ fn compressobj(args: &[i64]) -> i64 {
     let zdict = match argument(args, 5) {
         NONE => Vec::new(),
         value_arg => match bytes_argument(value_arg, "zdict") {
-            Ok(dictionary) => dictionary,
+            Ok(dictionary) => dictionary.to_vec(),
             Err(error) => return error,
         },
     };
@@ -1019,7 +1061,7 @@ fn decompressobj(args: &[i64]) -> i64 {
     let zdict = match argument(args, 1) {
         NONE => Vec::new(),
         value_arg => match bytes_argument(value_arg, "zdict") {
-            Ok(dictionary) => dictionary,
+            Ok(dictionary) => dictionary.to_vec(),
             Err(error) => return error,
         },
     };
@@ -1107,7 +1149,7 @@ fn decompress_init(instance: i64, wbits: i64, zdict: i64) -> i64 {
     let zdict = match zdict {
         NONE => Vec::new(),
         value_arg => match bytes_argument(value_arg, "zdict") {
-            Ok(dictionary) => dictionary,
+            Ok(dictionary) => dictionary.to_vec(),
             Err(error) => return error,
         },
     };
@@ -1140,7 +1182,7 @@ fn compress_method(args: &[i64]) -> i64 {
     let outcome = match registry.streams.get_mut(&handle) {
         Some(Stream::Deflate(state)) if !state.finished => {
             let mut out = Vec::new();
-            match deflate_pump(&mut state.stream, &data, Z_NO_FLUSH, &mut out) {
+            match deflate_pump(&mut state.stream, data, Z_NO_FLUSH, &mut out) {
                 Ok(_) => Ok(out),
                 Err(failure) => Err(failure),
             }
@@ -1152,7 +1194,7 @@ fn compress_method(args: &[i64]) -> i64 {
     };
     drop(registry);
     match outcome {
-        Ok(out) => value::bytes_new(out),
+        Ok(out) => value::bytes_new(compact_output(out)),
         Err(failure) => stream_error(&failure, "compressing data"),
     }
 }
@@ -1207,7 +1249,7 @@ fn flush_method(args: &[i64]) -> i64 {
     };
     drop(registry);
     match outcome {
-        Ok(out) => value::bytes_new(out),
+        Ok(out) => value::bytes_new(compact_output(out)),
         Err(failure) => stream_error(&failure, "flushing"),
     }
 }
@@ -1306,10 +1348,10 @@ fn decompress_method(args: &[i64]) -> i64 {
                     eof_raise = true;
                     Ok(Vec::new())
                 } else if buffer_only {
-                    state.tail.extend_from_slice(&data);
+                    state.tail.extend_from_slice(data);
                     Ok(Vec::new())
                 } else {
-                    decompress_into(state, &data, limit, is_incremental)
+                    decompress_into(state, data, limit, is_incremental)
                 }
             }
             _ => Err(Failure {
@@ -1330,7 +1372,7 @@ fn decompress_method(args: &[i64]) -> i64 {
         store_attributes(instance, unused, tail, eof);
     }
     match outcome {
-        Ok(out) => value::bytes_new(out),
+        Ok(out) => value::bytes_new(compact_output(out)),
         Err(failure) => stream_error(&failure, "decompressing data"),
     }
 }
@@ -1379,16 +1421,15 @@ fn decompress_into(
             Some(limit) => (limit - out.len()).min(OUT_CHUNK),
             None => OUT_CHUNK,
         };
-        let mut buffer = vec![0u8; want];
-        state.stream.next_out = buffer.as_mut_ptr();
-        state.stream.avail_out = want as c_uint;
         let before_in = state.stream.avail_in;
-        // SAFETY: the stream is initialised and both buffers are live.
-        let status = unsafe { inflate(&mut *state.stream, Z_NO_FLUSH) };
-        let produced = want - state.stream.avail_out as usize;
-        if produced > 0 {
-            out.extend_from_slice(&buffer[..produced]);
-        }
+        let (status, produced) = with_output_space(&mut out, want, |ptr, avail| {
+            state.stream.next_out = ptr;
+            state.stream.avail_out = avail;
+            // SAFETY: the stream is initialised and both buffers are live.
+            let status = unsafe { inflate(&mut *state.stream, Z_NO_FLUSH) };
+            (status, avail - state.stream.avail_out)
+        });
+        let produced = produced as usize;
         match status {
             Z_STREAM_END => {
                 state.eof = true;
@@ -1467,7 +1508,7 @@ fn decompress_flush(args: &[i64]) -> i64 {
         store_attributes(instance, unused, tail, eof);
     }
     match outcome {
-        Ok(out) => value::bytes_new(out),
+        Ok(out) => value::bytes_new(compact_output(out)),
         Err(failure) => stream_error(&failure, "flushing"),
     }
 }
@@ -1496,16 +1537,15 @@ fn flush_inflate(state: &mut InflateStream, hint: usize) -> Result<Vec<u8>, Fail
         // Feed the leftover input first, then finish the stream.
         let finishing = state.stream.avail_in == 0 && cursor >= input.len();
         let flush = if finishing { Z_FINISH } else { Z_NO_FLUSH };
-        let mut buffer = vec![0u8; OUT_CHUNK];
-        state.stream.next_out = buffer.as_mut_ptr();
-        state.stream.avail_out = OUT_CHUNK as c_uint;
         let before_in = state.stream.avail_in;
-        // SAFETY: the stream is initialised and both buffers are live.
-        let status = unsafe { inflate(&mut *state.stream, flush) };
-        let produced = OUT_CHUNK - state.stream.avail_out as usize;
-        if produced > 0 {
-            out.extend_from_slice(&buffer[..produced]);
-        }
+        let (status, produced) = with_output_space(&mut out, OUT_CHUNK, |ptr, avail| {
+            state.stream.next_out = ptr;
+            state.stream.avail_out = avail;
+            // SAFETY: the stream is initialised and both buffers are live.
+            let status = unsafe { inflate(&mut *state.stream, flush) };
+            (status, avail - state.stream.avail_out)
+        });
+        let produced = produced as usize;
         match status {
             Z_STREAM_END => {
                 reached_end = true;

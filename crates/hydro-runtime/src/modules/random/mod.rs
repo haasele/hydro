@@ -535,6 +535,163 @@ fn randbelow_usize(rng: &value::RandomState, bound: usize) -> usize {
     drawn.to_usize().unwrap_or(0)
 }
 
+/// Bit-exact `_randbelow` for bounds that fit in `u64`.
+///
+/// Mirrors [`draw_bits`]/[`randbelow`] over `bound.bits()`: one 32-bit word
+/// shifted into the top `bits <= 32` bits, or two little-endian words (`w0`
+/// full, `w1` high bits) for `33..=64` bits, rejecting candidates until one is
+/// below `bound`. `bound == 1` still performs one draw exactly as before.
+#[inline]
+fn fast_randbelow_u64(rng: &value::RandomState, bound: u64) -> u64 {
+    debug_assert!(bound > 0);
+    let bits = 64 - bound.leading_zeros();
+    let mut core = rng.core();
+    loop {
+        let candidate = if bits <= 32 {
+            (core.next_u32() >> (32 - bits)) as u64
+        } else {
+            let low = core.next_u32();
+            let high = core.next_u32() >> (64 - bits);
+            low as u64 + ((high as u64) << 32)
+        };
+        if candidate < bound {
+            return candidate;
+        }
+    }
+}
+
+/// Floor division matching Python's `//` for signed 128-bit operands.
+#[inline]
+fn floor_div_i128(a: i128, b: i128) -> i128 {
+    let quotient = a / b;
+    let remainder = a % b;
+    if remainder != 0 && ((remainder < 0) != (b < 0)) {
+        quotient - 1
+    } else {
+        quotient
+    }
+}
+
+/// Fast `randint(a, b)` for exact integer endpoints whose inclusive width fits
+/// in `u64`; anything else returns `None` for the generic `BigInt` path.
+fn fast_randint(rng: &value::RandomState, low_arg: i64, high_arg: i64) -> Option<i64> {
+    let low = value::as_integer(low_arg)?;
+    let high = value::as_integer(high_arg)?;
+    let width = high as i128 - low as i128 + 1;
+    if width <= 0 {
+        return Some(exc::raise_with_message(
+            VALUE_ERROR,
+            &format!("empty range in randint({low}, {high})"),
+        ));
+    }
+    if width > u64::MAX as i128 {
+        return None;
+    }
+    let offset = fast_randbelow_u64(rng, width as u64);
+    let result = low as i128 + offset as i128;
+    Some(crate::ops::int_result(result as i64))
+}
+
+/// Fast `randrange(start[, stop[, step]])` for exact integer arguments whose
+/// range width fits in `u64`; unsupported operands fall back to the generic
+/// `BigInt` implementation from the start, before any draw.
+fn fast_randrange(rng: &value::RandomState, args: &[i64]) -> Option<i64> {
+    match args {
+        [stop_arg] => {
+            let stop = value::as_integer(*stop_arg)?;
+            if stop <= 0 {
+                return Some(exc::raise_with_message(
+                    VALUE_ERROR,
+                    &format!("empty range for randrange() ({stop})"),
+                ));
+            }
+            let offset = fast_randbelow_u64(rng, stop as u64);
+            Some(crate::ops::int_result(offset as i64))
+        }
+        [start_arg, stop_arg] => {
+            let start = value::as_integer(*start_arg)?;
+            let stop = value::as_integer(*stop_arg)?;
+            let count = stop as i128 - start as i128;
+            if count <= 0 {
+                return Some(exc::raise_with_message(
+                    VALUE_ERROR,
+                    &format!("empty range in randrange({start}, {stop}, 1)"),
+                ));
+            }
+            let offset = fast_randbelow_u64(rng, count as u64);
+            let result = start as i128 + offset as i128;
+            Some(crate::ops::int_result(result as i64))
+        }
+        [start_arg, stop_arg, step_arg] => {
+            if *stop_arg == NONE {
+                return Some(random_type_error("Missing a non-None stop argument"));
+            }
+            let start = value::as_integer(*start_arg)?;
+            let stop = value::as_integer(*stop_arg)?;
+            let step = value::as_integer(*step_arg)?;
+            if step == 0 {
+                return Some(exc::raise_with_message(
+                    VALUE_ERROR,
+                    "zero step for randrange()",
+                ));
+            }
+            let width = stop as i128 - start as i128;
+            let count = if step == 1 {
+                width
+            } else if step > 0 {
+                floor_div_i128(width + step as i128 - 1, step as i128)
+            } else {
+                floor_div_i128(width + step as i128 + 1, step as i128)
+            };
+            if count <= 0 {
+                return Some(exc::raise_with_message(
+                    VALUE_ERROR,
+                    &format!("empty range in randrange({start}, {stop}, {step})"),
+                ));
+            }
+            let count = u64::try_from(count).ok()?;
+            let offset = fast_randbelow_u64(rng, count);
+            let result = start as i128 + step as i128 * offset as i128;
+            Some(crate::ops::int_result(result as i64))
+        }
+        _ => None,
+    }
+}
+
+/// Fast positional dispatch for hot `Random` methods on a live generator
+/// receiver, reached from `methods::call`. Returns `None` for any unhandled
+/// method, wrong arity or operand so the generic path keeps exact diagnostics.
+pub(crate) fn fast_method_call(obj: i64, bytes: &[u8], args: &[i64]) -> Option<i64> {
+    let rng = value::as_random(obj)?;
+    match bytes {
+        b"random" => {
+            if !args.is_empty() {
+                return None;
+            }
+            Some(value::float_new(rng.core().next_f64()))
+        }
+        b"randint" => {
+            if args.len() != 2 {
+                return None;
+            }
+            fast_randint(rng, args[0], args[1])
+        }
+        b"randrange" => {
+            if args.is_empty() || args.len() > 3 {
+                return None;
+            }
+            fast_randrange(rng, args)
+        }
+        b"getrandbits" => {
+            if args.len() != 1 {
+                return None;
+            }
+            Some(random_getrandbits(rng, args[0]))
+        }
+        _ => None,
+    }
+}
+
 /// `getrandbits(k)`.
 fn random_getrandbits(rng: &value::RandomState, arg: i64) -> i64 {
     let bits = match index_bigint(arg) {
@@ -2161,6 +2318,16 @@ fn random_global_method(method: &str, args: &[i64]) -> i64 {
 /// `RandomState` binds exactly this surface (see `methods::getattr_named`).
 pub(crate) fn random_has_method(name: &str) -> bool {
     RANDOM_METHODS.contains(&name)
+}
+
+/// Raw-name form of [`random_has_method`] for the direct method-call
+/// predicate, so a `Random`/`SystemRandom` receiver with a known method name
+/// skips binding a method object through attribute lookup.
+pub(crate) fn method_bytes_known(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(name) => random_has_method(name),
+        Err(_) => false,
+    }
 }
 
 /// Arity-checked dispatch for a `Random` method on a real generator.

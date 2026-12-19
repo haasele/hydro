@@ -6,6 +6,53 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (P49 sorting and bulk data)
+
+### Performance
+- `list.sort`/`sorted` now use a single-buffer stable bottom-up merge; plain
+  float lists sort natively with Python `<` semantics (lists containing NaN
+  keep the recursive split-half ordering CPython produces), and keyed sorts
+  evaluate `key` once per element into flat prepared columns (homogeneous
+  int/bool, float or str scalars and same-arity tuples) with the full rich
+  comparison protocol for mixed kinds, NaN, subclasses, nested/`__lt__`-only
+  objects and errors; `sorted()` copies exact plain lists directly.
+- Random generator hot method calls (`random`, `randint`, `randrange`,
+  `getrandbits`) take the dynamic method-call fast path and avoid BigInt
+  conversion for common ranges, removing the key-sort tuple construction cost.
+  `bytearray +=` appends directly in place; self-alias (`b += b` and
+  `b.__iadd__(b)`) raises CPython's `BufferError` without mutation.
+- `TextIOWrapper` writes borrow the string payload (skipping newline
+  translation and copies when nothing changes) and line reads use a borrowed
+  prefix scan; base64 uses table-driven quad encode/decode with borrowed
+  bytes inputs and one output allocation; zlib borrows input and writes
+  directly into output spare capacity with reused scratch; pickle uses an
+  open-addressed identity memo map, scratch container snapshots, allocation-
+  light reader strings/int/frame reads and a `loads` memo cache (protocol 0
+  LONG lines emit `<value>L\n`, and synthetic `<lambda>`/`<...>` global names
+  are rejected like CPython); `re` caches
+  compiled backref-free patterns, avoids per-hit capture/Match allocations for
+  `findall`/`sub`, validates template backrefs eagerly and reports implicit
+  `UNICODE` only when `ASCII` is unset.
+- `benchmarks/hydro/bulk_data.py` copies the pybench programs with a
+  best-of-5 `time.perf_counter` harness. Release AOT binary, `taskset -c 2`,
+  best of 3 (before P49 -> after; CPython 3.14.9 in brackets): sorted 150k
+  floats 43.74 -> **12.95 ms** [16.80]; 80k tuple key sort 215.60 -> **43.11
+  ms** [57.10]; 80k text lines 25.20 -> **25.45 ms** [14.35] (already within
+  target; write copies removed, local measurement unchanged); base64 1 MiB
+  encode+decode 5.63 -> **1.48 ms** [1.99]; zlib 1 MiB compress+decompress
+  2.80 -> **2.78 ms** [2.10]; `s += x` + bytearray 7.47 -> **2.10 ms**
+  [3.43]; regex findall+sub 3.22 -> **1.71 ms** [8.43]; pickle dumps+loads
+  7.03 -> **5.69 ms** [3.05]. Acceptance targets met: sorted floats <=25,
+  key sort <=60, text lines <=40, base64 <=3, zlib <=3, concat <=6.
+- New `tests/modules/bulk_data.py` differentially covers sort/sorted
+  stability, keys, reverse, mixed-type errors, NaN, large lists and mutation
+  during sort; base64/binascii and zlib round trips/errors plus pickle
+  protocols 0-5/cycles/memo/corruption; string and bytearray/memoryview
+  concatenation aliasing; and regex findall/sub/finditer/bytes/template/error
+  edge cases against CPython 3.14.9, with the transcript in
+  `tests/modules/expected/bulk_data.out` and a `module_compat` gate entry;
+  also verified under `HYDRO_GC_THRESHOLD=50` and `HYDRO_GC_STRESS=1`.
+
 ## Unreleased (P43 containers and builtins)
 
 ### Performance
