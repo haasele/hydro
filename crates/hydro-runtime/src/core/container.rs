@@ -3821,6 +3821,36 @@ fn str_slice_text(data: &value::StrData, start: i64, stop: i64, step: i64) -> St
             return data.as_str()[range].to_owned();
         }
     }
+    if data.is_ascii() && step != 0 {
+        // ASCII text: every char is one byte, so a strided slice is a byte
+        // gather into an exactly sized buffer.
+        let bytes = data.as_str().as_bytes();
+        let len = bytes.len() as i64;
+        let (first, last) = if step > 0 {
+            (start.max(0), stop.min(len))
+        } else {
+            (start.min(len - 1), stop.max(-1))
+        };
+        let count = if step > 0 {
+            if first >= last {
+                0
+            } else {
+                (last - first - 1) / step + 1
+            }
+        } else if first <= last {
+            0
+        } else {
+            (first - last - 1) / (-step) + 1
+        };
+        let mut out = Vec::with_capacity(count as usize);
+        let mut index = first;
+        for _ in 0..count {
+            out.push(bytes[index as usize]);
+            index += step;
+        }
+        // SAFETY: every byte comes from ASCII text.
+        return unsafe { String::from_utf8_unchecked(out) };
+    }
     let mut out = String::new();
     let mut index = start;
     if step > 0 {
