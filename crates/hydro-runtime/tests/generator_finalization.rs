@@ -150,7 +150,17 @@ fn abandoned_generators_stay_bounded_with_a_second_thread() {
     STOP.store(true, Ordering::Relaxed);
     let _ = module("_thread", "join", &[spinner]);
     assert_eq!(hydro_exc_pending(), 0, "join raised");
-    let _ = hydro_gc_collect();
+    // Finalizing a generator drops its stack in the cycle after the one that
+    // found it unreachable, and a loaded machine (CI runners) can leave
+    // finalizers queued behind the spinner thread's last cycles: drain until
+    // the count settles instead of relying on a single collection.
+    for _ in 0..50 {
+        let _ = hydro_gc_collect();
+        if test_support::fiber_stack_count() <= 4 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 
     assert_eq!(
         test_support::unraisable_reports(),
