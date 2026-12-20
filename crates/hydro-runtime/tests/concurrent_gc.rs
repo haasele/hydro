@@ -207,6 +207,11 @@ fn collect_until_done(workers: usize, lock: i64, done: i64) -> usize {
     let deadline = Instant::now() + WORKER_DEADLINE;
     let mut collections = 0usize;
     loop {
+        // Collect before looking at the workers: on a fast machine they can
+        // all be done by the first check, and the test still has to prove a
+        // collection ran while the shared containers were live.
+        hydro_gc_collect();
+        collections += 1;
         method(lock, "acquire", &[]);
         let mut finished = 0usize;
         for id in 0..workers {
@@ -224,8 +229,6 @@ fn collect_until_done(workers: usize, lock: i64, done: i64) -> usize {
             "workers did not finish: only {finished}/{workers} reported done"
         );
 
-        hydro_gc_collect();
-        collections += 1;
         // Main-thread garbage keeps the collector busy while the workers
         // mutate the shared containers.
         let _ = hydro_str_new(b"main-garbage".as_ptr(), 12);
