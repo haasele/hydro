@@ -1518,7 +1518,24 @@ fn extension_lookup_in(dir: &Path, name: &str) -> ExtensionLookup {
     if relative.as_os_str().is_empty() {
         return ExtensionLookup::Missing;
     }
-    extension_candidate(dir, &relative)
+    let found = extension_candidate(dir, &relative);
+    if matches!(found, ExtensionLookup::Found { .. }) && extension_has_source_twin(dir, &relative) {
+        return ExtensionLookup::Missing;
+    }
+    found
+}
+
+/// Whether the extension `dir/relative` is an accelerator build of a `.py` file
+/// that ships next to it (`charset_normalizer/md.py` beside
+/// `md.cpython-314-*.so`).
+///
+/// CPython would load the shared object and never read the source, so a
+/// same-named `.py` exists only because the extension is compiled from it (mypyc)
+/// or accelerates it. The source is the same program: loading it keeps the
+/// semantics without needing the CPython-internal ABI the generated C reaches
+/// into.
+fn extension_has_source_twin(dir: &Path, relative: &Path) -> bool {
+    dir.join(relative).with_extension("py").is_file()
 }
 
 /// Looks up a compiled extension for `name` visible to `source`: the source
@@ -1956,6 +1973,13 @@ pub(crate) fn static_if_branch(test: &ast::Expr, dunder_name: &str) -> Option<bo
     if let Some(value) = static_platform_condition(test) {
         return Some(value);
     }
+    // `sys.version_info` comparisons are facts about the pinned target. Without
+    // folding them here the import collector saw both branches as live and the
+    // last one won (`if sys.version_info >= (3, 14): from compression import
+    // zstd` / `else: from backports import zstd` bound the absent `backports`).
+    if let Some(value) = static_version_info_condition(test) {
+        return Some(value);
+    }
     if let ast::Expr::BoolOp(boolean) = test {
         let mut values = Vec::new();
         for value in &boolean.values {
@@ -2030,6 +2054,41 @@ fn static_literal_bool_branch(test: &ast::Expr) -> Option<bool> {
 /// with `not` and `and`/`or` combinations. The comparison is lexicographic,
 /// exactly like Python's tuple ordering, because the target is padded with
 /// zeros.
+/// Names bound by the `import` statements of `stmts`, walking compound
+/// statements but not nested function or class scopes.
+fn import_bindings(stmts: &[ast::Stmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            ast::Stmt::Import(s) => {
+                for alias in &s.names {
+                    let imported = alias.name.as_str();
+                    let binding = match &alias.asname {
+                        Some(name) => name.as_str(),
+                        None => imported.split('.').next().unwrap_or(imported),
+                    };
+                    out.insert(binding.to_string());
+                }
+            }
+            ast::Stmt::ImportFrom(s) => {
+                for alias in &s.names {
+                    let binding = match &alias.asname {
+                        Some(name) => name.as_str(),
+                        None => alias.name.as_str(),
+                    };
+                    out.insert(binding.to_string());
+                }
+            }
+            ast::Stmt::FunctionDef(_) | ast::Stmt::AsyncFunctionDef(_) | ast::Stmt::ClassDef(_) => {
+            }
+            other => {
+                for block in class_body_blocks(other) {
+                    import_bindings(block, out);
+                }
+            }
+        }
+    }
+}
+
 fn static_version_info_condition(test: &ast::Expr) -> Option<bool> {
     match test {
         ast::Expr::UnaryOp(unary) if matches!(unary.op, ast::UnaryOp::Not) => {
@@ -2484,6 +2543,12 @@ pub struct UserModule {
     /// table) is resolved by calling it. An importer binds such a name to a
     /// runtime module-attribute read instead of reporting a missing export.
     pub module_getattr: bool,
+    /// Names the unit binds through a guarded `try: import ...` that may not
+    /// bind them at run time (`docker.transport` imports `NpipeHTTPAdapter`
+    /// only where the Windows backend loads). The export table lists them, but
+    /// an importer's `from module import name` can still raise `ImportError`,
+    /// so inside its own `try` the statement must run instead of being linked.
+    pub optional_names: HashSet<String>,
 }
 
 /// Hidden extension member name that asks the runtime to perform the
@@ -2774,6 +2839,12 @@ pub struct Lowerer<'a> {
     /// bodies that could not be linked statically. Reading one resolves the
     /// name at runtime and raises the interpreter's import error.
     deferred_imports: HashMap<String, DeferredImport>,
+    /// Names the live branch of the `if` being collected imports itself; a dead
+    /// branch import of the same spelling must not shadow them.
+    live_branch_bindings: HashSet<String>,
+    /// Every name bound by an import inside the body of an `ImportError`-guarded
+    /// `try`, whether or not the compiler could prove the import infallible.
+    guarded_bindings: HashSet<String>,
     /// Function-local `from <module> import <name>` bindings whose spelling a
     /// module-level import already claims, keyed by the statement start and
     /// the binding. CPython binds such an import in the function's own scope,
@@ -3695,6 +3766,8 @@ impl<'a> Lowerer<'a> {
             extension_star_bindings: Vec::new(),
             extension_star_imports: Vec::new(),
             deferred_imports: HashMap::new(),
+            live_branch_bindings: HashSet::new(),
+            guarded_bindings: HashSet::new(),
             function_shadow_imports: HashMap::new(),
             optional_imports: HashMap::new(),
             pending_extension_loads: Vec::new(),
@@ -4111,6 +4184,12 @@ impl<'a> Lowerer<'a> {
     /// doctest/unittest metadata makes that namespace an input to the tooling.
     fn mirrors_module_globals(&self) -> bool {
         self.mirror_all_globals || self.dynamic_module_globals
+    }
+
+    /// Names bound by a guarded optional import, see
+    /// [`UserModule::optional_names`].
+    pub fn optional_import_names(&self) -> HashSet<String> {
+        self.guarded_bindings.clone()
     }
 
     /// Whether the unit defines a module-level PEP 562 `__getattr__`.
@@ -6893,8 +6972,17 @@ impl<'a> Lowerer<'a> {
         } else {
             return;
         };
-        let dead = if runs { orelse } else { body };
+        let (live, dead) = if runs { (body, orelse) } else { (orelse, body) };
+        // A name the live branch imports under the same spelling
+        // (`if sys.version_info >= (3, 14): from compression import zstd` /
+        // `else: from backports import zstd`) is bound by the live import. The
+        // live import is linked after this collection, so the deferred dead
+        // binding would otherwise win and read the absent module.
+        let mut live_bindings = HashSet::new();
+        import_bindings(live, &mut live_bindings);
+        let saved = std::mem::replace(&mut self.live_branch_bindings, live_bindings);
         self.collect_dead_imports(dead);
+        self.live_branch_bindings = saved;
     }
 
     /// Registers every import binding of a branch the host platform never
@@ -6964,7 +7052,7 @@ impl<'a> Lowerer<'a> {
     /// Records one dead-branch import binding unless the name already has a
     /// compile-time binding that the deferred fallback must not shadow.
     fn record_dead_import(&mut self, binding: &str, module: &str, member: Option<&str>) {
-        if self.has_import_binding(binding) {
+        if self.live_branch_bindings.contains(binding) || self.has_import_binding(binding) {
             return;
         }
         self.record_deferred(binding, module, member, false);
@@ -6999,6 +7087,10 @@ impl<'a> Lowerer<'a> {
         // never run, so record the binding for the handler-collection guard.
         if self.collecting_optional_body {
             self.try_body_static_bindings.insert(binding.to_string());
+            // The import is infallible for the compiler, but the linked
+            // module's body may still raise at run time, leaving the name
+            // unbound for importers.
+            self.guarded_bindings.insert(binding.to_string());
         }
         self.top_level_imports.insert(binding.to_string());
         // A new module-level import statement supersedes an earlier runtime
@@ -7204,6 +7296,7 @@ impl<'a> Lowerer<'a> {
         if !self.collecting_optional_handler {
             self.forget_module_binding(binding);
         }
+        self.guarded_bindings.insert(binding.to_string());
         self.global_names.insert(binding.to_string());
         // The name lives in the runtime global table on both paths: the
         // successful import publishes it, and the handler's fallback
@@ -7335,6 +7428,9 @@ impl<'a> Lowerer<'a> {
         }
         names.iter().all(|alias| {
             let member = alias.name.as_str();
+            if base.optional_names.contains(member) {
+                return false;
+            }
             if self
                 .user_modules
                 .contains_key(&format!("{imported}.{member}"))

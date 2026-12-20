@@ -921,12 +921,16 @@ std::thread_local! {
     /// thread; the token makes that explicit and lets `PyGILState_Check`
     /// distinguish "this thread holds the lock" from another thread's hold.
     static GIL_OWNER: Cell<usize> = const { Cell::new(0) };
-    static THREAD_STATE_TOKEN: u8 = const { 0 };
+    /// Leading words of CPython 3.14's `PyThreadState` (`prev`, `next`,
+    /// `interp`, ...). Compiled extensions (mypyc) read `tstate->interp`
+    /// directly, so the token carries the interpreter pointer at that offset.
+    static THREAD_STATE_TOKEN: [std::sync::atomic::AtomicUsize; 16] =
+        const { [const { std::sync::atomic::AtomicUsize::new(0) }; 16] };
 }
 
 /// Stable per-thread identity used as the GIL owner token.
 fn gil_thread_token() -> usize {
-    THREAD_STATE_TOKEN.with(|token| token as *const u8 as usize)
+    THREAD_STATE_TOKEN.with(|token| token.as_ptr() as usize)
 }
 
 /// Acquires the emulated GIL, reentrantly on the current thread.
@@ -986,7 +990,10 @@ pub struct PyThreadState {
 fn thread_state_token() -> *mut PyThreadState {
     // `with` yields a reference into this thread's TLS block, whose address is
     // stable for the lifetime of the thread. Only the address is used.
-    THREAD_STATE_TOKEN.with(|token| token as *const u8 as *mut PyThreadState)
+    THREAD_STATE_TOKEN.with(|token| {
+        token[2].store(ptr::addr_of!(MAIN_INTERPRETER) as usize, Ordering::Relaxed);
+        token.as_ptr() as *mut PyThreadState
+    })
 }
 
 /// `PyGILState_Ensure`: acquires the GIL and reports the previous state.
@@ -4066,6 +4073,74 @@ fn definition_name(definition: &PyModuleDefMirror) -> String {
 }
 
 type ModuleExec = unsafe extern "C" fn(*mut ShimObject) -> c_int;
+type ModuleCreate =
+    unsafe extern "C" fn(*mut ShimObject, *mut PyModuleDefMirror) -> *mut ShimObject;
+
+/// The `Py_mod_create` callback of a multi-phase definition, when it has one.
+fn module_create_slot(definition: *mut PyModuleDefMirror) -> Option<ModuleCreate> {
+    if definition.is_null() {
+        return None;
+    }
+    // SAFETY: the extension owns a live PyModuleDef during initialisation.
+    let slots = unsafe { (*definition).m_slots };
+    if slots.is_null() {
+        return None;
+    }
+    let mut cursor = slots;
+    for _ in 0..MAX_MODULE_SLOTS {
+        // SAFETY: `m_slots` is NULL-terminated.
+        let slot = unsafe { &*cursor };
+        if slot.slot == 0 {
+            return None;
+        }
+        if slot.slot == PY_MOD_CREATE && !slot.value.is_null() {
+            // SAFETY: a Py_mod_create value is `PyObject *(*)(PyObject *spec, PyModuleDef *)`.
+            return Some(unsafe { std::mem::transmute::<*mut c_void, ModuleCreate>(slot.value) });
+        }
+        // SAFETY: advancing one entry inside the NULL-terminated table.
+        cursor = unsafe { cursor.add(1) };
+    }
+    None
+}
+
+/// Creates the module object through the definition's `Py_mod_create` callback.
+///
+/// The callback receives a `ModuleSpec` stand-in that carries the attributes
+/// extensions read (`name`, `origin`); mypyc-compiled modules build their module
+/// from `spec.name`.
+fn create_module_with_slot(
+    definition: *mut PyModuleDefMirror,
+    create: ModuleCreate,
+) -> Result<(u64, *mut ShimObject), String> {
+    // SAFETY: the definition is live for the duration of module creation.
+    let name = definition_name(unsafe { &*definition });
+    let (_, spec) = create_named_module(format!("{name}.__spec__"))?;
+    add_attribute(
+        spec,
+        "name".to_string(),
+        ShimAttr::Value(ShimValue::Str(name.clone())),
+    )?;
+    add_attribute(
+        spec,
+        "origin".to_string(),
+        ShimAttr::Value(ShimValue::Str(name.clone())),
+    )?;
+    clear_error();
+    let created = {
+        let _gripper = GilGuard::new();
+        // SAFETY: the callback belongs to the loaded extension.
+        unsafe { create(spec, definition) }
+    };
+    if created.is_null() {
+        return Err(take_error()
+            .unwrap_or_else(|| format!("Py_mod_create of module definition '{name}' failed")));
+    }
+    clear_error();
+    let id = module_id(created).map_err(|_| {
+        format!("Py_mod_create of module definition '{name}' did not return a module")
+    })?;
+    Ok((id, created))
+}
 
 /// Runs the `Py_mod_exec` callbacks declared by a multi-phase definition.
 fn run_module_slots(
@@ -4134,11 +4209,8 @@ fn run_module_slots(
                     ));
                 }
             }
-            PY_MOD_CREATE => {
-                return Err(format!(
-                    "module definition '{name}' uses Py_mod_create, which is not supported"
-                ));
-            }
+            // Handled before the slots run: the module object already exists.
+            PY_MOD_CREATE => {}
             other => {
                 return Err(format!(
                     "module definition '{name}' uses unsupported Py_mod slot {other}"
@@ -4289,7 +4361,11 @@ pub(crate) fn load_extension(path: &str, init_name: &str) -> Result<u64, String>
             // definition; the registry will own the created module.
             dec_ref(result);
             let definition = def as *mut PyModuleDefMirror;
-            let (id, module_object) = match create_module_from_definition(definition) {
+            let created = match module_create_slot(definition) {
+                Some(create) => create_module_with_slot(definition, create),
+                None => create_module_from_definition(definition),
+            };
+            let (id, module_object) = match created {
                 Ok(created) => created,
                 Err(error) => {
                     // SAFETY: no module was registered.
@@ -5852,7 +5928,11 @@ pub extern "C" fn PyModule_FromDefAndSpec2(
     _spec: *mut c_void,
     _api_version: c_int,
 ) -> *mut ShimObject {
-    let (id, module_object) = match create_module_from_definition(definition) {
+    let created = match module_create_slot(definition) {
+        Some(create) => create_module_with_slot(definition, create),
+        None => create_module_from_definition(definition),
+    };
+    let (id, module_object) = match created {
         Ok(created) => created,
         Err(error) => {
             set_error(error);

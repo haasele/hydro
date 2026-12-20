@@ -584,6 +584,7 @@ fn class_body_import_binds_a_user_module_function() {
             dynamic_globals: false,
             extension_stars: Vec::new(),
             module_getattr: false,
+            optional_names: Default::default(),
         },
     )]));
     let hir = lowerer.lower_module(&parse(source));
@@ -755,6 +756,7 @@ fn module_level_try_import_binds_a_preloaded_submodule() {
             dynamic_globals: false,
             extension_stars: Vec::new(),
             module_getattr: false,
+            optional_names: Default::default(),
         },
     )]));
     let hir = lowerer.lower_module(&parse(source));
@@ -907,6 +909,7 @@ fn handler_import_after_a_failed_optional_import_binds_the_name() {
             dynamic_globals: false,
             extension_stars: Vec::new(),
             module_getattr: false,
+            optional_names: Default::default(),
         },
     )]));
     let hir = lowerer.lower_module(&parse(source));
@@ -962,6 +965,7 @@ fn optional_user_module_missing_member_is_a_runtime_import() {
             dynamic_globals: false,
             extension_stars: Vec::new(),
             module_getattr: false,
+            optional_names: Default::default(),
         },
     )]));
     let hir = lowerer.lower_module(&parse(source));
@@ -1013,6 +1017,7 @@ fn optional_user_module_member_stays_linked_when_it_exists() {
             dynamic_globals: false,
             extension_stars: Vec::new(),
             module_getattr: false,
+            optional_names: Default::default(),
         },
     )]));
     let hir = lowerer.lower_module(&parse(source));
@@ -1107,6 +1112,7 @@ fn module_level_conditional_imports_bind_top_level_and_defer_absent_modules() {
             dynamic_globals: false,
             extension_stars: Vec::new(),
             module_getattr: false,
+            optional_names: Default::default(),
         },
     )]));
     let hir = lowerer.lower_module(&parse(source));
@@ -1216,6 +1222,7 @@ fn user_module(name: &str, exports: &[(&str, UserExport)]) -> UserModule {
         dynamic_globals: false,
         extension_stars: Vec::new(),
         module_getattr: false,
+        optional_names: Default::default(),
     }
 }
 
@@ -1234,6 +1241,7 @@ fn dynamic_user_module(name: &str, exports: &[(&str, UserExport)]) -> UserModule
 fn getattr_user_module(name: &str, exports: &[(&str, UserExport)]) -> UserModule {
     UserModule {
         module_getattr: true,
+        optional_names: Default::default(),
         ..user_module(name, exports)
     }
 }
@@ -1713,6 +1721,7 @@ fn user_star_import_exports_public_names_only() {
             dynamic_globals: false,
             extension_stars: Vec::new(),
             module_getattr: false,
+            optional_names: Default::default(),
         },
     )]));
     let hir = lowerer.lower_module(&parse(source));
@@ -1743,6 +1752,7 @@ fn user_star_import_exports_public_names_only() {
             dynamic_globals: false,
             extension_stars: Vec::new(),
             module_getattr: false,
+            optional_names: Default::default(),
         },
     )]));
     let hir = lowerer.lower_module(&parse(source));
@@ -1777,6 +1787,7 @@ fn user_star_import_honors_a_literal_all() {
             dynamic_globals: false,
             extension_stars: Vec::new(),
             module_getattr: false,
+            optional_names: Default::default(),
         },
     )]));
     let hir = lowerer.lower_module(&parse(source));
@@ -1806,6 +1817,7 @@ fn user_star_import_honors_a_literal_all() {
             dynamic_globals: false,
             extension_stars: Vec::new(),
             module_getattr: false,
+            optional_names: Default::default(),
         },
     )]));
     let hir = lowerer.lower_module(&parse(source));
@@ -2404,6 +2416,7 @@ fn user_star_import_is_mirrored_into_module_globals() {
             dynamic_globals: false,
             extension_stars: Vec::new(),
             module_getattr: false,
+            optional_names: Default::default(),
         },
     )]));
     let hir = lowerer.lower_module(&parse(source));
@@ -13475,6 +13488,7 @@ fn module_alias_lowers_to_a_first_class_module_value() {
             dynamic_globals: false,
             extension_stars: Vec::new(),
             module_getattr: false,
+            optional_names: Default::default(),
         },
     )]));
     let hir = lowerer.lower_module(&parse(source));
@@ -13712,6 +13726,7 @@ fn lowerer_with_user_module<'a>(
             dynamic_globals: false,
             extension_stars: Vec::new(),
             module_getattr: false,
+            optional_names: Default::default(),
         },
     )]));
     lowerer
@@ -20144,9 +20159,8 @@ fn undefined_name_in_a_module_body_is_a_runtime_lookup() {
 
 #[test]
 fn undefined_name_in_a_dead_module_branch_compiles() {
-    // A literal `if False:` branch is never lowered; a runtime version guard
-    // still lowers its branch, where the Python 2 `long` base is a deferred
-    // global read instead of a compile-time binding check.
+    // Literal and version-info guards fold: a dead branch is never lowered,
+    // so its Python 2 `long` is not a compile-time binding check.
     let source = "if False:\n    class X(long):\n        pass\nprint('ok')\n";
     let (_, _, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
@@ -20161,20 +20175,28 @@ print('ok')
 ";
     let (hir, mut infer, diags) = lower_source(source, &parse(source));
     assert!(diags.is_empty(), "{diags:?}");
-    let HStmtKind::If { then_body, .. } = &hir.functions[0].body[0].kind else {
+    // The version guard is a fact about the pinned target: the Python 2
+    // branch is folded to a constant `False` and never lowered.
+    let HStmtKind::If {
+        cond,
+        then_body,
+        else_body,
+    } = &hir.functions[0].body[0].kind
+    else {
         panic!(
-            "expected the runtime version guard, got {:?}",
+            "expected the folded guard, got {:?}",
             hir.functions[0].body[0]
         );
     };
-    let HStmtKind::Assign { value, .. } = &then_body[0].kind else {
-        panic!("expected the deferred read, got {:?}", then_body[0]);
-    };
     assert!(
-        matches!(&value.kind, HExprKind::GlobalGet { name, .. } if name == "long"),
-        "the dead branch's name must be a runtime lookup: {:?}",
-        value.kind
+        matches!(&cond.kind, HExprKind::Const(Const::Bool(false))),
+        "{cond:?}"
     );
+    assert!(
+        then_body.is_empty(),
+        "the dead branch must not be lowered: {then_body:?}"
+    );
+    assert_eq!(else_body.len(), 1);
     crate::sema::check(&hir, &mut infer, "test.py").expect("dead compatibility branch");
 }
 
@@ -24642,4 +24664,35 @@ def f():
         "the nested import must keep its static/local call, got {:?}",
         value.kind
     );
+}
+
+#[test]
+fn version_info_guard_folds_like_a_platform_guard() {
+    // The live branch of a version guard must not be shadowed by the dead
+    // branch binding the same name: only the live import may be collected.
+    let source = "\
+import sys
+if sys.version_info >= (3, 14):
+    def pick():
+        return 1
+else:
+    def pick():
+        return 2
+";
+    let (hir, _, diags) = lower_source(source, &parse(source));
+    assert!(diags.is_empty(), "{diags:?}");
+    let picks: Vec<_> = hir.functions.iter().filter(|f| f.name == "pick").collect();
+    assert_eq!(picks.len(), 1, "only the live branch may define `pick`");
+    let older = "\
+import sys
+if sys.version_info < (3, 14):
+    def pick():
+        return 2
+else:
+    def pick():
+        return 1
+";
+    let (hir, _, diags) = lower_source(older, &parse(older));
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(hir.functions.iter().filter(|f| f.name == "pick").count(), 1);
 }

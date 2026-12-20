@@ -3955,10 +3955,23 @@ fn test_support_lazy_target(name: &str) -> bool {
 /// standard library. `HYDRO_STDLIB` (a CPython `Lib` directory) is ignored; it
 /// was removed with the CPython-free runtime. `HYDRO_STDLIB_DIR` selects an
 /// alternate vendored root instead (see [`bundled_stdlib_root`]).
+/// The nearest `.venv` directory at or above `start` that holds a
+/// `site-packages` tree.
+fn nearest_project_venv(start: &Path) -> Option<PathBuf> {
+    let start = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    start.ancestors().map(|dir| dir.join(".venv")).find(|venv| {
+        venv.join("pyvenv.cfg").is_file() && !lower::prefix_site_packages(venv).is_empty()
+    })
+}
+
 fn module_search_roots(importer_dir: &Path, module_root: &Path) -> Vec<PathBuf> {
     let hydro_site_packages = std::env::var_os("HYDRO_SITE_PACKAGES");
     let pythonpath = std::env::var_os("PYTHONPATH");
-    let virtual_env = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
+    // An activated environment wins; otherwise the project's own `.venv`
+    // (what `uv sync`/`uv venv` create) is found the way `tea find` finds it.
+    let virtual_env = std::env::var_os("VIRTUAL_ENV")
+        .map(PathBuf::from)
+        .or_else(|| nearest_project_venv(importer_dir));
     let conda_prefix = std::env::var_os("CONDA_PREFIX").map(PathBuf::from);
     let bundled_stdlib = bundled_stdlib_root();
     module_search_roots_from(
@@ -5948,6 +5961,7 @@ fn lower_modules(
     // runtime module-attribute fetch. `dir(module)` reads the `__dir__` global
     // at runtime, so it needs no compile-time metadata.
     let mut getattr_units: Vec<bool> = vec![false; units.len()];
+    let mut optional_units: Vec<HashSet<String>> = vec![HashSet::new(); units.len()];
     // Compiled-extension paths each unit star-imports (directly or through a
     // star-imported module); importers inherit them so unknown members bind to
     // lazy extension reads.
@@ -6044,6 +6058,7 @@ fn lower_modules(
                     dynamic_globals: dynamic_units[dep_index],
                     extension_stars: extension_star_units[dep_index].clone(),
                     module_getattr: getattr_units[dep_index],
+                    optional_names: optional_units[dep_index].clone(),
                 },
             );
         }
@@ -6059,6 +6074,7 @@ fn lower_modules(
                     dynamic_globals: false,
                     extension_stars: Vec::new(),
                     module_getattr: false,
+                    optional_names: HashSet::new(),
                 });
         }
         lowerer.set_user_modules(user_modules);
@@ -6099,6 +6115,7 @@ fn lower_modules(
         let exported = lowerer.exported_names();
         let dynamic_globals = lowerer.exports_dynamic_globals();
         let module_getattr = lowerer.exports_module_getattr();
+        let optional_names = lowerer.optional_import_names();
         let extension_stars = lowerer.exported_extension_stars();
         let module_aliases = lowerer.exported_module_aliases();
         let exported_classes = lowerer.exported_class_signatures();
@@ -6128,6 +6145,7 @@ fn lower_modules(
         exports[index] = exported;
         dynamic_units[index] = dynamic_globals;
         getattr_units[index] = module_getattr;
+        optional_units[index] = optional_names;
         extension_star_units[index] = extension_stars;
         module_alias_units[index] = module_aliases;
         if index != entry_index {
@@ -7850,6 +7868,49 @@ mod tests {
             2,
             "pkg and pkg.mod bodies run before the entry"
         );
+    }
+
+    #[test]
+    fn the_project_venv_is_searched_without_activation() {
+        let _env = env_lock();
+        let _venv = EnvVar::unset("VIRTUAL_ENV");
+        let _conda = EnvVar::unset("CONDA_PREFIX");
+        let _site = EnvVar::unset("HYDRO_SITE_PACKAGES");
+        let dir = TestDir::new("project-venv");
+        let project = dir.path.join("project");
+        let nested = project.join("composables");
+        let site = project
+            .join(".venv")
+            .join("lib")
+            .join("python3.14")
+            .join("site-packages");
+        fs::create_dir_all(&site).expect("create site-packages");
+        fs::create_dir_all(&nested).expect("create nested dir");
+        fs::write(
+            project.join(".venv").join("pyvenv.cfg"),
+            "home = /usr/bin\n",
+        )
+        .expect("cfg");
+        fs::write(site.join("venvpkg.py"), "VALUE = 1\n").expect("write package");
+
+        let found = nearest_project_venv(&nested).expect("the venv above the importer is found");
+        assert_eq!(found, fs::canonicalize(project.join(".venv")).unwrap());
+        let roots = module_search_roots(&nested, &project);
+        assert!(
+            roots.iter().any(|root| root == &site),
+            "the venv's site-packages must be on the path: {roots:?}"
+        );
+        // A directory without pyvenv.cfg is not a virtual environment.
+        let plain = dir.path.join("plain");
+        fs::create_dir_all(
+            plain
+                .join(".venv")
+                .join("lib")
+                .join("python3.14")
+                .join("site-packages"),
+        )
+        .unwrap();
+        assert!(nearest_project_venv(&plain).is_none());
     }
 
     #[test]

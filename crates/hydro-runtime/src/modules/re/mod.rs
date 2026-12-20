@@ -757,6 +757,13 @@ fn translate_octal_escapes(pattern: &str) -> String {
                 index += 2;
                 continue;
             }
+            // Inside a character class `\b` is the backspace character
+            // (`json.encoder` escapes it), not a word boundary.
+            if in_class && next == Some('b') {
+                out.push_str("\\x08");
+                index += 2;
+                continue;
+            }
             if next.is_some_and(|digit| digit.is_ascii_digit()) {
                 let mut digits = 0usize;
                 let mut value = 0u32;

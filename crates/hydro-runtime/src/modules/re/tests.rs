@@ -789,6 +789,10 @@ fn octal_escapes_compile_and_match() {
         translate_octal_escapes(r"[\041-\176]+:$"),
         r"[\x21-\x7E]+:$"
     );
+    // `\b` in a class is backspace (json.encoder's ESCAPE pattern); outside a
+    // class it stays the word boundary.
+    assert_eq!(translate_octal_escapes(r#"[\x00-\x1f\\"\b\f]"#), r#"[\x00-\x1f\\"\x08\f]"#);
+    assert_eq!(translate_octal_escapes(r"\bword\b"), r"\bword\b");
     assert_eq!(translate_octal_escapes(r"\0"), r"\x00");
     assert_eq!(translate_octal_escapes(r"\052"), r"\x2A");
     // Inside a character class one/two-digit escapes are octal too.

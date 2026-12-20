@@ -159,6 +159,8 @@ pub struct SessionCompiler {
     /// Whether each loader unit defines PEP 562 `__getattr__`, indexed like
     /// `loader.units` (see [`UserModule::module_getattr`]).
     getattr_units: Vec<bool>,
+    /// Optional-import names per unit (see [`UserModule::optional_names`]).
+    optional_units: Vec<HashSet<String>>,
     /// Compiled-extension paths each loader unit star-imports, indexed like
     /// `loader.units` (see [`UserModule::extension_stars`]).
     extension_star_units: Vec<Vec<String>>,
@@ -210,6 +212,7 @@ impl SessionCompiler {
             exports: Vec::new(),
             dynamic_units: Vec::new(),
             getattr_units: Vec::new(),
+            optional_units: Vec::new(),
             extension_star_units: Vec::new(),
             class_registry: HashMap::new(),
             function_registry: HashMap::new(),
@@ -321,6 +324,7 @@ impl SessionCompiler {
         self.exports.resize(unit_count, HashMap::new());
         self.dynamic_units.resize(unit_count, false);
         self.getattr_units.resize(unit_count, false);
+        self.optional_units.resize(unit_count, HashSet::new());
         self.extension_star_units.resize(unit_count, Vec::new());
         // Reversed package/submodule cycles and the initializer order they
         // imply. `tea -c` runs through this session pipeline (the IR
@@ -394,6 +398,7 @@ impl SessionCompiler {
                         dynamic_globals: self.dynamic_units[dep_index],
                         extension_stars: self.extension_star_units[dep_index].clone(),
                         module_getattr: self.getattr_units[dep_index],
+                        optional_names: self.optional_units[dep_index].clone(),
                     },
                 );
             }
@@ -407,6 +412,7 @@ impl SessionCompiler {
                         dynamic_globals: false,
                         extension_stars: Vec::new(),
                         module_getattr: false,
+                        optional_names: HashSet::new(),
                     });
             }
             lowerer.set_user_modules(user_modules);
@@ -437,6 +443,7 @@ impl SessionCompiler {
             let exported = lowerer.exported_names();
             let dynamic_globals = lowerer.exports_dynamic_globals();
             let module_getattr = lowerer.exports_module_getattr();
+            let optional_names = lowerer.optional_import_names();
             let extension_stars = lowerer.exported_extension_stars();
             let exported_classes = lowerer.exported_class_signatures();
             let exported_functions = lowerer.exported_function_signatures();
@@ -465,6 +472,7 @@ impl SessionCompiler {
             self.exports[index] = exported;
             self.dynamic_units[index] = dynamic_globals;
             self.getattr_units[index] = module_getattr;
+            self.optional_units[index] = optional_names;
             self.extension_star_units[index] = extension_stars;
 
             if !is_entry {
@@ -561,6 +569,7 @@ impl SessionCompiler {
         self.exports.truncate(snapshot.exports);
         self.dynamic_units.truncate(snapshot.exports);
         self.getattr_units.truncate(snapshot.exports);
+        self.optional_units.truncate(snapshot.exports);
         self.extension_star_units.truncate(snapshot.exports);
         self.lowered_units = snapshot.lowered_units;
         self.functions.truncate(snapshot.functions);
