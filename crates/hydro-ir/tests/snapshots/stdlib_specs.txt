@@ -1355,6 +1355,7 @@ module _signal
   fn setitimer min=2 max=3 ret=Tuple params=[] dynamic_keywords=false
   fn getitimer min=1 max=1 ret=Tuple params=[] dynamic_keywords=false
   fn siginterrupt min=2 max=2 ret=None params=[] dynamic_keywords=false
+  fn set_wakeup_fd min=1 max=2 ret=Int params=["fd", "warn_on_full_buffer"] dynamic_keywords=false
   fn sigpending min=0 max=0 ret=Set params=[] dynamic_keywords=false
   fn default_int_handler min=2 max=2 ret=Never params=[] dynamic_keywords=false
   const SIGHUP ty=Int

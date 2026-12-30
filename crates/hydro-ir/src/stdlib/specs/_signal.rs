@@ -22,6 +22,7 @@ pub static _SIGNAL: ModuleSpec = ModuleSpec {
         f("setitimer", 2, 3, Type::Tuple),
         f("getitimer", 1, 1, Type::Tuple),
         f("siginterrupt", 2, 2, Type::None),
+        kw("set_wakeup_fd", 1, 2, Type::Int, &["fd", "warn_on_full_buffer"]),
         // `sigpending()`: the set of signals pending delivery to the thread.
         f("sigpending", 0, 0, Type::Set),
         // `default_int_handler(signum, frame)` always raises

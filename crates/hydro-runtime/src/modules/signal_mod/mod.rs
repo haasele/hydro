@@ -37,7 +37,7 @@
 //! has no notion of a "main interpreter" thread.
 
 use std::mem;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use super::ModuleDef;
@@ -73,6 +73,8 @@ const PENDING_SPLIT: i32 = 32;
 
 /// The low half of the pending mask (signals 1...=32, bit `signal - 1`).
 static PENDING_LOW: AtomicU32 = AtomicU32::new(0);
+/// Descriptor of `set_wakeup_fd`, `-1` when unset.
+static WAKEUP_FD: AtomicI32 = AtomicI32::new(-1);
 /// The high half of the pending mask (signals 33...=64, bit `signal - 33`).
 static PENDING_HIGH: AtomicU32 = AtomicU32::new(0);
 
@@ -391,6 +393,47 @@ extern "C" fn record_signal(signal: libc::c_int) {
     } else if (PENDING_SPLIT + 1..=64).contains(&signal) {
         PENDING_HIGH.fetch_or(1u32 << (signal - PENDING_SPLIT - 1), Ordering::Relaxed);
     }
+    let fd = WAKEUP_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = signal as u8;
+        // SAFETY: `write` and the errno accessor are async-signal-safe; errno
+        // is restored because the interrupted code may be about to read it. A
+        // full or closed descriptor only loses the wakeup, the signal itself
+        // is already recorded.
+        unsafe {
+            let errno = libc::__errno_location();
+            let saved = *errno;
+            libc::write(fd, std::ptr::from_ref(&byte).cast(), 1);
+            *errno = saved;
+        }
+    }
+}
+
+/// `signal.set_wakeup_fd(fd)`: every handled signal also writes its number to
+/// `fd`; returns the previous descriptor.
+fn set_wakeup_fd_call(args: &[i64]) -> i64 {
+    let Some(&argument) = args.first() else {
+        return type_error("set_wakeup_fd() missing required argument 'fd' (pos 1)");
+    };
+    let fd = match c_int_argument(argument) {
+        Ok(fd) => fd,
+        Err(error) => return error,
+    };
+    if heap::current_thread_id() != 1 {
+        return value_error("set_wakeup_fd only works in main thread of the main interpreter");
+    }
+    if fd != -1 {
+        // SAFETY: `F_GETFL` only reads the status flags of a descriptor.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags == -1 {
+            return os_errno_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+        }
+        if flags & libc::O_NONBLOCK == 0 {
+            return value_error(&format!("the fd {fd} must be in non-blocking mode"));
+        }
+    }
+    let previous = WAKEUP_FD.swap(fd.max(-1), Ordering::Relaxed);
+    crate::ops::int_result(i64::from(previous))
 }
 
 /// Atomically claims every signal recorded by the trampoline.
@@ -966,6 +1009,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         "setitimer" => setitimer_call(args),
         "getitimer" => getitimer_call(args),
         "siginterrupt" => siginterrupt_call(args),
+        "set_wakeup_fd" => set_wakeup_fd_call(args),
         "default_int_handler" => default_int_handler_call(args),
         _ => attribute_error(function),
     }
