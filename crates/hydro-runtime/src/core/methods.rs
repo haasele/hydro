@@ -1765,7 +1765,7 @@ fn method_binding_kind(kind: MethodKind, method: &str) -> MethodKind {
 /// Invokes a generated Python method wrapper with positional arguments already
 /// bound to `[receiver?] + args`. The small stack buffer is registered as a
 /// precise root range for the duration of the call.
-fn call_bound_generated(function: i64, bound: Option<i64>, args: &[i64]) -> i64 {
+pub(crate) fn call_bound_generated(function: i64, bound: Option<i64>, args: &[i64]) -> i64 {
     const STACK_ARGS: usize = 32;
     let func = value::as_function(function);
     let signature = func.map(|func| func.signature.as_slice()).unwrap_or(&[]);
@@ -4291,6 +4291,9 @@ fn call_user_method_impl<K: KeywordArgsView + ?Sized>(
                 // create the suspended fiber from the fully bound vector, exactly
                 // like the shared binder's keyword path.
                 if entry != 0 {
+                    if crate::fiber::hand_over_inline_call(entry, full) {
+                        return NONE;
+                    }
                     let owned = full.to_vec();
                     let roots = crate::heap::root_values(&owned);
                     let name = func.name.clone();
@@ -6294,13 +6297,13 @@ enum SetPlan {
 struct PlainClassSlot {
     epoch: u64,
     class: i64,
-    plain: bool,
+    plain: PlainClass,
 }
 
 const EMPTY_PLAIN_CLASS_SLOT: PlainClassSlot = PlainClassSlot {
     epoch: 0,
     class: 0,
-    plain: false,
+    plain: PlainClass::NONE,
 };
 
 /// Shared class-attribute and method-resolution cache entry for
@@ -6630,6 +6633,22 @@ fn inline_name_matches(stored: &[u8; INLINE_NAME], stored_len: u8, bytes: &[u8])
     }
 }
 
+/// What the attribute fast paths may assume about a class.
+#[derive(Clone, Copy)]
+struct PlainClass {
+    /// Reads and method lookups follow the default protocol.
+    reads: bool,
+    /// Writes and deletions do as well.
+    writes: bool,
+}
+
+impl PlainClass {
+    const NONE: PlainClass = PlainClass {
+        reads: false,
+        writes: false,
+    };
+}
+
 /// Whether `class` is a plain user class: it exists, is not a cached native
 /// type class, has no native builtin ancestor other than `object`, defines no
 /// attribute-protocol hooks, and is not a `threading.local`.
@@ -6640,6 +6659,20 @@ pub(crate) fn plain_class(class: i64) -> bool {
 /// [`plain_class`] with a class epoch already loaded by the caller.
 #[inline]
 fn plain_class_epoch(class: i64, epoch: u64) -> bool {
+    let plain = plain_class_state(class, epoch);
+    plain.reads && plain.writes
+}
+
+/// [`plain_class`] for attribute reads and method lookups: a class may still
+/// define `__setattr__` or `__delattr__`, which reads never consult (asyncio's
+/// event loop does).
+#[inline]
+fn plain_read_class(class: i64, epoch: u64) -> bool {
+    plain_class_state(class, epoch).reads
+}
+
+#[inline]
+fn plain_class_state(class: i64, epoch: u64) -> PlainClass {
     let index = inline_slot_index(0, class as u64, PLAIN_CLASS_SLOTS);
     let slot = PLAIN_CLASSES.with(|cache| cache[index].get());
     if slot.epoch == epoch && slot.class == class {
@@ -6658,15 +6691,15 @@ fn plain_class_epoch(class: i64, epoch: u64) -> bool {
     plain
 }
 
-fn plain_class_uncached(class: i64) -> bool {
+fn plain_class_uncached(class: i64) -> PlainClass {
     let Some(state) = value::as_class(class) else {
-        return false;
+        return PlainClass::NONE;
     };
     if value::is_cached_type_class(class) {
-        return false;
+        return PlainClass::NONE;
     }
     if value::class_lookup(class, "__hydro_threading_local__").is_some() {
-        return false;
+        return PlainClass::NONE;
     }
     let mro = state.mro.as_slice();
     for &ancestor in mro {
@@ -6674,7 +6707,7 @@ fn plain_class_uncached(class: i64) -> bool {
             continue;
         }
         if value::is_cached_type_class(ancestor) {
-            return false;
+            return PlainClass::NONE;
         }
     }
     // Class-level markers of native-class subclasses (super, property,
@@ -6682,53 +6715,31 @@ fn plain_class_uncached(class: i64) -> bool {
     // the class, so they are decided once per class and epoch here instead of
     // probing the class on every call.
     if value::class_marks_native_receiver(class) {
-        return false;
+        return PlainClass::NONE;
     }
-    !plain_hooks_defined(class, mro)
+    PlainClass {
+        reads: !plain_hooks_defined(class, mro, ["__getattribute__", "__getattr__"]),
+        writes: !plain_hooks_defined(class, mro, ["__setattr__", "__delattr__"]),
+    }
 }
 
 /// Side-effect-free counterpart of [`instance_attribute_hook`] for plain
 /// classes: walks the explicit linearization without falling back to
 /// `object`'s cached protocol slots, so probing hooks never materialises
 /// `object`. The first ancestor that owns a name decides it.
-fn plain_hooks_defined(class: i64, mro: &[i64]) -> bool {
-    const HOOKS: [&str; 4] = [
-        "__getattribute__",
-        "__getattr__",
-        "__setattr__",
-        "__delattr__",
-    ];
-    let mut decided = 0u8;
-    for ancestor in std::iter::once(class).chain(mro.iter().copied()) {
-        if value::is_object_class(ancestor) {
-            continue;
-        }
-        for (bit, name) in HOOKS.iter().enumerate() {
-            let mask = 1u8 << bit;
-            if decided & mask != 0 {
-                continue;
-            }
-            match value::class_own_lookup(ancestor, name) {
-                Some(value::ClassEntry::Method(
-                    MethodKind::Normal | MethodKind::Classmethod | MethodKind::Staticmethod,
-                    _,
-                )) => return true,
-                Some(value::ClassEntry::Attr(item)) => {
-                    decided |= mask;
-                    if value::as_function(item).is_some() || value::as_ext_function(item).is_some()
-                    {
-                        return true;
-                    }
+fn plain_hooks_defined(class: i64, mro: &[i64], hooks: [&str; 2]) -> bool {
+    hooks.iter().any(|name| {
+        std::iter::once(class)
+            .chain(mro.iter().copied())
+            .filter(|&ancestor| !value::is_object_class(ancestor))
+            .find_map(|ancestor| value::class_own_lookup(ancestor, name))
+            .is_some_and(|entry| match entry {
+                value::ClassEntry::Method(kind, _) => kind != MethodKind::Property,
+                value::ClassEntry::Attr(item) => {
+                    value::as_function(item).is_some() || value::as_ext_function(item).is_some()
                 }
-                Some(_) => decided |= mask,
-                None => {}
-            }
-        }
-        if decided == 0x0f {
-            return false;
-        }
-    }
-    false
+            })
+    })
 }
 
 /// Whether an instance carries a reserved native payload (scalar, container
@@ -6873,7 +6884,7 @@ fn attr_plan_bytes(
             ));
         }
         if want_plain && !slot.plain_known {
-            slot.plain = plain_class(class);
+            slot.plain = plain_read_class(class, value::class_epoch());
             slot.plain_known = true;
             if gate_plain && !slot.plain {
                 if value::class_epoch() == epoch {
@@ -6925,7 +6936,7 @@ fn attr_plan_bytes(
     // Miss: plain-gated callers check the plain-class classification first so
     // a non-plain receiver skips the class lookup entirely.
     let plain = if want_plain {
-        plain_class(class)
+        plain_read_class(class, value::class_epoch())
     } else {
         false
     };
@@ -7155,14 +7166,7 @@ fn method_plan_shape_valid(plan: &MethodDispatchPlan) -> bool {
         return false;
     }
     if plan.receiver_plain
-        && (plan.kind == MethodKind::Property
-            || func.signature.is_empty()
-            || func.full_entry == 0
-            || !matches!(&func.body, value::FunctionBody::Wrapper { .. })
-            || func
-                .signature
-                .iter()
-                .any(|param| param.kind == ParamKind::KwOnly))
+        && (plan.kind == MethodKind::Property || !receiver_plain_function_shape(func))
     {
         return false;
     }
@@ -7202,7 +7206,7 @@ fn build_method_dispatch_plan(class: i64, attr: &str, raw_name_ptr: usize) -> Me
     let receiver_plain = kind != MethodKind::Property
         && !signature.is_empty()
         && func.full_entry != 0
-        && generated_wrapper_positional(function);
+        && (generated_wrapper_positional(function) || native_fixed_entry(func).is_some());
     let arity = signature.len();
     let required = signature
         .iter()
@@ -8387,6 +8391,9 @@ fn receiver_plain_function_shape(func: &value::FunctionObj) -> bool {
     if func.signature.is_empty() || func.full_entry == 0 {
         return false;
     }
+    if native_fixed_entry(func).is_some() {
+        return true;
+    }
     matches!(&func.body, value::FunctionBody::Wrapper { .. })
         && func
             .signature
@@ -8584,7 +8591,7 @@ fn plain_method_receiver_instance_miss(
         // semantics in getattr that a direct method dispatch must preserve.
         return false;
     }
-    let plain = plain_class_epoch(class, epoch);
+    let plain = plain_read_class(class, epoch);
     if plain {
         let raw_name_ptr = bytes.as_ptr() as usize;
         let plan = method_dispatch_plan_for_bytes(class, raw_name_ptr, bytes);
@@ -8737,6 +8744,18 @@ pub(crate) fn cacheable_write_slot(
     cacheable_slot(state, bytes, raw_name_ptr)
 }
 
+/// Entry point and arity of a method implemented in the runtime (asyncio's
+/// `Event`, `Lock`, ...) that takes exactly its positional parameters.
+fn native_fixed_entry(func: &value::FunctionObj) -> Option<(usize, usize)> {
+    let fixed = matches!(&func.body, value::FunctionBody::Native { .. })
+        && func.full_entry != 0
+        && !func.signature.is_empty()
+        && func.signature.iter().all(|param| {
+            param.kind.is_positional() && param.default.is_none() && !param.name.starts_with('\0')
+        });
+    fixed.then_some((func.full_entry, func.signature.len()))
+}
+
 /// A method call an inline cache may dispatch directly.
 pub(crate) struct CacheableMethod {
     pub(crate) function: i64,
@@ -8785,10 +8804,11 @@ pub(crate) fn cacheable_method(
     }
     // Entry 0 marks a method that needs its arguments bound (`async def`,
     // defaults, `*args`): the lookup is still cacheable.
-    let (entry, arity) = match direct_generated_entry(function, None) {
+    let func = value::as_function(function)?;
+    let direct = direct_generated_entry(function, None).or_else(|| native_fixed_entry(func));
+    let (entry, arity) = match direct {
         Some(direct) => direct,
         None => {
-            let func = value::as_function(function)?;
             if func.signature.is_empty()
                 || func.full_entry == 0
                 || !generated_wrapper_positional(function)
@@ -10289,7 +10309,7 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
                 "cr_running" => return value::bool_value(crate::fiber::is_running(obj)),
                 "cr_code" => return crate::fiber::code_value(obj),
                 "cr_frame" => return crate::fiber::frame_value(obj),
-                "cr_await" => return fiber.awaiting,
+                "cr_await" => return crate::fiber::awaited_value(obj),
                 // `coro.__await__()` builds the iterator wrapper that drives
                 // the coroutine through the raw `send`/`throw`/`close`
                 // protocol (CPython's `coroutine_wrapper`).
@@ -32145,6 +32165,36 @@ mod tests {
         let instance = value::instance_new(class);
         assert_eq!(getattr(instance, b"__class__".as_ptr(), 9), int(413));
         assert_eq!(value::type_class(instance), class);
+        assert!(!crate::exc::pending(), "{}", message());
+    }
+
+    /// asyncio's event loop defines `__setattr__`; its attribute reads and
+    /// method calls must still take the plain path, its writes must not.
+    #[test]
+    fn write_hooks_do_not_disable_plain_reads() {
+        reset();
+        let class = |hook: Option<&str>| {
+            let class = value::class_new_full("A".to_string(), NONE, Vec::new(), Vec::new());
+            if let Some(hook) = hook {
+                let type_builtin = value::builtin_function_new(hydro_ir::Builtin::Type);
+                let function = value::function_new(0, 3, hook.to_string());
+                invoke(
+                    type_builtin,
+                    "__setattr__",
+                    &[class, string(hook), function],
+                );
+            }
+            let epoch = value::class_epoch();
+            (
+                super::plain_read_class(class, epoch),
+                super::plain_class(class),
+            )
+        };
+        assert_eq!(class(None), (true, true));
+        assert_eq!(class(Some("__setattr__")), (true, false));
+        assert_eq!(class(Some("__delattr__")), (true, false));
+        assert_eq!(class(Some("__getattribute__")), (false, false));
+        assert_eq!(class(Some("__getattr__")), (false, false));
         assert!(!crate::exc::pending(), "{}", message());
     }
 

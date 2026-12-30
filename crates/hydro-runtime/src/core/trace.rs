@@ -263,6 +263,11 @@ pub(crate) fn setprofile(callback: i64) -> i64 {
     install(Slot::Profile, callback)
 }
 
+/// Whether new coroutines record where they were created on this thread.
+pub(crate) fn tracks_coroutine_origin() -> bool {
+    ORIGIN_DEPTH.with(Cell::get) != 0
+}
+
 /// `sys.get_coroutine_origin_tracking_depth()`.
 pub(crate) fn coroutine_origin_depth() -> i64 {
     let depth = ORIGIN_DEPTH.with(Cell::get);

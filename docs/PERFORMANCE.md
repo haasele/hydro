@@ -6,6 +6,33 @@ wall-clock runs are medians unless stated otherwise. Callgrind instruction count
 are deterministic and are the primary before/after comparison; wall time moves
 with host load and Turbo frequency.
 
+## Direct await (2026-12-30)
+
+Same benchmark and method as in the next section, but the runs were not pinned
+to cores. "Before" is the state of the next section.
+
+| Benchmark | before | after |
+|---|---:|---:|
+| `Queue` producer/consumer | 0.14 | 0.28 |
+| `Event` ping-pong | 0.34 | 0.56 |
+| `Lock` contention | 0.36 | 0.67 |
+| `sleep(0)` switches | 0.71 | 1.28 |
+| `gather` of 10,000 tasks | 0.33 | 0.38 |
+| async (all nine) | 0.37 | 0.52 |
+| all 52 programs | 0.83 | 0.90 |
+
+What changed:
+
+1. `await f(...)` runs a coroutine function's body on the awaiting fiber's
+   stack. Only tasks and coroutine objects that are stored first get a fiber.
+2. Plain attribute reads ignore a class's `__setattr__`/`__delattr__`;
+   asyncio's event loop defines one, which disabled every cache for it.
+3. The name of a created coroutine is a hash lookup instead of a scan of all
+   program functions (half of `gather`).
+
+`asyncio` is still slower than CPython mostly because of generic attribute
+tables on tasks, futures and handles.
+
 ## Call-site caches (2026-12-30)
 
 A 52-program benchmark (CPU, strings, data, objects, serialisation, I/O,
@@ -41,10 +68,8 @@ What changed:
 4. Set algebra on `int`/`str` elements reuses the stored hashes, float in-place
    arithmetic on subscripts stays unboxed, and raising reuses location names.
 
-Still slower than CPython, with the cause: `await` of a coroutine allocates and
-switches to a separate fiber (about 4,000 instructions before the body runs),
-generator switches cost several mispredicted returns each, and method calls
-publish a frame record per call.
+Still slower than CPython, with the cause: generator switches cost several
+mispredicted returns each, and method calls publish a frame record per call.
 
 ## P13 — micro-benchmark regression recovery (2026-12-15)
 

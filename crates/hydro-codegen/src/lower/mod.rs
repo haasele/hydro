@@ -457,6 +457,8 @@ struct Runtime {
     generator_new: FuncId,
     async_generator_new: FuncId,
     await_value: FuncId,
+    await_call: FuncId,
+    await_entry: FuncId,
     yield_value: FuncId,
     yield_from: FuncId,
     builtin_function: FuncId,
@@ -512,6 +514,7 @@ struct Runtime {
     global_get_cell: FuncId,
     setattr_ic: FuncId,
     method_ic: FuncId,
+    await_method_ic: FuncId,
     plain_method_receiver_ic: FuncId,
     hasattr: FuncId,
     /// Direct guarded entries for statically named builtin calls.
@@ -599,10 +602,10 @@ struct Runtime {
     exc_star_finish: FuncId,
     uncaught: FuncId,
     runtime_init: FuncId,
+    runtime_shutdown: FuncId,
     register_function: FuncId,
     /// Registers a compiled module body, keyed by import name.
     register_module_initializer: FuncId,
-    runtime_shutdown: FuncId,
     /// Runs a registered module body once, on demand.
     initialize_module: FuncId,
     spawn_child: FuncId,
@@ -849,6 +852,13 @@ impl Runtime {
             // on resume; `hydro_yield_from` delegates iteration to an iterable
             // and returns its result.
             await_value: declare_runtime(module, "hydro_await", &[i64t], Some(i64t))?,
+            await_call: declare_runtime(module, "hydro_await_call", &[i64t, ptr, ptr], Some(i64t))?,
+            await_entry: declare_runtime(
+                module,
+                "hydro_await_entry",
+                &[i64t, ptr, ptr],
+                Some(i64t),
+            )?,
             yield_value: declare_runtime(module, "hydro_yield_checked", &[i64t], Some(i64t))?,
             yield_from: declare_runtime(module, "hydro_yield_from", &[i64t], Some(i64t))?,
             // `name_len` is a `size_t` in the ABI: pointer-width.
@@ -1059,6 +1069,12 @@ impl Runtime {
             method_ic: declare_runtime(
                 module,
                 "hydro_method_ic",
+                &[i64t, ptr, ptr, ptr, ptr, ptr],
+                Some(i64t),
+            )?,
+            await_method_ic: declare_runtime(
+                module,
+                "hydro_await_method_ic",
                 &[i64t, ptr, ptr, ptr, ptr, ptr],
                 Some(i64t),
             )?,
@@ -1306,6 +1322,7 @@ impl Runtime {
             exc_star_finish: declare_runtime(module, "hydro_exc_star_finish", &[i64t], Some(i64t))?,
             uncaught: declare_runtime(module, "hydro_uncaught", &[], Some(i64t))?,
             runtime_init: declare_runtime(module, "hydro_runtime_init", &[], None)?,
+            runtime_shutdown: declare_runtime(module, "hydro_runtime_shutdown", &[], None)?,
             register_function: declare_runtime(
                 module,
                 "hydro_register_function",
@@ -1322,7 +1339,6 @@ impl Runtime {
                 module,
                 "hydro_initialize_module",
                 &[ptr, ptr],
-            runtime_shutdown: declare_runtime(module, "hydro_runtime_shutdown", &[], None)?,
                 Some(i64t),
             )?,
             spawn_child: declare_runtime(module, "hydro_spawn_child", &[], Some(i32t))?,
@@ -11095,7 +11111,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 Ok(class)
             }
             ExprKind::IndirectCall { callee, args, star } => {
-                self.lower_indirect_call(callee, args, star.as_deref())
+                self.lower_indirect_call(callee, args, star.as_deref(), false)
             }
             ExprKind::Call { callee, args } => self.lower_call(callee, args),
             ExprKind::CallFull {
@@ -11150,6 +11166,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                             );
                         }
                     }
+                }
+                if let Some(result) = self.lower_awaited_call(value)? {
+                    return Ok(result);
                 }
                 let mark = self.scratch_mark();
                 let value = self.lower_expr(value)?;
@@ -14231,6 +14250,37 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         Ok(self.builder.use_var(holder))
     }
 
+    /// Lower `await f(args...)` as one runtime operation, so the runtime can run
+    /// the body of a plain `async def` on the current stack instead of creating
+    /// a coroutine object. Returns `None` for every other operand.
+    fn lower_awaited_call(&mut self, value: &'a Expr) -> Result<Option<Value>, CodegenError> {
+        match &value.kind {
+            ExprKind::IndirectCall { callee, args, star } if star.is_none() => {
+                self.lower_indirect_call(callee, args, None, true).map(Some)
+            }
+            ExprKind::Call {
+                callee: Callee::Function(id),
+                args,
+            } => {
+                let plain_coroutine =
+                    self.program
+                        .functions
+                        .get(*id as usize)
+                        .is_some_and(|function| {
+                            function.is_async
+                                && !function.is_generator
+                                && function.capture_count == 0
+                                && !function.has_dynamic_signature()
+                        });
+                if !plain_coroutine {
+                    return Ok(None);
+                }
+                self.lower_direct_call(*id, args, true).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Lower a call through a function value via `hydro_call(fn, argc, argv)`,
     /// or `hydro_call_star(fn, argc, argv, star)` when the call has a starred
     /// operand.
@@ -14245,6 +14295,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         callee: &'a Expr,
         args: &'a [Expr],
         star: Option<&'a Expr>,
+        awaited: bool,
     ) -> Result<Value, CodegenError> {
         // A dynamic method call (`obj.name(args...)`) arrives as a constant
         // attribute read followed by an indirect call so the attribute lookup
@@ -14258,7 +14309,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // ordered lookup for every other receiver or missing attribute.
         if star.is_none() {
             if let ExprKind::GetAttr { object, name } = &callee.kind {
-                return self.lower_plain_method_call(object, name, args);
+                return self.lower_plain_method_call(object, name, args, awaited);
             }
         }
         let mark = self.scratch_mark();
@@ -14285,7 +14336,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             let id = self.runtime.call_star;
             self.call_rt(id, &[callee, argc, argv, star_value])
         } else {
-            let id = self.runtime.call;
+            let id = if awaited {
+                self.runtime.await_call
+            } else {
+                self.runtime.call
+            };
             self.call_rt(id, &[callee, argc, argv])
         };
         self.scratch_release(mark)?;
@@ -14304,8 +14359,13 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         object: &'a Expr,
         name: &str,
         args: &'a [Expr],
+        awaited: bool,
     ) -> Result<Value, CodegenError> {
-        if object.ty == Type::Dict && name == "get" && (args.len() == 1 || args.len() == 2) {
+        if !awaited
+            && object.ty == Type::Dict
+            && name == "get"
+            && (args.len() == 1 || args.len() == 2)
+        {
             return self.lower_dict_get_static(object, args);
         }
         let mark = self.scratch_mark();
@@ -14338,7 +14398,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         }
         let argv = self.scratch_array_ptr(mark, args.len())?;
         let argc = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
-        let id = self.runtime.method_ic;
+        let id = if awaited {
+            self.runtime.await_method_ic
+        } else {
+            self.runtime.method_ic
+        };
         let result: Result<Value, CodegenError> =
             self.call_rt(id, &[receiver, name_ptr, name_len_value, argc, argv, cache]);
         self.scratch_release(mark)?;
@@ -14363,7 +14427,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         }
         let argv = self.scratch_array_ptr(arg_base, args.len())?;
         let argc = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
-        let id = self.runtime.call;
+        let id = if awaited {
+            self.runtime.await_call
+        } else {
+            self.runtime.call
+        };
         let result: Result<Value, CodegenError> = self.call_rt(id, &[callee, argc, argv]);
         self.scratch_release(mark)?;
         let result = result?;
@@ -14433,7 +14501,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
 
     fn lower_call(&mut self, callee: &Callee, args: &'a [Expr]) -> Result<Value, CodegenError> {
         match callee {
-            Callee::Function(id) => self.lower_direct_call(*id, args),
+            Callee::Function(id) => self.lower_direct_call(*id, args, false),
             // F-string fields carry their static spec and conversion flag as
             // trailing constant arguments; they become a direct runtime call
             // instead of a first-class builtin invocation. A source-level
@@ -14734,6 +14802,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         &mut self,
         id: FunctionId,
         args: &'a [Expr],
+        awaited: bool,
     ) -> Result<Value, CodegenError> {
         // The function table outlives the mutable borrows taken while the
         // arguments are lowered, so copy the `&'a Program` out of `self`
@@ -14783,7 +14852,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             let entry = self.pointer_to_i64(entry);
             let argc = self.builder.ins().iconst(self.ptr_ty, values.len() as i64);
             let argv = self.builder.ins().stack_addr(self.ptr_ty, argv_slot, 0);
-            let runtime_id = if is_async_generator {
+            let runtime_id = if awaited {
+                self.runtime.await_entry
+            } else if is_async_generator {
                 self.runtime.async_generator_new
             } else if is_async {
                 self.runtime.coroutine_new
@@ -14808,7 +14879,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     .filter(|line| *line != 0)
                     .unwrap_or_else(|| first_body_line(function))
             };
-            let temporary_definition_line = call_line != 0
+            // An awaited call runs the body at once and keeps the call line.
+            let temporary_definition_line = !awaited
+                && call_line != 0
                 && target_definition_line != 0
                 && target_definition_line != call_line;
             if temporary_definition_line {
@@ -16339,9 +16412,11 @@ fn build_hydro_main<M: Module>(
         builder.switch_to_block(uncaught_block);
         let code = call_val_extern(module, &mut builder, runtime.uncaught, &[]);
         let code = builder.ins().ireduce(types::I32, code);
+        call_void_extern(module, &mut builder, runtime.runtime_shutdown, &[]);
         builder.ins().return_(&[code]);
 
         builder.switch_to_block(ok_block);
+        call_void_extern(module, &mut builder, runtime.runtime_shutdown, &[]);
         let zero = builder.ins().iconst(types::I32, 0);
         builder.ins().return_(&[zero]);
 
@@ -16412,11 +16487,9 @@ mod tests {
     }
 
     /// A module body with no locals and an empty body.
-        call_void_extern(module, &mut builder, runtime.runtime_shutdown, &[]);
     fn empty_module_body(name: &str) -> Function {
         Function {
             name: name.to_string(),
-        call_void_extern(module, &mut builder, runtime.runtime_shutdown, &[]);
             params: Vec::new(),
             capture_count: 0,
             ret_ty: Type::None,
@@ -16822,6 +16895,42 @@ mod tests {
             .expect("indirect call of an attribute must lower through the method fast path");
         assert!(runtime_call_sites(&object, "hydro_plain_method_receiver_ic") > 0);
         assert!(runtime_call_sites(&object, "hydro_method_ic") > 0);
+    }
+
+    #[test]
+    fn awaited_calls_run_without_a_coroutine_object() {
+        let awaited = |callee: Expr| {
+            program_assigning(Expr::new(
+                ExprKind::Await {
+                    value: Box::new(Expr::new(
+                        ExprKind::IndirectCall {
+                            callee: Box::new(callee),
+                            args: Vec::new(),
+                            star: None,
+                        },
+                        Type::Any,
+                        1,
+                    )),
+                },
+                Type::Any,
+                1,
+            ))
+        };
+        let local = || Expr::new(ExprKind::Local(0), Type::Any, 1);
+        let object = crate::compile_object(&awaited(local())).expect("awaited call must lower");
+        assert!(runtime_call_sites(&object, "hydro_await_call") > 0);
+        assert_eq!(runtime_call_sites(&object, "hydro_await"), 0);
+
+        let method = Expr::new(
+            ExprKind::GetAttr {
+                object: Box::new(local()),
+                name: "wait".to_string(),
+            },
+            Type::Any,
+            1,
+        );
+        let object = crate::compile_object(&awaited(method)).expect("awaited method must lower");
+        assert!(runtime_call_sites(&object, "hydro_await_method_ic") > 0);
     }
 
     #[test]

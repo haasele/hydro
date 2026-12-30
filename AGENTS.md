@@ -115,9 +115,10 @@ was not regenerated after this slice.
 
 ### Test counts (canonical — update only here)
 
-`cargo nextest run --workspace` on 2026-12-30: **4334 tests run
-(4333 passed, 1 skipped; `asyncio_api` failed only because the checkout path is too long
-for an `AF_UNIX` socket)**; the per-crate breakdown below is from 2026-12-13 (4055)
+`cargo nextest run --workspace` on 2026-12-30: **4341 tests run
+(4340 passed, 1 skipped; `asyncio_api` failed only because the checkout path is too long
+for an `AF_UNIX` socket; `stdlib_specs_snapshot_matches` was rerun after its snapshot
+was updated)**; the per-crate breakdown below is from 2026-12-13 (4055)
 and is refreshed with the next full count:
 
 | Crate | Tests |

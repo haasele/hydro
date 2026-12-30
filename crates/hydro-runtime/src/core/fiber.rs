@@ -2346,7 +2346,8 @@ unsafe fn running_frame_depth(current: *mut FiberState, target: *mut FiberState)
     }
 }
 
-/// Materialises the activation frame of a suspended fiber.
+/// Materialises an activation frame of a suspended fiber: level 0 is the
+/// fiber's own body, the following ones are the bodies it awaits directly.
 ///
 /// While a fiber is suspended, its own activations live in its
 /// `saved_frames` vector; `exc::frame_at` reads the running fiber's vector
@@ -2357,21 +2358,73 @@ unsafe fn running_frame_depth(current: *mut FiberState, target: *mut FiberState)
 /// # Safety
 ///
 /// `ptr` must point at a live fiber that is not running.
-unsafe fn suspended_frame(ptr: *mut FiberState) -> Option<std::sync::Arc<exc::FrameData>> {
+unsafe fn suspended_frame(
+    ptr: *mut FiberState,
+    level: usize,
+) -> Option<std::sync::Arc<exc::FrameData>> {
     // SAFETY: caller contract.
-    let length = unsafe { &(*ptr).saved_frames }.len();
-    if length == 0 {
-        return None;
-    }
+    let depth = unsafe { &(*ptr).saved_frames }
+        .len()
+        .checked_sub(level + 1)?;
     let previous = CURRENT.with(Cell::get);
     let previous_bounds = enter_fiber_bounds(ptr);
     let previous_frames = exc::switch_frame_stack(&mut (*ptr).saved_frames);
     CURRENT.with(|cell| cell.set(ptr));
-    let data = exc::frame_at(length - 1);
+    let data = exc::frame_at(depth);
     CURRENT.with(|cell| cell.set(previous));
     exc::restore_frame_stack(previous_frames);
     restore_stack_bounds(previous_bounds);
     data
+}
+
+/// `coroutine.cr_await`: what the suspended coroutine is waiting for.
+///
+/// A directly awaited body has no coroutine object (see [`run_inline`]). While
+/// the coroutine is suspended, each such body is described by a namespace with
+/// the attributes CPython's introspection reads (`cr_frame`, `cr_await`, ...).
+pub(crate) fn awaited_value(value: i64) -> i64 {
+    let Some(ptr) = fiber_ptr(value) else {
+        return NONE;
+    };
+    let (idle, awaiting, frames) = {
+        // SAFETY: `fiber_ptr` returned a live payload kept alive by `value`.
+        let state = unsafe { &*ptr };
+        (
+            state.started && !state.running && !state.done,
+            state.awaiting,
+            state.saved_frames.len(),
+        )
+    };
+    if !idle {
+        return awaiting;
+    }
+    let roots = crate::heap::root_values(&[value]);
+    let mut awaited = awaiting;
+    for level in (1..frames).rev() {
+        // SAFETY: the fiber is live and not running.
+        let Some(data) = (unsafe { suspended_frame(ptr, level) }) else {
+            break;
+        };
+        // SAFETY: as above.
+        unsafe { (*ptr).remember_exposed_frame(&data) };
+        let frame = value::frame_new(data);
+        crate::heap::root_values(&[frame]);
+        let code = exc::frame_attr(frame, "f_code").unwrap_or(NONE);
+        crate::heap::root_values(&[code]);
+        let name = crate::core::methods::getattr(code, b"co_name".as_ptr(), 7);
+        crate::heap::root_values(&[name]);
+        awaited = value::namespace_new(vec![
+            ("__name__".to_string(), name),
+            ("cr_await".to_string(), awaited),
+            ("cr_code".to_string(), code),
+            ("cr_frame".to_string(), frame),
+            ("cr_running".to_string(), value::FALSE),
+            ("cr_suspended".to_string(), value::TRUE),
+        ]);
+        crate::heap::root_values(&[awaited]);
+    }
+    crate::heap::release_roots(roots);
+    awaited
 }
 
 /// `generator.gi_frame`: the generator's activation frame, or `None` once the
@@ -2401,12 +2454,12 @@ pub(crate) fn frame_value(value: i64) -> i64 {
         let data = match current_ptr() {
             Some(current) => match running_frame_depth(current, ptr) {
                 Some(depth) => exc::frame_at(depth),
-                None if !(*ptr).running => suspended_frame(ptr),
+                None if !(*ptr).running => suspended_frame(ptr, 0),
                 // A running fiber that is not on this thread's resume chain
                 // cannot be reached; a suspended one is handled above.
                 None => None,
             },
-            None if !(*ptr).running => suspended_frame(ptr),
+            None if !(*ptr).running => suspended_frame(ptr, 0),
             None => None,
         };
         match data {
@@ -4560,6 +4613,156 @@ pub(crate) fn await_value(value: i64) -> i64 {
             }
         }
     }
+}
+
+// -------------------------------------------------------------------------
+// `await f(...)` without a coroutine object
+// -------------------------------------------------------------------------
+
+/// Native stack that must be left to run an awaited body on the current stack.
+/// Below it the call gets its own fiber, so a deep `await` chain continues on
+/// fresh stacks and is bounded by [`MAX_AWAIT_DEPTH`] alone.
+const INLINE_AWAIT_ROOM: usize = 512 * 1024;
+
+/// Bound arguments an [`InlineCall`] can carry; longer calls create a fiber.
+const INLINE_AWAIT_ARGS: usize = 12;
+
+/// An `async def` call whose arguments are bound and whose body has not run.
+#[derive(Clone, Copy)]
+struct InlineCall {
+    entry: usize,
+    argc: usize,
+    args: [i64; INLINE_AWAIT_ARGS],
+}
+
+impl InlineCall {
+    fn new(entry: usize, args: impl ExactSizeIterator<Item = i64>) -> Option<InlineCall> {
+        let argc = args.len();
+        if entry == 0 || argc > INLINE_AWAIT_ARGS {
+            return None;
+        }
+        let mut call = InlineCall {
+            entry,
+            argc,
+            args: [NONE; INLINE_AWAIT_ARGS],
+        };
+        for (slot, arg) in call.args.iter_mut().zip(args) {
+            *slot = arg;
+        }
+        Some(call)
+    }
+}
+
+thread_local! {
+    /// Set while the binder prepares the arguments of a directly awaited call:
+    /// it hands them over through [`INLINE_CALL`] instead of creating a fiber.
+    /// No Python code runs while this is set.
+    static INLINE_REQUESTED: Cell<bool> = const { Cell::new(false) };
+    static INLINE_CALL: Cell<Option<InlineCall>> = const { Cell::new(None) };
+}
+
+/// Called where a coroutine object would be created. Returns whether the call
+/// was taken over by a directly awaiting caller, which then runs the body.
+#[inline]
+pub(crate) fn hand_over_inline_call(entry: usize, args: &[i64]) -> bool {
+    if !INLINE_REQUESTED.with(|flag| flag.replace(false)) {
+        return false;
+    }
+    let call = InlineCall::new(entry, args.iter().copied());
+    INLINE_CALL.with(|slot| slot.set(call));
+    call.is_some()
+}
+
+/// Whether an awaited body may run on the current stack.
+///
+/// The awaiting body must itself be a coroutine or an async generator, so a
+/// suspension inside the callee suspends it like CPython's `await` chain does.
+/// Trace hooks and origin tracking observe coroutine objects and keep them.
+#[inline]
+fn can_await_inline() -> bool {
+    // SAFETY: `current_ptr` is the live fiber running on this thread.
+    current_ptr().is_some_and(|ptr| unsafe { (*ptr).kind } != FiberKind::Generator)
+        && !hooks_active_fast()
+        && !crate::core::trace::tracks_coroutine_origin()
+        && stack_has_room(INLINE_AWAIT_ROOM)
+}
+
+/// Runs an `async def` body on the current stack and returns its result.
+///
+/// The body needs no scheduling of its own: every suspension point acts on the
+/// running fiber, so the awaiting coroutine and this body suspend together.
+fn run_inline(call: &InlineCall) -> i64 {
+    let _ = take_eager_resume();
+    let Some(_depth) = AwaitDepthGuard::enter() else {
+        return exc::raise_with_message(RECURSION_ERROR, "maximum recursion depth exceeded");
+    };
+    let args = &call.args[..call.argc];
+    let roots = crate::heap::root_values(args);
+    // SAFETY: `entry` is the generated wrapper of an `async def` function, which
+    // has exactly this signature and reads `argc` bound arguments.
+    let body: extern "C" fn(*const i64) -> i64 = unsafe { std::mem::transmute(call.entry) };
+    let result = body(args.as_ptr());
+    crate::heap::release_roots(roots);
+    if !exc::pending() {
+        return result;
+    }
+    if exc::pending_tag() == STOP_ITERATION as i64 {
+        // PEP 479, as in `fiber_trampoline`.
+        if let Some(message) = pep479_message(FiberKind::Coroutine, STOP_ITERATION) {
+            exc::raise_generator_stop(exc::pending_value(), message);
+        }
+    }
+    NONE
+}
+
+/// `await function(receiver, *args)` for a plain `async def` function, without
+/// creating the coroutine object nobody else could see. `None` means that the
+/// call has to go through a coroutine object; nothing ran in that case.
+pub(crate) fn await_function(function: i64, receiver: Option<i64>, args: &[i64]) -> Option<i64> {
+    let func = value::as_function(function)?;
+    if func.flags & (value::FUNCTION_FLAG_ASYNC | value::FUNCTION_FLAG_GENERATOR)
+        != value::FUNCTION_FLAG_ASYNC
+    {
+        return None;
+    }
+    let value::FunctionBody::Wrapper { entry, captures } = &func.body else {
+        return None;
+    };
+    if !can_await_inline() {
+        return None;
+    }
+    let argc = args.len() + usize::from(receiver.is_some());
+    let exact = captures.is_empty()
+        && func.flags & value::FUNCTION_FLAG_VARARGS == 0
+        && func.arity == argc
+        && argc <= INLINE_AWAIT_ARGS;
+    let call = if exact {
+        let mut bound = InlineCall::new(*entry, std::iter::empty())?;
+        bound.argc = argc;
+        let first = usize::from(receiver.is_some());
+        bound.args[0] = receiver.unwrap_or(NONE);
+        bound.args[first..argc].copy_from_slice(args);
+        bound
+    } else {
+        INLINE_REQUESTED.with(|flag| flag.set(true));
+        let coroutine = crate::core::methods::call_bound_generated(function, receiver, args);
+        INLINE_REQUESTED.with(|flag| flag.set(false));
+        match INLINE_CALL.with(Cell::take) {
+            Some(call) => call,
+            None if exc::pending() => return Some(NONE),
+            None => return Some(await_value(coroutine)),
+        }
+    };
+    Some(run_inline(&call))
+}
+
+/// `await f(args...)` for a statically resolved `async def` function: runs the
+/// body here, or returns `None` when it needs a coroutine object.
+pub(crate) fn await_entry(entry: usize, args: &[i64]) -> Option<i64> {
+    if !can_await_inline() {
+        return None;
+    }
+    InlineCall::new(entry, args.iter().copied()).map(|call| run_inline(&call))
 }
 
 /// Services the request stored in `ptr` at the top level (no enclosing fiber).

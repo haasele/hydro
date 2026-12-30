@@ -1209,6 +1209,51 @@ pub extern "C" fn hydro_runtime_shutdown() {
     crate::modules::atexit::shutdown();
 }
 
+/// `await f(args...)` for a program function: `entry` is the wrapper of a plain
+/// `async def` and `argv` holds its complete, caller-rooted arguments.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn hydro_await_entry(entry: *const c_uchar, argc: usize, argv: *const i64) -> i64 {
+    if argc == 0 || !argv.is_null() {
+        let args = if argc == 0 {
+            &[][..]
+        } else {
+            // SAFETY: ABI contract: `argv..argv+argc` is readable.
+            unsafe { std::slice::from_raw_parts(argv, argc) }
+        };
+        if let Some(result) = fiber::await_entry(entry as usize, args) {
+            return result;
+        }
+    }
+    await_created(hydro_coroutine_new(entry, argc, argv))
+}
+
+/// `await f(args...)` through a function value.
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn hydro_await_call(function: i64, argc: usize, argv: *const i64) -> i64 {
+    if argc == 0 || !argv.is_null() {
+        let args = if argc == 0 {
+            &[][..]
+        } else {
+            // SAFETY: ABI contract: `argv..argv+argc` is readable.
+            unsafe { std::slice::from_raw_parts(argv, argc) }
+        };
+        if let Some(result) = fiber::await_function(function, None, args) {
+            return result;
+        }
+    }
+    await_created(builtins::call(function, argc, argv))
+}
+
+/// Awaits the value a call returned, unless the call raised.
+fn await_created(value: i64) -> i64 {
+    if exc::pending() {
+        return value::NONE;
+    }
+    fiber::await_value(value)
+}
+
 /// `yield value`: suspends the running generator and returns the value sent
 /// on resume (`None` for plain iteration). Outside a running generator this
 /// raises `RuntimeError`.
@@ -2134,6 +2179,29 @@ pub unsafe extern "C" fn hydro_method_ic(
 ) -> i64 {
     // SAFETY: forwarded from the ABI contract.
     unsafe { inline_cache::call_method(obj, name, name_len, argc, argv, cache) }
+}
+
+/// `await obj.name(args...)`: [`hydro_method_ic`] followed by [`hydro_await`].
+///
+/// # Safety
+/// See [`hydro_method_ic`].
+#[no_mangle]
+pub unsafe extern "C" fn hydro_await_method_ic(
+    obj: i64,
+    name: *const c_uchar,
+    name_len: usize,
+    argc: usize,
+    argv: *const i64,
+    cache: *const SiteCache,
+) -> i64 {
+    // SAFETY: forwarded from the ABI contract.
+    if let Some(result) =
+        unsafe { inline_cache::await_method(obj, name, name_len, argc, argv, cache) }
+    {
+        return result;
+    }
+    // SAFETY: as above.
+    await_created(unsafe { inline_cache::call_method(obj, name, name_len, argc, argv, cache) })
 }
 
 /// `hasattr(obj, name)`: a bool. Only `AttributeError` is swallowed.

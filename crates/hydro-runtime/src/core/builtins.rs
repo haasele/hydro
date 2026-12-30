@@ -3414,6 +3414,9 @@ fn call_function_value(
                     let rest = unsafe { std::slice::from_raw_parts(argv, argc) };
                     args.extend_from_slice(rest);
                 }
+                if crate::fiber::hand_over_inline_call(*entry, &args) {
+                    return NONE;
+                }
                 let name = func.name.clone();
                 let entry = *entry;
                 let roots = crate::heap::root_values(&args);
@@ -6269,6 +6272,9 @@ pub(crate) fn call_kw(
                 // Every value in `full` is already rooted by `bind_mark` (or a
                 // per-value scoped root pushed above); only the fiber's owned
                 // copy needs a fresh allocation.
+                if crate::fiber::hand_over_inline_call(entry, full) {
+                    return NONE;
+                }
                 let full_vec = full.to_vec();
                 let created = if func.flags & value::FUNCTION_FLAG_ASYNC != 0 {
                     if func.flags & value::FUNCTION_FLAG_GENERATOR != 0 {

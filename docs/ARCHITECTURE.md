@@ -269,6 +269,11 @@ i64  hydro_async_generator_new(const uint8_t* entry, uint64_t argc,
 i64  hydro_yield(i64 value);                          // suspends the fiber
 i64  hydro_yield_from(i64 iterable);                  // delegates iteration
 i64  hydro_await(i64 value);                          // drives a coroutine
+// `await f(...)`: the body of a coroutine function runs on the awaiting
+// fiber's stack without a coroutine object; anything else is awaited as usual.
+i64  hydro_await_entry(entry, argc, argv);             // known program function
+i64  hydro_await_call(fn, argc, argv);                // callable value
+i64  hydro_await_method_ic(obj, name, name_len, argc, argv, cache);
 i64  hydro_gc_collect(void);
 i64  hydro_gc_objects(void);
 void hydro_safepoint(void);
@@ -289,12 +294,12 @@ int  hydro_exc_matches(uint32_t handler_tag);
 int  hydro_exc_matches_value(i64 exc, i64 matcher);
 i64  hydro_uncaught(void);
 void hydro_runtime_init(void);
+void hydro_runtime_shutdown(void);                      // exit callbacks, joins threads, flushes
 void hydro_register_function(const uint8_t* name, size_t name_len,
                            const uint8_t* wrapper, size_t arity); // spawn/Pool
 void hydro_register_module_initializer(const uint8_t* name, size_t name_len,
                            const uint8_t* entry); // compiled module body
 i64  hydro_initialize_module(const uint8_t* name, size_t name_len); // 1 = ran
-void hydro_runtime_shutdown(void);                      // exit callbacks, joins threads, flushes
 int32_t hydro_spawn_child(void);        // child mode after exec (-1 = normal)
 ```
 

@@ -32,10 +32,10 @@ initial state of the first runnable core.
 
 - Attribute, method and global reads are cached per call site; see
   `docs/PERFORMANCE.md`.
+- `await f(...)` runs the body of a coroutine function directly on the awaiting
+  coroutine's stack instead of creating a coroutine and switching to it.
 
 ### Fixed
-- A garbage collection could stop a thread that was creating its
-  `threading.local` dictionary while holding the container lock; every other
 - A program now ends like in CPython, also after an uncaught exception or
   `SystemExit`: `threading._register_atexit` callbacks run, non-daemon threads
   are joined, then `atexit` callbacks run and the output is flushed. Before,
@@ -46,6 +46,8 @@ initial state of the first runnable core.
   child returns instead of raising.
 - `atexit.register` accepts keyword arguments and works from any thread;
   `atexit.unregister` compares by equality.
+- A garbage collection could stop a thread that was creating its
+  `threading.local` dictionary while holding the container lock; every other
   thread then waited forever. Threads holding that lock no longer park or
   collect.
 - `a & b` of two sets keeps the elements of the smaller operand, as CPython

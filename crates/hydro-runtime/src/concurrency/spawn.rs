@@ -14,17 +14,23 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use crate::value;
 use crate::{exc, process, serialize};
 
-/// Registry mapping a Python-visible function name to its wrapper entry point
-/// and exact positional arity.
-static FUNCTIONS: LazyLock<Mutex<HashMap<String, (usize, usize)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Registered program functions, indexed in both directions: every generator
+/// and coroutine a direct call creates asks for the name of its entry point.
+#[derive(Default)]
+struct Registry {
+    /// Python-visible name to wrapper entry point and exact positional arity.
+    by_name: HashMap<Arc<str>, (usize, usize)>,
+    by_entry: HashMap<usize, Arc<str>>,
+}
 
-fn functions() -> MutexGuard<'static, HashMap<String, (usize, usize)>> {
+static FUNCTIONS: LazyLock<Mutex<Registry>> = LazyLock::new(Mutex::default);
+
+fn functions() -> MutexGuard<'static, Registry> {
     FUNCTIONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -35,7 +41,7 @@ fn functions() -> MutexGuard<'static, HashMap<String, (usize, usize)>> {
 /// started exactly like a generated function, so its entry point must be
 /// resolvable by name before the module body registers user functions.
 pub(crate) fn reset() {
-    functions().clear();
+    *functions() = Registry::default();
     register(
         crate::pool::WORKER_NAME,
         crate::pool::pool_worker_entry as *const () as usize,
@@ -48,7 +54,14 @@ pub(crate) fn register(name: &str, wrapper: usize, arity: usize) {
     if wrapper == 0 {
         return;
     }
-    functions().insert(name.to_string(), (wrapper, arity));
+    let name: Arc<str> = name.into();
+    let mut registry = functions();
+    if let Some((replaced, _)) = registry.by_name.insert(name.clone(), (wrapper, arity)) {
+        if registry.by_entry.get(&replaced) == Some(&name) {
+            registry.by_entry.remove(&replaced);
+        }
+    }
+    registry.by_entry.insert(wrapper, name);
 }
 
 /// ABI-side registration: copies the name out of generated stack storage.
@@ -74,15 +87,15 @@ pub(crate) fn register_from_abi(
 
 /// Resolves a registered function to its wrapper address and arity.
 pub(crate) fn lookup(name: &str) -> Option<(usize, usize)> {
-    functions().get(name).copied()
+    functions().by_name.get(name).copied()
 }
 
 /// Resolves a wrapper entry point back to its registered function name.
 pub(crate) fn name_for_entry(entry: usize) -> Option<String> {
     functions()
-        .iter()
-        .find(|(_, (wrapper, _))| *wrapper == entry)
-        .map(|(name, _)| name.clone())
+        .by_entry
+        .get(&entry)
+        .map(|name| name.to_string())
 }
 
 /// Every registered function as `(name, wrapper, arity)`, sorted by name.
@@ -91,8 +104,9 @@ pub(crate) fn name_for_entry(entry: usize) -> Option<String> {
 /// holding the registry lock while user code runs.
 pub(crate) fn registered() -> Vec<(String, usize, usize)> {
     let mut entries: Vec<(String, usize, usize)> = functions()
+        .by_name
         .iter()
-        .map(|(name, (wrapper, arity))| (name.clone(), *wrapper, *arity))
+        .map(|(name, (wrapper, arity))| (name.to_string(), *wrapper, *arity))
         .collect();
     entries.sort_by(|left, right| left.0.cmp(&right.0));
     entries
@@ -167,6 +181,7 @@ fn run_payload(path: &Path) -> Result<i32, String> {
         crate::modules::atexit::shutdown();
         Ok(code)
     } else {
+        crate::modules::atexit::shutdown();
         Ok(0)
     }
 }
@@ -181,7 +196,6 @@ mod tests {
     static LAST_ARG: AtomicI64 = AtomicI64::new(-1);
 
     extern "C" fn test_worker(argv: *const i64) -> i64 {
-        crate::modules::atexit::shutdown();
         // SAFETY: the test registers this wrapper with arity 1.
         let args = unsafe { std::slice::from_raw_parts(argv, 1) };
         let arg = value::as_integer(args[0]).unwrap_or(-1);
@@ -202,6 +216,23 @@ mod tests {
         assert_eq!(lookup("zero"), None);
         reset();
         assert_eq!(lookup("worker"), None);
+    }
+
+    #[test]
+    fn entries_resolve_to_the_name_registered_last() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reset();
+        register("first", 0x1000, 1);
+        assert_eq!(name_for_entry(0x1000).as_deref(), Some("first"));
+        // Registering the name again moves it to its new entry point.
+        register("first", 0x2000, 1);
+        assert_eq!(name_for_entry(0x1000), None);
+        assert_eq!(name_for_entry(0x2000).as_deref(), Some("first"));
+        assert_eq!(name_for_entry(0x3000), None);
+        reset();
+        assert_eq!(name_for_entry(0x2000), None);
     }
 
     #[test]

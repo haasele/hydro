@@ -389,7 +389,8 @@ pub(crate) unsafe fn call_method(
         }
     }
     if let (Some(site), Some(state)) = (site, value::as_instance(obj)) {
-        if site.matches(state.class) {
+        // Profilers see calls of runtime methods only on the ordinary path.
+        if site.matches(state.class) && !crate::abi::trace_line_active() {
             // SAFETY: forwarded from the caller.
             if let Some(result) = unsafe { site.call_native(obj, argc, argv) } {
                 return result;
@@ -438,6 +439,48 @@ pub(crate) unsafe fn call_method(
     }
     // SAFETY: forwarded from the caller.
     unsafe { call_method_miss(obj, name, len, argc, argv, cache) }
+}
+
+/// `await obj.name(args...)` when the site has cached a plain `async def`
+/// method. `None` means that nothing ran and the ordinary call is needed.
+///
+/// # Safety
+/// See [`call_method`].
+pub(crate) unsafe fn await_method(
+    obj: i64,
+    name: *const u8,
+    len: usize,
+    argc: usize,
+    argv: *const i64,
+    cache: *const SiteCache,
+) -> Option<i64> {
+    // SAFETY: forwarded from the caller.
+    let site = unsafe { site(cache) }?;
+    let state = value::as_instance(obj)?;
+    let shape = site.shape.load(Ordering::Relaxed);
+    if !site.matches(state.class)
+        || shape & NATIVE_SITE != 0
+        || site.entry.load(Ordering::Relaxed) != 0
+    {
+        return None;
+    }
+    let unshadowed = match state.attrs.inline_shape_len() {
+        Some(shape_len) => shape_len == (shape >> 32) as usize,
+        // SAFETY: forwarded from the caller.
+        None => {
+            unsafe { name_bytes(name, len) }.is_some_and(|bytes| state.attrs.generic_lacks(bytes))
+        }
+    };
+    if !unshadowed || (argc != 0 && argv.is_null()) {
+        return None;
+    }
+    let args = if argc == 0 {
+        &[][..]
+    } else {
+        // SAFETY: `argv` holds `argc` readable values.
+        unsafe { std::slice::from_raw_parts(argv, argc) }
+    };
+    crate::fiber::await_function(site.payload.load(Ordering::Relaxed), Some(obj), args)
 }
 
 #[inline(never)]
