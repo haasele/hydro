@@ -65,6 +65,12 @@ const KIND_STR: u32 = 0;
 const KIND_FLOAT: u32 = 1;
 const KIND_LIST: u32 = 3;
 const KIND_TUPLE: u32 = 6;
+const KIND_INSTANCE: u32 = 30;
+/// `InstanceState` payload fields read by the inlined attribute cache.
+const INSTANCE_CLASS_OFFSET: i32 = 0;
+const INSTANCE_GENERIC_OFFSET: i32 = 64;
+/// `value::INLINE_ATTR_UNSET`: the slot holds no attribute.
+const INLINE_ATTR_UNSET: i64 = 3;
 const OBJ_KIND_OFFSET: i32 = 0;
 /// `HydroObj::data` pointer; a plain heap float stores its `f64` payload at
 /// offset 0 of that block.
@@ -205,6 +211,9 @@ struct StaticData {
     entries: HashMap<Vec<u8>, (DataId, usize)>,
     /// Number of static frame metadata blobs declared so far.
     frame_meta_count: usize,
+    site_cache_count: usize,
+    /// One slot-pointer word per `(module, name)` global read by the module.
+    global_cells: HashMap<(String, String), DataId>,
 }
 
 impl StaticData {
@@ -212,6 +221,8 @@ impl StaticData {
         Self {
             entries: HashMap::new(),
             frame_meta_count: 0,
+            site_cache_count: 0,
+            global_cells: HashMap::new(),
         }
     }
 
@@ -239,6 +250,47 @@ impl StaticData {
             .map_err(|e| module_error(&format!("cannot define byte constant {name}"), e))?;
         self.entries.insert(bytes.to_vec(), (id, len));
         Ok((id, len))
+    }
+
+    /// Reserves one zero-initialised, writable inline cache
+    /// (`hydro_runtime::abi::SiteCache`) for an attribute or method site.
+    fn global_cell<M: Module>(
+        &mut self,
+        module: &mut M,
+        owner: &str,
+        global: &str,
+    ) -> Result<DataId, CodegenError> {
+        let key = (owner.to_string(), global.to_string());
+        if let Some(&id) = self.global_cells.get(&key) {
+            return Ok(id);
+        }
+        let name = format!("__hydro_global_cell_{}", self.global_cells.len());
+        let id = module
+            .declare_data(&name, Linkage::Local, true, false)
+            .map_err(|e| module_error(&format!("cannot declare global cell {name}"), e))?;
+        let mut data = DataDescription::new();
+        data.define_zeroinit(8);
+        data.set_align(8);
+        module
+            .define_data(id, &data)
+            .map_err(|e| module_error(&format!("cannot define global cell {name}"), e))?;
+        self.global_cells.insert(key, id);
+        Ok(id)
+    }
+
+    fn site_cache<M: Module>(&mut self, module: &mut M) -> Result<DataId, CodegenError> {
+        let name = format!("__hydro_site_cache_{}", self.site_cache_count);
+        self.site_cache_count += 1;
+        let id = module
+            .declare_data(&name, Linkage::Local, true, false)
+            .map_err(|e| module_error(&format!("cannot declare inline cache {name}"), e))?;
+        let mut data = DataDescription::new();
+        data.define_zeroinit(hydro_runtime::abi::SITE_CACHE_SIZE);
+        data.set_align(8);
+        module
+            .define_data(id, &data)
+            .map_err(|e| module_error(&format!("cannot define inline cache {name}"), e))?;
+        Ok(id)
     }
 
     /// Materialise one function's static frame metadata blob.
@@ -319,6 +371,7 @@ struct Runtime {
     char_cache: DataId,
     trace_line_active: DataId,
     attribute_overrides: DataId,
+    class_epoch: DataId,
     str_new: FuncId,
     /// Internal string accumulator (`StrBuilderNew/Append/Finish`).
     str_builder_new: FuncId,
@@ -455,9 +508,12 @@ struct Runtime {
     extension_call: FuncId,
     extension_get: FuncId,
     getattr: FuncId,
-    plain_method_receiver: FuncId,
+    getattr_ic: FuncId,
+    global_get_cell: FuncId,
+    setattr_ic: FuncId,
+    method_ic: FuncId,
+    plain_method_receiver_ic: FuncId,
     hasattr: FuncId,
-    setattr: FuncId,
     /// Direct guarded entries for statically named builtin calls.
     isinstance: FuncId,
     issubclass: FuncId,
@@ -563,10 +619,12 @@ impl Runtime {
         let char_cache = declare_data_symbol(module, "HYDRO_CHAR_CACHE")?;
         let trace_line_active = declare_data_symbol(module, "HYDRO_TRACE_LINE_ACTIVE")?;
         let attribute_overrides = declare_data_symbol(module, "HYDRO_ATTRIBUTE_OVERRIDES")?;
+        let class_epoch = declare_data_symbol(module, "HYDRO_CLASS_EPOCH")?;
         Ok(Runtime {
             char_cache,
             trace_line_active,
             attribute_overrides,
+            class_epoch,
             str_new: declare_runtime(module, "hydro_str_new", &[ptr, ptr], Some(i64t))?,
             // String accumulator for a proved `s += ...` loop: build (seed,
             // value) -> builder, append (builder, value) -> builder, finish
@@ -978,15 +1036,39 @@ impl Runtime {
             )?,
             // `name_len` is a `size_t` in the ABI: pointer-width.
             getattr: declare_runtime(module, "hydro_getattr", &[i64t, ptr, ptr], Some(i64t))?,
-            plain_method_receiver: declare_runtime(
+            global_get_cell: declare_runtime(
                 module,
-                "hydro_plain_method_receiver",
-                &[i64t, ptr, ptr],
+                "hydro_global_get_cell",
+                &[ptr, ptr, ptr, ptr, ptr],
+                Some(i64t),
+            )?,
+            // The `_ic` variants take the site's inline cache as last argument.
+            getattr_ic: declare_runtime(
+                module,
+                "hydro_getattr_ic",
+                &[i64t, ptr, ptr, ptr],
+                Some(i64t),
+            )?,
+            setattr_ic: declare_runtime(
+                module,
+                "hydro_setattr_ic",
+                &[i64t, ptr, ptr, i64t, ptr],
+                Some(i64t),
+            )?,
+            method_ic: declare_runtime(
+                module,
+                "hydro_method_ic",
+                &[i64t, ptr, ptr, ptr, ptr, ptr],
+                Some(i64t),
+            )?,
+            plain_method_receiver_ic: declare_runtime(
+                module,
+                "hydro_plain_method_receiver_ic",
+                &[i64t, ptr, ptr, ptr],
                 Some(i32t),
             )?,
             hasattr: declare_runtime(module, "hydro_hasattr", &[i64t, ptr, ptr], Some(i64t))?,
             // `name_len` is a `size_t` in the ABI: pointer-width.
-            setattr: declare_runtime(module, "hydro_setattr", &[i64t, ptr, ptr, i64t], Some(i64t))?,
             isinstance: declare_runtime(module, "hydro_isinstance", &[i64t, i64t], Some(i64t))?,
             issubclass: declare_runtime(module, "hydro_issubclass", &[i64t, i64t], Some(i64t))?,
             callable: declare_runtime(module, "hydro_callable", &[i64t], Some(i64t))?,
@@ -4022,6 +4104,25 @@ fn expr_is_pure_arith_reads(expr: &Expr) -> bool {
     }
 }
 
+/// The operand of a one-argument `math.sqrt(x)` whose type is not statically
+/// `int` (that case has its own lowering).
+fn math_sqrt_argument(expr: &Expr) -> Option<&Expr> {
+    match &expr.kind {
+        ExprKind::ModuleCall {
+            module,
+            function,
+            args,
+            keywords,
+        } if module.as_str() == "math" && function.as_str() == "sqrt" && keywords.is_empty() => {
+            match args.as_slice() {
+                [argument] if argument.ty != Type::Int => Some(argument),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The fused `**` fast paths, recognised only for these literal exponents.
 fn fused_pow_exponent(rhs: &Expr) -> Option<FusedPowExp> {
     match &rhs.kind {
@@ -6614,6 +6715,21 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 let guarded_int = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod)
                     && matches!(target_ty, Some(Type::Int) | Some(Type::Any) | None)
                     && matches!(value_ty, Type::Int | Type::Any);
+                // `x[i] -= a * b`: the operand types are only known at run time.
+                // An arithmetic right-hand side stays unboxed through the fused
+                // path, which checks for floats first and then for tagged ints.
+                let fused_any = guarded_int
+                    && *op != BinOp::Mod
+                    && target_ty != Some(Type::Int)
+                    && matches!(
+                        &value.kind,
+                        ExprKind::Bin {
+                            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div,
+                            ..
+                        }
+                    )
+                    && value_ty != Type::Int;
+                let guarded_int = guarded_int && !fused_any;
                 let const_delta = if guarded_int {
                     match &value.kind {
                         ExprKind::Const(Const::Int(payload)) => {
@@ -7139,8 +7255,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 let (name_ptr, name_len) = self.static_bytes(name.as_bytes())?;
                 let object = self.builder.use_var(object_holder);
                 let value = self.builder.use_var(value_holder);
-                let id = self.runtime.setattr;
-                let _ = self.call_rt(id, &[object, name_ptr, name_len, value])?;
+                let cache = self.site_cache()?;
+                let id = self.runtime.setattr_ic;
+                let _ = self.call_rt(id, &[object, name_ptr, name_len, value, cache])?;
                 self.emit_exc_check()?;
             }
             StmtKind::Unpack { targets, value } => {
@@ -7186,6 +7303,27 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                             }
                         }
                         self.scratch_release(mark)?;
+                    }
+                    // `self.a, self.b = a, b`: same elimination for targets
+                    // that evaluate a receiver. Every element is parked before
+                    // the first target binds, as CPython's stack does.
+                    Some(items)
+                        if targets.len() == items.len()
+                            && !targets.iter().any(|target| {
+                                matches!(target, UnpackTarget::Star(_) | UnpackTarget::Nested(_))
+                            }) =>
+                    {
+                        let mut holders = Vec::with_capacity(items.len());
+                        for item in items {
+                            let item_value = self.lower_expr(item)?;
+                            let holder = self.temp_var()?;
+                            self.define_var(holder, item_value)?;
+                            holders.push(holder);
+                        }
+                        for (target, holder) in targets.iter().zip(holders) {
+                            let item_value = self.builder.use_var(holder);
+                            self.bind_unpack_target(target, item_value)?;
+                        }
                     }
                     _ => {
                         let lowered_variant = if literal_items.is_none() && simple_targets {
@@ -9690,7 +9828,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 let (name_ptr, name_len) = self.static_bytes(name.as_bytes())?;
                 let object = self.builder.use_var(object_holder);
                 let value = self.builder.use_var(value_holder);
-                let _ = self.call_rt(self.runtime.setattr, &[object, name_ptr, name_len, value])?;
+                let cache = self.site_cache()?;
+                let id = self.runtime.setattr_ic;
+                let _ = self.call_rt(id, &[object, name_ptr, name_len, value, cache])?;
                 self.emit_exc_check()?;
             }
             UnpackTarget::Subscript { object, index } => {
@@ -11246,6 +11386,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     }
 
     fn lower_fused(&mut self, expr: &'a Expr) -> Result<FusedResult, CodegenError> {
+        if let Some(argument) = math_sqrt_argument(expr) {
+            return self.lower_fused_sqrt(argument);
+        }
         if let ExprKind::Bin { op, lhs, rhs } = &expr.kind {
             let both_static_int = lhs.ty == Type::Int && rhs.ty == Type::Int;
             if !both_static_int {
@@ -11550,7 +11693,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     ));
                 }
             },
-            FusedCombineMode::Inplace => self.lower_inplace_binop(op, lhs_box, rhs_box)?,
+            FusedCombineMode::Inplace => match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                    self.lower_inplace_int_arith(op, lhs_box, rhs_box)?
+                }
+                _ => self.lower_inplace_binop(op, lhs_box, rhs_box)?,
+            },
         };
         self.scratch_release(slow_mark)?;
         let not_ok = self.builder.ins().iconst(types::I8, 0);
@@ -11576,6 +11724,111 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 ));
             }
             (params[0], params[1], params[2], params[3])
+        };
+        Ok(FusedResult {
+            fast_ok,
+            fast_val,
+            is_float,
+            boxed,
+            origin: FusedOrigin::Computed,
+            needs_root: true,
+        })
+    }
+
+    /// `math.sqrt(x)` as an unboxed operand.
+    ///
+    /// The fast branch takes a plain float or tagged int that is not negative
+    /// (NaN compares false and takes the slow branch too) while no `math`
+    /// attribute is overridden; everything else calls the module function,
+    /// which raises the domain error or converts the operand.
+    fn lower_fused_sqrt(&mut self, argument: &'a Expr) -> Result<FusedResult, CodegenError> {
+        let base = self.lower_fused(argument)?;
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I8);
+        self.builder.append_block_param(join, types::F64);
+        self.builder.append_block_param(join, types::I8);
+        self.builder.append_block_param(join, types::I64);
+        let fast_block = self.builder.create_block();
+        let slow_block = self.builder.create_block();
+
+        let zero = self.builder.ins().f64const(0.0);
+        let in_domain = self
+            .builder
+            .ins()
+            .fcmp(FloatCC::GreaterThanOrEqual, base.fast_val, zero);
+        let overrides = self.data_addr(self.runtime.attribute_overrides);
+        let overrides = self.load_word(overrides, 0);
+        let overrides = self
+            .builder
+            .ins()
+            .band_imm(overrides, hydro_runtime::abi::OVERRIDE_MATH as i64);
+        let no_override = self.builder.ins().icmp_imm(IntCC::Equal, overrides, 0);
+        let condition = self.builder.ins().band(base.fast_ok, in_domain);
+        let condition = self.builder.ins().band(condition, no_override);
+        self.builder
+            .ins()
+            .brif(condition, fast_block, &[], slow_block, &[]);
+
+        self.switch_to(fast_block);
+        let root = self.builder.ins().sqrt(base.fast_val);
+        let yes = self.builder.ins().iconst(types::I8, 1);
+        let none = self.none();
+        self.builder.ins().jump(
+            join,
+            &[
+                ir::BlockArg::from(yes),
+                ir::BlockArg::from(root),
+                ir::BlockArg::from(yes),
+                ir::BlockArg::from(none),
+            ],
+        );
+        self.terminated = true;
+
+        self.switch_to(slow_block);
+        let mark = self.scratch_mark();
+        if base.needs_root {
+            self.scratch_push(base.boxed)?;
+        }
+        let argument_base = self.scratch_mark();
+        let boxed = self.materialize_fused(base)?;
+        self.scratch_push(boxed)?;
+        let (module_ptr, module_len) = self.static_bytes(b"math")?;
+        let (function_ptr, function_len) = self.static_bytes(b"sqrt")?;
+        let argc = self.builder.ins().iconst(self.ptr_ty, 1);
+        let argv = self.scratch_array_ptr(argument_base, 1)?;
+        let id = self.runtime.module_call;
+        let slow_val = self.call_rt(
+            id,
+            &[
+                module_ptr,
+                module_len,
+                function_ptr,
+                function_len,
+                argc,
+                argv,
+            ],
+        )?;
+        self.scratch_release(mark)?;
+        self.emit_exc_check()?;
+        let no = self.builder.ins().iconst(types::I8, 0);
+        let zero = self.builder.ins().f64const(0.0);
+        self.builder.ins().jump(
+            join,
+            &[
+                ir::BlockArg::from(no),
+                ir::BlockArg::from(zero),
+                ir::BlockArg::from(no),
+                ir::BlockArg::from(slow_val),
+            ],
+        );
+        self.terminated = true;
+
+        self.switch_to(join);
+        let params = self.builder.block_params(join);
+        let [fast_ok, fast_val, is_float, boxed] = *params else {
+            return Err(CodegenError::new(
+                "internal error: fused sqrt join has wrong arity",
+            ));
         };
         Ok(FusedResult {
             fast_ok,
@@ -12928,6 +13181,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         }
         match function {
             "sqrt" if args[0].ty == Type::Int => self.lower_int_sqrt(&args[0]).map(Some),
+            "sqrt" => {
+                let root = self.lower_fused_sqrt(&args[0])?;
+                self.finish_fused(root).map(Some)
+            }
             "floor" => {
                 let ExprKind::ModuleCall {
                     module: inner_module,
@@ -13128,14 +13385,55 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         Ok(result)
     }
 
-    /// Lower a module-global read to `hydro_global_get`.
+    /// Lower a module-global read.
+    ///
+    /// The binding's storage slot is resolved once by `hydro_global_get_cell`
+    /// and read directly afterwards. A deleted binding (`SLOT_MISSING`) and a
+    /// module with a live `globals()` view keep taking the runtime call.
     fn lower_global_get(&mut self, module: &str, name: &str) -> Result<Value, CodegenError> {
+        let cell = self
+            .static_data
+            .global_cell(&mut *self.module, module, name)?;
+        let cell = self.data_addr(cell);
+        let resolved = self.builder.create_block();
+        let bound = self.builder.create_block();
+        let slow = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+
+        let slot = self.load_word(cell, 0);
+        self.builder.ins().brif(slot, resolved, &[], slow, &[]);
+
+        self.switch_to(resolved);
+        let view = self.load_byte_u64(slot, hydro_runtime::abi::GLOBAL_SLOT_VIEW_OFFSET as i32);
+        self.builder.ins().brif(view, slow, &[], bound, &[]);
+
+        self.switch_to(bound);
+        let value = self.load_word(slot, 0);
+        let missing =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::Equal, value, hydro_runtime::abi::SLOT_MISSING);
+        self.builder
+            .ins()
+            .brif(missing, slow, &[], join, &[ir::BlockArg::from(value)]);
+        self.terminated = true;
+
+        self.switch_to(slow);
         let (module_ptr, module_len) = self.module_name_args(module)?;
         let (name_ptr, name_len) = self.module_name_args(name)?;
-        let id = self.runtime.global_get;
-        let result = self.call_rt(id, &[module_ptr, module_len, name_ptr, name_len])?;
+        let id = self.runtime.global_get_cell;
+        let result = self.call_rt(id, &[module_ptr, module_len, name_ptr, name_len, cell])?;
         self.emit_exc_check()?;
-        Ok(result)
+        self.builder.ins().jump(join, &[ir::BlockArg::from(result)]);
+        self.terminated = true;
+
+        self.switch_to(join);
+        self.builder
+            .block_params(join)
+            .first()
+            .copied()
+            .ok_or_else(|| CodegenError::new("internal error: global join has no parameter"))
     }
 
     /// Lower a module-global store to `hydro_global_set`, which returns `None`.
@@ -13236,12 +13534,96 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let mark = self.scratch_mark();
         let object = self.lower_expr(object)?;
         self.scratch_push(object)?;
-        let (name_ptr, name_len) = self.static_bytes(name.as_bytes())?;
-        let id = self.runtime.getattr;
-        let result = self.call_rt(id, &[object, name_ptr, name_len])?;
+        if name.starts_with("__") {
+            // Special names have their own lookup rules and are never cached.
+            let (name_ptr, name_len) = self.static_bytes(name.as_bytes())?;
+            let id = self.runtime.getattr;
+            let result = self.call_rt(id, &[object, name_ptr, name_len])?;
+            self.scratch_release(mark)?;
+            self.emit_exc_check()?;
+            return Ok(result);
+        }
+        let result = self.lower_cached_getattr(object, name);
         self.scratch_release(mark)?;
+        result
+    }
+
+    /// Address of a new zero-initialised inline cache for this site.
+    fn site_cache(&mut self) -> Result<Value, CodegenError> {
+        let id = self.static_data.site_cache(&mut *self.module)?;
+        Ok(self.data_addr(id))
+    }
+
+    /// Reads `object.name` through an inline cache: an instance of the cached
+    /// class, under the cached class epoch and with purely inline attributes,
+    /// answers with three compares and a load. Everything else, including an
+    /// unset slot, takes `hydro_getattr_ic`, which also fills the cache.
+    fn lower_cached_getattr(&mut self, object: Value, name: &str) -> Result<Value, CodegenError> {
+        let is_instance = self.builder.create_block();
+        let same_class = self.builder.create_block();
+        let load = self.builder.create_block();
+        let slow = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+
+        let cache = self.site_cache()?;
+        let heap = self.is_heap_value(object);
+        self.builder.ins().brif(heap, is_instance, &[], slow, &[]);
+
+        self.switch_to(is_instance);
+        let object_ptr = self.builder.ins().band_imm(object, !TAG_MASK);
+        let kind = self.load_kind(object_ptr, OBJ_KIND_OFFSET);
+        let instance = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::Equal, kind, i64::from(KIND_INSTANCE));
+        self.builder
+            .ins()
+            .brif(instance, same_class, &[], slow, &[]);
+
+        self.switch_to(same_class);
+        let payload = self.load_word(object_ptr, OBJ_DATA_OFFSET);
+        let class = self.load_word(payload, INSTANCE_CLASS_OFFSET);
+        // Another thread may fill the cache: the class is loaded first and
+        // published last, so a match makes the following loads current.
+        let cached_class = self.load_word(cache, 0);
+        let class_differs = self.builder.ins().bxor(class, cached_class);
+        let epoch_addr = self.data_addr(self.runtime.class_epoch);
+        let epoch = self.load_word(epoch_addr, 0);
+        let cached_epoch = self.load_word(cache, 8);
+        let epoch_differs = self.builder.ins().bxor(epoch, cached_epoch);
+        let generic = self.load_word(payload, INSTANCE_GENERIC_OFFSET);
+        let differs = self.builder.ins().bor(class_differs, epoch_differs);
+        let differs = self.builder.ins().bor(differs, generic);
+        self.builder.ins().brif(differs, slow, &[], load, &[]);
+
+        self.switch_to(load);
+        let offset = self.load_word(cache, 16);
+        let slot = self.builder.ins().iadd(payload, offset);
+        let value = self.load_word(slot, 0);
+        let set = self
+            .builder
+            .ins()
+            .icmp_imm(IntCC::NotEqual, value, INLINE_ATTR_UNSET);
+        self.builder
+            .ins()
+            .brif(set, join, &[ir::BlockArg::from(value)], slow, &[]);
+        self.terminated = true;
+
+        self.switch_to(slow);
+        let (name_ptr, name_len) = self.static_bytes(name.as_bytes())?;
+        let id = self.runtime.getattr_ic;
+        let result = self.call_rt(id, &[object, name_ptr, name_len, cache])?;
         self.emit_exc_check()?;
-        Ok(result)
+        self.builder.ins().jump(join, &[ir::BlockArg::from(result)]);
+        self.terminated = true;
+
+        self.switch_to(join);
+        self.builder
+            .block_params(join)
+            .first()
+            .copied()
+            .ok_or_else(|| CodegenError::new("internal error: attribute join has no parameter"))
     }
 
     /// Lower `getattr(object, name[, default])`.
@@ -13933,8 +14315,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.define_var(receiver_holder, receiver)?;
         let (name_ptr, name_len_value) = self.static_bytes(name.as_bytes())?;
 
-        let id = self.runtime.plain_method_receiver;
-        let plain = self.call_rt(id, &[receiver, name_ptr, name_len_value])?;
+        let cache = self.site_cache()?;
+        let id = self.runtime.plain_method_receiver_ic;
+        let plain = self.call_rt(id, &[receiver, name_ptr, name_len_value, cache])?;
         let fast_block = self.builder.create_block();
         let slow_block = self.builder.create_block();
         let join = self.builder.create_block();
@@ -13953,9 +14336,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         }
         let argv = self.scratch_array_ptr(mark, args.len())?;
         let argc = self.builder.ins().iconst(self.ptr_ty, args.len() as i64);
-        let id = self.runtime.method;
+        let id = self.runtime.method_ic;
         let result: Result<Value, CodegenError> =
-            self.call_rt(id, &[receiver, name_ptr, name_len_value, argc, argv]);
+            self.call_rt(id, &[receiver, name_ptr, name_len_value, argc, argv, cache]);
         self.scratch_release(mark)?;
         let result = result?;
         self.emit_exc_check()?;
@@ -14882,6 +15265,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // keeps the common case branch-predicted.
         let overrides = self.data_addr(self.runtime.attribute_overrides);
         let overrides = self.load_word(overrides, 0);
+        let overrides = self
+            .builder
+            .ins()
+            .band_imm(overrides, hydro_runtime::abi::OVERRIDE_BUILTINS as i64);
         let no_override = self.builder.ins().icmp_imm(IntCC::Equal, overrides, 0);
         self.builder
             .ins()
@@ -16400,9 +16787,9 @@ mod tests {
         ));
         let object =
             crate::compile_object(&program).expect("attribute read must lower to hydro_getattr");
-        assert!(runtime_call_sites(&object, "hydro_getattr") > 0);
+        assert!(runtime_call_sites(&object, "hydro_getattr_ic") > 0);
         assert_eq!(
-            runtime_call_sites(&object, "hydro_plain_method_receiver"),
+            runtime_call_sites(&object, "hydro_plain_method_receiver_ic"),
             0
         );
     }
@@ -16429,8 +16816,8 @@ mod tests {
         ));
         let object = crate::compile_object(&program)
             .expect("indirect call of an attribute must lower through the method fast path");
-        assert!(runtime_call_sites(&object, "hydro_plain_method_receiver") > 0);
-        assert!(runtime_call_sites(&object, "hydro_method") > 0);
+        assert!(runtime_call_sites(&object, "hydro_plain_method_receiver_ic") > 0);
+        assert!(runtime_call_sites(&object, "hydro_method_ic") > 0);
     }
 
     #[test]
@@ -18440,8 +18827,8 @@ mod tests {
             "GlobalSet must reference hydro_global_set"
         );
         assert!(
-            runtime_call_sites(&object, "hydro_global_get") > 0,
-            "GlobalGet must reference hydro_global_get"
+            runtime_call_sites(&object, "hydro_global_get_cell") > 0,
+            "GlobalGet must reference hydro_global_get_cell"
         );
     }
 
@@ -19055,7 +19442,7 @@ assert read_len() == 5
         let object = crate::compile_object(&program).expect("dataclass __init__ must lower");
         assert!(!object.is_empty());
         assert!(
-            runtime_call_sites(&object, "hydro_setattr") > 0,
+            runtime_call_sites(&object, "hydro_setattr_ic") > 0,
             "the synthesized __init__ must store its fields"
         );
     }
@@ -19110,7 +19497,7 @@ assert read_len() == 5
             crate::compile_object(&program).expect("unpack targets must lower to object code");
         assert!(!object.is_empty());
         assert!(runtime_call_sites(&object, "hydro_unpack_seq") > 0);
-        assert!(runtime_call_sites(&object, "hydro_setattr") > 0);
+        assert!(runtime_call_sites(&object, "hydro_setattr_ic") > 0);
         assert!(runtime_call_sites(&object, "hydro_subscript_set") > 0);
     }
 

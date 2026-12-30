@@ -6,6 +6,46 @@ wall-clock runs are medians unless stated otherwise. Callgrind instruction count
 are deterministic and are the primary before/after comparison; wall time moves
 with host load and Turbo frequency.
 
+## Call-site caches (2026-12-30)
+
+A 52-program benchmark (CPU, strings, data, objects, serialisation, I/O,
+asyncio, threads and processes), AOT release build against CPython 3.14.10.
+Runs alternated on four performance cores of a lightly loaded desktop; each
+value is the geometric mean of `CPython time / Hydro time`, best of two runs,
+so above 1 means Hydro is faster.
+
+| Category | before | after |
+|---|---:|---:|
+| cpu | 1.37 | 1.54 |
+| strings | 1.33 | 1.34 |
+| data | 0.99 | 1.08 |
+| objects | 0.42 | 0.70 |
+| serialize | 0.92 | 0.94 |
+| io | 0.51 | 0.59 |
+| async | 0.36 | 0.38 |
+| concurrency | 0.63 | 0.66 |
+| all | 0.73 | 0.83 |
+
+What changed:
+
+1. Every attribute and method site owns a `SiteCache` (`core/inline_cache.rs`),
+   keyed by class and class epoch. Instances whose attributes left the inline
+   slots are cached by table position, re-checked by name. Native handlers of
+   `list`, `dict`, `str`, `bytes`, `bytearray`, `deque`, `BytesIO`, `StringIO`
+   and `random.Random` are cached the same way.
+2. Global reads load the binding's slot directly. A module with a `globals()`
+   view (any program with a module-level `@dataclass`) scanned the whole
+   dictionary on every read; it now remembers the entry's position.
+3. `HYDRO_ATTRIBUTE_OVERRIDES` is a set of flags per module. Importing
+   `asyncio` used to disable the inline `len` and `math.sqrt` paths.
+4. Set algebra on `int`/`str` elements reuses the stored hashes, float in-place
+   arithmetic on subscripts stays unboxed, and raising reuses location names.
+
+Still slower than CPython, with the cause: `await` of a coroutine allocates and
+switches to a separate fiber (about 4,000 instructions before the body runs),
+generator switches cost several mispredicted returns each, and method calls
+publish a frame record per call.
+
 ## P13 — micro-benchmark regression recovery (2026-12-15)
 
 Bisecting the P13 regression identified `bfaee34` (`wip: session ended, to be

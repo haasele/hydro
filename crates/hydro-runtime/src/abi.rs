@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use num_traits::ToPrimitive;
 
+use crate::core::inline_cache;
 use crate::gc::roots;
 use crate::{builtins, container, exc, fiber, format, heap, iter, methods, modules, ops, value};
 
@@ -13,10 +14,19 @@ use crate::{builtins, container, exc, fiber, format, heap, iter, methods, module
 #[doc(hidden)]
 pub use crate::value::HYDRO_CHAR_CACHE;
 
-/// Exported 0/1 flag (see `globals::HYDRO_ATTRIBUTE_OVERRIDES`) read directly
-/// by generated `len` fast paths before skipping the runtime override check.
+/// Exported flags (see `globals::HYDRO_ATTRIBUTE_OVERRIDES`) read directly by
+/// generated `len` and `math.sqrt` fast paths before skipping the runtime
+/// override check.
 #[doc(hidden)]
-pub use crate::core::globals::HYDRO_ATTRIBUTE_OVERRIDES;
+pub use crate::core::globals::{HYDRO_ATTRIBUTE_OVERRIDES, OVERRIDE_BUILTINS, OVERRIDE_MATH};
+
+/// Current class epoch, compared by the inlined attribute caches.
+#[doc(hidden)]
+pub use crate::core::value::HYDRO_CLASS_EPOCH;
+
+#[doc(hidden)]
+pub use crate::core::globals::{GlobalSlot, GLOBAL_SLOT_VIEW_OFFSET, SLOT_MISSING};
+pub use crate::core::inline_cache::{SiteCache, SITE_CACHE_SIZE};
 
 /// Non-zero while any thread has a `sys.settrace` or `sys.setprofile`
 /// callback installed.
@@ -2010,6 +2020,113 @@ pub extern "C" fn hydro_delete_slice(obj: i64, start: i64, stop: i64, step: i64)
 #[no_mangle]
 pub extern "C" fn hydro_getattr(obj: i64, name: *const c_uchar, name_len: usize) -> i64 {
     methods::getattr(obj, name, name_len)
+}
+
+/// [`hydro_global_get`] that remembers the binding's storage slot in `cell`,
+/// so generated code reads later values with one load.
+///
+/// While the module has a `globals()` view generated code keeps calling here
+/// and the slot answers as long as store and view agree. A deleted binding
+/// leaves a `SLOT_MISSING` value behind, which sends generated
+/// code back here to find the new slot.
+///
+/// # Safety
+/// `cell` is null or the module's zero-initialised, 8-byte aligned word for
+/// this name, which lives as long as the generated code.
+#[no_mangle]
+pub unsafe extern "C" fn hydro_global_get_cell(
+    module_ptr: *const c_uchar,
+    module_len: usize,
+    name_ptr: *const c_uchar,
+    name_len: usize,
+    cell: *const std::sync::atomic::AtomicPtr<GlobalSlot>,
+) -> i64 {
+    // SAFETY: forwarded from the ABI contract.
+    let Some(cell) = (unsafe { cell.as_ref() }) else {
+        return hydro_global_get(module_ptr, module_len, name_ptr, name_len);
+    };
+    // SAFETY: the cell only ever holds a leaked, never freed slot.
+    let known = unsafe { cell.load(std::sync::atomic::Ordering::Acquire).as_ref() };
+    if let Some(value) = known.and_then(GlobalSlot::agreed_view_value) {
+        return value;
+    }
+    let value = hydro_global_get(module_ptr, module_len, name_ptr, name_len);
+    if let (Some(module), Some(name)) = (
+        required_name_ref(module_ptr, module_len),
+        required_name_ref(name_ptr, name_len),
+    ) {
+        if let Some(slot) = crate::core::globals::slot(&module, &name) {
+            slot.remember_view();
+            let slot = std::ptr::from_ref(slot).cast_mut();
+            cell.store(slot, std::sync::atomic::Ordering::Release);
+        }
+    }
+    value
+}
+
+/// [`hydro_getattr`] for a site with an inline cache: generated code calls it
+/// after its inlined check missed.
+///
+/// # Safety
+/// `cache` is null or the site's zero-initialised, 8-byte aligned
+/// [`SiteCache`], which lives as long as the generated code.
+#[no_mangle]
+pub unsafe extern "C" fn hydro_getattr_ic(
+    obj: i64,
+    name: *const c_uchar,
+    name_len: usize,
+    cache: *const SiteCache,
+) -> i64 {
+    // SAFETY: forwarded from the ABI contract.
+    unsafe { inline_cache::getattr(obj, name, name_len, cache) }
+}
+
+/// [`hydro_setattr`] for a site with an inline cache.
+///
+/// # Safety
+/// See [`hydro_getattr_ic`].
+#[no_mangle]
+pub unsafe extern "C" fn hydro_setattr_ic(
+    obj: i64,
+    name: *const c_uchar,
+    name_len: usize,
+    new_value: i64,
+    cache: *const SiteCache,
+) -> i64 {
+    // SAFETY: forwarded from the ABI contract.
+    unsafe { inline_cache::setattr(obj, name, name_len, new_value, cache) }
+}
+
+/// [`hydro_plain_method_receiver`] for a site with an inline cache.
+///
+/// # Safety
+/// See [`hydro_getattr_ic`].
+#[no_mangle]
+pub unsafe extern "C" fn hydro_plain_method_receiver_ic(
+    obj: i64,
+    name: *const c_uchar,
+    name_len: usize,
+    cache: *const SiteCache,
+) -> i32 {
+    // SAFETY: forwarded from the ABI contract.
+    i32::from(unsafe { inline_cache::plain_method_receiver(obj, name, name_len, cache) })
+}
+
+/// [`hydro_method`] for a site with an inline cache.
+///
+/// # Safety
+/// See [`hydro_getattr_ic`]; `argv` holds `argc` values rooted by the caller.
+#[no_mangle]
+pub unsafe extern "C" fn hydro_method_ic(
+    obj: i64,
+    name: *const c_uchar,
+    name_len: usize,
+    argc: usize,
+    argv: *const i64,
+    cache: *const SiteCache,
+) -> i64 {
+    // SAFETY: forwarded from the ABI contract.
+    unsafe { inline_cache::call_method(obj, name, name_len, argc, argv, cache) }
 }
 
 /// `hasattr(obj, name)`: a bool. Only `AttributeError` is swallowed.

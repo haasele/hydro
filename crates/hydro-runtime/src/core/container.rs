@@ -657,6 +657,20 @@ impl DictData {
     /// directly from the borrowed text (`sys.modules` lookups run in tight
     /// loops and must not scan or allocate).
     pub(crate) fn get_str(&self, target: &str) -> Option<i64> {
+        self.find_str(target)
+            .map(|position| self.entries[position].1)
+    }
+
+    /// Value at a position [`Self::find_str`] returned earlier, if the entry
+    /// there still belongs to `target`.
+    #[inline]
+    pub(crate) fn str_entry_at(&self, position: usize, target: &str) -> Option<i64> {
+        let &(key, value) = self.entries.get(position)?;
+        (value::as_str(key) == Some(target)).then_some(value)
+    }
+
+    /// Position of the string key `target`.
+    pub(crate) fn find_str(&self, target: &str) -> Option<usize> {
         if self.table.is_empty() {
             return None;
         }
@@ -669,11 +683,10 @@ impl DictData {
                 return None;
             }
             let position = (stored - 1) as usize;
-            if self.hashes[position] == hash {
-                let (key, value) = self.entries[position];
-                if value::as_str(key) == Some(target) {
-                    return Some(value);
-                }
+            if self.hashes[position] == hash
+                && value::as_str(self.entries[position].0) == Some(target)
+            {
+                return Some(position);
             }
             slot = (slot + 1) & mask;
         }
@@ -941,6 +954,80 @@ pub(crate) struct SetData {
 }
 
 impl SetData {
+    /// An empty indexed set with room for `capacity` elements.
+    fn with_capacity(capacity: usize) -> SetData {
+        let mut data = SetData {
+            items: Vec::with_capacity(capacity),
+            dead: Vec::with_capacity(capacity),
+            hashes: Vec::with_capacity(capacity),
+            table: Vec::new(),
+            indexed: true,
+            live: 0,
+            dead_count: 0,
+        };
+        if capacity > 0 {
+            data.rebuild_table((capacity * 2).next_power_of_two().max(8));
+        }
+        data
+    }
+
+    /// Live elements with their stored hashes. The set must be indexed.
+    fn hashed_items(&self) -> impl Iterator<Item = (i64, u64)> + '_ {
+        self.items
+            .iter()
+            .zip(&self.hashes)
+            .enumerate()
+            .filter(|&(position, _)| !self.is_dead(position))
+            .map(|(_, (&item, &hash))| (item, hash))
+    }
+
+    /// Set algebra on the stored hashes, for operands whose elements compare
+    /// without running user code; `None` leaves the operation to the generic
+    /// element-by-element path.
+    fn plain_operation(op: SetOp, left: &SetData, right: &SetData) -> Option<SetData> {
+        let plain = |data: &SetData| {
+            data.indexed
+                && data.items.iter().all(|&item| {
+                    value::is_int(item)
+                        || value::is_special(item)
+                        || value::plain_str_view(item).is_some()
+                })
+        };
+        if !plain(left) || !plain(right) {
+            return None;
+        }
+        let in_left = |&(item, hash): &(i64, u64)| left.find_hashed(hash, item).is_some();
+        let in_right = |&(item, hash): &(i64, u64)| right.find_hashed(hash, item).is_some();
+        let mut result = SetData::with_capacity(match op {
+            SetOp::And => left.live.min(right.live),
+            SetOp::Or => left.live.max(right.live),
+            SetOp::Sub | SetOp::Xor => 0,
+        });
+        let mut extend = |items: &mut dyn Iterator<Item = (i64, u64)>| {
+            for (item, hash) in items {
+                result.push_hashed(item, hash);
+            }
+        };
+        match op {
+            // CPython keeps the elements of the smaller operand, the right one
+            // on a tie; it shows when equal elements differ (`3` and `3.0`).
+            SetOp::And if right.live > left.live => {
+                extend(&mut left.hashed_items().filter(in_right));
+            }
+            SetOp::And => extend(&mut right.hashed_items().filter(in_left)),
+            SetOp::Or => {
+                extend(&mut left.hashed_items());
+                extend(&mut right.hashed_items().filter(|entry| !in_left(entry)));
+            }
+            SetOp::Sub => extend(&mut left.hashed_items().filter(|entry| !in_right(entry))),
+            SetOp::Xor => {
+                extend(&mut left.hashed_items().filter(|entry| !in_right(entry)));
+                extend(&mut right.hashed_items().filter(|entry| !in_left(entry)));
+            }
+        }
+        Some(result)
+    }
+
     /// Builds a set from `items`, keeping the first occurrence of each element
     /// under Python equality.
     pub(crate) fn new(items: Vec<i64>) -> SetData {
@@ -2105,6 +2192,20 @@ pub(crate) fn is_set_like(v: i64) -> bool {
 /// mutable `set`. A `dict_keys`/`dict_items` view therefore produces a `set`
 /// even against a frozenset (`frozenset(d) & d.keys()` is a `set`).
 pub(crate) fn set_operation(op: SetOp, a: i64, b: i64) -> Option<i64> {
+    let frozen = value::is_frozen_set(a) && value::is_frozen_set(b);
+    if let (Some(left), Some(right)) = (value::set_data(a), value::set_data(b)) {
+        if let Some(data) = SetData::plain_operation(op, left, right) {
+            // The operands keep the elements alive until the set exists.
+            let roots = crate::heap::root_values(&[a, b]);
+            let result = value::set_from_data(data);
+            crate::heap::release_roots(roots);
+            return Some(if frozen {
+                value::frozenset_from_set(result)
+            } else {
+                result
+            });
+        }
+    }
     let left = set_like_elements(a)?;
     let right = set_like_elements(b)?;
     // The payload views below are borrowed across the result allocation and the
@@ -2124,9 +2225,15 @@ pub(crate) fn set_operation(op: SetOp, a: i64, b: i64) -> Option<i64> {
         Some(data) => data.contains(item),
         None => set_contains(&right, item),
     };
-    let frozen = value::is_frozen_set(a) && value::is_frozen_set(b);
     let result = value::set_new(Vec::new());
     match op {
+        SetOp::And if left_data.is_some() && right_data.is_some() && right.len() <= left.len() => {
+            for &item in &right {
+                if in_left(item) {
+                    insert_set_item(result, item);
+                }
+            }
+        }
         SetOp::And => {
             for &item in &left {
                 if in_right(item) {
@@ -5642,6 +5749,38 @@ mod tests {
 
     fn string(s: &str) -> i64 {
         value::str_from_bytes(s.as_bytes())
+    }
+
+    #[test]
+    fn str_entry_at_checks_the_key_again() {
+        crate::exc::init();
+        let dict = value::dict_new(vec![(string("a"), int(1)), (string("b"), int(2))]);
+        let position = value::dict_data(dict)
+            .and_then(|data| data.find_str("b"))
+            .expect("present key");
+        let entry =
+            |name| value::dict_data(dict).and_then(|data| data.str_entry_at(position, name));
+        assert_eq!(entry("b"), Some(int(2)));
+        assert_eq!(entry("a"), None);
+        dict_set(dict, string("b"), int(5));
+        assert_eq!(entry("b"), Some(int(5)));
+    }
+
+    /// Equal elements of different types: CPython's intersection keeps those
+    /// of the smaller operand and, on a tie, of the right one.
+    #[test]
+    fn set_intersection_keeps_the_element_cpython_keeps() {
+        crate::exc::init();
+        let float = value::float_new(3.0);
+        for extra in [string("x"), tuple(&[int(1)])] {
+            let left = value::set_new(vec![float, extra]);
+            let right = value::set_new(vec![int(3), string("y")]);
+            let both = set_operation(SetOp::And, left, right).expect("two sets");
+            assert_eq!(value::as_set(both), Some(&[int(3)][..]));
+            let larger = value::set_new(vec![int(3), string("y"), string("z")]);
+            let both = set_operation(SetOp::And, left, larger).expect("two sets");
+            assert_eq!(value::as_set(both), Some(&[float][..]));
+        }
     }
 
     fn list(items: &[i64]) -> i64 {

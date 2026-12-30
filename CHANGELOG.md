@@ -30,11 +30,16 @@ initial state of the first runnable core.
 - `bytes` handles store their content inline like `PyBytesObject`, so
   `PyBytes_AS_STRING` and `PyBytes_FromStringAndSize(NULL, n)` work.
 
+- Attribute, method and global reads are cached per call site; see
+  `docs/PERFORMANCE.md`.
+
 ### Fixed
 - A garbage collection could stop a thread that was creating its
   `threading.local` dictionary while holding the container lock; every other
   thread then waited forever. Threads holding that lock no longer park or
   collect.
+- `a & b` of two sets keeps the elements of the smaller operand, as CPython
+  does (visible for `{3.0} & {3}`).
 - A subclass of a class-form `typing.NamedTuple` can override `__new__` and
   call `super().__new__(cls, ...)`; the fields are now set in `__new__` instead
   of `__init__`, and `_make`/`_replace` no longer run a subclass constructor.

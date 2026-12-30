@@ -8209,6 +8209,51 @@ pub(crate) fn deque_syntax_slot_native(obj: i64, op: DequeOp) -> bool {
     deque_native_method_matches(class, name, op)
 }
 
+/// Handler and arity of the hottest exact-deque methods for a call-site cache
+/// that has already checked the receiver's class and the class epoch.
+pub(crate) fn deque_native_plan(
+    instance: &'static value::InstanceState,
+    name: &[u8],
+) -> Option<(crate::core::native_fast::NativeFastHandler, u8, u8)> {
+    if !deque_plain_method_bytes_known(instance, name) {
+        return None;
+    }
+    match name {
+        b"append" => Some((deque_append_native, 1, 1)),
+        b"appendleft" => Some((deque_appendleft_native, 1, 1)),
+        b"popleft" => Some((deque_popleft_native, 0, 0)),
+        b"pop" => Some((deque_pop_native, 0, 0)),
+        _ => None,
+    }
+}
+
+fn deque_push_native(obj: i64, args: &[i64], left: bool) -> Option<i64> {
+    let instance = value::as_instance(obj)?;
+    let item = *args.first()?;
+    let (generation, epoch) = (heap::generation(), value::class_epoch());
+    deque_push_exact_at(obj, instance, item, left, generation, epoch).then_some(NONE)
+}
+
+fn deque_append_native(obj: i64, args: &[i64]) -> Option<i64> {
+    deque_push_native(obj, args, false)
+}
+
+fn deque_appendleft_native(obj: i64, args: &[i64]) -> Option<i64> {
+    deque_push_native(obj, args, true)
+}
+
+fn deque_popleft_native(obj: i64, _args: &[i64]) -> Option<i64> {
+    let instance = value::as_instance(obj)?;
+    let (generation, epoch) = (heap::generation(), value::class_epoch());
+    Some(deque_popleft_exact(obj, instance, generation, epoch))
+}
+
+fn deque_pop_native(obj: i64, _args: &[i64]) -> Option<i64> {
+    let instance = value::as_instance(obj)?;
+    let (generation, epoch) = (heap::generation(), value::class_epoch());
+    Some(deque_pop_exact(obj, instance, NONE, generation, epoch))
+}
+
 /// Maps a raw method-name byte slice to its native deque operation without
 /// UTF-8 decoding; exposed for the `core::methods` dispatcher's fast path.
 fn deque_op_bytes(name: &[u8]) -> Option<DequeOp> {

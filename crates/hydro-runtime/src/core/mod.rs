@@ -11,6 +11,7 @@ pub(crate) mod exc;
 pub(crate) mod fiber;
 pub(crate) mod format;
 pub(crate) mod globals;
+pub(crate) mod inline_cache;
 pub(crate) mod iter;
 pub(crate) mod methods;
 pub(crate) mod native_fast;

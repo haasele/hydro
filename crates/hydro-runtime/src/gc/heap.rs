@@ -2036,6 +2036,26 @@ fn finalizer_method(instance: i64) -> i64 {
     let Some(class) = crate::value::instance_class_value(instance) else {
         return crate::value::NONE;
     };
+    // A sweep asks this for every dead instance, and garbage usually comes in
+    // runs of one class without a finalizer: remember the last such class.
+    let epoch = crate::value::class_epoch();
+    if LAST_WITHOUT_FINALIZER.with(Cell::get) == (class, epoch) {
+        return crate::value::NONE;
+    }
+    let method = finalizer_method_of_class(class);
+    if method == crate::value::NONE {
+        LAST_WITHOUT_FINALIZER.with(|last| last.set((class, epoch)));
+    }
+    method
+}
+
+thread_local! {
+    /// Last class [`finalizer_method`] found without `__del__`, with the class
+    /// epoch that answer belongs to.
+    static LAST_WITHOUT_FINALIZER: Cell<(i64, u64)> = const { Cell::new((0, 0)) };
+}
+
+fn finalizer_method_of_class(class: i64) -> i64 {
     match crate::value::class_lookup(class, "__del__") {
         Some(crate::value::ClassEntry::Method(_, function)) => function,
         // `C.__del__ = f` installs the slot after class creation.

@@ -1823,6 +1823,16 @@ fn call_bound_generated(function: i64, bound: Option<i64>, args: &[i64]) -> i64 
     result
 }
 
+/// Calls a cached method that needs its arguments bound, see
+/// [`cacheable_method`].
+pub(crate) fn call_cached_bound(function: i64, defining: i64, receiver: i64, args: &[i64]) -> i64 {
+    let Some(_recursion) = crate::fiber::enter_python_call() else {
+        return crate::fiber::recursion_error();
+    };
+    let _guard = DefiningClassGuard::enter(defining);
+    call_bound_generated(function, Some(receiver), args)
+}
+
 /// Whether a generated wrapper can take a keyword-free positional call
 /// directly through its generated binder (no dynamic positional defaults and
 /// no keyword-only parameters).
@@ -2473,6 +2483,28 @@ pub(crate) fn call_bound_snapshot(
         // SAFETY: the caller guarantees `argc` initialized values at `argv`.
         unsafe { std::slice::from_raw_parts(argv, argc) }
     };
+    // `m = obj.method; m(...)` on an instance: a plain generated method with
+    // exactly matching arguments needs no binding work.
+    if let Some(state) = value::as_instance(receiver) {
+        if args.len() < DIRECT_BOUND_SLOTS
+            && method_binding_kind(MethodKind::Normal, method) == MethodKind::Normal
+        {
+            if let Some((entry, arity)) = direct_generated_entry(function, Some(args.len() + 1)) {
+                let mut buffer = [NONE; DIRECT_BOUND_SLOTS];
+                buffer[0] = receiver;
+                buffer[1..arity].copy_from_slice(args);
+                let defining = value::function_defining_class(function, state.class, method);
+                let _guard = defining.map(DefiningClassGuard::enter);
+                // The wrapper roots every argument before it allocates.
+                return builtins::call_generated_plain_entry_unguarded(
+                    function,
+                    entry,
+                    arity,
+                    buffer.as_ptr(),
+                );
+            }
+        }
+    }
     let owner = if value::as_class(receiver).is_some() {
         // A descriptor read on a class receives `obj=receiver`,
         // `objtype=type(receiver)`, so a function defined on the metaclass
@@ -7029,6 +7061,9 @@ fn method_plan_with_plain(
     (entry_for_plan(plan), defining, plain)
 }
 
+/// Positional slots (receiver included) of a direct bound-method call.
+const DIRECT_BOUND_SLOTS: usize = 8;
+
 /// Maximum positional slots for the stack-buffer direct method call path.
 const DIRECT_STACK_SLOTS: usize = 32;
 
@@ -8632,6 +8667,144 @@ pub(crate) fn plain_method_receiver_bytes(obj: i64, bytes: &[u8]) -> bool {
         Some(false) => plain_method_receiver_tail_cached(obj, bytes),
         None => plain_method_receiver_instance_miss(obj, class, bytes, heap_generation, epoch),
     }
+}
+
+/// Where an inline cache finds an instance attribute.
+pub(crate) enum CacheableSlot {
+    /// Slot of the class's inline shape.
+    Inline(usize),
+    /// Entry position in the instance's generic table.
+    Generic(usize),
+}
+
+fn cacheable_slot(
+    state: &value::InstanceState,
+    bytes: &[u8],
+    raw_name_ptr: usize,
+) -> Option<CacheableSlot> {
+    if state.attrs.inline_shape_len().is_some() {
+        let slot = state.attrs.inline_lookup_slot_bytes(bytes, raw_name_ptr)?;
+        return Some(CacheableSlot::Inline(slot));
+    }
+    let name = std::str::from_utf8(bytes).ok()?;
+    state
+        .attrs
+        .generic_position(name)
+        .map(CacheableSlot::Generic)
+}
+
+/// Slot an attribute-read cache may use for `obj.<bytes>`: the class is plain
+/// and no data descriptor or hidden slot takes precedence.
+pub(crate) fn cacheable_read_slot(
+    obj: i64,
+    state: &value::InstanceState,
+    bytes: &[u8],
+    raw_name_ptr: usize,
+) -> Option<CacheableSlot> {
+    let (plan, plain, _, _) = get_plan_plain_bytes(state.class, bytes, raw_name_ptr)?;
+    let visible = match plan {
+        GetPlan::Missing | GetPlan::NonData(_) => true,
+        GetPlan::Slot => {
+            std::str::from_utf8(bytes).is_ok_and(|name| !value::instance_slot_is_hidden(obj, name))
+        }
+        GetPlan::DataDescriptor(_) => false,
+    };
+    if !plain || !visible {
+        return None;
+    }
+    cacheable_slot(state, bytes, raw_name_ptr)
+}
+
+/// Slot an attribute-write cache may use for `obj.<bytes> = value`.
+pub(crate) fn cacheable_write_slot(
+    obj: i64,
+    state: &value::InstanceState,
+    bytes: &[u8],
+    raw_name_ptr: usize,
+) -> Option<CacheableSlot> {
+    if !plain_class(state.class) {
+        return None;
+    }
+    let name = std::str::from_utf8(bytes).ok()?;
+    let visible = match compute_set_plan(state.class, name).0 {
+        SetPlan::Write => true,
+        SetPlan::SlotWrite => !value::instance_slot_is_hidden(obj, name),
+        SetPlan::DataDescriptor | SetPlan::Slow | SetPlan::Denied | SetPlan::ReadOnly => false,
+    };
+    if !visible {
+        return None;
+    }
+    cacheable_slot(state, bytes, raw_name_ptr)
+}
+
+/// A method call an inline cache may dispatch directly.
+pub(crate) struct CacheableMethod {
+    pub(crate) function: i64,
+    pub(crate) entry: usize,
+    pub(crate) arity: usize,
+    pub(crate) defining: i64,
+    /// Shape length at lookup time: a longer shape may hold an instance
+    /// attribute that shadows the method.
+    pub(crate) shape_len: usize,
+}
+
+/// Resolves `obj.<bytes>(...)` to a plain generated method that no instance
+/// attribute of the class shape can shadow.
+pub(crate) fn cacheable_method(
+    obj: i64,
+    state: &'static value::InstanceState,
+    bytes: &[u8],
+    raw_name_ptr: usize,
+) -> Option<CacheableMethod> {
+    if !plain_method_receiver_bytes(obj, bytes)
+        || modules::collections::deque_plain_method_bytes_known(state, bytes)
+    {
+        return None;
+    }
+    let shape_len = state.attrs.shape_len()?;
+    if state.attrs.inline_shape_len().is_none() && !state.attrs.generic_lacks(bytes) {
+        return None;
+    }
+    if state
+        .attrs
+        .inline_lookup_slot_bytes(bytes, raw_name_ptr)
+        .is_some()
+    {
+        return None;
+    }
+    let name = std::str::from_utf8(bytes).ok()?;
+    if name == "throw" {
+        return None;
+    }
+    let (entry, defining, plain) = method_plan_plain(state.class, name, raw_name_ptr);
+    let value::ClassEntry::Method(MethodKind::Normal, function) = entry? else {
+        return None;
+    };
+    if !plain {
+        return None;
+    }
+    // Entry 0 marks a method that needs its arguments bound (`async def`,
+    // defaults, `*args`): the lookup is still cacheable.
+    let (entry, arity) = match direct_generated_entry(function, None) {
+        Some(direct) => direct,
+        None => {
+            let func = value::as_function(function)?;
+            if func.signature.is_empty()
+                || func.full_entry == 0
+                || !generated_wrapper_positional(function)
+            {
+                return None;
+            }
+            (0, 0)
+        }
+    };
+    Some(CacheableMethod {
+        function,
+        entry,
+        arity,
+        defining: defining.unwrap_or(NONE),
+        shape_len,
+    })
 }
 
 pub(crate) fn getattr(obj: i64, name: *const u8, name_len: usize) -> i64 {

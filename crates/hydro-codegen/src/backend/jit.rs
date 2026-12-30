@@ -123,16 +123,20 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
         hydro_extension_module_value,
         hydro_deferred_import,
         hydro_global_get,
+        hydro_global_get_cell,
         hydro_global_set,
         hydro_extension_call,
         hydro_extension_get,
         hydro_getattr,
+        hydro_getattr_ic,
         hydro_plain_method_receiver,
+        hydro_plain_method_receiver_ic,
         hydro_hasattr,
         hydro_builtin_hasattr,
         hydro_builtin_getattr_bytes,
         hydro_builtin_getattr,
         hydro_setattr,
+        hydro_setattr_ic,
         hydro_builtin_setattr_bytes,
         hydro_builtin_setattr,
         hydro_isinstance,
@@ -144,6 +148,7 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
         hydro_bind_class_kwargs,
         hydro_exception_class,
         hydro_method,
+        hydro_method_ic,
         hydro_method_kw,
         hydro_call_kw,
         hydro_call_star_kw,
@@ -212,6 +217,10 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
     builder.symbol(
         "HYDRO_ATTRIBUTE_OVERRIDES",
         std::ptr::addr_of!(hydro_runtime::abi::HYDRO_ATTRIBUTE_OVERRIDES) as *const u8,
+    );
+    builder.symbol(
+        "HYDRO_CLASS_EPOCH",
+        std::ptr::addr_of!(hydro_runtime::abi::HYDRO_CLASS_EPOCH) as *const u8,
     );
 }
 

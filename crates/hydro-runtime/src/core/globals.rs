@@ -62,7 +62,7 @@ type GlobalMap =
 
 /// Marks a slot whose binding was deleted (or dropped by a reset). `0b111` is
 /// not the representation of any tagged value.
-pub(crate) const SLOT_MISSING: i64 = 0b111;
+pub const SLOT_MISSING: i64 = 0b111;
 
 /// The storage cell of one global binding.
 ///
@@ -71,7 +71,10 @@ pub(crate) const SLOT_MISSING: i64 = 0b111;
 /// way). Rebinding stores into the slot; `del` and a reset store
 /// [`SLOT_MISSING`] and drop the slot from the map, so a cached reference
 /// notices the change and falls back to the map.
-pub(crate) struct GlobalSlot {
+///
+/// Generated code reads `value` and `has_view` through a cached pointer.
+#[repr(C)]
+pub struct GlobalSlot {
     value: std::sync::atomic::AtomicI64,
     module: Box<str>,
     name: Box<str>,
@@ -80,7 +83,28 @@ pub(crate) struct GlobalSlot {
     /// the view reconciliation (and its locks/lookups) for modules with no
     /// view, even while other modules use `globals()`.
     has_view: AtomicBool,
+    /// The last read that found the store, the view and its baseline equal.
+    agreed: AgreedView,
 }
+
+/// Remembers that a binding's store value, its entry in the module's
+/// `globals()` dict and the synced baseline were all `value`.
+///
+/// While [`VIEW_SYNC_EPOCH`] still equals `epoch` the baseline is unchanged,
+/// so finding `value` in the store and in the dict entry proves agreement
+/// again without the registry, baseline and hash lookups of [`view_read`].
+/// Written and read only while the heap is thread-local.
+struct AgreedView {
+    epoch: AtomicU64,
+    dict: std::sync::atomic::AtomicI64,
+    position: std::sync::atomic::AtomicUsize,
+    value: std::sync::atomic::AtomicI64,
+}
+
+const _: () = assert!(std::mem::offset_of!(GlobalSlot, value) == 0);
+
+/// Offset of the view flag inside a [`GlobalSlot`], read by generated code.
+pub const GLOBAL_SLOT_VIEW_OFFSET: usize = std::mem::offset_of!(GlobalSlot, has_view);
 
 impl GlobalSlot {
     fn new(module: &str, name: &str, value: i64) -> &'static GlobalSlot {
@@ -89,6 +113,12 @@ impl GlobalSlot {
             module: module.into(),
             name: name.into(),
             has_view: AtomicBool::new(false),
+            agreed: AgreedView {
+                epoch: AtomicU64::new(0),
+                dict: std::sync::atomic::AtomicI64::new(0),
+                position: std::sync::atomic::AtomicUsize::new(0),
+                value: std::sync::atomic::AtomicI64::new(SLOT_MISSING),
+            },
         }))
     }
 
@@ -96,6 +126,46 @@ impl GlobalSlot {
     #[inline]
     pub(crate) fn module_has_view(&self) -> bool {
         self.has_view.load(Ordering::Acquire)
+    }
+
+    /// The binding's value if it provably still agrees with the module's
+    /// `globals()` view, see [`AgreedView`].
+    #[inline]
+    pub(crate) fn agreed_view_value(&self) -> Option<i64> {
+        if heap::is_shared()
+            || self.agreed.epoch.load(Ordering::Relaxed) != VIEW_SYNC_EPOCH.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let value = self.agreed.value.load(Ordering::Relaxed);
+        let dict = crate::value::dict_data(self.agreed.dict.load(Ordering::Relaxed))?;
+        let position = self.agreed.position.load(Ordering::Relaxed);
+        (self.value.load(Ordering::Acquire) == value
+            && dict.str_entry_at(position, &self.name) == Some(value))
+        .then_some(value)
+    }
+
+    /// Records the agreement [`Self::agreed_view_value`] checks, if it holds.
+    pub(crate) fn remember_view(&self) {
+        if heap::is_shared() || !self.module_has_view() {
+            return;
+        }
+        let epoch = VIEW_SYNC_EPOCH.load(Ordering::Acquire);
+        let (Some(value), Some(dict)) = (self.get(), registry_get_view(&self.module)) else {
+            return;
+        };
+        let Some(position) = crate::value::dict_data(dict).and_then(|d| d.find_str(&self.name))
+        else {
+            return;
+        };
+        if view_entry_value(dict, &self.name) == Some(value)
+            && view_synced_get(&self.module, &self.name) == Some(value)
+        {
+            self.agreed.dict.store(dict, Ordering::Relaxed);
+            self.agreed.position.store(position, Ordering::Relaxed);
+            self.agreed.value.store(value, Ordering::Relaxed);
+            self.agreed.epoch.store(epoch, Ordering::Relaxed);
+        }
     }
 
     /// Marks this slot as belonging to a module with a live `globals()` view.
@@ -188,10 +258,27 @@ static ORDER: LazyLock<RwLock<HashMap<String, Vec<String>>>> =
 /// Attribute resolution runs on every module read and direct module call; the
 /// flag keeps the common (no overrides) case to one atomic load instead of a
 /// store lookup.
-/// Exported as an `AtomicU64` (0/1) so generated len/membership fast paths can
-/// test it with one inline load when no overrides exist.
+/// Zero without overrides; otherwise [`OVERRIDE_ANY`] plus one bit for each
+/// module whose fast paths ask only about themselves. Exported so generated
+/// `len` and `math.sqrt` fast paths can test their bit with one inline load.
 #[no_mangle]
 pub static HYDRO_ATTRIBUTE_OVERRIDES: AtomicU64 = AtomicU64::new(0);
+
+const OVERRIDE_ANY: u64 = 1;
+/// Set in [`HYDRO_ATTRIBUTE_OVERRIDES`] once `builtins.name = value` ran.
+pub const OVERRIDE_BUILTINS: u64 = 1 << 1;
+/// Set in [`HYDRO_ATTRIBUTE_OVERRIDES`] once `math.name = value` ran.
+pub const OVERRIDE_MATH: u64 = 1 << 2;
+
+/// The flags an override in `module` sets.
+fn override_flags(module: &str) -> u64 {
+    OVERRIDE_ANY
+        | match module {
+            "builtins" => OVERRIDE_BUILTINS,
+            "math" => OVERRIDE_MATH,
+            _ => 0,
+        }
+}
 
 /// Whether any module's `globals()` view has been materialised since the last
 /// [`reset`].
@@ -296,7 +383,11 @@ fn read_view_synced() -> RwLockReadGuard<'static, SyncedModules> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Bumped by every writer of [`VIEW_SYNCED`], see [`AgreedView`].
+static VIEW_SYNC_EPOCH: AtomicU64 = AtomicU64::new(1);
+
 fn write_view_synced() -> RwLockWriteGuard<'static, SyncedModules> {
+    VIEW_SYNC_EPOCH.fetch_add(1, Ordering::AcqRel);
     VIEW_SYNCED
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -687,7 +778,12 @@ pub(crate) fn registry_set(name: &str, value: i64) {
 /// any live `globals()` view.
 #[inline]
 fn stored_attribute_override(module: &str, name: &str) -> Option<i64> {
-    if HYDRO_ATTRIBUTE_OVERRIDES.load(Ordering::Acquire) == 0 {
+    let flags = HYDRO_ATTRIBUTE_OVERRIDES.load(Ordering::Acquire);
+    if flags == 0 {
+        return None;
+    }
+    let wanted = override_flags(module);
+    if flags & wanted != wanted {
         return None;
     }
     // The override's name in the reserved pseudo-module is `module\0name`;
@@ -752,7 +848,7 @@ pub(crate) fn attribute_override(module: &str, name: &str) -> Option<i64> {
 /// `module.name = value`: records the override, keeping `value` rooted for as
 /// long as the entry lives.
 pub(crate) fn set_attribute_override(module: &str, name: &str, value: i64) {
-    HYDRO_ATTRIBUTE_OVERRIDES.store(1, Ordering::Release);
+    HYDRO_ATTRIBUTE_OVERRIDES.fetch_or(override_flags(module), Ordering::AcqRel);
     set(MODULE_ATTR_MODULE, &key(module, name), value);
 }
 
@@ -832,9 +928,7 @@ fn remove_binding(module: &str, name: &str, user_module: bool) -> bool {
 
 /// Reads `name` from a materialised `globals()` dict without allocating.
 fn view_entry_value(dict: i64, name: &str) -> Option<i64> {
-    crate::value::as_dict(dict)?
-        .iter()
-        .find_map(|(key, value)| (crate::value::as_str(*key) == Some(name)).then_some(*value))
+    crate::value::dict_data(dict)?.get_str(name)
 }
 
 /// Sets one entry in a materialised `globals()` dict, skipping unchanged values.
@@ -1328,6 +1422,55 @@ mod tests {
     /// mid-test.
     fn test_guard() -> std::sync::MutexGuard<'static, ()> {
         crate::heap::heap_reset_test_guard()
+    }
+
+    /// A cached read may trust a remembered agreement only while the store,
+    /// the `globals()` dict and the baseline all still hold that value.
+    #[test]
+    fn agreed_view_value_expires_with_every_change() {
+        let _guard = test_guard();
+        reset();
+        exc::init();
+        set("agreed_mod", "x", int(1));
+        let dict = view("agreed_mod");
+        let slot = slot("agreed_mod", "x").expect("bound global");
+        assert!(slot.module_has_view());
+        assert_eq!(get("agreed_mod", "x"), int(1));
+        slot.remember_view();
+        if !heap::is_shared() {
+            assert_eq!(slot.agreed_view_value(), Some(int(1)));
+        }
+
+        // A write through the dictionary, then one through the store.
+        container::dict_set(dict, value::str_from_bytes(b"x"), int(2));
+        assert_eq!(slot.agreed_view_value(), None);
+        assert_eq!(get("agreed_mod", "x"), int(2));
+        slot.remember_view();
+        set("agreed_mod", "x", int(3));
+        assert_eq!(slot.agreed_view_value(), None);
+        assert_eq!(get("agreed_mod", "x"), int(3));
+        reset();
+    }
+
+    #[test]
+    fn an_override_flags_only_its_own_module() {
+        let _guard = test_guard();
+        reset();
+        exc::init();
+        set_attribute_override("json", "marker", int(1));
+        let flags = HYDRO_ATTRIBUTE_OVERRIDES.load(Ordering::Acquire);
+        assert_eq!(flags & (OVERRIDE_BUILTINS | OVERRIDE_MATH), 0);
+        assert_eq!(attribute_override("json", "marker"), Some(int(1)));
+        assert_eq!(attribute_override("builtins", "len"), None);
+
+        set_attribute_override("builtins", "len", int(2));
+        let flags = HYDRO_ATTRIBUTE_OVERRIDES.load(Ordering::Acquire);
+        assert_eq!(
+            flags & (OVERRIDE_BUILTINS | OVERRIDE_MATH),
+            OVERRIDE_BUILTINS
+        );
+        assert_eq!(attribute_override("builtins", "len"), Some(int(2)));
+        reset();
     }
 
     #[test]

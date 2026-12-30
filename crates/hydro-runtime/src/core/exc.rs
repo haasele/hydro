@@ -39,6 +39,29 @@ impl SharedString {
     pub(crate) fn as_str(&self) -> &str {
         self.0.as_deref().map_or("", String::as_str)
     }
+
+    /// A shared copy of a file or function name. Raising in a loop asks for
+    /// the same few names, so this thread's recent ones are reused.
+    fn recent(name: &str) -> Self {
+        const SLOTS: usize = 16;
+        thread_local! {
+            static RECENT: RefCell<[SharedString; SLOTS]> =
+                const { RefCell::new([const { SharedString(None) }; SLOTS]) };
+        }
+        let Some(&last) = name.as_bytes().last() else {
+            return Self(None);
+        };
+        let index = (name.len() ^ usize::from(last)) % SLOTS;
+        RECENT
+            .try_with(|recent| {
+                let mut recent = recent.borrow_mut();
+                if recent[index].as_str() != name {
+                    recent[index] = Self::from(name);
+                }
+                recent[index].clone()
+            })
+            .unwrap_or_else(|_| Self::from(name))
+    }
 }
 
 impl std::ops::Deref for SharedString {
@@ -146,7 +169,7 @@ impl SourceFile {
     /// paths that store a `SharedString`.
     #[inline]
     fn shared_string(&self) -> SharedString {
-        SharedString::from(self.as_str())
+        SharedString::recent(self.as_str())
     }
 }
 
@@ -2367,7 +2390,7 @@ impl Activation {
             return name.clone();
         }
         let (name, name_len) = self.name();
-        let name = SharedString::from(decode_bytes(name, name_len));
+        let name = SharedString::recent(&decode_bytes(name, name_len));
         self.cached_name = Some(name.clone());
         name
     }
@@ -3530,16 +3553,23 @@ pub(crate) fn frame_enter_full(
     }
     let limit = crate::modules::recursion_limit();
     let pushed = FRAMES.with(|slot| {
-        if !active_frames().is_null() {
-            return false;
-        }
+        let active = active_frames();
         // SAFETY: the main stack is owned by this thread and accessed only
         // through `FRAMES` by its owning thread.
-        let frames = unsafe { &mut *slot.frames.get() };
-        let main_len = frames.len();
-        if main_len >= limit {
+        let main_len = unsafe { (*slot.frames.get()).len() };
+        // SAFETY: a non-null `active` names the live fiber stack selected by
+        // this thread.
+        if unsafe { chain_depth_before_push(main_len, active) } >= limit {
             return false;
         }
+        let stack = if active.is_null() {
+            slot.frames.get()
+        } else {
+            active
+        };
+        // SAFETY: the selected stack is owned by this thread and no other
+        // reference to it is alive.
+        let frames = unsafe { &mut *stack };
         let Some(uninit_slot) = frames.push_uninit_fast() else {
             return false;
         };
@@ -5931,7 +5961,15 @@ pub(crate) fn raise_with_message(tag: u32, message: &str) -> i64 {
     } else {
         vec![message.to_string()]
     };
-    raise_with_message_cause(tag, message, args, Vec::new(), Vec::new(), None, false)
+    raise_with_message_cause(
+        tag,
+        message.to_string(),
+        args,
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+    )
 }
 
 /// Raises `KeyError` with `key` as its single positional argument.
@@ -5949,9 +5987,9 @@ pub(crate) fn raise_key_error(key: i64) -> i64 {
     let text = value::to_string(key);
     let exception = raise_with_message_cause(
         KEY_ERROR,
-        &message,
+        message.clone(),
         vec![text],
-        vec![message.clone()],
+        vec![message],
         vec![key],
         None,
         false,
@@ -6080,7 +6118,7 @@ fn record_raise_location(data: &mut ExcData) {
 /// allocation: a Rust-side `Vec` is invisible to the collector.
 fn raise_with_message_cause(
     tag: u32,
-    message: &str,
+    message: String,
     args: Vec<String>,
     reprs: Vec<String>,
     values: Vec<i64>,
@@ -6098,7 +6136,7 @@ fn raise_with_message_cause(
     // `str()` and tracebacks do not change for internal raises. Parsing
     // allocates the member strings, hence after the argument roots above.
     let os_keywords = if is_os_error_tag(tag) {
-        os_error_keywords_from_message(message)
+        os_error_keywords_from_message(&message)
     } else {
         Vec::new()
     };
@@ -6112,7 +6150,7 @@ fn raise_with_message_cause(
     let data = ExcData {
         tag,
         name: tag_name(tag),
-        msg: message.to_string(),
+        msg: message,
         file,
         line,
         frame,
@@ -6618,7 +6656,12 @@ fn raise_payload(tag: u32, msg: i64) -> (String, Vec<String>, Vec<String>, Vec<i
         );
     }
     let text = value::to_string(msg);
-    let repr = value::repr(msg);
+    // An immediate int has one rendering.
+    let repr = if value::is_int(msg) {
+        text.clone()
+    } else {
+        value::repr(msg)
+    };
     let message = if tag == KEY_ERROR {
         repr.clone()
     } else if value::as_str(msg).is_some() {
@@ -6640,7 +6683,7 @@ pub(crate) fn raise(tag: u32, msg: i64) -> i64 {
         return raise_exit(msg);
     }
     let (text, args, reprs, values) = raise_payload(tag, msg);
-    raise_with_message_cause(tag, &text, args, reprs, values, None, false)
+    raise_with_message_cause(tag, text, args, reprs, values, None, false)
 }
 
 /// `hydro_raise_msg`: copies the message bytes before storing them.
@@ -6864,7 +6907,7 @@ pub(crate) fn raise_from(tag: u32, msg: i64, cause: i64) -> i64 {
         Err(()) => return NONE,
     };
     let (text, args, reprs, values) = raise_payload(tag, msg);
-    raise_with_message_cause(tag, &text, args, reprs, values, cause, true)
+    raise_with_message_cause(tag, text, args, reprs, values, cause, true)
 }
 
 /// `hydro_raise_value_from`: `raise value from cause` for an existing exception

@@ -250,6 +250,40 @@ fn resolve_plan(obj: i64, key: ReceiverKey, bytes: &[u8]) -> Option<(NativeFastH
     }
 }
 
+/// Cache key and fast handler a call site may keep for `obj.<bytes>(...)`.
+///
+/// A builtin receiver is keyed by its kind, whose method table is immutable,
+/// as a negative number that no class value can equal. An instance is keyed by
+/// its class and additionally valid only for the current class epoch.
+pub(crate) fn site_plan(obj: i64, bytes: &[u8]) -> Option<(i64, NativeFastHandler, u8, u8)> {
+    if let Some(state) = value::as_instance(obj) {
+        let (handler, min_args, max_args) = crate::modules::io::memio_fast_lookup(obj, bytes)
+            .or_else(|| crate::modules::collections::deque_native_plan(state, bytes))?;
+        return Some((state.class, handler, min_args, max_args));
+    }
+    let key = site_kind_key(obj)?;
+    if value::as_random(obj).is_some() {
+        let (handler, min_args, max_args) = crate::modules::random::native_plan(bytes)?;
+        return Some((key, handler, min_args, max_args));
+    }
+    if !value::is_plain_builtin(obj) {
+        return None;
+    }
+    let (handler, min_args, max_args) = resolve_plan(obj, receiver_key(obj)?, bytes)?;
+    Some((key, handler, min_args, max_args))
+}
+
+/// The [`site_plan`] key of a heap value that is not a class instance.
+#[inline(always)]
+pub(crate) fn site_kind_key(obj: i64) -> Option<i64> {
+    if !value::is_heap(obj) {
+        return None;
+    }
+    // SAFETY: heap tag checked; the receiver is a live runtime value.
+    let header = unsafe { value::as_obj(obj) }?;
+    Some(i64::MIN | i64::from(header.kind))
+}
+
 /// Looks up (or resolves and caches) a fast plan for `obj.<bytes>`.
 #[inline]
 pub(crate) fn lookup_plan(

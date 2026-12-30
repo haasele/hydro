@@ -688,6 +688,27 @@ fn fast_randrange(rng: &value::RandomState, args: &[i64]) -> Option<i64> {
     }
 }
 
+/// Call-site handler and argument range of a frequent generator method. A
+/// handler that declines leaves the call to the generic dispatcher.
+pub(crate) fn native_plan(bytes: &[u8]) -> Option<(crate::core::native_fast::NativeFastHandler, u8, u8)> {
+    Some(match bytes {
+        b"random" => (|obj, args| fast_method_call(obj, b"random", args), 0, 0),
+        b"randint" => (|obj, args| fast_method_call(obj, b"randint", args), 2, 2),
+        b"randrange" => (|obj, args| fast_method_call(obj, b"randrange", args), 1, 3),
+        b"getrandbits" => (
+            |obj, args| fast_method_call(obj, b"getrandbits", args),
+            1,
+            1,
+        ),
+        b"choice" => (
+            |obj, args| value::as_random(obj).map(|rng| dispatch(rng, "choice", args, &[])),
+            1,
+            1,
+        ),
+        _ => return None,
+    })
+}
+
 /// Fast positional dispatch for hot `Random` methods on a live generator
 /// receiver, reached from `methods::call`. Returns `None` for any unhandled
 /// method, wrong arity or operand so the generic path keeps exact diagnostics.

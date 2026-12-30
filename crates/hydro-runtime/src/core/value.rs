@@ -7398,6 +7398,17 @@ pub(crate) struct Attributes {
 }
 
 const _: () = assert!(std::mem::size_of::<Attributes>() == 72);
+// Read directly by the inlined attribute cache in codegen.
+const _: () = assert!(std::mem::offset_of!(InstanceState, class) == 0);
+const _: () = assert!(std::mem::offset_of!(InstanceState, attrs) == 8);
+const _: () = assert!(std::mem::offset_of!(Attributes, generic) == 56);
+
+/// Byte offset of inline attribute `slot` inside an instance payload.
+pub(crate) fn instance_slot_offset(slot: usize) -> usize {
+    std::mem::offset_of!(InstanceState, attrs)
+        + std::mem::offset_of!(Attributes, slots)
+        + slot * std::mem::size_of::<AtomicI64>()
+}
 
 impl Drop for Attributes {
     fn drop(&mut self) {
@@ -7688,6 +7699,20 @@ impl AttrEntriesStorage {
 
 struct AttrEntries {
     storage: AttrEntriesStorage,
+    /// One bit per hash bucket of every name ever stored. A clear bit proves
+    /// absence, which is what a method call asks on each execution; a set bit
+    /// only means "maybe". Bits are never cleared.
+    names: [u64; 4],
+}
+
+/// Word and bit of `name` in [`AttrEntries::names`].
+#[inline]
+fn attr_name_bit(name: &[u8]) -> (usize, u64) {
+    let hash = name.iter().fold(name.len() as u32, |hash, &byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    let bucket = hash >> 24;
+    ((bucket >> 6) as usize, 1 << (bucket & 63))
 }
 
 impl AttrEntries {
@@ -7695,7 +7720,15 @@ impl AttrEntries {
     fn new() -> AttrEntries {
         AttrEntries {
             storage: AttrEntriesStorage::empty_inline(),
+            names: [0; 4],
         }
+    }
+
+    /// Whether `name` may be stored here; `false` is exact.
+    #[inline]
+    fn may_contain(&self, name: &[u8]) -> bool {
+        let (word, bit) = attr_name_bit(name);
+        self.names[word] & bit != 0
     }
 
     #[inline]
@@ -7778,6 +7811,8 @@ impl AttrEntries {
     /// Appends one entry, keeping the name index in step for a large table.
     #[inline]
     fn push(&mut self, entry: (AttrName, i64)) {
+        let (word, bit) = attr_name_bit(entry.0.as_str().as_bytes());
+        self.names[word] |= bit;
         match &mut self.storage {
             AttrEntriesStorage::Inline { items, len } => {
                 let position = usize::from(*len);
@@ -7987,6 +8022,12 @@ impl AttrEntries {
     /// already published the table flags; `intern` runs only for a new name.
     #[inline]
     fn set_value_locked<I: FnMut() -> AttrName>(&mut self, name: &str, value: i64, mut intern: I) {
+        let names = &mut self.names;
+        let mut intern = || {
+            let (word, bit) = attr_name_bit(name.as_bytes());
+            names[word] |= bit;
+            intern()
+        };
         match &mut self.storage {
             AttrEntriesStorage::Inline { items, len } => {
                 let count = usize::from(*len);
@@ -8370,6 +8411,117 @@ impl Attributes {
     #[inline]
     fn inline_get_str(&self, name: &str) -> Option<i64> {
         self.inline_get_bytes(name.as_bytes(), name.as_ptr() as usize)
+    }
+
+    /// Length of the class shape while this table is purely inline; `None`
+    /// once a generic table exists or the instance has no shape.
+    #[inline(always)]
+    pub(crate) fn inline_shape_len(&self) -> Option<usize> {
+        let shape = self.shape.load(std::sync::atomic::Ordering::Acquire);
+        if shape.is_null()
+            || !self
+                .generic
+                .load(std::sync::atomic::Ordering::Acquire)
+                .is_null()
+        {
+            return None;
+        }
+        // SAFETY: the shape lives in the owning class state, which the
+        // instance's class edge keeps reachable.
+        Some(
+            unsafe { &*shape }
+                .len
+                .load(std::sync::atomic::Ordering::Acquire) as usize,
+        )
+    }
+
+    /// Stores `value` into a slot an inline cache already resolved. Returns
+    /// `false` without storing when the table is not purely inline, or when
+    /// other threads may race the unsynchronised order update.
+    #[inline(always)]
+    pub(crate) fn store_cached_slot(&self, owner: i64, slot: usize, value: i64) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if slot >= INLINE_ATTR_SLOTS
+            || !self.generic.load(Acquire).is_null()
+            || crate::heap::is_shared()
+        {
+            return false;
+        }
+        let state = self.state.load(Relaxed);
+        let order = state & ORDER_MASK;
+        // A slot is unset exactly while the order does not list it.
+        let next = if self.slots[slot].load(Relaxed) != INLINE_ATTR_UNSET {
+            order
+        } else {
+            match order_push(order, slot) {
+                Some(order) => order,
+                None => return false,
+            }
+        };
+        self.slots[slot].store(value, Relaxed);
+        self.state.store(
+            ((state & !ORDER_MASK).wrapping_add(VERSION_STEP)) | next,
+            Relaxed,
+        );
+        crate::heap::write_barrier_edge(owner, value);
+        true
+    }
+
+    /// Position of `name` in a plain generic table, for an inline cache.
+    pub(crate) fn generic_position(&self, name: &str) -> Option<usize> {
+        self.generic_ready()?
+            .lock_plain()?
+            .entries
+            .lookup_shared(name)
+    }
+
+    /// Reads the generic entry at a cached `position` if it still holds `name`.
+    #[inline]
+    pub(crate) fn load_cached_position(&self, position: usize, name: &[u8]) -> Option<i64> {
+        let table = self.generic_ready()?.lock_plain()?;
+        let (key, value) = table.entries.get(position)?;
+        (key.as_str().as_bytes() == name).then_some(*value)
+    }
+
+    /// Overwrites the generic entry at a cached `position` if it still holds
+    /// `name`; `false` means nothing was stored.
+    #[inline]
+    pub(crate) fn store_cached_position(
+        &self,
+        owner: i64,
+        position: usize,
+        name: &[u8],
+        value: i64,
+    ) -> bool {
+        let Some(mut table) = self.generic_ready().and_then(GenericAttrs::lock_plain) else {
+            return false;
+        };
+        match table.entries.get_mut(position) {
+            Some((key, stored)) if key.as_str().as_bytes() == name => *stored = value,
+            _ => return false,
+        }
+        crate::heap::write_barrier_edge(owner, value);
+        bump_version(&self.state, true);
+        true
+    }
+
+    /// Whether a plain generic table provably has no attribute `name`.
+    #[inline]
+    pub(crate) fn generic_lacks(&self, name: &[u8]) -> bool {
+        let Some(table) = self.generic_ready().and_then(GenericAttrs::lock_plain) else {
+            return false;
+        };
+        !table.entries.may_contain(name)
+            || std::str::from_utf8(name)
+                .is_ok_and(|name| table.entries.lookup_shared(name).is_none())
+    }
+
+    /// Current length of the class shape, `None` without a shape.
+    pub(crate) fn shape_len(&self) -> Option<usize> {
+        let shape = self.shape.load(std::sync::atomic::Ordering::Acquire);
+        // SAFETY: as in `inline_shape_len`.
+        let shape = unsafe { shape.as_ref() }?;
+        Some(shape.len.load(std::sync::atomic::Ordering::Acquire) as usize)
     }
 
     /// Stores one inline slot value and maintains the per-instance order.
@@ -8877,10 +9029,18 @@ impl GenericAttrs {
 
     /// The value stored under `name` in a live mapping, if any.
     fn live_lookup(mapping: i64, name: &str) -> Option<i64> {
-        dict_data(mapping).and_then(|dict| {
-            dict.live_entries()
-                .find_map(|(key, value)| (as_str(key) == Some(name)).then_some(value))
-        })
+        dict_data(mapping).and_then(|dict| dict.get_str(name))
+    }
+
+    /// The locked table while it alone decides visible attributes: no reserved
+    /// payload, no hidden slot and no materialised `__dict__`.
+    #[inline]
+    fn lock_plain(&self) -> Option<MutexGuard<'_, AttrTable>> {
+        if self.has_reserved.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let table = self.lock();
+        (self.live.load(std::sync::atomic::Ordering::Relaxed) == 0).then_some(table)
     }
 
     fn get(&self, name: &str) -> Option<i64> {
@@ -9402,6 +9562,7 @@ impl ClassState {
 
 /// State of a class instance: the class it was created from and its mutable
 /// attribute table.
+#[repr(C)]
 pub(crate) struct InstanceState {
     pub(crate) class: i64,
     pub(crate) attrs: Attributes,
@@ -12921,17 +13082,20 @@ fn object_protocol_slot(name: &str) -> Option<ClassEntry> {
 /// reassignment, dataclass method installation, class construction) and after
 /// each collection, because a freed class may be reallocated at the same
 /// address. A cached lookup is only valid for the epoch it was filled in.
-static CLASS_EPOCH: AtomicU64 = AtomicU64::new(1);
+///
+/// Exported: generated inline attribute caches compare against it.
+#[no_mangle]
+pub static HYDRO_CLASS_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Current class-lookup epoch: a memoised answer about a class is valid only
 /// while this value is unchanged.
 pub(crate) fn class_epoch() -> u64 {
-    CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+    HYDRO_CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Invalidates every cached class-attribute lookup.
 pub(crate) fn bump_class_epoch() {
-    CLASS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    HYDRO_CLASS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
 const HASH_IDENTITY_CACHE_SLOTS: usize = 64;
@@ -12975,7 +13139,7 @@ fn compute_class_hash_is_identity(class: i64) -> bool {
 /// every collection bump the epoch, so stale answers (including a reused class
 /// address) are never observed.
 pub(crate) fn class_hash_is_identity(class: i64) -> bool {
-    let epoch = CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let epoch = HYDRO_CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     let index = hash_identity_slot(class);
     let cached = HASH_IDENTITY_CACHE.with(|cache| {
         let cache = cache.borrow();
@@ -12986,7 +13150,7 @@ pub(crate) fn class_hash_is_identity(class: i64) -> bool {
         return identity;
     }
     let identity = compute_class_hash_is_identity(class);
-    if CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch {
+    if HYDRO_CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch {
         HASH_IDENTITY_CACHE.with(|cache| {
             cache.borrow_mut()[index] = HashIdentitySlot {
                 epoch,
@@ -13017,7 +13181,7 @@ thread_local! {
 /// linearization taking one table lock per ancestor.
 pub(crate) fn class_lookup(class: i64, name: &str) -> Option<ClassEntry> {
     use std::hash::Hasher as _;
-    let epoch = CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let epoch = HYDRO_CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     let mut hasher = NameHasher(class as u64);
     hasher.write(name.as_bytes());
     let index = (hasher.finish() >> 20) as usize & (LOOKUP_CACHE_SLOTS - 1);
@@ -13032,7 +13196,7 @@ pub(crate) fn class_lookup(class: i64, name: &str) -> Option<ClassEntry> {
     let entry = class_lookup_uncached(class, name);
     // The lookup itself may have bumped the epoch (lazy class setup); only
     // memoise results computed under the epoch that is still current.
-    if CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch {
+    if HYDRO_CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch {
         LOOKUP_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             if cache.is_empty() {
@@ -13640,7 +13804,7 @@ struct ObjectSlots {
 
 fn object_slots() -> ObjectSlots {
     let generation = crate::heap::generation();
-    let epoch = CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let epoch = HYDRO_CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     let cached = OBJECT_SLOTS.with(|slots| slots.get());
     if cached.generation == generation && cached.epoch == epoch && cached.class != 0 {
         return cached;
@@ -13654,7 +13818,8 @@ fn object_slots() -> ObjectSlots {
         init: class_slot_function(class, "__init__"),
     };
     // Resolving can allocate and bump the epoch; only a stable read is cached.
-    if CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch && !crate::heap::is_shared()
+    if HYDRO_CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch
+        && !crate::heap::is_shared()
     {
         OBJECT_SLOTS.with(|slots| slots.set(fresh));
     }
@@ -13799,7 +13964,7 @@ pub(crate) fn instance_remove_slot_attr(instance: i64, name: &str) -> Option<i64
 
 /// Whether `instance` stores slot `name` under the hidden key because its
 /// class also gives instances a `__dict__`.
-fn instance_slot_is_hidden(instance: i64, name: &str) -> bool {
+pub(crate) fn instance_slot_is_hidden(instance: i64, name: &str) -> bool {
     instance_class_value(instance).is_some_and(|class| slot_is_hidden(class, name))
 }
 
@@ -18495,6 +18660,12 @@ pub(crate) fn set_new(items: Vec<i64>) -> i64 {
     result
 }
 
+/// Allocates a set around a finished payload whose elements the caller keeps
+/// rooted.
+pub(crate) fn set_from_data(data: SetData) -> i64 {
+    alloc_typed(KIND_SET, data)
+}
+
 /// Allocates an immutable set from `items`, which must already be
 /// deduplicated and hashable.
 ///
@@ -20920,9 +21091,9 @@ pub(crate) fn bound_method_new(receiver: i64, method: String) -> i64 {
 /// [`bound_method_new`] so their name dispatch (and `classmethod`/`staticmethod`
 /// binding) is unchanged.
 pub(crate) fn bound_method_snapshot(receiver: i64, method: String, function: i64) -> i64 {
-    alloc(
+    alloc_typed(
         KIND_FUNCTION,
-        ObjData::Function(FunctionObj {
+        FunctionObj {
             body: FunctionBody::BoundMethod {
                 receiver,
                 method: method.clone(),
@@ -20936,7 +21107,7 @@ pub(crate) fn bound_method_snapshot(receiver: i64, method: String, function: i64
             def_line: 0,
             metadata: FunctionMetadata::default(),
             params: Vec::new(),
-        }),
+        },
     )
 }
 
@@ -21019,7 +21190,7 @@ fn fiber_alloc(
     if kind == crate::fiber::FiberKind::Coroutine {
         state.origin = crate::core::trace::capture_coroutine_origin();
     }
-    Some(alloc(KIND_FIBER, ObjData::Fiber(state)))
+    Some(alloc_typed(KIND_FIBER, state))
 }
 
 #[inline]
@@ -24099,7 +24270,7 @@ pub(crate) fn is_object_class(v: i64) -> bool {
     let cached = OBJECT_SLOTS.with(|slots| slots.get());
     if cached.class != 0
         && cached.generation == crate::heap::generation()
-        && cached.epoch == CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+        && cached.epoch == HYDRO_CLASS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
     {
         return cached.class == v;
     }

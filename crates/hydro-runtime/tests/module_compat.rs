@@ -474,6 +474,7 @@ module_test!(gc_blocked_reader_matches_cpython, "gc_blocked_reader");
 module_test!(encoding_defaults_match_cpython, "encoding_defaults");
 module_test!(process_pool_pickle_matches_cpython, "process_pool_pickle");
 module_test!(re_backreferences_matches_cpython, "re_backreferences");
+module_test!(site_caches_matches_cpython, "site_caches");
 
 #[test]
 fn thread_local_gc_threshold_matches_cpython() {
