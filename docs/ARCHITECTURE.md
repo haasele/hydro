@@ -294,6 +294,7 @@ void hydro_register_function(const uint8_t* name, size_t name_len,
 void hydro_register_module_initializer(const uint8_t* name, size_t name_len,
                            const uint8_t* entry); // compiled module body
 i64  hydro_initialize_module(const uint8_t* name, size_t name_len); // 1 = ran
+void hydro_runtime_shutdown(void);                      // exit callbacks, joins threads, flushes
 int32_t hydro_spawn_child(void);        // child mode after exec (-1 = normal)
 ```
 

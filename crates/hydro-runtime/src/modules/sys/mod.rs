@@ -1890,8 +1890,18 @@ fn sys_unraisablehook(args: &[i64]) -> i64 {
     use std::io::Write as _;
     let stderr = std::io::stderr();
     let mut stderr = stderr.lock();
-    let _ = writeln!(stderr, "Exception ignored in: {context}");
     let exception = field("exc_value");
+    if field("object") == NONE && field("err_msg") != NONE {
+        // A context line without a victim object is printed as it is, followed
+        // by the traceback.
+        let _ = writeln!(stderr, "{context}:");
+        let text = exc::render_exception(exception)
+            .unwrap_or_else(|| format!("{}\n", value::to_string(exception)));
+        let _ = stderr.write_all(text.as_bytes());
+        let _ = stderr.flush();
+        return NONE;
+    }
+    let _ = writeln!(stderr, "Exception ignored in: {context}");
     if exception != NONE {
         let _ = writeln!(stderr, "{}", value::to_string(exception));
     }

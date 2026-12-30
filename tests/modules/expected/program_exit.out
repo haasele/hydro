@@ -1,0 +1,8 @@
+4
+main end
+pool job
+thread done
+callback ('from a thread',) []
+no newlinefinalize
+decorated
+callback (1,) [('x', 2)]

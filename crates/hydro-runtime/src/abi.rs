@@ -1202,6 +1202,13 @@ pub extern "C" fn hydro_await(value: i64) -> i64 {
     fiber::await_value(value)
 }
 
+/// Ends a program after its main module: runs the exit callbacks and waits for
+/// the non-daemon threads (`atexit::shutdown`).
+#[no_mangle]
+pub extern "C" fn hydro_runtime_shutdown() {
+    crate::modules::atexit::shutdown();
+}
+
 /// `yield value`: suspends the running generator and returns the value sent
 /// on resume (`None` for plain iteration). Outside a running generator this
 /// raises `RuntimeError`.

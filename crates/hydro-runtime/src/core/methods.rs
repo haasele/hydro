@@ -21721,7 +21721,15 @@ fn thread_method(obj: i64, method: &str, args: &[i64]) -> i64 {
                     }
                     NONE
                 }
-                Err(message) => exc::raise_with_message(RUNTIME_ERROR, &message),
+                Err(_) => {
+                    // Another thread is joining it, or it ended with a fork.
+                    crate::heap::blocking_enter();
+                    while !thread.finished.load(Ordering::Acquire) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    crate::heap::blocking_leave();
+                    NONE
+                }
             }
         }
         "is_alive" => {

@@ -163,9 +163,9 @@ fn run_payload(path: &Path) -> Result<i32, String> {
 
     process::flush_stdio();
     if exc::pending() {
-        let _ = exc::uncaught();
-        process::flush_stdio();
-        Ok(1)
+        let code = i32::try_from(exc::uncaught()).unwrap_or(1);
+        crate::modules::atexit::shutdown();
+        Ok(code)
     } else {
         Ok(0)
     }
@@ -181,6 +181,7 @@ mod tests {
     static LAST_ARG: AtomicI64 = AtomicI64::new(-1);
 
     extern "C" fn test_worker(argv: *const i64) -> i64 {
+        crate::modules::atexit::shutdown();
         // SAFETY: the test registers this wrapper with arity 1.
         let args = unsafe { std::slice::from_raw_parts(argv, 1) };
         let arg = value::as_integer(args[0]).unwrap_or(-1);

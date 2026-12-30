@@ -1,0 +1,22 @@
+child main 1
+child thread 1
+child atexit 1
+code 0
+child main 2
+child thread 2
+child atexit 2
+code 5
+pool in parent 1
+pool in child 7
+code 0
+before 2
+before 1
+child 1
+child 2
+joined False
+raw fork child
+parent atexit
+status 3
+'before' must be callable, not int
+end
+parent atexit

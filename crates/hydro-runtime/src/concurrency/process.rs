@@ -118,15 +118,29 @@ pub(crate) enum MpError {
 // fork / waitpid / exit
 // -------------------------------------------------------------------------
 
-/// `fork(2)`. On failure returns the OS error message.
+/// `fork(2)` with the `os.register_at_fork` callbacks around it; the child's
+/// runtime bookkeeping is rebuilt before this returns `0` there. On failure
+/// returns the OS error message.
 pub(crate) fn fork() -> Result<i64, String> {
+    modules::os::AtFork::Before.run();
+    // A thread that vanishes in the child must not hold the thread registry:
+    // the child reads it when it ends.
+    let threads = modules::_thread::lock_registry();
     // SAFETY: `fork` has no memory-safety preconditions. Threads other than
     // the caller do not survive, which the child-side reset handles.
     let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return Err(std::io::Error::last_os_error().to_string());
+    let failure = (pid < 0).then(std::io::Error::last_os_error);
+    drop(threads);
+    if pid == 0 {
+        child_after_fork();
+        modules::os::AtFork::AfterInChild.run();
+    } else {
+        modules::os::AtFork::AfterInParent.run();
     }
-    Ok(pid as i64)
+    match failure {
+        Some(error) => Err(error.to_string()),
+        None => Ok(i64::from(pid)),
+    }
 }
 
 /// Rebuilds runtime bookkeeping in a freshly forked child.
@@ -154,15 +168,18 @@ pub(crate) fn exit_now(code: i32) -> ! {
 /// Executes the target of a `multiprocessing.Process` in the forked child and
 /// terminates the child. Never returns.
 fn run_child(process: &ProcessState) -> ! {
-    child_after_fork();
+    // The callbacks inherited from the parent are not the child's to run.
+    modules::atexit::call("_clear", &[]);
     let target = process.target;
     let argv: Box<[i64]> = process.args.clone().into_boxed_slice();
     let argc = argv.len();
     let _ = builtins::call(target, argc, argv.as_ptr());
     if exc::pending() {
-        let _ = exc::uncaught();
-        exit_now(1);
+        let code = i32::try_from(exc::uncaught()).unwrap_or(1);
+        modules::atexit::shutdown();
+        exit_now(code);
     }
+    modules::atexit::shutdown();
     exit_now(0)
 }
 

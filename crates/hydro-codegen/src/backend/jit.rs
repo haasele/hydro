@@ -199,6 +199,7 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
         hydro_register_function,
         hydro_register_module_initializer,
         hydro_initialize_module,
+        hydro_runtime_shutdown,
         hydro_spawn_child,
         hydro_profile_reset,
         hydro_profile_hit,

@@ -41,6 +41,13 @@ fn threading_stack_size(args: &[i64]) -> i64 {
     encode_int(current)
 }
 
+/// CPython's internal pre-shutdown registration (used by `concurrent.futures`
+/// to stop its workers before the program joins its threads).
+fn threading_register_atexit(args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    crate::modules::atexit::Stack::Threading.register(args, keywords);
+    NONE
+}
+
 fn threading_call(function: &str, args: &[i64]) -> i64 {
     match function {
         "stack_size" => threading_stack_size(args),
@@ -100,17 +107,11 @@ fn threading_call(function: &str, args: &[i64]) -> i64 {
         "_semaphore_initial" => semaphore_initial(args),
         "_semaphore_repr" => semaphore_repr(args),
         "_thread_noop" => NONE,
-        // CPython's internal pre-shutdown registration (used by
-        // `concurrent.futures` to drain its worker queues and join the pool
-        // threads). The runtime's `atexit` stack runs at interpreter shutdown,
-        // which is the same point in the lifecycle.
-        "_register_atexit" => {
-            crate::modules::atexit::call("register", args);
+        "_register_atexit" => threading_register_atexit(args, &[]),
+        "_shutdown" => {
+            crate::modules::atexit::shutdown_threads();
             NONE
-        },
-        // The native thread registry joins worker threads on process exit;
-        // this explicit pre-shutdown hook is a no-op.
-        "_shutdown" => NONE,
+        }
         "excepthook" | "__excepthook__" => threading_excepthook(args),
         // The trace/profile hooks are importable but inert: the runtime has
         // no per-line trace callback machinery. CPython stores them and
@@ -2190,6 +2191,9 @@ fn threading_dangling() -> i64 {
 /// Keyword-capable adapter for `threading`: named parameters are bound by the
 /// generic binder, so any leftover keyword matches no signature.
 fn threading_call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
+    if function == "_register_atexit" {
+        return threading_register_atexit(args, keywords);
+    }
     if let Some((name, _)) = keywords.first() {
         return exc::raise_with_message(
             TYPE_ERROR,

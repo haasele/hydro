@@ -1203,7 +1203,7 @@ platform-unsupported rather than implemented.
 - [ ] `_warnings`
 - [ ] `_weakref`
 - [x] `abc`
-- [ ] `atexit`
+- [x] `atexit`
 - [ ] `builtins`
 - [ ] `codecs`
 - [ ] `faulthandler`

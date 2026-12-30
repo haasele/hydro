@@ -36,6 +36,16 @@ initial state of the first runnable core.
 ### Fixed
 - A garbage collection could stop a thread that was creating its
   `threading.local` dictionary while holding the container lock; every other
+- A program now ends like in CPython, also after an uncaught exception or
+  `SystemExit`: `threading._register_atexit` callbacks run, non-daemon threads
+  are joined, then `atexit` callbacks run and the output is flushed. Before,
+  `atexit` callbacks never ran and running threads were cut off.
+- Forked `multiprocessing` children run their own `atexit` callbacks, wait for
+  their threads and keep the exit code of `SystemExit`; `os.register_at_fork`
+  callbacks run (they were ignored); joining a thread of the parent in a forked
+  child returns instead of raising.
+- `atexit.register` accepts keyword arguments and works from any thread;
+  `atexit.unregister` compares by equality.
   thread then waited forever. Threads holding that lock no longer park or
   collect.
 - `a & b` of two sets keeps the elements of the smaller operand, as CPython

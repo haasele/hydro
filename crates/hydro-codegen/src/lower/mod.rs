@@ -602,6 +602,7 @@ struct Runtime {
     register_function: FuncId,
     /// Registers a compiled module body, keyed by import name.
     register_module_initializer: FuncId,
+    runtime_shutdown: FuncId,
     /// Runs a registered module body once, on demand.
     initialize_module: FuncId,
     spawn_child: FuncId,
@@ -1321,6 +1322,7 @@ impl Runtime {
                 module,
                 "hydro_initialize_module",
                 &[ptr, ptr],
+            runtime_shutdown: declare_runtime(module, "hydro_runtime_shutdown", &[], None)?,
                 Some(i64t),
             )?,
             spawn_child: declare_runtime(module, "hydro_spawn_child", &[], Some(i32t))?,
@@ -16410,9 +16412,11 @@ mod tests {
     }
 
     /// A module body with no locals and an empty body.
+        call_void_extern(module, &mut builder, runtime.runtime_shutdown, &[]);
     fn empty_module_body(name: &str) -> Function {
         Function {
             name: name.to_string(),
+        call_void_extern(module, &mut builder, runtime.runtime_shutdown, &[]);
             params: Vec::new(),
             capture_count: 0,
             ret_ty: Type::None,

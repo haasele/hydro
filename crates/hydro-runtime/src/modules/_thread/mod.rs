@@ -9,12 +9,21 @@ use super::*;
 /// releases the lock before blocking. Threads that are never joined leave a
 /// finished `JoinHandle` here until the process exits; that is an inert,
 /// small value, and a later `join` still reports a clean result.
-static THREADS: LazyLock<Mutex<HashMap<i64, JoinHandle<()>>>> =
+static THREADS: LazyLock<Mutex<HashMap<i64, SpawnedThread>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) struct SpawnedThread {
+    handle: JoinHandle<()>,
+    /// A non-daemon `threading.Thread`: the program waits for it at its end.
+    /// `_thread.start_new_thread` threads end with the process.
+    joined_at_exit: bool,
+    /// The flag `Thread.is_alive` and `Thread.join` read.
+    finished: Option<Arc<AtomicBool>>,
+}
 
 /// Locks the thread registry, ignoring poisoning (the map stays consistent
 /// because no user code runs under the lock).
-fn lock_registry() -> MutexGuard<'static, HashMap<i64, JoinHandle<()>>> {
+pub(crate) fn lock_registry() -> MutexGuard<'static, HashMap<i64, SpawnedThread>> {
     THREADS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -52,6 +61,12 @@ impl Drop for ThreadExit {
 /// and can still run user code and exit, the common fork-test pattern.
 pub(crate) fn after_fork_child() {
     if let Ok(mut registry) = THREADS.try_lock() {
+        // The other threads ended with the fork: `join` returns at once.
+        for thread in registry.values() {
+            if let Some(finished) = &thread.finished {
+                finished.store(true, Ordering::Release);
+            }
+        }
         std::mem::forget(std::mem::take(&mut *registry));
     }
 }
@@ -240,6 +255,7 @@ pub(crate) fn spawn_thread(
         }
         globals::registry_set(&format!("threading.thread.{id}"), registered);
     }
+    let joined_at_exit = thread_object.is_some() && !daemon;
     let argc = argv.len();
     // Stable argument buffer: the boxed slice lives in the closure until the
     // thread has finished. Its tagged contents are not on either thread's
@@ -263,6 +279,7 @@ pub(crate) fn spawn_thread(
     if requested_stack > 0 {
         builder = builder.stack_size(requested_stack as usize);
     }
+    let finished_flag = finished.clone();
     let spawned = builder.spawn(move || {
         heap::register_thread(id, roots);
         // Wake the spawner: the child is now visible to the collector
@@ -286,7 +303,14 @@ pub(crate) fn spawn_thread(
             // its roots). Until then the collector cannot sweep the closure
             // arguments.
             let _ = registered_rx.recv();
-            lock_registry().insert(id, handle);
+            lock_registry().insert(
+                id,
+                SpawnedThread {
+                    handle,
+                    joined_at_exit,
+                    finished: finished_flag,
+                },
+            );
             Ok(id)
         }
         Err(_) => {
@@ -347,11 +371,37 @@ pub(crate) fn join_spawned(id: i64) -> Result<(), String> {
     // blocks, then wait for a running collection before returning to user
     // code.
     heap::blocking_enter();
-    let result = handle.join();
+    let result = handle.handle.join();
     heap::blocking_leave();
     match result {
         Ok(()) => Ok(()),
         Err(_) => Err("thread terminated with an exception".to_string()),
+    }
+}
+
+/// Waits until every non-daemon `threading.Thread` has ended, including those
+/// started meanwhile. A signal handler that raises (Ctrl+C) ends the wait.
+pub(crate) fn join_non_daemon() {
+    let own = heap::current_thread_id();
+    let mut pause = Duration::from_micros(50);
+    loop {
+        let running = lock_registry()
+            .iter()
+            .any(|(&id, thread)| thread.joined_at_exit && id != own && !thread.handle.is_finished());
+        if !running {
+            return;
+        }
+        heap::blocking_enter();
+        std::thread::sleep(pause);
+        heap::blocking_leave();
+        pause = (pause * 2).min(Duration::from_millis(5));
+        crate::modules::signal_mod::dispatch_pending();
+        if exc::pending() {
+            let error = exc::pending_value();
+            exc::clear();
+            exc::report_unraisable(error, NONE, "Exception ignored on threading shutdown");
+            return;
+        }
     }
 }
 

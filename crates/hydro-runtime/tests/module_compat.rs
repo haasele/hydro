@@ -475,6 +475,8 @@ module_test!(encoding_defaults_match_cpython, "encoding_defaults");
 module_test!(process_pool_pickle_matches_cpython, "process_pool_pickle");
 module_test!(re_backreferences_matches_cpython, "re_backreferences");
 module_test!(site_caches_matches_cpython, "site_caches");
+module_test!(program_exit_matches_cpython, "program_exit");
+module_test!(process_exit_matches_cpython, "process_exit");
 
 #[test]
 fn thread_local_gc_threshold_matches_cpython() {

@@ -4203,7 +4203,7 @@ module gc
   const DEBUG_SAVEALL ty=Int
   const DEBUG_LEAK ty=Int
 module atexit
-  fn register min=1 max=18446744073709551615 ret=Any params=[] dynamic_keywords=false
+  fn register min=1 max=18446744073709551615 ret=Any params=["func"] dynamic_keywords=true
   fn unregister min=1 max=1 ret=None params=[] dynamic_keywords=false
   fn _run_exitfuncs min=0 max=0 ret=None params=[] dynamic_keywords=false
   fn _clear min=0 max=0 ret=None params=[] dynamic_keywords=false

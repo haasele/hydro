@@ -3786,6 +3786,55 @@ fn os_path_relpath(args: &[i64]) -> i64 {
     }
 }
 
+/// The callback lists of `os.register_at_fork`.
+#[derive(Clone, Copy)]
+pub(crate) enum AtFork {
+    Before,
+    AfterInChild,
+    AfterInParent,
+}
+
+impl AtFork {
+    fn key(self) -> &'static str {
+        match self {
+            AtFork::Before => "os.at_fork.before",
+            AtFork::AfterInChild => "os.at_fork.after_in_child",
+            AtFork::AfterInParent => "os.at_fork.after_in_parent",
+        }
+    }
+
+    fn register(self, callback: i64) {
+        let list = crate::core::globals::registry_get(self.key()).unwrap_or_else(|| {
+            let list = value::list_new(Vec::new());
+            crate::core::globals::registry_set(self.key(), list);
+            list
+        });
+        crate::container::list_append(list, callback);
+    }
+
+    /// Runs the callbacks in registration order, the `before` ones reversed.
+    /// Like CPython an exception is reported and does not stop the fork.
+    pub(crate) fn run(self) {
+        let Some(mut callbacks) = crate::core::globals::registry_get(self.key())
+            .and_then(value::as_list)
+            .map(|items| items.to_vec())
+        else {
+            return;
+        };
+        if matches!(self, AtFork::Before) {
+            callbacks.reverse();
+        }
+        let roots = crate::heap::root_values(&callbacks);
+        for callback in callbacks {
+            crate::builtins::call(callback, 0, std::ptr::null());
+            if exc::pending() {
+                exc::report_unraisable(exc::pending_value(), callback, "");
+            }
+        }
+        crate::heap::release_roots(roots);
+    }
+}
+
 /// Keyword-aware `os` dispatch. Only `os.listdir` declares dynamic keywords;
 /// its single `path` parameter has already been moved into the positional
 /// slot by the binder, so any remaining name is unknown.
@@ -3820,9 +3869,18 @@ fn os_call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>) -> i64
         return os_dup2(args, inheritable);
     }
     if function == "register_at_fork" {
-        for (name, _) in keywords {
-            match name.as_str() {
-                "before" | "after_in_child" | "after_in_parent" => {}
+        if !args.is_empty() || keywords.is_empty() {
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                "At least one argument is required and all must be passed by keyword.",
+            );
+        }
+        let mut hooks = Vec::with_capacity(keywords.len());
+        for (name, callback) in keywords {
+            let hook = match name.as_str() {
+                "before" => AtFork::Before,
+                "after_in_child" => AtFork::AfterInChild,
+                "after_in_parent" => AtFork::AfterInParent,
                 _ => {
                     return exc::raise_with_message(
                         TYPE_ERROR,
@@ -3831,7 +3889,20 @@ fn os_call_kw(function: &str, args: &[i64], keywords: Vec<(String, i64)>) -> i64
                         ),
                     )
                 }
+            };
+            if !value::truthy(crate::builtins::callable(callback)) {
+                return exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "'{name}' must be callable, not {}",
+                        value::type_name(callback)
+                    ),
+                );
             }
+            hooks.push((hook, callback));
+        }
+        for (hook, callback) in hooks {
+            hook.register(callback);
         }
         return NONE;
     }
@@ -5758,12 +5829,6 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
         }
         "getenv" => getenv(args),
         "fork" => match process::fork() {
-            Ok(0) => {
-                // The child only has the calling thread; rebuild the runtime
-                // bookkeeping before returning 0 to user code.
-                process::child_after_fork();
-                encode_int(0)
-            }
             Ok(pid) => encode_int(pid),
             Err(message) => os_raise_process_error("fork", &message),
         },
@@ -5889,7 +5954,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
                 .is_none_or(|slot| slot == NONE || value::truthy(slot)),
         ),
         "pipe" => os_pipe(),
-        "register_at_fork" => NONE,
+        "register_at_fork" => os_call_kw("register_at_fork", args, Vec::new()),
         "get_terminal_size" => os_get_terminal_size(args),
         "putenv" => os_putenv(args),
         "unsetenv" => os_unsetenv(args),

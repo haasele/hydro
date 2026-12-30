@@ -136,9 +136,8 @@ fn start_worker(task_queue: i64, result_queue: i64) -> Result<i32, String> {
     } else {
         let pid = process::fork()?;
         if pid == 0 {
-            // Child: rebuild the runtime bookkeeping, run the worker loop and
-            // leave without returning into the parent's code.
-            process::child_after_fork();
+            // Child: run the worker loop and leave without returning into the
+            // parent's code.
             run_worker(task_queue, result_queue);
             process::exit_now(0);
         }
