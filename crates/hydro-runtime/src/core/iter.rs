@@ -275,6 +275,8 @@ pub(crate) fn iter_new(obj: i64) -> i64 {
             return iter_new_tracked(obj, TRACK_SET);
         }
         value::iter_new(obj)
+    } else if let Some(tuple) = crate::modules::extension::ext_tuple(obj) {
+        value::iter_new(tuple)
     } else {
         exc::raise_with_message(
             TYPE_ERROR,
@@ -3407,7 +3409,7 @@ fn read_stream_line<R: BufRead>(reader: &mut R) -> std::io::Result<Option<String
 
 /// Reads one line from the process's standard input.
 fn read_stdin_line() -> std::io::Result<Option<String>> {
-    read_stream_line(&mut std::io::stdin().lock())
+    crate::heap::blocking(|| read_stream_line(&mut std::io::stdin().lock()))
 }
 
 #[cfg(test)]

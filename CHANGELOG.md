@@ -6,6 +6,50 @@ All notable changes to Hydro. The format follows
 exists, `[Unreleased]` collects the current state; `0.1.0` is the
 initial state of the first runnable core.
 
+## Unreleased (C API for tree_sitter, msgpack and Pillow)
+
+### Added
+- C API: `PyBytes_FromObject`, `PyByteArray_FromObject`, `PyByteArray_Concat`,
+  `PyMemoryView_GetContiguous`, `PyLong_AsSize_t`, `PyFloat_Pack4`/`Pack8`/
+  `Unpack4`/`Unpack8`, `PyList_GetItemRef`, `PyUnicode_DecodeASCII`, and
+  `__debug__` in the builtins dictionary.
+- `PyObject_GetItem` accepts slices, and integers for `bytes`, `bytearray`,
+  `str` and `memoryview`.
+- Standard-library modules that an extension imports from C are linked into the
+  program.
+
+### Changed
+- `bytes` handles store their content inline like `PyBytesObject`, so
+  `PyBytes_AS_STRING` and `PyBytes_FromStringAndSize(NULL, n)` work.
+
+### Fixed
+- A subclass of a class-form `typing.NamedTuple` can override `__new__` and
+  call `super().__new__(cls, ...)`; the fields are now set in `__new__` instead
+  of `__init__`, and `_make`/`_replace` no longer run a subclass constructor.
+- `str()` of an extension object uses its `tp_str`, not its `tp_repr`.
+- `PySlice_Unpack` returned the bounds of a forward slice for an open bound with
+  a negative step.
+- `PyArg_ParseTuple` and its keyword form convert nested groups such as `(ii)`.
+- `type` can be the base of a `PyType_FromSpec` type, `builtins` attributes read
+  from C are the exported type objects, and `_PyType_Lookup` finds
+  `object.__reduce__`/`__reduce_ex__`.
+- `atexit.register` accepts every callable, including functions of extensions.
+- `@dataclass` no longer evaluates field annotations in a module with
+  `from __future__ import annotations`; `Field.type` is the source text.
+- `os.walk` accepts every path-like object, reads a directory only when the walk
+  reaches it (so editing `dirnames` in place prunes the walk) and calls
+  `onerror`. It read the whole tree ahead before and ignored both.
+- `os.symlink` and `os.link` accept every path-like object.
+- A garbage collection no longer waits for a thread that is blocked reading
+  standard input or a pipe; the whole program stood still until input arrived.
+- Instances of a class-form `NamedTuple`, and of extension types derived from
+  `tuple`, support indexing, slicing and `len()`.
+- `bytes.decode(errors=...)` and `str.encode(errors=...)` work without an
+  `encoding`.
+- Programs start with the `LC_CTYPE` of the environment, so
+  `locale.getencoding()` and `subprocess` with `text=True` use UTF-8 there
+  instead of ASCII.
+
 ## Unreleased (P49 sorting and bulk data)
 
 ### Performance

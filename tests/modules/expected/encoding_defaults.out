@@ -1,0 +1,4 @@
+'hi\ufffd' 'hi'
+'hi\ufffd' b'?\xc3\xa4'
+TypeError
+TypeError

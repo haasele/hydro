@@ -1,0 +1,11 @@
+[('.', ['link', 'b', 'a'], ['top.txt']), ('b', [], []), ('a', ['deep'], ['one.txt']), ('a/deep', [], ['two.txt'])]
+['.', '.hidden', '.hidden/inner', 'a', 'a/deep', 'b']
+['.', '.hidden', '.hidden/inner', 'a', 'a/deep', 'b', 'link', 'link/deep']
+['a/deep', 'a']
+b [] []
+([], [b'two.txt'])
+['deep'] ['one.txt']
+[]
+['FileNotFoundError']
+[]
+TypeError

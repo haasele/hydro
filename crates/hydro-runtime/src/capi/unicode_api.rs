@@ -378,21 +378,6 @@ fn new_unicode_from_units(units: &[u32]) -> *mut ShimObject {
     }
 }
 
-/// Builds a `bytes` object from an owned buffer without copying it twice.
-fn new_bytes_from_vec(data: Vec<u8>) -> *mut ShimObject {
-    if data.is_empty() {
-        return interned().empty_bytes as *mut ShimObject;
-    }
-    let mut c_data = Vec::new();
-    if c_data.try_reserve_exact(data.len() + 1).is_err() {
-        set_error("MemoryError: cannot allocate the bytes buffer");
-        return ptr::null_mut();
-    }
-    c_data.extend_from_slice(&data);
-    c_data.push(0);
-    new_object(ShimKind::Bytes { data, c_data })
-}
-
 /// True when the object carries a reference count of exactly one, CPython's
 /// precondition for mutating string storage in place.
 fn unicode_is_modifiable(object: *mut ShimObject) -> bool {
@@ -528,74 +513,100 @@ fn decode_utf8_char(
 /// apply, where a truncated sequence consumes all of its remaining bytes.
 fn decode_utf8_units(data: &[u8], handler: &Utf8Handler, locale: bool) -> Result<Vec<u32>, String> {
     let codec = if locale { "locale" } else { "utf-8" };
+    let allow_surrogates = matches!(handler, Utf8Handler::SurrogatePass);
+    decode_units(data, handler, codec, |data, position| {
+        decode_utf8_char(data, position, allow_surrogates).map_err(|(consumed, reason)| {
+            if locale {
+                (1, "decoding error")
+            } else {
+                (consumed, reason)
+            }
+        })
+    })
+}
+
+/// Decodes ASCII bytes with `handler`; every other byte is an error of its own.
+fn decode_ascii_units(data: &[u8], handler: &Utf8Handler) -> Result<Vec<u32>, String> {
+    decode_units(data, handler, "ascii", |data, position| {
+        let byte = data[position];
+        if byte.is_ascii() {
+            Ok((u32::from(byte), 1))
+        } else {
+            Err((1, "ordinal not in range(128)"))
+        }
+    })
+}
+
+/// Runs `decode` over `data` and applies `handler` to the ranges it rejects.
+///
+/// `decode` returns the code point at a position with its length, or the
+/// length of the malformed range with the reason CPython reports.
+fn decode_units(
+    data: &[u8],
+    handler: &Utf8Handler,
+    codec: &str,
+    decode: impl Fn(&[u8], usize) -> Result<(u32, usize), (usize, &'static str)>,
+) -> Result<Vec<u32>, String> {
     let mut units = Vec::new();
     if units.try_reserve_exact(data.len()).is_err() {
         return Err("MemoryError: cannot allocate the decoded string".to_string());
     }
-    let allow_surrogates = matches!(handler, Utf8Handler::SurrogatePass);
     let mut position = 0usize;
     while position < data.len() {
-        match decode_utf8_char(data, position, allow_surrogates) {
+        match decode(data, position) {
             Ok((code, consumed)) => {
                 units.push(code);
                 position += consumed;
             }
-            Err((consumed, reason)) => {
-                let (consumed, reason) = if locale {
-                    (1, "decoding error")
-                } else {
-                    (consumed, reason)
-                };
-                match handler {
-                    Utf8Handler::Ignore => position += consumed,
-                    Utf8Handler::Replace => {
-                        units.push(char::REPLACEMENT_CHARACTER as u32);
-                        position += consumed;
-                    }
-                    Utf8Handler::SurrogateEscape => {
-                        for offset in 0..consumed {
-                            units.push(0xDC00 + data[position + offset] as u32);
-                        }
-                        position += consumed;
-                    }
-                    Utf8Handler::BackslashReplace => {
-                        for offset in 0..consumed {
-                            let byte = data[position + offset];
-                            units.push(b'\\' as u32);
-                            units.push(b'x' as u32);
-                            units.push(hex_digit(byte >> 4));
-                            units.push(hex_digit(byte & 0x0F));
-                        }
-                        position += consumed;
-                    }
-                    Utf8Handler::DecodeUnsupported => {
-                        return Err(
-                            "TypeError: don't know how to handle UnicodeDecodeError in error \
-                             callback"
-                                .to_string(),
-                        )
-                    }
-                    Utf8Handler::Strict | Utf8Handler::SurrogatePass => {
-                        let message = if consumed == 1 {
-                            format!(
-                                "UnicodeDecodeError: '{codec}' codec can't decode byte \
-                                 0x{:02x} in position {position}: {reason}",
-                                data[position]
-                            )
-                        } else {
-                            format!(
-                                "UnicodeDecodeError: '{codec}' codec can't decode bytes in \
-                                 position {position}-{}: {reason}",
-                                position + consumed - 1
-                            )
-                        };
-                        return Err(message);
-                    }
-                    Utf8Handler::Unknown(name) => {
-                        return Err(format!("LookupError: unknown error handler name '{name}'"))
-                    }
+            Err((consumed, reason)) => match handler {
+                Utf8Handler::Ignore => position += consumed,
+                Utf8Handler::Replace => {
+                    units.push(char::REPLACEMENT_CHARACTER as u32);
+                    position += consumed;
                 }
-            }
+                Utf8Handler::SurrogateEscape => {
+                    for offset in 0..consumed {
+                        units.push(0xDC00 + data[position + offset] as u32);
+                    }
+                    position += consumed;
+                }
+                Utf8Handler::BackslashReplace => {
+                    for offset in 0..consumed {
+                        let byte = data[position + offset];
+                        units.push(b'\\' as u32);
+                        units.push(b'x' as u32);
+                        units.push(hex_digit(byte >> 4));
+                        units.push(hex_digit(byte & 0x0F));
+                    }
+                    position += consumed;
+                }
+                Utf8Handler::DecodeUnsupported => {
+                    return Err(
+                        "TypeError: don't know how to handle UnicodeDecodeError in error \
+                             callback"
+                            .to_string(),
+                    )
+                }
+                Utf8Handler::Strict | Utf8Handler::SurrogatePass => {
+                    let message = if consumed == 1 {
+                        format!(
+                            "UnicodeDecodeError: '{codec}' codec can't decode byte \
+                                 0x{:02x} in position {position}: {reason}",
+                            data[position]
+                        )
+                    } else {
+                        format!(
+                            "UnicodeDecodeError: '{codec}' codec can't decode bytes in \
+                                 position {position}-{}: {reason}",
+                            position + consumed - 1
+                        )
+                    };
+                    return Err(message);
+                }
+                Utf8Handler::Unknown(name) => {
+                    return Err(format!("LookupError: unknown error handler name '{name}'"))
+                }
+            },
         }
     }
     Ok(units)
@@ -699,6 +710,31 @@ pub unsafe extern "C" fn PyUnicode_DecodeUTF8(
     let data = unsafe { std::slice::from_raw_parts(string as *const u8, length as usize) };
     let handler = utf8_handler(errors);
     match decode_utf8_units(data, &handler, false) {
+        Ok(units) => new_unicode_from_units(&units),
+        Err(error) => {
+            set_error(error);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// `PyUnicode_DecodeASCII`: decodes ASCII bytes with `errors` handling.
+#[no_mangle]
+pub unsafe extern "C" fn PyUnicode_DecodeASCII(
+    string: *const c_char,
+    length: isize,
+    errors: *const c_char,
+) -> *mut ShimObject {
+    if length == 0 {
+        return interned().empty_str as *mut ShimObject;
+    }
+    if length < 0 || string.is_null() {
+        bad_internal_call();
+        return ptr::null_mut();
+    }
+    // SAFETY: the caller supplies `length` readable bytes.
+    let data = unsafe { std::slice::from_raw_parts(string as *const u8, length as usize) };
+    match decode_ascii_units(data, &utf8_handler(errors)) {
         Ok(units) => new_unicode_from_units(&units),
         Err(error) => {
             set_error(error);
@@ -977,7 +1013,7 @@ pub unsafe extern "C" fn PyUnicode_EncodeLocale(
         let mut buffer = [0u8; 4];
         data.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
     }
-    new_bytes_from_vec(data)
+    new_bytes(data)
 }
 
 // ---------------------------------------------------------------------------
@@ -1816,7 +1852,8 @@ unsafe fn join_bytes_sequence(sep: *mut ShimObject, fseq: *mut ShimObject) -> *m
     for (index, &item) in snapshot.0.iter().enumerate() {
         let item = item as *mut ShimObject;
         match kind_ref(item) {
-            Some(ShimKind::Bytes { data, .. }) | Some(ShimKind::ByteArray { data, .. }) => {
+            Some(ShimKind::Bytes { .. } | ShimKind::ByteArray { .. }) => {
+                let data = byte_content(item).unwrap_or_default();
                 if append_joined_bytes(separator, &mut out, &mut total, index, data).is_err() {
                     return ptr::null_mut();
                 }
@@ -1856,7 +1893,7 @@ unsafe fn join_bytes_sequence(sep: *mut ShimObject, fseq: *mut ShimObject) -> *m
         set_error("RuntimeError: sequence changed size during iteration");
         return ptr::null_mut();
     }
-    new_bytes_from_vec(out)
+    new_bytes(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1876,7 +1913,7 @@ mod tests {
 
     fn bytes_of(object: *mut ShimObject) -> Vec<u8> {
         match kind_ref(object) {
-            Some(ShimKind::Bytes { data, .. }) => data.clone(),
+            Some(ShimKind::Bytes { data, .. }) => data.to_vec(),
             _ => panic!("object is not bytes: {:?}", take_error()),
         }
     }
@@ -2259,13 +2296,13 @@ mod tests {
     fn bytes_join_paths() {
         clear_error();
         let sequence = new_object(ShimKind::List(vec![
-            new_bytes(b"a".to_vec()) as usize,
+            new_bytes(b"a") as usize,
             new_object(ShimKind::ByteArray {
                 data: b"b".to_vec(),
                 c_data: b"b\0".to_vec(),
             }) as usize,
         ]));
-        let separator = new_bytes(b"-".to_vec());
+        let separator = new_bytes(b"-");
         let joined = unsafe { PyBytes_Join(separator, sequence) };
         assert!(!joined.is_null(), "{:?}", take_error());
         assert_eq!(bytes_of(joined), b"a-b".to_vec());
@@ -2280,7 +2317,7 @@ mod tests {
         );
 
         let words = new_object(ShimKind::List(vec![
-            new_bytes(b"c".to_vec()) as usize,
+            new_bytes(b"c") as usize,
             text as usize,
         ]));
         inc_ref(text);

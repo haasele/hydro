@@ -1,4 +1,5 @@
-//! CPython-compatible layout of the handle prefix and of inline tuples.
+//! CPython-compatible layout of the handle prefix and of inline tuples and
+//! bytes.
 //!
 //! Every handle starts with a `PyVarObject`: `ob_refcnt` at offset 0,
 //! `ob_type` at offset 8 and `ob_size` at offset 16. What follows `ob_size` is
@@ -15,6 +16,7 @@
 //! | `PyTuple_GET_SIZE`, `PyList_GET_SIZE`, `PyBytes_GET_SIZE` | `ob_size` at 16 |
 //! | `PyTuple_GET_ITEM`, `PyTuple_SET_ITEM` | inline `ob_item[]` at 32 |
 //! | `PyList_GET_ITEM`, `PyList_SET_ITEM` | `ob_item` pointer at 24 |
+//! | `PyBytes_AS_STRING` | inline `ob_sval[]` at 32 |
 //!
 //! Everything else must go through the API functions, because the bytes those
 //! macros use are occupied by the Rust payload here:
@@ -23,8 +25,6 @@
 //!   `PyASCIIObject` fields at 16/24/32 — use `PyUnicode_GetLength`,
 //!   `PyUnicode_AsUTF8AndSize` and the `PyUnicode_DATA` entry point instead
 //!   (`PyUnicode_KIND` is not provided).
-//! * `PyBytes_AS_STRING` returns `PyBytesObject.ob_sval` at 32 — use
-//!   `PyBytes_AsString`/`PyBytes_AsStringAndSize` instead.
 //! * `PyByteArray_AS_STRING` and the `PyByteArrayObject` fields at 24..40 —
 //!   use the `PyByteArray_*` functions instead.
 //! * `PyListObject.allocated` at 32 — use `PyList_Size`/`PyList_GetItem`.
@@ -32,8 +32,10 @@
 //! Those macros are not silently faked: reading them yields the Rust payload
 //! bytes, so code that needs their values has to call the API.
 //!
-//! Tuples are the only variable-size payload. Their item pointers live inline
-//! at offset 32, exactly where `PyTupleObject.ob_item` sits in CPython 3.14
+//! Tuples and bytes are the variable-size payloads. A bytes object keeps its
+//! content and the trailing NUL inline at offset 32 ([`BytesData`]), which is
+//! also what lets an extension fill `PyBytes_FromStringAndSize(NULL, n)`.
+//! A tuple's item pointers live inline at offset 32, exactly where `PyTupleObject.ob_item` sits in CPython 3.14
 //! (after `ob_hash` at 24), and the owning `ShimKind` follows the array.
 //! [`TupleItems`] is a view over those inline slots, so an extension writing
 //! through `PyTuple_SET_ITEM` is observed by every Rust reader.
@@ -74,6 +76,71 @@ pub(crate) fn tuple_items_size(count: usize) -> usize {
 /// Offset of a tuple's `ShimKind` payload, just past the inline item array.
 pub(crate) fn tuple_kind_offset(count: usize) -> usize {
     TUPLE_ITEMS_OFFSET + tuple_items_size(count)
+}
+
+/// Offset of the first inline byte (`PyBytesObject.ob_sval`, after `ob_shash`).
+pub(crate) const BYTES_DATA_OFFSET: usize = 32;
+
+/// Offset of a bytes handle's `ShimKind` payload: past the content and its
+/// trailing NUL, aligned for the payload. `None` when no allocation can be
+/// that large.
+pub(crate) fn bytes_kind_offset(length: usize) -> Option<usize> {
+    length
+        .checked_add(BYTES_DATA_OFFSET + 1)?
+        .checked_next_multiple_of(std::mem::align_of::<usize>())
+}
+
+/// The content of a bytes handle, stored inline in the handle allocation.
+///
+/// Like [`TupleItems`] this only names the handle: the length is `ob_size` and
+/// there is no second copy, so bytes an extension writes into a fresh object
+/// are visible to every Rust reader.
+#[derive(Clone, Copy)]
+pub(crate) struct BytesData {
+    object: *mut ShimObject,
+}
+
+// See `TupleItems`: the view inherits the contract of `ShimObject`.
+unsafe impl Send for BytesData {}
+unsafe impl Sync for BytesData {}
+
+impl BytesData {
+    /// Names the inline content of `object`.
+    ///
+    /// # Safety
+    /// `object` must be a live bytes handle whose `ob_size` describes the
+    /// inline content, which is followed by a NUL.
+    pub(crate) unsafe fn new(object: *mut ShimObject) -> Self {
+        BytesData { object }
+    }
+
+    fn slice(&self, extra: usize) -> &[u8] {
+        // SAFETY: the constructor contract: `ob_size` content bytes and the
+        // NUL are initialized at the fixed offset of a live handle.
+        unsafe {
+            let length = (*self.object).ob_size.load(Ordering::Relaxed).max(0) as usize;
+            let start = (self.object as *const u8).add(BYTES_DATA_OFFSET);
+            std::slice::from_raw_parts(start, length + extra)
+        }
+    }
+
+    /// The content without the trailing NUL.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self.slice(0)
+    }
+
+    /// The content with the trailing NUL.
+    pub(crate) fn as_c_slice(&self) -> &[u8] {
+        self.slice(1)
+    }
+}
+
+impl Deref for BytesData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
 }
 
 /// The items of a tuple handle, stored inline in the handle allocation.

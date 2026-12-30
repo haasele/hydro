@@ -79,17 +79,12 @@ fn attribute_error(name: &str) -> i64 {
     )
 }
 
-/// Whether a value can be called by the runtime's ordinary call path.
-fn is_callable(value: i64) -> bool {
-    value::as_function(value).is_some() || value::as_class(value).is_some()
-}
-
 /// `atexit.register(func, *args)`: stores the call and returns `func`.
 fn register(args: &[i64]) -> i64 {
     let Some(&function) = args.first() else {
         return type_error("register() requires a callable");
     };
-    if !is_callable(function) {
+    if !value::truthy(builtins::callable(function)) {
         return type_error(&format!(
             "the first argument must be callable, not {}",
             value::type_name(function)
@@ -260,5 +255,24 @@ mod tests {
         );
         assert!(!exc::pending());
         exc::clear();
+    }
+
+    /// Pillow registers a function of its C extension; every callable value is
+    /// accepted, everything else is rejected.
+    #[test]
+    fn register_accepts_every_callable() {
+        let _guard = heap::heap_reset_test_guard();
+        exc::init();
+        heap::reset();
+        exc::clear();
+
+        let bound = value::bound_method_new(value::list_new(Vec::new()), "clear".to_string());
+        assert!(value::truthy(builtins::callable(bound)));
+        assert_eq!(register(&[bound]), bound);
+        assert!(!exc::pending());
+        register(&[NONE]);
+        assert!(exc::pending());
+        exc::clear();
+        clear();
     }
 }

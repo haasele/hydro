@@ -3101,6 +3101,15 @@ pub extern "C" fn hydro_runtime_init() {
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         }
+        // CPython adopts the user's `LC_CTYPE` at startup; the other categories
+        // stay "C". `locale.getencoding()` and with it the `text=True` pipes of
+        // `subprocess` read the result.
+        // SAFETY: the locale name is a NUL-terminated literal, and the program
+        // has not started a thread that could read the locale meanwhile.
+        #[cfg(not(test))]
+        unsafe {
+            libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+        }
     }
     exc::init();
     heap::reset();

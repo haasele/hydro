@@ -338,9 +338,9 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
         // `namedtuple.__new__` is implicitly a static method: the class comes
         // from the caller (directly or through a `super().__new__` value), not
         // from a bound receiver.
-        "_namedtuple_new" => {
+        "_namedtuple_new" | "_namedtuple_class_new" => {
             let Some(&class) = args.first() else {
-                return type_error("_namedtuple_new() missing required argument 'cls'");
+                return type_error("__new__() missing required argument 'cls'");
             };
             let required = if value::as_class(class).is_some() {
                 1 + field_names(class).len()
@@ -349,11 +349,15 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             };
             if args.len() < required {
                 return type_error(&format!(
-                    "_namedtuple_new() takes at least {required} positional arguments ({} given)",
+                    "__new__() takes at least {required} positional arguments ({} given)",
                     args.len()
                 ));
             }
-            namedtuple_new_entry(args.as_ptr())
+            if function == "_namedtuple_class_new" {
+                class_form_new_entry(args.as_ptr())
+            } else {
+                namedtuple_new_entry(args.as_ptr())
+            }
         }
         "_count_elements" => count_elements(args),
         _ => exc::raise_with_message(
@@ -5327,6 +5331,9 @@ fn install_namedtuple(args: &[i64]) -> i64 {
         return class;
     }
     let install = crate::modules::dataclasses::install_class_method;
+    if value::class_own_lookup(class, "__new__").is_none() {
+        install_class_form_new(class);
+    }
     if value::class_own_lookup(class, "__repr__").is_none() {
         let function = native_method(namedtuple_repr, 1, "__repr__");
         heap::push_scoped_root(function);
@@ -5336,6 +5343,18 @@ fn install_namedtuple(args: &[i64]) -> i64 {
         let function = native_method(namedtuple_eq, 2, "__eq__");
         heap::push_scoped_root(function);
         install(class, "__eq__", function, MethodKind::Normal);
+    }
+    let sequence: [(&str, extern "C" fn(*const i64) -> i64, usize); 3] = [
+        ("__iter__", namedtuple_iter, 1),
+        ("__len__", namedtuple_len, 1),
+        ("__getitem__", namedtuple_getitem, 2),
+    ];
+    for (name, entry, arity) in sequence {
+        if value::class_own_lookup(class, name).is_none() {
+            let function = native_method(entry, arity, name);
+            heap::push_scoped_root(function);
+            install(class, name, function, MethodKind::Normal);
+        }
     }
     if value::class_own_lookup(class, "_asdict").is_none() {
         let function = native_method(namedtuple_asdict, 1, "_asdict");
@@ -5420,13 +5439,94 @@ extern "C" fn namedtuple_new_entry(argv: *const i64) -> i64 {
     // payload, so the values are no longer duplicated into instance
     // attributes.
     let count = field_name_values(class).len();
-    let values = unsafe { std::slice::from_raw_parts(argv.add(1), count) };
+    // SAFETY: the binder filled one slot per field after the class.
+    tuple_record_new(class, unsafe {
+        std::slice::from_raw_parts(argv.add(1), count)
+    })
+}
+
+/// `__new__` of a class-form `typing.NamedTuple`: like [`namedtuple_new_entry`],
+/// but these records keep their fields as instance attributes.
+extern "C" fn class_form_new_entry(argv: *const i64) -> i64 {
+    // SAFETY: the dispatcher validated at least one slot.
+    let class = unsafe { *argv };
+    if value::as_class(class).is_none() {
+        return type_error("__new__() argument 'cls' must be a class");
+    }
+    let count = field_name_values(class).len();
+    // SAFETY: the binder filled one slot per field after the class.
+    class_form_new(class, unsafe {
+        std::slice::from_raw_parts(argv.add(1), count)
+    })
+}
+
+fn class_form_new(class: i64, values: &[i64]) -> i64 {
+    let instance = value::instance_new(class);
+    let roots = heap::root_values(std::slice::from_ref(&instance));
+    for (name, &field) in field_names(class).into_iter().zip(values) {
+        value::instance_setattr(instance, name, field);
+    }
+    heap::release_roots(roots);
+    instance
+}
+
+/// `tuple.__new__(cls, values)` for `_make` and `_replace`: CPython fills the
+/// record there without running a `__new__` or `__init__` of the subclass.
+/// `values` must be rooted.
+fn record_new(class: i64, values: &[i64]) -> i64 {
+    let tuple_record = value::as_class(class).is_some_and(|state| {
+        state
+            .mro
+            .iter()
+            .any(|&base| value::native_builtin_class_name(base) == Some("tuple"))
+    });
+    if tuple_record {
+        tuple_record_new(class, values)
+    } else {
+        class_form_new(class, values)
+    }
+}
+
+fn tuple_record_new(class: i64, values: &[i64]) -> i64 {
     let payload = value::tuple_new(values.to_vec());
     let roots = heap::root_values(std::slice::from_ref(&payload));
     let instance = value::instance_new(class);
     value::instance_set_container_payload(instance, payload);
     heap::release_roots(roots);
     instance
+}
+
+/// Turns the synthesized field `__init__` into CPython's `__new__`, which a
+/// subclass reaches through `super().__new__(cls, ...)`. With an `__init__`
+/// left behind, such a subclass would also have to accept every field there.
+fn install_class_form_new(class: i64) {
+    let Some(value::ClassEntry::Method(_, init)) = value::class_own_lookup(class, "__init__")
+    else {
+        return;
+    };
+    let mut signature: Vec<ParamMeta> = value::function_signature(init)
+        .iter()
+        .map(|param| ParamMeta {
+            name: param.name.clone(),
+            kind: param.kind,
+            default: param.default,
+        })
+        .collect();
+    let Some(receiver) = signature.first_mut() else {
+        return;
+    };
+    receiver.name = "cls".to_string();
+    let new = value::native_function_new("collections", "_namedtuple_class_new", usize::MAX);
+    heap::push_scoped_root(new);
+    value::function_set_signature(new, signature);
+    value::function_set_full_entry(new, class_form_new_entry as *const () as usize);
+    crate::modules::dataclasses::install_class_method(
+        class,
+        "__new__",
+        new,
+        MethodKind::Staticmethod,
+    );
+    value::class_delete_attr(class, "__init__");
 }
 
 /// `x.__iter__()`: iterates the field values in declaration order.
@@ -5568,7 +5668,7 @@ pub(crate) extern "C" fn namedtuple_make(argv: *const i64) -> i64 {
             ));
         }
         let roots = heap::root_values(std::slice::from_ref(&iterable));
-        let result = crate::core::builtins::call(class, items.len(), items.as_ptr());
+        let result = record_new(class, items);
         heap::release_roots(roots);
         return result;
     }
@@ -5583,7 +5683,7 @@ pub(crate) extern "C" fn namedtuple_make(argv: *const i64) -> i64 {
         ));
     }
     let roots = heap::root_values(&items);
-    let result = crate::core::builtins::call(class, items.len(), items.as_ptr());
+    let result = record_new(class, &items);
     heap::release_roots(roots);
     result
 }
@@ -5619,7 +5719,7 @@ pub(crate) extern "C" fn namedtuple_replace(argv: *const i64) -> i64 {
         ));
     }
     let roots = heap::root_values(&values);
-    let result = crate::core::builtins::call(class, values.len(), values.as_ptr());
+    let result = record_new(class, &values);
     heap::release_roots(roots);
     result
 }

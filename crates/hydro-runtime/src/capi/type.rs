@@ -1120,6 +1120,11 @@ extern "C" fn object_init(
     0
 }
 
+/// `sizeof(PyHeapTypeObject)` in CPython 3.14 on x86_64, the `tp_basicsize` of
+/// `type`. Extensions compare it with their headers; this host allocates its
+/// type objects itself.
+const HEAP_TYPE_SIZE: isize = 936;
+
 /// Patches the metatype links once. Called lazily by every function that reads
 /// a type pointer, and eagerly by [`super::anchor`].
 pub(crate) fn ensure_builtin_types() {
@@ -1129,6 +1134,7 @@ pub(crate) fn ensure_builtin_types() {
             (*pointer).ob_type = metatype;
         }
         (*metatype).ob_type = metatype;
+        (*metatype).tp_basicsize = HEAP_TYPE_SIZE;
         // Every builtin type names `type` as its metatype, and `type` names
         // itself; extensions may name it again on their own static types.
         remember_metatype(metatype);
@@ -1841,7 +1847,7 @@ pub(crate) fn type_from_spec(
         // SAFETY: `base` was validated as a type pointer above.
         let base_role = unsafe { (*base).role };
         let base_flags = unsafe { (*base).tp_flags };
-        // Two kinds of Shim base are still legitimate bases for a heap type:
+        // Three kinds of Shim base are still legitimate bases for a heap type:
         //
         // * Exception classes carry the CPython exception payload in the Shim
         //   role, and PyO3 creates `#[pyclass(extends = PyException)]` types
@@ -1854,7 +1860,10 @@ pub(crate) fn type_from_spec(
         //   the base's `tp_basicsize` lower bound and MRO position.
         let subclassable_shim = base_role == TypeRole::Shim
             && base_flags & (PY_TPFLAGS_BASE_EXC_SUBCLASS | PY_TPFLAGS_BASETYPE) != 0;
-        if base_role != TypeRole::Instance && !subclassable_shim {
+        // * `type` itself: Cython derives the metatype its shared types carry
+        //   from it and passes that to `PyType_FromMetaclass`.
+        let metatype_base = base == ptr::addr_of_mut!(TYPE_TYPE);
+        if base_role != TypeRole::Instance && !subclassable_shim && !metatype_base {
             return Err(format!(
                 "TypeError: PyType_FromSpec: type '{name}' cannot use '{}' as a base (only \
                  instance types can be bases)",
@@ -2753,8 +2762,44 @@ pub(crate) fn ensure_ready(type_object: *mut TypeObject) -> Result<(), String> {
         // its dtype classes at `PyArrayDTypeMeta_Type`). Record it now that
         // the inherited `Py_TPFLAGS_TYPE_SUBCLASS` marker is in place.
         publish_metatype(type_object);
+        publish_cython_reduce_methods(type_object);
     }
     Ok(())
+}
+
+/// Puts Cython's generated pickle methods into the type dictionary.
+///
+/// This host resolves methods through `tp_methods` and keeps `tp_dict` for what
+/// an extension stores there. Cython's type setup renames `__reduce_cython__` to
+/// `__reduce__` (and the `__setstate__` pair) with `PyDict_DelItem` on
+/// `tp_dict`, which fails when the entry CPython creates is missing.
+fn publish_cython_reduce_methods(type_object: *mut TypeObject) {
+    // SAFETY: the caller passes a live, ready type object.
+    let (dict, methods) = unsafe {
+        (
+            (*type_object).tp_dict as *mut ShimObject,
+            (*type_object).tp_methods,
+        )
+    };
+    if dict.is_null() || methods.is_null() {
+        return;
+    }
+    // An invalid table is reported by the attribute lookup that needs it.
+    let Ok(table) = read_method_table(methods, "type") else {
+        return;
+    };
+    for spec in table {
+        if matches!(
+            spec.name.as_str(),
+            "__reduce_cython__" | "__setstate_cython__"
+        ) {
+            let descriptor = super::object_api::method_descriptor(spec.definition);
+            if !descriptor.is_null() {
+                super::dict_set_string(dict, &spec.name, descriptor);
+                dec_ref(descriptor);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4336,6 +4381,31 @@ fn mapping_function(type_object: *mut TypeObject, index: usize) -> usize {
     }
 }
 
+/// Items of an instance of an extension type derived from `tuple`.
+///
+/// Such an instance keeps `PyTupleObject`'s layout but no shim payload, since
+/// the extension fills it through `PyTuple_SET_ITEM` and gives it its own type.
+/// `None` for every other object, or when an item was never set.
+pub(crate) fn tuple_subclass_items(object: *mut ShimObject) -> Option<Vec<*mut ShimObject>> {
+    if object.is_null() || is_type_pointer(object) {
+        return None;
+    }
+    // SAFETY: live type object.
+    let (role, flags) = unsafe { ((*type_of(object)).role, (*type_of(object)).tp_flags) };
+    if role != TypeRole::Instance || flags & PY_TPFLAGS_TUPLE_SUBCLASS == 0 {
+        return None;
+    }
+    // SAFETY: the flag promises `ob_size` item pointers after the tuple head.
+    let items = unsafe {
+        let length = (*(object as *const super::PyVarObjectHead))
+            .ob_size
+            .load(Ordering::Relaxed);
+        let first = (object as *const u8).add(super::tuple_layout::TUPLE_ITEMS_OFFSET);
+        std::slice::from_raw_parts(first as *const *mut ShimObject, length.max(0) as usize)
+    };
+    (!items.iter().any(|item| item.is_null())).then(|| items.to_vec())
+}
+
 /// Type name used in operator diagnostics.
 fn operator_type_name(object: *mut ShimObject) -> String {
     let type_object = type_of(object);
@@ -5204,28 +5274,11 @@ pub(crate) fn object_getitem(object: *mut ShimObject, key: *mut ShimObject) -> *
                 }
                 return item;
             }
-            super::ShimKind::List(items) => {
-                let index = match super::as_int(key) {
-                    Ok(index) => index,
-                    Err(error) => {
-                        super::set_error(format!("TypeError: {error}"));
-                        return ptr::null_mut();
-                    }
-                };
-                return builtin_sequence_item(items, index, "list");
-            }
-            super::ShimKind::Tuple(items) => {
-                let index = match super::as_int(key) {
-                    Ok(index) => index,
-                    Err(error) => {
-                        super::set_error(format!("TypeError: {error}"));
-                        return ptr::null_mut();
-                    }
-                };
-                return builtin_sequence_item(items, index, "tuple");
-            }
             _ => {}
         }
+    }
+    if let Some(selected) = super::subscript_api::sequence_subscript(object, key) {
+        return selected;
     }
     let type_object = type_of(object);
     let subscript = mapping_function(type_object, 1);
@@ -6140,8 +6193,8 @@ fn compare_shim(left: *mut ShimObject, right: *mut ShimObject, op: c_int) -> Opt
         (super::ShimKind::Str { text: a, .. }, super::ShimKind::Str { text: b, .. }) => {
             Some(a.cmp(b))
         }
-        (super::ShimKind::Bytes { data: a, .. }, super::ShimKind::Bytes { data: b, .. }) => {
-            Some(a.cmp(b))
+        (super::ShimKind::Bytes { data: a }, super::ShimKind::Bytes { data: b }) => {
+            Some(a.as_slice().cmp(b.as_slice()))
         }
         _ => return None,
     };

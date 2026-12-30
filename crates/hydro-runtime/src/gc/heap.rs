@@ -3453,6 +3453,15 @@ pub(crate) fn blocking_leave() {
     GC_CONDVAR.notify_all();
 }
 
+/// Runs `wait` parked between [`blocking_enter`] and [`blocking_leave`]; their
+/// contract applies to it.
+pub(crate) fn blocking<T>(wait: impl FnOnce() -> T) -> T {
+    blocking_enter();
+    let result = wait();
+    blocking_leave();
+    result
+}
+
 /// Mirrors the calling thread's pending exception value (tagged `i64`) into
 /// its registration so parked threads' exception objects stay reachable.
 ///

@@ -74,6 +74,7 @@ typedef ptrdiff_t Py_ssize_t;
 extern size_t hydro_capi_arg_count(PyObject *args);
 extern PyObject *hydro_capi_arg(PyObject *args, size_t index);
 extern int hydro_capi_is_tuple(PyObject *object);
+extern int hydro_capi_is_list(PyObject *object);
 extern int hydro_capi_kw_is_dict(PyObject *keywords);
 extern size_t hydro_capi_kw_count(PyObject *keywords);
 extern const char *hydro_capi_kw_key(PyObject *keywords, size_t index);
@@ -184,13 +185,14 @@ typedef int (*hydro_capi_converter)(PyObject *object, void *address);
  * keyword argument but takes a converter and an address, and `s#` is one
  * keyword argument but takes a string pointer and a length pointer. `group`
  * marks a `(...)` or `[...]` group, which is one top-level unit regardless of
- * how many units it nests.
+ * how many units it nests; `nested` is the format text inside it.
  */
 typedef struct hydro_capi_unit {
     char code;
     char modifier;
     int group;
     int varargs;
+    const char *nested;
 } hydro_capi_unit;
 
 /*
@@ -216,6 +218,7 @@ static int hydro_capi_scan_unit(const char **pcursor, hydro_capi_unit *unit)
     unit->modifier = '\0';
     unit->group = 0;
     unit->varargs = 1;
+    unit->nested = NULL;
 
     if (code == '\0' || code == ':' || code == ';') {
         return 0;
@@ -225,6 +228,7 @@ static int hydro_capi_scan_unit(const char **pcursor, hydro_capi_unit *unit)
         int nested = 0;
 
         cursor += 1;
+        unit->nested = cursor;
         for (;;) {
             hydro_capi_unit inner;
             int scanned;
@@ -723,17 +727,73 @@ static int hydro_capi_convert_scalar(const hydro_capi_unit *unit,
  * supplied for that format unit. Returns 1 on success, 0 with an error set.
  */
 static int hydro_capi_convert_unit(const hydro_capi_unit *unit, PyObject *item,
+                                   va_list *arguments, const char *api_name);
+
+/*
+ * `(...)`: a tuple with one item per nested unit, converted in order. A list is
+ * accepted too; CPython 3.14 still takes other sequences, with a deprecation
+ * warning. The converted pointers are borrowed from the sequence.
+ */
+static int hydro_capi_convert_group(const hydro_capi_unit *unit, PyObject *item,
+                                    va_list *arguments, const char *api_name)
+{
+    char message[HYDRO_CAPI_MESSAGE_SIZE];
+    const char *cursor = unit->nested;
+    hydro_capi_unit inner;
+    size_t expected = 0;
+    size_t count;
+    size_t index;
+
+    if (unit->code != '(') {
+        hydro_capi_unsupported_character(api_name, unit->code);
+        return 0;
+    }
+    /* `hydro_capi_scan_unit` already validated the group up to its `)`. */
+    for (;;) {
+        while (hydro_capi_is_space(*cursor)) {
+            cursor += 1;
+        }
+        if (*cursor == ')') {
+            break;
+        }
+        if (hydro_capi_scan_unit(&cursor, &inner) <= 0) {
+            return 0;
+        }
+        expected += 1;
+    }
+    if (!hydro_capi_is_tuple(item) && !hydro_capi_is_list(item)) {
+        snprintf(message, sizeof message, "a %zu-item tuple", expected);
+        hydro_capi_argument_type_error(api_name, message);
+        return 0;
+    }
+    count = hydro_capi_arg_count(item);
+    if (count != expected) {
+        snprintf(message, sizeof message, "a tuple of length %zu, not %zu",
+                 expected, count);
+        hydro_capi_argument_type_error(api_name, message);
+        return 0;
+    }
+    cursor = unit->nested;
+    for (index = 0; index < count; index++) {
+        while (hydro_capi_is_space(*cursor)) {
+            cursor += 1;
+        }
+        if (hydro_capi_scan_unit(&cursor, &inner) <= 0 ||
+            !hydro_capi_convert_unit(&inner, hydro_capi_arg(item, index),
+                                     arguments, api_name)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int hydro_capi_convert_unit(const hydro_capi_unit *unit, PyObject *item,
                                    va_list *arguments, const char *api_name)
 {
     char code = unit->code;
 
     if (unit->group) {
-        /*
-         * Groups are scanned (and therefore counted and skipped) as one unit,
-         * but recursively converting a nested tuple is not implemented here.
-         */
-        hydro_capi_unsupported_character(api_name, code);
-        return 0;
+        return hydro_capi_convert_group(unit, item, arguments, api_name);
     }
 
     switch (code) {

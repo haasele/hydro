@@ -1,0 +1,2 @@
+Event(widget='w', other=None, count=2)
+[('widget', 'Widget'), ('other', 'Widget | None'), ('count', 'int')]

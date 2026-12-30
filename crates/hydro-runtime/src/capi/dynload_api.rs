@@ -1469,7 +1469,7 @@ pub unsafe extern "C" fn _PyBytes_Resize(pv: *mut *mut ShimObject, newsize: isiz
         return -1;
     }
     let old_data = match kind_ref(old) {
-        Some(ShimKind::Bytes { data, .. }) => data.clone(),
+        Some(ShimKind::Bytes { data, .. }) => data.to_vec(),
         _ => {
             *pv = ptr::null_mut();
             dec_ref(old);
@@ -3106,7 +3106,7 @@ unsafe fn parse_compat_unit(
                 None
             };
             let data = match kind_ref(object) {
-                Some(ShimKind::Bytes { data, .. }) => data.clone(),
+                Some(ShimKind::Bytes { data, .. }) => data.to_vec(),
                 Some(ShimKind::Str { text, .. }) => text.as_bytes().to_vec(),
                 _ => {
                     set_type_error(format!(

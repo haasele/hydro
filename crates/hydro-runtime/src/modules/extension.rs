@@ -1370,6 +1370,18 @@ fn hydro_keywords(kwargc: usize, kw_argv: *const i64) -> Result<Vec<(String, i64
     Ok(keywords)
 }
 
+/// The content of an extension object whose type derives from `tuple`
+/// (`tree_sitter.Point`), as a plain tuple for the operations it inherits.
+pub(crate) fn ext_tuple(value_arg: i64) -> Option<i64> {
+    let object = value::ext_object_pointer(value_arg)?;
+    let items = capi::tuple_subclass_items(object)?
+        .into_iter()
+        .map(capi::object_to_value)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    shim_to_value(ShimValue::Tuple(items)).ok()
+}
+
 /// Borrows the handle of an opaque extension value, or raises `TypeError`.
 fn ext_handle(value_arg: i64) -> Option<*mut capi::ShimObject> {
     match value::as_ext_object(value_arg) {

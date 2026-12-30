@@ -647,6 +647,70 @@ fn type_dict_attribute(type_object: *mut TypeObject, name: &str) -> Option<*mut 
     None
 }
 
+/// A new method descriptor for the `PyMethodDef` at `definition`.
+pub(super) fn method_descriptor(definition: usize) -> *mut ShimObject {
+    ensure_private_types();
+    new_descriptor(ptr::addr_of_mut!(METHOD_DESCRIPTOR_TYPE), definition)
+}
+
+/// `object.__reduce_ex__(protocol)`: a `__reduce__` of the type wins.
+extern "C" fn object_reduce_ex(
+    object: *mut ShimObject,
+    _protocol: *mut ShimObject,
+) -> *mut ShimObject {
+    let name = new_str("__reduce__".to_string());
+    // SAFETY: `object` is the live receiver of the method call.
+    let method = unsafe { _PyType_Lookup(type_of(object), name) };
+    dec_ref(name);
+    if method.is_null() || method == object_reduce_descriptor("__reduce__") {
+        return object_reduce(object, ptr::null_mut());
+    }
+    let bound = PyObject_GetAttrString(object, c"__reduce__".as_ptr());
+    if bound.is_null() {
+        return bound;
+    }
+    let result = PyObject_CallNoArgs(bound);
+    dec_ref(bound);
+    result
+}
+
+/// `object.__reduce__()`: extension state is opaque to this host.
+extern "C" fn object_reduce(object: *mut ShimObject, _: *mut ShimObject) -> *mut ShimObject {
+    set_error(format!(
+        "TypeError: cannot pickle '{}' object",
+        object_type_name(object)
+    ));
+    ptr::null_mut()
+}
+
+/// The descriptor of `object.__reduce_ex__` or `object.__reduce__`, borrowed;
+/// NULL for every other name.
+///
+/// Every type inherits the same two objects: Cython compares them by identity
+/// to find out whether a type brings its own pickle support.
+fn object_reduce_descriptor(name: &str) -> *mut ShimObject {
+    static DESCRIPTORS: LazyLock<[usize; 2]> = LazyLock::new(|| {
+        let method = |name: &'static CStr, function: *mut c_void, flags: c_int| {
+            let definition = Box::leak(Box::new(PyMethodDefMirror {
+                ml_name: name.as_ptr(),
+                ml_meth: function,
+                ml_flags: flags,
+                ml_doc: ptr::null(),
+            }));
+            method_descriptor(definition as *const PyMethodDefMirror as usize) as usize
+        };
+        [
+            method(c"__reduce_ex__", object_reduce_ex as *mut c_void, METH_O),
+            method(c"__reduce__", object_reduce as *mut c_void, METH_NOARGS),
+        ]
+    });
+    match name {
+        "__reduce_ex__" => DESCRIPTORS[0] as *mut ShimObject,
+        "__reduce__" => DESCRIPTORS[1] as *mut ShimObject,
+        _ => ptr::null_mut(),
+    }
+}
+
 /// `_PyType_Lookup`: borrow the descriptor for `name` from `type_object`'s MRO.
 ///
 /// A value found in a type dictionary is returned as it is, borrowed. For an
@@ -654,7 +718,8 @@ fn type_dict_attribute(type_object: *mut TypeObject, name: &str) -> Option<*mut 
 /// and methods — the same order `generic_attribute` uses), a real descriptor
 /// object is created whose `tp_descr_get`/`tp_descr_set` bind the way the
 /// attribute protocol binds them. `NULL` without an error means the attribute
-/// was not found, as in CPython.
+/// was not found, as in CPython. `__reduce_ex__` and `__reduce__` always resolve,
+/// because every type inherits them from `object`.
 #[no_mangle]
 pub unsafe extern "C" fn _PyType_Lookup(
     type_object: *mut PyTypeObject,
@@ -695,7 +760,7 @@ pub unsafe extern "C" fn _PyType_Lookup(
             .map(|spec| (ptr::addr_of_mut!(METHOD_DESCRIPTOR_TYPE), spec.definition))
     };
     let Some((descriptor_type, definition)) = description else {
-        return ptr::null_mut();
+        return object_reduce_descriptor(&name_text);
     };
     let descriptor = new_descriptor(descriptor_type, definition);
     if descriptor.is_null() {
@@ -1372,8 +1437,8 @@ pub unsafe extern "C" fn PyCode_NewEmpty(
     // they are passed without an extra reference.
     let empty_tuple_object = empty_tuple();
     let empty_bytes_object = new_bytes(Vec::new());
-    let bytecode_object = new_bytes(CODE_NEW_EMPTY_BYTECODE.to_vec());
-    let linetable_object = new_bytes(CODE_NEW_EMPTY_LINETABLE.to_vec());
+    let bytecode_object = new_bytes(CODE_NEW_EMPTY_BYTECODE);
+    let linetable_object = new_bytes(CODE_NEW_EMPTY_LINETABLE);
     let code_object = new_code_object(
         0,
         0,
@@ -1767,8 +1832,8 @@ mod tests {
     fn code_construction_validates_its_arguments() {
         let empty_tuple = empty_tuple();
         let empty_bytes = new_bytes(Vec::new());
-        let bytecode = new_bytes(CODE_NEW_EMPTY_BYTECODE.to_vec());
-        let linetable = new_bytes(CODE_NEW_EMPTY_LINETABLE.to_vec());
+        let bytecode = new_bytes(CODE_NEW_EMPTY_BYTECODE);
+        let linetable = new_bytes(CODE_NEW_EMPTY_LINETABLE);
         let filename = new_str("demo.py".to_string());
         let name = new_str("demo".to_string());
         let code = unsafe {

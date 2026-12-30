@@ -202,11 +202,13 @@
 #![allow(private_interfaces)]
 
 pub(crate) mod buffer;
+pub(crate) mod bytes_api;
 pub(crate) mod container_api;
 pub(crate) mod descriptor_api;
 pub(crate) mod dynload_api;
 pub(crate) mod numeric_api;
 pub(crate) mod object_api;
+mod subscript_api;
 pub(crate) mod tuple_layout;
 #[path = "type.rs"]
 pub(crate) mod types;
@@ -218,6 +220,7 @@ pub(crate) use buffer::{
     PYBUF_C_CONTIGUOUS, PYBUF_FORMAT, PYBUF_F_CONTIGUOUS, PYBUF_ND, PYBUF_SIMPLE, PYBUF_STRIDES,
     PYBUF_WRITABLE,
 };
+pub(crate) use types::tuple_subclass_items;
 #[allow(unused_imports)]
 pub(crate) use types::{
     PyTypeSlotMirror, PyTypeSpecMirror, TypeObject, TypeRole, PY_TPFLAGS_BASETYPE,
@@ -245,7 +248,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Once, PoisonError};
 
-use tuple_layout::TupleItems;
+use tuple_layout::{BytesData, TupleItems};
 use types::{ensure_builtin_types, type_of, TypeObject as PyTypeObject};
 
 // ---------------------------------------------------------------------------
@@ -669,7 +672,7 @@ impl MemoryViewBuffer {
         let end = base + std::mem::size_of::<buffer::Py_buffer>();
         let self_offset = |pointer: *mut c_void| {
             let address = pointer as usize;
-            (address >= base && address < end).then_some(address - base)
+            (address >= base && address < end).then(|| address - base)
         };
         let shape_offset = self_offset(view.shape.cast::<c_void>());
         let strides_offset = self_offset(view.strides.cast::<c_void>());
@@ -733,10 +736,9 @@ pub(crate) enum ShimKind {
         c_text: Option<CString>,
         raw: Option<RawText>,
     },
-    /// `data` is the bytes content; `c_data` is `data` plus a trailing NUL.
+    /// The content lives inline in the handle; `data` only names it.
     Bytes {
-        data: Vec<u8>,
-        c_data: Vec<u8>,
+        data: BytesData,
     },
     /// Mutable byte buffer, `c_data` NUL-terminated as CPython's bytearray.
     ByteArray {
@@ -854,11 +856,11 @@ pub(crate) enum ShimKind {
 /// Private object handed to extensions as an opaque `PyObject *`.
 ///
 /// The CPython-compatible prefix comes first (`PyVarObject` plus the
-/// `PyVarObject`-trailing word), then the tagged payload. Tuples are the one
-/// exception to "payload at [`tuple_layout::PREFIX_SIZE`]": their item
-/// pointers are stored inline at that offset and the [`ShimKind`] follows the
-/// array, so `PyTuple_GET_ITEM`/`PyTuple_SET_ITEM` work. Every access to the
-/// payload therefore goes through [`kind_pointer`].
+/// `PyVarObject`-trailing word), then the tagged payload. Tuples and bytes are
+/// the exceptions to "payload at [`tuple_layout::PREFIX_SIZE`]": their item
+/// pointers or content are stored inline at that offset and the [`ShimKind`]
+/// follows, so `PyTuple_GET_ITEM`/`PyTuple_SET_ITEM`/`PyBytes_AS_STRING` work.
+/// Every access to the payload therefore goes through [`kind_pointer`].
 #[repr(C)]
 pub(crate) struct ShimObject {
     /// `ob_refcnt` at 0, `ob_type` at 8.
@@ -1162,8 +1164,8 @@ pub extern "C" fn PyEval_RestoreThread(_state: *mut PyThreadState) {
 /// inline and the payload moves past it.
 pub(crate) fn new_object(kind: ShimKind) -> *mut ShimObject {
     assert!(
-        !matches!(&kind, ShimKind::Tuple(_)),
-        "tuples must be built with new_tuple"
+        !matches!(&kind, ShimKind::Tuple(_) | ShimKind::Bytes { .. }),
+        "tuples and bytes must be built with new_tuple and new_bytes"
     );
     let type_object = kind_type(&kind);
     let (ob_size, aux) = prefix_words(&kind);
@@ -1225,9 +1227,9 @@ pub(crate) fn new_tuple(items: Vec<usize>) -> *mut ShimObject {
 
 /// The CPython prefix words of a non-tuple payload.
 ///
-/// `ob_size` is the length CPython's macros read for tuples, lists, bytes and
-/// bytearrays. The word at offset 24 is `ob_shash` (-1, "not hashed") for
-/// bytes and the list data pointer for lists, matching CPython 3.14. Unicode
+/// `ob_size` is the length CPython's macros read for lists and bytearrays
+/// (tuples and bytes write theirs themselves). The word at offset 24 is the
+/// list data pointer for lists, matching CPython 3.14. Unicode
 /// objects carry no `ob_size` in CPython 3.14 (their length is a `PyASCIIObject`
 /// bit-field this host does not mirror), so it stays zero.
 fn prefix_words(kind: &ShimKind) -> (isize, usize) {
@@ -1237,9 +1239,6 @@ fn prefix_words(kind: &ShimKind) -> (isize, usize) {
         // `ob_size`; C code (PyO3's dict iterator, among others) reads it
         // directly, so it always mirrors the entry count.
         ShimKind::Dict(pairs) => (pairs.len() as isize, 0),
-        ShimKind::Bytes { data, .. } => {
-            (data.len() as isize, tuple_layout::TUPLE_HASH_UNSET as usize)
-        }
         ShimKind::ByteArray { data, .. } => (data.len() as isize, 0),
         _ => (0, 0),
     }
@@ -1258,26 +1257,38 @@ fn list_items_pointer(items: &[usize]) -> usize {
 
 /// Address of a live handle's [`ShimKind`] payload.
 ///
-/// Tuples keep their items inline at [`tuple_layout::TUPLE_ITEMS_OFFSET`] and
-/// the payload follows the array; every other kind keeps it at
-/// [`tuple_layout::PREFIX_SIZE`].
+/// Tuples and bytes keep their content inline and the payload follows it; every
+/// other kind keeps it at [`tuple_layout::PREFIX_SIZE`].
 ///
 /// # Safety
 /// `object` must be a live shim handle (or a static constant object) whose
 /// `ob_type` is readable.
 pub(crate) unsafe fn kind_pointer(object: *mut ShimObject) -> *mut ShimKind {
-    let base = object as *mut u8;
+    // SAFETY: the caller guarantees a live handle.
+    unsafe { (object as *mut u8).add(kind_offset(object)) as *mut ShimKind }
+}
+
+/// Offset of a live handle's [`ShimKind`] payload.
+///
+/// # Safety
+/// As for [`kind_pointer`].
+unsafe fn kind_offset(object: *mut ShimObject) -> usize {
     // SAFETY: every handle starts with the CPython header.
     let type_object = unsafe { (*object).head.ob_type };
-    if !type_object.is_null()
-        && (type_object == ptr::addr_of_mut!(types::TUPLE_TYPE)
-            || dynload_api::is_structseq_type(type_object))
-    {
-        // SAFETY: a tuple's `ob_size` describes its inline array.
-        let count = unsafe { (*object).ob_size.load(Ordering::Relaxed) }.max(0) as usize;
-        return base.add(tuple_layout::tuple_kind_offset(count)) as *mut ShimKind;
+    if type_object.is_null() {
+        return tuple_layout::PREFIX_SIZE;
     }
-    base.add(tuple_layout::PREFIX_SIZE) as *mut ShimKind
+    // SAFETY: as above. For tuples and bytes it describes the inline content.
+    let count = unsafe { (*object).ob_size.load(Ordering::Relaxed) }.max(0) as usize;
+    if type_object == ptr::addr_of_mut!(types::BYTES_TYPE) {
+        return tuple_layout::bytes_kind_offset(count).expect("a live bytes handle has a layout");
+    }
+    if type_object == ptr::addr_of_mut!(types::TUPLE_TYPE)
+        || dynload_api::is_structseq_type(type_object)
+    {
+        return tuple_layout::tuple_kind_offset(count);
+    }
+    tuple_layout::PREFIX_SIZE
 }
 
 /// Mutable access to a live handle's payload.
@@ -1337,20 +1348,16 @@ pub(crate) fn sync_list_prefix(object: *mut ShimObject) {
 
 /// Allocation layout of a live handle, used to release it.
 fn object_layout(object: *mut ShimObject) -> std::alloc::Layout {
-    // SAFETY: every handle starts with the CPython header.
-    let type_object = unsafe { (*object).head.ob_type };
-    if !type_object.is_null()
-        && (type_object == ptr::addr_of_mut!(types::TUPLE_TYPE)
-            || dynload_api::is_structseq_type(type_object))
-    {
-        // SAFETY: a tuple's `ob_size` describes its inline array.
-        let count = unsafe { (*object).ob_size.load(Ordering::Relaxed) }.max(0) as usize;
-        let size = tuple_layout::tuple_kind_offset(count) + std::mem::size_of::<ShimKind>();
-        std::alloc::Layout::from_size_align(size, std::mem::align_of::<ShimKind>())
-            .expect("tuple allocation size is representable")
-    } else {
-        std::alloc::Layout::new::<ShimObject>()
+    // SAFETY: the caller owns the live handle.
+    let offset = unsafe { kind_offset(object) };
+    if offset == tuple_layout::PREFIX_SIZE {
+        return std::alloc::Layout::new::<ShimObject>();
     }
+    std::alloc::Layout::from_size_align(
+        offset + std::mem::size_of::<ShimKind>(),
+        std::mem::align_of::<ShimKind>(),
+    )
+    .expect("a live handle has a valid layout")
 }
 
 /// Capsule name marking a shim weak reference.
@@ -1920,10 +1927,8 @@ static INTERNED: LazyLock<InternedConstants> = LazyLock::new(|| {
         c_text: Some(CString::default()),
         raw: None,
     })) as usize;
-    let empty_bytes = make_immortal(new_object(ShimKind::Bytes {
-        data: Vec::new(),
-        c_data: vec![0],
-    })) as usize;
+    let empty_bytes =
+        make_immortal(allocate_bytes(0).expect("the empty bytes object is allocatable")) as usize;
     let empty_tuple = make_immortal(new_tuple(Vec::new())) as usize;
     InternedConstants {
         ints,
@@ -1964,13 +1969,66 @@ fn new_str(text: String) -> *mut ShimObject {
     })
 }
 
-fn new_bytes(data: Vec<u8>) -> *mut ShimObject {
+/// Allocates a zeroed bytes object of `length` bytes plus the trailing NUL, or
+/// `None` when the memory is not available.
+fn allocate_bytes(length: usize) -> Option<*mut ShimObject> {
+    let offset = tuple_layout::bytes_kind_offset(length)?;
+    let size = offset.checked_add(std::mem::size_of::<ShimKind>())?;
+    let layout =
+        std::alloc::Layout::from_size_align(size, std::mem::align_of::<ShimKind>()).ok()?;
+    // SAFETY: `layout` has a non-zero size.
+    let memory = unsafe { std::alloc::alloc_zeroed(layout) } as *mut ShimObject;
+    if memory.is_null() {
+        return None;
+    }
+    // SAFETY: `memory` is a fresh allocation of `layout`; the prefix is written
+    // field by field because the `kind` field would overlap the content.
+    unsafe {
+        ptr::write(
+            ptr::addr_of_mut!((*memory).head),
+            PyObjectHead {
+                ob_refcnt: AtomicIsize::new(1),
+                ob_type: ptr::addr_of_mut!(types::BYTES_TYPE),
+            },
+        );
+        ptr::write(
+            ptr::addr_of_mut!((*memory).ob_size),
+            AtomicIsize::new(length as isize),
+        );
+        // `ob_shash`: not hashed yet.
+        ptr::write(
+            ptr::addr_of_mut!((*memory).aux),
+            AtomicUsize::new(tuple_layout::TUPLE_HASH_UNSET as usize),
+        );
+        ptr::write(
+            (memory as *mut u8).add(offset) as *mut ShimKind,
+            ShimKind::Bytes {
+                data: BytesData::new(memory),
+            },
+        );
+    }
+    Some(memory)
+}
+
+/// A bytes object with the content of `data`; sets `MemoryError` on failure.
+fn new_bytes(data: impl AsRef<[u8]>) -> *mut ShimObject {
+    let data = data.as_ref();
     if data.is_empty() {
         return interned().empty_bytes as *mut ShimObject;
     }
-    let mut c_data = data.clone();
-    c_data.push(0);
-    new_object(ShimKind::Bytes { data, c_data })
+    let Some(object) = allocate_bytes(data.len()) else {
+        set_error("MemoryError: cannot allocate bytes");
+        return ptr::null_mut();
+    };
+    // SAFETY: the fresh allocation holds `data.len()` bytes at this offset.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            data.as_ptr(),
+            (object as *mut u8).add(tuple_layout::BYTES_DATA_OFFSET),
+            data.len(),
+        );
+    }
+    object
 }
 
 fn empty_tuple() -> *mut ShimObject {
@@ -2544,7 +2602,7 @@ fn object_to_value_at(
         ShimKind::Int(number) => Ok(ShimValue::Int(*number)),
         ShimKind::Float(number) => Ok(ShimValue::Float(*number)),
         ShimKind::Str { text, .. } => Ok(ShimValue::Str(text.clone())),
-        ShimKind::Bytes { data, .. } => Ok(ShimValue::Bytes(data.clone())),
+        ShimKind::Bytes { data, .. } => Ok(ShimValue::Bytes(data.to_vec())),
         ShimKind::List(items) => {
             begin_container(object as usize, "list", depth, path)?;
             let mut converted = Vec::with_capacity(items.len());
@@ -2721,7 +2779,7 @@ fn object_to_hydro_at(
         }),
         ShimKind::Float(number) => Ok(crate::value::float_new(*number)),
         ShimKind::Str { text, .. } => Ok(crate::value::str_alloc(text.clone())),
-        ShimKind::Bytes { data, .. } => Ok(crate::value::bytes_new(data.clone())),
+        ShimKind::Bytes { data, .. } => Ok(crate::value::bytes_new(data.to_vec())),
         ShimKind::List(items) => {
             // Publish the empty container before converting the items so a
             // back-reference resolves to this same Hydro list.
@@ -2922,7 +2980,7 @@ fn hydro_to_object(
         return Ok(new_str(text.to_string()));
     }
     if let Some(bytes) = crate::value::as_bytes(value_arg) {
-        return Ok(new_bytes(bytes.to_vec()));
+        return Ok(new_bytes(bytes));
     }
     if let Some(state) = crate::value::as_ext_object(value_arg) {
         if let Some(&cached) = created.get(&value_arg) {
@@ -3202,7 +3260,7 @@ fn shim_repr_at(object: *mut ShimObject, depth: usize) -> String {
         ShimKind::Str { text, .. } => format!("'{}'", text.escape_debug()),
         ShimKind::Bytes { data, .. } => {
             let mut rendered = String::from("b'");
-            for byte in data {
+            for byte in data.as_slice() {
                 if byte.is_ascii_graphic() || *byte == b' ' {
                     rendered.push(*byte as char);
                 } else {
@@ -3635,6 +3693,15 @@ fn dict_slots_mut(object: *mut ShimObject) -> Result<&'static mut Vec<(usize, us
     }
 }
 
+/// Content of a `bytes` or `bytearray` object.
+pub(crate) fn byte_content(object: *mut ShimObject) -> Option<&'static [u8]> {
+    match kind_ref(object) {
+        Some(ShimKind::Bytes { data }) => Some(data.as_slice()),
+        Some(ShimKind::ByteArray { data, .. }) => Some(data.as_slice()),
+        _ => None,
+    }
+}
+
 /// Borrows a bytes object's content.
 pub(crate) fn bytes_data(object: *mut ShimObject) -> Result<&'static [u8], String> {
     match kind_ref(object) {
@@ -3646,7 +3713,7 @@ pub(crate) fn bytes_data(object: *mut ShimObject) -> Result<&'static [u8], Strin
 
 pub(crate) fn bytes_c_data(object: *mut ShimObject) -> Result<&'static [u8], String> {
     match kind_ref(object) {
-        Some(ShimKind::Bytes { c_data, .. }) => Ok(c_data.as_slice()),
+        Some(ShimKind::Bytes { data }) => Ok(data.as_c_slice()),
         Some(_) => Err("TypeError: expected a bytes object".to_string()),
         None => Err("TypeError: expected a bytes object, got NULL".to_string()),
     }
@@ -3675,7 +3742,7 @@ fn key_equal(left: *mut ShimObject, right: *mut ShimObject) -> bool {
             *a as f64 == *b
         }
         (ShimKind::Str { text: a, .. }, ShimKind::Str { text: b, .. }) => a == b,
-        (ShimKind::Bytes { data: a, .. }, ShimKind::Bytes { data: b, .. }) => a == b,
+        (ShimKind::Bytes { data: a }, ShimKind::Bytes { data: b }) => a.as_slice() == b.as_slice(),
         (ShimKind::ByteArray { data: a, .. }, ShimKind::ByteArray { data: b, .. }) => a == b,
         (ShimKind::Complex { real: ar, imag: ai }, ShimKind::Complex { real: br, imag: bi }) => {
             ar == br && ai == bi
@@ -4817,10 +4884,23 @@ pub(crate) fn object_call_method_hydro_args(
 /// conventional `<Type object at 0x...>` fallback, because this renderer
 /// returns plain text.
 pub(crate) fn object_repr(object: *mut ShimObject) -> String {
+    rendered_text(object, PyObject_Repr)
+}
+
+/// `str()` of an arbitrary extension handle. Like [`object_repr`], a failing
+/// `tp_str` keeps its exception pending.
+pub(crate) fn object_text(object: *mut ShimObject) -> String {
+    rendered_text(object, PyObject_Str)
+}
+
+fn rendered_text(
+    object: *mut ShimObject,
+    render: extern "C" fn(*mut ShimObject) -> *mut ShimObject,
+) -> String {
     if object.is_null() {
         return "<NULL>".to_string();
     }
-    let result = PyObject_Repr(object);
+    let result = render(object);
     if result.is_null() {
         return format!(
             "<{} object at 0x{:x}>",
@@ -5469,6 +5549,20 @@ fn call_runtime_function(
 }
 
 /// Resolves one attribute of a runtime-backed module.
+/// A new reference to a builtin with a C object of its own: `builtins.type` must
+/// be `PyType_Type` itself, because Cython imports the types it subclasses by
+/// name and checks their layout.
+fn builtins_attribute(name: &str) -> Option<*mut ShimObject> {
+    let key = new_str(name.to_string());
+    let value = PyDict_GetItem(builtins_dict() as *mut ShimObject, key);
+    dec_ref(key);
+    if value.is_null() {
+        return None;
+    }
+    inc_ref(value);
+    Some(value)
+}
+
 fn runtime_module_attribute(module: &str, name: &str) -> Result<*mut ShimObject, String> {
     // Native functions are addressable by name and dispatch through the
     // module registry, so expose them as callable handles.
@@ -6249,6 +6343,9 @@ fn builtins_dict() -> usize {
                     ptr::addr_of_mut!(_Py_NotImplementedStruct),
                 ),
                 ("Ellipsis", ptr::addr_of_mut!(_Py_EllipsisObject)),
+                // Compiled programs keep their asserts; Cython modules read
+                // the flag while they initialize.
+                ("__debug__", ptr::addr_of_mut!(_Py_TrueStruct)),
             ] {
                 dict_set_string(dict, name, pointer);
             }
@@ -7335,7 +7432,8 @@ pub extern "C" fn PyFloat_AsDouble(object: *mut ShimObject) -> f64 {
     }
 }
 
-/// `PyBytes_FromStringAndSize`.
+/// `PyBytes_FromStringAndSize`; without a `value` the content is zeroed and the
+/// caller writes it before sharing the object.
 #[no_mangle]
 pub extern "C" fn PyBytes_FromStringAndSize(
     value: *const c_char,
@@ -7348,22 +7446,18 @@ pub extern "C" fn PyBytes_FromStringAndSize(
             return ptr::null_mut();
         }
     };
-    if value.is_null() && length != 0 {
-        set_error("TypeError: NULL bytes buffer with a non-zero length");
-        return ptr::null_mut();
-    }
     if length == 0 {
-        return new_bytes(Vec::new());
+        return new_bytes([]);
     }
-    let mut data = Vec::new();
-    if data.try_reserve_exact(length).is_err() {
-        set_error("MemoryError: cannot allocate bytes");
-        return ptr::null_mut();
+    if value.is_null() {
+        // The caller fills the content through `PyBytes_AsString`.
+        return allocate_bytes(length).unwrap_or_else(|| {
+            set_error("MemoryError: cannot allocate bytes");
+            ptr::null_mut()
+        });
     }
     // SAFETY: the caller promises `value` points at `length` readable bytes.
-    let source = unsafe { std::slice::from_raw_parts(value as *const u8, length) };
-    data.extend_from_slice(source);
-    new_bytes(data)
+    new_bytes(unsafe { std::slice::from_raw_parts(value as *const u8, length) })
 }
 
 /// `PyBytes_AsString`.
@@ -7579,6 +7673,20 @@ pub extern "C" fn PyList_GetItem(object: *mut ShimObject, index: isize) -> *mut 
             ptr::null_mut()
         }
     }
+}
+
+/// `PyList_GetItemRef`: like `PyList_GetItem`, but returns a new reference.
+#[no_mangle]
+pub extern "C" fn PyList_GetItemRef(object: *mut ShimObject, index: isize) -> *mut ShimObject {
+    if !matches!(kind_ref(object), Some(ShimKind::List(_))) {
+        set_error("TypeError: expected a list");
+        return ptr::null_mut();
+    }
+    let item = PyList_GetItem(object, index);
+    if !item.is_null() {
+        inc_ref(item);
+    }
+    item
 }
 
 /// `PyList_SetItem`: steals the item reference.
@@ -8993,6 +9101,10 @@ fn module_attribute(
             }
             Some(Ok(result))
         }
+        None if module_name == "builtins" => Some(match builtins_attribute(name) {
+            Some(value) => Ok(value),
+            None => runtime_module_attribute("builtins", name),
+        }),
         None => match runtime {
             Some(runtime) => Some(runtime_module_attribute(&runtime, name)),
             None => Some(Err(format!(
@@ -9856,6 +9968,7 @@ fn hash_bytes(bytes: &[u8]) -> isize {
 #[no_mangle]
 pub extern "C" fn hydro_capi_arg_count(args: *mut ShimObject) -> usize {
     match kind_ref(args) {
+        Some(ShimKind::List(items)) => items.len(),
         Some(ShimKind::Tuple(items)) => items.len(),
         _ => 0,
     }
@@ -9864,13 +9977,14 @@ pub extern "C" fn hydro_capi_arg_count(args: *mut ShimObject) -> usize {
 /// Positional argument at `index`, or NULL when out of range.
 #[no_mangle]
 pub extern "C" fn hydro_capi_arg(args: *mut ShimObject, index: usize) -> *mut ShimObject {
-    match kind_ref(args) {
-        Some(ShimKind::Tuple(items)) => items
-            .get(index)
-            .map(|item| *item as *mut ShimObject)
-            .unwrap_or(ptr::null_mut()),
-        _ => ptr::null_mut(),
-    }
+    let items = match kind_ref(args) {
+        Some(ShimKind::Tuple(items)) => items.as_slice(),
+        Some(ShimKind::List(items)) => items.as_slice(),
+        _ => return ptr::null_mut(),
+    };
+    items
+        .get(index)
+        .map_or(ptr::null_mut(), |item| *item as *mut ShimObject)
 }
 
 /// `1` when `keywords` is NULL or a shim dict, `0` for any other object.
@@ -13497,20 +13611,6 @@ pub extern "C" fn PySlice_Unpack(
         set_error("TypeError: PySlice_Unpack: a slice object is required");
         return -1;
     };
-    let start_value = match slice_component(*start_slot as *mut ShimObject) {
-        Ok(value) => value.unwrap_or(0),
-        Err(error) => {
-            set_error(error);
-            return -1;
-        }
-    };
-    let stop_value = match slice_component(*stop_slot as *mut ShimObject) {
-        Ok(value) => value.unwrap_or(isize::MAX),
-        Err(error) => {
-            set_error(error);
-            return -1;
-        }
-    };
     let step_value = match slice_component(*step_slot as *mut ShimObject) {
         Ok(value) => value.unwrap_or(1),
         Err(error) => {
@@ -13522,6 +13622,24 @@ pub extern "C" fn PySlice_Unpack(
         set_error("ValueError: slice step cannot be zero");
         return -1;
     }
+    let start_value = match slice_component(*start_slot as *mut ShimObject) {
+        Ok(value) => value.unwrap_or(if step_value < 0 { isize::MAX } else { 0 }),
+        Err(error) => {
+            set_error(error);
+            return -1;
+        }
+    };
+    let stop_value = match slice_component(*stop_slot as *mut ShimObject) {
+        Ok(value) => value.unwrap_or(if step_value < 0 {
+            isize::MIN
+        } else {
+            isize::MAX
+        }),
+        Err(error) => {
+            set_error(error);
+            return -1;
+        }
+    };
     // SAFETY: all three output slots were validated as writable above.
     unsafe {
         *start = start_value;
@@ -14412,8 +14530,8 @@ pub extern "C" fn PyLong_IsZero(object: *mut ShimObject) -> c_int {
 pub extern "C" fn PyFloat_FromString(object: *mut ShimObject) -> *mut ShimObject {
     let text = match kind_ref(object) {
         Some(ShimKind::Str { text, .. }) => text.clone(),
-        Some(ShimKind::Bytes { data, .. }) | Some(ShimKind::ByteArray { data, .. }) => {
-            match String::from_utf8(data.clone()) {
+        Some(ShimKind::Bytes { .. } | ShimKind::ByteArray { .. }) => {
+            match String::from_utf8(byte_content(object).unwrap_or_default().to_vec()) {
                 Ok(text) => text,
                 Err(_) => {
                     set_error("ValueError: could not convert bytes to float");
@@ -14829,9 +14947,9 @@ pub extern "C" fn PyUnicode_FromEncodedObject(
     encoding: *const c_char,
     errors: *const c_char,
 ) -> *mut ShimObject {
-    let data: Vec<u8> = match kind_ref(object) {
-        Some(ShimKind::Bytes { data, .. }) | Some(ShimKind::ByteArray { data, .. }) => data.clone(),
-        _ => {
+    let data: Vec<u8> = match byte_content(object) {
+        Some(data) => data.to_vec(),
+        None => {
             set_error(format!(
                 "TypeError: decoding to str: need a bytes-like object, {} found",
                 object_type_name(object)
@@ -15282,6 +15400,12 @@ pub extern "C" fn PyUnicode_InternFromString(value: *const c_char) -> *mut ShimO
 #[no_mangle]
 pub extern "C" fn hydro_capi_is_tuple(object: *mut ShimObject) -> c_int {
     matches!(kind_ref(object), Some(ShimKind::Tuple(_))) as c_int
+}
+
+/// `1` when `object` is a shim list, for nested argument groups.
+#[no_mangle]
+pub extern "C" fn hydro_capi_is_list(object: *mut ShimObject) -> c_int {
+    matches!(kind_ref(object), Some(ShimKind::List(_))) as c_int
 }
 
 /// The Python type name of a handle, for C diagnostics.
@@ -15757,7 +15881,6 @@ pub(crate) extern "C" fn memoryview_getbuffer(
 /// while the GIL is held, so `MemoryViewBuffer` is intentionally not
 /// `Send`/`Sync`; the `Arc` is shared within one interpreter, never across
 /// threads.
-#[allow(clippy::arc_with_non_send_sync)]
 #[no_mangle]
 pub extern "C" fn PyMemoryView_FromObject(object: *mut ShimObject) -> *mut ShimObject {
     if object.is_null() {
@@ -15770,7 +15893,16 @@ pub extern "C" fn PyMemoryView_FromObject(object: *mut ShimObject) -> *mut ShimO
     if buffer::PyObject_GetBuffer(object, &mut view, flags) != 0 {
         return ptr::null_mut();
     }
-    let source = ptr::addr_of!(view);
+    memoryview_over(&view)
+}
+
+/// A memoryview that takes over the acquired buffer in `source` and releases it
+/// when it dies; the caller must not release it. `source` is still where the
+/// exporter filled it, so pointers into the structure itself are recognised.
+#[allow(clippy::arc_with_non_send_sync)]
+fn memoryview_over(source: &buffer::Py_buffer) -> *mut ShimObject {
+    // SAFETY: `Py_buffer` is plain C data without a destructor.
+    let view = unsafe { ptr::read(source) };
     let buffer = Arc::new(MemoryViewBuffer::new(view, source));
     // `PyBuffer_FillInfo`-style exporters point `shape`/`strides` into the
     // `Py_buffer` they were handed; re-point them at the stored copy now that
@@ -20030,6 +20162,171 @@ PyMODINIT_FUNC PyInit_gc_probe(void) {
         Py_DecRef(associated);
     }
 
+    #[test]
+    fn argument_formats_unpack_nested_tuples() {
+        anchor();
+        clear_error();
+        let parse = |argument: *mut ShimObject| {
+            let arguments = new_tuple(vec![argument as usize, new_int(7) as usize]);
+            let (mut width, mut height, mut scale, mut last) = (0i32, 0i32, 0f64, 0i32);
+            // SAFETY: one matching output pointer per nested unit.
+            let parsed = unsafe {
+                PyArg_ParseTuple(
+                    arguments.cast(),
+                    c"(i(id))i:resize".as_ptr(),
+                    &mut width as *mut i32,
+                    &mut height as *mut i32,
+                    &mut scale as *mut f64,
+                    &mut last as *mut i32,
+                )
+            };
+            dec_ref(arguments);
+            if parsed == 0 {
+                return Err(take_error().unwrap_or_default());
+            }
+            Ok((width, height, scale, last))
+        };
+        let pair = || {
+            let scale = new_object(ShimKind::Float(1.5)) as usize;
+            new_tuple(vec![new_int(3) as usize, scale]) as usize
+        };
+        let nested = new_tuple(vec![new_int(2) as usize, pair()]);
+        assert_eq!(parse(nested), Ok((2, 3, 1.5, 7)));
+        let list = new_object(ShimKind::List(vec![new_int(4) as usize, pair()]));
+        assert_eq!(parse(list), Ok((4, 3, 1.5, 7)));
+        assert_eq!(
+            parse(new_tuple(vec![new_int(2) as usize])),
+            Err("TypeError: PyArg_ParseTuple: argument must be a tuple of length 2, not 1".into())
+        );
+        assert_eq!(
+            parse(new_int(2)),
+            Err("TypeError: PyArg_ParseTuple: argument must be a 2-item tuple".into())
+        );
+    }
+
+    #[test]
+    fn builtin_types_are_importable_by_name() {
+        anchor();
+        clear_error();
+        let module = PyImport_AddModule(c"builtins".as_ptr());
+        assert!(!module.is_null(), "{:?}", take_error());
+        let found = PyObject_GetAttrString(module, c"type".as_ptr());
+        assert_eq!(found, ptr::addr_of_mut!(types::TYPE_TYPE).cast());
+        dec_ref(found);
+    }
+
+    /// Cython builds the metatype of its shared types from `type`.
+    #[test]
+    fn instances_of_a_heap_type_derived_from_tuple_behave_like_tuples() {
+        anchor();
+        let int = |n: i64| crate::value::encode_int(n).expect("small int");
+        clear_error();
+        let mut slots = empty_slots();
+        let mut spec = PyTypeSpecMirror {
+            name: c"probe.Point".as_ptr(),
+            basicsize: 40,
+            itemsize: 8,
+            flags: 0,
+            slots: slots.as_mut_ptr(),
+        };
+        let tuple_type = ptr::addr_of_mut!(types::TUPLE_TYPE) as *mut ShimObject;
+        inc_ref(tuple_type);
+        let bases = new_tuple(vec![tuple_type as usize]);
+        let point = PyType_FromSpecWithBases(&mut spec, bases);
+        dec_ref(bases);
+        assert!(!point.is_null(), "{:?}", take_error());
+        // `tree_sitter` fills a fresh tuple and then changes its type.
+        let make = |row: i64, column: i64| {
+            let object = new_tuple(vec![new_int(row) as usize, new_int(column) as usize]);
+            let object = PyObject_Init(object, point);
+            assert!(!object.is_null(), "{:?}", take_error());
+            crate::value::ext_object_new(object, "probe.Point".to_string())
+        };
+        let (left, right) = (make(3, 4), make(3, 5));
+        let plain = crate::value::tuple_new(vec![int(3), int(4)]);
+        let roots = crate::heap::root_values(&[left, right, plain]);
+
+        assert_eq!(crate::container::subscript(left, int(-1)), int(4));
+        assert_eq!(crate::builtins::len(left), int(2));
+        let none = crate::value::NONE;
+        let head = crate::container::slice(left, none, int(1), none);
+        assert_eq!(crate::value::as_tuple(head), Some([int(3)].as_slice()));
+        assert!(crate::container::equals(left, plain));
+        assert!(!crate::container::equals(left, right));
+        assert_eq!(crate::builtins::hash(left), crate::builtins::hash(plain));
+        assert_eq!(
+            crate::container::key_hash(left),
+            crate::container::key_hash(plain)
+        );
+        let unpacked = crate::builtins::list_from(left);
+        assert_eq!(
+            crate::value::as_list(unpacked),
+            Some([int(3), int(4)].as_slice())
+        );
+        assert!(!crate::exc::pending());
+        crate::heap::release_roots(roots);
+        dec_ref(point);
+    }
+
+    #[test]
+    fn a_heap_metatype_derived_from_type_is_usable() {
+        anchor();
+        clear_error();
+        let mut slots = empty_slots();
+        let mut spec = PyTypeSpecMirror {
+            name: c"probe.HeapMeta".as_ptr(),
+            basicsize: 0,
+            itemsize: 0,
+            flags: 0,
+            slots: slots.as_mut_ptr(),
+        };
+        let type_type = ptr::addr_of_mut!(types::TYPE_TYPE) as *mut ShimObject;
+        inc_ref(type_type);
+        let bases = new_tuple(vec![type_type as usize]);
+        let metatype = PyType_FromSpecWithBases(&mut spec, bases);
+        dec_ref(bases);
+        assert!(!metatype.is_null(), "{:?}", take_error());
+        spec.name = c"probe.Shared".as_ptr();
+        let shared = PyType_FromMetaclass(metatype, ptr::null_mut(), &mut spec, ptr::null_mut());
+        assert!(!shared.is_null(), "{:?}", take_error());
+        assert_eq!(types::metatype_name(shared), "probe.HeapMeta");
+
+        // Both types inherit the very same `object.__reduce_ex__`.
+        let name = new_str("__reduce_ex__".to_string());
+        let object = ptr::addr_of_mut!(types::OBJECT_TYPE);
+        // SAFETY: both are live type objects.
+        let (inherited, own) = unsafe {
+            (
+                object_api::_PyType_Lookup(shared.cast(), name),
+                object_api::_PyType_Lookup(object, name),
+            )
+        };
+        assert!(!own.is_null());
+        assert_eq!(inherited, own);
+        dec_ref(name);
+        let instance = PyType_GenericAlloc(shared, 0);
+        // SAFETY: the descriptor type binds its `PyMethodDef` to the instance.
+        let bound = unsafe {
+            let get: unsafe extern "C" fn(
+                *mut ShimObject,
+                *mut ShimObject,
+                *mut ShimObject,
+            ) -> *mut ShimObject = std::mem::transmute((*types::type_of(own)).tp_descr_get);
+            get(own, instance, shared)
+        };
+        let arguments = new_tuple(vec![new_int(2) as usize]);
+        assert!(PyObject_CallObject(bound, arguments).is_null());
+        assert_eq!(
+            take_error().as_deref(),
+            Some("TypeError: cannot pickle 'probe.Shared' object")
+        );
+        dec_ref(arguments);
+        dec_ref(bound);
+        dec_ref(instance);
+        dec_ref(shared);
+        dec_ref(metatype);
+    }
+
     /// `PyType_FromMetaclass` links the new heap type to the supplied
     /// metaclass, so an extension's inline `PyObject_TypeCheck(cls, meta)`
     /// (`Py_IS_TYPE` on `ob_type`), `PyType_IsSubtype(Py_TYPE(cls), meta)` and
@@ -20384,20 +20681,19 @@ PyMODINIT_FUNC PyInit_gc_probe(void) {
         let names = [c"pair".as_ptr(), std::ptr::null()];
         let args = tuple_object(&[ShimValue::Tuple(vec![ShimValue::Int(1), ShimValue::Int(2)])]);
         let kwargs = PyDict_New();
+        let (mut width, mut height) = (0i32, 0i32);
         let status = unsafe {
             super::PyArg_ParseTupleAndKeywords(
                 args as *mut c_void,
                 kwargs as *mut c_void,
                 c"(ii)".as_ptr(),
                 names.as_ptr(),
+                &mut width as *mut i32,
+                &mut height as *mut i32,
             )
         };
-        assert_eq!(status, 0);
-        let message = take_error().expect("group conversion is unsupported");
-        assert!(
-            message.contains("unsupported format character '('"),
-            "group must fail on conversion, not on the unit count: {message}"
-        );
+        assert_eq!(status, 1, "{:?}", take_error());
+        assert_eq!((width, height), (1, 2));
 
         Py_DecRef(kwargs);
         Py_DecRef(args);
@@ -22902,7 +23198,7 @@ long hydro_fixture_last_op(void) { return last_op; }
                 .unwrap(),
             "7-x"
         );
-        let raw = new_bytes(b"abc".to_vec());
+        let raw = new_bytes(b"abc");
         let decoded = PyUnicode_FromEncodedObject(raw, c"utf-8".as_ptr(), ptr::null());
         dec_ref(raw);
         assert_eq!(
@@ -22917,7 +23213,7 @@ long hydro_fixture_last_op(void) { return last_op; }
         let same = PyUnicode_FromObject(text);
         assert_eq!(same, text, "a str is returned unchanged");
         dec_ref(same);
-        let from_bytes_source = new_bytes(b"object".to_vec());
+        let from_bytes_source = new_bytes(b"object");
         let from_bytes = PyUnicode_FromObject(from_bytes_source);
         dec_ref(from_bytes_source);
         assert_eq!(
@@ -23011,7 +23307,7 @@ long hydro_fixture_last_op(void) { return last_op; }
             "0042"
         );
         dec_ref(formatted);
-        let raw_bytes = new_bytes(b"raw".to_vec());
+        let raw_bytes = new_bytes(b"raw");
         let bytes = PyObject_Bytes(raw_bytes);
         assert_eq!(PyBytes_Size(bytes), 3);
         dec_ref(bytes);

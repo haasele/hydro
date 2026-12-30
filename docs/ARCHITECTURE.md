@@ -550,7 +550,8 @@ class identity survived (value-form raises).
   being evaluated. `@dataclass` (the imported `dataclasses.dataclass` name)
   and `class X(typing.NamedTuple)` synthesize an ordinary
   `__init__(self, <annotated fields...>)` that assigns every declared field
-  in order unless the class defines its own. `Name(...)` creates
+  in order unless the class defines its own; for a `NamedTuple` the runtime
+  turns it into a `__new__` with the same signature. `Name(...)` creates
   an instance and calls `__init__` (via the class/base chain) with the
   receiver selected by the method kind. Methods are resolved dynamically via
   `hydro_method` by receiver type and class chain; attributes via

@@ -1,0 +1,12 @@
+Point(x=1, y=2, label='p') 1 2 p Point(x=1, y=3, label='q') Point(x=4, y=5, label='p')
+0 9 named 9 Named True
+7 8 1
+Point(x=7, y=2, label='p') Point(x=1, y=2, label='m') {'x': 1, 'y': 2, 'label': 'p'} True
+5 m
+1 2 p
+False
+TypeError
+TypeError
+TypeError
+3 1 p (2, 'p') [1, 2, 'p'] (1, 2, 'p') True
+tuple index out of range

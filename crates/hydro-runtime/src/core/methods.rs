@@ -4407,6 +4407,14 @@ impl KeywordArgs {
         }
         Ok(())
     }
+
+    /// Fills in the `encoding` of `encode`/`decode` when only `errors` is
+    /// given; the codec entry reads its arguments by position.
+    fn default_encoding(&self, positional: &mut Vec<i64>) {
+        if positional.is_empty() && !self.items.iter().any(|(name, _)| name == "encoding") {
+            positional.push(value::str_alloc("utf-8".to_string()));
+        }
+    }
 }
 
 /// Whether an instance of a user class defines `method` itself, above the
@@ -5392,6 +5400,9 @@ fn str_method_kw(
         "count" => (&["sub", "start", "end"], 1),
         _ => return keywords.reject("str", method),
     };
+    if method == "encode" {
+        keywords.default_encoding(args);
+    }
     if let Err(err) = keywords.bind("str", method, params, min_args, args) {
         return err;
     }
@@ -5427,6 +5438,9 @@ fn bytes_method_kw(
         "removeprefix" | "removesuffix" => (&["prefix"], 1),
         _ => return keywords.reject(kind, method),
     };
+    if method == "decode" {
+        keywords.default_encoding(args);
+    }
     if let Err(err) = keywords.bind(kind, method, params, min_args, args) {
         return err;
     }
@@ -22112,9 +22126,8 @@ fn std_stream_method(obj: i64, method: &str, args: &[i64]) -> i64 {
 /// Reads one line (including its newline, if any) from `std::io::stdin`.
 fn read_std_stream_line() -> std::io::Result<String> {
     let stdin = std::io::stdin();
-    let mut input = stdin.lock();
     let mut bytes = Vec::new();
-    input.read_until(b'\n', &mut bytes)?;
+    crate::heap::blocking(|| stdin.lock().read_until(b'\n', &mut bytes))?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -22126,13 +22139,15 @@ fn read_std_stream_line() -> std::io::Result<String> {
 /// fail.
 fn read_std_stream(size: i64) -> std::io::Result<String> {
     let stdin = std::io::stdin();
-    let mut input = stdin.lock();
     let mut bytes = Vec::new();
-    if size < 0 {
-        input.read_to_end(&mut bytes)?;
-    } else {
-        input.take(size as u64).read_to_end(&mut bytes)?;
-    }
+    crate::heap::blocking(|| {
+        let mut input = stdin.lock();
+        if size < 0 {
+            input.read_to_end(&mut bytes)
+        } else {
+            input.take(size as u64).read_to_end(&mut bytes)
+        }
+    })?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 

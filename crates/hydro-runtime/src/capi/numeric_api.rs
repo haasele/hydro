@@ -85,6 +85,70 @@ fn set_index_type_error(object: *mut ShimObject) {
 }
 
 // ---------------------------------------------------------------------------
+// Packed doubles
+// ---------------------------------------------------------------------------
+
+/// Writes `bytes` (big-endian) to `target`, reversed for little-endian output.
+///
+/// # Safety
+/// `target` must point at `N` writable bytes.
+unsafe fn store_packed<const N: usize>(mut bytes: [u8; N], target: *mut c_char, le: c_int) {
+    if le != 0 {
+        bytes.reverse();
+    }
+    // SAFETY: guaranteed by the caller; both sides are byte-aligned.
+    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), target as *mut u8, N) }
+}
+
+/// Reads `N` bytes as big-endian, whatever their order in memory.
+///
+/// # Safety
+/// `source` must point at `N` readable bytes.
+unsafe fn load_packed<const N: usize>(source: *const c_char, le: c_int) -> [u8; N] {
+    // SAFETY: guaranteed by the caller; a byte array has no alignment.
+    let mut bytes = unsafe { ptr::read(source as *const [u8; N]) };
+    if le != 0 {
+        bytes.reverse();
+    }
+    bytes
+}
+
+/// `PyFloat_Pack4`: IEEE 754 binary32, little-endian when `le` is non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn PyFloat_Pack4(value: f64, target: *mut c_char, le: c_int) -> c_int {
+    let narrow = value as f32;
+    if narrow.is_infinite() && value.is_finite() {
+        set_error("OverflowError: float too large to pack with f format");
+        return -1;
+    }
+    // SAFETY: the C API requires four writable bytes.
+    unsafe { store_packed(narrow.to_be_bytes(), target, le) };
+    0
+}
+
+/// `PyFloat_Pack8`: IEEE 754 binary64, little-endian when `le` is non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn PyFloat_Pack8(value: f64, target: *mut c_char, le: c_int) -> c_int {
+    // SAFETY: the C API requires eight writable bytes.
+    unsafe { store_packed(value.to_be_bytes(), target, le) };
+    0
+}
+
+/// `PyFloat_Unpack4`: the inverse of [`PyFloat_Pack4`]; it cannot fail.
+#[no_mangle]
+pub unsafe extern "C" fn PyFloat_Unpack4(source: *const c_char, le: c_int) -> f64 {
+    // SAFETY: the C API requires four readable bytes.
+    f64::from(f32::from_be_bytes(unsafe { load_packed(source, le) }))
+}
+
+/// `PyFloat_Unpack8`: the inverse of [`PyFloat_Pack8`]; it cannot fail.
+#[no_mangle]
+pub unsafe extern "C" fn PyFloat_Unpack8(source: *const c_char, le: c_int) -> f64 {
+    // SAFETY: the C API requires eight readable bytes.
+    f64::from_be_bytes(unsafe { load_packed(source, le) })
+}
+
+// ---------------------------------------------------------------------------
 // PyLong accessors
 // ---------------------------------------------------------------------------
 
@@ -132,6 +196,26 @@ pub unsafe extern "C" fn PyLong_AsInt(object: *mut ShimObject) -> c_int {
             -1
         }
     }
+}
+
+/// `PyLong_AsSize_t`.
+///
+/// A negative value raises `OverflowError` and a non-integer `TypeError`, both
+/// returning `(size_t)-1`.
+#[no_mangle]
+pub unsafe extern "C" fn PyLong_AsSize_t(object: *mut ShimObject) -> usize {
+    if object.is_null() {
+        bad_internal_call();
+        return usize::MAX;
+    }
+    let Some(value) = int_argument(object) else {
+        set_error("TypeError: an integer is required");
+        return usize::MAX;
+    };
+    usize::try_from(value).unwrap_or_else(|_| {
+        set_error("OverflowError: can't convert negative value to size_t");
+        usize::MAX
+    })
 }
 
 /// `PyLong_AsUnsignedLongLongMask`.
@@ -941,6 +1025,60 @@ mod tests {
         // `i64::MIN` is still representable.
         assert_eq!(parse("-9223372036854775808", 10).0, i64::MIN);
         assert_eq!(parse("9223372036854775807", 10).0, i64::MAX);
+    }
+
+    #[test]
+    fn size_t_accessor_rejects_negative_and_foreign_values() {
+        let value = PyLong_FromLong(7);
+        assert_eq!(unsafe { PyLong_AsSize_t(value) }, 7);
+        assert!(take_error().is_none());
+        Py_DecRef(value);
+        let negative = PyLong_FromLong(-1);
+        let float = PyFloat_FromDouble(1.5);
+        for (object, message) in [
+            (
+                negative,
+                "OverflowError: can't convert negative value to size_t",
+            ),
+            (float, "TypeError: an integer is required"),
+            (
+                std::ptr::null_mut(),
+                "SystemError: bad argument to internal function",
+            ),
+        ] {
+            assert_eq!(unsafe { PyLong_AsSize_t(object) }, usize::MAX);
+            assert_eq!(take_error().as_deref(), Some(message));
+        }
+        Py_DecRef(negative);
+        Py_DecRef(float);
+    }
+
+    #[test]
+    fn floats_pack_in_both_byte_orders() {
+        let mut bytes = [0u8; 8];
+        let target = bytes.as_mut_ptr() as *mut c_char;
+        unsafe {
+            assert_eq!(PyFloat_Pack8(1.5, target, 0), 0);
+            assert_eq!(bytes, [0x3f, 0xf8, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(PyFloat_Unpack8(target, 0), 1.5);
+            assert_eq!(PyFloat_Pack8(-0.1, target, 1), 0);
+            assert_eq!(bytes, (-0.1f64).to_le_bytes());
+            assert_eq!(PyFloat_Unpack8(target, 1), -0.1);
+
+            assert_eq!(PyFloat_Pack4(1.5, target, 0), 0);
+            assert_eq!(bytes[..4], [0x3f, 0xc0, 0, 0]);
+            assert_eq!(PyFloat_Unpack4(target, 0), 1.5);
+            assert_eq!(PyFloat_Pack4(f64::INFINITY, target, 1), 0);
+            assert_eq!(PyFloat_Unpack4(target, 1), f64::INFINITY);
+            assert_eq!(PyFloat_Pack4(f64::NAN, target, 1), 0);
+            assert!(PyFloat_Unpack4(target, 1).is_nan());
+
+            assert_eq!(PyFloat_Pack4(1e300, target, 1), -1);
+        }
+        assert_eq!(
+            take_error().as_deref(),
+            Some("OverflowError: float too large to pack with f format")
+        );
     }
 
     #[test]

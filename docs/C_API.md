@@ -163,8 +163,12 @@ not yet claimed.
   write, and `PyListObject` exposes its `ob_item` pointer at offset 24, so
   `PyList_GET_ITEM`/`PyList_SET_ITEM` work directly. This is what
   `_pydantic_core` and other abi3/full-ABI wheels dereference without calling
-  the accessor functions. Direct-field macros for unicode/bytes/bytearray and
-  `PyListObject.allocated` are not faked and must use the API functions.
+  the accessor functions. `PyBytesObject` likewise keeps its NUL-terminated
+  content inline at offset 32 (`ob_sval`), so `PyBytes_AS_STRING` works and
+  `PyBytes_FromStringAndSize(NULL, n)` returns an object the caller fills in
+  place. Direct-field macros for unicode/bytearray and
+  `PyListObject.allocated` are not faked and must use the API functions; a
+  bytearray cannot be created from `NULL` with a size.
 - GIL emulation is active around extension entry points and callbacks; handles
   carry real refcounts and are GC-tracked. `tp_traverse`/`tp_clear` are not
   fully integrated for every heap type, and the threaded callback + GC stress
@@ -176,6 +180,35 @@ not yet claimed.
 - The ABI inventory still reports 0 missing required CPython symbols across
   the 68 pinned extension modules; the remaining failures are semantic, not
   link-time.
+
+### 3.4 Byte strings, subscripts and stdlib imports (2026-12-29)
+
+- New functions: `PyBytes_FromObject`, `PyByteArray_FromObject`,
+  `PyByteArray_Concat`, `PyMemoryView_GetContiguous`, `PyLong_AsSize_t`,
+  `PyFloat_Pack4`/`Pack8`/`Unpack4`/`Unpack8`, `PyList_GetItemRef` and
+  `PyUnicode_DecodeASCII`.
+- Instances of an extension type derived from `tuple` (`tree_sitter.Point`)
+  support indexing, slicing, `len()`, iteration, comparison, `hash()` and
+  `isinstance(x, tuple)` in Hydro code. Their class still lists no `tuple` in
+  `__mro__`.
+- `PyObject_GetItem` takes integers and slices for `list`, `tuple`, `bytes`,
+  `bytearray`, `str` and `memoryview`. A `memoryview` slice shares the memory
+  of its source; only one-dimensional byte views with step 1 are supported,
+  anything else raises `NotImplementedError`.
+- An extension that imports a vendored standard-library module from C
+  (`tree_sitter` imports `enum`) gets it linked at compile time: the frontend
+  reads the NUL-terminated strings of the shared object and links a module when
+  its name and one of its public top-level members both occur. A name that is
+  assembled at run time is not found this way; the program then has to import
+  the module itself.
+- Pillow 13 and `tree_sitter` run with their C extensions. Cython modules such
+  as `msgpack._cmsgpack` do not: Cython reads the fields of `int`, `float` and
+  `str` objects directly, whose layout differs here, and its size check raises
+  `ValueError: builtins.bool size changed` during the import. `msgpack` works
+  with `MSGPACK_PUREPYTHON=1`.
+- Not supported: passing a Hydro iterator, generator or `range` to a C
+  function, and iterating a `dict` that was created through the C API with
+  `PyObject_GetIter`.
 
 ### Scope of "full stdlib"
 

@@ -1935,16 +1935,19 @@ impl ModuleLoader {
     /// produces diagnostics is rolled back transactionally. Cycles are skipped
     /// (for example `numpy._core.numeric` imports `umath`, so it cannot be
     /// ordered before it).
+    ///
+    /// Standard-library modules an extension imports the same way
+    /// (`tree_sitter._binding` asks for `enum`) are linked from the names its
+    /// shared object carries; see [`Self::extension_stdlib_imports`].
     fn preload_extension_support_modules(&mut self, root: &Path) {
         let jobs: Vec<(usize, String, PathBuf)> = self
             .units
             .iter()
             .enumerate()
             .flat_map(|(index, unit)| {
-                unit.extensions.iter().filter_map(move |(module, path)| {
-                    let dir = Path::new(path).parent()?.to_path_buf();
-                    Some((index, module.clone(), dir))
-                })
+                unit.extensions
+                    .iter()
+                    .map(move |(module, path)| (index, module.clone(), PathBuf::from(path)))
             })
             .collect();
         if jobs.is_empty() {
@@ -1956,7 +1959,20 @@ impl ModuleLoader {
         // package directory repeats for every job.
         let mut scanned: std::collections::HashMap<(PathBuf, String), Vec<usize>> =
             std::collections::HashMap::new();
-        for (importer, module, directory) in jobs {
+        let mut stdlib: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+        for (importer, module, path) in jobs {
+            let linked = match stdlib.get(&path) {
+                Some(linked) => linked.clone(),
+                None => {
+                    let linked = self.extension_stdlib_imports(&path, root);
+                    stdlib.insert(path.clone(), linked.clone());
+                    linked
+                }
+            };
+            self.link_extension_support(importer, linked);
+            let Some(directory) = path.parent().map(Path::to_path_buf) else {
+                continue;
+            };
             // Dotted package of the extension (`numpy._core` for
             // `numpy._core._multiarray_umath`).
             let mut prefix = match module.rsplit_once('.') {
@@ -1973,18 +1989,7 @@ impl ModuleLoader {
                     scanned.insert(key, support.clone());
                     support
                 };
-                for index in support {
-                    if index == importer || self.units[importer].deps.contains(&index) {
-                        continue;
-                    }
-                    // A cycle means the support module already depends on the
-                    // importer (or on a unit ordered after it); keep the
-                    // original order then, exactly like the deferred preload.
-                    if self.depends_on(index, importer) {
-                        continue;
-                    }
-                    self.units[importer].deps.push(index);
-                }
+                self.link_extension_support(importer, support);
                 if !directory.join("__init__.py").is_file()
                     && !directory.join("__init__.hy").is_file()
                 {
@@ -2003,6 +2008,92 @@ impl ModuleLoader {
         if self.units.len() > old_len {
             self.reorder_preloaded(old_len);
         }
+    }
+
+    /// Orders `support` before the unit that loads the extension.
+    fn link_extension_support(&mut self, importer: usize, support: Vec<usize>) {
+        for index in support {
+            if index == importer || self.units[importer].deps.contains(&index) {
+                continue;
+            }
+            // A cycle means the support module already depends on the importer
+            // (or on a unit ordered after it); keep the original order then,
+            // exactly like the deferred preload.
+            if self.depends_on(index, importer) {
+                continue;
+            }
+            self.units[importer].deps.push(index);
+        }
+    }
+
+    /// Vendored standard-library modules the shared object at `path` imports.
+    ///
+    /// `PyImport_ImportModule("enum")` leaves the module name in the binary as
+    /// a NUL-terminated string, and so does the member that is read from the
+    /// module next. Both must be present: words like `copy` or `test` alone
+    /// are common in binaries and would link modules nobody imports. An
+    /// extension without a `PyImport_Import*` symbol imports nothing; the
+    /// keyword tables of a tree-sitter grammar would otherwise link `this`.
+    fn extension_stdlib_imports(&mut self, path: &Path, root: &Path) -> Vec<usize> {
+        let Some(stdlib) = bundled_stdlib_root() else {
+            return Vec::new();
+        };
+        // An unreadable extension is reported by the loader at run time.
+        let Ok(binary) = fs::read(path) else {
+            return Vec::new();
+        };
+        let strings: HashSet<&str> = binary
+            .split(|&byte| byte == 0)
+            .filter_map(|text| std::str::from_utf8(text).ok())
+            .filter(|text| is_dotted_name(text))
+            .collect();
+        if !strings
+            .iter()
+            .any(|name| name.starts_with("PyImport_Import"))
+        {
+            return Vec::new();
+        }
+        let mut names: Vec<&str> = strings
+            .iter()
+            .copied()
+            .filter(|name| hydro_ir::stdlib::module(name).is_none())
+            .filter(|name| {
+                resolve_module(std::slice::from_ref(&stdlib), name)
+                    .and_then(|chain| chain.last().map(|module| module.path.clone()))
+                    .is_some_and(|source| defines_any(&source, name, &strings))
+            })
+            .collect();
+        names.sort_unstable();
+        names
+            .into_iter()
+            .filter_map(|name| match self.by_name.get(name) {
+                Some(&index) => Some(index),
+                None => self.probe_or_roll_back(name, root, root),
+            })
+            .collect()
+    }
+
+    /// Loads `name`, or leaves the loader unchanged when it does not compile:
+    /// the module then keeps its runtime stub instead of failing the program.
+    fn probe_or_roll_back(
+        &mut self,
+        name: &str,
+        importer_dir: &Path,
+        module_root: &Path,
+    ) -> Option<usize> {
+        let units_before = self.units.len();
+        let diags_before = self.diags.len();
+        let loaded_before: Vec<PathBuf> = self.loaded.keys().cloned().collect();
+        let names_before: Vec<String> = self.by_name.keys().cloned().collect();
+        let loaded = self.probe_named(name, importer_dir, module_root);
+        if self.diags.len() > diags_before {
+            self.diags.truncate(diags_before);
+            self.units.truncate(units_before);
+            self.loaded.retain(|path, _| loaded_before.contains(path));
+            self.by_name.retain(|name, _| names_before.contains(name));
+            return None;
+        }
+        loaded
     }
 
     /// Support modules of one package directory: the plain `.py` siblings,
@@ -2042,20 +2133,7 @@ impl ModuleLoader {
             if !self.import_free_module_with(&name, directory, root, false) {
                 continue;
             }
-            // Preload transactionally: a module that produces a diagnostic
-            // keeps its runtime stub instead of failing the program.
-            let units_before = self.units.len();
-            let diags_before = self.diags.len();
-            let loaded_before: Vec<PathBuf> = self.loaded.keys().cloned().collect();
-            let names_before: Vec<String> = self.by_name.keys().cloned().collect();
-            let loaded = self.probe_named(&name, directory, root);
-            if self.diags.len() > diags_before {
-                self.diags.truncate(diags_before);
-                self.units.truncate(units_before);
-                self.loaded.retain(|path, _| loaded_before.contains(path));
-                self.by_name.retain(|name, _| names_before.contains(name));
-                continue;
-            }
+            let loaded = self.probe_or_roll_back(&name, directory, root);
             if let Some(index) = loaded {
                 support.push(index);
             }
@@ -4661,6 +4739,40 @@ fn is_dotted_identifier(name: &str) -> bool {
         && name
             .split('.')
             .all(|part| !part.is_empty() && part.chars().all(|c| c == '_' || c.is_alphanumeric()))
+}
+
+/// Whether `text` is an identifier or a dotted name.
+fn is_dotted_name(text: &str) -> bool {
+    text.split('.').all(|part| {
+        !part.is_empty()
+            && !part.starts_with(|c: char| c.is_ascii_digit())
+            && part.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+    })
+}
+
+/// Whether the module at `source` binds one of `strings` at its top level,
+/// leaving out the module's own name, private names and single letters.
+fn defines_any(source: &Path, module: &str, strings: &HashSet<&str>) -> bool {
+    let Ok(text) = fs::read_to_string(source) else {
+        return false;
+    };
+    let Ok(ast::Mod::Module(tree)) =
+        rustpython_parser::parse(&text, Mode::Module, &source.to_string_lossy())
+    else {
+        return false;
+    };
+    tree.body.iter().any(|stmt| {
+        let name = match stmt {
+            ast::Stmt::ClassDef(class) => class.name.as_str(),
+            ast::Stmt::FunctionDef(function) => function.name.as_str(),
+            ast::Stmt::Assign(assign) => match assign.targets.first() {
+                Some(ast::Expr::Name(target)) => target.id.as_str(),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        name != module && name.len() > 1 && !name.starts_with('_') && strings.contains(name)
+    })
 }
 
 /// Whether `name` resolves to a Python source module in the vendored standard
@@ -10850,6 +10962,47 @@ def load_file():
             sibling < umath,
             "package sibling must initialize before the extension importer: {names:?}"
         );
+    }
+
+    #[test]
+    fn stdlib_modules_named_by_an_extension_are_linked() {
+        // `tree_sitter._binding` runs `PyImport_ImportModule("enum")` and reads
+        // `IntEnum` while it initializes; no source statement names either.
+        let _env = env_lock();
+        let dir = TestDir::new("extension-stdlib");
+        dir.add_extension("pkg/_native.abi3.so");
+        // `string` is an ordinary word: no member of the module goes with it.
+        fs::write(
+            dir.path.join("pkg/_native.abi3.so"),
+            b"\x7fELF\0PyImport_ImportModule\0enum\0IntEnum\0string\0this\0d\0no such module\0",
+        )
+        .expect("write extension strings");
+        // A tree-sitter grammar: these are its keywords, it imports nothing.
+        dir.add_extension("pkg/_grammar.abi3.so");
+        fs::write(
+            dir.path.join("pkg/_grammar.abi3.so"),
+            b"\x7fELF\0PyModuleDef_Init\0fractions\0Fraction\0",
+        )
+        .expect("write grammar strings");
+        dir.write(
+            "pkg/__init__.py",
+            "from ._native import value\nfrom ._grammar import language\n",
+        );
+        let main = dir.write("main.py", "import pkg\nprint('ok')\n");
+        let program = program(&main);
+
+        let names = initializer_names(&program);
+        let linked = initializer_slot(&program, "enum.<module>")
+            .unwrap_or_else(|| panic!("enum must be linked: {names:?}"));
+        let importer = initializer_slot(&program, "pkg.<module>")
+            .unwrap_or_else(|| panic!("pkg must be linked: {names:?}"));
+        assert!(linked < importer, "{names:?}");
+        for module in ["string", "this", "fractions"] {
+            assert!(
+                initializer_slot(&program, &format!("{module}.<module>")).is_none(),
+                "{names:?}"
+            );
+        }
     }
 
     #[test]

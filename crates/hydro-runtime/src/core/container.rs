@@ -1483,6 +1483,11 @@ pub(crate) fn key_hash(v: i64) -> u64 {
     }
     let kind = heap_kind(v);
     match kind {
+        Some(value::KIND_EXT_OBJECT) => {
+            if let Some(tuple) = crate::modules::extension::ext_tuple(v) {
+                return with_root(tuple, || key_hash(tuple));
+            }
+        }
         Some(value::KIND_STR) => {
             if let Some(s) = value::as_str(v) {
                 return py_hash_bytes(s.as_bytes()) as u64;
@@ -2670,10 +2675,21 @@ pub(crate) fn subscript(obj: i64, index: i64) -> i64 {
             value::class_display_name(obj).unwrap_or("?")
         ));
     }
+    if let Some(tuple) = crate::modules::extension::ext_tuple(obj) {
+        return with_root(tuple, || subscript(tuple, index));
+    }
     type_error(format!(
         "'{}' object is not subscriptable",
         item_type_name(obj)
     ))
+}
+
+/// Runs `body` while `value` is a collection root.
+fn with_root<T>(value: i64, body: impl FnOnce() -> T) -> T {
+    let roots = crate::heap::root_values(&[value]);
+    let result = body();
+    crate::heap::release_roots(roots);
+    result
 }
 
 /// Binds a class-namespace entry used as a subscript hook.
@@ -3800,6 +3816,9 @@ pub(crate) fn slice(obj: i64, start: i64, stop: i64, step: i64) -> i64 {
     if value::dict_data(obj).is_some() {
         // Python has no slice keys, and a `slice` is unhashable.
         return type_error(unhashable_message("slice"));
+    }
+    if let Some(tuple) = crate::modules::extension::ext_tuple(obj) {
+        return with_root(tuple, || slice(tuple, start, stop, step));
     }
     type_error(format!(
         "'{}' object is not subscriptable",

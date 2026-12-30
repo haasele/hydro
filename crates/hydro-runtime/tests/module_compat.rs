@@ -458,6 +458,7 @@ module_test!(
     asyncio_lock_contention_matches_cpython,
     "asyncio_lock_contention"
 );
+module_test!(dataclass_future_matches_cpython, "dataclass_future");
 module_test!(exc_fast_matches_cpython, "exc_fast");
 module_test!(call_fast_matches_cpython, "call_fast");
 module_test!(textio_fast_matches_cpython, "textio_fast");
@@ -465,7 +466,11 @@ module_test!(complex_fast_matches_cpython, "complex_fast");
 module_test!(instantiate_fast_matches_cpython, "instantiate_fast");
 module_test!(bulk_data_matches_cpython, "bulk_data");
 module_test!(str_slice_ascii_matches_cpython, "str_slice_ascii");
+module_test!(namedtuple_class_matches_cpython, "namedtuple_class");
 module_test!(net_latency_matches_cpython, "net_latency");
+module_test!(os_walk_matches_cpython, "os_walk");
+module_test!(gc_blocked_reader_matches_cpython, "gc_blocked_reader");
+module_test!(encoding_defaults_match_cpython, "encoding_defaults");
 module_test!(process_pool_pickle_matches_cpython, "process_pool_pickle");
 
 #[test]
@@ -481,4 +486,9 @@ module_test!(gen_tuple_codec_matches_cpython, "gen_tuple_codec");
 #[test]
 fn gen_tuple_codec_gc_threshold_matches_cpython() {
     gate_case_envs("gen_tuple_codec", &[&[("HYDRO_GC_THRESHOLD", "50")]]);
+}
+
+#[test]
+fn locale_startup_matches_cpython() {
+    gate_case_envs("locale_startup", &[&[("LC_ALL", "C.UTF-8")]]);
 }

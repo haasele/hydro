@@ -3329,7 +3329,7 @@ struct InterruptibleReader(std::process::ChildStdout);
 
 impl std::io::Read for InterruptibleReader {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        match self.0.read(buffer) {
+        match crate::heap::blocking(|| self.0.read(buffer)) {
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
                 crate::modules::signal_mod::dispatch_pending();
                 if crate::exc::pending() {
@@ -14309,6 +14309,24 @@ pub(crate) fn is_ext_exception(v: i64) -> bool {
     }
 }
 
+/// Runs `compare` on the plain tuples behind `a` and `b` when one of them is an
+/// extension object whose type derives from `tuple`; `None` otherwise.
+pub(crate) fn ext_tuple_operands<T>(
+    a: i64,
+    b: i64,
+    compare: impl FnOnce(i64, i64) -> T,
+) -> Option<T> {
+    let left = crate::modules::extension::ext_tuple(a);
+    let roots = crate::heap::root_values(&[left.unwrap_or(NONE)]);
+    let right = crate::modules::extension::ext_tuple(b);
+    let right_roots = crate::heap::root_values(&[right.unwrap_or(NONE)]);
+    let result =
+        (left.is_some() || right.is_some()).then(|| compare(left.unwrap_or(a), right.unwrap_or(b)));
+    crate::heap::release_roots(right_roots);
+    crate::heap::release_roots(roots);
+    result
+}
+
 /// Compares two values where at least one is an opaque extension handle.
 ///
 /// Two handles use the extension's rich comparison (pointer identity when the
@@ -14317,6 +14335,9 @@ pub(crate) fn is_ext_exception(v: i64) -> bool {
 /// failure is simply "not equal". A raised extension error is surfaced as a
 /// Hydro exception.
 pub(crate) fn ext_object_equals(a: i64, b: i64) -> bool {
+    if let Some(equal) = ext_tuple_operands(a, b, crate::container::equals) {
+        return equal;
+    }
     let left = ext_object_pointer(a);
     let right = ext_object_pointer(b);
     match (left, right) {
@@ -25169,7 +25190,7 @@ pub(crate) fn to_string(v: i64) -> String {
                     None => "<capsule object NULL>".to_string(),
                 },
                 // `str()` of an extension object is its own `tp_str`/`repr`.
-                ObjDataRef::ExtObject(state) => crate::capi::object_repr(state.object),
+                ObjDataRef::ExtObject(state) => crate::capi::object_text(state.object),
                 ObjDataRef::Module(state) => format!("<module '{}'>", state.name),
                 ObjDataRef::StdStream(stream) => format!("<tea.{}>", stream.name()),
                 ObjDataRef::Cell(value) => to_string(value),

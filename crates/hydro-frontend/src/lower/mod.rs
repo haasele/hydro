@@ -11693,8 +11693,8 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// The evaluated field annotations, published as `__dataclass_annotations__`
-    /// so the runtime can fill each `Field.type` (`dataclasses.fields()[i].type`)
+    /// The field annotations (source text under the `annotations` future),
+    /// published as `__dataclass_annotations__` so the runtime can fill each `Field.type` (`dataclasses.fields()[i].type`)
     /// without changing the `field()` keyword list.
     fn dataclass_annotations_metadata(
         &mut self,
@@ -11714,7 +11714,7 @@ impl<'a> Lowerer<'a> {
             if self.is_kw_only_annotation(&ann.annotation) {
                 continue;
             }
-            let annotation = self.expr(&ann.annotation, fs);
+            let annotation = self.annotation_value(&ann.annotation, fs);
             pairs.push((
                 HExpr {
                     kind: HExprKind::Const(Const::Str(target.id.to_string())),

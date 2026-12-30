@@ -83,8 +83,9 @@ was not regenerated after this slice.
 
 ### Test counts (canonical — update only here)
 
-`cargo nextest run --workspace` on 2026-12-15: **4211 tests run
-(4211 passed, 1 skipped)**; the per-crate breakdown below is from 2026-12-13 (4055)
+`cargo nextest run --workspace` on 2026-12-30: **4315 tests run
+(4314 passed, 1 skipped; `asyncio_api` failed only because the checkout path is too long
+for an `AF_UNIX` socket)**; the per-crate breakdown below is from 2026-12-13 (4055)
 and is refreshed with the next full count:
 
 | Crate | Tests |

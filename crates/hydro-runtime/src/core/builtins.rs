@@ -369,6 +369,12 @@ pub(crate) fn hash(v: i64) -> i64 {
     if let Some(result) = container::py_numeric_hash(v) {
         return ops::int_result(result);
     }
+    if let Some(tuple) = modules::extension::ext_tuple(v) {
+        let roots = crate::heap::root_values(&[tuple]);
+        let result = hash(tuple);
+        crate::heap::release_roots(roots);
+        return result;
+    }
     // An int/float subclass instance carries the builtin value as its scalar
     // payload and hashes exactly like it unless the class overrides
     // `__hash__`.
@@ -709,6 +715,9 @@ pub(crate) fn len(v: i64) -> i64 {
                 };
             }
         }
+    }
+    if let Some(tuple) = modules::extension::ext_tuple(v) {
+        return len(tuple);
     }
     let type_name = value::instance_class_name(v).unwrap_or_else(|| value::type_name(v));
     exc::raise_with_message(
@@ -12025,7 +12034,7 @@ fn input_value(prompt: Option<i64>) -> i64 {
         let _ = stdout.flush();
     }
     let mut line = String::new();
-    match std::io::stdin().read_line(&mut line) {
+    match crate::heap::blocking(|| std::io::stdin().read_line(&mut line)) {
         Ok(0) => exc::raise_with_message(RUNTIME_ERROR, "EOF when reading a line"),
         Ok(_) => value::str_alloc(strip_input_newline(line)),
         Err(error) => exc::raise_with_message(OS_ERROR, &format!("input() failed: {error}")),
@@ -14109,6 +14118,7 @@ fn named_type_check(value: i64, name: &str) -> Option<bool> {
         "tuple" => {
             value::as_tuple(value).is_some()
                 || crate::modules::collections::is_namedtuple_instance(value)
+                || modules::extension::ext_tuple(value).is_some()
         }
         "set" => value::is_plain_set(value),
         "frozenset" => value::is_frozen_set(value),

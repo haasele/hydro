@@ -3038,6 +3038,9 @@ fn compare(op: u32, a: i64, b: i64) -> i64 {
         let equal = container::equals(a, b);
         return value::bool_value(if op == OP_EQ { equal } else { !equal });
     }
+    if let Some(result) = value::ext_tuple_operands(a, b, |a, b| compare(op, a, b)) {
+        return result;
+    }
     // Two opaque extension wrappers for the same extension pointer compare
     // equal even though the Hydro heap objects differ.
     if matches!(op, OP_EQ | OP_NE) {
