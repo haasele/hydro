@@ -363,7 +363,8 @@ no CPython is needed at runtime.
       (incl. dump/load), `os` base + remove/rename/fork/waitpid/_exit,
       `os.path`, `io` (text+bytes), `csv`, `random`, `platform`, `statistics`,
       `pathlib.Path`, `argparse`, `collections.defaultdict`, `re` (Rust
-      `regex`), `asyncio`, and native `socket` with TCP/UDP/IPv6, TLS,
+      `regex` with `fancy-regex` fallback for non-finite `str` backreferences),
+      `asyncio`, and native `socket` with TCP/UDP/IPv6, TLS,
       non-blocking I/O, `select`/`poll`/`selectors`. The final P2-13 slice adds
       catchable `SystemExit`/`sys.exit`, the complete argparse surface and a
       pytest-compatible runner. `tea/tests/stdlib_core.rs` exercises

@@ -532,6 +532,18 @@ fn rewrite_possessive_quantifiers(pattern: &str) -> String {
     out
 }
 
+/// Rejects CPython's incompatible `re.ASCII | re.UNICODE` combination on a
+/// `str` pattern.
+fn check_str_flag_conflicts(flags: i64) -> Result<(), i64> {
+    if flags & ASCII != 0 && flags & UNICODE != 0 {
+        return Err(exc::raise_with_message(
+            VALUE_ERROR,
+            "ASCII and UNICODE flags are incompatible",
+        ));
+    }
+    Ok(())
+}
+
 /// Compiles `source` with the Python flag bits in `flags`.
 ///
 /// `VERBOSE`/`X` enables verbose mode (whitespace ignored and `#` starts a
@@ -544,6 +556,7 @@ fn rewrite_possessive_quantifiers(pattern: &str) -> String {
 /// character class in verbose mode, while CPython keeps it literal
 /// (`[a b]` matches a space in Python only).
 fn compile_source(source: &str, flags: i64) -> Result<Regex, i64> {
+    check_str_flag_conflicts(flags)?;
     // CPython rejects LOCALE on a `str` pattern (it is a bytes-only flag).
     if flags & LOCALE != 0 {
         return Err(exc::raise_with_message(
@@ -978,10 +991,58 @@ fn compile_bytes_text(pattern: &str, flags: i64) -> Result<regex_bytes::Regex, i
 /// backreference rather than silently dropping matches.
 const MAX_BACKREF_VARIANTS: usize = 256;
 
-/// One compiled `str` pattern: a single regex in the common backref-free
-/// case, or one regex per expanded backreference value.
+/// The engine backing one compiled `str` pattern.
+enum StrEngine {
+    /// The common backref-free case, or one regex per expanded finite
+    /// backreference value.
+    Standard(Vec<Regex>),
+    /// A pattern with unbounded backreferences compiled through fancy-regex.
+    Fancy(fancy_regex::Regex),
+}
+
+/// One compiled `str` pattern: a standard `regex` engine or the fancy
+/// fallback, plus its cached capture-name table and user group count.
 struct CompiledStr {
-    variants: Vec<Regex>,
+    engine: StrEngine,
+    names: Arc<[Option<String>]>,
+    groups: usize,
+}
+
+/// One match's captures from either `str` engine.
+enum StrCaptures<'t> {
+    Standard(regex::Captures<'t>),
+    Fancy(fancy_regex::Captures<'t, str>),
+}
+
+impl<'t> StrCaptures<'t> {
+    fn len(&self) -> usize {
+        match self {
+            StrCaptures::Standard(captures) => captures.len(),
+            StrCaptures::Fancy(captures) => captures.len(),
+        }
+    }
+
+    fn span(&self, index: usize) -> Option<(usize, usize)> {
+        match self {
+            StrCaptures::Standard(captures) => {
+                captures.get(index).map(|found| (found.start(), found.end()))
+            }
+            StrCaptures::Fancy(captures) => {
+                captures.get(index).map(|found| (found.start(), found.end()))
+            }
+        }
+    }
+
+    fn slice<'a>(&self, text: &'a str, index: usize) -> Option<&'a str> {
+        self.span(index).map(|(start, end)| &text[start..end])
+    }
+
+    fn expand(&self, template: &str, out: &mut String) {
+        match self {
+            StrCaptures::Standard(captures) => captures.expand(template, out),
+            StrCaptures::Fancy(captures) => captures.expand(template, out),
+        }
+    }
 }
 
 /// [`CompiledStr`] for the bytes domain.
@@ -989,59 +1050,105 @@ struct CompiledBytes {
     variants: Vec<regex_bytes::Regex>,
 }
 
+fn fancy_runtime_error(error: fancy_regex::Error) -> i64 {
+    exc::raise_with_message(exc::RUNTIME_ERROR, &error.to_string())
+}
+
 impl CompiledStr {
-    /// The capture-name table shared by every variant.
-    fn names(&self) -> Arc<[Option<String>]> {
-        self.variants
+    fn standard(variants: Vec<Regex>) -> Self {
+        let names: Arc<[Option<String>]> = variants
             .first()
             .map(|regex| regex_names(regex).into())
-            .unwrap_or_else(|| Arc::from(Vec::new()))
+            .unwrap_or_else(|| Arc::from(Vec::new()));
+        let groups = variants
+            .first()
+            .map(|regex| regex.captures_len().saturating_sub(1))
+            .unwrap_or(0);
+        Self {
+            engine: StrEngine::Standard(variants),
+            names,
+            groups,
+        }
+    }
+
+    fn fancy(regex: fancy_regex::Regex) -> Self {
+        let names: Arc<[Option<String>]> = regex
+            .capture_names()
+            .map(|name| name.map(str::to_string))
+            .collect::<Vec<_>>()
+            .into();
+        let groups = regex.captures_len().saturating_sub(1);
+        Self {
+            engine: StrEngine::Fancy(regex),
+            names,
+            groups,
+        }
+    }
+
+    /// The capture-name table shared by every match of this pattern.
+    fn names(&self) -> Arc<[Option<String>]> {
+        Arc::clone(&self.names)
+    }
+
+    /// The single standard engine, when no backreference expansion is
+    /// involved; enables span-only fast paths.
+    fn single_standard(&self) -> Option<&Regex> {
+        match &self.engine {
+            StrEngine::Standard(variants) if variants.len() == 1 => Some(&variants[0]),
+            _ => None,
+        }
     }
 
     /// Leftmost match from any variant, preferring the earliest variant when
-    /// several start at the same offset.
-    fn first<'a, 't>(
-        &'a self,
-        text: &'t str,
-        at: usize,
-    ) -> Option<(&'a Regex, regex::Captures<'t>)> {
-        // The backref-free case is the hot path; `first` is the only search.
-        if let [regex] = self.variants.as_slice() {
-            let captures = regex.captures_at(text, at)?;
-            return Some((regex, captures));
-        }
-        let mut chosen = None;
-        let mut chosen_start = usize::MAX;
-        for (index, regex) in self.variants.iter().enumerate() {
-            if let Some(captures) = regex.captures_at(text, at) {
-                let start = captures
-                    .get(0)
-                    .map(|whole| whole.start())
-                    .unwrap_or(usize::MAX);
-                if start < chosen_start {
-                    chosen_start = start;
-                    chosen = Some(index);
+    /// several start at the same offset. Fancy runtime failures become Python
+    /// `RuntimeError`, never a no-match.
+    fn first<'t>(&self, text: &'t str, at: usize) -> Result<Option<StrCaptures<'t>>, i64> {
+        match &self.engine {
+            StrEngine::Standard(variants) => {
+                // The backref-free case is the hot path; `first` is the only
+                // search.
+                if let [regex] = variants.as_slice() {
+                    return Ok(regex.captures_at(text, at).map(StrCaptures::Standard));
                 }
+                let mut chosen = None;
+                let mut chosen_start = usize::MAX;
+                for (index, regex) in variants.iter().enumerate() {
+                    if let Some(captures) = regex.captures_at(text, at) {
+                        let start = captures
+                            .get(0)
+                            .map(|whole| whole.start())
+                            .unwrap_or(usize::MAX);
+                        if start < chosen_start {
+                            chosen_start = start;
+                            chosen = Some(index);
+                        }
+                    }
+                }
+                let Some(chosen) = chosen else {
+                    return Ok(None);
+                };
+                let regex = &variants[chosen];
+                Ok(regex.captures_at(text, at).map(StrCaptures::Standard))
             }
+            StrEngine::Fancy(regex) => match regex.captures_from_pos(text, at) {
+                Ok(captures) => Ok(captures.map(StrCaptures::Fancy)),
+                Err(error) => Err(fancy_runtime_error(error)),
+            },
         }
-        let regex = &self.variants[chosen?];
-        let captures = regex.captures_at(text, at)?;
-        Some((regex, captures))
     }
 
     /// Visits every non-overlapping match in order, like `captures_iter`, but
-    /// selecting between expanded variants. Returning `false` stops early.
-    fn for_each<'t, F>(&self, text: &'t str, mut visit: F)
+    /// selecting between expanded variants. Returning `Ok(false)` stops early.
+    fn for_each<'t, F>(&self, text: &'t str, mut visit: F) -> Result<(), i64>
     where
-        F: FnMut(&Regex, &regex::Captures<'t>) -> bool,
+        F: FnMut(&StrCaptures<'t>) -> Result<bool, i64>,
     {
         let mut at = 0usize;
-        while let Some((regex, captures)) = self.first(text, at) {
-            let Some(whole) = captures.get(0) else {
+        while let Some(captures) = self.first(text, at)? {
+            let Some((start, end)) = captures.span(0) else {
                 break;
             };
-            let (start, end) = (whole.start(), whole.end());
-            if !visit(regex, &captures) {
+            if !visit(&captures)? {
                 break;
             }
             // CPython's `finditer`/`findall` visits an empty match at every
@@ -1061,6 +1168,7 @@ impl CompiledStr {
                 at = end;
             }
         }
+        Ok(())
     }
 }
 
@@ -1289,14 +1397,13 @@ fn compile_str_engine<F: Fn() -> Vec<char>>(
     alphabet: F,
     allow_defer: bool,
 ) -> Result<Arc<CompiledStr>, i64> {
+    check_str_flag_conflicts(flags)?;
     if let Some(engine) = cached_str_engine(source, flags) {
         return Ok(engine);
     }
-    let engine = match expand_backrefs(source, flags, &alphabet, &render_str_literal, allow_defer)? {
+    let engine = match expand_backrefs(source, flags, &alphabet, &render_str_literal)? {
         Expansion::None => {
-            let engine = Arc::new(CompiledStr {
-                variants: vec![compile_source(source, flags)?],
-            });
+            let engine = Arc::new(CompiledStr::standard(vec![compile_source(source, flags)?]));
             store_str_engine(source, flags, &engine);
             engine
         }
@@ -1305,11 +1412,22 @@ fn compile_str_engine<F: Fn() -> Vec<char>>(
             for variant in variants {
                 compiled.push(compile_source(&variant, flags)?);
             }
-            Arc::new(CompiledStr { variants: compiled })
+            Arc::new(CompiledStr::standard(compiled))
         }
-        Expansion::Deferred(stripped) => Arc::new(CompiledStr {
-            variants: vec![compile_source(&stripped, flags)?],
-        }),
+        Expansion::Deferred(stripped) => {
+            if allow_defer {
+                Arc::new(CompiledStr::standard(vec![compile_source(&stripped, flags)?]))
+            } else {
+                // Validate the stripped placeholder with the CPython-compatible
+                // engine first: malformed patterns (and invalid references)
+                // keep reporting the backreference error direct search/match
+                // always used, while a valid pattern compiles through fancy.
+                if compile_source(&stripped, flags).is_err() {
+                    return Err(backref_error());
+                }
+                Arc::new(CompiledStr::fancy(compile_fancy_source(source, flags)?))
+            }
+        }
     };
     Ok(engine)
 }
@@ -1325,8 +1443,7 @@ fn compile_bytes_engine_text<F: Fn() -> Vec<char>>(
     if let Some(engine) = cached_bytes_engine(pattern.as_bytes(), flags) {
         return Ok(engine);
     }
-    let engine = match expand_backrefs(pattern, flags, &alphabet, &render_bytes_literal, allow_defer)?
-    {
+    let engine = match expand_backrefs(pattern, flags, &alphabet, &render_bytes_literal)? {
         Expansion::None => {
             let engine = Arc::new(CompiledBytes {
                 variants: vec![compile_bytes_text(pattern, flags)?],
@@ -1341,9 +1458,14 @@ fn compile_bytes_engine_text<F: Fn() -> Vec<char>>(
             }
             Arc::new(CompiledBytes { variants: compiled })
         }
-        Expansion::Deferred(stripped) => Arc::new(CompiledBytes {
-            variants: vec![compile_bytes_text(&stripped, flags)?],
-        }),
+        Expansion::Deferred(stripped) => {
+            if !allow_defer {
+                return Err(backref_error());
+            }
+            Arc::new(CompiledBytes {
+                variants: vec![compile_bytes_text(&stripped, flags)?],
+            })
+        }
     };
     Ok(engine)
 }
@@ -1362,7 +1484,7 @@ fn compile_bytes_engine<F: Fn() -> Vec<char>>(
     if let Some(engine) = cached_bytes_engine(text.as_bytes(), flags) {
         return Ok(engine);
     }
-    match expand_backrefs(&text, flags, &alphabet, &render_bytes_literal, allow_defer)? {
+    match expand_backrefs(&text, flags, &alphabet, &render_bytes_literal)? {
         Expansion::None => {
             let engine = Arc::new(CompiledBytes {
                 variants: vec![compile_bytes_text(&text, flags)?],
@@ -1377,10 +1499,622 @@ fn compile_bytes_engine<F: Fn() -> Vec<char>>(
             }
             Ok(Arc::new(CompiledBytes { variants: compiled }))
         }
-        Expansion::Deferred(stripped) => Ok(Arc::new(CompiledBytes {
-            variants: vec![compile_bytes_text(&stripped, flags)?],
-        })),
+        Expansion::Deferred(stripped) => {
+            if !allow_defer {
+                return Err(backref_error());
+            }
+            Ok(Arc::new(CompiledBytes {
+                variants: vec![compile_bytes_text(&stripped, flags)?],
+            }))
+        }
     }
+}
+
+/// Python's ASCII case fold (`_sre.ascii_tolower`).
+fn ascii_lower_char(ch: char) -> char {
+    if ch.is_ascii_uppercase() {
+        ch.to_ascii_lowercase()
+    } else {
+        ch
+    }
+}
+
+/// Python's simple Unicode lowercase mapping (`_sre.unicode_tolower`).
+fn unicode_lower_char(ch: char) -> char {
+    ch.to_lowercase().next().unwrap_or(ch)
+}
+
+fn ascii_opposite(ch: char) -> Option<char> {
+    if ch.is_ascii_lowercase() {
+        Some(ch.to_ascii_uppercase())
+    } else if ch.is_ascii_uppercase() {
+        Some(ch.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn fancy_only_escape(ch: char) -> bool {
+    matches!(
+        ch,
+        'p' | 'P'
+            | 'k'
+            | 'g'
+            | 'N'
+            | 'K'
+            | 'G'
+            | 'R'
+            | 'h'
+            | 'H'
+            | 'e'
+            | 'c'
+            | 'C'
+            | 'O'
+    )
+}
+
+/// Rejects constructs where fancy-regex syntax or semantics diverge from
+/// CPython, before the pattern is handed to the fallback engine.
+fn validate_fancy_syntax(source: &str, flags: i64) -> Result<(), i64> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            let Some(next) = chars.get(index + 1).copied() else {
+                break;
+            };
+            if fancy_only_escape(next) {
+                return Err(backref_error());
+            }
+            index += 2;
+            continue;
+        }
+        if ch == '[' {
+            let end = class_end(&chars, index).unwrap_or(chars.len());
+            let mut scan = index + 1;
+            while scan < end {
+                if chars[scan] == '\\' {
+                    if let Some(next) = chars.get(scan + 1).copied() {
+                        if fancy_only_escape(next) {
+                            return Err(backref_error());
+                        }
+                    }
+                    scan += 2;
+                } else {
+                    scan += 1;
+                }
+            }
+            index = if end < chars.len() { end + 1 } else { chars.len() };
+            continue;
+        }
+        if ch == '(' {
+            if chars.get(index + 1) == Some(&'*') {
+                return Err(backref_error());
+            }
+            if chars.get(index + 1) == Some(&'?') {
+                match chars.get(index + 2).copied() {
+                    Some('~') => return Err(backref_error()),
+                    Some('#') => {
+                        index = match find_char(&chars, index + 3, ')') {
+                            Some(close) => close + 1,
+                            None => chars.len(),
+                        };
+                        continue;
+                    }
+                    Some('<') => {
+                        if !matches!(chars.get(index + 3).copied(), Some('=') | Some('!')) {
+                            return Err(backref_error());
+                        }
+                        index += 2;
+                        continue;
+                    }
+                    Some('P') if chars.get(index + 3) == Some(&'<') => {
+                        let close = find_char(&chars, index + 4, '>').ok_or_else(backref_error)?;
+                        index = close + 1;
+                        continue;
+                    }
+                    Some('P') if chars.get(index + 3) == Some(&'=') => {
+                        let close = find_char(&chars, index + 4, ')').ok_or_else(backref_error)?;
+                        index = close + 1;
+                        continue;
+                    }
+                    Some('(') => {
+                        index += 3;
+                        continue;
+                    }
+                    _ => {
+                        let mut scan = index + 2;
+                        let mut letters = String::new();
+                        while let Some(&candidate) = chars.get(scan) {
+                            if candidate.is_ascii_alphabetic() || candidate == '-' {
+                                letters.push(candidate);
+                                scan += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if !letters.is_empty()
+                            && matches!(chars.get(scan).copied(), Some(':') | Some(')'))
+                        {
+                            let mut negated = false;
+                            for flag in letters.chars() {
+                                if flag == '-' {
+                                    negated = true;
+                                    continue;
+                                }
+                                if !matches!(flag, 'i' | 'm' | 's' | 'x' | 'a' | 'u' | 'L') {
+                                    return Err(backref_error());
+                                }
+                                if matches!(flag, 'm' | 'x' | 'a' | 'L') {
+                                    return Err(backref_error());
+                                }
+                                if negated && flag == 'u' {
+                                    return Err(backref_error());
+                                }
+                                if flag == 'i' && flags & ASCII != 0 {
+                                    return Err(backref_error());
+                                }
+                            }
+                            index = scan + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            index += 1;
+            continue;
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+/// Compiles a deferred `str` pattern with fancy-regex. The pattern is
+/// normalised to CPython semantics (Python escapes, ASCII shorthands and word
+/// boundaries, `^`/`$`, ASCII case folding) without the lossy compatibility
+/// rewrites used by the `regex`-crate path; fancy supports atomic groups,
+/// possessive quantifiers, lookarounds and conditionals natively.
+fn compile_fancy_source(source: &str, flags: i64) -> Result<fancy_regex::Regex, i64> {
+    if flags & LOCALE != 0 {
+        return Err(backref_error());
+    }
+    let comment_free;
+    let source = if flags & VERBOSE != 0 {
+        comment_free = strip_verbose_comments(source);
+        comment_free.as_str()
+    } else {
+        source
+    };
+    validate_fancy_syntax(source, flags)?;
+    let mut normalized =
+        escape_literal_braces(&escape_class_brackets(&translate_octal_escapes(source)));
+    if flags & VERBOSE != 0 {
+        normalized = escape_verbose_class_chars(&normalized);
+    }
+    let ascii_casefold = flags & ASCII != 0 && flags & IGNORECASE != 0;
+    if ascii_casefold {
+        normalized = ascii_fold_case(&normalized);
+        normalized = wrap_backrefs_case_insensitive(&normalized);
+    }
+    if flags & ASCII != 0 {
+        normalized = ascii_shorthand(&normalized);
+        normalized = rewrite_ascii_word_boundaries(&normalized);
+    }
+    normalized = rewrite_fancy_anchors(&normalized, flags);
+    let fold: fn(char) -> char = if ascii_casefold {
+        ascii_lower_char as fn(char) -> char
+    } else {
+        unicode_lower_char as fn(char) -> char
+    };
+    let mut builder = fancy_regex::RegexBuilder::new(&normalized);
+    builder
+        .case_insensitive(flags & IGNORECASE != 0 && flags & ASCII == 0)
+        .multi_line(flags & MULTILINE != 0)
+        .dot_matches_new_line(flags & DOTALL != 0)
+        .ignore_whitespace(flags & VERBOSE != 0)
+        .backref_fold(Some(fold));
+    builder.build().map_err(|_| backref_error())
+}
+
+/// Replaces unescaped `\b`/`\B` outside character classes with ASCII word
+/// boundary lookarounds (CPython's `re.ASCII` semantics, which fancy's
+/// Unicode-aware boundaries do not match).
+fn rewrite_ascii_word_boundaries(pattern: &str) -> String {
+    const WORD_BOUNDARY: &str = r"(?:(?<![0-9A-Za-z_])(?=[0-9A-Za-z_])|(?<=[0-9A-Za-z_])(?![0-9A-Za-z_]))";
+    const NONWORD_BOUNDARY: &str = r"(?:(?<=[0-9A-Za-z_])(?=[0-9A-Za-z_])|(?<![0-9A-Za-z_])(?![0-9A-Za-z_]))";
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            match chars.get(index + 1).copied() {
+                Some('b') => {
+                    out.push_str(WORD_BOUNDARY);
+                    index += 2;
+                }
+                Some('B') => {
+                    out.push_str(NONWORD_BOUNDARY);
+                    index += 2;
+                }
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                    index += 2;
+                }
+                None => {
+                    out.push('\\');
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        if ch == '[' {
+            if let Some(end) = class_end(&chars, index) {
+                out.extend(&chars[index..=end]);
+                index = end + 1;
+                continue;
+            }
+        }
+        if ch == '(' && chars.get(index + 1) == Some(&'?') && chars.get(index + 2) == Some(&'#') {
+            if let Some(close) = find_char(&chars, index + 3, ')') {
+                out.extend(&chars[index..=close]);
+                index = close + 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        index += 1;
+    }
+    out
+}
+
+/// Rewrites CPython `^`/`$` anchors into fancy lookarounds: `$` matches end
+/// or before a trailing newline (without `MULTILINE`), and `^` matches the
+/// absolute start or, with `MULTILINE`, after any newline.
+fn rewrite_fancy_anchors(pattern: &str, flags: i64) -> String {
+    let multiline = flags & MULTILINE != 0;
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            out.push(ch);
+            if let Some(&next) = chars.get(index + 1) {
+                out.push(next);
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if ch == '[' {
+            if let Some(end) = class_end(&chars, index) {
+                out.extend(&chars[index..=end]);
+                index = end + 1;
+                continue;
+            }
+        }
+        if ch == '(' && chars.get(index + 1) == Some(&'?') && chars.get(index + 2) == Some(&'#') {
+            if let Some(close) = find_char(&chars, index + 3, ')') {
+                out.extend(&chars[index..=close]);
+                index = close + 1;
+                continue;
+            }
+        }
+        match ch {
+            '^' => out.push_str(if multiline { r"(?:\A|(?<=\n))" } else { r"\A" }),
+            '$' => out.push_str(if multiline { r"(?=\n|\z)" } else { r"(?=\n?\z)" }),
+            _ => out.push(ch),
+        }
+        index += 1;
+    }
+    out
+}
+
+/// Parses one escape in a literal-folding pass, returning the character value
+/// for literal escapes (`\xNN`, `\x{...}`, `\uNNNN`, `\UNNNNNNNN`, escaped
+/// punctuation) and `None` for semantic escapes (`\w`, `\d`, `\b`, ...).
+fn fold_escape_sequence(chars: &[char], index: usize, limit: usize) -> (usize, Option<char>) {
+    let Some(&next) = chars.get(index + 1) else {
+        return (index + 1, None);
+    };
+    if next == 'x' {
+        if chars.get(index + 2) == Some(&'{') {
+            let mut cursor = index + 3;
+            let mut value = 0u32;
+            let mut digits = 0usize;
+            while cursor < limit {
+                let ch = chars[cursor];
+                if ch == '}' {
+                    break;
+                }
+                let Some(digit) = ch.to_digit(16) else {
+                    break;
+                };
+                value = value.saturating_mul(16).saturating_add(digit);
+                digits += 1;
+                cursor += 1;
+            }
+            if digits > 0 && cursor < limit && chars[cursor] == '}' {
+                return (cursor + 1, char::from_u32(value));
+            }
+            return (index + 2, None);
+        }
+        if index + 4 <= limit {
+            let high = chars[index + 2].to_digit(16);
+            let low = chars[index + 3].to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                return (index + 4, char::from_u32(high * 16 + low));
+            }
+        }
+        return (index + 2, None);
+    }
+    if next == 'u' || next == 'U' {
+        let width = if next == 'u' { 4 } else { 8 };
+        if index + 2 + width <= limit {
+            let mut value = 0u32;
+            let mut valid = true;
+            for offset in 0..width {
+                let Some(digit) = chars[index + 2 + offset].to_digit(16) else {
+                    valid = false;
+                    break;
+                };
+                value = value.saturating_mul(16).saturating_add(digit);
+            }
+            if valid {
+                return (index + 2 + width, char::from_u32(value));
+            }
+        }
+        return (index + 2, None);
+    }
+    if next.is_ascii_alphanumeric() {
+        return (index + 2, None);
+    }
+    (index + 2, Some(next))
+}
+
+fn class_atom_value(chars: &[char], index: usize, limit: usize) -> (usize, Option<char>) {
+    if chars.get(index) == Some(&'\\') {
+        fold_escape_sequence(chars, index, limit)
+    } else {
+        (index + 1, chars.get(index).copied())
+    }
+}
+
+fn ends_with_unescaped_dash(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    if bytes.last() != Some(&b'-') {
+        return false;
+    }
+    let mut index = bytes.len() - 1;
+    let mut backslashes = 0usize;
+    while index > 0 && bytes[index - 1] == b'\\' {
+        backslashes += 1;
+        index -= 1;
+    }
+    backslashes.is_multiple_of(2)
+}
+
+/// Folds ASCII letters inside a character class by adding the opposite-case
+/// members for literal letters and for ASCII letters contained in ranges.
+fn fold_ascii_class(slice: &[char]) -> String {
+    let mut out = String::new();
+    out.push('[');
+    let mut content_start = 1usize;
+    if slice.get(1) == Some(&'^') {
+        out.push('^');
+        content_start = 2;
+    }
+    let close = slice.len().saturating_sub(1);
+    let mut body = String::new();
+    let mut existing: Vec<char> = Vec::new();
+    let mut index = content_start;
+    while index < close {
+        let (first_end, first_value) = class_atom_value(slice, index, close);
+        let next = first_end.max(index + 1).min(close);
+        if next < close && slice[next] == '-' && next + 1 < close {
+            let (second_end, second_value) = class_atom_value(slice, next + 1, close);
+            let second_end = second_end.max(next + 2).min(close);
+            body.extend(&slice[index..next]);
+            body.push('-');
+            body.extend(&slice[next + 1..second_end]);
+            if let (Some(start), Some(end)) = (first_value, second_value) {
+                if start <= end {
+                    let capped = (end as u32)
+                        .saturating_sub(start as u32)
+                        .min(0x400);
+                    for offset in 0..=capped {
+                        if let Some(ch) = char::from_u32(start as u32 + offset) {
+                            existing.push(ch);
+                        }
+                    }
+                }
+            }
+            index = second_end;
+        } else {
+            body.extend(&slice[index..next]);
+            if let Some(ch) = first_value {
+                existing.push(ch);
+            }
+            index = next;
+        }
+    }
+    let mut extras: Vec<char> = Vec::new();
+    for &ch in &existing {
+        if let Some(opposite) = ascii_opposite(ch) {
+            if !existing.contains(&opposite) && !extras.contains(&opposite) {
+                extras.push(opposite);
+            }
+        }
+    }
+    let extras_text: String = extras.into_iter().collect();
+    if ends_with_unescaped_dash(&body) {
+        let _ = body.pop();
+        out.push_str(&body);
+        out.push_str(&extras_text);
+        out.push('-');
+    } else {
+        out.push_str(&body);
+        out.push_str(&extras_text);
+    }
+    out.push(']');
+    out
+}
+
+/// Copies a group/backreference header verbatim so its syntax letters (inline
+/// flags, group names, condition ids) are not ASCII-folded.
+fn copy_group_header(chars: &[char], index: usize, out: &mut String) -> Option<usize> {
+    if chars.get(index) != Some(&'(') || chars.get(index + 1) != Some(&'?') {
+        return None;
+    }
+    match chars.get(index + 2).copied() {
+        Some('#') => {
+            match find_char(chars, index + 3, ')') {
+                Some(close) => {
+                    out.extend(&chars[index..=close]);
+                    Some(close + 1)
+                }
+                None => {
+                    out.extend(&chars[index..]);
+                    Some(chars.len())
+                }
+            }
+        }
+        Some('P') => match chars.get(index + 3).copied() {
+            Some('<') => {
+                let close = find_char(chars, index + 4, '>')?;
+                out.extend(&chars[index..=close]);
+                Some(close + 1)
+            }
+            Some('=') => {
+                let close = find_char(chars, index + 4, ')')?;
+                out.extend(&chars[index..=close]);
+                Some(close + 1)
+            }
+            _ => None,
+        },
+        Some('<') => {
+            if matches!(chars.get(index + 3).copied(), Some('=') | Some('!')) {
+                out.extend(&chars[index..index + 4]);
+                Some(index + 4)
+            } else {
+                None
+            }
+        }
+        Some('=') | Some('!') | Some(':') | Some('>') => {
+            out.extend(&chars[index..index + 3]);
+            Some(index + 3)
+        }
+        Some('(') => {
+            if chars.get(index + 3) == Some(&'?') {
+                out.extend(&chars[index..index + 3]);
+                Some(index + 3)
+            } else {
+                let close = find_char(chars, index + 3, ')')?;
+                out.extend(&chars[index..=close]);
+                Some(close + 1)
+            }
+        }
+        _ => {
+            let mut scan = index + 2;
+            let mut letters = String::new();
+            while let Some(&candidate) = chars.get(scan) {
+                if candidate.is_ascii_alphabetic() || candidate == '-' {
+                    letters.push(candidate);
+                    scan += 1;
+                } else {
+                    break;
+                }
+            }
+            if !letters.is_empty()
+                && matches!(chars.get(scan).copied(), Some(':') | Some(')'))
+            {
+                out.extend(&chars[index..=scan]);
+                Some(scan + 1)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Folds ASCII letters/classes to both cases while leaving non-ASCII and
+/// syntax letters untouched, implementing `re.ASCII | re.IGNORECASE`.
+fn ascii_fold_case(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            let (end, value) = fold_escape_sequence(&chars, index, chars.len());
+            if let Some(literal) = value.filter(|ch| ascii_opposite(*ch).is_some()) {
+                out.push('[');
+                out.push(literal);
+                if let Some(opposite) = ascii_opposite(literal) {
+                    out.push(opposite);
+                }
+                out.push(']');
+            } else {
+                out.extend(&chars[index..end]);
+            }
+            index = end;
+            continue;
+        }
+        if ch == '[' {
+            if let Some(end) = class_end(&chars, index) {
+                out.push_str(&fold_ascii_class(&chars[index..=end]));
+                index = end + 1;
+                continue;
+            }
+        }
+        if ch == '(' && chars.get(index + 1) == Some(&'?') {
+            if let Some(next) = copy_group_header(&chars, index, &mut out) {
+                index = next;
+                continue;
+            }
+        }
+        if let Some(opposite) = ascii_opposite(ch) {
+            out.push('[');
+            out.push(ch);
+            out.push(opposite);
+            out.push(']');
+        } else {
+            out.push(ch);
+        }
+        index += 1;
+    }
+    out
+}
+
+/// Wraps every `\1`/`(?P=name)` backreference in `(?i:...)` so fancy marks
+/// just the reference case-insensitive (the pattern's own letters were
+/// already ASCII-folded manually).
+fn wrap_backrefs_case_insensitive(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let structure = scan_structure(&chars);
+    if structure.refs.is_empty() {
+        return pattern.to_string();
+    }
+    let mut refs: Vec<&BackRef> = structure.refs.iter().collect();
+    refs.sort_by_key(|reference| reference.start);
+    let mut out = String::with_capacity(pattern.len());
+    let mut cursor = 0usize;
+    for reference in refs {
+        if reference.start < cursor {
+            continue;
+        }
+        out.extend(&chars[cursor..reference.start]);
+        out.push_str("(?i:");
+        out.extend(&chars[reference.start..reference.end]);
+        out.push(')');
+        cursor = reference.end;
+    }
+    out.extend(&chars[cursor..]);
+    out
 }
 
 /// Wraps `source` in a non-capturing anchor; user group numbers are unchanged.
@@ -1465,19 +2199,21 @@ fn render_bytes_literal(ch: char) -> String {
 /// Expands finite backreferences. Returns [`Expansion::None`] when the pattern
 /// has no backreferences at all (the fast path), otherwise one backref-free
 /// pattern source per enumerated value. A valid reference to a group whose
-/// language is not finite defers to match time when `allow_defer` is set.
+/// language is not finite defers to match time as [`Expansion::Deferred`],
+/// regardless of the caller (the compiler decides whether to compile the
+/// stripped placeholder or the fancy fallback).
 fn expand_backrefs<F: Fn() -> Vec<char>>(
     pattern: &str,
     flags: i64,
     alphabet: &F,
     render: &dyn Fn(char) -> String,
-    allow_defer: bool,
 ) -> Result<Expansion, i64> {
     let chars: Vec<char> = pattern.chars().collect();
     let structure = scan_structure(&chars);
     if structure.refs.is_empty() {
         return Ok(Expansion::None);
     }
+    let deferred = || Expansion::Deferred(strip_backrefs(pattern, &structure));
     let verbose = flags & VERBOSE != 0;
     // Reject structurally invalid references up front (an unknown group or a
     // reference before its group closes is a `re.error` in CPython, never a
@@ -1494,17 +2230,14 @@ fn expand_backrefs<F: Fn() -> Vec<char>>(
         if reference.start <= group.body_end {
             return Err(backref_error());
         }
-        if !group_always_participates(&chars, group.body_end + 1, verbose)
+        if !group_unconditionally_reached(&chars, group, verbose)
             || group_values(&chars[group.body_start..group.body_end], verbose).is_none()
         {
             expandable = false;
         }
     }
     if !expandable {
-        if allow_defer {
-            return Ok(Expansion::Deferred(strip_backrefs(pattern, &structure)));
-        }
-        return Err(backref_error());
+        return Ok(deferred());
     }
     let dotall = flags & DOTALL != 0;
     let mut wildcard_chars: Option<Vec<char>> = None;
@@ -1513,8 +2246,8 @@ fn expand_backrefs<F: Fn() -> Vec<char>>(
     pending.push_back(pattern.to_string());
     while let Some(current) = pending.pop_front() {
         let chars: Vec<char> = current.chars().collect();
-        let structure = scan_structure(&chars);
-        let Some(reference) = structure
+        let current_structure = scan_structure(&chars);
+        let Some(reference) = current_structure
             .refs
             .iter()
             .min_by_key(|reference| reference.start)
@@ -1522,10 +2255,14 @@ fn expand_backrefs<F: Fn() -> Vec<char>>(
             finished.push(current);
             continue;
         };
-        let Some(number) = resolve_group(&structure, reference) else {
+        let Some(number) = resolve_group(&current_structure, reference) else {
             return Err(backref_error());
         };
-        let Some(group) = structure.groups.iter().find(|group| group.number == number) else {
+        let Some(group) = current_structure
+            .groups
+            .iter()
+            .find(|group| group.number == number)
+        else {
             return Err(backref_error());
         };
         // `\1(a)` refers to a group before it closes; CPython rejects it, and
@@ -1534,14 +2271,16 @@ fn expand_backrefs<F: Fn() -> Vec<char>>(
             return Err(backref_error());
         }
         // A group that may not participate in the match cannot be replaced by
-        // a literal: `(a)?\1` must fail when the group is skipped.
-        if !group_always_participates(&chars, group.body_end + 1, verbose) {
-            return Err(backref_error());
+        // a literal: `(a)?\1` must fail when the group is skipped, and a group
+        // inside a skippable or alternative container cannot be expanded as
+        // unconditionally present either.
+        if !group_unconditionally_reached(&chars, group, verbose) {
+            return Ok(deferred());
         }
         let Some((atom, optional)) =
             group_values(&chars[group.body_start..group.body_end], verbose)
         else {
-            return Err(backref_error());
+            return Ok(deferred());
         };
         let mut values: Vec<String> = match atom {
             AtomValues::Finite(values) => values,
@@ -1571,12 +2310,17 @@ fn expand_backrefs<F: Fn() -> Vec<char>>(
         }
         // Resolve every reference before expanding, so an invalid reference
         // is reported even when the first expandable one is numeric.
-        let mut resolved: Vec<(usize, usize, usize)> = Vec::with_capacity(structure.refs.len());
-        for reference in &structure.refs {
-            let Some(target) = resolve_group(&structure, reference) else {
+        let mut resolved: Vec<(usize, usize, usize)> =
+            Vec::with_capacity(current_structure.refs.len());
+        for reference in &current_structure.refs {
+            let Some(target) = resolve_group(&current_structure, reference) else {
                 return Err(backref_error());
             };
-            let Some(group) = structure.groups.iter().find(|group| group.number == target) else {
+            let Some(group) = current_structure
+                .groups
+                .iter()
+                .find(|group| group.number == target)
+            else {
                 return Err(backref_error());
             };
             if reference.start <= group.body_end {
@@ -1607,7 +2351,7 @@ fn expand_backrefs<F: Fn() -> Vec<char>>(
             next.extend(chars[cursor..].iter().copied());
             pending.push_back(next);
             if finished.len() + pending.len() > MAX_BACKREF_VARIANTS {
-                return Err(backref_error());
+                return Ok(deferred());
             }
         }
     }
@@ -1685,6 +2429,109 @@ fn group_always_participates(chars: &[char], after: usize, verbose: bool) -> boo
         }
         _ => true,
     }
+}
+
+/// Whether `group` is reached unconditionally: the group itself always
+/// participates, no level around it (the pattern top level or an enclosing
+/// group) contains alternation, and every enclosing group is an
+/// always-running container rather than a conditional, a negative lookaround
+/// or an optionally quantified group. The anchored wrapper inserted by
+/// `match`/`fullmatch` is a benign container, as are ordinary nested groups.
+fn group_unconditionally_reached(chars: &[char], group: &GroupSpan, verbose: bool) -> bool {
+    if !group_always_participates(chars, group.body_end + 1, verbose) {
+        return false;
+    }
+    struct Nest {
+        open: usize,
+        close: Option<usize>,
+        parent: Option<usize>,
+        has_alternation: bool,
+        skippable: bool,
+    }
+    let mut nodes: Vec<Nest> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut top_level_alternation = false;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            index += 2;
+            continue;
+        }
+        if ch == '[' {
+            index = match class_end(chars, index) {
+                Some(end) => end + 1,
+                None => return false,
+            };
+            continue;
+        }
+        if ch == '(' {
+            // `(?#...)` comments may contain parentheses, pipes and escapes;
+            // they are not groups.
+            if chars.get(index + 1) == Some(&'?') && chars.get(index + 2) == Some(&'#') {
+                index = match find_char(chars, index + 3, ')') {
+                    Some(close) => close + 1,
+                    None => chars.len(),
+                };
+                continue;
+            }
+            let next = chars.get(index + 1).copied();
+            let third = chars.get(index + 2).copied();
+            let fourth = chars.get(index + 3).copied();
+            let skippable = next == Some('?')
+                && (third == Some('(')
+                    || third == Some('!')
+                    || (third == Some('<') && fourth == Some('!')));
+            let parent = stack.last().copied();
+            nodes.push(Nest {
+                open: index,
+                close: None,
+                parent,
+                has_alternation: false,
+                skippable,
+            });
+            stack.push(nodes.len() - 1);
+            index += 1;
+            continue;
+        }
+        if ch == ')' {
+            if let Some(node) = stack.pop() {
+                nodes[node].close = Some(index);
+            }
+            index += 1;
+            continue;
+        }
+        if ch == '|' {
+            if let Some(&node) = stack.last() {
+                nodes[node].has_alternation = true;
+            } else {
+                top_level_alternation = true;
+            }
+            index += 1;
+            continue;
+        }
+        index += 1;
+    }
+    if top_level_alternation {
+        return false;
+    }
+    let Some(mut current) = nodes.iter().position(|node| node.open == group.open) else {
+        return false;
+    };
+    while let Some(parent) = nodes[current].parent {
+        let node = &nodes[parent];
+        if node.has_alternation || node.skippable {
+            return false;
+        }
+        let Some(close) = node.close else {
+            return false;
+        };
+        if !group_always_participates(chars, close + 1, verbose) {
+            return false;
+        }
+        current = parent;
+    }
+    true
 }
 
 /// Whether the group opening at `open` always runs: it must be at the pattern's
@@ -2052,9 +2899,12 @@ fn enumerate_class(slice: &[char]) -> Option<Vec<String>> {
 /// classes, mirroring [`translate_octal_escapes`]' octal-vs-backreference
 /// rule.
 fn scan_structure(chars: &[char]) -> PatternStructure {
+    /// Open capturing groups: `(number, body_start, open, name)`.
+    type GroupFrame = (usize, usize, usize, Option<String>);
+
     let mut groups: Vec<GroupSpan> = Vec::new();
     let mut refs: Vec<BackRef> = Vec::new();
-    let mut stack: Vec<Option<(usize, usize, Option<String>)>> = Vec::new();
+    let mut stack: Vec<Option<GroupFrame>> = Vec::new();
     let mut count = 0usize;
     let mut index = 0usize;
     while index < chars.len() {
@@ -2132,7 +2982,7 @@ fn scan_structure(chars: &[char]) -> PatternStructure {
             }
             if let Some((body_start, name)) = capturing_header(chars, index) {
                 count += 1;
-                stack.push(Some((count, body_start, name)));
+                stack.push(Some((count, index, body_start, name)));
                 index = body_start;
                 continue;
             }
@@ -2141,10 +2991,10 @@ fn scan_structure(chars: &[char]) -> PatternStructure {
             continue;
         }
         if ch == ')' {
-            if let Some(Some((number, body_start, name))) = stack.pop() {
+            if let Some(Some((number, open, body_start, name))) = stack.pop() {
                 groups.push(GroupSpan {
                     number,
-                    open: body_start.saturating_sub(1),
+                    open,
                     body_start,
                     body_end: index,
                     name,
@@ -2601,8 +3451,13 @@ fn regex_names_bytes(regex: &regex_bytes::Regex) -> Vec<Option<String>> {
         .collect()
 }
 
-fn make_match(pattern: &str, text: &str, regex: &Regex, captures: &regex::Captures<'_>) -> i64 {
-    make_match_at(pattern, Arc::from(text), regex, captures, 0)
+fn make_match(
+    pattern: &str,
+    text: &str,
+    names: &Arc<[Option<String>]>,
+    captures: &StrCaptures<'_>,
+) -> i64 {
+    make_match_at(pattern, Arc::from(text), names, captures, 0)
 }
 
 /// One match that shares the subject, pattern and capture-name table with the
@@ -2611,38 +3466,38 @@ fn make_match_shared(
     pattern: &Arc<str>,
     text: &Arc<str>,
     names: &Arc<[Option<String>]>,
-    regex: &Regex,
-    captures: &regex::Captures<'_>,
+    captures: &StrCaptures<'_>,
 ) -> i64 {
-    make_match_at_shared(pattern, text, names, regex, captures, 0)
+    make_match_at_shared(pattern, text, names, captures, 0)
 }
 
 fn make_match_at(
     pattern: &str,
     text: Arc<str>,
-    regex: &Regex,
-    captures: &regex::Captures<'_>,
+    names: &Arc<[Option<String>]>,
+    captures: &StrCaptures<'_>,
     base: usize,
 ) -> i64 {
     let pattern: Arc<str> = Arc::from(pattern);
-    let names: Arc<[Option<String>]> = regex_names(regex).into();
-    make_match_at_shared(&pattern, &text, &names, regex, captures, base)
+    make_match_at_shared(&pattern, &text, names, captures, base)
 }
 
 fn make_match_at_shared(
     pattern: &Arc<str>,
     text: &Arc<str>,
     names: &Arc<[Option<String>]>,
-    _regex: &Regex,
-    captures: &regex::Captures<'_>,
+    captures: &StrCaptures<'_>,
     base: usize,
 ) -> i64 {
     // Keep raw UTF-8 byte offsets in `state.text`. Converting each group to a
     // character offset here made every match O(subject length), which turned
     // callable `re.sub` over a large subject quadratic.
-    let groups = captures
-        .iter()
-        .map(|group| group.map(|m| (m.start() + base, m.end() + base)))
+    let groups = (0..captures.len())
+        .map(|index| {
+            captures
+                .span(index)
+                .map(|(start, end)| (start + base, end + base))
+        })
         .collect();
     value::match_new(
         Arc::clone(pattern),
@@ -2736,8 +3591,9 @@ fn match_mode(source: &Source, subject: &Subject, full: bool, anchored: bool, fl
                 Err(err) => return err,
             };
             match engine.first(text, 0) {
-                Some((regex, captures)) => make_match(source, text, regex, &captures),
-                None => NONE,
+                Ok(Some(captures)) => make_match(source, text, &engine.names, &captures),
+                Ok(None) => NONE,
+                Err(err) => err,
             }
         }
         (Source::Bytes(source), Subject::Bytes(text)) => {
@@ -2847,15 +3703,11 @@ fn findall_str(source: &str, text: &str, flags: i64) -> i64 {
         Ok(engine) => engine,
         Err(err) => return err,
     };
-    let groups = engine
-        .variants
-        .first()
-        .map(|regex| regex.captures_len().saturating_sub(1))
-        .unwrap_or(0);
-    if groups == 0 && engine.variants.len() == 1 {
+    let groups = engine.groups;
+    if let (0, Some(regex)) = (groups, engine.single_standard()) {
         let mut items = Vec::new();
         let roots = crate::heap::root_values(&[]);
-        for_each_span_str(&engine.variants[0], text, |start, end| {
+        for_each_span_str(regex, text, |start, end| {
             let item = value::str_alloc_slice(&text[start..end]);
             crate::heap::root_values(std::slice::from_ref(&item));
             items.push(item);
@@ -2867,23 +3719,23 @@ fn findall_str(source: &str, text: &str, flags: i64) -> i64 {
     }
     let mut items = Vec::new();
     let roots = crate::heap::root_values(&[]);
-    engine.for_each(text, |_regex, captures| {
+    let outcome = engine.for_each(text, |captures| {
         let item = if groups == 0 {
             captures
-                .get(0)
-                .map(|m| value::str_alloc_slice(m.as_str()))
+                .slice(text, 0)
+                .map(value::str_alloc_slice)
                 .unwrap_or(NONE)
         } else if groups == 1 {
             captures
-                .get(1)
-                .map(|m| value::str_alloc_slice(m.as_str()))
+                .slice(text, 1)
+                .map(value::str_alloc_slice)
                 .unwrap_or_else(|| value::str_alloc(String::new()))
         } else {
             let parts: Vec<i64> = (1..=groups)
                 .map(|index| {
                     let part = captures
-                        .get(index)
-                        .map(|m| value::str_alloc_slice(m.as_str()))
+                        .slice(text, index)
+                        .map(value::str_alloc_slice)
                         .unwrap_or_else(|| value::str_alloc(String::new()));
                     crate::heap::root_values(std::slice::from_ref(&part));
                     part
@@ -2893,8 +3745,12 @@ fn findall_str(source: &str, text: &str, flags: i64) -> i64 {
         };
         crate::heap::root_values(std::slice::from_ref(&item));
         items.push(item);
-        true
+        Ok(true)
     });
+    if let Err(err) = outcome {
+        crate::heap::release_roots(roots);
+        return err;
+    }
     let result = value::list_new(items);
     crate::heap::release_roots(roots);
     result
@@ -2967,15 +3823,18 @@ fn finditer(source: &Source, subject: &Subject, flags: i64) -> i64 {
             let shared: Arc<str> = Arc::from(text);
             let shared_pattern: Arc<str> = Arc::from(source);
             let names = engine.names();
-            engine.for_each(text, |regex, captures| {
-                let item = make_match_shared(&shared_pattern, &shared, &names, regex, captures);
+            let outcome = engine.for_each(text, |captures| {
+                let item = make_match_shared(&shared_pattern, &shared, &names, captures);
                 if let Some(mut items) = value::list_items_mut(result) {
                     items.push(item);
                     crate::heap::write_barrier_edge(result, item);
                 }
-                true
+                Ok(true)
             });
-            value::iter_new(result)
+            match outcome {
+                Ok(()) => value::iter_new(result),
+                Err(err) => err,
+            }
         }
         (Source::Bytes(source), Subject::Bytes(text)) => {
             let source: &[u8] = source.as_ref();
@@ -3253,14 +4112,12 @@ fn substitute(
             let text: &str = text;
             let engine = compile_str_engine(source, flags, || wildcard_alphabet_str(text), false)?;
             if let Some(raw_template) = value::as_str(replacement_arg) {
-                let (groups, names) = match engine.variants.first() {
-                    Some(regex) => (
-                        regex.captures_len().saturating_sub(1),
-                        regex_names(regex),
-                    ),
-                    None => (0, Vec::new()),
-                };
-                validate_replacement_template(raw_template, groups, &names, Some(raw_template))?;
+                validate_replacement_template(
+                    raw_template,
+                    engine.groups,
+                    &engine.names,
+                    Some(raw_template),
+                )?;
                 // Only run the Python-to-Rust template translation when the
                 // template actually contains escape or expansion syntax.
                 let translated;
@@ -3270,7 +4127,8 @@ fn substitute(
                 } else {
                     raw_template
                 };
-                let (out, count) = replace_str_template(engine.as_ref(), text, template, limit);
+                let (out, count) =
+                    replace_str_template(engine.as_ref(), text, template, limit)?;
                 return Ok((Replaced::Str(out), count));
             }
             if value::as_function(replacement_arg).is_none() {
@@ -3326,14 +4184,14 @@ fn replace_str_template(
     text: &str,
     template: &str,
     limit: usize,
-) -> (String, usize) {
+) -> Result<(String, usize), i64> {
     let mut out = String::with_capacity(text.len());
     let mut last = 0usize;
     let mut count = 0usize;
-    if !template.contains('$') && engine.variants.len() == 1 {
+    if let (false, Some(regex)) = (template.contains('$'), engine.single_standard()) {
         // Literal template (no capture references or `$` escapes): a span
         // scan needs no capture slots at all.
-        for_each_span_str(&engine.variants[0], text, |start, end| {
+        for_each_span_str(regex, text, |start, end| {
             if limit != 0 && count >= limit {
                 return false;
             }
@@ -3344,23 +4202,24 @@ fn replace_str_template(
             true
         });
         out.push_str(&text[last..]);
-        return (out, count);
+        return Ok((out, count));
     }
-    engine.for_each(text, |_regex, captures| {
+    let outcome = engine.for_each(text, |captures| {
         if limit != 0 && count >= limit {
-            return false;
+            return Ok(false);
         }
-        let Some(whole) = captures.get(0) else {
-            return true;
+        let Some((start, end)) = captures.span(0) else {
+            return Ok(true);
         };
-        out.push_str(&text[last..whole.start()]);
+        out.push_str(&text[last..start]);
         captures.expand(template, &mut out);
-        last = whole.end();
+        last = end;
         count += 1;
-        true
+        Ok(true)
     });
+    outcome?;
     out.push_str(&text[last..]);
-    (out, count)
+    Ok((out, count))
 }
 
 fn replace_str_callable(
@@ -3381,37 +4240,37 @@ fn replace_str_callable(
     let shared: Arc<str> = Arc::from(text);
     let shared_pattern: Arc<str> = Arc::from(pattern);
     let names = engine.names();
-    engine.for_each(text, |regex, captures| {
+    let outcome = engine.for_each(text, |captures| {
         if limit != 0 && count >= limit {
-            return false;
+            return Ok(false);
         }
-        let Some(whole) = captures.get(0) else {
-            return true;
+        let Some((start, end)) = captures.span(0) else {
+            return Ok(true);
         };
-        if last < whole.start() {
-            out.push_str(&text[last..whole.start()]);
+        if last < start {
+            out.push_str(&text[last..start]);
             pieces += 1;
         }
-        let match_object =
-            make_match_shared(&shared_pattern, &shared, &names, regex, captures);
+        let match_object = make_match_shared(&shared_pattern, &shared, &names, captures);
         let replacement_value = crate::core::builtins::call(function, 1, [match_object].as_ptr());
         if exc::pending() {
             error = Some(NONE);
-            return false;
+            return Ok(false);
         }
         let Some(replacement) = value::as_str(replacement_value) else {
             error = Some(type_error(&format!(
                 "sequence item {pieces}: expected str instance, {} found",
                 value::type_name(replacement_value)
             )));
-            return false;
+            return Ok(false);
         };
         out.push_str(replacement);
         pieces += 1;
-        last = whole.end();
+        last = end;
         count += 1;
-        true
+        Ok(true)
     });
+    outcome?;
     match error {
         Some(err) => Err(err),
         None => {
@@ -3592,24 +4451,27 @@ fn split_str(source: &str, text: &str, flags: i64, maxsplit: usize) -> i64 {
     let result = value::list_new(Vec::new());
     let mut last = 0usize;
     let mut count = 0usize;
-    engine.for_each(text, |_regex, captures| {
+    let outcome = engine.for_each(text, |captures| {
         if maxsplit != 0 && count >= maxsplit {
-            return false;
+            return Ok(false);
         }
-        let Some(whole) = captures.get(0) else {
-            return true;
+        let Some((start, end)) = captures.span(0) else {
+            return Ok(true);
         };
-        push_part(result, &text[last..whole.start()]);
+        push_part(result, &text[last..start]);
         for index in 1..captures.len() {
-            push_part(
-                result,
-                captures.get(index).map(|m| m.as_str()).unwrap_or(""),
-            );
+            match captures.slice(text, index) {
+                Some(part) => push_part(result, part),
+                None => push_none(result),
+            }
         }
-        last = whole.end();
+        last = end;
         count += 1;
-        true
+        Ok(true)
     });
+    if let Err(err) = outcome {
+        return err;
+    }
     push_part(result, &text[last..]);
     result
 }
@@ -3631,10 +4493,10 @@ fn split_bytes(source: &[u8], text: &[u8], flags: i64, maxsplit: usize) -> i64 {
         };
         push_part_bytes(result, &text[last..whole.start()]);
         for index in 1..captures.len() {
-            push_part_bytes(
-                result,
-                captures.get(index).map(|m| m.as_bytes()).unwrap_or(&[]),
-            );
+            match captures.get(index) {
+                Some(found) => push_part_bytes(result, found.as_bytes()),
+                None => push_none(result),
+            }
         }
         last = whole.end();
         count += 1;
@@ -3644,22 +4506,30 @@ fn split_bytes(source: &[u8], text: &[u8], flags: i64, maxsplit: usize) -> i64 {
     result
 }
 
-/// Appends one split piece to the result list, publishing the GC edge.
-fn push_part(result: i64, part: &str) {
-    let item = value::str_alloc(part.to_string());
+/// Appends one value to a split result list, publishing the GC edge.
+fn push_value(result: i64, item: i64) {
     if let Some(mut items) = value::list_items_mut(result) {
         items.push(item);
         crate::heap::write_barrier_edge(result, item);
     }
 }
 
+/// Appends `None` to a split result list for an unmatched capturing group,
+/// matching CPython's `re.split` output.
+fn push_none(result: i64) {
+    push_value(result, NONE);
+}
+
+/// Appends one split piece to the result list, publishing the GC edge.
+fn push_part(result: i64, part: &str) {
+    let item = value::str_alloc(part.to_string());
+    push_value(result, item);
+}
+
 /// [`push_part`] for a bytes split.
 fn push_part_bytes(result: i64, part: &[u8]) {
     let item = value::bytes_new(part.to_vec());
-    if let Some(mut items) = value::list_items_mut(result) {
-        items.push(item);
-        crate::heap::write_barrier_edge(result, item);
-    }
+    push_value(result, item);
 }
 
 /// Module-level functions.
@@ -4292,11 +5162,19 @@ fn scanner_scan(args: &[i64]) -> i64 {
             // The combined lexicon is one alternation, so the *first* phrase
             // that matches at this position wins — including a zero-width
             // match, which ends the scan (CPython's `if i == j: break`).
-            if let Some((_regex, captures)) = engine.first(slice, 0) {
-                if let Some(whole) = captures.get(0) {
-                    matched = Some((order, whole.end(), whole.as_str().to_string()));
-                    break;
+            match engine.first(slice, 0) {
+                Ok(Some(captures)) => {
+                    if let Some((_, end)) = captures.span(0) {
+                        matched = Some((
+                            order,
+                            end,
+                            captures.slice(slice, 0).unwrap_or("").to_string(),
+                        ));
+                        break;
+                    }
                 }
+                Ok(None) => {}
+                Err(error) => return error,
             }
         }
         match matched {
@@ -4392,37 +5270,13 @@ pub(crate) fn match_attr(obj: i64, attr: &str) -> Option<i64> {
         } else {
             state.text.chars().count() as i64
         })),
-        "lastindex" => {
-            let mut last = None;
-            for (group, position) in state
-                .groups
-                .iter()
-                .take(match_group_count(state))
-                .enumerate()
-                .skip(1)
-            {
-                if position.is_some() {
-                    last = Some(group);
-                }
-            }
-            Some(match last {
-                Some(group) => crate::ops::int_result(group as i64),
-                None => NONE,
-            })
-        }
+        "lastindex" => Some(match last_participating_group(state) {
+            Some(group) => crate::ops::int_result(group as i64),
+            None => NONE,
+        }),
         "lastgroup" => {
-            let mut last = None;
-            for (group, position) in state
-                .groups
-                .iter()
-                .take(match_group_count(state))
-                .enumerate()
-                .skip(1)
-            {
-                if position.is_some() {
-                    last = state.names.get(group).cloned().flatten();
-                }
-            }
+            let last = last_participating_group(state)
+                .and_then(|group| state.names.get(group).cloned().flatten());
             Some(last.map_or(NONE, value::str_alloc))
         }
         "regs" => {
@@ -4512,16 +5366,25 @@ pub(crate) fn pattern_method(obj: i64, name: &str, args: &[i64]) -> i64 {
                         anchored_storage = anchored_pattern(source, name == "fullmatch", flags);
                         &anchored_storage
                     };
-                    let Ok(engine) =
-                        compile_str_engine(pattern, flags, || wildcard_alphabet_str(slice), false)
-                    else {
-                        return exc::raise_with_message(VALUE_ERROR, "invalid regular expression");
+                    let engine = match compile_str_engine(
+                        pattern,
+                        flags,
+                        || wildcard_alphabet_str(slice),
+                        false,
+                    ) {
+                        Ok(engine) => engine,
+                        Err(err) => return err,
                     };
                     match engine.first(slice, 0) {
-                        Some((regex, captures)) => {
-                            make_match_at(source, Arc::from(text), regex, &captures, base)
-                        }
-                        None => NONE,
+                        Ok(Some(captures)) => make_match_at(
+                            source,
+                            Arc::from(text),
+                            &engine.names,
+                            &captures,
+                            base,
+                        ),
+                        Ok(None) => NONE,
+                        Err(err) => err,
                     }
                 }
                 (Source::Bytes(source), Subject::Bytes(text)) => {
@@ -4538,10 +5401,14 @@ pub(crate) fn pattern_method(obj: i64, name: &str, args: &[i64]) -> i64 {
                         anchored_storage = anchored_pattern(&encoded, name == "fullmatch", flags);
                         &anchored_storage
                     };
-                    let Ok(engine) = compile_bytes_engine_text(pattern, flags, || {
-                        wildcard_alphabet_bytes(slice)
-                    }, false) else {
-                        return exc::raise_with_message(VALUE_ERROR, "invalid regular expression");
+                    let engine = match compile_bytes_engine_text(
+                        pattern,
+                        flags,
+                        || wildcard_alphabet_bytes(slice),
+                        false,
+                    ) {
+                        Ok(engine) => engine,
+                        Err(err) => return err,
                     };
                     match engine.first(slice, 0) {
                         Some((regex, captures)) => {
@@ -4658,6 +5525,28 @@ fn group_index(state: &MatchState, name: &str) -> Option<usize> {
         .names
         .iter()
         .position(|entry| entry.as_deref() == Some(name))
+}
+
+/// Group CPython reports as `Match.lastindex`/`lastgroup`: the last
+/// participating group to close (the greatest `body_end` in the pattern
+/// structure), falling back to the highest participating group number when
+/// the structure cannot be scanned.
+fn last_participating_group(state: &MatchState) -> Option<usize> {
+    let count = match_group_count(state);
+    let participating = |group: usize| {
+        group > 0 && group < count && state.groups[group].is_some()
+    };
+    let chars: Vec<char> = state.pattern.chars().collect();
+    let structure = scan_structure(&chars);
+    if let Some(span) = structure
+        .groups
+        .iter()
+        .filter(|span| participating(span.number))
+        .max_by_key(|span| span.body_end)
+    {
+        return Some(span.number);
+    }
+    (1..count).rev().find(|&group| participating(group))
 }
 
 /// `Match.expand(template)` / the substitution half of `sub`/`subn`: expands
@@ -4878,8 +5767,10 @@ pub(crate) fn pattern_attr(obj: i64, attr: &str) -> Option<i64> {
             let flags = state.flags & !BYTES_PATTERN;
             if is_bytes_pattern(state) {
                 let decoded = latin1_bytes(&state.source);
-                let engine =
-                    compile_bytes_engine(&decoded, flags, || vec!['a'], true).ok()?;
+                let engine = match compile_bytes_engine(&decoded, flags, || vec!['a'], true) {
+                    Ok(engine) => engine,
+                    Err(err) => return Some(err),
+                };
                 match engine.variants.first() {
                     Some(regex) if attr == "groups" => {
                         Some(crate::ops::int_result((regex.captures_len() - 1) as i64))
@@ -4889,19 +5780,23 @@ pub(crate) fn pattern_attr(obj: i64, attr: &str) -> Option<i64> {
                     None => Some(group_index_dict(&[])),
                 }
             } else {
-                let engine = compile_str_engine(&state.source, flags, || vec!['a'], true).ok()?;
-                match engine.variants.first() {
-                    Some(regex) if attr == "groups" => {
-                        Some(crate::ops::int_result((regex.captures_len() - 1) as i64))
-                    }
-                    Some(regex) => Some(group_index_dict(&regex_names(regex))),
-                    None if attr == "groups" => Some(crate::ops::int_result(0)),
-                    None => Some(group_index_dict(&[])),
+                let engine =
+                    match compile_str_engine(&state.source, flags, || vec!['a'], true) {
+                        Ok(engine) => engine,
+                        Err(err) => return Some(err),
+                    };
+                if attr == "groups" {
+                    Some(crate::ops::int_result(engine.groups as i64))
+                } else {
+                    Some(group_index_dict(&engine.names))
                 }
             }
         }
-        // `Pattern.scanner(string)` is a method; `getattr` must hand back a
-        // bound method value so `p.scanner(...)` reaches `pattern_method`.
+        // `Pattern.subn(...)` and `Pattern.scanner(string)` are methods;
+        // `getattr` must hand back bound method values so calls reach
+        // `pattern_method` (the dispatcher binds `sub`/`split` directly but
+        // leaves `subn`/`scanner` to this attribute path).
+        "subn" => Some(value::bound_method_new(obj, "subn".to_string())),
         "scanner" => Some(value::bound_method_new(obj, "scanner".to_string())),
         _ => None,
     }

@@ -106,9 +106,10 @@ The largest current first-error family is `TypeError: 'str' object is not
 callable` (12 tests: `test_codecencodings_kr`, `test_except_star`,
 `test_exception_group`, `test_index`, `test_optparse`, `test_strptime`,
 `test_sys_settrace`, `test_tempfile`, `test_types`, `test_ucn`,
-`test_unparse`, `test_yield_from`), followed by regex backreferences (9
-tests). The opcode metadata cluster is reduced after `test__opcode.py` and
-several consumers passed.
+`test_unparse`, `test_yield_from`), followed by remaining regex/text gaps
+(the earlier backreference cluster is addressed for `str` patterns by the
+`fancy-regex` fallback; see below). The opcode metadata cluster is reduced
+after `test__opcode.py` and several consumers passed.
 
 Observed current families:
 
@@ -204,9 +205,12 @@ Known module-specific blockers from the generated backlog:
 - **`_testinternalcapi` (10 tests):** `new_instruction_sequence`,
   `EncodeLocaleEx`, `_PyTime_FromSeconds`, `_PyTraceMalloc_GetTraceback`,
   `get_getpath_codeobject`, and the code/compile/compiler/dis family.
-- **regex/text:** Rust `re` backreferences (8 tests), `_sre.MAXREPEAT`,
-  `test_re.py`, `test_tokenize.py`, `test_textwrap.py`, `test_strptime.py`,
-  `test_difflib.py`, `test_robotparser.py`, `test_sax.py`, `test_pulldom.py`.
+- **regex/text:** `str` patterns with backreferences to non-finite or
+  unmatched-capable groups fall back to `fancy-regex`; bytes non-finite
+  backreferences and remaining `re` edge cases (`_sre.MAXREPEAT`, fancy
+  differences) are still open, along with `test_re.py`, `test_tokenize.py`,
+  `test_textwrap.py`, `test_strptime.py`, `test_difflib.py`,
+  `test_robotparser.py`, `test_sax.py`, `test_pulldom.py`.
 - **serialization/data:** CPython pickle protocols 2–5 (not HYD1),
   `pickle.PickleBuffer`, `marshal`, `array.ArrayType`, `struct` edge cases,
   `test_copyreg`, `test_pickletools`, `test_xpickle`, `test_csv.py`
@@ -311,7 +315,8 @@ annotated-types, tzdata). Still open:
    Popen/subprocess/contextlib slices; rerun the full official suite and
    ecosystem gate to get a clean baseline.
 2. **Root-cause clusters with the largest fan-out:** `'str' object is not
-   callable` (12), regex backreferences (9), `_testinternalcapi` (6),
+   callable` (12), remaining regex/text gaps after the `str` backreference
+   fallback, `_testinternalcapi` (6),
    class/type identity (6+), opcode/code-object consumers, Popen/pty/REPL,
    `test.support`/unittest, compile/eval.
 3. **Core semantics:** class construction/MRO/descriptors/super, imports,

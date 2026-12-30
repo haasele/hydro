@@ -994,3 +994,890 @@ fn match_group_accepts_multiple_indices() {
     assert_eq!(exc::pending_tag(), i64::from(INDEX_ERROR));
     exc::init();
 }
+
+// ---------------------------------------------------------------------------
+// Backreference compatibility tests
+// ---------------------------------------------------------------------------
+
+extern "C" fn uppercase_match(argv: *const i64) -> i64 {
+    // SAFETY: `re.sub`/`re.subn` invoke a callable replacement with one Match.
+    let matched = unsafe { *argv };
+    let whole = match_method(matched, "group", &[]);
+    let replacement = value::as_str(whole).unwrap_or("").to_uppercase();
+    value::str_alloc(replacement)
+}
+
+#[test]
+fn required_code_and_wikilink_pattern_supports_matches_and_callable_sub() {
+    exc::init();
+    let pattern = r"(`+)(?:(?!\1).)*\1|\[\[([^\[\]]+)\]\]";
+    let subject = "``code ` here`` and [[Page]]";
+
+    let found = call("search", &[text(pattern), text(subject)]);
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(match_method(found, "group", &[])),
+        Some("``code ` here``")
+    );
+    assert_eq!(
+        value::as_str(match_method(found, "group", &[int(1)])),
+        Some("``")
+    );
+    assert_eq!(match_method(found, "group", &[int(2)]), NONE);
+    assert_eq!(span_numbers(match_method(found, "span", &[])), vec![0, 15]);
+
+    let all = call("findall", &[text(pattern), text(subject)]);
+    let items = value::as_list(all).expect("findall list");
+    assert_eq!(items.len(), 2);
+    let first = value::as_tuple(items[0]).expect("group tuple");
+    assert_eq!(value::as_str(first[0]), Some("``"));
+    assert_eq!(value::as_str(first[1]), Some(""));
+    let second = value::as_tuple(items[1]).expect("group tuple");
+    assert_eq!(value::as_str(second[0]), Some(""));
+    assert_eq!(value::as_str(second[1]), Some("Page"));
+
+    let matches = collect_iter(call("finditer", &[text(pattern), text(subject)]));
+    assert_eq!(matches.len(), 2);
+    assert_eq!(
+        value::as_str(match_method(matches[1], "group", &[int(2)])),
+        Some("Page")
+    );
+    assert_eq!(
+        span_numbers(match_method(matches[1], "span", &[])),
+        vec![20, 28]
+    );
+
+    // An unclosed backtick run must not match; a single tick can close a
+    // later one inside a longer run.
+    let missing = call("search", &[text(pattern), text("`a}")]);
+    assert_eq!(missing, NONE);
+    assert!(!exc::pending());
+    let shorter = call("search", &[text(pattern), text("``a`")]);
+    assert_ne!(shorter, NONE);
+    assert_eq!(
+        value::as_str(match_method(shorter, "group", &[])),
+        Some("``")
+    );
+
+    // Callable substitution over both alternatives, and compiled finditer.
+    let upper = value::function_new(
+        uppercase_match as *const () as usize,
+        1,
+        "upper".to_string(),
+    );
+    let replaced = call(
+        "sub",
+        &[text(pattern), upper, text("``x`` [[y]]")],
+    );
+    assert_eq!(value::as_str(replaced), Some("``X`` [[Y]]"));
+
+    let compiled = call("compile", &[text(pattern)]);
+    let compiled_matches = collect_iter(pattern_method(compiled, "finditer", &[text(subject)]));
+    assert_eq!(compiled_matches.len(), 2);
+    assert_eq!(
+        value::as_str(match_method(compiled_matches[0], "group", &[])),
+        Some("``code ` here``")
+    );
+    exc::init();
+}
+
+#[test]
+fn required_fenced_code_pattern_uses_multiline_and_dotall() {
+    exc::init();
+    let pattern = r"^(`{3,})[^\n]*\n(.*?)^\1`*$";
+    let subject = "```\nline1\nline2\n```\ntail";
+
+    let found = call(
+        "search",
+        &[text(pattern), text(subject), int(MULTILINE | DOTALL)],
+    );
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(match_method(found, "group", &[int(1)])),
+        Some("```")
+    );
+    assert_eq!(
+        value::as_str(match_method(found, "group", &[int(2)])),
+        Some("line1\nline2\n")
+    );
+    assert_eq!(span_numbers(match_method(found, "span", &[])), vec![0, 19]);
+
+    // Without DOTALL the shortest block cannot cross the inner newlines.
+    let without_dotall = call("search", &[text(pattern), text(subject), int(MULTILINE)]);
+    assert_eq!(without_dotall, NONE);
+    assert!(!exc::pending());
+
+    // The closing fence may be longer than the opening one.
+    let longer = call(
+        "search",
+        &[
+            text(pattern),
+            text("```\ncode\n````\ntail"),
+            int(MULTILINE | DOTALL),
+        ],
+    );
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(match_method(longer, "group", &[int(2)])),
+        Some("code\n")
+    );
+    assert_eq!(span_numbers(match_method(longer, "span", &[])), vec![0, 13]);
+
+    // Compiled patterns keep their flags across methods.
+    let compiled = call("compile", &[text(pattern), int(MULTILINE | DOTALL)]);
+    let compiled_found = pattern_method(compiled, "search", &[text(subject)]);
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(match_method(compiled_found, "group", &[int(2)])),
+        Some("line1\nline2\n")
+    );
+    exc::init();
+}
+
+#[test]
+fn required_quote_backreference_pattern_covers_operations_and_offsets() {
+    exc::init();
+    let pattern = r#"(['\"])(.*?)\1"#;
+    let subject = "He said \"hi\" and 'bye'";
+
+    let found = call("search", &[text(pattern), text(subject)]);
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(match_method(found, "group", &[])),
+        Some("\"hi\"")
+    );
+    assert_eq!(
+        value::as_str(match_method(found, "group", &[int(1)])),
+        Some("\"")
+    );
+    assert_eq!(
+        value::as_str(match_method(found, "group", &[int(2)])),
+        Some("hi")
+    );
+    assert_eq!(span_numbers(match_method(found, "span", &[])), vec![8, 12]);
+
+    let all = call("findall", &[text(pattern), text(subject)]);
+    let items = value::as_list(all).expect("findall list");
+    assert_eq!(items.len(), 2);
+    let first = value::as_tuple(items[0]).expect("quote tuple");
+    assert_eq!(value::as_str(first[0]), Some("\""));
+    assert_eq!(value::as_str(first[1]), Some("hi"));
+    let second = value::as_tuple(items[1]).expect("quote tuple");
+    assert_eq!(value::as_str(second[0]), Some("'"));
+    assert_eq!(value::as_str(second[1]), Some("bye"));
+
+    let matched = call("match", &[text(pattern), text("\"a\"b")]);
+    assert!(!exc::pending());
+    assert_eq!(value::as_str(match_method(matched, "group", &[])), Some("\"a\""));
+    assert_eq!(span_numbers(match_method(matched, "span", &[])), vec![0, 3]);
+    let full = call("fullmatch", &[text(pattern), text("\"a\"")]);
+    assert_ne!(full, NONE);
+    let not_full = call("fullmatch", &[text(pattern), text("\"a\"b")]);
+    assert_eq!(not_full, NONE);
+    assert!(!exc::pending());
+
+    let upper = value::function_new(
+        uppercase_match as *const () as usize,
+        1,
+        "upper".to_string(),
+    );
+    let replaced = call("sub", &[text(pattern), upper, text(subject)]);
+    assert_eq!(
+        value::as_str(replaced),
+        Some("He said \"HI\" and 'BYE'")
+    );
+
+    let counted = call("subn", &[text(pattern), text(r"<\2>"), text(subject)]);
+    let counted = value::as_tuple(counted).expect("subn tuple");
+    assert_eq!(
+        value::as_str(counted[0]),
+        Some("He said <hi> and <bye>")
+    );
+    assert_eq!(value::as_integer(counted[1]), Some(2));
+
+    let pieces = call("split", &[text(pattern), text("a\"x\"b'y'c")]);
+    let pieces: Vec<String> = value::as_list(pieces)
+        .expect("split list")
+        .iter()
+        .map(|&part| value::as_str(part).unwrap_or("").to_string())
+        .collect();
+    assert_eq!(
+        pieces,
+        vec![
+            "a".to_string(),
+            "\"".to_string(),
+            "x".to_string(),
+            "b".to_string(),
+            "'".to_string(),
+            "y".to_string(),
+            "c".to_string(),
+        ]
+    );
+
+    // Non-ASCII subjects report character offsets, not UTF-8 byte offsets.
+    let wide = call("search", &[text(pattern), text("é\"héllo\"")]);
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(match_method(wide, "group", &[int(2)])),
+        Some("héllo")
+    );
+    assert_eq!(span_numbers(match_method(wide, "span", &[])), vec![1, 8]);
+    assert_eq!(
+        value::as_integer(match_method(wide, "start", &[])),
+        Some(1)
+    );
+    assert_eq!(value::as_integer(match_method(wide, "end", &[])), Some(8));
+    assert_eq!(
+        span_numbers(match_method(wide, "span", &[int(2)])),
+        vec![2, 7]
+    );
+
+    // Compiled patterns exercise findall and split with the same captures.
+    let compiled = call("compile", &[text(pattern)]);
+    let compiled_all = call("findall", &[compiled, text(subject)]);
+    assert_eq!(value::as_list(compiled_all).expect("findall list").len(), 2);
+    let compiled_split = pattern_method(compiled, "split", &[text("a\"x\"b'y'c")]);
+    assert_eq!(
+        value::as_list(compiled_split).expect("split list").len(),
+        7
+    );
+    exc::init();
+}
+
+#[test]
+fn required_named_backreference_pattern_covers_operations_and_bounds() {
+    exc::init();
+    let pattern = r"(?P<q>a+)-(?P=q)";
+
+    let found = call("search", &[text(pattern), text("xxaaa-aaayy")]);
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(match_method(found, "group", &[])),
+        Some("aaa-aaa")
+    );
+    assert_eq!(
+        value::as_str(match_method(found, "group", &[int(1)])),
+        Some("aaa")
+    );
+    assert_eq!(
+        value::as_str(match_method(found, "group", &[text("q")])),
+        Some("aaa")
+    );
+    assert_eq!(
+        dict_entries(match_method(found, "groupdict", &[])),
+        vec![("q".to_string(), "aaa".to_string())]
+    );
+    assert_eq!(span_numbers(match_method(found, "span", &[])), vec![2, 9]);
+    assert_eq!(
+        value::as_integer(match_method(found, "start", &[])),
+        Some(2)
+    );
+    assert_eq!(value::as_integer(match_method(found, "end", &[])), Some(9));
+    assert_eq!(
+        span_numbers(match_method(found, "span", &[text("q")])),
+        vec![2, 5]
+    );
+    let groups = value::as_tuple(match_method(found, "groups", &[])).expect("groups tuple");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(value::as_str(groups[0]), Some("aaa"));
+
+    assert_eq!(
+        call("match", &[text(pattern), text("xaaa-aaa")]),
+        NONE
+    );
+    assert!(!exc::pending());
+    let matched = call("match", &[text(pattern), text("aaa-aaa")]);
+    assert_ne!(matched, NONE);
+    let full = call("fullmatch", &[text(pattern), text("aaa-aaa")]);
+    assert_ne!(full, NONE);
+    assert_eq!(call("fullmatch", &[text(pattern), text("aaa-aa")]), NONE);
+    assert!(!exc::pending());
+
+    let all = call("findall", &[text(pattern), text("aaa-aaa aaaa-aaaa")]);
+    let all: Vec<String> = value::as_list(all)
+        .expect("findall list")
+        .iter()
+        .map(|&item| value::as_str(item).unwrap_or("").to_string())
+        .collect();
+    assert_eq!(all, vec!["aaa".to_string(), "aaaa".to_string()]);
+
+    let matches = collect_iter(call(
+        "finditer",
+        &[text(pattern), text("aaa-aaa aaaa-aaaa")],
+    ));
+    assert_eq!(matches.len(), 2);
+    assert_eq!(
+        span_numbers(match_method(matches[0], "span", &[])),
+        vec![0, 7]
+    );
+    assert_eq!(
+        span_numbers(match_method(matches[1], "span", &[])),
+        vec![8, 17]
+    );
+
+    let replaced = call("sub", &[text(pattern), text(r"\1!"), text("xaaa-aaay")]);
+    assert_eq!(value::as_str(replaced), Some("xaaa!y"));
+    let counted = call(
+        "subn",
+        &[text(pattern), text(r"\g<q>"), text("xaaa-aaay")],
+    );
+    let counted = value::as_tuple(counted).expect("subn tuple");
+    assert_eq!(value::as_str(counted[0]), Some("xaaay"));
+    assert_eq!(value::as_integer(counted[1]), Some(1));
+
+    let upper = value::function_new(
+        uppercase_match as *const () as usize,
+        1,
+        "upper".to_string(),
+    );
+    let callable_counted = call(
+        "subn",
+        &[text(pattern), upper, text("aaa-aaa aaaa-aaaa")],
+    );
+    let callable_counted = value::as_tuple(callable_counted).expect("subn tuple");
+    assert_eq!(
+        value::as_str(callable_counted[0]),
+        Some("AAA-AAA AAAA-AAAA")
+    );
+    assert_eq!(value::as_integer(callable_counted[1]), Some(2));
+
+    let pieces = call("split", &[text(pattern), text("xaaa-aaay")]);
+    let pieces: Vec<String> = value::as_list(pieces)
+        .expect("split list")
+        .iter()
+        .map(|&part| value::as_str(part).unwrap_or("").to_string())
+        .collect();
+    assert_eq!(
+        pieces,
+        vec!["x".to_string(), "aaa".to_string(), "y".to_string()]
+    );
+
+    // Compiled Pattern methods and pos/endpos bounds.
+    let compiled = call("compile", &[text(pattern)]);
+    let bounded = pattern_method(
+        compiled,
+        "search",
+        &[text("xxaaa-aaayy"), int(2), int(9)],
+    );
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(match_method(bounded, "group", &[])),
+        Some("aaa-aaa")
+    );
+    assert_eq!(
+        span_numbers(match_method(bounded, "span", &[])),
+        vec![2, 9]
+    );
+    let too_early = pattern_method(
+        compiled,
+        "search",
+        &[text("xxaaa-aaayy"), int(5), int(9)],
+    );
+    assert_eq!(too_early, NONE);
+    assert!(!exc::pending());
+
+    let anchored = pattern_method(
+        compiled,
+        "match",
+        &[text("xaaa-aaa"), int(1), int(8)],
+    );
+    assert!(!exc::pending());
+    assert_eq!(
+        span_numbers(match_method(anchored, "span", &[])),
+        vec![1, 8]
+    );
+    let full_bounded = pattern_method(
+        compiled,
+        "fullmatch",
+        &[text("aaa-aaa"), int(0), int(7)],
+    );
+    assert_ne!(full_bounded, NONE);
+    let short_full = pattern_method(
+        compiled,
+        "fullmatch",
+        &[text("aaa-aaa"), int(0), int(6)],
+    );
+    assert_eq!(short_full, NONE);
+    assert!(!exc::pending());
+
+    let compiled_all = pattern_method(compiled, "findall", &[text("aaa-aaa aaaa-aaaa")]);
+    assert_eq!(
+        value::as_list(compiled_all).expect("findall list").len(),
+        2
+    );
+    let compiled_matches =
+        collect_iter(pattern_method(compiled, "finditer", &[text("aaa-aaa aaaa-aaaa")]));
+    assert_eq!(compiled_matches.len(), 2);
+    let compiled_sub = pattern_method(compiled, "sub", &[text(r"\1!"), text("xaaa-aaay")]);
+    assert_eq!(value::as_str(compiled_sub), Some("xaaa!y"));
+    let compiled_counted = pattern_method(
+        compiled,
+        "subn",
+        &[upper, text("aaa-aaa aaaa-aaaa")],
+    );
+    let compiled_counted = value::as_tuple(compiled_counted).expect("subn tuple");
+    assert_eq!(
+        value::as_str(compiled_counted[0]),
+        Some("AAA-AAA AAAA-AAAA")
+    );
+    assert_eq!(value::as_integer(compiled_counted[1]), Some(2));
+    let compiled_split = pattern_method(compiled, "split", &[text("xaaa-aaay")]);
+    assert_eq!(
+        value::as_list(compiled_split).expect("split list").len(),
+        3
+    );
+    exc::init();
+}
+
+#[test]
+fn required_tag_backreference_pattern_covers_operations() {
+    exc::init();
+    let pattern = r"<(\w+)>.*?</\1>";
+    let subject = "<b>bold</b> and <i>it</i>";
+
+    let all = call("findall", &[text(pattern), text(subject)]);
+    let all: Vec<String> = value::as_list(all)
+        .expect("findall list")
+        .iter()
+        .map(|&item| value::as_str(item).unwrap_or("").to_string())
+        .collect();
+    assert_eq!(all, vec!["b".to_string(), "i".to_string()]);
+
+    let matches = collect_iter(call("finditer", &[text(pattern), text(subject)]));
+    assert_eq!(matches.len(), 2);
+    assert_eq!(
+        value::as_str(match_method(matches[0], "group", &[])),
+        Some("<b>bold</b>")
+    );
+    assert_eq!(
+        value::as_str(match_method(matches[0], "group", &[int(1)])),
+        Some("b")
+    );
+    assert_eq!(
+        span_numbers(match_method(matches[0], "span", &[])),
+        vec![0, 11]
+    );
+
+    let matched = call("match", &[text(pattern), text("<b>bold</b>")]);
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(match_method(matched, "group", &[])),
+        Some("<b>bold</b>")
+    );
+    let full = call("fullmatch", &[text(pattern), text("<b>bold</b>")]);
+    assert_ne!(full, NONE);
+    let not_full = call("fullmatch", &[text(pattern), text("<b>x</b>x")]);
+    assert_eq!(not_full, NONE);
+    assert!(!exc::pending());
+
+    let replaced = call("sub", &[text(pattern), text(r"<\1/>"), text(subject)]);
+    assert_eq!(value::as_str(replaced), Some("<b/> and <i/>"));
+
+    let upper = value::function_new(
+        uppercase_match as *const () as usize,
+        1,
+        "upper".to_string(),
+    );
+    let counted = call("subn", &[text(pattern), upper, text(subject)]);
+    let counted = value::as_tuple(counted).expect("subn tuple");
+    assert_eq!(
+        value::as_str(counted[0]),
+        Some("<B>BOLD</B> and <I>IT</I>")
+    );
+    assert_eq!(value::as_integer(counted[1]), Some(2));
+
+    let pieces = call("split", &[text(pattern), text("a<b>x</b>c")]);
+    let pieces: Vec<String> = value::as_list(pieces)
+        .expect("split list")
+        .iter()
+        .map(|&part| value::as_str(part).unwrap_or("").to_string())
+        .collect();
+    assert_eq!(
+        pieces,
+        vec!["a".to_string(), "b".to_string(), "c".to_string()]
+    );
+
+    // Closing tag must match the opening one, unless IGNORECASE folds it.
+    let mismatched = call("search", &[text(pattern), text("<b>x</i>")]);
+    assert_eq!(mismatched, NONE);
+    assert!(!exc::pending());
+    let folded = call(
+        "search",
+        &[text(pattern), text("<B>x</b>"), int(IGNORECASE)],
+    );
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(match_method(folded, "group", &[])),
+        Some("<B>x</b>")
+    );
+
+    let compiled = call("compile", &[text(pattern)]);
+    let compiled_full = pattern_method(compiled, "fullmatch", &[text("<b>bold</b>")]);
+    assert!(!exc::pending());
+    assert_eq!(
+        span_numbers(match_method(compiled_full, "span", &[])),
+        vec![0, 11]
+    );
+    exc::init();
+}
+
+#[test]
+fn non_participating_group_backreference_fails() {
+    exc::init();
+    assert_eq!(call("search", &[text(r"(a+)?\1"), text("b")]), NONE);
+    assert!(!exc::pending());
+    assert_eq!(call("match", &[text(r"(a+)?\1"), text("")]), NONE);
+    assert!(!exc::pending());
+
+    let found = call("fullmatch", &[text(r"(a+)?\1"), text("aa")]);
+    assert!(!exc::pending());
+    assert_ne!(found, NONE);
+    assert_eq!(
+        value::as_str(match_method(found, "group", &[])),
+        Some("aa")
+    );
+    assert_eq!(
+        value::as_str(match_method(found, "group", &[int(1)])),
+        Some("a")
+    );
+    exc::init();
+}
+
+#[test]
+fn compiled_pattern_pos_endpos_use_character_offsets() {
+    exc::init();
+    let compiled = call("compile", &[text(r"(?P<w>\w+)=(?P=w)")]);
+
+    let whole = pattern_method(compiled, "search", &[text("éé=éé")]);
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(match_method(whole, "group", &[])),
+        Some("éé=éé")
+    );
+    assert_eq!(
+        value::as_str(match_method(whole, "group", &[text("w")])),
+        Some("éé")
+    );
+    assert_eq!(span_numbers(match_method(whole, "span", &[])), vec![0, 5]);
+    assert_eq!(
+        span_numbers(match_method(whole, "span", &[text("w")])),
+        vec![0, 2]
+    );
+
+    // `pos` and `endpos` count characters, not UTF-8 bytes.
+    let shifted = pattern_method(compiled, "search", &[text("éé=éé"), int(1)]);
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(match_method(shifted, "group", &[])),
+        Some("é=é")
+    );
+    assert_eq!(
+        span_numbers(match_method(shifted, "span", &[])),
+        vec![1, 4]
+    );
+    assert_eq!(
+        span_numbers(match_method(shifted, "span", &[text("w")])),
+        vec![1, 2]
+    );
+
+    let cut = pattern_method(
+        compiled,
+        "search",
+        &[text("éé=éé"), int(1), int(3)],
+    );
+    assert_eq!(cut, NONE);
+    assert!(!exc::pending());
+    let capped = pattern_method(
+        compiled,
+        "search",
+        &[text("éé=éé"), int(1), int(4)],
+    );
+    assert!(!exc::pending());
+    assert_eq!(span_numbers(match_method(capped, "span", &[])), vec![1, 4]);
+    exc::init();
+}
+
+#[test]
+fn empty_matches_cover_finditer_findall_split_and_sub() {
+    exc::init();
+    let matches = collect_iter(call("finditer", &[text(""), text("ab")]));
+    let spans: Vec<Vec<i64>> = matches
+        .iter()
+        .map(|&found| span_numbers(match_method(found, "span", &[])))
+        .collect();
+    assert_eq!(spans, vec![vec![0, 0], vec![1, 1], vec![2, 2]]);
+
+    let all = call("findall", &[text(""), text("ab")]);
+    let all: Vec<String> = value::as_list(all)
+        .expect("findall list")
+        .iter()
+        .map(|&item| value::as_str(item).unwrap_or("").to_string())
+        .collect();
+    assert_eq!(
+        all,
+        vec![String::new(), String::new(), String::new()]
+    );
+
+    let pieces = call("split", &[text(""), text("ab")]);
+    let pieces: Vec<String> = value::as_list(pieces)
+        .expect("split list")
+        .iter()
+        .map(|&part| value::as_str(part).unwrap_or("").to_string())
+        .collect();
+    assert_eq!(
+        pieces,
+        vec![
+            String::new(),
+            "a".to_string(),
+            "b".to_string(),
+            String::new(),
+        ]
+    );
+
+    let replaced = call("sub", &[text(""), text("-"), text("ab")]);
+    assert_eq!(value::as_str(replaced), Some("-a-b-"));
+
+    let counted = call("subn", &[text(""), text("-"), text("ab")]);
+    let counted = value::as_tuple(counted).expect("subn tuple");
+    assert_eq!(value::as_str(counted[0]), Some("-a-b-"));
+    assert_eq!(value::as_integer(counted[1]), Some(3));
+
+    // The compiled Pattern path advances on empty matches the same way.
+    let compiled = call("compile", &[text("")]);
+    let compiled_matches =
+        collect_iter(pattern_method(compiled, "finditer", &[text("ab")]));
+    assert_eq!(compiled_matches.len(), 3);
+    exc::init();
+}
+
+#[test]
+fn regex_flags_cover_case_multiline_dotall_verbose_and_ascii() {
+    exc::init();
+    // IGNORECASE applies to backreferences, finite and unbounded.
+    let folded = call("search", &[text(r"(a)\1"), text("aA"), int(IGNORECASE)]);
+    assert_eq!(value::as_str(match_method(folded, "group", &[])), Some("aA"));
+    assert_eq!(call("search", &[text(r"(a)\1"), text("aA")]), NONE);
+    assert!(!exc::pending());
+
+    let named_folded = call(
+        "search",
+        &[
+            text(r"(?P<q>a+)-(?P=q)"),
+            text("AAA-aaa"),
+            int(IGNORECASE),
+        ],
+    );
+    assert_eq!(
+        value::as_str(match_method(named_folded, "group", &[text("q")])),
+        Some("AAA")
+    );
+
+    let tag_folded = call(
+        "search",
+        &[
+            text(r"<(\w+)>.*?</\1>"),
+            text("<B>x</b>"),
+            int(IGNORECASE),
+        ],
+    );
+    assert_eq!(
+        value::as_str(match_method(tag_folded, "group", &[])),
+        Some("<B>x</b>")
+    );
+
+    // Non-ASCII IGNORECASE folds Unicode, while ASCII | IGNORECASE does not.
+    let unicode_folded = call(
+        "search",
+        &[text(r"(.)\1"), text("Éé"), int(IGNORECASE)],
+    );
+    assert_eq!(
+        value::as_str(match_method(unicode_folded, "group", &[])),
+        Some("Éé")
+    );
+    let ascii_rejected = call(
+        "search",
+        &[text(r"(.)\1"), text("Éé"), int(ASCII | IGNORECASE)],
+    );
+    assert_eq!(ascii_rejected, NONE);
+    assert!(!exc::pending());
+    let ascii_folded = call(
+        "search",
+        &[text(r"(.)\1"), text("Xx"), int(ASCII | IGNORECASE)],
+    );
+    assert_eq!(
+        value::as_str(match_method(ascii_folded, "group", &[])),
+        Some("Xx")
+    );
+
+    let unicode_words = call("findall", &[text(r"\w+"), text("aé_1")]);
+    let unicode_words: Vec<String> = value::as_list(unicode_words)
+        .expect("findall list")
+        .iter()
+        .map(|&item| value::as_str(item).unwrap_or("").to_string())
+        .collect();
+    assert_eq!(unicode_words, vec!["aé_1".to_string()]);
+    let ascii_words = call("findall", &[text(r"\w+"), text("aé_1"), int(ASCII)]);
+    let ascii_words: Vec<String> = value::as_list(ascii_words)
+        .expect("findall list")
+        .iter()
+        .map(|&item| value::as_str(item).unwrap_or("").to_string())
+        .collect();
+    assert_eq!(
+        ascii_words,
+        vec!["a".to_string(), "_1".to_string()]
+    );
+
+    let ascii_case = call(
+        "search",
+        &[
+            text(r"(?P<q>a+)-(?P=q)"),
+            text("AAA-aaa"),
+            int(ASCII | IGNORECASE),
+        ],
+    );
+    assert!(!exc::pending());
+    assert_ne!(ascii_case, NONE);
+    let unicode_named = call(
+        "search",
+        &[text(r"(?P<q>\w+)-(?P=q)"), text("é-é")],
+    );
+    assert!(!exc::pending());
+    assert_ne!(unicode_named, NONE);
+    let ascii_named = call(
+        "search",
+        &[text(r"(?P<q>\w+)-(?P=q)"), text("é-é"), int(ASCII)],
+    );
+    assert_eq!(ascii_named, NONE);
+    assert!(!exc::pending());
+
+    // MULTILINE makes anchors match line boundaries.
+    let multiline = call(
+        "search",
+        &[
+            text(r"^(?P<q>\w+)-(?P=q)$"),
+            text("one\nabc-abc\nx"),
+            int(MULTILINE),
+        ],
+    );
+    assert_eq!(
+        value::as_str(match_method(multiline, "group", &[])),
+        Some("abc-abc")
+    );
+    assert_eq!(
+        span_numbers(match_method(multiline, "span", &[])),
+        vec![4, 11]
+    );
+    assert_eq!(
+        call(
+            "search",
+            &[
+                text(r"^(?P<q>\w+)-(?P=q)$"),
+                text("one\nabc-abc\nx"),
+            ],
+        ),
+        NONE
+    );
+    assert!(!exc::pending());
+
+    // DOTALL lets `.` cross newlines.
+    let dotall = call(
+        "search",
+        &[text("a.b"), text("a\nb"), int(DOTALL)],
+    );
+    assert!(!exc::pending());
+    assert_ne!(dotall, NONE);
+    assert_eq!(call("search", &[text("a.b"), text("a\nb")]), NONE);
+    assert!(!exc::pending());
+
+    // VERBOSE ignores whitespace and `#` comments.
+    let verbose = call(
+        "search",
+        &[
+            text(r" (?P<q>a+) - (?P=q) # backref"),
+            text("xxaaa-aaayy"),
+            int(VERBOSE),
+        ],
+    );
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(match_method(verbose, "group", &[])),
+        Some("aaa-aaa")
+    );
+    assert_eq!(
+        span_numbers(match_method(verbose, "span", &[])),
+        vec![2, 9]
+    );
+    assert_eq!(
+        call(
+            "search",
+            &[
+                text(r" (?P<q>a+) - (?P=q) # backref"),
+                text("xxaaa-aaayy"),
+            ],
+        ),
+        NONE
+    );
+    assert!(!exc::pending());
+
+    let compiled = call("compile", &[text(r"(?P<q>a+)-(?P=q)"), int(IGNORECASE)]);
+    let compiled_found = pattern_method(compiled, "search", &[text("AAA-aaa")]);
+    assert!(!exc::pending());
+    assert_eq!(
+        value::as_str(match_method(compiled_found, "group", &[int(1)])),
+        Some("AAA")
+    );
+    exc::init();
+}
+
+#[test]
+fn invalid_backreferences_report_unsupported_pattern_error() {
+    exc::init();
+    for pattern in [r"(a)\2", r"(?P=x)a"] {
+        exc::clear();
+        call("compile", &[text(pattern)]);
+        assert!(exc::pending(), "{pattern}");
+        let instance = exc::pending_value();
+        assert_eq!(value::type_class(instance), pattern_error_class());
+        assert_eq!(
+            value::instance_attr(instance, "msg").and_then(value::as_str),
+            Some("backreferences are not supported")
+        );
+        assert_eq!(message(), "backreferences are not supported");
+    }
+
+    call("search", &[text(r"(a)\2"), text("aa")]);
+    assert!(exc::pending());
+    let instance = exc::pending_value();
+    assert_eq!(value::type_class(instance), pattern_error_class());
+    assert_eq!(
+        value::instance_attr(instance, "msg").and_then(value::as_str),
+        Some("backreferences are not supported")
+    );
+    assert_eq!(message(), "backreferences are not supported");
+    exc::init();
+}
+
+#[test]
+fn bytes_nonfinite_backreference_is_still_unsupported() {
+    exc::init();
+    call("search", &[bytes_value(br"(a+)\1"), bytes_value(b"aa")]);
+    assert!(exc::pending());
+    let instance = exc::pending_value();
+    assert_eq!(value::type_class(instance), pattern_error_class());
+    assert_eq!(
+        value::instance_attr(instance, "msg").and_then(value::as_str),
+        Some("backreferences are not supported")
+    );
+    assert_eq!(message(), "backreferences are not supported");
+    exc::init();
+}
+
+#[test]
+fn catastrophic_backreference_backtracking_reports_runtime_error() {
+    exc::init();
+    let subject = format!("{}c", "a".repeat(30));
+    let _ = call("search", &[text(r"^(a+)+b\1$"), text(&subject)]);
+    assert!(exc::pending());
+    assert_eq!(exc::pending_tag(), i64::from(exc::RUNTIME_ERROR));
+    exc::init();
+}

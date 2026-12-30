@@ -46,7 +46,7 @@ Diagnostics (file:line:col)                      └─ Object + cc link (tea bu
 |---|---|---|
 | `hydro-ir` | Typed HIR; the only frontend↔codegen contract; central stdlib specification | – |
 | `hydro-frontend` | Parsing, module loader/imports, lowering, type inference, diagnostics | `hydro-ir`, `rustpython-parser` |
-| `hydro-runtime` | Value model, operators, builtins, exceptions, GC, file I/O, modules, concurrency; `rlib` + `staticlib` | `regex` et al. |
+| `hydro-runtime` | Value model, operators, builtins, exceptions, GC, file I/O, modules, concurrency; `rlib` + `staticlib` | `regex`, `fancy-regex` et al. |
 | `hydro-codegen` | Cranelift codegen, JIT and AOT path | `hydro-ir`, `hydro-runtime`, Cranelift |
 | **Tea** (external) | CLI/toolchain repository: project commands, pytest, REPL, AOT packaging, uv passthrough | `hydro-frontend`, `hydro-codegen`, `hydro-runtime`, `hydro-interp` |
 
@@ -861,9 +861,16 @@ list for the vendored files.
 - `re` (Phase 2.26): wrapper around the `regex` crate with `search`, `match`,
   `fullmatch`, `findall`, `sub`, `split`, `escape`, `compile`; `Pattern` and
   `Match` are native objects with `group`/`groups`/`start`/`end`/`span`/
-  `groupdict` (named groups are not retained, so named styles are absent) and
-  bound method values (`m.span`). Syntax is Rust `regex` (no
-  lookarounds/backreferences); invalid patterns → `ValueError`.
+  `groupdict`/`groupindex` and bound method values (`m.span`). Patterns the
+  linear `regex` crate handles (including finite backreference expansion) keep
+  using it; `str` patterns with valid backreferences to non-finite or
+  unmatched-capable groups fall back to `fancy-regex` for backtracking.
+  `fancy-regex` is justified only as that backtracking fallback for
+  backreferences/lookaround the linear engine cannot express; the linear engine
+  remains the default. `bytes` patterns still reject non-finite backreferences.
+  `fancy-regex` differences and invalid references report the existing
+  `backreferences are not supported` `PatternError`, and fancy backtracking-limit
+  runtime errors become `RuntimeError`; invalid patterns → `ValueError`.
 - `html`: native `escape`/`unescape` (the two helpers used by HTML
   exporters). `rich.status`: native `Status` context-manager shim for report
   progress; the remaining `rich` modules come from site-packages.
@@ -1520,7 +1527,9 @@ benchmarks are tracked as P4-01…P4-11 in [`TODO.md`](TODO.md).
   preloaded for this path. No general runtime module objects/`sys.modules`,
   namespace packages or frozen modules; user-module
   values remain diagnostics.
-- **Stdlib:** curated core (see §3.3); `re` uses Rust `regex` syntax,
+- **Stdlib:** curated core (see §3.3); `re` uses the linear Rust `regex`
+  engine, falling back to `fancy-regex` for `str` patterns with
+  backreferences to non-finite/unmatched-capable groups,
   `socket` supports TCP/UDP/IPv6, TLS (client), non-blocking I/O and
   `select`/`poll`/`selectors`, argparse is CPython-compatible for the
   documented surface, and `random` is SplitMix64 (not CPython-reproducible).

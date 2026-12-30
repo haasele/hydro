@@ -1,0 +1,86 @@
+aaa-aaa aaa aaa
+('aaa',) {'q': 'aaa'}
+(2, 9) 2 9 (2, 5)
+True True
+True True
+aaa-aaa (2, 9) 2 9
+False
+(1, 8)
+aaa-aaa
+True
+['aaa']
+[(0, 7)]
+xaaa!y
+xAAAy
+('xaaa!y', 1)
+('AAA bbb-bbb', 1)
+['x', 'aaa', 'y']
+['aaa']
+[('aaa-aaa', (0, 7))]
+xaaa!y
+('xaaay', 1)
+('AAA bbb-bbb', 1)
+['x', 'aaa', 'y']
+éé=éé éé (0, 5) (0, 2)
+é=é (1, 4)
+True
+[('"', 'hi'), ("'", 'bye')]
+[('"hi"', '"', 'hi', (8, 12)), ("'bye'", "'", 'bye', (17, 22))]
+"hi" " hi (8, 12)
+"a"
+True True
+He said "HI" and 'BYE'
+('He said <hi> and <bye>', 2)
+['a', '"', 'x', 'b', "'", 'y', 'c']
+[('"', 'hi'), ("'", 'bye')]
+['a', '"', 'x', 'b', "'", 'y', 'c']
+héllo (1, 8) 1 8
+['b', 'i']
+[('<b>bold</b>', 'b', (0, 11)), ('<i>it</i>', 'i', (16, 25))]
+<b>bold</b> b
+True True
+<b/> and <i/>
+('[b] and [i]', 2)
+['a', 'b', 'c']
+(0, 11)
+True
+<B>x</b> True
+``code ` here`` `` None (0, 15)
+[('``', ''), ('', 'Page')]
+[('``code ` here``', '``', None, (0, 15)), ('[[Page]]', None, 'Page', (20, 28))]
+False
+``X`` [[Y]]
+['``x``', '[[y]]']
+'```' 'line1\nline2\n' (0, 19)
+True
+'```' 'code\n' (0, 13)
+'line1\nline2\n'
+aA
+True
+Éé
+True
+Xx
+['aé_1']
+['a', '_1']
+AAA-aaa
+True
+True
+abc-abc (4, 11) True
+True True
+aaa-aaa (2, 9) True
+AAA
+flags ValueError
+True
+True
+aa a ('a',)
+(1, 3) ('b', 'b')
+['', 'a', 'b', '', None, None, '']
+invalid ref PatternError
+invalid ref PatternError
+invalid search PatternError
+[(0, 0), (1, 1), (2, 2)]
+['', '', '']
+['', 'a', 'b', '']
+-a-b-
+('-a-b-', 3)
+('xAAAy', 1)

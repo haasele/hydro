@@ -17,6 +17,13 @@ initial state of the first runnable core.
   `str` and `memoryview`.
 - Standard-library modules that an extension imports from C are linked into the
   program.
+- `re`: `str` patterns with backreferences to groups of unbounded length now
+  work through a `fancy-regex` backend fallback, including `search`, `match`,
+  `fullmatch`, `findall`, `finditer`, `sub`, `subn`, `split`, compiled
+  pattern `pos`/`endpos`, named groups, character-offset spans, flags
+  `I`/`M`/`S`/`X`/`A`, Python backreference semantics and `RuntimeError` on
+  the backtracking limit. Existing patterns still use the `regex` crate;
+  `bytes` patterns still reject non-finite backreferences.
 
 ### Changed
 - Workspace lints deny `unsafe_code` outside the documented FFI crates, and `unwrap`/`expect`/`panic` outside tests (`clippy.toml` allows them in tests); build scripts and checked-in generated code follow the same rules.
