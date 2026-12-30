@@ -109,7 +109,10 @@ unsafe extern "C" fn hydro_context_switch(_from: *mut Context, _to: *const Conte
         "mov r13, [rsi + 32]",
         "mov r14, [rsi + 40]",
         "mov r15, [rsi + 48]",
-        "ret",
+        // Not `ret`: the return address belongs to another call chain, so the
+        // CPU's return predictor would miss on every switch.
+        "pop rcx",
+        "jmp rcx",
     );
 }
 
