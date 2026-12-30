@@ -140,7 +140,7 @@ fn calculate_suggestion(candidates: &[i64], name: &str) -> Option<i64> {
     let mut buffer = [0usize; MAX_STRING_SIZE];
     for &candidate in candidates {
         // Every element was validated as `str` before this point.
-        let candidate_text = value::as_str(candidate).expect("validated candidate string");
+        let candidate_text = value::as_str(candidate)?;
         if name == candidate_text {
             continue;
         }

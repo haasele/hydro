@@ -14,6 +14,8 @@
 //! temporary directory and is published with a rename, so a failed run never
 //! leaves a partial output directory behind.
 
+#![forbid(unsafe_code)]
+
 mod check;
 mod clang;
 mod codegen;

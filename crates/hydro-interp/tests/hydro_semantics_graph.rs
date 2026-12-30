@@ -1,6 +1,7 @@
 //! HS3: the runtime execution graph is produced identically by the
 //! interpreter, contains nested call depth and failure records, and is
 //! disabled by default.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

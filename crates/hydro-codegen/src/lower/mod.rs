@@ -2161,14 +2161,19 @@ fn lower_function<M: Module>(
     }
     if let Some(cold_isa) = cold_isa {
         let mut ctrl_plane = ControlPlane::default();
-        let compiled = ctx.compile(&**cold_isa, &mut ctrl_plane).map_err(|e| {
+        ctx.compile(&**cold_isa, &mut ctrl_plane).map_err(|e| {
             module_error(
                 &format!("cannot compile cold function {index}"),
                 format!("{e:?}"),
             )
         })?;
+        let compiled = ctx.compiled_code().ok_or_else(|| {
+            CodegenError::new(format!(
+                "internal error: cold function {index} produced no compiled code"
+            ))
+        })?;
         let alignment = compiled.buffer.alignment as u64;
-        let buffer = &ctx.compiled_code().expect("compiled code").buffer;
+        let buffer = &compiled.buffer;
         let relocs: Vec<ModuleReloc> = buffer
             .relocs()
             .iter()
@@ -5375,33 +5380,17 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         } else {
             None
         };
-        let str_check = if try_str {
-            Some(self.builder.create_block())
-        } else {
-            None
-        };
-        let str_fast = if try_str {
-            Some(self.builder.create_block())
-        } else {
-            None
-        };
-        let tuple_check = if try_tuple {
-            Some(self.builder.create_block())
-        } else {
-            None
-        };
-        let tuple_fast = if try_tuple {
-            Some(self.builder.create_block())
-        } else {
-            None
-        };
+        let str_blocks =
+            try_str.then(|| (self.builder.create_block(), self.builder.create_block()));
+        let tuple_blocks =
+            try_tuple.then(|| (self.builder.create_block(), self.builder.create_block()));
 
         self.switch_to(dispatch);
         let object_ptr = self.builder.ins().band_imm(object, !TAG_MASK);
         let kind = self.load_kind(object_ptr, OBJ_KIND_OFFSET);
-        let after_list = if let Some(tuple_check) = tuple_check {
+        let after_list = if let Some((tuple_check, _)) = tuple_blocks {
             tuple_check
-        } else if let Some(str_check) = str_check {
+        } else if let Some((str_check, _)) = str_blocks {
             str_check
         } else {
             slow
@@ -5417,20 +5406,20 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         } else {
             self.jump(after_list);
         }
-        if let Some(tuple_check) = tuple_check {
+        if let Some((tuple_check, tuple_fast)) = tuple_blocks {
             self.switch_to(tuple_check);
             let is_tuple = self
                 .builder
                 .ins()
                 .icmp_imm(IntCC::Equal, kind, i64::from(KIND_TUPLE));
-            let next = if let Some(str_check) = str_check {
+            let next = if let Some((str_check, _)) = str_blocks {
                 str_check
             } else {
                 slow
             };
             self.builder
                 .ins()
-                .brif(is_tuple, tuple_fast.unwrap(), &[], next, &[]);
+                .brif(is_tuple, tuple_fast, &[], next, &[]);
         }
 
         if let Some(list_fast) = list_fast {
@@ -5449,7 +5438,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.terminated = true;
         }
 
-        if let Some(str_check) = str_check {
+        if let Some((str_check, str_fast)) = str_blocks {
             self.switch_to(str_check);
             let is_str = self
                 .builder
@@ -5461,7 +5450,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             let flags = self.load_byte_u64(object_ptr, OBJ_FAST_FLAGS_OFFSET);
             let ascii = self.builder.ins().band_imm(flags, FAST_FLAG_ASCII);
             let is_ascii = self.builder.ins().icmp_imm(IntCC::NotEqual, ascii, 0);
-            let str_fast = str_fast.unwrap();
             self.builder.ins().brif(is_ascii, str_fast, &[], slow, &[]);
 
             let char_load = self.builder.create_block();
@@ -5484,7 +5472,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.terminated = true;
         }
 
-        if let Some(tuple_fast) = tuple_fast {
+        if let Some((_, tuple_fast)) = tuple_blocks {
             self.switch_to(tuple_fast);
             let result = self.call_rt(self.runtime.tuple_get, &[object, index])?;
             self.emit_exc_check()?;
@@ -8218,8 +8206,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let combined = self.builder.ins().bor(combined, step_value);
         let tag = self.builder.ins().band_imm(combined, TAG_MASK);
         let mut guard = self.builder.ins().icmp_imm(IntCC::Equal, tag, TAG_INT);
-        if step_const.is_none() {
-            let step_payload = self.builder.use_var(step_payload_var.unwrap());
+        if let Some(step_var) = step_payload_var {
+            let step_payload = self.builder.use_var(step_var);
             let positive = self
                 .builder
                 .ins()
@@ -8235,7 +8223,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 .ins()
                 .icmp_imm(IntCC::SignedLessThanOrEqual, stop_payload, limit)
         } else {
-            let step_payload = self.builder.use_var(step_payload_var.unwrap());
+            let step_var = step_payload_var
+                .ok_or_else(|| CodegenError::new("internal error: range step payload missing"))?;
+            let step_payload = self.builder.use_var(step_var);
             let negative_step = self.builder.ins().ineg(step_payload);
             self.builder
                 .ins()
@@ -8396,7 +8386,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let next = if let Some(constant) = step_const {
             self.builder.ins().iadd_imm(current, constant)
         } else {
-            let step_current = self.builder.use_var(step_payload_var.unwrap());
+            let step_var = step_payload_var
+                .ok_or_else(|| CodegenError::new("internal error: range step payload missing"))?;
+            let step_current = self.builder.use_var(step_var);
             self.builder.ins().iadd(current, step_current)
         };
         self.builder.def_var(payload_var, next);

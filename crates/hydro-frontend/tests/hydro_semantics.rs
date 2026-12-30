@@ -4,6 +4,7 @@
 //! The default (Python-compatible) mode is covered by the hash of every other
 //! test in the workspace; these tests pin the Hydro-native behaviour and the
 //! guarantee that `run` stays an ordinary identifier outside it.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

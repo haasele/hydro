@@ -1,5 +1,6 @@
 //! Cross-module stdlib spec tests. Single-module tests live next to the
 //! module spec they exercise.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::stdlib::{constant, function, module};
 use crate::Type;

@@ -12,6 +12,9 @@
 //! retain garbage. The conservative suites (`gc.rs`, `concurrent_gc.rs`,
 //! `stw_gc.rs`, `gc_properties.rs`) intentionally keep their raw-Rust locals
 //! on the stack and must run in the default mixed mode.
+// Test helpers call the runtime C ABI directly.
+#![allow(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};

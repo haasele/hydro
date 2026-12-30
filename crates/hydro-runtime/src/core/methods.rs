@@ -17234,7 +17234,12 @@ fn hex_separator(argument: i64) -> Result<u8, i64> {
         ));
     }
     if let Some(text) = value::as_str(argument) {
-        let character = text.chars().next().expect("one code point");
+        let Some(character) = text.chars().next() else {
+            return Err(exc::raise_with_message(
+                VALUE_ERROR,
+                "sep must be length 1.",
+            ));
+        };
         if !character.is_ascii() {
             return Err(exc::raise_with_message(VALUE_ERROR, "sep must be ASCII."));
         }

@@ -1,4 +1,5 @@
 //! PEP 701 (CPython 3.12+) f-string syntax tests for the forked parser.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_python_parser::ast::{self, Expr};
 use hydro_python_parser::lexer::LexicalErrorType;

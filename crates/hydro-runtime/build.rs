@@ -18,11 +18,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/capi/parse.c");
 
-    generate_module_registry();
+    generate_module_registry()?;
 
     cc::Build::new()
         .file("src/capi/parse.c")
@@ -36,6 +36,7 @@ fn main() {
         // symbols have to be in the dynamic symbol table.
         println!("cargo:rustc-link-arg-tests=-Wl,--export-dynamic");
     }
+    Ok(())
 }
 
 /// One parsed `module.toml`. The build script does not need the origin (it
@@ -52,24 +53,27 @@ struct Manifest {
 /// three allowed keys, no sections, no multi-line arrays, and `#` starts a
 /// comment. A malformed or incomplete manifest fails the build with the file
 /// and line in the message; a duplicate module name fails with both owners.
-fn generate_module_registry() {
+fn generate_module_registry() -> Result<(), Box<dyn std::error::Error>> {
     let manifest_dir = PathBuf::from(
-        std::env::var_os("CARGO_MANIFEST_DIR").expect("build script runs under Cargo"),
+        std::env::var_os("CARGO_MANIFEST_DIR").ok_or("build script runs under Cargo")?,
     );
     let out_dir =
-        PathBuf::from(std::env::var_os("OUT_DIR").expect("build script runs under Cargo"));
+        PathBuf::from(std::env::var_os("OUT_DIR").ok_or("build script runs under Cargo")?);
     let modules_dir = manifest_dir.join("src/modules");
     println!("cargo:rerun-if-changed={}", modules_dir.display());
 
     // Directory order is filesystem-defined; sort so the generated file is
     // byte-identical across builds and machines.
-    let mut directories: Vec<PathBuf> = fs::read_dir(&modules_dir)
-        .unwrap_or_else(|error| panic!("cannot read {}: {error}", modules_dir.display()))
+    let read_dir = fs::read_dir(&modules_dir)
+        .map_err(|error| format!("cannot read {}: {error}", modules_dir.display()))?;
+    let mut directories: Vec<PathBuf> = read_dir
         .map(|entry| {
             entry
-                .unwrap_or_else(|error| panic!("cannot list {}: {error}", modules_dir.display()))
-                .path()
+                .map(|entry| entry.path())
+                .map_err(|error| format!("cannot list {}: {error}", modules_dir.display()))
         })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
         .filter(|path| path.join("module.toml").is_file())
         .collect();
     directories.sort();
@@ -81,37 +85,39 @@ fn generate_module_registry() {
         let directory_name = directory
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or_else(|| {
-                panic!(
+            .ok_or_else(|| {
+                format!(
                     "module directory {} has a non-UTF-8 name",
                     directory.display()
                 )
-            });
+            })?;
         if !is_identifier(directory_name) {
-            panic!(
+            return Err(format!(
                 "module directory `{directory_name}` is not a valid Rust identifier; \
                  name the directory like a module (`zz_example`)"
-            );
+            )
+            .into());
         }
         let manifest_path = directory.join("module.toml");
         println!("cargo:rerun-if-changed={}", manifest_path.display());
         let manifest_source = fs::read_to_string(&manifest_path)
-            .unwrap_or_else(|error| panic!("cannot read {}: {error}", manifest_path.display()));
-        let manifest = parse_manifest(&manifest_path, &manifest_source);
+            .map_err(|error| format!("cannot read {}: {error}", manifest_path.display()))?;
+        let manifest = parse_manifest(&manifest_path, &manifest_source)?;
 
         let module_path = directory.join("mod.rs");
         println!("cargo:rerun-if-changed={}", module_path.display());
-        let module_source = fs::read_to_string(&module_path).unwrap_or_else(|error| {
-            panic!(
+        let module_source = fs::read_to_string(&module_path).map_err(|error| {
+            format!(
                 "module `{directory_name}` has {} but no readable mod.rs: {error}",
                 manifest_path.display()
             )
-        });
+        })?;
         if !module_source.contains("DEF: ModuleDef") {
-            panic!(
+            return Err(format!(
                 "module `{directory_name}`: {} must declare `pub(crate) static DEF: ModuleDef`",
                 module_path.display()
-            );
+            )
+            .into());
         }
 
         declarations.push_str(&format!(
@@ -128,10 +134,11 @@ fn generate_module_registry() {
         ));
         for name in &manifest.names {
             if let Some(owner) = owners.insert(name.clone(), directory_name.to_string()) {
-                panic!(
+                return Err(format!(
                     "module name `{name}` is declared by both `{owner}` and `{directory_name}`; \
                      each name may belong to only one module directory"
-                );
+                )
+                .into());
             }
             entries.push_str(&format!("    ({name:?}, &{directory_name}::DEF),\n"));
         }
@@ -144,121 +151,142 @@ fn generate_module_registry() {
     );
     let output = out_dir.join("module_registry.rs");
     fs::write(&output, generated)
-        .unwrap_or_else(|error| panic!("cannot write {}: {error}", output.display()));
+        .map_err(|error| format!("cannot write {}: {error}", output.display()))?;
+    Ok(())
 }
 
-fn parse_manifest(path: &Path, source: &str) -> Manifest {
+fn parse_manifest(path: &Path, source: &str) -> Result<Manifest, Box<dyn std::error::Error>> {
     let mut names: Option<Vec<String>> = None;
     let mut origin: Option<String> = None;
     let mut official_tests: Option<Vec<String>> = None;
     for (offset, raw) in source.lines().enumerate() {
         let line_number = offset + 1;
-        let line = raw.split('#').next().unwrap_or("").trim();
+        let line = raw.split('#').next().unwrap_or_default().trim();
         if line.is_empty() {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
-            panic!(
+            return Err(format!(
                 "{}:{line_number}: expected `key = value`; got `{line}`",
                 path.display()
-            );
+            )
+            .into());
         };
         let key = key.trim();
         let value = value.trim();
         match key {
             "names" => {
                 if names.is_some() {
-                    panic!("{}:{line_number}: duplicate `names` key", path.display());
+                    return Err(
+                        format!("{}:{line_number}: duplicate `names` key", path.display()).into(),
+                    );
                 }
-                let parsed = parse_string_list(path, line_number, value);
+                let parsed = parse_string_list(path, line_number, value)?;
                 for name in &parsed {
                     if !is_module_name(name) {
-                        panic!(
+                        return Err(format!(
                             "{}:{line_number}: `names` entry {name:?} is not a module name \
                              (letters, digits, `_` and `.` only)",
                             path.display()
-                        );
+                        )
+                        .into());
                     }
                 }
                 names = Some(parsed);
             }
             "origin" => {
                 if origin.is_some() {
-                    panic!("{}:{line_number}: duplicate `origin` key", path.display());
+                    return Err(format!(
+                        "{}:{line_number}: duplicate `origin` key",
+                        path.display()
+                    )
+                    .into());
                 }
-                origin = Some(parse_string(path, line_number, value));
+                origin = Some(parse_string(path, line_number, value)?);
             }
             "official_tests" => {
                 if official_tests.is_some() {
-                    panic!(
+                    return Err(format!(
                         "{}:{line_number}: duplicate `official_tests` key",
                         path.display()
-                    );
+                    )
+                    .into());
                 }
-                let parsed = parse_string_list(path, line_number, value);
+                let parsed = parse_string_list(path, line_number, value)?;
                 for test in &parsed {
                     if !is_test_name(test) {
-                        panic!(
+                        return Err(format!(
                             "{}:{line_number}: `official_tests` entry {test:?} is not a CPython \
                              test name (`test_<name>`)",
                             path.display()
-                        );
+                        )
+                        .into());
                     }
                 }
                 official_tests = Some(parsed);
             }
-            other => panic!(
-                "{}:{line_number}: unknown key `{other}`; `module.toml` understands exactly \
-                 `names`, `origin` and `official_tests`",
-                path.display()
-            ),
+            other => {
+                return Err(format!(
+                    "{}:{line_number}: unknown key `{other}`; `module.toml` understands exactly \
+                     `names`, `origin` and `official_tests`",
+                    path.display()
+                )
+                .into());
+            }
         }
     }
-    let names = names.unwrap_or_else(|| {
-        panic!(
+    let names = names.ok_or_else(|| {
+        format!(
             "{}: missing required `names` key (the module names this directory serves)",
             path.display()
         )
-    });
+    })?;
     if names.is_empty() {
-        panic!(
+        return Err(format!(
             "{}: `names` must list at least one module name",
             path.display()
-        );
+        )
+        .into());
     }
-    let origin = origin.unwrap_or_else(|| {
-        panic!(
+    let origin = origin.ok_or_else(|| {
+        format!(
             "{}: missing required `origin` key (must be \"rust\")",
             path.display()
         )
-    });
+    })?;
     if origin != "rust" {
-        panic!(
+        return Err(format!(
             "{}: `origin` must be \"rust\" (got {origin:?}); Rust module directories are the \
              only supported origin",
             path.display()
-        );
+        )
+        .into());
     }
-    Manifest {
+    Ok(Manifest {
         names,
         official_tests: official_tests.unwrap_or_default(),
-    }
+    })
 }
 
 /// Parses `["a", "b"]`; empty lists are allowed, nested lists are not.
-fn parse_string_list(path: &Path, line: usize, text: &str) -> Vec<String> {
+fn parse_string_list(
+    path: &Path,
+    line: usize,
+    text: &str,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let Some(inner) = text
         .strip_prefix('[')
         .and_then(|text| text.strip_suffix(']'))
     else {
-        panic!(
+        return Err(format!(
             "{}:{line}: expected a bracketed string list like [\"a\", \"b\"]; got `{text}`",
             path.display()
-        );
+        )
+        .into());
     };
     let inner = inner.trim();
     if inner.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     inner
         .split(',')
@@ -268,23 +296,29 @@ fn parse_string_list(path: &Path, line: usize, text: &str) -> Vec<String> {
 
 /// Parses one double-quoted string; internal quotes and escapes are rejected
 /// so the manifest grammar stays unambiguous.
-fn parse_string(path: &Path, line: usize, text: &str) -> String {
+fn parse_string(
+    path: &Path,
+    line: usize,
+    text: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
     let Some(inner) = text
         .strip_prefix('"')
         .and_then(|text| text.strip_suffix('"'))
     else {
-        panic!(
+        return Err(format!(
             "{}:{line}: expected a double-quoted string; got `{text}`",
             path.display()
-        );
+        )
+        .into());
     };
     if inner.contains('"') || inner.contains('\\') {
-        panic!(
+        return Err(format!(
             "{}:{line}: string literals cannot contain quotes or escapes; got `{text}`",
             path.display()
-        );
+        )
+        .into());
     }
-    inner.to_string()
+    Ok(inner.to_string())
 }
 
 /// A Rust module identifier: `[A-Za-z_][A-Za-z0-9_]*`.

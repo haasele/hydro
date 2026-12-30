@@ -2,6 +2,7 @@
 //! operators, methods, hashing, serialization and GC safety).
 //!
 //! The tests drive only the public runtime ABI, exactly like generated code.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::*;
 

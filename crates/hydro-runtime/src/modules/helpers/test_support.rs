@@ -1,4 +1,5 @@
 //! Assertion helpers for native module tests.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::super::*;
 use crate::value::encode_int;

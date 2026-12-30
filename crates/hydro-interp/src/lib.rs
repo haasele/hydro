@@ -45,6 +45,8 @@
 //! Malformed IR is reported through the runtime exception mechanism
 //! (`RuntimeError`), never a Rust panic on user input.
 
+#![forbid(unsafe_code)]
+
 mod eval;
 mod frame;
 mod host;
@@ -54,7 +56,7 @@ mod stmt;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use hydro_ir::{FunctionId, Program, SemanticsMode};
 use hydro_runtime::abi;
@@ -94,6 +96,11 @@ pub struct Interp {
     /// Module key used by session globals (the CLI uses `__main__`).
     pub module: String,
     frames: Vec<frame::Frame>,
+    /// Lazily created placeholder for frame-scoped access outside any
+    /// activation. Valid evaluation always has a live frame; keeping an empty
+    /// frame reachable makes those accessors total without panicking.
+    empty_frame: Option<Box<frame::Frame>>,
+    empty_frame_shared: LazyLock<Box<frame::Frame>>,
     /// Value of the last top-level expression statement of the module body
     /// currently running with echo enabled. Reset before every other
     /// top-level statement, so only a trailing expression yields a value.
@@ -113,6 +120,8 @@ impl Interp {
             programs: Vec::new(),
             module: module.into(),
             frames: Vec::new(),
+            empty_frame: None,
+            empty_frame_shared: LazyLock::new(|| Box::new(placeholder_frame())),
             last_value: None,
             semantics: options.semantics,
         }
@@ -158,15 +167,19 @@ impl Interp {
 
 impl Interp {
     pub(crate) fn current_frame(&self) -> &frame::Frame {
-        self.frames
-            .last()
-            .expect("interpreter frame stack must not be empty during evaluation")
+        if let Some(frame) = self.frames.last() {
+            return frame;
+        }
+        self.empty_frame_shared.as_ref()
     }
 
     pub(crate) fn current_frame_mut(&mut self) -> &mut frame::Frame {
-        self.frames
-            .last_mut()
-            .expect("interpreter frame stack must not be empty during evaluation")
+        if let Some(frame) = self.frames.last_mut() {
+            return frame;
+        }
+        self.empty_frame
+            .get_or_insert_with(|| Box::new(placeholder_frame()))
+            .as_mut()
     }
 
     pub(crate) fn local(&self, id: hydro_ir::LocalId) -> i64 {
@@ -311,10 +324,9 @@ impl Interp {
             // Only a session fragment's module body records expression values.
             frame.echo = meta.echo;
         }
-        self.frames.push(frame);
-        // Publish the bound parameter slots after the frame is registered.
+        // Publish the bound parameter slots; `Frame::new` already registered
+        // the local-slot root, so they are traced from this point on.
         for (index, &value) in slots.iter().enumerate() {
-            let frame = self.frames.last_mut().unwrap();
             frame.locals[index] = value;
             frame.assigned[index] = true;
         }
@@ -346,20 +358,18 @@ impl Interp {
             flags |= 0x80;
         }
         let first_line = func.body.first().map(|stmt| stmt.line).unwrap_or(0);
-        {
-            let frame = self.frames.last_mut().expect("frame was just pushed");
-            abi::hydro_frame_bind(
-                frame.locals.as_mut_ptr(),
-                func.locals.len(),
-                names.as_ptr(),
-                names.len(),
-                params,
-                flags,
-                module.as_ptr(),
-                module.len(),
-                first_line,
-            );
-        }
+        abi::hydro_frame_bind(
+            frame.locals.as_mut_ptr(),
+            func.locals.len(),
+            names.as_ptr(),
+            names.len(),
+            params,
+            flags,
+            module.as_ptr(),
+            module.len(),
+            first_line,
+        );
+        self.frames.push(frame);
 
         let result = self.exec_stmts(&func.body);
 
@@ -449,4 +459,21 @@ impl Interp {
         let frame = self.current_frame();
         (frame.program.clone(), frame.base)
     }
+}
+
+/// Builds the placeholder returned when a frame accessor runs with no live
+/// interpreter activation. It owns a valid GC root registration just like a
+/// real frame and is created only on that impossible path.
+fn placeholder_frame() -> frame::Frame {
+    let function = hydro_ir::Function {
+        name: String::new(),
+        params: Vec::new(),
+        capture_count: 0,
+        ret_ty: hydro_ir::Type::None,
+        locals: Vec::new(),
+        body: Vec::new(),
+        is_async: false,
+        is_generator: false,
+    };
+    frame::Frame::new(Arc::new(Program::default()), 0, 0, &function)
 }

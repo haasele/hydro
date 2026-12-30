@@ -27,6 +27,8 @@
 //! The binding links `libsqlite3` only. It never links `libpython`.
 
 #![allow(clippy::missing_safety_doc)]
+// This handwritten HNA binding must declare and call the sqlite3 C ABI.
+#![allow(unsafe_code)]
 
 use core::ffi::{c_char, c_int, c_void};
 use core::mem::size_of;

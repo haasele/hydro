@@ -6,6 +6,7 @@
 //! assertion becomes an uncaught runtime exception and fails the test. The
 //! runtime initialisation is serialised because the module-global table is
 //! process-wide while each test owns a fresh heap.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};

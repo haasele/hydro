@@ -8,6 +8,7 @@
 //! MIXED MODE ONLY: roots are plain Rust locals, not precise shadow frames,
 //! so the suite requires the conservative scan (`HYDRO_GC_PRECISE` unset).
 //! Strict-mode collector behaviour is covered by `tests/precise_gc.rs`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::*;
 

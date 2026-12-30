@@ -12,6 +12,9 @@
 //! values in unregistered Rust locals/registers. Strict precise-root coverage
 //! (the only mode that disables conservative scanning) lives in
 //! `tests/precise_gc.rs`, which roots every value explicitly.
+// Test helpers call the runtime C ABI directly.
+#![allow(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc;

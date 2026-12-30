@@ -96,7 +96,11 @@ impl Parse for ast::ModModule {
     ) -> Result<Self, ParseError> {
         match parse_filtered_tokens(lxr, Mode::Module, source_path)? {
             ast::Mod::Module(m) => Ok(m),
-            _ => unreachable!("Mode::Module doesn't return other variant"),
+            _ => Err(ParseError {
+                error: ParseErrorType::InvalidToken,
+                offset: TextSize::default(),
+                source_path: source_path.to_owned(),
+            }),
         }
     }
 }
@@ -114,7 +118,11 @@ impl Parse for ast::ModExpression {
     ) -> Result<Self, ParseError> {
         match parse_filtered_tokens(lxr, Mode::Expression, source_path)? {
             ast::Mod::Expression(m) => Ok(m),
-            _ => unreachable!("Mode::Module doesn't return other variant"),
+            _ => Err(ParseError {
+                error: ParseErrorType::InvalidToken,
+                offset: TextSize::default(),
+                source_path: source_path.to_owned(),
+            }),
         }
     }
 }
@@ -132,7 +140,11 @@ impl Parse for ast::ModInteractive {
     ) -> Result<Self, ParseError> {
         match parse_filtered_tokens(lxr, Mode::Interactive, source_path)? {
             ast::Mod::Interactive(m) => Ok(m),
-            _ => unreachable!("Mode::Module doesn't return other variant"),
+            _ => Err(ParseError {
+                error: ParseErrorType::InvalidToken,
+                offset: TextSize::default(),
+                source_path: source_path.to_owned(),
+            }),
         }
     }
 }
@@ -164,22 +176,19 @@ impl Parse for ast::Stmt {
         source_path: &str,
     ) -> Result<Self, ParseError> {
         let mut statements = ast::ModModule::parse_tokens(lxr, source_path)?.body;
-        let statement = match statements.len() {
-            0 => {
-                return Err(ParseError {
-                    error: ParseErrorType::Eof,
-                    offset: TextSize::default(),
-                    source_path: source_path.to_owned(),
-                })
-            }
-            1 => statements.pop().unwrap(),
-            _ => {
-                return Err(ParseError {
-                    error: ParseErrorType::InvalidToken,
-                    offset: statements[1].range().start(),
-                    source_path: source_path.to_owned(),
-                })
-            }
+        if let Some(offset) = statements.get(1).map(|statement| statement.range().start()) {
+            return Err(ParseError {
+                error: ParseErrorType::InvalidToken,
+                offset,
+                source_path: source_path.to_owned(),
+            });
+        }
+        let Some(statement) = statements.pop() else {
+            return Err(ParseError {
+                error: ParseErrorType::Eof,
+                offset: TextSize::default(),
+                source_path: source_path.to_owned(),
+            });
         };
         Ok(statement)
     }
@@ -268,9 +277,13 @@ impl Parse for ast::Constant {
 /// ```
 #[deprecated = "Use ast::Suite::parse from rustpython_parser::Parse trait."]
 pub fn parse_program(source: &str, source_path: &str) -> Result<ast::Suite, ParseError> {
-    parse(source, Mode::Module, source_path).map(|top| match top {
-        ast::Mod::Module(ast::ModModule { body, .. }) => body,
-        _ => unreachable!(),
+    parse(source, Mode::Module, source_path).and_then(|top| match top {
+        ast::Mod::Module(ast::ModModule { body, .. }) => Ok(body),
+        _ => Err(ParseError {
+            error: ParseErrorType::InvalidToken,
+            offset: TextSize::default(),
+            source_path: source_path.to_owned(),
+        }),
     })
 }
 
@@ -493,13 +506,15 @@ impl TokenHints {
         let mut stack: Vec<(char, TextSize)> = Vec::new();
         let mut prev: Option<(&Tok, TextSize)> = None;
         for item in tokens {
-            let Ok((tok, range)) = item else {
-                let error = item.as_ref().expect_err("checked Err");
-                if hints.first_lexical.is_none() && prefers_lexical_error(&error.error) {
-                    hints.first_lexical = Some((error.location, error.error.clone()));
+            let (tok, range) = match item {
+                Ok(token) => token,
+                Err(error) => {
+                    if hints.first_lexical.is_none() && prefers_lexical_error(&error.error) {
+                        hints.first_lexical = Some((error.location, error.error.clone()));
+                    }
+                    prev = None;
+                    continue;
                 }
-                prev = None;
-                continue;
             };
             if let Some((Tok::Name { name }, keyword_start)) = prev {
                 if let Some(keyword) = legacy_keyword(name) {
@@ -755,7 +770,10 @@ fn parse_error_from_lalrpop(
         LalrpopError::UnrecognizedToken { token, expected } => {
             // Hacky, but it's how CPython does it. See PyParser_AddToken,
             // in particular "Only one possible expected token" comment.
-            let expected = (expected.len() == 1).then(|| expected[0].clone());
+            let expected = match expected.as_slice() {
+                [expected] => Some(expected.clone()),
+                _ => None,
+            };
             ParseError {
                 error: ParseErrorType::UnrecognizedToken(token.1, expected),
                 offset: token.0,

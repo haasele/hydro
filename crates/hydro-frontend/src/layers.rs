@@ -223,11 +223,9 @@ pub fn check_project(root: &Path) -> CheckedProject {
     let mut parsed: Vec<FileInfo> = Vec::new();
 
     for rel in &files {
-        let role = rel
-            .split('/')
-            .next()
-            .and_then(Role::from_component)
-            .expect("project_files returns only root files");
+        let Some(role) = rel.split('/').next().and_then(Role::from_component) else {
+            continue;
+        };
         let display = root.join(rel);
         let display_name = display.to_string_lossy().into_owned();
         let Ok(source) = fs::read_to_string(&display) else {

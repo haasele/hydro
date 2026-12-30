@@ -4,6 +4,7 @@
 //! CA plus leaf certificate and PKCS#8 key below are a bounded fixture
 //! (`CN=localhost`, SAN `DNS:localhost, IP:127.0.0.1`, valid until 2036). No
 //! test contacts an external host. The private key is test data only.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

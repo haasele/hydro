@@ -503,7 +503,7 @@ fn descriptor_type_name(kind: DescriptorKind) -> &'static str {
 /// `tp_repr` for the three descriptor types.
 unsafe extern "C" fn descriptor_repr(object: *mut ShimObject) -> *mut ShimObject {
     match descriptor_kind(object) {
-        Some(DescriptorKind::ClassMethod) | Some(DescriptorKind::StaticMethod) => {
+        Some(kind @ (DescriptorKind::ClassMethod | DescriptorKind::StaticMethod)) => {
             let Some(callable) = wrapped_callable(object) else {
                 return new_str("<uninitialized descriptor>".to_string());
             };
@@ -517,7 +517,7 @@ unsafe extern "C" fn descriptor_repr(object: *mut ShimObject) -> *mut ShimObject
                 set_error("SystemError: callable repr is not a string");
                 return ptr::null_mut();
             };
-            let kind = descriptor_type_name(descriptor_kind(object).unwrap());
+            let kind = descriptor_type_name(kind);
             new_str(format!("<{kind}({text})>"))
         }
         Some(DescriptorKind::ClassMethodDescriptor) => {

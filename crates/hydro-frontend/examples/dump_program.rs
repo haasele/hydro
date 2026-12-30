@@ -1,7 +1,9 @@
 use std::path::Path;
 
-fn main() {
-    let path = std::env::args().nth(1).expect("path");
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::args().nth(1).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing path argument")
+    })?;
     match hydro_frontend::check_file(Path::new(&path)) {
         Ok(program) => {
             for (index, function) in program.functions.iter().enumerate() {
@@ -29,4 +31,5 @@ fn main() {
             }
         }
     }
+    Ok(())
 }

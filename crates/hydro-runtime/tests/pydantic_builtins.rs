@@ -9,6 +9,7 @@
 //! * the `iter`/`next`/`type` surfaces those code paths rely on.
 //!
 //! Every test drives the public runtime ABI the way generated code does.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::{LazyLock, Mutex, MutexGuard};
 

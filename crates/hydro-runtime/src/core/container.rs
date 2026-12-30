@@ -1659,17 +1659,17 @@ pub(crate) fn siphash13_zero(source: &[u8]) -> u64 {
     let mut v2: u64 = 0x6c79_6765_6e65_7261;
     let mut v3: u64 = 0x7465_6462_7974_6573;
     let mut tail: u64 = (source.len() as u64) << 56;
-    let mut offset = 0;
-    while offset + 8 <= source.len() {
-        let mi = u64::from_le_bytes(source[offset..offset + 8].try_into().unwrap());
+    let (chunks, remainder) = source.as_chunks::<8>();
+    for &word in chunks {
+        let mi = u64::from_le_bytes(word);
         v3 ^= mi;
         siphash_single_round(&mut v0, &mut v1, &mut v2, &mut v3);
         v0 ^= mi;
-        offset += 8;
     }
-    let remainder = &source[offset..];
     let mut bytes = [0u8; 8];
-    bytes[..remainder.len()].copy_from_slice(remainder);
+    for (slot, byte) in bytes.iter_mut().zip(remainder) {
+        *slot = *byte;
+    }
     tail |= u64::from_le_bytes(bytes);
     v3 ^= tail;
     siphash_single_round(&mut v0, &mut v1, &mut v2, &mut v3);

@@ -19,6 +19,7 @@ initial state of the first runnable core.
   program.
 
 ### Changed
+- Workspace lints deny `unsafe_code` outside the documented FFI crates, and `unwrap`/`expect`/`panic` outside tests (`clippy.toml` allows them in tests); build scripts and checked-in generated code follow the same rules.
 - `bytes` handles store their content inline like `PyBytesObject`, so
   `PyBytes_AS_STRING` and `PyBytes_FromStringAndSize(NULL, n)` work.
 

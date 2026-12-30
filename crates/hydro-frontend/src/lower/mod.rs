@@ -3539,8 +3539,10 @@ impl ast::Fold<TextRange> for PrivateNameMangler {
 /// module AST. See [`PrivateNameMangler`].
 fn mangle_private_names(module: &ast::ModModule) -> ast::ModModule {
     let mut mangler = PrivateNameMangler::default();
-    ast::fold::fold_mod_module(&mut mangler, module.clone())
-        .expect("private-name mangling is infallible")
+    match ast::fold::fold_mod_module(&mut mangler, module.clone()) {
+        Ok(module) => module,
+        Err(never) => match never {},
+    }
 }
 
 /// Whether the module calls `module.function(...)` at module level,
@@ -6102,15 +6104,16 @@ impl<'a> Lowerer<'a> {
         }
 
         if loader_requested {
+            let Some(spec_local) = loader_spec_local else {
+                return inits;
+            };
             let local = self.dunder_local(module_locals, "__loader__", Ty::Concrete(Type::Any));
             // `__loader__` is the spec's loader object; the spec local is
             // always allocated when this branch runs.
             let value = HExpr {
                 kind: HExprKind::GetAttr {
                     object: Box::new(HExpr {
-                        kind: HExprKind::Local(
-                            loader_spec_local.expect("spec bound for __loader__"),
-                        ),
+                        kind: HExprKind::Local(spec_local),
                         ty: Ty::Concrete(Type::Any),
                         line: 1,
                         col: 1,
@@ -8053,19 +8056,18 @@ impl<'a> Lowerer<'a> {
                         base.as_ref().map(|m| m.dynamic_globals),
                     );
                 }
-                match export {
-                    Some(UserExport::Function(id)) => {
+                match (export, source_extension) {
+                    (Some(UserExport::Function(id)), _) => {
                         self.imported_user_functions.insert(binding.to_string(), id);
                         if infallible_optional {
                             self.infallible_import_functions
                                 .insert(binding.to_string(), id);
                         }
                     }
-                    Some(UserExport::Global) => {
+                    (Some(UserExport::Global), _) => {
                         self.bind_user_global(binding, imported, member);
                     }
-                    None if source_extension.is_some() => {
-                        let path = source_extension.clone().expect("checked by the guard");
+                    (None, Some(path)) => {
                         self.imported_extension_members
                             .insert(binding.to_string(), (path, member.to_string()));
                     }
@@ -8075,10 +8077,10 @@ impl<'a> Lowerer<'a> {
                     // the runtime global table first and then calls
                     // `__getattr__` (raising `AttributeError` when that does
                     // not provide the name).
-                    None if self_package && self.module_getattr => {
+                    (None, None) if self_package && self.module_getattr => {
                         self.bind_user_getattr(binding, imported, member);
                     }
-                    None if base.as_ref().is_some_and(|module| module.module_getattr) => {
+                    (None, None) if base.as_ref().is_some_and(|module| module.module_getattr) => {
                         self.bind_user_getattr(binding, imported, member);
                     }
                     // The package itself installs names at runtime
@@ -8087,7 +8089,7 @@ impl<'a> Lowerer<'a> {
                     // this module: read it from the module's own global table
                     // when the code runs. A missing value raises at runtime,
                     // exactly like CPython.
-                    None if self_package && self.dynamic_module_globals => {
+                    (None, None) if self_package && self.dynamic_module_globals => {
                         self.bind_user_global(binding, imported, member);
                     }
                     // Same rule for a linked dependency that writes its
@@ -8095,10 +8097,10 @@ impl<'a> Lowerer<'a> {
                     // incomplete, so bind a runtime read of that module's
                     // global table. Ordinary modules keep the compile-time
                     // "does not export" diagnostic below.
-                    None if base.as_ref().is_some_and(|module| module.dynamic_globals) => {
+                    (None, None) if base.as_ref().is_some_and(|module| module.dynamic_globals) => {
                         self.bind_user_global(binding, imported, member);
                     }
-                    None if self_package && !nested => {
+                    (None, None) if self_package && !nested => {
                         // `from . import missing` inside a module-level
                         // conditional branch: the loader recorded the absent
                         // submodule, so bind the runtime import error instead
@@ -8118,7 +8120,7 @@ impl<'a> Lowerer<'a> {
                             ));
                         }
                     }
-                    None if self.may_defer_from(imported, member, nested) => {
+                    (None, None) if self.may_defer_from(imported, member, nested) => {
                         self.record_deferred_from(
                             binding,
                             imported,
@@ -8136,7 +8138,7 @@ impl<'a> Lowerer<'a> {
                     // and every module-level import, which the initializer
                     // order already places — keeps the static export check
                     // below.
-                    None if nested && self.pending_modules.contains(imported) => {
+                    (None, None) if nested && self.pending_modules.contains(imported) => {
                         self.bind_user_global(binding, imported, member);
                     }
                     // The package is still initializing, so its exports are
@@ -8146,13 +8148,14 @@ impl<'a> Lowerer<'a> {
                     // for a package that cannot be linked. A package that *is*
                     // linked keeps its known export table, so a name that is
                     // missing there is still an error.
-                    None if base.is_none()
-                        && (self.is_initializing_ancestor(imported)
-                            || self.late_modules.contains(imported)) =>
+                    (None, None)
+                        if base.is_none()
+                            && (self.is_initializing_ancestor(imported)
+                                || self.late_modules.contains(imported)) =>
                     {
                         self.bind_user_global(binding, imported, member);
                     }
-                    None => self.error_at_code(
+                    (None, None) => self.error_at_code(
                         alias.range,
                         codes::ATTRIBUTE,
                         format!("module '{imported}' does not export a function named '{member}'"),
@@ -9207,9 +9210,9 @@ impl<'a> Lowerer<'a> {
                 if not_ready {
                     continue;
                 }
-                let value = self
-                    .imported_user_global_expr(&binding, line, col)
-                    .expect("checked imported user global");
+                let Some(value) = self.imported_user_global_expr(&binding, line, col) else {
+                    continue;
+                };
                 if self.collect_initializer_segment
                     && self.initializer_deferred_modules.contains(&module)
                 {
@@ -13370,12 +13373,19 @@ impl<'a> Lowerer<'a> {
         fs: &mut FuncState,
         line: u32,
         col: u32,
-    ) -> HStmt {
+    ) -> Option<HStmt> {
         let is_and = matches!(boolean.op, ast::BoolOp::And);
         let (temp, temp_ref) = self.cmp_temp(fs, boolean.range);
         let mut body: Vec<HStmt> = Vec::new();
         let mut operands = boolean.values.iter();
-        let first = operands.next().expect("a boolean operator has operands");
+        let Some(first) = operands.next() else {
+            self.error_at_code(
+                boolean.range,
+                codes::GENERIC,
+                "malformed boolean expression",
+            );
+            return None;
+        };
         let base = fs.pending_guards.len();
         let value = self.expr(first, fs);
         let mut guards = fs.pending_guards.split_off(base);
@@ -13428,7 +13438,7 @@ impl<'a> Lowerer<'a> {
             line,
             col,
         });
-        HStmt {
+        Some(HStmt {
             kind: HStmtKind::If {
                 cond: HExpr {
                     kind: HExprKind::Const(Const::Bool(true)),
@@ -13441,7 +13451,7 @@ impl<'a> Lowerer<'a> {
             },
             line,
             col,
-        }
+        })
     }
 
     fn lower_stmt(&mut self, stmt: &ast::Stmt, fs: &mut FuncState) -> Option<HStmt> {
@@ -13871,7 +13881,7 @@ impl<'a> Lowerer<'a> {
                     });
                 }
                 if let ast::Expr::BoolOp(boolean) = &*s.test {
-                    return Some(self.lower_boolop_if(boolean, s, fs, line, col));
+                    return self.lower_boolop_if(boolean, s, fs, line, col);
                 }
                 let cond = self.expr(&s.test, fs);
                 // `if True:`/`if False:` from a literal: lowering the branch
@@ -16470,39 +16480,38 @@ impl<'a> Lowerer<'a> {
         // Named keywords and `**mapping` expansions keep their source order; a
         // `metaclass` keyword selects the metaclass instead of being
         // forwarded.
-        for action in keyword_actions {
-            match action {
-                ClassKeywordAction::Metaclass(value) => statements.push(HStmt {
-                    kind: HStmtKind::Assign {
-                        target: meta_local.expect("metaclass actions have a resolution slot"),
-                        value,
-                    },
-                    line,
-                    col,
-                }),
-                ClassKeywordAction::Named(key, value) => statements.push(HStmt {
-                    kind: HStmtKind::SetSubscript {
-                        object: ns_ref.clone(),
-                        index: HExpr {
-                            kind: HExprKind::Const(Const::Str(format!("\0class_kw:{key}"))),
-                            ty: Ty::Concrete(Type::Str),
-                            line,
-                            col,
+        if let Some(meta_local) = meta_local {
+            for action in keyword_actions {
+                match action {
+                    ClassKeywordAction::Metaclass(value) => statements.push(HStmt {
+                        kind: HStmtKind::Assign {
+                            target: meta_local,
+                            value,
                         },
-                        value,
-                    },
-                    line,
-                    col,
-                }),
-                ClassKeywordAction::Mapping(value) => {
-                    statements.push(self.class_keyword_mapping_stmt(
-                        fs,
-                        &ns_ref,
-                        value,
-                        meta_local.expect("metaclass actions have a resolution slot"),
                         line,
                         col,
-                    ));
+                    }),
+                    ClassKeywordAction::Named(key, value) => statements.push(HStmt {
+                        kind: HStmtKind::SetSubscript {
+                            object: ns_ref.clone(),
+                            index: HExpr {
+                                kind: HExprKind::Const(Const::Str(format!("\0class_kw:{key}"))),
+                                ty: Ty::Concrete(Type::Str),
+                                line,
+                                col,
+                            },
+                            value,
+                        },
+                        line,
+                        col,
+                    }),
+                    ClassKeywordAction::Mapping(value) => {
+                        statements.push(
+                            self.class_keyword_mapping_stmt(
+                                fs, &ns_ref, value, meta_local, line, col,
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -17120,10 +17129,9 @@ impl<'a> Lowerer<'a> {
             value = match decorator_binding_kind(decorator) {
                 Some(kind) => self.apply_binding_kind(value, kind, line, col),
                 None => {
+                    let temp = temp?;
                     let callee = HExpr {
-                        kind: HExprKind::Local(
-                            temp.expect("non-binding decorators are evaluated first"),
-                        ),
+                        kind: HExprKind::Local(temp),
                         ty: Ty::Concrete(Type::Any),
                         line,
                         col,
@@ -18924,7 +18932,9 @@ impl<'a> Lowerer<'a> {
             // body's own `__class__` cell is not the `nonlocal` target: the
             // outer function's cell is.
             if name.id.as_str() == "__class__" {
-                let class_ns = fs.class_ns.as_ref().expect("class body active");
+                let Some(class_ns) = fs.class_ns.as_ref() else {
+                    return;
+                };
                 if class_ns.global_class {
                     self.used_globals.insert("__class__".to_string());
                     out.push(HStmt {
@@ -21168,7 +21178,7 @@ impl<'a> Lowerer<'a> {
         let mut final_body: Vec<HStmt> = Vec::new();
         let innermost: Vec<HStmt> = match consumer {
             FusedGenexpConsumer::Sum => {
-                let acc = accum.expect("sum accumulator");
+                let acc = accum?;
                 init_body.push(HStmt {
                     kind: HStmtKind::Assign {
                         target: acc,
@@ -21213,7 +21223,7 @@ impl<'a> Lowerer<'a> {
                 }]
             }
             FusedGenexpConsumer::List | FusedGenexpConsumer::Tuple => {
-                let acc = accum.expect("list accumulator");
+                let acc = accum?;
                 init_body.push(HStmt {
                     kind: HStmtKind::Assign {
                         target: acc,
@@ -21327,9 +21337,9 @@ impl<'a> Lowerer<'a> {
                 }]
             }
             FusedGenexpConsumer::Min | FusedGenexpConsumer::Max => {
-                let acc = accum.expect("extremum accumulator");
-                let has = extremum_has.expect("extremum has flag");
-                let elem = extremum_elem.expect("extremum element temp");
+                let acc = accum?;
+                let has = extremum_has?;
+                let elem = extremum_elem?;
                 init_body.push(HStmt {
                     kind: HStmtKind::Assign {
                         target: acc,
@@ -22436,7 +22446,7 @@ impl<'a> Lowerer<'a> {
         local: LocalId,
         line: u32,
         col: u32,
-    ) -> HStmt {
+    ) -> Option<HStmt> {
         let ty = match self
             .functions
             .get(fs.fid as usize)
@@ -22446,13 +22456,9 @@ impl<'a> Lowerer<'a> {
             None => Ty::Concrete(Type::Any),
         };
         let value = self.local_read(fs, local, ty, line, col);
-        let ns = fs
-            .class_ns
-            .as_ref()
-            .map(|state| state.ns)
-            .expect("class-body loop target has a class namespace");
+        let ns = fs.class_ns.as_ref().map(|state| state.ns)?;
         let stored = self.mangle_member_name(fs, name);
-        class_namespace_store(ns, &stored, value, line, col)
+        Some(class_namespace_store(ns, &stored, value, line, col))
     }
 
     /// The per-iteration store of an attribute or subscript `for` target.
@@ -22607,7 +22613,9 @@ impl<'a> Lowerer<'a> {
                 });
             }
             if let Some(name) = class_target {
-                body.push(self.class_loop_store(fs, &name, var, line, col));
+                if let Some(store) = self.class_loop_store(fs, &name, var, line, col) {
+                    body.push(store);
+                }
             }
             if general {
                 // A general target (`tgt[0]`, `obj.attr`, ...): the hidden loop
@@ -22706,9 +22714,11 @@ impl<'a> Lowerer<'a> {
         for arg in &call.args {
             args.push(self.expr(arg, fs));
         }
-        let (start, stop, step) = match args.len() {
+        let arg_count = args.len();
+        let mut args = args.into_iter();
+        let (start, stop, step) = match arg_count {
             1 => {
-                let stop = args.pop().expect("one range argument");
+                let stop = args.next()?;
                 let start = HExpr {
                     kind: HExprKind::Const(Const::Int(0)),
                     ty: Ty::Concrete(Type::Int),
@@ -22719,14 +22729,16 @@ impl<'a> Lowerer<'a> {
             }
             2 => {
                 let step: Option<HExpr> = None;
-                let stop = args.pop().expect("range stop");
-                let start = args.pop().expect("range start");
+                let (Some(start), Some(stop)) = (args.next(), args.next()) else {
+                    return None;
+                };
                 (start, stop, step)
             }
             _ => {
-                let step = args.pop();
-                let stop = args.pop().expect("range stop");
-                let start = args.pop().expect("range start");
+                let (Some(start), Some(stop), step) = (args.next(), args.next(), args.next())
+                else {
+                    return None;
+                };
                 (start, stop, step)
             }
         };
@@ -22757,7 +22769,9 @@ impl<'a> Lowerer<'a> {
             });
         }
         if let Some(name) = class_target {
-            body.push(self.class_loop_store(fs, &name, var, line, col));
+            if let Some(store) = self.class_loop_store(fs, &name, var, line, col) {
+                body.push(store);
+            }
         }
         if general {
             // A general target over `range()`: the hidden counter local holds
@@ -24053,7 +24067,9 @@ impl<'a> Lowerer<'a> {
                         if let Some(name) = &class_name {
                             // `STORE_NAME` for the class namespace: the awaited
                             // item is published there on every iteration.
-                            after_item.push(self.class_loop_store(fs, name, local, line, col));
+                            if let Some(store) = self.class_loop_store(fs, name, local, line, col) {
+                                after_item.push(store);
+                            }
                         }
                     }
                     None => {
@@ -24848,8 +24864,7 @@ impl<'a> Lowerer<'a> {
                 // namespace first, then the enclosing globals/closure/builtins
                 // when the name is absent. `global` declarations are
                 // `LOAD_GLOBAL` and bypass the namespace entirely.
-                if fs.class_ns.is_some() {
-                    let state = fs.class_ns.as_ref().expect("class namespace checked above");
+                if let Some(state) = fs.class_ns.as_ref() {
                     // `global __class__` / `nonlocal __class__` in a class body
                     // bypass the class namespace, exactly like CPython's
                     // `LOAD_GLOBAL` / free-variable load. A `nonlocal
@@ -25496,7 +25511,9 @@ impl<'a> Lowerer<'a> {
                     return self.error_expr(e.range());
                 }
                 let mut iter = values.into_iter();
-                let mut acc = iter.next().expect("at least two boolean operands");
+                let Some(mut acc) = iter.next() else {
+                    return self.error_expr(e.range());
+                };
                 for rhs in iter {
                     let ty = self.infer.fresh();
                     acc = HExpr {
@@ -25553,7 +25570,10 @@ impl<'a> Lowerer<'a> {
                 {
                     let (term_line, term_col) = self.span(comparator.range());
                     let value = self.expr(comparator, fs);
-                    let left = lhs.take().expect("every comparison has a left operand");
+                    let Some(left) = lhs.take() else {
+                        self.error_at_code(c.range, codes::GENERIC, "malformed comparison");
+                        return self.error_expr(e.range());
+                    };
                     let (rhs, next_lhs) = if index < last {
                         let (target, bound) = self.cmp_temp(fs, comparator.range());
                         (
@@ -25584,7 +25604,10 @@ impl<'a> Lowerer<'a> {
                     lhs = next_lhs;
                 }
                 let mut terms = terms.into_iter();
-                let mut acc = terms.next().expect("at least one comparison term");
+                let Some(mut acc) = terms.next() else {
+                    self.error_at_code(c.range, codes::GENERIC, "malformed comparison");
+                    return self.error_expr(e.range());
+                };
                 for rhs in terms {
                     acc = HExpr {
                         kind: HExprKind::BoolOp {
@@ -25954,15 +25977,15 @@ impl<'a> Lowerer<'a> {
                     .class_ns
                     .as_ref()
                     .is_some_and(|state| state.globals.contains(name));
-                if fs.class_ns.is_some() && !class_global {
+                if let Some(ns) = fs
+                    .class_ns
+                    .as_ref()
+                    .filter(|_| !class_global)
+                    .map(|state| state.ns)
+                {
                     // A dynamic class body binds with `STORE_NAME`: the
                     // assignment expression stores the value in the class
                     // namespace (mangled for a private name) and yields it.
-                    let ns = fs
-                        .class_ns
-                        .as_ref()
-                        .map(|state| state.ns)
-                        .expect("class namespace checked above");
                     let mangled = self.mangle_member_name(fs, name);
                     let value = self.expr(&n.value, fs);
                     let (temp, temp_ref) = self.hidden_temp(fs, "$walrus", Type::Any);
@@ -26722,25 +26745,22 @@ impl<'a> Lowerer<'a> {
         // (CPython's `object.__format__` only falls back to `str()` when the
         // type does not override the slot). `{value!s}` reaches the same
         // runtime formatting path, which applies the conversion first.
-        let static_spec = fv.format_spec.as_deref().map(static_format_spec);
-
-        let spec_expr = match static_spec {
+        let spec_expr = match fv.format_spec.as_deref() {
             None => HExpr {
                 kind: HExprKind::Const(Const::Str(String::new())),
                 ty: Ty::Concrete(Type::Str),
                 line,
                 col,
             },
-            Some(Ok(text)) => HExpr {
-                kind: HExprKind::Const(Const::Str(text)),
-                ty: Ty::Concrete(Type::Str),
-                line,
-                col,
+            Some(spec) => match static_format_spec(spec) {
+                Ok(text) => HExpr {
+                    kind: HExprKind::Const(Const::Str(text)),
+                    ty: Ty::Concrete(Type::Str),
+                    line,
+                    col,
+                },
+                Err(()) => self.format_spec_expr(spec, fs),
             },
-            Some(Err(())) => {
-                let spec = fv.format_spec.as_deref().expect("dynamic spec is present");
-                self.format_spec_expr(spec, fs)
-            }
         };
         let conversion_expr = HExpr {
             kind: HExprKind::Const(Const::Int(conversion as i64)),
@@ -27766,8 +27786,8 @@ impl<'a> Lowerer<'a> {
         fs: &mut FuncState,
         line: u32,
         col: u32,
-    ) -> HExpr {
-        let state = fs.class_ns.as_ref().expect("a class body is active");
+    ) -> Option<HExpr> {
+        let state = fs.class_ns.as_ref()?;
         let namespace = state.ns;
         let escaped = state.escapes;
         let bound = state.bindings.contains(name);
@@ -27806,7 +27826,7 @@ impl<'a> Lowerer<'a> {
         // A body that never rewrites its namespace and never binds the name
         // cannot hold it, so the builtin is the only possible callee.
         if !escaped && !bound {
-            return direct;
+            return Some(direct);
         }
         let key = HExpr {
             kind: HExprKind::Const(Const::Str(name.to_string())),
@@ -27842,7 +27862,7 @@ impl<'a> Lowerer<'a> {
             line,
             col,
         };
-        HExpr {
+        Some(HExpr {
             kind: HExprKind::IfExp {
                 test: Box::new(present),
                 then: Box::new(namespace_call),
@@ -27851,7 +27871,7 @@ impl<'a> Lowerer<'a> {
             ty: self.infer.fresh(),
             line,
             col,
-        }
+        })
     }
 
     fn call_expr(
@@ -27966,7 +27986,11 @@ impl<'a> Lowerer<'a> {
                 && !call_has_dynamic_arguments(call)
             {
                 if let Some(builtin) = self.class_body_builtin_fallback(name_id, fs) {
-                    return self.class_body_frame_builtin_call(builtin, name_id, fs, line, col);
+                    if let Some(result) =
+                        self.class_body_frame_builtin_call(builtin, name_id, fs, line, col)
+                    {
+                        return result;
+                    }
                 }
             }
             if fs
@@ -28833,8 +28857,9 @@ impl<'a> Lowerer<'a> {
         // Locals, imports and user functions were handled above; a module-level
         // assignment to `open` (even later in the file) also shadows it.
         if name == "open" && !self.fn_ids.contains_key(name) && !self.unit_shadows_builtin(name) {
-            let spec =
-                stdlib::function("io", "open").expect("io.open is declared in the stdlib table");
+            let Some(spec) = stdlib::function("io", "open") else {
+                return self.error_expr(call.range);
+            };
             if !fs.is_module && self.module_arguments_defers_to_runtime(spec, call) {
                 let (callee_line, callee_col) = self.span(call.func.range());
                 let callee = HExpr {
@@ -28950,8 +28975,9 @@ impl<'a> Lowerer<'a> {
             if call_has_dynamic_arguments(call) {
                 return self.lower_dynamic_call(call, fs, line, col);
             }
-            let spec = stdlib::function("builtins", name)
-                .expect("attribute-only builtins are declared in the builtins table");
+            let Some(spec) = stdlib::function("builtins", name) else {
+                return self.error_expr(call.range);
+            };
             // CPython compiles a call with the wrong arity and raises
             // `TypeError` when it runs (`anext()`, `aiter()`, ... appear in
             // official tests inside `assertRaises`). Lower an invalid shape
@@ -29715,8 +29741,8 @@ impl<'a> Lowerer<'a> {
         }
         if !post_star.is_empty() {
             let (line, col) = self.span(call.range);
-            let prefix =
-                self.expr_to_tuple(star.take().expect("post-star needs a star"), line, col);
+            let star_expr = star.take()?;
+            let prefix = self.expr_to_tuple(star_expr, line, col);
             let suffix = HExpr {
                 kind: HExprKind::Tuple(post_star),
                 ty: Ty::Concrete(Type::Tuple),

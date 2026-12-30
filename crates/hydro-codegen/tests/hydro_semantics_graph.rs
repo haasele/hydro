@@ -1,4 +1,5 @@
 //! HS3: the runtime execution graph content is identical under JIT and AOT.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

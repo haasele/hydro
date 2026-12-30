@@ -12,6 +12,8 @@
 //! on top of the same parser, lowerer and type checker, preserving modules,
 //! import bindings and session globals between fragments.
 
+#![forbid(unsafe_code)]
+
 pub mod composables;
 pub mod config;
 pub mod conventions;
@@ -2199,12 +2201,13 @@ impl ModuleLoader {
         for (position, &index) in order.iter().enumerate() {
             new_index[index] = position;
         }
-        let mut slots: Vec<Option<LoadedModule>> = self.units.drain(..).map(Some).collect();
-        let mut reordered: Vec<LoadedModule> = Vec::with_capacity(count);
-        for &index in &order {
-            reordered.push(slots[index].take().expect("unit"));
-        }
-        for unit in &mut reordered {
+        let mut units: Vec<(usize, LoadedModule)> = std::mem::take(&mut self.units)
+            .into_iter()
+            .enumerate()
+            .collect();
+        units.sort_by_key(|(index, _)| new_index[*index]);
+        self.units = units.into_iter().map(|(_, unit)| unit).collect();
+        for unit in &mut self.units {
             unit.deps = unit.deps.iter().map(|dep| new_index[*dep]).collect();
             unit.deps.sort_unstable();
             unit.deps.dedup();
@@ -2224,7 +2227,6 @@ impl ModuleLoader {
         for (path, index) in loaded {
             self.loaded.insert(path, new_index[index]);
         }
-        self.units = reordered;
     }
 
     /// Places modules loaded after the entry module before the earliest unit
@@ -2240,9 +2242,8 @@ impl ModuleLoader {
     /// pass is `old_len - 1`. That index is derived here instead of being
     /// passed in: a caller's entry index goes stale as soon as an earlier pass
     /// reordered the units, and a stale index would overlap the old and new
-    /// ranges and drop a unit (`old unit` panic). The three consumed ranges —
-    /// `..old_len - 1`, `old_len - 1` and `old_len..` — partition every slot,
-    /// so each unit is taken exactly once.
+    /// ranges and drop a unit. The three ranges — `..old_len - 1`, `old_len - 1`
+    /// and `old_len..` — partition every unit.
     fn reorder_preloaded(&mut self, old_len: usize) {
         let old_entry = old_len - 1;
         let new_count = self.units.len() - old_len;
@@ -2270,25 +2271,16 @@ impl ModuleLoader {
         let old_units_len = old_len - 1;
         insert = insert.min(old_units_len);
 
-        let mut slots: Vec<Option<LoadedModule>> = self.units.drain(..).map(Some).collect();
-        let entry_unit = slots[old_entry].take().expect("entry unit");
-        let new_units: Vec<LoadedModule> = slots[old_len..]
-            .iter_mut()
-            .map(|slot| slot.take().expect("preloaded unit"))
-            .collect();
-        let mut old_units: Vec<Option<LoadedModule>> = slots[..old_units_len]
-            .iter_mut()
-            .map(|slot| slot.take())
-            .collect();
-        let mut ordered: Vec<LoadedModule> = Vec::with_capacity(old_len + new_count);
-        for unit in old_units.iter_mut().take(insert) {
-            ordered.push(unit.take().expect("old unit"));
-        }
+        let mut units = std::mem::take(&mut self.units);
+        let new_units = units.split_off(old_len);
+        let entry_unit = units.split_off(old_entry);
+        let mut old_units = units;
+        let old_tail = old_units.split_off(insert);
+        let mut ordered = Vec::with_capacity(old_len + new_count);
+        ordered.extend(old_units);
         ordered.extend(new_units);
-        for unit in old_units.iter_mut().skip(insert) {
-            ordered.push(unit.take().expect("old unit"));
-        }
-        ordered.push(entry_unit);
+        ordered.extend(old_tail);
+        ordered.extend(entry_unit);
 
         let map = |index: usize| -> usize {
             if index == old_entry {

@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 use crate::exc::{INDEX_ERROR, TYPE_ERROR};
 use crate::modules::helpers::test_support::*;

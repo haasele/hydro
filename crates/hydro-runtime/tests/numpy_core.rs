@@ -8,6 +8,7 @@
 //! These tests drive the public ABI exactly like generated code: module
 //! globals through `hydro_global_set`, deferred import bindings through
 //! `hydro_deferred_import`, and attribute reads through `hydro_getattr`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::{LazyLock, Mutex, MutexGuard};
 

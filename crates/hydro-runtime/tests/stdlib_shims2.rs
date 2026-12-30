@@ -4,6 +4,7 @@
 //!
 //! The tests drive the public runtime ABI exactly like generated code and pin
 //! both the implemented behavior and the explicitly unsupported names.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::*;
 

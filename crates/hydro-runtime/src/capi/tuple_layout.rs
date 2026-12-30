@@ -66,16 +66,16 @@ pub(crate) const TUPLE_ITEMS_OFFSET: usize = 32;
 /// it.
 pub(crate) const TUPLE_HASH_UNSET: isize = -1;
 
-/// Number of bytes the inline item array of a tuple with `count` items takes.
-pub(crate) fn tuple_items_size(count: usize) -> usize {
-    count
-        .checked_mul(std::mem::size_of::<usize>())
-        .expect("tuple item array size overflow")
+/// Number of bytes the inline item array of a tuple with `count` items takes,
+/// or `None` when the array is too large to represent.
+pub(crate) fn tuple_items_size(count: usize) -> Option<usize> {
+    count.checked_mul(std::mem::size_of::<usize>())
 }
 
-/// Offset of a tuple's `ShimKind` payload, just past the inline item array.
-pub(crate) fn tuple_kind_offset(count: usize) -> usize {
-    TUPLE_ITEMS_OFFSET + tuple_items_size(count)
+/// Offset of a tuple's `ShimKind` payload, just past the inline item array, or
+/// `None` when the offset is too large to represent.
+pub(crate) fn tuple_kind_offset(count: usize) -> Option<usize> {
+    TUPLE_ITEMS_OFFSET.checked_add(tuple_items_size(count)?)
 }
 
 /// Offset of the first inline byte (`PyBytesObject.ob_sval`, after `ob_shash`).
@@ -222,7 +222,10 @@ mod tests {
         assert_eq!(VAR_HEAD_SIZE, 24);
         assert_eq!(PREFIX_SIZE, 32);
         assert_eq!(TUPLE_ITEMS_OFFSET, 32);
-        assert_eq!(tuple_kind_offset(0), PREFIX_SIZE);
-        assert_eq!(tuple_kind_offset(3), 32 + 3 * std::mem::size_of::<usize>());
+        assert_eq!(tuple_kind_offset(0), Some(PREFIX_SIZE));
+        assert_eq!(
+            tuple_kind_offset(3),
+            Some(32 + 3 * std::mem::size_of::<usize>())
+        );
     }
 }

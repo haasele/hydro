@@ -272,33 +272,19 @@ impl ArgValues {
         }
     }
 
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut i64> {
+        match self {
+            Self::Empty => None,
+            Self::One(value) => (index == 0).then_some(value),
+            Self::Many(values) => values.get_mut(index),
+        }
+    }
+
     pub(crate) fn iter(&self) -> ArgValuesIter<'_> {
         match self {
             Self::Empty => ArgValuesIter::Empty,
             Self::One(value) => ArgValuesIter::One(Some(value).into_iter()),
             Self::Many(values) => ArgValuesIter::Many(values.iter()),
-        }
-    }
-}
-
-impl std::ops::Index<usize> for ArgValues {
-    type Output = i64;
-
-    fn index(&self, index: usize) -> &i64 {
-        self.get(index).expect("arg_values index out of range")
-    }
-}
-
-impl std::ops::IndexMut<usize> for ArgValues {
-    fn index_mut(&mut self, index: usize) -> &mut i64 {
-        match self {
-            Self::Empty => panic!("arg_values index out of range"),
-            Self::One(_) if index == 0 => match self {
-                Self::One(value) => value,
-                _ => unreachable!(),
-            },
-            Self::Many(values) => &mut values.as_mut_slice()[index],
-            _ => panic!("arg_values index out of range"),
         }
     }
 }
@@ -346,15 +332,8 @@ impl<T> LazyVec<T> {
     }
 
     pub(crate) fn iter_mut(&mut self) -> std::slice::IterMut<'_, T> {
-        if self.0.is_none() {
-            self.0 = Some(Box::new(BoxedVec(Vec::new())));
-        }
-        self.0
-            .as_mut()
-            .expect("present")
-            .0
-            .as_mut_slice()
-            .iter_mut()
+        let values = self.0.get_or_insert_with(|| Box::new(BoxedVec(Vec::new())));
+        values.0.as_mut_slice().iter_mut()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -372,6 +351,10 @@ impl<T> LazyVec<T> {
             .push(value);
     }
 
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        self.0.as_mut().and_then(|values| values.0.get_mut(index))
+    }
+
     pub(crate) fn retain(&mut self, predicate: impl FnMut(&T) -> bool) {
         if let Some(values) = self.0.as_mut() {
             values.0.retain(predicate);
@@ -384,23 +367,6 @@ impl<T> std::ops::Deref for LazyVec<T> {
 
     fn deref(&self) -> &[T] {
         self.as_slice()
-    }
-}
-
-impl<T> std::ops::Index<usize> for LazyVec<T> {
-    type Output = T;
-
-    fn index(&self, index: usize) -> &T {
-        &self.as_slice()[index]
-    }
-}
-
-impl<T> std::ops::IndexMut<usize> for LazyVec<T> {
-    fn index_mut(&mut self, index: usize) -> &mut T {
-        if self.0.is_none() {
-            self.0 = Some(Box::new(BoxedVec(Vec::new())));
-        }
-        &mut self.0.as_mut().expect("present").0[index]
     }
 }
 
@@ -2065,7 +2031,11 @@ fn group_repr_named(name: &str, data: &ExcData) -> String {
         value::to_string(saved)
     } else {
         let children = group_children(data).unwrap_or_default();
-        let list_form = data.arg_values.len() == 2 && value::as_list(data.arg_values[1]).is_some();
+        let list_form = data.arg_values.len() == 2
+            && data
+                .arg_values
+                .get(1)
+                .is_some_and(|value| value::as_list(*value).is_some());
         if list_form {
             value::repr(value::list_new(children))
         } else {
@@ -2510,20 +2480,18 @@ impl FrameStack {
     /// Returns the uninitialised slot for the next activation, spilling to
     /// heap storage when the inline array is full.
     #[inline]
-    pub(crate) fn push_uninit(&mut self) -> &mut MaybeUninit<Activation> {
+    pub(crate) fn push_uninit(&mut self) -> Option<&mut MaybeUninit<Activation>> {
         if self.inline_len < INLINE_FRAMES {
             let index = self.inline_len;
             self.inline_len = index + 1;
             // SAFETY: the branch guarantees `index < INLINE_FRAMES`.
-            return unsafe { self.inline.get_unchecked_mut(index) };
+            return Some(unsafe { self.inline.get_unchecked_mut(index) });
         }
         if self.inline_len == INLINE_FRAMES {
             self.spill_to_heap();
         }
         self.heap.push(MaybeUninit::uninit());
-        self.heap
-            .last_mut()
-            .expect("just pushed an activation slot")
+        self.heap.last_mut()
     }
 
     #[inline]
@@ -3434,7 +3402,9 @@ fn enter_activation(meta: *const FrameMeta, base: *mut i64, bind: bool) -> bool 
         } else {
             unsafe { &mut *active }
         };
-        let slot = stack.push_uninit();
+        let Some(slot) = stack.push_uninit() else {
+            return Err((current_line, file));
+        };
         // SAFETY: the slot is uninitialised storage for one activation; every
         // field is written before the stack length makes it observable.
         unsafe {
@@ -3482,7 +3452,9 @@ fn enter_activation(meta: *const FrameMeta, base: *mut i64, bind: bool) -> bool 
                 } else {
                     unsafe { &mut *active }
                 };
-                let slot = stack.push_uninit();
+                let Some(slot) = stack.push_uninit() else {
+                    return;
+                };
                 // SAFETY: the slot is uninitialised storage for one activation;
                 // every field is written before the stack length makes it
                 // observable.
@@ -4206,7 +4178,7 @@ pub(crate) fn frame_attr(frame: i64, name: &str) -> Option<i64> {
         ),
         // CPython reports the last instruction index; the runtime keeps no
         // bytecode, so the conventional "no instruction" value is truthful.
-        "f_lasti" => Some(value::encode_int(-1).expect("fits")),
+        "f_lasti" => Some(crate::ops::int_result(-1)),
         "f_trace" => Some(*data.trace.lock().unwrap_or_else(|p| p.into_inner())),
         "f_trace_lines" => Some(value::bool_value(data.trace_lines.load(Ordering::Relaxed))),
         "f_trace_opcodes" => Some(value::bool_value(
@@ -4410,8 +4382,7 @@ pub(crate) fn current_frames() -> i64 {
     };
     let dict = value::dict_new(Vec::new());
     let dict_root = crate::heap::root_values(&[dict]);
-    let ident = value::encode_int(crate::heap::current_thread_id())
-        .expect("thread identifiers fit in a tagged integer");
+    let ident = crate::ops::int_result(crate::heap::current_thread_id());
     let frame = frame_object(data);
     let entry_root = crate::heap::root_values(&[ident, frame]);
     crate::container::dict_set(dict, ident, frame);
@@ -4610,7 +4581,7 @@ fn traceback_entry(next: i64, frame: i64, lineno: u32) -> i64 {
     let traceback = value::instance_new(class);
     let traceback_roots = crate::heap::root_values(&[traceback]);
     let line = value::encode_int(i64::from(lineno)).unwrap_or(NONE);
-    let lasti = value::encode_int(-1).expect("-1 fits in a tagged int");
+    let lasti = crate::ops::int_result(-1);
     value::instance_setattr(traceback, "tb_frame".to_string(), frame);
     value::instance_setattr(traceback, "tb_lineno".to_string(), line);
     value::instance_setattr(traceback, "tb_lasti".to_string(), lasti);
@@ -8735,8 +8706,8 @@ pub(crate) fn exception_setattr(object: i64, name: &str, new_value: i64) -> Opti
             // stored, exactly like CPython's member slot.
             let text = value::to_string(new_value);
             let repr = value::repr(new_value);
-            if !data.arg_values.is_empty() {
-                data.arg_values[0] = new_value;
+            if let Some(slot) = data.arg_values.get_mut(0) {
+                *slot = new_value;
             } else {
                 data.arg_values = vec![new_value].into();
             }
@@ -8745,8 +8716,8 @@ pub(crate) fn exception_setattr(object: i64, name: &str, new_value: i64) -> Opti
             } else {
                 data.args = vec![text];
             }
-            if !data.arg_reprs.is_empty() {
-                data.arg_reprs[0] = repr;
+            if let Some(slot) = data.arg_reprs.get_mut(0) {
+                *slot = repr;
             } else {
                 data.arg_reprs = vec![repr].into();
             }

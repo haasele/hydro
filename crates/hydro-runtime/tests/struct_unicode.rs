@@ -5,6 +5,7 @@
 //! `_struct`/`unicodedata` are added to `stdlib::MODULES`, `_struct` exposes
 //! `Struct` and `error` as class values, and `struct_mod::class_value` runs
 //! before the function table in `module_get_named`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::*;
 

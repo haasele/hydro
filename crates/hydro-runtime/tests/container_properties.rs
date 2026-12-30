@@ -4,6 +4,7 @@
 //! sets and tuples. Every runtime operation is mirrored by a Rust model and the
 //! observable state (`len`, subscripts, membership, iteration) is compared
 //! after each step. No external crates or randomized test framework.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;

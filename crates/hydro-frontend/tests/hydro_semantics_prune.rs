@@ -1,5 +1,6 @@
 //! HS5: reachability, report determinism, opt-outs and Python-compatible
 //! invariance for graph-based dead-code pruning.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeSet;
 use std::fs;

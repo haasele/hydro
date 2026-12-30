@@ -3327,8 +3327,11 @@ fn ordereddict_method(name: &str, args: &[i64]) -> i64 {
                 return type_error(&container::unhashable_message(unhashable));
             }
             let default = args.get(2).copied().unwrap_or(NONE);
-            match value::as_dict(data).and_then(|pairs| container::dict_find(pairs, key)) {
-                Some(position) => value::as_dict(data).expect("checked")[position].1,
+            let Some(pairs) = value::as_dict(data) else {
+                return default;
+            };
+            match container::dict_find(pairs, key) {
+                Some(position) => pairs.get(position).map_or(default, |&(_, item)| item),
                 None => default,
             }
         }
@@ -3363,13 +3366,15 @@ fn ordereddict_method(name: &str, args: &[i64]) -> i64 {
             };
             let last = args.get(1).copied().is_none_or(value::truthy);
             let mut pairs = ordereddict_pairs(obj);
-            if pairs.is_empty() {
-                return exc::raise_with_message(KEY_ERROR, "dictionary is empty");
-            }
-            let (key, item) = if last {
-                pairs.pop().expect("non-empty")
+            let pair = if last {
+                pairs.pop()
+            } else if pairs.is_empty() {
+                None
             } else {
-                pairs.remove(0)
+                Some(pairs.remove(0))
+            };
+            let Some((key, item)) = pair else {
+                return exc::raise_with_message(KEY_ERROR, "dictionary is empty");
             };
             ordereddict_store(obj, pairs);
             value::tuple_new(vec![key, item])

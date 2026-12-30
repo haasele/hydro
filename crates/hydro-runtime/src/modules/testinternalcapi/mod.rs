@@ -473,7 +473,15 @@ fn write_perf_map_entry(args: &[i64]) -> i64 {
             }
         }
     }
-    let file = guard.as_mut().expect("perf map file is open");
+    let file = match guard.as_mut() {
+        Some(file) => file,
+        None => {
+            return exc::raise_with_message(
+                exc::OS_ERROR,
+                "cannot write the perf map: file is not open",
+            )
+        }
+    };
     match writeln!(file, "{address:x} {size:x} {name}") {
         Ok(()) => num(0),
         Err(error) => exc::raise_with_message(

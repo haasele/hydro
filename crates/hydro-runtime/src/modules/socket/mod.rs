@@ -7229,7 +7229,7 @@ fn send_to(state: &SocketState, args: &[i64]) -> i64 {
     if flags != 0 {
         return os_error("[Errno 95] sendto() flags are not supported");
     }
-    if udp.is_none() {
+    let Some(udp) = udp else {
         #[cfg(unix)]
         {
             match fast_send_to(state, data, addr) {
@@ -7269,8 +7269,7 @@ fn send_to(state: &SocketState, args: &[i64]) -> i64 {
             Ok(written) => encode_int(written as i64),
             Err(error) => map_net_error(error, timeout),
         };
-    }
-    let udp = udp.expect("slow datagram target");
+    };
     if let Err(err) = prepare_udp(&udp, timeout, false) {
         return err;
     }

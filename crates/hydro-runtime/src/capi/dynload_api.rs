@@ -157,11 +157,11 @@ unsafe fn ensure_parser(parser: *mut PyArgParser) -> bool {
     let mut custom = (*parser).custom_msg;
     if !(*parser).format.is_null() {
         let text = read_c_string((*parser).format);
-        if text.contains(':') {
+        if let Some(index) = text.find(':') {
             // The text after ':' is the function name. It lives inside the
             // static format string, so handing out a pointer into that same
             // allocation is sound.
-            fname = (*parser).format.add(text.find(':').unwrap() + 1);
+            fname = (*parser).format.add(index + 1);
             custom = ptr::null();
         } else if let Some(index) = text.find(';') {
             custom = (*parser).format.add(index + 1);

@@ -146,8 +146,9 @@ mod unix {
         append_history: AppendHistoryFn,
         /// Address of `const char *rl_completer_word_break_characters`.
         word_break: *mut *mut c_char,
-        /// The `rl_readline_name` value; kept alive for the program lifetime.
-        _name: CString,
+        /// The `rl_readline_name` value; the static literal lives for the
+        /// program lifetime.
+        _name: &'static CStr,
     }
 
     // SAFETY: after `open` no field is mutated and every function pointer is
@@ -163,7 +164,7 @@ mod unix {
 
     /// CPython's default completion word delimiters, installed at load time so
     /// `get_completer_delims()` matches CPython out of the box.
-    const DEFAULT_DELIMS: &str = " \t\n`~!@#$%^&*()-=+[{]}\\|;:'\",<>/?";
+    const DEFAULT_DELIMS: &CStr = c" \t\n`~!@#$%^&*()-=+[{]}\\|;:'\",<>/?";
 
     /// Owns the delimiter string readline keeps a pointer to.
     static DELIMS: Mutex<Option<CString>> = Mutex::new(None);
@@ -307,7 +308,7 @@ mod unix {
         let word_break = required!(word_break);
         let readline_name_slot = required!(readline_name_slot);
 
-        let name = CString::new("hydro").expect("static string has no NUL");
+        let name = c"hydro";
         *(readline_name_slot as *mut *mut c_char) = name.as_ptr() as *mut c_char;
 
         // `rl_initialize` would otherwise run lazily on the first input; doing
@@ -316,13 +317,9 @@ mod unix {
         // initializer resets the completion defaults.
         let _ = initialize();
 
-        // Install CPython's word delimiters. Readline keeps the pointer, so
-        // the bytes live in `DELIMS` for the program lifetime.
-        let delimiters = CString::new(DEFAULT_DELIMS).expect("static string has no NUL");
-        *(word_break as *mut *mut c_char) = delimiters.as_ptr() as *mut c_char;
-        if let Ok(mut slot) = DELIMS.lock() {
-            *slot = Some(delimiters);
-        }
+        // Install CPython's word delimiters. The static literal lives for the
+        // program lifetime, so readline's stored pointer stays valid.
+        *(word_break as *mut *mut c_char) = DEFAULT_DELIMS.as_ptr() as *mut c_char;
 
         // Install the completion dispatcher. It checks the thread-local
         // completer on every attempt and returns NULL when none is set.
@@ -591,7 +588,7 @@ mod unix {
             return unavailable();
         };
         let prompt = if args.is_empty() {
-            CString::new("").expect("empty string has no NUL")
+            CString::default()
         } else {
             match text_argument(args[0], "readline") {
                 Ok(prompt) => prompt,

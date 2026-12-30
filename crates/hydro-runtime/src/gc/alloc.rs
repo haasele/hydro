@@ -147,8 +147,10 @@ const _: () = assert!(
 
 /// Exact layout used by the large fallback (size 0 becomes 1).
 fn large_layout(layout: Layout) -> Layout {
-    Layout::from_size_align(layout.size().max(1), layout.align().max(MIN_ALIGN))
-        .expect("large payload layout does not fit in usize")
+    match Layout::from_size_align(layout.size().max(1), layout.align().max(MIN_ALIGN)) {
+        Ok(large) => large,
+        Err(_) => handle_alloc_error(layout),
+    }
 }
 
 /// One system allocation holding `slab_objects` contiguous cells of `size`
@@ -227,12 +229,14 @@ impl ClassPool {
     #[cold]
     #[inline(never)]
     fn grow(&mut self) -> *mut u8 {
-        let bytes = self
-            .stride
-            .checked_mul(self.slab_objects)
-            .expect("slab size does not fit in usize");
-        let layout =
-            Layout::from_size_align(bytes, CLASS_ALIGN).expect("slab layout does not fit in usize");
+        let bytes = match self.stride.checked_mul(self.slab_objects) {
+            Some(bytes) => bytes,
+            None => handle_alloc_error(Layout::new::<u8>()),
+        };
+        let layout = match Layout::from_size_align(bytes, CLASS_ALIGN) {
+            Ok(layout) => layout,
+            Err(_) => handle_alloc_error(Layout::new::<u8>()),
+        };
         // SAFETY: `layout` has a non-zero size (`slab_objects >= 1`).
         let base = unsafe { alloc(layout) };
         if base.is_null() {

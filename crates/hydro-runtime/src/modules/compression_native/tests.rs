@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 
 // Reference vectors produced by CPython 3.14.9 (`bz2`/`lzma` on the

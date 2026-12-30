@@ -5,6 +5,7 @@
 //! functions through `hydro_module_call`, constants through `hydro_module_get`,
 //! classes through `hydro_call`, and attributes through `hydro_getattr`/
 //! `hydro_setattr`. Every negative case pins the pending exception tag.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::{LazyLock, Mutex, MutexGuard};
 

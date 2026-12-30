@@ -3,6 +3,7 @@
 //! runtime `ast` node/parse surface.
 //!
 //! Every test drives the public runtime ABI like generated code does.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::{LazyLock, Mutex, MutexGuard};
 

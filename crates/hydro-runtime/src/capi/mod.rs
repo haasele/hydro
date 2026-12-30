@@ -1180,6 +1180,23 @@ pub(crate) fn new_object(kind: ShimKind) -> *mut ShimObject {
     }))
 }
 
+/// Aborts when a handle cannot be allocated or its layout overflows.
+///
+/// Layouts come from live vector lengths and live handles, so overflow is not
+/// reachable for valid objects; the allocator's own OOM abort is the fallback
+/// if a caller violates that invariant.
+fn allocation_failure() -> ! {
+    std::alloc::handle_alloc_error(std::alloc::Layout::new::<ShimKind>())
+}
+
+/// Heap layout for a handle allocation of `size` bytes.
+fn handle_allocation_layout(size: usize) -> std::alloc::Layout {
+    match std::alloc::Layout::from_size_align(size, std::mem::align_of::<ShimKind>()) {
+        Ok(layout) => layout,
+        Err(_) => allocation_failure(),
+    }
+}
+
 /// Creates a tuple with its item pointers stored inline.
 ///
 /// The allocation is `PyTupleObject`-shaped: `PyVarObject`, `ob_hash` and the
@@ -1188,9 +1205,15 @@ pub(crate) fn new_object(kind: ShimKind) -> *mut ShimObject {
 /// instead of the `kind` field for tuples.
 pub(crate) fn new_tuple(items: Vec<usize>) -> *mut ShimObject {
     let count = items.len();
-    let size = tuple_layout::tuple_kind_offset(count) + std::mem::size_of::<ShimKind>();
-    let layout = std::alloc::Layout::from_size_align(size, std::mem::align_of::<ShimKind>())
-        .expect("tuple allocation size is representable");
+    let kind_offset = match tuple_layout::tuple_kind_offset(count) {
+        Some(offset) => offset,
+        None => allocation_failure(),
+    };
+    let size = match kind_offset.checked_add(std::mem::size_of::<ShimKind>()) {
+        Some(size) => size,
+        None => allocation_failure(),
+    };
+    let layout = handle_allocation_layout(size);
     // SAFETY: `layout` has a non-zero size (`ShimKind` is non-empty).
     let memory = unsafe { std::alloc::alloc(layout) } as *mut ShimObject;
     if memory.is_null() {
@@ -1218,8 +1241,7 @@ pub(crate) fn new_tuple(items: Vec<usize>) -> *mut ShimObject {
         );
         let items_pointer = (memory as *mut u8).add(tuple_layout::TUPLE_ITEMS_OFFSET) as *mut usize;
         ptr::copy_nonoverlapping(items.as_ptr(), items_pointer, count);
-        let kind_pointer =
-            (memory as *mut u8).add(tuple_layout::tuple_kind_offset(count)) as *mut ShimKind;
+        let kind_pointer = (memory as *mut u8).add(kind_offset) as *mut ShimKind;
         ptr::write(kind_pointer, ShimKind::Tuple(TupleItems::new(memory)));
     }
     memory
@@ -1281,12 +1303,18 @@ unsafe fn kind_offset(object: *mut ShimObject) -> usize {
     // SAFETY: as above. For tuples and bytes it describes the inline content.
     let count = unsafe { (*object).ob_size.load(Ordering::Relaxed) }.max(0) as usize;
     if type_object == ptr::addr_of_mut!(types::BYTES_TYPE) {
-        return tuple_layout::bytes_kind_offset(count).expect("a live bytes handle has a layout");
+        return match tuple_layout::bytes_kind_offset(count) {
+            Some(offset) => offset,
+            None => allocation_failure(),
+        };
     }
     if type_object == ptr::addr_of_mut!(types::TUPLE_TYPE)
         || dynload_api::is_structseq_type(type_object)
     {
-        return tuple_layout::tuple_kind_offset(count);
+        return match tuple_layout::tuple_kind_offset(count) {
+            Some(offset) => offset,
+            None => allocation_failure(),
+        };
     }
     tuple_layout::PREFIX_SIZE
 }
@@ -1353,11 +1381,11 @@ fn object_layout(object: *mut ShimObject) -> std::alloc::Layout {
     if offset == tuple_layout::PREFIX_SIZE {
         return std::alloc::Layout::new::<ShimObject>();
     }
-    std::alloc::Layout::from_size_align(
-        offset + std::mem::size_of::<ShimKind>(),
-        std::mem::align_of::<ShimKind>(),
-    )
-    .expect("a live handle has a valid layout")
+    let size = match offset.checked_add(std::mem::size_of::<ShimKind>()) {
+        Some(size) => size,
+        None => allocation_failure(),
+    };
+    handle_allocation_layout(size)
 }
 
 /// Capsule name marking a shim weak reference.
@@ -1927,8 +1955,10 @@ static INTERNED: LazyLock<InternedConstants> = LazyLock::new(|| {
         c_text: Some(CString::default()),
         raw: None,
     })) as usize;
-    let empty_bytes =
-        make_immortal(allocate_bytes(0).expect("the empty bytes object is allocatable")) as usize;
+    let empty_bytes = make_immortal(match allocate_bytes(0) {
+        Some(object) => object,
+        None => allocation_failure(),
+    }) as usize;
     let empty_tuple = make_immortal(new_tuple(Vec::new())) as usize;
     InternedConstants {
         ints,

@@ -79,13 +79,19 @@ const PLATFORM_UNAME_FIELDS: [&str; 6] = [
 /// `uname_result.__len__`: always five fields.
 pub(crate) extern "C" fn uname_len(_argv: *const i64) -> i64 {
     // 5 always fits the tagged-integer range.
-    value::encode_int(UNAME_FIELDS.len() as i64).expect("five is a tagged int")
+    match value::encode_int(UNAME_FIELDS.len() as i64) {
+        Some(len) => len,
+        None => exc::raise_with_message(OVERFLOW_ERROR, "integer overflow"),
+    }
 }
 
 /// `platform.uname_result.__len__`: always six fields.
 pub(crate) extern "C" fn platform_uname_len(_argv: *const i64) -> i64 {
     // 6 always fits the tagged-integer range.
-    value::encode_int(PLATFORM_UNAME_FIELDS.len() as i64).expect("six is a tagged int")
+    match value::encode_int(PLATFORM_UNAME_FIELDS.len() as i64) {
+        Some(len) => len,
+        None => exc::raise_with_message(OVERFLOW_ERROR, "integer overflow"),
+    }
 }
 
 /// `uname_result.__getitem__`: positional access and negative indices.

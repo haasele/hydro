@@ -1,6 +1,7 @@
 //! Integration tests for `argparse`, `collections.defaultdict` and `re`.
 //!
 //! The tests drive the public runtime ABI exactly like generated code.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::*;
 

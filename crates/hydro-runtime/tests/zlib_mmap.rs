@@ -16,6 +16,7 @@
 //! `m[a:b]` is exercised through the `__getitem__`/`__setitem__` methods that
 //! `mmap.mmap` installs, which is the same code path `container::subscript`
 //! takes for an integer index.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;

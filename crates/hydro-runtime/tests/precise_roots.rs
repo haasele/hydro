@@ -4,6 +4,7 @@
 //! the per-thread snapshot keys are isolated. The ABI entry points are
 //! exercised directly; the snapshot/save/restore API is exercised through the
 //! hidden `precise_roots` re-export that the collector integration shares.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::{
     hydro_gc_frame_pop, hydro_gc_frame_push, hydro_gc_frame_used, hydro_gc_scope_pop,

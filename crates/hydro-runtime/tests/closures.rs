@@ -1,5 +1,8 @@
 //! Runtime ABI tests for closures: wrapped entry points receive captured
 //! values followed by user arguments, and the collector keeps captures alive.
+// Test helpers call the runtime C ABI directly.
+#![allow(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::{
     hydro_binop, hydro_call, hydro_cell_get, hydro_cell_new, hydro_cell_set, hydro_closure_new,

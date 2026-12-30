@@ -8,6 +8,9 @@
 //! POSIX semaphores are identified by a process-unique name. Each name has a
 //! drop guard that removes it with `_multiprocessing.sem_unlink`, so a failing
 //! assertion never leaves state behind for another test.
+// Test helpers call the runtime C ABI directly.
+#![allow(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;

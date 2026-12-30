@@ -1,5 +1,6 @@
 //! HS5: soundness oracle against the runtime execution graph, JIT/AOT parity
 //! and AOT size regression coverage.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeSet;
 use std::fs;

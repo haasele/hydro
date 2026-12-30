@@ -4,6 +4,9 @@
 //! Runtime symbols are resolved from `hydro_runtime::abi` for the JIT and by the
 //! linker for AOT. The exact ABI is documented in `docs/ARCHITECTURE.md` §3.
 
+// Calling a finalized Cranelift JIT entry point requires transmuting its raw code pointer.
+#![allow(unsafe_code)]
+
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 

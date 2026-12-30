@@ -356,18 +356,24 @@ impl<'a> StringParser<'a> {
         }
     }
 
-    fn parse_octet(&mut self, first: char) -> char {
+    fn parse_octet(&mut self, first: char) -> Result<char, LexicalError> {
         let mut octet_content = String::new();
         octet_content.push(first);
         while octet_content.len() < 3 {
             if let Some('0'..='7') = self.peek() {
-                octet_content.push(self.next_char().unwrap())
+                if let Some(c) = self.next_char() {
+                    octet_content.push(c);
+                } else {
+                    break;
+                }
             } else {
                 break;
             }
         }
-        let value = u32::from_str_radix(&octet_content, 8).unwrap();
-        char::from_u32(value).unwrap()
+        let value = u32::from_str_radix(&octet_content, 8)
+            .map_err(|_| LexicalError::new(LexicalErrorType::UnicodeError, self.get_pos()))?;
+        char::from_u32(value)
+            .ok_or_else(|| LexicalError::new(LexicalErrorType::UnicodeError, self.get_pos()))
     }
 
     fn parse_unicode_name(&mut self) -> Result<char, LexicalError> {
@@ -412,7 +418,7 @@ impl<'a> StringParser<'a> {
                     'r' => '\r',
                     't' => '\t',
                     'v' => '\x0b',
-                    o @ '0'..='7' => self.parse_octet(o),
+                    o @ '0'..='7' => self.parse_octet(o)?,
                     'x' => self.parse_unicode_literal(2)?,
                     'u' if !self.kind.is_any_bytes() => self.parse_unicode_literal(4)?,
                     'U' if !self.kind.is_any_bytes() => self.parse_unicode_literal(8)?,
@@ -892,10 +898,11 @@ impl<'a> StringParser<'a> {
     fn parse_template(&mut self) -> Result<TemplateString, LexicalError> {
         use FStringErrorType::*;
         let mut part_start = self.get_pos();
-        let mut strings = vec![TemplateConstant {
+        let mut strings = Vec::new();
+        let mut current = TemplateConstant {
             value: String::new(),
             range: TextRange::empty(part_start),
-        }];
+        };
         let mut interpolations = Vec::new();
 
         while let Some(&ch) = self.peek() {
@@ -904,43 +911,31 @@ impl<'a> StringParser<'a> {
                     self.next_char();
                     if let Some('{') = self.peek() {
                         self.next_char();
-                        strings
-                            .last_mut()
-                            .expect("template always starts with a string part")
-                            .value
-                            .push('{');
+                        current.value.push('{');
                         continue;
                     }
                     let brace_start = self.get_pos() - TextSize::from(1);
-                    if let Some(last) = strings.last_mut() {
-                        last.range = TextRange::new(part_start, brace_start);
-                    }
+                    current.range = TextRange::new(part_start, brace_start);
                     let field = self.parse_field(0)?;
                     if field.self_documenting {
-                        let last = strings
-                            .last_mut()
-                            .expect("template always starts with a string part");
-                        last.value.push_str(&field.expression);
-                        last.value.push('=');
-                        last.value.push_str(&field.trailing);
+                        current.value.push_str(&field.expression);
+                        current.value.push('=');
+                        current.value.push_str(&field.trailing);
                     }
                     let interpolation = self.template_interpolation(field, brace_start)?;
                     interpolations.push(interpolation);
+                    strings.push(current);
                     part_start = self.get_pos();
-                    strings.push(TemplateConstant {
+                    current = TemplateConstant {
                         value: String::new(),
                         range: TextRange::empty(part_start),
-                    });
+                    };
                 }
                 '}' => {
                     self.next_char();
                     if let Some('}') = self.peek() {
                         self.next_char();
-                        strings
-                            .last_mut()
-                            .expect("template always starts with a string part")
-                            .value
-                            .push('}');
+                        current.value.push('}');
                     } else {
                         return Err(FStringError::new(SingleRbrace, self.get_pos()).into());
                     }
@@ -948,34 +943,21 @@ impl<'a> StringParser<'a> {
                 '\\' if !self.kind.is_raw() => {
                     self.next_char();
                     if let Some('{' | '}') = self.peek() {
-                        strings
-                            .last_mut()
-                            .expect("template always starts with a string part")
-                            .value
-                            .push('\\');
+                        current.value.push('\\');
                     } else {
                         let escaped = self.parse_escaped_char()?;
-                        strings
-                            .last_mut()
-                            .expect("template always starts with a string part")
-                            .value
-                            .push_str(&escaped);
+                        current.value.push_str(&escaped);
                     }
                 }
                 _ => {
-                    strings
-                        .last_mut()
-                        .expect("template always starts with a string part")
-                        .value
-                        .push(ch);
+                    current.value.push(ch);
                     self.next_char();
                 }
             }
         }
 
-        if let Some(last) = strings.last_mut() {
-            last.range = TextRange::new(part_start, self.get_pos());
-        }
+        current.range = TextRange::new(part_start, self.get_pos());
+        strings.push(current);
 
         Ok(TemplateString {
             strings,
@@ -1243,20 +1225,25 @@ pub(crate) fn parse_template_group(
 fn merge_template_strings(
     mut literals: Vec<TemplateString>,
 ) -> Result<TemplateString, LexicalError> {
+    let empty_group_error = || LexicalError {
+        error: LexicalErrorType::TemplateError(TemplateErrorType::UnexpectedToken),
+        location: TextSize::from(0),
+    };
     if literals.is_empty() {
-        return Err(LexicalError {
-            error: LexicalErrorType::TemplateError(TemplateErrorType::UnexpectedToken),
-            location: TextSize::from(0),
-        });
+        return Err(empty_group_error());
     }
     if literals.len() == 1 {
-        return Ok(literals.pop().expect("checked length"));
+        return match literals.pop() {
+            Some(literal) => Ok(literal),
+            None => Err(empty_group_error()),
+        };
     }
 
-    let range = TextRange::new(
-        literals[0].range.start(),
-        literals[literals.len() - 1].range.end(),
-    );
+    let (first_start, last_end) = match (literals.first(), literals.last()) {
+        (Some(first), Some(last)) => (first.range.start(), last.range.end()),
+        _ => return Err(empty_group_error()),
+    };
+    let range = TextRange::new(first_start, last_end);
     let raw = literals.iter().all(|literal| literal.raw);
     let mut strings: Vec<TemplateConstant> = Vec::new();
     let mut interpolations = Vec::new();
@@ -1303,9 +1290,15 @@ pub(crate) fn parse_strings(
     values: Vec<(TextSize, (String, StringKind, bool), TextSize)>,
 ) -> Result<Expr, LexicalError> {
     // Preserve the initial location and kind.
-    let initial_start = values[0].0;
-    let last_end = values.last().unwrap().2;
-    let initial_kind = (values[0].1 .1 == StringKind::Unicode).then(|| "u".to_owned());
+    let (Some(first), Some(last)) = (values.first(), values.last()) else {
+        return Err(LexicalError {
+            error: LexicalErrorType::OtherError("empty string literal group".to_owned()),
+            location: TextSize::from(0),
+        });
+    };
+    let initial_start = first.0;
+    let last_end = last.2;
+    let initial_kind = (first.1 .1 == StringKind::Unicode).then(|| "u".to_owned());
 
     if values
         .iter()

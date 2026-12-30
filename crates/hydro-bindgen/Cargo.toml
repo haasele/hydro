@@ -9,3 +9,6 @@ publish = false
 [[bin]]
 name = "hydro-bindgen"
 path = "src/main.rs"
+
+[lints]
+workspace = true

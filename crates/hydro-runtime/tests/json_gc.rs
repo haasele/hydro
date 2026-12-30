@@ -3,6 +3,7 @@
 //! This lives in its own test binary: `HYDRO_GC_THRESHOLD` is process-global and
 //! is read when a thread's heap state is created, so keeping the test isolated
 //! avoids changing the collection policy of other runtime tests.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::*;
 

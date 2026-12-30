@@ -2,6 +2,7 @@
 //!
 //! The program uses asserts, so a semantic difference surfaces as a pending
 //! exception and a failed `Interp::run`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

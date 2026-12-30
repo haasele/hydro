@@ -1,4 +1,5 @@
 //! CPython-compatible parser diagnostics outside f-strings.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_python_parser::ast::Expr;
 use hydro_python_parser::Parse;

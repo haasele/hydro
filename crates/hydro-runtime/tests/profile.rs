@@ -2,6 +2,7 @@
 //!
 //! All tests share one process-global counter map, so they serialise through
 //! [`LOCK`] and start with `hydro_profile_reset`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

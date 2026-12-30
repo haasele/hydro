@@ -8,6 +8,9 @@
 //! The tests use the `fork` start method. The `spawn` path re-executes the
 //! current executable and is exercised by the CLI/AOT end-to-end tests; a
 //! test binary does not run `hydro_spawn_child` at startup.
+// Test helpers call the runtime C ABI directly.
+#![allow(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Mutex;

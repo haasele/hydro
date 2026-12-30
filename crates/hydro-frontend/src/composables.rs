@@ -822,6 +822,12 @@ fn name_expr(name: &str, range: TextRange) -> ast::Expr {
     })
 }
 
+/// Converts a concrete range to `OptionalRange` whether or not the parser's
+/// `all-nodes-with-ranges` feature makes that alias the identity.
+fn optional_range<R: From<TextRange>>(range: TextRange) -> R {
+    R::from(range)
+}
+
 fn str_expr(value: &str, range: TextRange) -> ast::Expr {
     ast::Expr::Constant(ast::ExprConstant {
         range,
@@ -952,7 +958,7 @@ fn graph_wrapper_with(
         range,
         name: ast::Identifier::new(wrapper.to_string()),
         args: Box::new(ast::Arguments {
-            range: range.into(),
+            range: optional_range(range),
             posonlyargs: Vec::new(),
             args: Vec::new(),
             vararg: Some(Box::new(vararg)),

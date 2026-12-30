@@ -22,6 +22,8 @@
 //!   (the runtime resolves the MRO) and an optional `metaclass` value; its
 //!   methods are plain, property, classmethod or staticmethod entries.
 
+#![forbid(unsafe_code)]
+
 pub mod compat;
 mod ir;
 mod model;

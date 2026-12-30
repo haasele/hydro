@@ -818,7 +818,7 @@ fn mkstemp(args: &[i64]) -> i64 {
                 use std::os::unix::io::IntoRawFd;
                 let fd = i64::from(file.into_raw_fd());
                 value::tuple_new(vec![
-                    value::encode_int(fd).expect("fd fits"),
+                    super::encode_int(fd),
                     name_value(kind, &path),
                 ])
             }
@@ -1111,7 +1111,7 @@ fn mkstemp_inner(args: &[i64]) -> i64 {
                 use std::os::unix::io::IntoRawFd;
                 let fd = i64::from(file.into_raw_fd());
                 value::tuple_new(vec![
-                    value::encode_int(fd).expect("fd fits"),
+                    super::encode_int(fd),
                     name_value(kind, &path),
                 ])
             }
@@ -3157,13 +3157,13 @@ pub(crate) fn constant(name: &str) -> i64 {
         "_TemporaryFileWrapper" => temporary_file_wrapper_class(),
         "_RandomNameSequence" => random_name_sequence_class(),
         "SpooledTemporaryFile" => spooled_temporary_file_class(),
-        "TMP_MAX" => value::encode_int(TMP_MAX).expect("TMP_MAX fits"),
+        "TMP_MAX" => super::encode_int(TMP_MAX),
         "template" => value::str_alloc(TEMPLATE.to_string()),
         // `tempfile.tempdir` starts out `None`; a program assignment is
         // resolved by the module attribute override before this dispatch.
         "tempdir" => NONE,
-        "_bin_openflags" => value::encode_int(bin_openflags()).expect("flags fit"),
-        "_text_openflags" => value::encode_int(text_openflags()).expect("flags fit"),
+        "_bin_openflags" => super::encode_int(bin_openflags()),
+        "_text_openflags" => super::encode_int(text_openflags()),
         // Hydro always unlinks through the resolved path, and never uses
         // `O_TMPFILE`, so both capability flags are truthfully false.
         "_O_TMPFILE_WORKS" => FALSE,

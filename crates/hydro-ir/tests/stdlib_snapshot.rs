@@ -8,6 +8,7 @@
 //! ```text
 //! UPDATE_SNAPSHOT=1 cargo test -p hydro-ir --test stdlib_snapshot
 //! ```
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fmt::Write as _;
 use std::path::PathBuf;

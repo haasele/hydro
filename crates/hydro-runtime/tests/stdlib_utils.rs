@@ -2,6 +2,7 @@
 //! (module functions, the `Random` object, native function values).
 //!
 //! The tests drive only the public runtime ABI, exactly like generated code.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::*;
 

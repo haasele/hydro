@@ -10,6 +10,7 @@
 //! the host provides the CPython C API symbols when it is `dlopen`ed. When no C
 //! compiler or Python headers are available the test reports a skip instead of
 //! failing an unrelated environment.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

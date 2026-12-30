@@ -3,6 +3,9 @@
 //! Every interactive child runs in its own process and is killed after a
 //! bounded timeout: a blocked `readline`/`getpass` is a test failure, never an
 //! infinite wait.
+// Test helpers call the runtime C ABI directly.
+#![allow(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::time::{Duration, Instant};
 

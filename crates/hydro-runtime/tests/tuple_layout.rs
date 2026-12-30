@@ -13,6 +13,7 @@
 //!
 //! When no C compiler or Python headers are available the tests report a skip
 //! instead of failing an unrelated environment.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

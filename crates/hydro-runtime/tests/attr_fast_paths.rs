@@ -2,6 +2,9 @@
 //!
 //! Every test drives the runtime exclusively through the public ABI and holds
 //! the suite-wide lock so the shared runtime state stays isolated.
+// Test helpers call the runtime C ABI directly.
+#![allow(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::*;
 

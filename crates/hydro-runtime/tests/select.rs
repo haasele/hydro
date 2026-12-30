@@ -3,6 +3,7 @@
 //! Like the socket tests, every test takes `TEST_LOCK` and initialises the
 //! process-global heap. All descriptors are loopback sockets; no test touches
 //! the external network.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

@@ -13,3 +13,6 @@ hydro-runtime.workspace = true
 
 [dev-dependencies]
 hydro-frontend.workspace = true
+
+[lints]
+workspace = true

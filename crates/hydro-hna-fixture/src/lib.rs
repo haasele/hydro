@@ -17,6 +17,9 @@
 //! `hydro_native_abi` returns [`HNA_VERSION`] and `hydro_native_abi_build`
 //! returns the build counter `1`.
 
+// This fixture is an HNA C ABI binding and must declare and call unsafe C entry points.
+#![allow(unsafe_code)]
+
 use core::mem::size_of;
 use core::ptr;
 
@@ -166,7 +169,7 @@ unsafe extern "C" fn boom_call(
     _argc: u64,
     _argv: *const HydroValue,
 ) -> HydroValue {
-    panic!("hna fixture panic")
+    std::panic::resume_unwind(Box::new("hna fixture panic"))
 }
 
 unsafe extern "C" fn magic_value() -> HydroValue {

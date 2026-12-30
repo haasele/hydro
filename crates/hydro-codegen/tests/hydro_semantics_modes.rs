@@ -3,6 +3,7 @@
 //! The program uses asserts, so a mismatch is a non-zero exit code. The AOT
 //! object is linked against the runtime static library exactly like `tea build`
 //! does; no `libpython` is involved.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

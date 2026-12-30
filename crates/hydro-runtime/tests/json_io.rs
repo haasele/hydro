@@ -1,4 +1,5 @@
 //! Integration tests for `json.dump`/`json.load` on `io.open` file objects.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -16,6 +16,7 @@
 //! closed on the thread that owns their context (running their `finally`
 //! blocks), a generator whose owner thread exited is abandoned without being
 //! resumed elsewhere, and no finalizer writes `Exception ignored in: ...`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;

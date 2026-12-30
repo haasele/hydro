@@ -4,6 +4,7 @@
 //!
 //! Every test drives the runtime through the public ABI and uses its own
 //! temporary directory, removed on drop.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

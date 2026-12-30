@@ -5,6 +5,7 @@
 //! The tests drive the public ABI exactly like generated code: direct module
 //! calls use the positional slots the frontend fills, and keyword calls go
 //! through `hydro_call_kw`/`hydro_method_kw`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::*;
 

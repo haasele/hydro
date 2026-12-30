@@ -4,6 +4,7 @@
 //! must append in place, keep `str + value` semantics exactly, finish as a
 //! normal `str` and keep the accumulator and its result alive across
 //! collections.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::{
     hydro_binop, hydro_exc_clear, hydro_exc_pending, hydro_exc_tag, hydro_exc_value,

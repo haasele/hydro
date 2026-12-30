@@ -100,6 +100,11 @@ default = ["location", "num-bigint"]
 all-nodes-with-ranges = ["rustpython-ast/all-nodes-with-ranges"]
 full-lexer = []
 location = ["rustpython-ast/location", "rustpython-parser-core/location"]
-malachite-bigint = ["dep:malachite-bigint", "rustpython-ast/malachite-bigint"]
+# rustpython-ast cannot enable both bigint backends at once; the parser uses
+# `ast::bigint::BigInt`, so both features select the num-bigint backing.
+malachite-bigint = ["dep:malachite-bigint", "num-bigint"]
 num-bigint = ["dep:num-bigint", "rustpython-ast/num-bigint"]
 serde = ["dep:serde", "rustpython-parser-core/serde"]
+
+[lints]
+workspace = true

@@ -3,6 +3,7 @@
 //! The tests drive the public runtime ABI exactly like generated code would.
 //! Parse failures are asserted through the pending `SystemExit` tag and the
 //! status returned by `hydro_uncaught()`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::*;
 

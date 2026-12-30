@@ -869,7 +869,10 @@ fn group_digits(value: &str, fields: &ConvFields, monetary: bool) -> Result<(Str
         }
         let interval = match intervals.get(index) {
             Some(&interval) => interval,
-            None if repeat => *intervals.last().expect("repeat implies an interval"),
+            None if repeat => match intervals.last() {
+                Some(&interval) => interval,
+                None => break,
+            },
             None => break,
         };
         if interval <= 0 {

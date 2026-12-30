@@ -9,6 +9,9 @@
 //!
 //! Values are tagged `i64`s; helpers below decode them via `hydro_to_int`, which
 //! is the identity for integer inputs.
+// Test helpers call the runtime C ABI directly.
+#![allow(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Mutex;
 

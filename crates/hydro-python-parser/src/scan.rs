@@ -238,34 +238,34 @@ fn depth_error(kind: ScanErrorKind, prefix: char, pos: TextSize) -> LexicalError
 /// Index just past the string literal that starts at `index` in a scanned
 /// replacement-field body, or the end of the body for an unterminated one.
 fn skip_field_string(chars: &[char], mut index: usize) -> usize {
-    let quote = chars[index];
+    let Some(&quote) = chars.get(index) else {
+        return index;
+    };
     let triple = chars.get(index + 1) == Some(&quote) && chars.get(index + 2) == Some(&quote);
-    index += if triple { 3 } else { 1 };
-    while index < chars.len() {
-        let ch = chars[index];
+    index = index.saturating_add(if triple { 3 } else { 1 });
+    while let Some(&ch) = chars.get(index) {
         if ch == '\\' {
-            index = (index + 2).min(chars.len());
+            index = index.saturating_add(2).min(chars.len());
             continue;
         }
         if ch == quote {
             if triple {
                 if chars.get(index + 1) == Some(&quote) && chars.get(index + 2) == Some(&quote) {
-                    return index + 3;
+                    return index.saturating_add(3);
                 }
             } else {
-                return index + 1;
+                return index.saturating_add(1);
             }
         }
-        index += 1;
+        index = index.saturating_add(1);
     }
     index
 }
 
 /// Index just past the comment that starts at `index` (at most to the end).
 fn skip_field_comment(chars: &[char], mut index: usize) -> usize {
-    while index < chars.len() {
-        let ch = chars[index];
-        index += 1;
+    while let Some(&ch) = chars.get(index) {
+        index = index.saturating_add(1);
         if ch == '\n' {
             break;
         }
@@ -279,9 +279,9 @@ fn skip_field_comment(chars: &[char], mut index: usize) -> usize {
 fn operator_before(chars: &[char], mut index: usize) -> bool {
     while index > 0 {
         index -= 1;
-        match chars[index] {
-            ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' => continue,
-            ch => {
+        match chars.get(index).copied() {
+            Some(' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c') => continue,
+            Some(ch) => {
                 return matches!(
                     ch,
                     '+' | '-'
@@ -299,6 +299,7 @@ fn operator_before(chars: &[char], mut index: usize) -> bool {
                         | '!'
                 )
             }
+            None => return false,
         }
     }
     false
@@ -317,8 +318,8 @@ fn template_field_needs_validator(field: &str) -> bool {
     let chars: Vec<char> = field.chars().collect();
     let mut depth = 0usize;
     let mut index = 0usize;
-    while index < chars.len() {
-        match chars[index] {
+    while let Some(&ch) = chars.get(index) {
+        match ch {
             '\'' | '"' => index = skip_field_string(&chars, index),
             '#' => index = skip_field_comment(&chars, index),
             '(' | '[' | '{' => {
@@ -338,10 +339,10 @@ fn template_field_needs_validator(field: &str) -> bool {
                 // continuations and comments; any other text is a template
                 // field-syntax error.
                 index += 1;
-                while index < chars.len() {
-                    match chars[index] {
+                while let Some(&ch) = chars.get(index) {
+                    match ch {
                         ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' => index += 1,
-                        '\\' => index = (index + 2).min(chars.len()),
+                        '\\' => index = index.saturating_add(2).min(chars.len()),
                         '#' => index = skip_field_comment(&chars, index),
                         _ => return true,
                     }
@@ -371,8 +372,8 @@ fn template_rbrace_error(pos: TextSize) -> LexicalError {
 /// `out` ends with the opening quote of the nested literal; the quote itself is
 /// not part of the prefix.
 fn prefix_before_quote(out: &str) -> Option<StringKind> {
-    let quote_len = out.chars().next_back()?.len_utf8();
-    let before = &out[..out.len() - quote_len];
+    let quote = out.chars().next_back()?;
+    let before = out.strip_suffix(quote)?;
     let mut chars = before.chars().rev();
     let c1 = chars.next()?;
     if let Some(c2) = chars.next() {
@@ -440,8 +441,22 @@ pub(crate) fn scan_quoted_string<C: CharCursor>(
     let literal_start = cursor.position() - TextSize::from(u32::from(quote.text_len()));
     let triple = cursor.peek_at(0) == Some(quote) && cursor.peek_at(1) == Some(quote);
     if triple {
-        out.push(cursor.advance().expect("peeked quote"));
-        out.push(cursor.advance().expect("peeked quote"));
+        for _ in 0..2 {
+            match cursor.advance() {
+                Some(ch) => out.push(ch),
+                None => {
+                    return Err(scan_eof_error(
+                        kind,
+                        triple,
+                        interpolating,
+                        prefix,
+                        &[],
+                        cursor.position(),
+                        literal_start,
+                    ))
+                }
+            }
+        }
     }
     scan_body(
         cursor,
@@ -471,6 +486,24 @@ fn scan_body<C: CharCursor>(
     literal_start: TextSize,
 ) -> Result<(), LexicalError> {
     let mut frames: Vec<Frame> = Vec::new();
+    let consume =
+        |cursor: &mut C, out: &mut String, frames: &[Frame]| -> Result<(), LexicalError> {
+            match cursor.advance() {
+                Some(ch) => {
+                    out.push(ch);
+                    Ok(())
+                }
+                None => Err(scan_eof_error(
+                    kind,
+                    triple,
+                    interpolating,
+                    prefix,
+                    frames,
+                    cursor.position(),
+                    literal_start,
+                )),
+            }
+        };
     loop {
         let ch = match cursor.advance() {
             Some(ch) => ch,
@@ -509,8 +542,8 @@ fn scan_body<C: CharCursor>(
                     if cursor.peek_at(0) == Some(quote) && cursor.peek_at(1) == Some(quote) {
                         if include_closing_quote {
                             out.push(ch);
-                            out.push(cursor.advance().expect("peeked quote"));
-                            out.push(cursor.advance().expect("peeked quote"));
+                            consume(cursor, out, &frames)?;
+                            consume(cursor, out, &frames)?;
                         } else {
                             cursor.advance();
                             cursor.advance();
@@ -536,7 +569,7 @@ fn scan_body<C: CharCursor>(
                     out.push(ch);
                     match cursor.peek_at(0) {
                         Some('{') | Some('}') => {}
-                        Some(_) => out.push(cursor.advance().expect("peeked char")),
+                        Some(_) => consume(cursor, out, &frames)?,
                         None => {
                             return Err(scan_eof_error(
                                 kind,
@@ -553,7 +586,7 @@ fn scan_body<C: CharCursor>(
                 '{' if interpolating => {
                     out.push(ch);
                     if cursor.peek_at(0) == Some('{') {
-                        out.push(cursor.advance().expect("peeked char"));
+                        consume(cursor, out, &frames)?;
                     } else {
                         frames.push(Frame {
                             content_start: out.len(),
@@ -564,7 +597,7 @@ fn scan_body<C: CharCursor>(
                 '}' if interpolating => {
                     out.push(ch);
                     if cursor.peek_at(0) == Some('}') {
-                        out.push(cursor.advance().expect("peeked char"));
+                        consume(cursor, out, &frames)?;
                     }
                     // A lone `}` is left for the string parser to diagnose.
                 }
@@ -574,7 +607,7 @@ fn scan_body<C: CharCursor>(
         }
 
         // Inside a replacement field: copy raw text and track structure.
-        let in_spec = frames.last().expect("non-empty").in_spec;
+        let in_spec = frames.last().map(|frame| frame.in_spec).unwrap_or(false);
         if in_spec {
             // A format spec is literal text, but the enclosing literal's
             // closing quote still terminates it. Stop before the quote and let
@@ -587,8 +620,8 @@ fn scan_body<C: CharCursor>(
                 if triple {
                     if include_closing_quote {
                         out.push(ch);
-                        out.push(cursor.advance().expect("peeked quote"));
-                        out.push(cursor.advance().expect("peeked quote"));
+                        consume(cursor, out, &frames)?;
+                        consume(cursor, out, &frames)?;
                     } else {
                         cursor.advance();
                         cursor.advance();
@@ -605,7 +638,7 @@ fn scan_body<C: CharCursor>(
                 // brace after a backslash is still a replacement field.
                 '\\' => match cursor.peek_at(0) {
                     Some('{') | Some('}') => {}
-                    Some(_) => out.push(cursor.advance().expect("peeked char")),
+                    Some(_) => consume(cursor, out, &frames)?,
                     None => {}
                 },
                 '{' => frames.push(Frame::default()),
@@ -647,9 +680,11 @@ fn scan_body<C: CharCursor>(
                                 // CPython `t-string:` diagnostic here instead
                                 // of letting the f-string parser name it.
                                 if let Some(frame) = frames.last() {
-                                    let field = &out[frame.content_start..nested_start];
-                                    if !template_field_needs_validator(field) {
-                                        return Err(template_rbrace_error(err.location));
+                                    if let Some(field) = out.get(frame.content_start..nested_start)
+                                    {
+                                        if !template_field_needs_validator(field) {
+                                            return Err(template_rbrace_error(err.location));
+                                        }
                                     }
                                 }
                             }
@@ -703,9 +738,10 @@ fn scan_body<C: CharCursor>(
                 }
             }
             '{' | '[' | '(' => {
-                let frame = frames.last_mut().expect("non-empty");
-                frame.bracket_depth += 1;
-                frame.brackets.push(ch);
+                if let Some(frame) = frames.last_mut() {
+                    frame.bracket_depth += 1;
+                    frame.brackets.push(ch);
+                }
             }
             '}' | ']' | ')' => {
                 let top = frames
@@ -713,9 +749,10 @@ fn scan_body<C: CharCursor>(
                     .and_then(|frame| frame.brackets.last().copied());
                 match top {
                     Some(open) if closes(open, ch) => {
-                        let frame = frames.last_mut().expect("non-empty");
-                        frame.bracket_depth -= 1;
-                        frame.brackets.pop();
+                        if let Some(frame) = frames.last_mut() {
+                            frame.bracket_depth -= 1;
+                            frame.brackets.pop();
+                        }
                     }
                     Some(open) => {
                         return Err(mismatched_close_error(open, ch, cursor.position()));

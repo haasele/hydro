@@ -9,6 +9,9 @@
 //!
 //! Values are tagged `i64`s; helpers below encode integers with `<< 3` and
 //! decode with `>> 3`, exactly like the generated code.
+// Test helpers call the runtime C ABI directly.
+#![allow(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

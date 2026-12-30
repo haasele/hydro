@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(clippy::approx_constant)]
 //! Integration tests for Python-compatible formatting through the public ABI:
 //! `hydro_format_value` (f-string fields), `str.format` and `%` formatting.

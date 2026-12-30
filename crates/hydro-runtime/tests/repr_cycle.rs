@@ -1,4 +1,5 @@
 //! `repr` must terminate on cyclic containers created by item assignment.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::*;
 

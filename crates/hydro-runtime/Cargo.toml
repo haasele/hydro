@@ -30,3 +30,6 @@ webpki-roots = "=1.0.12"
 
 [build-dependencies]
 cc = "1"
+
+[lints]
+workspace = true

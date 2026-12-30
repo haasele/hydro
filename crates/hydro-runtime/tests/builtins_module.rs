@@ -1,6 +1,7 @@
 //! Integration tests for the native `builtins` module shim.
 //!
 //! The tests drive the public runtime ABI the way generated code does.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Mutex;
 

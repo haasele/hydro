@@ -111,6 +111,7 @@
 
 #![doc(html_logo_url = "https://raw.githubusercontent.com/RustPython/RustPython/main/logo.png")]
 #![doc(html_root_url = "https://docs.rs/rustpython-parser/")]
+#![forbid(unsafe_code)]
 
 pub use rustpython_ast as ast;
 #[cfg(feature = "location")]

@@ -984,9 +984,9 @@ fn parse_filter_spec(spec: i64) -> Result<FilterChain, i64> {
     };
     match id {
         FILTER_LZMA1 | FILTER_LZMA2 => {
-            let options = parse_lzma_options(pairs)?;
-            chain.options.push(FilterOptions::Lzma(options));
-            let options_ptr = chain.options.last().expect("just pushed").as_ptr();
+            let options = FilterOptions::Lzma(parse_lzma_options(pairs)?);
+            let options_ptr = options.as_ptr();
+            chain.options.push(options);
             chain.filters.push(LzmaFilter {
                 id,
                 options: options_ptr,
@@ -1013,8 +1013,9 @@ fn parse_filter_spec(spec: i64) -> Result<FilterChain, i64> {
                     _ => return Err(value_error("Invalid filter specifier for delta filter")),
                 }
             }
-            chain.options.push(FilterOptions::Delta(options));
-            let options_ptr = chain.options.last().expect("just pushed").as_ptr();
+            let options = FilterOptions::Delta(options);
+            let options_ptr = options.as_ptr();
+            chain.options.push(options);
             chain.filters.push(LzmaFilter {
                 id,
                 options: options_ptr,
@@ -1032,8 +1033,9 @@ fn parse_filter_spec(spec: i64) -> Result<FilterChain, i64> {
                     _ => return Err(value_error("Invalid filter specifier for BCJ filter")),
                 }
             }
-            chain.options.push(FilterOptions::Bcj(options));
-            let options_ptr = chain.options.last().expect("just pushed").as_ptr();
+            let options = FilterOptions::Bcj(options);
+            let options_ptr = options.as_ptr();
+            chain.options.push(options);
             chain.filters.push(LzmaFilter {
                 id,
                 options: options_ptr,

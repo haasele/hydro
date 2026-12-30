@@ -2,6 +2,7 @@
 //! driven through the public ABI and `io.open` file objects.
 //!
 //! Every test uses its own temp file and removes it on drop.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

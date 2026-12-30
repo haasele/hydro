@@ -7,3 +7,6 @@ description = "Hydro Native ABI (HNA) v1 public contract"
 
 [lib]
 name = "hydro_hna"
+
+[lints]
+workspace = true

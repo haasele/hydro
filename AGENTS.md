@@ -5,6 +5,38 @@
 > tick `docs/TODO.md` in the same change.
 > History lives in `CHANGELOG.md`; this file keeps only current state.
 
+## Code rules
+
+You write Rust for a long-lived project. These rules mirror the project-wide guidelines (ProBook `AGENTS.md`).
+
+### Code
+- Current stable edition and toolchain, no nightly.
+- Simplest readable solution; no abstraction ahead of need.
+- No `unsafe`, no `unwrap`/`expect`/`panic` outside tests.
+- Errors as `Result` with context, never silently swallowed.
+- Rule out invalid states through types.
+
+### Efficiency
+- Choose suitable algorithms and data structures.
+- Avoid unnecessary `clone()` and allocations.
+- Prove optimizations with measurement.
+
+### Dependencies
+- `std` first, then established, maintained crates.
+- Justify new crates; check versions and APIs, don't guess.
+
+### Way of working
+- Ask when requirements are unclear.
+- Small changes, tests for every new behavior.
+- Do not disable lints and tests to get through.
+- Before "done", run and state the result:
+  `cargo fmt --all -- --check`
+  `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+  `cargo nextest run --workspace --exclude hydro-codegen`
+  `cargo nextest run -p hydro-codegen`
+
+Unsafe code is allowed only at the C ABI boundaries of `hydro-runtime`, the JIT entry in `hydro-codegen`, `hydro-hna-fixture` and `hydro-sqlite-hna` (crate-level allow with a reason); every other crate forbids unsafe code at crate level.
+
 ## Project
 
 Hydro: the standalone Python runtime/compiler monorepo in Rust. The

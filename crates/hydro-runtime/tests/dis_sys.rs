@@ -10,6 +10,7 @@
 //! (the direct-call path) and as first-class builtin function values. Values
 //! cover tagged integers, `bool`, signed values, zero and arbitrary-precision
 //! `BigInt`s; non-integers report CPython's `TypeError`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::*;
 

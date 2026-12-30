@@ -526,7 +526,14 @@ impl SessionCompiler {
             }
         }
 
-        let entry_main = entry_main.expect("session fragment always lowers its entry unit");
+        let Some(entry_main) = entry_main else {
+            return Err(vec![Diagnostic::new(
+                filename,
+                1,
+                1,
+                "session fragment always lowers its entry unit",
+            )]);
+        };
         let program = Arc::new(Program {
             source_name: filename.to_string(),
             functions: self.functions.clone(),

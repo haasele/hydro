@@ -3,6 +3,7 @@
 //! These tests pin the proposal (exact counts/outliers, no confidence numbers),
 //! the "only `hydro.toml` is enforced" contract, the severity matrix, the
 //! closed-world graph rules and the `--fix` round trip.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

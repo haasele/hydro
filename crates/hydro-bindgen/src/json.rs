@@ -207,10 +207,11 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
         }
-        // The slice is ASCII by construction.
-        let token = std::str::from_utf8(&self.bytes[start..self.pos])
-            .expect("number token is ASCII")
-            .to_owned();
+        // The slice contains only ASCII number-token bytes by construction.
+        let token: String = self.bytes[start..self.pos]
+            .iter()
+            .map(|byte| char::from(*byte))
+            .collect();
         Ok(Json::Number(token))
     }
 

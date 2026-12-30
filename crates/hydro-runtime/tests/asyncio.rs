@@ -4,6 +4,9 @@
 //! bodies (extern "C" functions) and drives them through `asyncio.run`, just
 //! like generated wrappers do. Every test resets the runtime under a lock, so
 //! the process-wide heap and thread registry are isolated.
+// Test helpers call the runtime C ABI directly.
+#![allow(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};

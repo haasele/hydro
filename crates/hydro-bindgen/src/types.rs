@@ -64,24 +64,31 @@ impl Kind {
         }
     }
 
+    /// Inclusive range of a fixed-width integer kind.
+    pub fn int_bounds(bits: u8, signed: bool) -> (i64, i64) {
+        if signed {
+            let bits = bits as u32;
+            if bits >= 64 {
+                (i64::MIN, i64::MAX)
+            } else {
+                (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+            }
+        } else {
+            let bits = bits as u32;
+            let max = if bits >= 64 {
+                i64::MAX
+            } else {
+                (1i64 << bits) - 1
+            };
+            (0, max)
+        }
+    }
+
+    /// Option-shaped test helper over `int_bounds`.
+    #[cfg(test)]
     pub fn int_range(&self) -> Option<(i64, i64)> {
         match self {
-            Kind::Int { bits, signed, .. } => Some(if *signed {
-                let bits = *bits as u32;
-                if bits >= 64 {
-                    (i64::MIN, i64::MAX)
-                } else {
-                    (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
-                }
-            } else {
-                let bits = *bits as u32;
-                let max = if bits >= 64 {
-                    i64::MAX
-                } else {
-                    (1i64 << bits) - 1
-                };
-                (0, max)
-            }),
+            Kind::Int { bits, signed, .. } => Some(Self::int_bounds(*bits, *signed)),
             Kind::Enum(_) => Some((i32::MIN as i64, i32::MAX as i64)),
             _ => None,
         }
@@ -553,13 +560,12 @@ pub fn validate_module_name(name: &str) -> Result<Vec<&str>, String> {
     }
     let components: Vec<&str> = name.split('.').collect();
     for component in &components {
-        if component.is_empty() {
+        let mut chars = component.chars();
+        let Some(first) = chars.next() else {
             return Err(format!(
                 "module name `{name}` has an empty component (leading, trailing or doubled dot)"
             ));
-        }
-        let mut chars = component.chars();
-        let first = chars.next().expect("component is non-empty");
+        };
         if !(first.is_ascii_alphabetic() || first == '_') {
             return Err(format!(
                 "module name component `{component}` must start with a letter or underscore"

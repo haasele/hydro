@@ -19,3 +19,6 @@ cranelift-native.workspace = true
 # cycle.
 [dev-dependencies]
 hydro-frontend.workspace = true
+
+[lints]
+workspace = true

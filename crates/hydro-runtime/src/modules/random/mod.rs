@@ -50,6 +50,12 @@ const BPF: i64 = 53;
 /// `2 * pi` (`random.TWOPI`).
 const TWOPI: f64 = std::f64::consts::TAU;
 
+/// Counter mixed into the best-effort bytes used only after an entropy
+/// failure has already raised `OSError`, so surrounding arithmetic can finish
+/// without spinning on repeated zero draws.
+static ENTROPY_FALLBACK_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 impl RandomCore {
     fn blank(os_backed: bool) -> RandomCore {
         RandomCore {
@@ -219,8 +225,32 @@ impl RandomCore {
 
     /// Fresh operating-system bytes for the entropy-backed generator.
     fn os_bytes(&self, buffer: &mut [u8]) {
-        crate::value::fill_entropy(buffer)
-            .expect("operating system entropy source unavailable");
+        if let Err(error) = crate::value::fill_entropy(buffer) {
+            if !exc::pending() {
+                exc::raise_with_message(
+                    OS_ERROR,
+                    &format!("operating system entropy source unavailable: {error}"),
+                );
+            }
+            let nanos = match std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+            {
+                Ok(duration) => duration.as_nanos() as u64,
+                Err(_) => 0,
+            };
+            let counter = ENTROPY_FALLBACK_COUNTER
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut state = nanos ^ counter.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for chunk in buffer.chunks_mut(8) {
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut mixed = state;
+                mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                mixed ^= mixed >> 31;
+                let bytes = mixed.to_le_bytes();
+                chunk.copy_from_slice(&bytes[..chunk.len()]);
+            }
+        }
     }
 
     /// One 32-bit draw: a tempered MT word, or OS entropy for `SystemRandom`.

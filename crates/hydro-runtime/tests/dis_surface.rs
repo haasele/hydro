@@ -4,6 +4,7 @@
 //! `dis.Instruction.__str__` formats into an `io.StringIO`, `dis.dis` uses
 //! `StringIO` as a context manager and cache argreprs use `sys.byteorder`.
 //! Every value here is driven through the public ABI.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::*;
 

@@ -16,6 +16,7 @@
 //! Each test runs on its own thread (and therefore on its own thread-local
 //! heap). `TEST_LOCK` serialises the runtime-global setup steps
 //! (`hydro_runtime_init`) so the tests cannot reset each other's state.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::HashSet;
 use std::sync::Mutex;

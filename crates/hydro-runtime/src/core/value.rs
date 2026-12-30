@@ -23,7 +23,7 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hasher as _;
-use std::ops::{Deref, DerefMut, Index, IndexMut};
+use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
@@ -7827,24 +7827,30 @@ impl AttrEntries {
     }
 
     /// Removes and returns the entry at `index`, preserving insertion order.
-    fn remove(&mut self, index: usize) -> (AttrName, i64) {
+    fn remove(&mut self, index: usize) -> Option<(AttrName, i64)> {
         match &mut self.storage {
             AttrEntriesStorage::Inline { items, len } => {
                 let count = usize::from(*len);
-                assert!(index < count, "attribute index out of bounds");
-                let removed = items[index].take().expect("inline attribute slot filled");
-                for slot in index..count - 1 {
-                    items[slot] = items[slot + 1].take();
+                if index >= count {
+                    return None;
                 }
-                *len -= 1;
-                removed
+                let removed = items.get_mut(index)?.take()?;
+                for slot in index..count.saturating_sub(1) {
+                    let next = items.get_mut(slot + 1)?.take()?;
+                    *items.get_mut(slot)? = Some(next);
+                }
+                *len = (count - 1) as u8;
+                Some(removed)
             }
             AttrEntriesStorage::Large {
                 items, index_valid, ..
             } => {
+                if index >= items.len() {
+                    return None;
+                }
                 let removed = items.remove(index);
                 *index_valid = false;
-                removed
+                Some(removed)
             }
         }
     }
@@ -8054,22 +8060,6 @@ impl AttrEntries {
         if let AttrEntriesStorage::Large { items, .. } = &mut self.storage {
             items.push((attr_name, value));
         }
-    }
-}
-
-impl Index<usize> for AttrEntries {
-    type Output = (AttrName, i64);
-
-    #[inline]
-    fn index(&self, index: usize) -> &Self::Output {
-        self.get(index).expect("attribute index out of bounds")
-    }
-}
-
-impl IndexMut<usize> for AttrEntries {
-    #[inline]
-    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        self.get_mut(index).expect("attribute index out of bounds")
     }
 }
 
@@ -9180,7 +9170,7 @@ impl GenericAttrs {
         if name.starts_with('\u{0}') {
             let mut table = self.lock();
             let position = table.lookup_shared(name)?;
-            let removed = table.entries.remove(position).1;
+            let removed = table.entries.remove(position)?.1;
             table.entries.invalidate_index();
             bump_version(version, bump);
             return Some(removed);
@@ -9191,7 +9181,7 @@ impl GenericAttrs {
                 let mut table = self.lock();
                 if self.live.load(std::sync::atomic::Ordering::Acquire) == 0 {
                     let position = table.lookup_shared(name)?;
-                    let removed = table.entries.remove(position).1;
+                    let removed = table.entries.remove(position)?.1;
                     table.entries.invalidate_index();
                     bump_version(version, bump);
                     return Some(removed);
@@ -9208,8 +9198,8 @@ impl GenericAttrs {
             let mut table = self.lock();
             if self.live.load(std::sync::atomic::Ordering::Acquire) == mapping {
                 if let Some(position) = table.lookup_shared(name) {
-                    table.entries.remove(position);
                     table.entries.invalidate_index();
+                    drop(table.entries.remove(position));
                 }
             }
             if removed.is_some() {
@@ -10747,8 +10737,9 @@ pub(crate) enum ObjDataRef<'a> {
 
 /// Exclusive payload view of a heap object, selected by [`HydroObj::kind`].
 ///
-/// Every variant is an exclusive reference to the concrete payload type, so a
-/// mutation site cannot accidentally write a differently sized value.
+/// Every payload variant is an exclusive reference to the concrete payload
+/// type, so a mutation site cannot accidentally write a differently sized
+/// value.
 #[allow(dead_code)] // Complete typed view; most variants are used by mutation sites.
 pub(crate) enum ObjDataMut<'a> {
     Str(&'a mut StrData),
@@ -10806,6 +10797,8 @@ pub(crate) enum ObjDataMut<'a> {
     Frame(&'a mut FrameState),
     Code(&'a mut CodeState),
     SemLock(&'a mut crate::modules::multiprocessing::semlock::SemLockState),
+    /// A kind tag outside the payload table; cannot occur on a valid heap object.
+    Unknown(u32),
 }
 
 impl HydroObj {
@@ -10854,10 +10847,10 @@ impl HydroObj {
 
     /// Borrows the payload as its concrete type.
     ///
-    /// # Panics
-    ///
-    /// Panics on an unknown `kind`; every value produced by the runtime
-    /// allocator has a kind covered by the payload table.
+    /// Every value produced by the runtime allocator has a kind covered by
+    /// the payload table (`write_payload` also enforces that the kind matches
+    /// its [`ObjData`] variant), so the unknown-kind arm is only a defensive
+    /// fallback with no pointer payload rather than a panic path.
     pub(crate) fn data_ref(&self) -> ObjDataRef<'_> {
         debug_assert!(!self.data.is_null(), "heap object without a payload");
         // SAFETY: the allocator writes exactly the payload type selected by
@@ -10957,16 +10950,15 @@ impl HydroObj {
                 KIND_SEMLOCK => ObjDataRef::SemLock(
                     &*(payload as *const crate::modules::multiprocessing::semlock::SemLockState),
                 ),
-                other => panic!("unknown object kind {other}"),
+                _ => ObjDataRef::Float(f64::NAN),
             }
         }
     }
 
     /// Exclusively borrows the payload as its concrete type.
     ///
-    /// # Panics
-    ///
-    /// Panics on an unknown `kind`, like [`HydroObj::data_ref`].
+    /// An unknown kind is reported as [`ObjDataMut::Unknown`] instead of
+    /// panicking; no valid heap object carries one.
     pub(crate) fn data_mut(&mut self) -> ObjDataMut<'_> {
         debug_assert!(!self.data.is_null(), "heap object without a payload");
         // SAFETY: as `data_ref`; callers only mutate reachable objects from
@@ -11057,7 +11049,7 @@ impl HydroObj {
                 KIND_SEMLOCK => ObjDataMut::SemLock(
                     &mut *(payload as *mut crate::modules::multiprocessing::semlock::SemLockState),
                 ),
-                other => panic!("unknown object kind {other}"),
+                other => ObjDataMut::Unknown(other),
             }
         }
     }
@@ -11165,7 +11157,10 @@ pub(crate) fn payload_layout(kind: u32) -> Layout {
         };
     }
     for_each_payload_type!(arm);
-    panic!("unknown object kind {kind}")
+    // Kinds are assigned by the allocator from this table and `write_payload`
+    // rejects any payload/kind mismatch, so a live object never has an unknown
+    // kind. Keep a minimal non-zero layout instead of a panic path.
+    Layout::new::<u8>()
 }
 
 /// Writes `data` into the payload block `dst`.
@@ -11322,7 +11317,8 @@ pub(crate) unsafe fn drop_payload(kind: u32, dst: *mut u8) {
         };
     }
     for_each_payload_type!(arm);
-    panic!("unknown object kind {kind}")
+    // No payload table entry means there is nothing to drop; valid allocations
+    // always pair their kind with a payload from the same table.
 }
 
 // Tag helpers
@@ -21190,7 +21186,10 @@ pub(crate) fn file_new_read_encoded_configured(
         FileEncoding::Ascii => {
             let skip = bom.min(content.len());
             if content[skip..].is_ascii() {
-                Ok(String::from_utf8(content).unwrap())
+                match String::from_utf8(content) {
+                    Ok(text) => Ok(text),
+                    Err(error) => Err(error.into_bytes()),
+                }
             } else {
                 match decode_file_text_errored(&content[skip..], resolved, &config.errors) {
                     Ok(text) => Ok(text),

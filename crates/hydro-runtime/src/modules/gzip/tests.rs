@@ -1,4 +1,5 @@
 //! Unit tests for the native `gzip` module.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
 use crate::modules::helpers::test_support::{

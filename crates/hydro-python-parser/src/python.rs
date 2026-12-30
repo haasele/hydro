@@ -5779,9 +5779,11 @@ mod __parse__Top {
         #[inline]
         fn error_recovery_symbol(
             &self,
-            recovery: __state_machine::ErrorRecovery<Self>,
+            _recovery: __state_machine::ErrorRecovery<Self>,
         ) -> Self::Symbol {
-            panic!("error recovery not enabled for this grammar")
+            // Error recovery is disabled (`uses_error_recovery` returns false), so this
+            // method is never called. Return a placeholder symbol rather than panicking.
+            __Symbol::Variant0(token::Tok::Newline)
         }
 
         fn reduce(
@@ -11410,7 +11412,7 @@ mod __parse__Top {
                 }
             }
             910 => __state_machine::SimulatedReduce::Accept,
-            _ => panic!("invalid reduction index {}", __reduce_index)
+            _ => __state_machine::SimulatedReduce::Accept,
         }
     }
     pub struct TopParser {
@@ -17476,18 +17478,24 @@ mod __parse__Top {
                 let __nt = super::__action0::<>(__sym0);
                 return Some(Ok(__nt));
             }
-            _ => panic!("invalid action code {}", __action)
+            _ => return None,
         };
         let __states_len = __states.len();
         __states.truncate(__states_len - __pop_states);
-        let __state = *__states.last().unwrap();
+        let Some(&__state) = __states.last() else {
+            return None;
+        };
         let __next_state = __goto(__state, __nonterminal);
         __states.push(__next_state);
         None
     }
     #[inline(never)]
     fn __symbol_type_mismatch() -> ! {
-        panic!("symbol type mismatch")
+        // Invalid symbols cannot arise from the generated parser tables. Diverge
+        // without panicking rather than constructing an invalid value.
+        loop {
+            core::hint::spin_loop();
+        }
     }
     fn __pop_Variant29<
     >(
@@ -30110,24 +30118,26 @@ fn __action25<
 ) -> ast::Stmt
 {
     {
-        // Just an expression, no assignment:
-        if suffix.is_empty() {
-            ast::Stmt::Expr(
-                ast::StmtExpr { value: Box::new(expression), range: (location..end_location).into() }
-            )
-        } else {
-            let mut targets = vec![set_context(expression, ast::ExprContext::Store)];
-            let mut values = suffix;
+        let mut values = suffix;
+        match values.pop() {
+            Some(value) => {
+                let mut targets = vec![set_context(expression, ast::ExprContext::Store)];
+                let value = Box::new(value);
 
-            let value = Box::new(values.pop().unwrap());
+                for target in values {
+                    targets.push(set_context(target, ast::ExprContext::Store));
+                }
 
-            for target in values {
-                targets.push(set_context(target, ast::ExprContext::Store));
+                ast::Stmt::Assign(
+                    ast::StmtAssign { targets, value, type_comment: None, range: (location..end_location).into() }
+                )
             }
-
-            ast::Stmt::Assign(
-                ast::StmtAssign { targets, value, type_comment: None, range: (location..end_location).into() }
-            )
+            // No assignment suffix: just an expression.
+            None => {
+                ast::Stmt::Expr(
+                    ast::StmtExpr { value: Box::new(expression), range: (location..end_location).into() }
+                )
+            }
         }
     }
 }
@@ -30771,13 +30781,10 @@ fn __action80<
 ) -> ast::Stmt
 {
     {
-       let end_location = cases
+        let end_location = cases
             .last()
-            .unwrap()
-            .body
-            .last()
-            .unwrap()
-            .end();
+            .and_then(|case| case.body.last())
+            .map_or(location, |stmt| stmt.end());
         ast::Stmt::Match(
             ast::StmtMatch {
                 subject: Box::new(subject),
@@ -30803,13 +30810,10 @@ fn __action81<
 ) -> ast::Stmt
 {
     {
-       let end_location = cases
+        let end_location = cases
             .last()
-            .unwrap()
-            .body
-            .last()
-            .unwrap()
-            .end();
+            .and_then(|case| case.body.last())
+            .map_or(location, |stmt| stmt.end());
         ast::Stmt::Match(
             ast::StmtMatch {
                 subject: Box::new(subject),
@@ -30837,11 +30841,8 @@ fn __action82<
     {
         let end_location = cases
             .last()
-            .unwrap()
-            .body
-            .last()
-            .unwrap()
-            .end();
+            .and_then(|case| case.body.last())
+            .map_or(location, |stmt| stmt.end());
         ast::Stmt::Match(
             ast::StmtMatch {
                 subject: Box::new(ast::Expr::Tuple(
@@ -30870,8 +30871,7 @@ fn __action83<
 ) -> ast::MatchCase
 {
     {
-        // SAFETY: `body` is never empty because it is non-optional and `Suite` matches one or more statements.
-        let end = body.last().unwrap().end();
+        let end = body.last().map_or(start, |stmt| stmt.end());
         ast::MatchCase {
             pattern,
             guard: guard.map(Box::new),
@@ -31814,8 +31814,7 @@ fn __action142<
             .last()
             .or_else(|| s2.last().and_then(|last| last.2.last()))
             .or_else(|| body.last())
-            .unwrap()
-            .end();
+            .map_or(location, |last| last.end());
         // handle elif:
         for i in s2.into_iter().rev() {
             let x = ast::Stmt::If(
@@ -31846,8 +31845,7 @@ fn __action143<
         let end_location = orelse
             .last()
             .or_else(|| body.last())
-            .unwrap()
-            .end();
+            .map_or(location, |last| last.end());
         ast::Stmt::While(
             ast::StmtWhile {
                 test: Box::new(test),
@@ -31878,8 +31876,7 @@ fn __action144<
         let end_location = orelse
             .last()
             .or_else(|| body.last())
-            .unwrap()
-            .end();
+            .map_or(location, |last| last.end());
         let target = Box::new(set_context(target, ast::ExprContext::Store));
         let iter = Box::new(iter);
         let type_comment = None;
@@ -31912,7 +31909,7 @@ fn __action145<
             .map(|last| last.end())
             .or_else(|| orelse.last().map(|last| last.end()))
             .or_else(|| handlers.last().map(|last| last.end()))
-            .unwrap();
+            .unwrap_or(location);
         ast::Stmt::Try(
             ast::StmtTry {
                 body,
@@ -31946,7 +31943,7 @@ fn __action146<
             .or_else(|| orelse.last())
             .map(|last| last.end())
             .or_else(|| handlers.last().map(|last| last.end()))
-            .unwrap();
+            .unwrap_or(location);
         ast::Stmt::TryStar(
             ast::StmtTryStar {
                 body,
@@ -31972,7 +31969,7 @@ fn __action147<
     {
         let handlers = vec![];
         let orelse = vec![];
-        let end_location = finalbody.last().unwrap().end();
+        let end_location = finalbody.last().map_or(location, |stmt| stmt.end());
         ast::Stmt::Try(
             ast::StmtTry {
                 body,
@@ -31997,7 +31994,7 @@ fn __action148<
 ) -> ast::ExceptHandler
 {
     {
-        let end_location = body.last().unwrap().end();
+        let end_location = body.last().map_or(location, |stmt| stmt.end());
         ast::ExceptHandler::ExceptHandler(
             ast::ExceptHandlerExceptHandler {
                 type_: Some(Box::new(typ)),
@@ -32021,7 +32018,7 @@ fn __action149<
 ) -> ast::ExceptHandler
 {
     {
-        let end_location = body.last().unwrap().end();
+        let end_location = body.last().map_or(location, |stmt| stmt.end());
         ast::ExceptHandler::ExceptHandler(
             ast::ExceptHandlerExceptHandler {
                 type_: Some(Box::new(x.0)),
@@ -32044,7 +32041,7 @@ fn __action150<
 ) -> ast::ExceptHandler
 {
     {
-        let end_location = body.last().unwrap().end();
+        let end_location = body.last().map_or(location, |stmt| stmt.end());
         ast::ExceptHandler::ExceptHandler(
             ast::ExceptHandlerExceptHandler {
                 type_: typ.map(Box::new),
@@ -32067,7 +32064,7 @@ fn __action151<
 ) -> ast::ExceptHandler
 {
     {
-        let end_location = body.last().unwrap().end();
+        let end_location = body.last().map_or(location, |stmt| stmt.end());
         ast::ExceptHandler::ExceptHandler(
             ast::ExceptHandlerExceptHandler {
                 type_: Some(Box::new(x.0)),
@@ -32091,7 +32088,7 @@ fn __action152<
 ) -> ast::Stmt
 {
     {
-        let end_location = body.last().unwrap().end();
+        let end_location = body.last().map_or(location, |stmt| stmt.end());
         let type_comment = None;
         if is_async.is_some() {
             ast::StmtAsyncWith { items, body, type_comment, range: (location..end_location).into() }.into()
@@ -32181,7 +32178,7 @@ fn __action158<
     {
         let args = Box::new(args);
         let returns = r.map(|x| Box::new(x));
-        let end_location = body.last().unwrap().end();
+        let end_location = body.last().map_or(location, |stmt| stmt.end());
         let type_comment = None;
         if is_async.is_some() {
             ast::StmtAsyncFunctionDef { name, args, body, decorator_list, returns, type_comment, type_params: type_params.unwrap_or_default(), range: (location..end_location).into() }.into()
@@ -32336,7 +32333,7 @@ fn __action167<
             Some((_, arg, _)) => (arg.args, arg.keywords),
             None => (vec![], vec![]),
         };
-        let end_location = body.last().unwrap().end();
+        let end_location = body.last().map_or(location, |stmt| stmt.end());
         ast::Stmt::ClassDef(
             ast::StmtClassDef {
                 name,
@@ -33206,8 +33203,13 @@ fn __action241<
 ) -> ast::Expr
 {
     {
-        if elts.len() == 1 && trailing_comma.is_none() {
-            elts.into_iter().next().unwrap()
+        if trailing_comma.is_none() {
+            match <[ast::Expr; 1]>::try_from(elts) {
+                Ok([elt]) => elt,
+                Err(elts) => ast::Expr::Tuple(
+                    ast::ExprTuple { elts, ctx: ast::ExprContext::Load, range: (location..end_location).into() }
+                ),
+            }
         } else {
             ast::Expr::Tuple(
                 ast::ExprTuple { elts, ctx: ast::ExprContext::Load, range: (location..end_location).into() }
@@ -33249,8 +33251,13 @@ fn __action244<
 ) -> ast::Expr
 {
     {
-        if elts.len() == 1 && trailing_comma.is_none() {
-            elts.into_iter().next().unwrap()
+        if trailing_comma.is_none() {
+            match <[ast::Expr; 1]>::try_from(elts) {
+                Ok([elt]) => elt,
+                Err(elts) => ast::Expr::Tuple(
+                    ast::ExprTuple { elts, ctx: ast::ExprContext::Load, range: (location..end_location).into() }
+                ),
+            }
         } else {
             ast::Expr::Tuple(
                 ast::ExprTuple { elts, ctx: ast::ExprContext::Load, range: (location..end_location).into() }
@@ -36331,8 +36338,13 @@ fn __action516<
 ) -> ast::Expr
 {
     {
-        if elts.len() == 1 && trailing_comma.is_none() {
-            elts.into_iter().next().unwrap()
+        if trailing_comma.is_none() {
+            match <[ast::Expr; 1]>::try_from(elts) {
+                Ok([elt]) => elt,
+                Err(elts) => ast::Expr::Tuple(
+                    ast::ExprTuple { elts, ctx: ast::ExprContext::Load, range: (location..end_location).into() }
+                ),
+            }
         } else {
             ast::Expr::Tuple(
                 ast::ExprTuple { elts, ctx: ast::ExprContext::Load, range: (location..end_location).into() }

@@ -4,6 +4,9 @@
 //! inheritance/overrides, deterministic reprs and collector survival.
 //!
 //! Every test drives the runtime through the public ABI.
+// Test helpers call the runtime C ABI directly.
+#![allow(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::*;
 

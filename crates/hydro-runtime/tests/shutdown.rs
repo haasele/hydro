@@ -14,6 +14,9 @@
 //! `Drop` hooks during collection: an unclosed `Pool` terminates and reaps its
 //! workers, and an unjoined started `Process` is reaped, so neither a live
 //! child nor a zombie outlives the object.
+// Test helpers call the runtime C ABI directly.
+#![allow(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Mutex;

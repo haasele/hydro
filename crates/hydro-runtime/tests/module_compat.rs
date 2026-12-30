@@ -10,6 +10,7 @@
 //! The expected transcripts live in `tests/modules/expected/<name>.out` and
 //! are produced by CPython 3.14.9 under the same environment and working
 //! directory as the Hydro run.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::env;
 use std::fs::{self, File};

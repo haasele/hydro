@@ -12,3 +12,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 hydro-hna = { path = "../hydro-hna" }
+
+[lints]
+workspace = true

@@ -9,6 +9,7 @@
 //! MIXED MODE ONLY: reachable graphs are held in plain Rust locals and
 //! `Vec`s, never in precise shadow frames, so `HYDRO_GC_PRECISE=1` (strict)
 //! would free them. Strict coverage lives in `tests/precise_gc.rs`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Mutex;
 

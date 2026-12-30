@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 use crate::modules::helpers::test_support::*;
 // The directory's own module dispatcher shadows the test-support helper.

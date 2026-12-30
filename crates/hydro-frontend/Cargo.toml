@@ -10,3 +10,6 @@ hydro-ir.workspace = true
 # (PEP 701 f-strings, PEP 750 template strings). Kept under the historical
 # dependency name so the AST/text-size types stay identical.
 rustpython-parser = { package = "hydro-python-parser", path = "../hydro-python-parser" }
+
+[lints]
+workspace = true

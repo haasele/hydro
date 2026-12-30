@@ -31,6 +31,8 @@
 // The compatibility surface is under active construction: helpers and typed
 // IR values are wired in as their callers land, so unused items are expected.
 #![allow(dead_code)]
+// The C ABI, raw-pointer value model and FFI callouts require unsafe code.
+#![allow(unsafe_code)]
 
 /// Declares C functions of a shared library that is opened on first use
 /// (`dlopen`/`dlsym`) instead of being a startup dependency of every binary.

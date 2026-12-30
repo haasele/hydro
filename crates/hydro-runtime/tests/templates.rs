@@ -6,6 +6,7 @@
 //! `Interpolation.convert`), conversion/format-spec behaviour, the
 //! self-documenting flag, GC tracing of template children and the no-panic
 //! contract for malformed buffers.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::{
     hydro_binop, hydro_exc_clear, hydro_exc_pending, hydro_false, hydro_gc_collect, hydro_getattr,

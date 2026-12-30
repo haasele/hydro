@@ -12,6 +12,7 @@
 //! Only the executor and specialization-statistics entry points remain
 //! unsupported, because Hydro executes its own HIR rather than CPython
 //! bytecode.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use hydro_runtime::abi::*;
 

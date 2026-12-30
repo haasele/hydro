@@ -134,6 +134,8 @@ fn lib_rs(module: &Module, config: &Config) -> String {
     out.push_str(&format!("// Binding for module `{}`.\n", module.name));
     out.push_str("//\n");
     out.push_str("// Value traffic uses only the services declared in hydro_native.h.\n");
+    out.push_str("// The binding crate is a C cdylib shim; FFI calls require unsafe.\n");
+    out.push_str("#![allow(unsafe_code)]\n");
     out.push_str("#![allow(clippy::missing_safety_doc)]\n#![allow(unused_unsafe)]\n\n");
 
     out.push_str("use core::ffi::c_char;\n");
@@ -576,8 +578,8 @@ fn function_wrapper(function: &Function) -> String {
         let local = format!("arg_{}", param.name);
         let param_name = rust_str(&param.name);
         match &param.kind {
-            Kind::Int { ffi, .. } => {
-                let (min, max) = param.kind.int_range().expect("integer range");
+            Kind::Int { ffi, bits, signed } => {
+                let (min, max) = Kind::int_bounds(*bits, *signed);
                 out.push_str(&format!(
                     "        let {local} = match hydro_bg_arg_int(args[{position}], \"{name}\", \"{param_name}\", {}, {}) {{\n\
                      \x20           Some(value) => value as {ffi},\n\

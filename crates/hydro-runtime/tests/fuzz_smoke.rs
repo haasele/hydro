@@ -6,6 +6,7 @@
 //! the runtime does not panic or abort, every pending exception exposes a
 //! usable tag/value, and `hydro_exc_clear` always succeeds. Fixed seeds keep the
 //! sequence reproducible; iteration counts stay inside a second.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::hint::black_box;
 use std::sync::Mutex;

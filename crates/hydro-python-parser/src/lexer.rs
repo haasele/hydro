@@ -142,39 +142,29 @@ impl IndentationLevel {
 // The indentations stack is used to keep track of the current indentation level.
 // Similar to the CPython implementation, the Indentations stack always has at
 // least one level which is never popped. See Reference 2.1.8.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Indentations {
-    indent_stack: Vec<IndentationLevel>,
+    current: IndentationLevel,
+    stack: Vec<IndentationLevel>,
 }
 
 impl Indentations {
     fn is_empty(&self) -> bool {
-        self.indent_stack.len() == 1
+        self.stack.is_empty()
     }
 
     fn push(&mut self, indent: IndentationLevel) {
-        self.indent_stack.push(indent);
+        self.stack.push(self.current);
+        self.current = indent;
     }
 
     fn pop(&mut self) -> Option<IndentationLevel> {
-        if self.is_empty() {
-            return None;
-        }
-        self.indent_stack.pop()
+        let previous = self.stack.pop()?;
+        Some(std::mem::replace(&mut self.current, previous))
     }
 
     fn current(&self) -> &IndentationLevel {
-        self.indent_stack
-            .last()
-            .expect("Indentations must have at least one level")
-    }
-}
-
-impl Default for Indentations {
-    fn default() -> Self {
-        Self {
-            indent_stack: vec![IndentationLevel::default()],
-        }
+        &self.current
     }
 }
 
@@ -199,7 +189,9 @@ where
     fn slide(&mut self) -> Option<char> {
         self.window.rotate_left(1);
         let next = self.source.next();
-        *self.window.last_mut().expect("never empty") = next;
+        if let Some(last) = self.window.last_mut() {
+            *last = next;
+        }
         next
     }
 }
@@ -457,7 +449,10 @@ where
         let start_pos = self.get_pos();
         let mut name = String::with_capacity(8);
         while self.is_identifier_continuation() {
-            name.push(self.next_char().unwrap());
+            let Some(c) = self.next_char() else {
+                break;
+            };
+            name.push(c);
         }
         let end_pos = self.get_pos();
 
@@ -651,16 +646,22 @@ where
         if self.window[0] == Some('.') || self.at_exponent() {
             // Take '.':
             if self.window[0] == Some('.') {
-                value_text.push(self.next_char().unwrap());
+                if let Some(c) = self.next_char() {
+                    value_text.push(c);
+                }
                 value_text.push_str(&self.radix_run(10));
             }
 
             // 1e6 for example:
             if self.at_exponent() {
-                value_text.push(self.next_char().unwrap().to_ascii_lowercase());
+                if let Some(c) = self.next_char() {
+                    value_text.push(c.to_ascii_lowercase());
+                }
                 // Optional +/-
                 if matches!(self.window[0], Some('-' | '+')) {
-                    value_text.push(self.next_char().unwrap());
+                    if let Some(c) = self.next_char() {
+                        value_text.push(c);
+                    }
                 }
                 value_text.push_str(&self.radix_run(10));
             }
@@ -703,7 +704,10 @@ where
             } else {
                 self.check_int_literal_digits(&value_text, start_pos)?;
                 let end_pos = self.get_pos();
-                let value = value_text.parse::<BigInt>().unwrap();
+                let value = value_text.parse::<BigInt>().map_err(|_| LexicalError {
+                    error: LexicalErrorType::OtherError("invalid decimal literal".to_owned()),
+                    location: start_pos,
+                })?;
                 if start_is_zero {
                     let digits = value_text.chars().filter(|c| *c != '_');
                     if digits.skip(1).any(|c| c != '0') {
@@ -748,7 +752,11 @@ where
     fn take_number(&mut self, radix: u32) -> Option<char> {
         let take_char = Lexer::<T>::is_digit_of_radix(self.window[0], radix);
 
-        take_char.then(|| self.next_char().unwrap())
+        if take_char {
+            self.next_char()
+        } else {
+            None
+        }
     }
 
     /// Test if a digit is of a certain radix.
@@ -784,7 +792,9 @@ where
                 }
                 Some(_) => {}
             }
-            value.push(self.next_char().unwrap());
+            if let Some(c) = self.next_char() {
+                value.push(c);
+            }
         }
     }
 
@@ -805,7 +815,9 @@ where
                 }
                 Some(_) => {}
             }
-            self.next_char().unwrap();
+            if self.next_char().is_none() {
+                return;
+            }
         }
     }
 
@@ -831,7 +843,15 @@ where
         for _ in 0..u32::from(kind.prefix_len()) {
             self.next_char();
         }
-        let quote_char = self.next_char().unwrap();
+        let quote_char = match self.next_char() {
+            Some(c) => c,
+            None => {
+                return Err(LexicalError {
+                    error: LexicalErrorType::StringError,
+                    location: self.get_pos(),
+                });
+            }
+        };
         let mut string_content = String::with_capacity(5);
 
         // If the next two characters are also the quote character, then we have a triple-quoted
@@ -1617,11 +1637,9 @@ where
     // Used by single character tokens to advance the window and emit the correct token.
     fn eat_single_char(&mut self, ty: Tok) {
         let tok_start = self.get_pos();
-        self.next_char().unwrap_or_else(|| unsafe {
-            // SAFETY: eat_single_char has been called only after a character has been read
-            // from the window, so the window is guaranteed to be non-empty.
-            std::hint::unreachable_unchecked()
-        });
+        // The token dispatcher calls this only after peeking a character into the
+        // window, so `next_char` consumes that character.
+        let _ = self.next_char();
         let tok_end = self.get_pos();
         self.emit((ty, TextRange::new(tok_start, tok_end)));
     }

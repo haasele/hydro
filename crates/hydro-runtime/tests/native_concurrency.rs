@@ -6,6 +6,9 @@
 //! in a blocking operation fails the test after a timeout instead of hanging
 //! the harness. Forked children only ever call `os._exit`, never the test
 //! body, so a child can never continue the harness.
+// Test helpers call the runtime C ABI directly.
+#![allow(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Mutex;

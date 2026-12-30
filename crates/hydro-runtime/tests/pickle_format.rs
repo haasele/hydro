@@ -3,6 +3,7 @@
 //! The checked-in fixtures under `tests/fixtures/pickle/` were produced by
 //! CPython 3.14.9 with `pickle.dumps(..., protocol=N)`. Hydro loads them,
 //! renders the expected CPython repr, and re-dumps byte-identically.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
 

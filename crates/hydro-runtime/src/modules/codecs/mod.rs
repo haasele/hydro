@@ -1847,10 +1847,16 @@ fn decode_entry(args: &[i64], codec: Codec, function: &str) -> i64 {
     } else if matches!(codec, Codec::UnicodeEscape | Codec::RawUnicodeEscape) {
         match value::as_str(args[0]) {
             Some(text) => text.as_bytes(),
-            None => return bytes_argument(function, args[0]).unwrap_err(),
+            None => match bytes_argument(function, args[0]) {
+                Ok(data) => data,
+                Err(error) => return error,
+            },
         }
     } else {
-        return bytes_argument(function, args[0]).unwrap_err();
+        match bytes_argument(function, args[0]) {
+            Ok(data) => data,
+            Err(error) => return error,
+        }
     };
     let errors = match optional_errors_argument(args, 1, function) {
         Ok(errors) => errors,

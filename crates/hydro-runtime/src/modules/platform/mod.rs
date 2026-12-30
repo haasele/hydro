@@ -307,20 +307,21 @@ const LIBC_VER_CHUNKSIZE: usize = 16_384;
 
 /// The libc markers `libc_ver` looks for, in CPython's exact group layout:
 /// 1 `__libc_init`, 2/3 glibc, 4/5/6 `libc.so`, 7/8 `musl-`, 9/10 musl-so.
-static LIBC_SEARCH: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
-    // CPython compiles this with `re.ASCII`; the explicit character classes
-    // keep the same meaning here, where the haystack is arbitrary binary data.
-    regex::bytes::Regex::new(
-        r"(?x)
-          (__libc_init)
-        | (GLIBC_([0-9.]+))
-        | (libc(_[0-9A-Za-z_]+)?\.so(?:\.([0-9][0-9.]*))?)
-        | (musl-([0-9.]+))
-        | ((?:libc\.|ld-)musl(?:-[0-9A-Za-z_]+)?.so(?:\.([0-9][0-9.]*))?)
-        ",
-    )
-    .expect("the libc search pattern is a valid regular expression")
-});
+static LIBC_SEARCH: std::sync::LazyLock<Result<regex::bytes::Regex, String>> =
+    std::sync::LazyLock::new(|| {
+        // CPython compiles this with `re.ASCII`; the explicit character classes
+        // keep the same meaning here, where the haystack is arbitrary binary data.
+        regex::bytes::Regex::new(
+            r"(?x)
+              (__libc_init)
+            | (GLIBC_([0-9.]+))
+            | (libc(_[0-9A-Za-z_]+)?\.so(?:\.([0-9][0-9.]*))?)
+            | (musl-([0-9.]+))
+            | ((?:libc\.|ld-)musl(?:-[0-9A-Za-z_]+)?.so(?:\.([0-9][0-9.]*))?)
+            ",
+        )
+        .map_err(|error| error.to_string())
+    });
 
 /// The `(lib, version)` state a `libc_ver` scan accumulates.
 struct LibcScan {
@@ -463,6 +464,9 @@ fn libc_confstr_version() -> Option<(String, String)> {
 /// end reads another chunk and keeps the final 1000 bytes, so a marker
 /// straddling a chunk boundary is still seen.
 fn libc_scan_file(path: &str, chunksize: usize, scan: &mut LibcScan) -> Result<(), String> {
+    let search = (*LIBC_SEARCH)
+        .as_ref()
+        .map_err(|error| format!("libc search pattern failed: {error}"))?;
     let mut file = std::fs::File::open(path).map_err(|error| {
         format!(
             "[Errno {}] {}: '{path}'",
@@ -475,7 +479,7 @@ fn libc_scan_file(path: &str, chunksize: usize, scan: &mut LibcScan) -> Result<(
     let mut position = 0usize;
     while position < binary.len() {
         let found = if contains_libc_marker(&binary) {
-            LIBC_SEARCH
+            search
                 .captures(&binary[position..])
                 .and_then(|captures| {
                     let end = captures.get(0)?.end();
