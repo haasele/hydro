@@ -31,6 +31,10 @@ initial state of the first runnable core.
   `PyBytes_AS_STRING` and `PyBytes_FromStringAndSize(NULL, n)` work.
 
 ### Fixed
+- A garbage collection could stop a thread that was creating its
+  `threading.local` dictionary while holding the container lock; every other
+  thread then waited forever. Threads holding that lock no longer park or
+  collect.
 - A subclass of a class-form `typing.NamedTuple` can override `__new__` and
   call `super().__new__(cls, ...)`; the fields are now set in `__new__` instead
   of `__init__`, and `_make`/`_replace` no longer run a subclass constructor.

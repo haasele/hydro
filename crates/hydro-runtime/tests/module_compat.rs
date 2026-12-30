@@ -476,6 +476,11 @@ module_test!(process_pool_pickle_matches_cpython, "process_pool_pickle");
 module_test!(re_backreferences_matches_cpython, "re_backreferences");
 
 #[test]
+fn thread_local_gc_threshold_matches_cpython() {
+    gate_case_envs("thread_local_gc", &[&[("HYDRO_GC_THRESHOLD", "50")]]);
+}
+
+#[test]
 fn net_latency_gc_modes_matches_cpython() {
     // `HYDRO_GC_STRESS=1` is verified against the release runtime by hand
     // (about 70 s); linked against the debug runtime library the gate uses it

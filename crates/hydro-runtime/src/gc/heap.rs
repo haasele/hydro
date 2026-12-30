@@ -984,6 +984,15 @@ pub(crate) fn graph_lock() -> GraphLockGuard {
     GraphLockGuard { _private: () }
 }
 
+/// Whether the calling thread holds [`GRAPH_LOCK`].
+///
+/// Such a thread must neither park nor collect: every other thread that waits
+/// for the lock is running, not parked, so a collection would wait for it
+/// forever. The holder parks at its first safepoint after the release.
+fn holds_graph_lock() -> bool {
+    GRAPH_LOCK_DEPTH.get() > 0
+}
+
 /// Set while a shared-mode collection is marking. Allocations are born grey
 /// and container mutations publish insertion barriers only while this is set.
 static MARKING: AtomicBool = AtomicBool::new(false);
@@ -3337,6 +3346,9 @@ pub(crate) fn safepoint() {
 #[cold]
 #[inline(never)]
 fn safepoint_callbacks() {
+    if holds_graph_lock() {
+        return;
+    }
     if weakref_callbacks_pending() {
         if GC_REQUESTED.load(Ordering::Relaxed) {
             safepoint_slow();
@@ -3365,6 +3377,9 @@ fn safepoint_callbacks() {
 #[cold]
 #[inline(never)]
 fn safepoint_slow() {
+    if holds_graph_lock() {
+        return;
+    }
     let Some(gc) = current_gc() else {
         return;
     };
@@ -5292,6 +5307,9 @@ fn gc_stats_enabled() -> bool {
 /// already running, or when a thread context cannot be scanned safely. The
 /// caller must not hold the heap mutex.
 fn collect_shared(extra_root: Option<i64>) -> i64 {
+    if holds_graph_lock() {
+        return 0;
+    }
     let Ok(_collector) = GC_LOCK.try_lock() else {
         return 0;
     };
