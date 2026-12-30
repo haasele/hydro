@@ -150,6 +150,14 @@ pub(crate) static SPECS: &[(&str, stdlib::FunctionSpec)] = &[
         "ScandirIterator.close",
         native_member("ScandirIterator.close", 1, 1),
     ),
+    (
+        "WalkIterator.__iter__",
+        native_member("WalkIterator.__iter__", 1, 1),
+    ),
+    (
+        "WalkIterator.__next__",
+        native_member("WalkIterator.__next__", 1, 1),
+    ),
     // OS members the static table does not list: `getpgid` and the four
     // extended-attribute calls are real libc operations the runtime owns.
     ("getpgid", native_member("getpgid", 1, 1)),

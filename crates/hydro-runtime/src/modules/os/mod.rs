@@ -5838,41 +5838,7 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
         // reported error keeps the spelling the caller used.
         "rename" => os_rename_path("rename", args),
         "replace" => os_rename_path("replace", args),
-        "symlink" => {
-            let (Some(src), Some(dst)) =
-                (value::as_path_like(args[0]), value::as_path_like(args[1]))
-            else {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    "symlink() arguments must be path strings",
-                );
-            };
-            #[cfg(unix)]
-            let created = std::os::unix::fs::symlink(src, dst);
-            #[cfg(not(unix))]
-            let created = Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "symlink is not supported on this platform",
-            ));
-            match created {
-                Ok(()) => NONE,
-                Err(error) => os_syscall_error("symlink", error, Some(src)),
-            }
-        }
-        "link" => {
-            let (Some(src), Some(dst)) =
-                (value::as_path_like(args[0]), value::as_path_like(args[1]))
-            else {
-                return exc::raise_with_message(
-                    TYPE_ERROR,
-                    "link() arguments must be path strings",
-                );
-            };
-            match std::fs::hard_link(src, dst) {
-                Ok(()) => NONE,
-                Err(error) => os_syscall_error("link", error, Some(src)),
-            }
-        }
+        "symlink" | "link" => os_link_path(function, args),
         "chown" => os_chown(args),
         "utime" => os_utime(args),
         "fsync" => os_sync(args, libc::fsync),
@@ -5944,6 +5910,8 @@ fn os_call(function: &str, args: &[i64]) -> i64 {
         "ScandirIterator.__exit__" => FALSE,
         "ScandirIterator.close" => NONE,
         "ScandirIterator.__next__" => os_scandir_next(args[0]),
+        "WalkIterator.__iter__" => args[0],
+        "WalkIterator.__next__" => os_walk_next(args[0]),
         "set_inheritable" => os_set_inheritable(args),
         "get_inheritable" => os_get_inheritable(args),
         "makedirs" => os_makedirs(args),
@@ -7617,73 +7585,260 @@ fn os_forkpty() -> i64 {
     }
 }
 
-/// `os.walk(top)`: recursive directory entries materialised as a list of
-/// `(path, dirnames, filenames)` triples.
-fn os_walk(args: &[i64]) -> i64 {
-    let Some(root) = args.first().copied().and_then(value::as_path_like) else {
-        return exc::raise_with_message(TYPE_ERROR, "walk() argument must be a path string");
-    };
-    // `walk(top, topdown=True, onerror=None, followlinks=False)`: the error
-    // callback and symlink policy only affect which directory entries are
-    // visited, so read the flags this runtime can honour.
-    let topdown = args.get(1).copied().map(value::truthy).unwrap_or(true);
-    let followlinks = args.get(3).copied().map(value::truthy).unwrap_or(false);
-    let result = value::list_new(Vec::new());
-    fn visit(root: &std::path::Path, result: i64, topdown: bool, followlinks: bool) {
-        let mut dirnames = Vec::new();
-        let mut descend = Vec::new();
-        let mut filenames = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(root) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let is_symlink = entry
-                    .file_type()
-                    .map(|kind| kind.is_symlink())
-                    .unwrap_or(false);
-                // `entry.path().is_dir()` follows a symlink, so a directory
-                // link is listed; it is only descended into under
-                // `followlinks`, matching CPython.
-                if entry.path().is_dir() {
-                    if followlinks || !is_symlink {
-                        descend.push(name.clone());
-                    }
-                    dirnames.push(name);
-                } else {
-                    filenames.push(name);
-                }
+/// `os.symlink(src, dst)` and `os.link(src, dst)` over path-like operands.
+fn os_link_path(function: &str, args: &[i64]) -> i64 {
+    let mut paths = [PathBuf::new(), PathBuf::new()];
+    for ((path, name), &argument) in paths.iter_mut().zip(["src", "dst"]).zip(args) {
+        let Some(text) = os_path_os_string(argument) else {
+            if exc::pending() {
+                return NONE;
             }
-        }
-        let emit = |result: i64| {
-            let path = value::str_alloc(root.to_string_lossy().into_owned());
-            let dirs = value::list_new(
-                dirnames
-                    .iter()
-                    .map(|name| value::str_alloc(name.clone()))
-                    .collect(),
+            return exc::raise_with_message(
+                TYPE_ERROR,
+                &format!(
+                    "{function}: {name} should be string, bytes or os.PathLike, not {}",
+                    value::type_name(argument)
+                ),
             );
-            let files = value::list_new(
-                filenames
-                    .iter()
-                    .map(|name| value::str_alloc(name.clone()))
-                    .collect(),
-            );
-            let triple = value::tuple_new(vec![path, dirs, files]);
-            crate::core::container::list_append(result, triple);
         };
-        if topdown {
-            emit(result);
-            for child in &descend {
-                visit(&root.join(child), result, topdown, followlinks);
+        *path = PathBuf::from(text);
+    }
+    let [src, dst] = &paths;
+    let created = if function == "link" {
+        std::fs::hard_link(src, dst)
+    } else {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(src, dst)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "symlink is not supported on this platform",
+            ))
+        }
+    };
+    match created {
+        Ok(()) => NONE,
+        Err(error) => os_syscall_error(function, error, src.to_str()),
+    }
+}
+
+/// Cached class of the iterator `os.walk` returns.
+fn os_walk_class() -> i64 {
+    const KEY: &str = "os.WalkIterator.class";
+    if let Some(cached) = globals::registry_get(KEY) {
+        return cached;
+    }
+    let methods = vec![
+        (
+            "__iter__".to_string(),
+            value::native_function_new("os", "WalkIterator.__iter__", 1),
+        ),
+        (
+            "__next__".to_string(),
+            value::native_function_new("os", "WalkIterator.__next__", 1),
+        ),
+    ];
+    let method_values: Vec<i64> = methods.iter().map(|(_, function)| *function).collect();
+    let method_roots = heap::root_values(&method_values);
+    let class = value::class_new("WalkIterator".to_string(), NONE, methods);
+    let class_roots = heap::root_values(std::slice::from_ref(&class));
+    globals::registry_set(KEY, class);
+    heap::release_roots(class_roots);
+    heap::release_roots(method_roots);
+    class
+}
+
+/// `os.walk(top, topdown=True, onerror=None, followlinks=False)`.
+///
+/// A directory is read only when the iterator reaches it, so a top-down caller
+/// can prune or reorder `dirnames` in place, as documented for CPython.
+fn os_walk(args: &[i64]) -> i64 {
+    let top = os_fspath(args[0]);
+    if exc::pending() {
+        return NONE;
+    }
+    let flag = |index: usize, default: bool| match args.get(index) {
+        Some(&item) => value::truthy(item),
+        None => default,
+    };
+    let (topdown, followlinks) = (flag(1, true), flag(3, false));
+    let onerror = args.get(2).copied().unwrap_or(NONE);
+    let top_roots = heap::root_values(&[top, onerror]);
+    let iterator = value::instance_new(os_walk_class());
+    let roots = heap::root_values(&[iterator]);
+    for (name, item) in [
+        ("_topdown", value::bool_value(topdown)),
+        ("_followlinks", value::bool_value(followlinks)),
+        ("_onerror", onerror),
+        ("_stack", NONE),
+        ("_last", NONE),
+    ] {
+        value::instance_setattr(iterator, name.to_string(), item);
+    }
+    os_walk_push(iterator, top);
+    heap::release_roots(roots);
+    heap::release_roots(top_roots);
+    iterator
+}
+
+/// Pushes a directory still to be read, or a finished `(path, dirnames,
+/// filenames)` triple of a bottom-up walk. The stack is a chain of
+/// `(item, rest)` pairs; `iterator` must be rooted.
+fn os_walk_push(iterator: i64, item: i64) {
+    let rest = value::instance_attr(iterator, "_stack").unwrap_or(NONE);
+    let item_roots = heap::root_values(&[item, rest]);
+    let pair = value::tuple_new(vec![item, rest]);
+    let roots = heap::root_values(&[pair]);
+    value::instance_setattr(iterator, "_stack".to_string(), pair);
+    heap::release_roots(roots);
+    heap::release_roots(item_roots);
+}
+
+/// A name or path in the flavour (`str` or `bytes`) of the walked directory.
+fn os_walk_text(text: &OsStr, bytes: bool) -> i64 {
+    if bytes {
+        value::bytes_new(os_str_bytes(text))
+    } else {
+        value::str_alloc(text.to_string_lossy().into_owned())
+    }
+}
+
+/// Pushes the subdirectories `names` of `top` so that the first is read first.
+fn os_walk_descend(iterator: i64, top: i64, names: &[i64], followlinks: bool) {
+    let bytes = value::as_bytes(top).is_some();
+    let Some(directory) = os_path_os_string(top).map(PathBuf::from) else {
+        return;
+    };
+    for &name in names.iter().rev() {
+        let Some(name) = os_path_os_string(name) else {
+            if !exc::pending() {
+                exc::raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "join() argument must be str, bytes, or os.PathLike object, not '{}'",
+                        value::type_name(name)
+                    ),
+                );
             }
-        } else {
-            for child in &descend {
-                visit(&root.join(child), result, topdown, followlinks);
-            }
-            emit(result);
+            return;
+        };
+        let child = directory.join(name);
+        if followlinks || !child.is_symlink() {
+            os_walk_push(iterator, os_walk_text(child.as_os_str(), bytes));
         }
     }
-    visit(std::path::Path::new(root), result, topdown, followlinks);
+}
+
+/// Sorted entry names of `directory`, split into directories (including links
+/// to directories) and everything else.
+fn os_walk_read(directory: &Path) -> std::io::Result<(Vec<std::ffi::OsString>, Vec<std::ffi::OsString>)> {
+    let (mut directories, mut files) = (Vec::new(), Vec::new());
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.path().is_dir() {
+            directories.push(entry.file_name());
+        } else {
+            files.push(entry.file_name());
+        }
+    }
+    directories.sort();
+    files.sort();
+    Ok((directories, files))
+}
+
+/// `WalkIterator.__next__`.
+fn os_walk_next(iterator: i64) -> i64 {
+    let roots = heap::root_values(&[iterator]);
+    let result = os_walk_step(iterator);
+    heap::release_roots(roots);
     result
+}
+
+fn os_walk_step(iterator: i64) -> i64 {
+    let attribute = |name: &str| value::instance_attr(iterator, name).unwrap_or(NONE);
+    let topdown = value::truthy(attribute("_topdown"));
+    let followlinks = value::truthy(attribute("_followlinks"));
+    // The caller may have edited the list it got last time.
+    if let Some(&[top, names, _]) = value::as_tuple(attribute("_last")) {
+        let names = value::as_list(names).unwrap_or_default().to_vec();
+        let roots = heap::root_values(&names);
+        os_walk_descend(iterator, top, &names, followlinks);
+        value::instance_setattr(iterator, "_last".to_string(), NONE);
+        heap::release_roots(roots);
+        if exc::pending() {
+            return NONE;
+        }
+    }
+    loop {
+        let Some(&[item, rest]) = value::as_tuple(attribute("_stack")) else {
+            return exc::raise_with_message(STOP_ITERATION, "");
+        };
+        let item_roots = heap::root_values(&[item]);
+        value::instance_setattr(iterator, "_stack".to_string(), rest);
+        let result = if value::as_tuple(item).is_some() {
+            Some(item)
+        } else {
+            os_walk_visit(iterator, item, topdown, followlinks)
+        };
+        heap::release_roots(item_roots);
+        if exc::pending() {
+            return NONE;
+        }
+        if let Some(result) = result {
+            return result;
+        }
+    }
+}
+
+/// Reads the directory `top`: its triple, or `None` when the walk goes on with
+/// the next stack entry. `top` must be rooted.
+fn os_walk_visit(iterator: i64, top: i64, topdown: bool, followlinks: bool) -> Option<i64> {
+    let bytes = value::as_bytes(top).is_some();
+    let directory = PathBuf::from(os_path_os_string(top)?);
+    let (directories, files) = match os_walk_read(&directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            let onerror = value::instance_attr(iterator, "_onerror").unwrap_or(NONE);
+            if onerror != NONE {
+                os_stat_error(error, &directory.to_string_lossy());
+                let raised = exc::pending_value();
+                let roots = heap::root_values(&[raised]);
+                exc::clear();
+                crate::builtins::call(onerror, 1, [raised].as_ptr());
+                heap::release_roots(roots);
+            }
+            return None;
+        }
+    };
+    let names = |entries: &[std::ffi::OsString]| {
+        let list = value::list_new(Vec::new());
+        let roots = heap::root_values(&[list]);
+        for entry in entries {
+            container::list_append(list, os_walk_text(entry, bytes));
+        }
+        heap::release_roots(roots);
+        list
+    };
+    let dirnames = names(&directories);
+    let roots = heap::root_values(&[dirnames]);
+    let filenames = names(&files);
+    let file_roots = heap::root_values(&[filenames]);
+    let triple = value::tuple_new(vec![top, dirnames, filenames]);
+    let triple_roots = heap::root_values(&[triple]);
+    if topdown {
+        value::instance_setattr(iterator, "_last".to_string(), triple);
+    } else {
+        os_walk_push(iterator, triple);
+        let names = value::as_list(dirnames).unwrap_or_default();
+        os_walk_descend(iterator, top, names, followlinks);
+    }
+    heap::release_roots(triple_roots);
+    heap::release_roots(file_roots);
+    heap::release_roots(roots);
+    topdown.then_some(triple)
 }
 
 fn os_lseek(args: &[i64]) -> i64 {
