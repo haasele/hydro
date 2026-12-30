@@ -478,6 +478,7 @@ module_test!(site_caches_matches_cpython, "site_caches");
 module_test!(await_direct_matches_cpython, "await_direct");
 module_test!(program_exit_matches_cpython, "program_exit");
 module_test!(process_exit_matches_cpython, "process_exit");
+module_test!(hot_paths_matches_cpython, "hot_paths");
 
 #[test]
 fn thread_local_gc_threshold_matches_cpython() {

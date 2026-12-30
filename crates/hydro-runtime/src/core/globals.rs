@@ -278,6 +278,21 @@ fn override_flags(module: &str) -> u64 {
             "math" => OVERRIDE_MATH,
             _ => 0,
         }
+        | module_bit(module)
+}
+
+/// One of the flag bits above the fixed ones, chosen by the module's name: an
+/// override in one module (asyncio sets some) must not make the calls of every
+/// other module search the store. Two modules may share a bit.
+fn module_bit(module: &str) -> u64 {
+    const FIXED_BITS: u32 = 3;
+    let bytes = module.as_bytes();
+    let edge = |byte: Option<&u8>| byte.copied().map_or(0, u32::from);
+    let mixed = (bytes.len() as u32)
+        .wrapping_mul(31)
+        .wrapping_add(edge(bytes.first()).wrapping_mul(7))
+        .wrapping_add(edge(bytes.last()));
+    1 << (FIXED_BITS + mixed % (u64::BITS - FIXED_BITS))
 }
 
 /// Whether any module's `globals()` view has been materialised since the last

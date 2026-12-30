@@ -386,7 +386,13 @@ fn mix64(value: u64) -> u64 {
 /// function; every lookup still compares whole `usize` keys, so membership is
 /// identical to a std `HashSet<usize>`.
 #[derive(Default)]
-struct AddressHasher(u64);
+pub(crate) struct AddressHasher(u64);
+
+/// Map keyed by object or code addresses.
+pub(crate) type AddressMap<V> = HashMap<usize, V, BuildHasherDefault<AddressHasher>>;
+
+/// Set of tagged values or addresses.
+type AddressKeys<K = usize> = HashSet<K, BuildHasherDefault<AddressHasher>>;
 
 impl AddressHasher {
     #[inline]
@@ -1056,12 +1062,12 @@ struct PendingWeakCallback {
 #[derive(Default)]
 struct WeakState {
     /// Weak references by their own cell address.
-    refs: HashMap<usize, WeakEntry>,
+    refs: AddressMap<WeakEntry>,
     /// Conservative "keep this reference object alive" pins, installed by
     /// `getweakrefs` while it materialises its result list and by queued
     /// callbacks until they have run. Pins are marked as roots by every
     /// collection and released by [`weakrefs_unpin`]/the callback runner.
-    pins: HashMap<usize, usize>,
+    pins: AddressMap<usize>,
     /// Callbacks whose targets were cleared and that have not run yet.
     pending: Vec<PendingWeakCallback>,
 }
@@ -1539,6 +1545,17 @@ fn take_callback(entry: &mut WeakEntry) -> i64 {
     }
 }
 
+/// Drops the callback of a reference its only owner has just discarded.
+///
+/// CPython frees such a reference at once, so its callback never runs. Here it
+/// would otherwise be called when the target dies later.
+pub(crate) fn weakref_disarm(reference: i64) {
+    let ref_addr = (reference & !crate::value::TAG_MASK) as usize;
+    if let Some(entry) = lock_weak().refs.get_mut(&ref_addr) {
+        entry.callback = crate::value::NONE;
+    }
+}
+
 /// Queues a cleared reference's callback and pins the reference until it runs.
 ///
 /// The caller holds `WEAK`. The reference object may itself be otherwise
@@ -1932,7 +1949,7 @@ struct FinalizerState {
     /// attributes in `check_sanity`.
     draining: Vec<i64>,
     /// Every instance whose `__del__` was queued or has run.
-    tracked: HashMap<usize, FinalizerRecord>,
+    tracked: AddressMap<FinalizerRecord>,
 }
 
 /// Queued finalizers, protecting [`FinalizerState`].
@@ -2036,23 +2053,27 @@ fn finalizer_method(instance: i64) -> i64 {
     let Some(class) = crate::value::instance_class_value(instance) else {
         return crate::value::NONE;
     };
-    // A sweep asks this for every dead instance, and garbage usually comes in
-    // runs of one class without a finalizer: remember the last such class.
+    // A sweep asks this for every dead instance, and garbage usually comes from
+    // a handful of classes without a finalizer: remember those.
     let epoch = crate::value::class_epoch();
-    if LAST_WITHOUT_FINALIZER.with(Cell::get) == (class, epoch) {
+    let slot = (class as usize >> 4) % WITHOUT_FINALIZER_SLOTS;
+    if WITHOUT_FINALIZER.with(|known| known[slot].get()) == (class, epoch) {
         return crate::value::NONE;
     }
     let method = finalizer_method_of_class(class);
     if method == crate::value::NONE {
-        LAST_WITHOUT_FINALIZER.with(|last| last.set((class, epoch)));
+        WITHOUT_FINALIZER.with(|known| known[slot].set((class, epoch)));
     }
     method
 }
 
+const WITHOUT_FINALIZER_SLOTS: usize = 64;
+
 thread_local! {
-    /// Last class [`finalizer_method`] found without `__del__`, with the class
-    /// epoch that answer belongs to.
-    static LAST_WITHOUT_FINALIZER: Cell<(i64, u64)> = const { Cell::new((0, 0)) };
+    /// Classes [`finalizer_method`] found without `__del__`, each with the
+    /// class epoch that answer belongs to.
+    static WITHOUT_FINALIZER: [Cell<(i64, u64)>; WITHOUT_FINALIZER_SLOTS] =
+        const { [const { Cell::new((0, 0)) }; WITHOUT_FINALIZER_SLOTS] };
 }
 
 fn finalizer_method_of_class(class: i64) -> i64 {
@@ -2295,15 +2316,11 @@ fn rebase_stack_trigger() {
 /// resurrection pass skip an object whose finalizer ran (or is queued) in an
 /// earlier cycle without re-classifying it. Those cells are left white and are
 /// swept normally.
-fn tracked_finalizer_addresses() -> HashSet<usize> {
+fn tracked_finalizer_addresses() -> AddressKeys {
     if TRACKED_FINALIZERS.load(Ordering::Relaxed) == 0 {
-        return HashSet::new();
+        return AddressKeys::default();
     }
-    lock_finalizers()
-        .tracked
-        .keys()
-        .copied()
-        .collect::<HashSet<usize>>()
+    lock_finalizers().tracked.keys().copied().collect()
 }
 
 /// Targets whose weak references must be cleared *before* the finalizer runs.
@@ -2312,9 +2329,9 @@ fn tracked_finalizer_addresses() -> HashSet<usize> {
 /// references to cyclic garbage during collection. An acyclic candidate keeps
 /// its references armed until the settling collection (see
 /// [`FinalizerRecord::clear_weak`]).
-fn forced_weak_clear_targets() -> HashSet<usize> {
+fn forced_weak_clear_targets() -> AddressKeys {
     if TRACKED_FINALIZERS.load(Ordering::Relaxed) == 0 {
-        return HashSet::new();
+        return AddressKeys::default();
     }
     let state = lock_finalizers();
     state
@@ -2322,7 +2339,7 @@ fn forced_weak_clear_targets() -> HashSet<usize> {
         .iter()
         .filter(|(_, record)| !record.ran && record.clear_weak)
         .map(|(&addr, _)| addr)
-        .collect::<HashSet<usize>>()
+        .collect()
 }
 
 /// Pushes the raw addresses of `addr`'s direct children that are registered
@@ -2394,9 +2411,10 @@ unsafe fn push_white_children(addr: usize, addresses: &AddressSet, out: &mut Vec
     if let Some(class) = crate::value::instance_class_value(tagged) {
         push(class);
         if let Some(attrs) = crate::value::instance_attributes(tagged) {
-            for (_, value) in attrs.snapshot() {
-                push(value);
+            if let Some(mapping) = attrs.live_dict() {
+                push(mapping);
             }
+            attrs.trace_values(&mut push);
         }
         return;
     }
@@ -2487,7 +2505,7 @@ const WHITE_CYCLE_VISIT_LIMIT: usize = 1 << 17;
 ///
 /// Same stopped-world contract as [`push_white_children`].
 unsafe fn is_white_cycle(start: usize, addresses: &AddressSet) -> bool {
-    let mut visited: HashSet<usize> = HashSet::new();
+    let mut visited = AddressKeys::<usize>::default();
     let mut stack: Vec<usize> = Vec::new();
     let mut children: Vec<usize> = Vec::new();
     // SAFETY: the caller guarantees a stopped world.
@@ -2555,7 +2573,10 @@ fn resurrect_local_finalizers(heap: &HeapState) {
         }
         // SAFETY: as above; the payload (if any) is intact.
         if let Some(instance) = unsafe { instance_at(addr) } {
-            if finalizer_method(instance) == crate::value::NONE {
+            let method = finalizer_method(instance);
+            if method == crate::value::NONE
+                || crate::modules::asyncio::task::finalizer_is_idle(method, instance)
+            {
                 continue;
             }
             // SAFETY: the only thread is stopped, so the white graph is stable.
@@ -2618,7 +2639,10 @@ fn resurrect_shared_finalizers(addresses: &AddressSet, live_tokens: &HashSet<u64
         // SAFETY: the world is stopped and no cell has been released, so the
         // address still names a live registered object.
         if let Some(instance) = unsafe { instance_at(addr) } {
-            if finalizer_method(instance) == crate::value::NONE {
+            let method = finalizer_method(instance);
+            if method == crate::value::NONE
+                || crate::modules::asyncio::task::finalizer_is_idle(method, instance)
+            {
                 continue;
             }
             // SAFETY: every other thread is parked at a safepoint, so the white
@@ -2838,10 +2862,11 @@ fn clear_weakrefs_local(heap: &HeapState) -> Vec<usize> {
             let callback = take_callback(entry);
             if callback != crate::value::NONE {
                 actions.push((ref_addr, callback));
+                // The callback receives the reference and may ask for its
+                // cached hash; the next collection drops the entry.
+                return true;
             }
         }
-        // A dead reference is dropped unless it still has a callback to run;
-        // the callback keeps the object reachable through its queue pin.
         ref_live
     });
     let mut resurrect = Vec::with_capacity(actions.len());
@@ -2884,6 +2909,8 @@ fn clear_weakrefs_shared() {
                 let callback = take_callback(entry);
                 if callback != crate::value::NONE {
                     actions.push((ref_addr, callback));
+                    // See `clear_weakrefs_local`.
+                    return true;
                 }
             }
             ref_live
@@ -3102,7 +3129,9 @@ static GC_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 /// the collector (see [`register_current_thread`]).
 struct ScopedRoots {
     active: bool,
-    roots: Vec<i64>,
+    /// Without a destructor the whole record is plain TLS storage that every
+    /// call reads directly; unregistering the thread frees the buffer.
+    roots: std::mem::ManuallyDrop<Vec<i64>>,
     /// Innermost Python function body currently executing on this thread
     /// (see [`push_call_scope`]), or `NONE` when none. The RAII call-scope
     /// guard saves the previous value, so nesting is restored without a
@@ -3138,7 +3167,7 @@ thread_local! {
     static SCOPED_ROOTS: UnsafeCell<ScopedRoots> = const {
         UnsafeCell::new(ScopedRoots {
             active: false,
-            roots: Vec::new(),
+            roots: std::mem::ManuallyDrop::new(Vec::new()),
             scope: crate::value::NONE,
         })
     };
@@ -3598,8 +3627,8 @@ pub(crate) fn add_thread_root(value: i64) {
 thread_local! {
     /// Permanent roots this thread already added in the recorded heap
     /// generation (see [`add_thread_root`]).
-    static ROOTED_BY_THREAD: RefCell<(u64, std::collections::HashSet<i64>)> =
-        RefCell::new((0, std::collections::HashSet::new()));
+    static ROOTED_BY_THREAD: RefCell<(u64, AddressKeys<i64>)> =
+        RefCell::new((0, AddressKeys::default()));
 }
 
 /// Pushes `values` onto the calling thread's scoped out-of-stack roots and
@@ -4977,7 +5006,7 @@ fn snapshot_roots(registry: &HashMap<i64, Arc<ThreadGc>>) -> Option<Vec<RootSnap
         let roots = if id == self_id {
             with_scoped_roots(|state| {
                 if state.active {
-                    let mut roots = state.roots.clone();
+                    let mut roots = state.roots.to_vec();
                     // Only a collection started by an allocation can interrupt
                     // a native owner holding fresh values in a Rust Vec; an
                     // explicit `gc.collect()` must not be kept from freeing
@@ -5728,7 +5757,7 @@ pub(crate) fn leave_thread() {
     }
     with_scoped_roots(|state| {
         state.active = false;
-        state.roots.clear();
+        *state.roots = Vec::new();
         state.scope = crate::value::NONE;
     });
     reset_recent_roots();
@@ -6779,7 +6808,9 @@ fn scan_stack_excluding(
 ) {
     let word_size = std::mem::size_of::<usize>();
     let mut cursor = sp & !(std::mem::align_of::<usize>() - 1);
-    let mut excluded = 0usize;
+    // The extents are sorted and disjoint. A heap with many suspended fibers
+    // has as many extents as stacks, so each scan starts at its own.
+    let mut excluded = exclude.partition_point(|&(_, end)| end <= cursor);
     while cursor + word_size <= high {
         while excluded < exclude.len() && exclude[excluded].1 <= cursor {
             excluded += 1;
@@ -7940,7 +7971,8 @@ mod tests {
         mark_cell(reference, WHITE);
         let resurrect = clear_weakrefs_local(&heap);
         assert_eq!(resurrect, vec![cell_address(reference)]);
-        assert_eq!(weakref_target_raw(reference), None);
+        // The entry (and the hash cached in it) outlives the callback.
+        assert_eq!(weakref_target_raw(reference), Some(crate::value::NONE));
         run_pending_weakref_callbacks();
         assert_eq!(CALLBACK_CALLS.load(Ordering::SeqCst), 1);
         assert_eq!(CALLBACK_LAST.load(Ordering::SeqCst), reference);

@@ -2579,15 +2579,17 @@ pub(crate) struct LruNode {
     pub(crate) prev: usize,
     pub(crate) next: usize,
     pub(crate) live: bool,
+    /// Private hash under which the node was entered in the side index.
+    pub(crate) index_hash: u64,
 }
 
-/// Fixed-capacity private side index over the LRU nodes for the exact
-/// fast-type argument shapes (`int`/`str`, no kwargs, untyped). Slots store
+/// Private side index over the LRU nodes for the exact fast-type argument
+/// shapes (`int`/`str`, no kwargs, untyped): an open-addressing table that is
+/// at most half full and stops growing at `LRU_INDEX_MAX` slots. Slots store
 /// only the private key hash and a node id; nodes remain the authoritative
 /// key/value store (and are the only GC-traced key edges).
-const LRU_INDEX_CAP: usize = 64;
-const LRU_INDEX_MASK: usize = LRU_INDEX_CAP - 1;
-const LRU_INDEX_LIMIT: usize = LRU_INDEX_CAP * 3 / 4;
+const LRU_INDEX_MIN: usize = 64;
+const LRU_INDEX_MAX: usize = 1 << 20;
 const LRU_FAST_MAX_ARGS: usize = 4;
 const LRU_INDEX_EMPTY: u32 = u32::MAX;
 const LRU_INDEX_TOMBSTONE: u32 = u32::MAX - 1;
@@ -2607,7 +2609,7 @@ const LRU_INDEX_EMPTY_SLOT: LruIndexSlot = LruIndexSlot {
 /// key to a 1-based node id (a tagged integer); nodes hold the cached value
 /// and the O(1) doubly linked LRU order. Keeping the hash lookup in a Hydro
 /// dict preserves Python `__hash__`/`__eq__` semantics while the linked list
-/// removes the old O(n) touch-order scan. The side index is a bounded private
+/// removes the old O(n) touch-order scan. The side index is a private
 /// cache over the fast-type key shapes: every hit is validated against the
 /// live node's key before returning its value.
 pub(crate) struct LruCacheState {
@@ -2628,8 +2630,10 @@ pub(crate) struct LruCacheState {
     /// Untagged heap address of the owning wrapper instance, used to validate
     /// thread-local wrapper -> state handle caches across reuse.
     pub(crate) owner: usize,
-    pub(crate) index: [LruIndexSlot; LRU_INDEX_CAP],
-    pub(crate) index_live: usize,
+    /// Side index; empty until the first insertion, else a power of two long.
+    pub(crate) index: Vec<LruIndexSlot>,
+    /// Index slots that are not empty, removed entries included.
+    pub(crate) index_used: usize,
 }
 
 pub(crate) fn clear_lru_cache() {
@@ -2814,15 +2818,17 @@ fn lru_fast_node_matches(key: i64, args: &[i64]) -> bool {
     })
 }
 
+/// First slot probed for `hash` in a side index of `mask + 1` slots.
 #[inline]
-fn lru_index_slot(hash: u64) -> usize {
-    (hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & LRU_INDEX_MASK
+fn lru_index_slot(hash: u64, mask: usize) -> usize {
+    (hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask
 }
 
 #[inline]
 fn lru_index_lookup(state: &LruCacheState, hash: u64, args: &[i64]) -> Option<usize> {
-    let mut slot = lru_index_slot(hash);
-    for _ in 0..LRU_INDEX_CAP {
+    let mask = state.index.len().checked_sub(1)?;
+    let mut slot = lru_index_slot(hash, mask);
+    loop {
         let entry = state.index[slot];
         if entry.node == LRU_INDEX_EMPTY {
             return None;
@@ -2835,83 +2841,94 @@ fn lru_index_lookup(state: &LruCacheState, hash: u64, args: &[i64]) -> Option<us
                 }
             }
         }
-        slot = (slot + 1) & LRU_INDEX_MASK;
+        slot = (slot + 1) & mask;
     }
-    None
 }
 
+/// Enters the live node `node_index` for `args`; a node that the index already
+/// holds stays where it is.
 fn lru_index_insert(state: &mut LruCacheState, hash: u64, node_index: usize, args: &[i64]) {
-    if node_index >= LRU_INDEX_EMPTY as usize {
-        return;
-    }
-    if !state
-        .nodes
-        .get(node_index)
-        .is_some_and(|node| node.live && lru_fast_node_matches(node.key, args))
+    if node_index >= LRU_INDEX_TOMBSTONE as usize
+        || !state
+            .nodes
+            .get(node_index)
+            .is_some_and(|node| node.live && lru_fast_node_matches(node.key, args))
     {
         return;
     }
-    let mut slot = lru_index_slot(hash);
-    let mut first_tombstone: Option<usize> = None;
-    for _ in 0..LRU_INDEX_CAP {
+    if (state.index_used + 1) * 2 > state.index.len() && !lru_index_rebuild(state) {
+        return;
+    }
+    let mask = state.index.len() - 1;
+    let mut slot = lru_index_slot(hash, mask);
+    loop {
         let entry = state.index[slot];
         if entry.node == LRU_INDEX_EMPTY {
-            if let Some(target) = first_tombstone {
-                state.index[target] = LruIndexSlot {
-                    hash,
-                    node: node_index as u32,
-                };
-            } else {
-                if state.index_live >= LRU_INDEX_LIMIT {
-                    return;
-                }
-                state.index_live += 1;
-                state.index[slot] = LruIndexSlot {
-                    hash,
-                    node: node_index as u32,
-                };
-            }
+            state.index[slot] = LruIndexSlot {
+                hash,
+                node: node_index as u32,
+            };
+            state.index_used += 1;
+            state.nodes[node_index].index_hash = hash;
             return;
         }
-        if entry.node == LRU_INDEX_TOMBSTONE {
-            if first_tombstone.is_none() {
-                first_tombstone = Some(slot);
-            }
-        } else if entry.node as usize == node_index {
-            state.index[slot].hash = hash;
+        if entry.node as usize == node_index {
             return;
         }
-        slot = (slot + 1) & LRU_INDEX_MASK;
-    }
-    if let Some(target) = first_tombstone {
-        state.index[target] = LruIndexSlot {
-            hash,
-            node: node_index as u32,
-        };
+        slot = (slot + 1) & mask;
     }
 }
 
-fn lru_index_remove(state: &mut LruCacheState, node_index: usize) {
-    if node_index >= LRU_INDEX_EMPTY as usize {
-        return;
+/// Drops the removed entries and leaves the index at most a quarter full.
+/// Returns `false` when it would outgrow [`LRU_INDEX_MAX`]; the cache dict
+/// still answers for every node that is not in the index.
+fn lru_index_rebuild(state: &mut LruCacheState) -> bool {
+    let entries: Vec<LruIndexSlot> = state
+        .index
+        .iter()
+        .copied()
+        .filter(|entry| entry.node < LRU_INDEX_TOMBSTONE)
+        .collect();
+    let size = ((entries.len() + 1) * 4)
+        .next_power_of_two()
+        .max(LRU_INDEX_MIN);
+    if size > LRU_INDEX_MAX {
+        return false;
     }
-    let target = node_index as u32;
-    for slot in 0..LRU_INDEX_CAP {
-        let entry = &mut state.index[slot];
-        if entry.node == target {
-            *entry = LruIndexSlot {
-                hash: 0,
-                node: LRU_INDEX_TOMBSTONE,
-            };
-            state.index_live = state.index_live.saturating_sub(1);
-            break;
+    state.index.clear();
+    state.index.resize(size, LRU_INDEX_EMPTY_SLOT);
+    state.index_used = entries.len();
+    for entry in entries {
+        let mut slot = lru_index_slot(entry.hash, size - 1);
+        while state.index[slot].node != LRU_INDEX_EMPTY {
+            slot = (slot + 1) & (size - 1);
         }
+        state.index[slot] = entry;
+    }
+    true
+}
+
+/// Removes `node_index` from the index if it is there.
+fn lru_index_remove(state: &mut LruCacheState, node_index: usize) {
+    let (Some(mask), Some(node)) = (
+        state.index.len().checked_sub(1),
+        state.nodes.get(node_index),
+    ) else {
+        return;
+    };
+    let mut slot = lru_index_slot(node.index_hash, mask);
+    while state.index[slot].node != LRU_INDEX_EMPTY {
+        if state.index[slot].node as usize == node_index {
+            state.index[slot].node = LRU_INDEX_TOMBSTONE;
+            return;
+        }
+        slot = (slot + 1) & mask;
     }
 }
 
 fn lru_index_clear(state: &mut LruCacheState) {
-    state.index = [LRU_INDEX_EMPTY_SLOT; LRU_INDEX_CAP];
-    state.index_live = 0;
+    state.index.fill(LRU_INDEX_EMPTY_SLOT);
+    state.index_used = 0;
 }
 
 fn lru_cached_class() -> Option<i64> {
@@ -3358,6 +3375,7 @@ fn lru_call_impl(instance: i64, args: &[i64], keywords: &[LruKeyword]) -> i64 {
                     prev: LRU_EMPTY,
                     next: LRU_EMPTY,
                     live: true,
+                    index_hash: 0,
                 });
                 index
             }
@@ -3795,8 +3813,8 @@ pub(crate) fn new_lru_cache(user_function: i64, maxsize: Option<i64>, typed: boo
         live_len: 0,
         generation: 0,
         owner,
-        index: [LRU_INDEX_EMPTY_SLOT; LRU_INDEX_CAP],
-        index_live: 0,
+        index: Vec::new(),
+        index_used: 0,
     });
     heap::push_scoped_root(state);
     value::instance_setattr(instance, "maxsize".to_string(), maxsize_value);

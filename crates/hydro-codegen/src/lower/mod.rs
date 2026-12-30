@@ -68,7 +68,7 @@ const KIND_TUPLE: u32 = 6;
 const KIND_INSTANCE: u32 = 30;
 /// `InstanceState` payload fields read by the inlined attribute cache.
 const INSTANCE_CLASS_OFFSET: i32 = 0;
-const INSTANCE_GENERIC_OFFSET: i32 = 64;
+const INSTANCE_GENERIC_OFFSET: i32 = 80;
 /// `value::INLINE_ATTR_UNSET`: the slot holds no attribute.
 const INLINE_ATTR_UNSET: i64 = 3;
 const OBJ_KIND_OFFSET: i32 = 0;

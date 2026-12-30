@@ -1,0 +1,153 @@
+== strings
+[] '' '' ''
+[] [] False
+'' '' ''
+[] '' '' ''
+[] [] True
+' ' ' ' ' '
+['a'] 'a' 'a' 'a'
+['a'] ['a'] False
+'A' 'a' 'A'
+['a', 'b', 'c'] 'a  b\tc' 'a  b\tc\n' ' a  b\tc'
+['a', 'b\tc\n'] [' a  b', 'c'] False
+' A  B\tC\n' ' a  b\tc\n' ' a  b\tc\n'
+['a', 'b', 'c', 'd'] 'a\x1db\x1ec\x1fd' 'a\x1db\x1ec\x1fd' '\x1ca\x1db\x1ec\x1fd'
+['a', 'b\x1ec\x1fd'] ['\x1ca\x1db\x1ec', 'd'] False
+'\x1cA\x1dB\x1eC\x1fD' '\x1ca\x1db\x1ec\x1fd' '\x1ca\x1db\x1ec\x1fd'
+['x', 'y', 'z'] 'x\u3000y\x85z' 'x\u3000y\x85z' '\u2003x\u3000y\x85z'
+['x', 'y\x85z'] ['\u2003x\u3000y', 'z'] False
+'\u2003X\u3000Y\x85Z' '\u2003x\u3000y\x85z' '\u2003x\u3000y\x85z'
+['\xe4\xdf', '\xc4\u03a3', '\u03c3\u03c2'] '\xe4\xdf \xc4\u03a3 \u03c3\u03c2' '\xe4\xdf \xc4\u03a3 \u03c3\u03c2' '\xe4\xdf \xc4\u03a3 \u03c3\u03c2'
+['\xe4\xdf', '\xc4\u03a3 \u03c3\u03c2'] ['\xe4\xdf \xc4\u03a3', '\u03c3\u03c2'] False
+'\xc4SS \xc4\u03a3 \u03a3\u03a3' '\xe4\xdf \xe4\u03c2 \u03c3\u03c2' '\xc4\xdf \xe4\u03c2 \u03c3\u03c2'
+['\u0149', '\u01c6', '\u0130'] '\u0149 \u01c6 \u0130' '\u0149 \u01c6 \u0130' '\u0149 \u01c6 \u0130'
+['\u0149', '\u01c6 \u0130'] ['\u0149 \u01c6', '\u0130'] False
+'\u02bcN \u01c4 \u0130' '\u0149 \u01c6 i\u0307' '\u02bcN \u01c6 i\u0307'
+['a', 'b', '', 'c'] ['a', 'b,,c'] ['a', 'b', ''] ['', '']
+bbbbbb bba -a-b-c- abc
+a a b a a
+str str ['a', 'b']
+ValueError: empty separator
+TypeError: must be str or None, not int
+TypeError: strip arg must be None or str
+TypeError: str.upper() takes no arguments (1 given)
+TypeError: 'NoneType' object cannot be interpreted as an integer
+== text files
+None ["'one\\n'", "'two\\n'", "'three\\n'", "'four\\xe4\\u20ac\\U0001f600\\xe4\\u20ac\\U0001f600\\xe4\\u20ac\\U0001f600\\n'", "'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n'"]
+[5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 4]
+'' ["'one\\r\\n'", "'two\\r'", "'three\\n'", "'four\\xe4\\u20ac\\U0001f600\\xe4\\u20ac\\U0001f600\\xe4\\u20ac\\U0001f600\\r\\n'", "'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r'"]
+[5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 1]
+'\n' ["'one\\r\\n'", "'two\\rthree\\n'", "'four\\xe4\\u20ac\\U0001f600\\xe4\\u20ac\\U0001f600\\xe4\\u20ac\\U0001f600\\r\\n'", "'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r'"]
+[5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 1]
+'\r' ["'one\\r'", "'\\ntwo\\r'", "'three\\nfour\\xe4\\u20ac\\U0001f600\\xe4\\u20ac\\U0001f600\\xe4\\u20ac\\U0001f600\\r'", "'\\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r'"]
+[5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 1]
+'\r\n' ["'one\\r\\n'", "'two\\rthree\\nfour\\xe4\\u20ac\\U0001f600\\xe4\\u20ac\\U0001f600\\xe4\\u20ac\\U0001f600\\r\\n'", "'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\r'"]
+[5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 1]
+UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 2: invalid start byte 'ok\ufffd'
+UnicodeDecodeError: 'utf-8' codec can't decode byte 0xc0 in position 70: invalid start byte 'a\ufffd\ufffd'
+2300 4200 True
+== sets
+[0, 1, 2, 3, 4] 100000 set() True
+7 True True True True
+2 2 2
+500 1500 500 1000 set()
+TypeError: cannot use 'list' as a set element (unhashable type: 'list')
+1 2
+== heaps
+[-5, -1.0, -0.0, 0.0, True, 2, 3.5, 7.25, 1152921504606846976, 1e+300]
+-inf 0.5 [1.0, 2.5, 5.0, 9.0, inf]
+[nan, 0.5, 2.0, 1.0]
+IndexError: index out of range TypeError: '<' not supported between instances of 'str' and 'float'
+[('a', 0), ('patched', 1)]
+== native calls
+[2.0, 3.0] 2
+[-4, -9] 2
+[2.0, 3.0] 2
+5 4.0
+False
+== caches
+None 199000 200 CacheInfo(hits=800, misses=200, maxsize=None, currsize=200)
+2 2.0 2.0 CacheInfo(hits=1, misses=2, maxsize=None, currsize=2)
+3 199000 1000 CacheInfo(hits=0, misses=1000, maxsize=3, currsize=3)
+2 2.0 2.0 CacheInfo(hits=1, misses=2, maxsize=3, currsize=2)
+100 199000 1000 CacheInfo(hits=0, misses=1000, maxsize=100, currsize=100)
+2 2.0 2.0 CacheInfo(hits=1, misses=2, maxsize=100, currsize=2)
+TypeError: unhashable type: 'list'
+== exceptions
+True  ValueError() ()
+True 1 ValueError(1) (1,)
+True ('a', 2) ValueError('a', 2) ('a', 2)
+True 'k' KeyError('k') ('k',)
+True [1] Problem([1]) ([1],)
+True loud (3,) Loud(3) (3,)
+True loud (<broken>,) Loud(<broken>) (<broken>,)
+True [1, 2]
+FileNotFoundError(2, 'gone') [Errno 2] gone: 'file'
+SyntaxError('bad') bad
+ExceptionGroup('g', [ValueError(1)]) g (1 sub-exception)
+StopIteration(4) 4
+(2,) True
+== frames
+10 300 10
+1830 ['frames', 'frames']
+RecursionError 50
+== attributes
+6 [('field0', 0), ('field2', 2), ('field3', 'x'), ('field4', 4), ('field5', 5), ('field1', 'again')]
+7 [('field0', 0), ('field2', 2), ('field3', 'x'), ('field4', 4), ('field5', 5), ('field6', 6), ('field1', 'again')]
+8 [('field0', 0), ('field2', 2), ('field3', 'x'), ('field4', 4), ('field5', 5), ('field6', 6), ('field7', 7), ('field1', 'again')]
+9 [('field0', 0), ('field2', 2), ('field3', 'x'), ('field4', 4), ('field5', 5), ('field6', 6), ('field7', 7), ('field8', 8), ('field1', 'again')]
+10 [('field0', 0), ('field2', 2), ('field3', 'x'), ('field4', 4), ('field5', 5), ('field6', 6), ('field7', 7), ('field8', 8), ('field9', 9), ('field1', 'again')]
+36 ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+30 ['b', 'c', 'd', 'e', 'f', 'g', 'h', 'a'] AttributeError: 'Eight' object has no attribute 'missing'
+48 [('b', 20), ('c', 3), ('d', 4), ('e', 5), ('f', 6), ('g', 7), ('h', 1), ('a', 2), ('ninth', 9)]
+True 48
+== finalizers
+first gone
+third gone
+first gone
+third gone
+callback True
+None
+forgotten None
+second gone
+== names
+Outer.Inner.method Outer.Inner.method.<locals>.local square
+True
+16
+== tasks
+[0, 1, 2, 3, 4]
+['Task exception was never retrieved']
+ValueError('lost')
+['Task exception was never retrieved', 'Future exception was never retrieved']
+CancelledError('') 2
+1
+[0, 1, 2, 3, 4, 5] True 0
+== blocks
+4 1048576 3 1048583
+9000 4 1057587
+b'heAD' True b'mid' 1048583
+True b'tail' b'' 1057587
+20000 b'tail' b''
+4 1048576 3 1048583
+9000 4 1057587
+b'heAD' True b'mid' 1048583
+True b'tail' b'' 1057587
+20000 b'tail' b''
+4 1048576 3 1048583
+9000 4 1057587
+b'heAD' True b'mid' 1048583
+True b'tail' b'' 1057587
+20000 b'tail' b''
+b'heA' 1048579 False 0 b'heA\x00\x01'
+2106164
+100000 3
+70000 30003 ''
+== signals
+OSError: [Errno 9] Bad file descriptor OSError: [Errno 9] Bad file descriptor
+ValueError: the 
+-1 True
+True True
+== processes
+7 b''
+[0, 1, 4, 9, 16, 25]
+True

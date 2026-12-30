@@ -2894,18 +2894,18 @@ pub(crate) fn call(function: i64, argc: usize, argv: *const i64) -> i64 {
         if let Some(error) = validate_class_call_args(argc, argv) {
             return error;
         }
-        if let Some(tag) = exc::exception_tag_of_class(function) {
-            return instantiate_exception(tag, argc, argv);
-        }
         // Plain user-class construction is the common class call; resolve its
         // cached plan before the special-class ladder (those classes are all
-        // excluded from `compute_init_plan`).
+        // excluded from `compute_init_plan`, exceptions included).
         if methods::type_call_class() != function {
             if let Some(plan) = init_plan(function) {
                 if let Some(result) = fast_plain_instantiation(function, &plan, argc, argv) {
                     return result;
                 }
             }
+        }
+        if let Some(tag) = exc::exception_tag_of_class(function) {
+            return instantiate_exception(tag, argc, argv);
         }
         // Mapping views are not constructible from Python:
         // `type({}.keys())()` raises TypeError in CPython. Only the native

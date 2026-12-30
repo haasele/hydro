@@ -2439,6 +2439,28 @@ fn task_repr_fallback(task: i64) -> i64 {
     value::str_alloc(format!("<{class} {state_name}>"))
 }
 
+/// Whether `__del__` of the native `Future` or `Task` class would do nothing
+/// for `instance`: it only reports a lost exception or a task destroyed while
+/// pending. Such an object is swept like one without a finalizer.
+pub(crate) fn finalizer_is_idle(method: i64, instance: i64) -> bool {
+    let entry = value::function_full_entry(method);
+    let is_task = entry == task_del_entry as *const () as usize;
+    if !is_task && entry != future::future_del_entry as *const () as usize {
+        return false;
+    }
+    let mut out = [None, None, None];
+    value::instance_get_attrs(
+        instance,
+        &[future::FUT_LOG_TB, future::FUT_STATE, TASK_LOG_DESTROY_PENDING],
+        &mut out,
+    );
+    let [log_traceback, state, log_destroy] = out;
+    let settled = state
+        .and_then(value::as_integer)
+        .is_some_and(|state| state != future::FUTURE_PENDING);
+    log_traceback != Some(TRUE) && (!is_task || settled || log_destroy != Some(TRUE))
+}
+
 extern "C" fn task_del_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     let task = unsafe { *argv };

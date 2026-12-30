@@ -1036,12 +1036,11 @@ pub(crate) fn fast_bytes_decode(obj: i64, args: &[i64]) -> Option<i64> {
     fast_require_strict(args.get(1).copied())?;
     let text = match codec {
         Codec::Utf8 => {
-            let text = std::str::from_utf8(data).ok()?;
             if data.is_ascii() {
                 value::str_alloc_ascii_bytes(data)
             } else {
-                let char_len = data.iter().filter(|byte| (**byte & 0xC0) != 0x80).count();
-                value::str_alloc_slice_meta(text, false, char_len)
+                let text = simdutf8::basic::from_utf8(data).ok()?;
+                value::str_alloc_slice_meta(text, false, value::count_chars_bytes(data))
             }
         }
         Codec::Ascii => {

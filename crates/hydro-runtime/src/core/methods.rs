@@ -308,29 +308,163 @@ pub(crate) fn native_dict_get(obj: i64, args: &[i64]) -> Option<i64> {
     })
 }
 
-/// `str.upper()`: zero arguments, plain str receiver; owns the result before
-/// the `str` allocation so no borrowed payload survives it.
-pub(crate) fn native_str_upper(obj: i64, args: &[i64]) -> Option<i64> {
-    if !args.is_empty() {
-        return None;
+/// Bytes of the longest ASCII string that [`native_str_case`] maps on the stack.
+const CASE_BUFFER: usize = 64;
+
+/// Maps the bytes of a plain ASCII receiver with `ascii`, any other text with
+/// `unicode`.
+fn native_str_case(
+    obj: i64,
+    ascii: impl Fn(&mut [u8]),
+    unicode: impl Fn(&str) -> String,
+) -> Option<i64> {
+    let view = value::plain_str_view(obj)?;
+    if !view.ascii {
+        return Some(value::str_alloc(unicode(value::as_str(obj)?)));
     }
-    let upper = {
-        let text = value::as_str(obj)?;
-        text.to_uppercase()
-    };
-    Some(value::str_alloc(upper))
+    if let Some(mut buffer) = (view.bytes.len() <= CASE_BUFFER).then_some([0u8; CASE_BUFFER]) {
+        let text = &mut buffer[..view.bytes.len()];
+        text.copy_from_slice(view.bytes);
+        ascii(text);
+        return Some(value::str_alloc_ascii_bytes(text));
+    }
+    let mut text = view.bytes.to_vec();
+    ascii(&mut text);
+    // The mapping keeps ASCII, so the conversion cannot fail.
+    String::from_utf8(text)
+        .ok()
+        .map(value::str_alloc_known_ascii)
 }
 
-/// `str.lower()`: zero arguments, plain str receiver.
-pub(crate) fn native_str_lower(obj: i64, args: &[i64]) -> Option<i64> {
-    if !args.is_empty() {
-        return None;
-    }
-    let lower = {
-        let text = value::as_str(obj)?;
-        text.to_lowercase()
+/// `str.upper()` of a plain `str`.
+pub(crate) fn native_str_upper(obj: i64, _args: &[i64]) -> Option<i64> {
+    native_str_case(obj, <[u8]>::make_ascii_uppercase, str::to_uppercase)
+}
+
+/// `str.lower()` of a plain `str`.
+pub(crate) fn native_str_lower(obj: i64, _args: &[i64]) -> Option<i64> {
+    native_str_case(obj, <[u8]>::make_ascii_lowercase, str::to_lowercase)
+}
+
+/// `str.capitalize()` of a plain `str`.
+pub(crate) fn native_str_capitalize(obj: i64, _args: &[i64]) -> Option<i64> {
+    let ascii = |text: &mut [u8]| {
+        if let Some((first, rest)) = text.split_first_mut() {
+            first.make_ascii_uppercase();
+            rest.make_ascii_lowercase();
+        }
     };
-    Some(value::str_alloc(lower))
+    native_str_case(obj, ascii, capitalize)
+}
+
+/// Whether `str.split()` and `str.strip()` treat `c` as whitespace: Unicode's
+/// `White_Space` and the four ASCII information separators.
+fn is_str_space(c: char) -> bool {
+    c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
+}
+
+/// `str.split(sep=None, maxsplit=-1)` of a plain `str`. A bounded whitespace
+/// split and every invalid argument take the generic path.
+pub(crate) fn native_str_split(obj: i64, args: &[i64]) -> Option<i64> {
+    let view = value::plain_str_view(obj)?;
+    let text = value::as_str(obj)?;
+    let limit = match args.get(1) {
+        Some(&limit) => usize::try_from(value::as_integer(limit)?).ok(),
+        None => None,
+    };
+    let separator = args.first().copied().filter(|&argument| argument != NONE);
+    // The parts are parked as roots until the list holds them.
+    let roots = crate::heap::root_values(&[obj]);
+    let mut parts: Vec<i64> = Vec::new();
+    let mut add = |part: &str| {
+        let part = if view.ascii {
+            value::str_alloc_slice_meta(part, true, part.len())
+        } else {
+            value::str_alloc_slice(part)
+        };
+        crate::heap::push_scoped_root(part);
+        parts.push(part);
+    };
+    let complete = match separator {
+        None if limit.is_some() => false,
+        None if view.ascii => {
+            let space = |byte: &u8| matches!(byte, b' ' | 0x09..=0x0d | 0x1c..=0x1f);
+            let bytes = view.bytes;
+            let mut start = 0;
+            for end in 0..=bytes.len() {
+                if bytes.get(end).is_none_or(space) {
+                    if end > start {
+                        add(&text[start..end]);
+                    }
+                    start = end + 1;
+                }
+            }
+            true
+        }
+        None => {
+            text.split(is_str_space)
+                .filter(|part| !part.is_empty())
+                .for_each(&mut add);
+            true
+        }
+        Some(separator) => match value::plain_str_view(separator).and(value::as_str(separator)) {
+            Some(separator) if !separator.is_empty() => {
+                match limit {
+                    Some(limit) => text
+                        .splitn(limit.saturating_add(1), separator)
+                        .for_each(&mut add),
+                    None => text.split(separator).for_each(&mut add),
+                }
+                true
+            }
+            _ => false,
+        },
+    };
+    let result = complete.then(|| value::list_new(parts));
+    crate::heap::release_roots(roots);
+    result
+}
+
+/// `str.strip(chars=None)` of a plain `str`; `left`/`right` select the ends.
+fn native_str_trim(obj: i64, args: &[i64], left: bool, right: bool) -> Option<i64> {
+    let view = value::plain_str_view(obj)?;
+    let text = value::as_str(obj)?;
+    let set = match args.first() {
+        Some(&set) if set != NONE => Some(value::as_str(set)?),
+        _ => None,
+    };
+    let stripped = strip_str(text, set, left, right);
+    if stripped.len() == text.len() {
+        return Some(obj);
+    }
+    Some(if view.ascii {
+        value::str_alloc_slice_meta(stripped, true, stripped.len())
+    } else {
+        value::str_alloc_slice(stripped)
+    })
+}
+
+/// `str.strip(chars=None)` of a plain `str`.
+pub(crate) fn native_str_strip(obj: i64, args: &[i64]) -> Option<i64> {
+    native_str_trim(obj, args, true, true)
+}
+
+/// `str.lstrip(chars=None)` of a plain `str`.
+pub(crate) fn native_str_lstrip(obj: i64, args: &[i64]) -> Option<i64> {
+    native_str_trim(obj, args, true, false)
+}
+
+/// `str.rstrip(chars=None)` of a plain `str`.
+pub(crate) fn native_str_rstrip(obj: i64, args: &[i64]) -> Option<i64> {
+    native_str_trim(obj, args, false, true)
+}
+
+/// `str.replace(old, new)` of plain `str` values.
+pub(crate) fn native_str_replace(obj: i64, args: &[i64]) -> Option<i64> {
+    let text = value::as_str(obj)?;
+    let old = value::plain_str_view(args[0]).and(value::as_str(args[0]))?;
+    let new = value::plain_str_view(args[1]).and(value::as_str(args[1]))?;
+    Some(value::str_alloc(text.replace(old, new)))
 }
 
 /// `str.encode(encoding='utf-8', errors='strict')`: plain str receiver with
@@ -16068,15 +16202,7 @@ fn str_method(obj: i64, s: String, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("str", method, args.len(), 0, 0) {
                 return err;
             }
-            let mut chars = s.chars();
-            let mut out = String::with_capacity(s.len());
-            if let Some(first) = chars.next() {
-                out.extend(first.to_uppercase());
-                for ch in chars {
-                    out.extend(ch.to_lowercase());
-                }
-            }
-            value::str_alloc(out)
+            value::str_alloc(capitalize(&s))
         }
         "swapcase" => {
             if let Some(err) = check_arity("str", method, args.len(), 0, 0) {
@@ -16120,7 +16246,7 @@ fn str_method(obj: i64, s: String, method: &str, args: &[i64]) -> i64 {
             if stripped == s && value::as_instance(obj).is_none() {
                 obj
             } else {
-                value::str_alloc(stripped)
+                value::str_alloc_slice(stripped)
             }
         }
         "rjust" | "ljust" | "center" => {
@@ -16241,7 +16367,7 @@ fn str_method(obj: i64, s: String, method: &str, args: &[i64]) -> i64 {
                 },
             };
             let parts: Vec<String> = if args.is_empty() || args[0] == NONE {
-                split_whitespace_limit(&s, maxsplit)
+                rsplit_whitespace_limit(&s, maxsplit)
             } else {
                 let Some(sep) = value::as_str(args[0]) else {
                     return type_error(format!(
@@ -16819,28 +16945,69 @@ fn str_method(obj: i64, s: String, method: &str, args: &[i64]) -> i64 {
     }
 }
 
+/// `str.capitalize()`.
+fn capitalize(text: &str) -> String {
+    let Some(first) = text.chars().next() else {
+        return String::new();
+    };
+    // The whole text is lowered: a final sigma depends on what precedes it.
+    let lowered = text.to_lowercase();
+    let first_lowered: usize = first.to_lowercase().map(char::len_utf8).sum();
+    let mut out = String::with_capacity(text.len());
+    out.extend(first.to_uppercase());
+    out.push_str(lowered.get(first_lowered..).unwrap_or_default());
+    out
+}
+
 /// `str.split(None, maxsplit)` semantics: leading whitespace is skipped,
 /// fields are separated by whitespace runs, and the remainder after
 /// `maxsplit` splits keeps its trailing whitespace.
 fn split_whitespace_limit(text: &str, maxsplit: i64) -> Vec<String> {
     if maxsplit < 0 {
-        return text.split_whitespace().map(str::to_owned).collect();
+        return text
+            .split(is_str_space)
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect();
     }
     let mut parts = Vec::new();
     let mut rest = text;
     for _ in 0..maxsplit {
-        let trimmed = rest.trim_start();
+        let trimmed = rest.trim_start_matches(is_str_space);
         if trimmed.is_empty() {
             return parts;
         }
-        let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let end = trimmed.find(is_str_space).unwrap_or(trimmed.len());
         parts.push(trimmed[..end].to_string());
         rest = &trimmed[end..];
     }
-    let remainder = rest.trim_start();
+    let remainder = rest.trim_start_matches(is_str_space);
     if !remainder.is_empty() {
         parts.push(remainder.to_string());
     }
+    parts
+}
+
+/// `str.rsplit(None, maxsplit)`: like [`split_whitespace_limit`] from the end;
+/// the remainder keeps its leading whitespace.
+fn rsplit_whitespace_limit(text: &str, maxsplit: i64) -> Vec<String> {
+    if maxsplit < 0 {
+        return split_whitespace_limit(text, maxsplit);
+    }
+    let mut parts = Vec::new();
+    let mut rest = text.trim_end_matches(is_str_space);
+    for _ in 0..maxsplit {
+        if rest.is_empty() {
+            break;
+        }
+        let field = rest.rsplit(is_str_space).next().unwrap_or(rest);
+        parts.push(field.to_string());
+        rest = rest[..rest.len() - field.len()].trim_end_matches(is_str_space);
+    }
+    if !rest.is_empty() {
+        parts.push(rest.to_string());
+    }
+    parts.reverse();
     parts
 }
 
@@ -17603,32 +17770,18 @@ fn replace_bytes(data: &[u8], old: &[u8], new: &[u8], count: i64) -> Option<Vec<
 
 /// Trims characters from both ends (`left`/`right`) using either the `chars`
 /// set or Unicode whitespace.
-fn strip_str(data: &str, chars: Option<&str>, left: bool, right: bool) -> String {
-    let Some(set) = chars else {
-        return match (left, right) {
-            (true, true) => data.trim(),
-            (true, false) => data.trim_start(),
-            _ => data.trim_end(),
-        }
-        .to_string();
+fn strip_str<'a>(data: &'a str, chars: Option<&str>, left: bool, right: bool) -> &'a str {
+    let strip = |c: char| chars.map_or_else(|| is_str_space(c), |set| set.contains(c));
+    let data = if left {
+        data.trim_start_matches(strip)
+    } else {
+        data
     };
-    let keep = |c: char| !set.contains(c);
-    let mut start = 0;
-    let mut end = data.len();
-    if left {
-        start = data
-            .char_indices()
-            .find(|&(_, c)| keep(c))
-            .map_or(data.len(), |(offset, _)| offset);
-    }
     if right {
-        end = data[start..]
-            .char_indices()
-            .rev()
-            .find(|&(_, c)| keep(c))
-            .map_or(start, |(offset, c)| start + offset + c.len_utf8());
+        data.trim_end_matches(strip)
+    } else {
+        data
     }
-    data[start..end].to_string()
 }
 
 /// Trims bytes from both ends (`left`/`right`) using either `chars` or ASCII

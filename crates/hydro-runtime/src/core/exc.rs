@@ -2474,6 +2474,8 @@ impl FrameStack {
     /// Moves the full inline records into a preallocated heap vector.
     #[cold]
     fn spill_to_heap(&mut self) {
+        // While the thread exits the guard may be gone; the buffer then leaks.
+        let _ = FRAMES_GUARD.try_with(|_| ());
         let mut heap: Vec<MaybeUninit<Activation>> = Vec::with_capacity(INLINE_FRAMES * 2);
         for slot in self.inline.iter() {
             // SAFETY: the caller only spills when all `INLINE_FRAMES` inline
@@ -2486,9 +2488,9 @@ impl FrameStack {
         self.heap = heap;
     }
 
-    /// Fast inline push for the fused entry path. Returns `None` without
-    /// changing the length when the inline array is full or already spilled,
-    /// so the caller can take its cold path.
+    /// Fast push for the fused entry path. Returns `None` without changing the
+    /// length when the current storage is full, so the caller can take its
+    /// cold path.
     #[inline(always)]
     pub(crate) fn push_uninit_fast(&mut self) -> Option<&mut MaybeUninit<Activation>> {
         if self.inline_len < INLINE_FRAMES {
@@ -2496,6 +2498,17 @@ impl FrameStack {
             self.inline_len = index + 1;
             // SAFETY: the branch guarantees `index < INLINE_FRAMES`.
             return Some(unsafe { self.inline.get_unchecked_mut(index) });
+        }
+        // One deep call chain moves the records to the heap for good; later
+        // calls must not pay for that.
+        let len = self.heap.len();
+        if self.inline_len == SPILLED && len < self.heap.capacity() {
+            // SAFETY: the element lies within the capacity, and an
+            // uninitialised `MaybeUninit` is a valid element.
+            unsafe {
+                self.heap.set_len(len + 1);
+                return Some(self.heap.get_unchecked_mut(len));
+            }
         }
         None
     }
@@ -2803,17 +2816,41 @@ impl Location {
 /// `saved_frames` selected; the location remains thread-level.
 struct FrameSlot {
     /// The thread's main-context activation stack, accessed only by the
-    /// owning thread through `FRAMES`, one operation at a time.
-    frames: UnsafeCell<FrameStack>,
+    /// owning thread through `FRAMES`, one operation at a time. Without a
+    /// destructor the slot is plain TLS storage that every call reads
+    /// directly; `FRAMES_GUARD` frees a spilled stack at thread exit.
+    frames: UnsafeCell<std::mem::ManuallyDrop<FrameStack>>,
     /// The thread's published source location; independent of fiber selection.
     location: UnsafeCell<Location>,
 }
 
+impl FrameSlot {
+    /// The main context's activation stack.
+    #[inline(always)]
+    fn main_frames(&self) -> *mut FrameStack {
+        // `ManuallyDrop<T>` has the layout of `T`.
+        self.frames.get().cast()
+    }
+}
+
+/// Frees the heap storage of the exiting thread's main activation stack.
+struct FramesGuard;
+
+impl Drop for FramesGuard {
+    fn drop(&mut self) {
+        // SAFETY: the thread runs its destructors, so no Python frame and no
+        // borrow of the stack is left; an empty stack stays behind.
+        FRAMES.with(|slot| unsafe { *slot.main_frames() = FrameStack::new() });
+    }
+}
+
 thread_local! {
+    /// Touched when an activation stack spills to the heap.
+    static FRAMES_GUARD: FramesGuard = const { FramesGuard };
     static STATE: RefCell<State> = RefCell::new(State::default());
     static FRAMES: FrameSlot = const {
         FrameSlot {
-            frames: UnsafeCell::new(FrameStack::new()),
+            frames: UnsafeCell::new(std::mem::ManuallyDrop::new(FrameStack::new())),
             location: UnsafeCell::new(Location::EMPTY),
         }
     };
@@ -2944,7 +2981,7 @@ fn with_frames<R>(f: impl FnOnce(&mut FrameStack) -> R) -> R {
             // SAFETY: the main frame stack is accessed only through `FRAMES`
             // by its owning thread, one operation at a time; `f` cannot
             // re-enter `with_frames`.
-            f(unsafe { &mut *slot.frames.get() })
+            f(unsafe { &mut *slot.main_frames() })
         } else {
             // SAFETY: `active` names the `saved_frames` field of a live
             // `FiberState` selected by the owning thread; the fiber stays
@@ -3030,7 +3067,7 @@ fn with_chain_ptrs<R>(f: impl FnOnce(&mut [*mut Activation]) -> R) -> R {
             // SAFETY: the main frame stack is owned by this thread; the
             // pointers stay valid while no push/pop runs (the closure only
             // inspects or caches records).
-            let frames = unsafe { &mut *slot.frames.get() };
+            let frames = unsafe { &mut *slot.main_frames() };
             for activation in frames.iter_mut() {
                 ptrs.push(activation as *mut Activation);
             }
@@ -3067,7 +3104,7 @@ fn with_chain_ptrs<R>(f: impl FnOnce(&mut [*mut Activation]) -> R) -> R {
             // the thread stack. A suspended fiber introspected in isolation
             // exposes only its own records.
             if running {
-                let frames = &mut *slot.frames.get();
+                let frames = &mut *slot.main_frames();
                 for activation in frames.iter_mut() {
                     ptrs.push(activation as *mut Activation);
                 }
@@ -3097,7 +3134,7 @@ pub(crate) fn frame_depth() -> usize {
         let active = active_frames();
         if active.is_null() {
             // SAFETY: main stack owned by this thread.
-            return unsafe { (*slot.frames.get()).len() };
+            return unsafe { (*slot.main_frames()).len() };
         }
         // SAFETY: `active` names a live fiber frame stack selected by this
         // thread, and `start` a live fiber owned by it.
@@ -3108,7 +3145,7 @@ pub(crate) fn frame_depth() -> usize {
             if !(*start).running {
                 return (*start).saved_frames.len();
             }
-            let mut total = (*slot.frames.get()).len();
+            let mut total = (*slot.main_frames()).len();
             let mut node = start;
             loop {
                 total += (*node).saved_frames.len();
@@ -3190,7 +3227,7 @@ pub(crate) fn set_line(line: u32) {
         // SAFETY: `frames` names the active stack owned by this thread; no
         // fiber switch or stack mutation runs inside the updates below.
         let frames = if active.is_null() {
-            unsafe { &mut *slot.frames.get() }
+            unsafe { &mut *slot.main_frames() }
         } else {
             unsafe { &mut *active }
         };
@@ -3388,7 +3425,7 @@ fn enter_activation(meta: *const FrameMeta, base: *mut i64, bind: bool) -> bool 
         let active = active_frames();
         // SAFETY: the main stack is owned by this thread; `active`, when
         // non-null, names the live fiber stack selected by this thread.
-        let main_len = unsafe { (*slot.frames.get()).len() };
+        let main_len = unsafe { (*slot.main_frames()).len() };
         let depth = unsafe { chain_depth_before_push(main_len, active) } + 1;
         // SAFETY: the location cell is owned by this thread and independent of
         // the selected fiber stack.
@@ -3421,7 +3458,7 @@ fn enter_activation(meta: *const FrameMeta, base: *mut i64, bind: bool) -> bool 
         // SAFETY: `stack` is the active stack owned by this thread and no
         // other reference exists while the slot is written in place.
         let stack = if active.is_null() {
-            unsafe { &mut *slot.frames.get() }
+            unsafe { &mut *slot.main_frames() }
         } else {
             unsafe { &mut *active }
         };
@@ -3471,7 +3508,7 @@ fn enter_activation(meta: *const FrameMeta, base: *mut i64, bind: bool) -> bool 
                 // SAFETY: `stack` is the active stack owned by this thread and
                 // no other reference exists while the slot is written in place.
                 let stack = if active.is_null() {
-                    unsafe { &mut *slot.frames.get() }
+                    unsafe { &mut *slot.main_frames() }
                 } else {
                     unsafe { &mut *active }
                 };
@@ -3556,14 +3593,14 @@ pub(crate) fn frame_enter_full(
         let active = active_frames();
         // SAFETY: the main stack is owned by this thread and accessed only
         // through `FRAMES` by its owning thread.
-        let main_len = unsafe { (*slot.frames.get()).len() };
+        let main_len = unsafe { (*slot.main_frames()).len() };
         // SAFETY: a non-null `active` names the live fiber stack selected by
         // this thread.
         if unsafe { chain_depth_before_push(main_len, active) } >= limit {
             return false;
         }
         let stack = if active.is_null() {
-            slot.frames.get()
+            slot.main_frames()
         } else {
             active
         };
@@ -3665,7 +3702,7 @@ pub(crate) fn frame_bind(
         // SAFETY: `frames` names the active stack owned by this thread; no
         // fiber switch or stack mutation runs inside the closure.
         let frames = if active.is_null() {
-            unsafe { &mut *slot.frames.get() }
+            unsafe { &mut *slot.main_frames() }
         } else {
             unsafe { &mut *active }
         };
@@ -3794,7 +3831,7 @@ pub(crate) fn frame_leave() {
         // SAFETY: `frames` names the active stack owned by this thread; no
         // fiber switch or stack mutation runs inside the closure.
         let frames = if active.is_null() {
-            unsafe { &mut *slot.frames.get() }
+            unsafe { &mut *slot.main_frames() }
         } else {
             unsafe { &mut *active }
         };
@@ -3827,7 +3864,7 @@ fn frame_leave_failed(token: usize) {
         // SAFETY: `frames` names the active stack owned by this thread; no
         // fiber switch or stack mutation runs inside the closure.
         let frames = if active.is_null() {
-            unsafe { &mut *slot.frames.get() }
+            unsafe { &mut *slot.main_frames() }
         } else {
             unsafe { &mut *active }
         };
@@ -3908,7 +3945,7 @@ pub(crate) fn frame_at(depth: usize) -> Option<Arc<FrameData>> {
         }
         // SAFETY: the main frame stack is owned by this thread and accessed
         // one operation at a time.
-        let frames = unsafe { &mut *slot.frames.get() };
+        let frames = unsafe { &mut *slot.main_frames() };
         let Some(last) = frames.len().checked_sub(1) else {
             return Ok(None);
         };
@@ -3962,7 +3999,7 @@ pub(crate) fn top_frame() -> Option<Arc<FrameData>> {
         let active = active_frames();
         if active.is_null() {
             // SAFETY: the main frame stack is owned by this thread.
-            return Some(top_frame_in(unsafe { &mut *slot.frames.get() }));
+            return Some(top_frame_in(unsafe { &mut *slot.main_frames() }));
         }
         // SAFETY: `active` names the live fiber frame stack selected by this
         // thread; its innermost record cannot reallocate while inspected.
@@ -5572,7 +5609,7 @@ pub(crate) fn init() {
     FRAMES.with(|slot| {
         // SAFETY: resetting the main stack happens on its owning thread; any
         // active fiber stack belongs to the fiber state, not this cell.
-        unsafe { (*slot.frames.get()).clear() };
+        unsafe { (*slot.main_frames()).clear() };
         // SAFETY: the location cell belongs to this thread state.
         unsafe { *slot.location.get() = Location::EMPTY };
     });
@@ -5609,7 +5646,7 @@ pub(crate) fn after_fork_child() {
     STATE.with(|s| *s.borrow_mut() = State::default());
     FRAMES.with(|slot| {
         // SAFETY: as in `init`; the forked child resets its own main stack.
-        unsafe { (*slot.frames.get()).clear() };
+        unsafe { (*slot.main_frames()).clear() };
         // SAFETY: as in `init`; the forked child resets its own location.
         unsafe { *slot.location.get() = Location::EMPTY };
     });
@@ -6681,6 +6718,20 @@ fn raise_payload(tag: u32, msg: i64) -> (String, Vec<String>, Vec<String>, Vec<i
 pub(crate) fn raise(tag: u32, msg: i64) -> i64 {
     if tag == SYSTEM_EXIT {
         return raise_exit(msg);
+    }
+    // The argument is rendered when somebody asks for it, as in CPython; most
+    // exceptions are caught without anyone reading them. The families with
+    // structured members parse the rendered message.
+    if msg != value::NONE && !is_syntax_tag(tag) && !is_os_error_tag(tag) && !is_group_tag(tag) {
+        return raise_with_message_cause(
+            tag,
+            String::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![msg],
+            None,
+            false,
+        );
     }
     let (text, args, reprs, values) = raise_payload(tag, msg);
     raise_with_message_cause(tag, text, args, reprs, values, None, false)
@@ -9308,7 +9359,7 @@ mod tests {
         assert_eq!(value::to_string(pending_value()), "original");
         let data = value::exception_data(pending_value()).expect("exception object");
         assert_eq!(data.name, "ValueError");
-        assert_eq!(data.msg, "original");
+        assert_eq!(syntax_error_or_message(data), "original");
         assert_eq!(data.file, original_data.file);
         assert_eq!(data.line, original_data.line);
         init();
@@ -10418,36 +10469,39 @@ mod tests {
         // `raise ValueError('x')`: one argument, rendered with `str()`.
         raise(VALUE_ERROR, value::str_from_bytes(b"x"));
         let data = value::exception_data(pending_value()).expect("exception object");
-        assert_eq!(data.msg, "x");
-        assert_eq!(data.args, vec!["x".to_string()]);
+        assert_eq!(syntax_error_or_message(data), "x");
+        assert_eq!(stored_arg_strings(data), vec!["x".to_string()]);
         clear();
 
         // `raise ValueError`: no argument, so `args == ()` even though the
         // exception carries a default message.
         raise(VALUE_ERROR, NONE);
         let data = value::exception_data(pending_value()).expect("exception object");
-        assert!(data.args.is_empty());
+        assert!(stored_arg_strings(data).is_empty());
         clear();
 
         // `KeyError` renders its argument with `repr()` but keeps the raw
         // argument in `args`.
         raise(KEY_ERROR, value::str_from_bytes(b"k"));
         let data = value::exception_data(pending_value()).expect("exception object");
-        assert_eq!(data.msg, "'k'");
-        assert_eq!(data.args, vec!["k".to_string()]);
+        assert_eq!(syntax_error_or_message(data), "'k'");
+        assert_eq!(stored_arg_strings(data), vec!["k".to_string()]);
         clear();
 
         // Runtime-generated messages are real arguments in CPython.
         raise_with_message(ZERO_DIVISION_ERROR, "division by zero");
         let data = value::exception_data(pending_value()).expect("exception object");
-        assert_eq!(data.args, vec!["division by zero".to_string()]);
+        assert_eq!(
+            stored_arg_strings(data),
+            vec!["division by zero".to_string()]
+        );
         clear();
 
         // `sys.exit(3)` stores the code and its textual argument.
         raise_exit(value::encode_int(3).expect("representable"));
         let data = value::exception_data(pending_value()).expect("exception object");
         assert_eq!(data.exit_code, Some(3));
-        assert_eq!(data.args, vec!["3".to_string()]);
+        assert_eq!(stored_arg_strings(data), vec!["3".to_string()]);
         init();
     }
 
@@ -10496,7 +10550,7 @@ mod tests {
         assert_eq!(raise_value_from(original, inner), NONE);
         let data = value::exception_data(pending_value()).expect("exception object");
         assert_eq!(data.tag, TYPE_ERROR);
-        assert_eq!(data.msg, "outer");
+        assert_eq!(syntax_error_or_message(data), "outer");
         assert_eq!(data.cause, Some(inner));
         // The source object is not mutated by the re-raise.
         assert_eq!(

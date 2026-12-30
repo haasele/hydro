@@ -688,12 +688,10 @@ pub(crate) fn record_class_scope(qualname: &str) {
 /// `Outer.Inner.method`).
 fn scope_is_class_path(scope: &str) -> bool {
     with_class_scopes(|scopes| {
-        scopes.iter().any(|class| {
-            scope == class.as_str()
-                || scope
-                    .strip_prefix(class.as_str())
-                    .is_some_and(|rest| rest.starts_with('.'))
-        })
+        scopes.contains(scope)
+            || scope
+                .match_indices('.')
+                .any(|(dot, _)| scopes.contains(&scope[..dot]))
     })
 }
 
@@ -3678,6 +3676,24 @@ struct DOut {
     status: DStatus,
 }
 
+/// The longest prefix of `bytes` (at most `limit` bytes) that is ASCII and has
+/// no line break.
+fn ascii_run(bytes: &[u8], limit: usize) -> &str {
+    let bytes = &bytes[..bytes.len().min(limit)];
+    let plain = |byte: u8| byte < 0x80 && byte != b'\n' && byte != b'\r';
+    let (chunks, _) = bytes.as_chunks::<16>();
+    let mut end = 0;
+    for chunk in chunks {
+        // Without a short circuit the whole chunk is one vector comparison.
+        if !chunk.iter().fold(true, |all, &byte| all & plain(byte)) {
+            break;
+        }
+        end += 16;
+    }
+    end += bytes[end..].iter().take_while(|&&byte| plain(byte)).count();
+    std::str::from_utf8(&bytes[..end]).unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_text_pipeline(
     bytes: &[u8],
@@ -3704,6 +3720,10 @@ fn decode_text_pipeline(
     let mut mask = 0u8;
     let mut peeked: Option<DecodeToken> = None;
     let mut crlf_prev_cr = false;
+    let ascii_runs = matches!(
+        encoding.native(),
+        FileEncoding::Utf8 | FileEncoding::Utf8Sig | FileEncoding::Ascii | FileEncoding::Latin1
+    );
     loop {
         if max_chars.is_some_and(|m| out_count >= m) {
             return Ok(DOut {
@@ -3712,6 +3732,20 @@ fn decode_text_pipeline(
                 mask,
                 status: DStatus::Done,
             });
+        }
+        // ASCII text without line breaks needs no per-character decisions in
+        // any newline mode.
+        if ascii_runs && peeked.is_none() {
+            let limit = max_chars.map_or(usize::MAX, |m| m - out_count);
+            let run = ascii_run(&bytes[pos.min(bytes.len())..], limit);
+            if !run.is_empty() {
+                out.push_str(run);
+                out_count += run.len();
+                pos += run.len();
+                committed = pos;
+                crlf_prev_cr = false;
+                continue;
+            }
         }
         let tok = match peeked.take() {
             Some(t) => t,
@@ -6387,8 +6421,18 @@ fn scan_chars_to(text: &str, start_byte: usize, max_chars: Option<usize>) -> (us
     (index, chars)
 }
 
-fn count_chars_bytes(bytes: &[u8]) -> usize {
-    bytes.iter().filter(|byte| (**byte & 0xC0) != 0x80).count()
+/// Number of code points in UTF-8 `bytes`. Counting in `u8` lanes lets the
+/// compiler use whole vectors; 255 bytes cannot overflow a lane.
+pub(crate) fn count_chars_bytes(bytes: &[u8]) -> usize {
+    bytes
+        .chunks(255)
+        .map(|chunk| {
+            let starts = chunk
+                .iter()
+                .fold(0u8, |count, &byte| count + u8::from(byte & 0xC0 != 0x80));
+            usize::from(starts)
+        })
+        .sum()
 }
 
 fn text_cursor_byte_offset(
@@ -6443,6 +6487,11 @@ fn write_file_payload(
 ) -> Result<(), FileError> {
     if inner.seekable {
         if let Some(cap) = buffer_capacity(inner.buffer_mode) {
+            // Collecting large blocks would copy them without saving many
+            // system calls.
+            if inner.write_buf.is_empty() && payload.len() >= cap / 2 {
+                return write_direct(inner, payload);
+            }
             inner.write_buf.extend_from_slice(payload);
             if line_flush || inner.write_buf.len() >= cap {
                 flush_write_buffer(inner)?;
@@ -6507,6 +6556,32 @@ fn fill_read_buffer(inner: &mut FileInner, cap: usize) -> Result<(), FileError> 
     Ok(())
 }
 
+/// Largest block [`read_block_direct`] allocates before the file has shown
+/// that it holds that much.
+const MAX_DIRECT_READ: usize = 1 << 24;
+
+/// Appends the next `count` bytes of the file (fewer at its end) to `out`
+/// without a detour through the empty read buffer.
+fn read_block_direct(
+    inner: &mut FileInner,
+    count: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), FileError> {
+    use std::io::Read as _;
+    let Some(FileBody::ReadWrite(file)) = inner.body.as_mut() else {
+        return Ok(());
+    };
+    out.reserve_exact(count);
+    let read = file
+        .take(count as u64)
+        .read_to_end(out)
+        .map_err(|error| FileError::Os(error.to_string()))?;
+    inner.read_eof = read < count;
+    inner.raw_pos = inner.raw_pos.saturating_add(read as u64);
+    inner.cursor = inner.cursor.saturating_add(read);
+    Ok(())
+}
+
 fn binary_read_buffered(
     inner: &mut FileInner,
     limit: Option<i64>,
@@ -6526,6 +6601,11 @@ fn binary_read_buffered(
             inner.read_buf.clear();
             inner.read_pos = 0;
             if inner.read_eof {
+                break;
+            }
+            let missing = max.map_or(0, |m| m - out.len());
+            if !read1 && missing >= cap / 2 && missing <= MAX_DIRECT_READ && inner.bom_skip == 0 {
+                read_block_direct(inner, missing, &mut out)?;
                 break;
             }
             fill_read_buffer(inner, cap)?;
@@ -7266,7 +7346,7 @@ pub(crate) struct NamespaceState {
 }
 
 /// Number of inline attribute slots available on a compact instance.
-pub(crate) const INLINE_ATTR_SLOTS: usize = 6;
+pub(crate) const INLINE_ATTR_SLOTS: usize = 8;
 
 /// Invalid tagged value used as the "absent" sentinel of an inline slot.
 /// Its low bits are `0b11`, which no valid runtime value uses.
@@ -7276,14 +7356,15 @@ pub(crate) const INLINE_ATTR_UNSET: i64 = 3;
 /// being built.
 const GENERIC_SPILLING: *mut GenericAttrs = std::ptr::without_provenance_mut(1);
 
-const ORDER_LEN_MASK: u64 = 0b111;
-const ORDER_SLOT_SHIFT: u32 = 3;
+const ORDER_LEN_MASK: u64 = 0b1111;
+const ORDER_SLOT_SHIFT: u32 = 4;
 const ORDER_SLOT_BITS: u32 = 3;
 const ORDER_SLOT_MASK: u64 = (1 << ORDER_SLOT_BITS) - 1;
 /// Low bits of [`Attributes::state`] holding the packed insertion order.
-const ORDER_MASK: u64 = (1 << 21) - 1;
+const ORDER_MASK: u64 = VERSION_STEP - 1;
 /// Increment of the mutation version stored above the order bits.
-const VERSION_STEP: u64 = 1 << 21;
+const VERSION_STEP: u64 = 1 << (ORDER_SLOT_SHIFT + ORDER_SLOT_BITS * INLINE_ATTR_SLOTS as u32);
+const _: () = assert!(INLINE_ATTR_SLOTS <= 1 << ORDER_SLOT_BITS);
 
 const INLINE_SLOT_CACHE_SLOTS: usize = 256;
 const INLINE_SLOT_NAME_MAX: usize = 24;
@@ -7378,7 +7459,7 @@ impl Drop for AttrShape {
 /// Attribute table of a class instance.
 ///
 /// Ordinary instances created from a class use the compact inline layout: a
-/// pointer to the class's append-only [`AttrShape`], six atomic value slots,
+/// pointer to the class's append-only [`AttrShape`], [`INLINE_ATTR_SLOTS`] atomic value slots,
 /// one packed atomic word holding the per-instance insertion order and
 /// mutation version, and a lazily-created [`GenericAttrs`] fallback for
 /// reserved names, overflow, live `__dict__` mappings and concurrent spill
@@ -7390,18 +7471,18 @@ pub(crate) struct Attributes {
     slots: [AtomicI64; INLINE_ATTR_SLOTS],
     generic: AtomicPtr<GenericAttrs>,
     /// Packed per-instance insertion order and mutation version: the low
-    /// [`ORDER_MASK`] bits hold the order (length in the low three bits and
-    /// position `i`'s slot index at bits `3 + 3*i`); the high bits hold the
+    /// [`ORDER_MASK`] bits hold the order (length in the low four bits and
+    /// position `i`'s slot index at bits `4 + 3*i`); the high bits hold the
     /// mutation version, stepped by [`VERSION_STEP`] whenever the visible
     /// attribute state changes.
     state: AtomicU64,
 }
 
-const _: () = assert!(std::mem::size_of::<Attributes>() == 72);
+const _: () = assert!(std::mem::size_of::<Attributes>() == 88);
 // Read directly by the inlined attribute cache in codegen.
 const _: () = assert!(std::mem::offset_of!(InstanceState, class) == 0);
 const _: () = assert!(std::mem::offset_of!(InstanceState, attrs) == 8);
-const _: () = assert!(std::mem::offset_of!(Attributes, generic) == 56);
+const _: () = assert!(std::mem::offset_of!(Attributes, generic) == 72);
 
 /// Byte offset of inline attribute `slot` inside an instance payload.
 pub(crate) fn instance_slot_offset(slot: usize) -> usize {
@@ -7502,10 +7583,13 @@ pub(crate) type NameMap<V> = HashMap<String, V, std::hash::BuildHasherDefault<Na
 /// The [`Attributes::reserved_mask`] bit of a reserved name (FNV-1a folded to
 /// six bits).
 #[inline]
-fn reserved_name_bit(name: &str) -> u64 {
+const fn reserved_name_bit(name: &str) -> u64 {
+    let bytes = name.as_bytes();
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in name.as_bytes() {
-        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    let mut index = 0;
+    while index < bytes.len() {
+        hash = (hash ^ bytes[index] as u64).wrapping_mul(0x0100_0000_01b3);
+        index += 1;
     }
     1u64 << ((hash >> 32) & 63)
 }
@@ -8694,6 +8778,23 @@ impl Attributes {
         unsafe { &*pointer }
             .has_reserved
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether a reserved name with this [`reserved_name_bit`] may be stored.
+    #[inline]
+    fn may_hold_reserved(&self, bit: u64) -> bool {
+        let pointer = self.generic.load(std::sync::atomic::Ordering::Acquire);
+        if pointer.is_null() {
+            return false;
+        }
+        // A table being built has to be waited for by the ordinary lookup.
+        // SAFETY: published generic table; never freed while the instance lives.
+        pointer == GENERIC_SPILLING
+            || unsafe { &*pointer }
+                .reserved_mask
+                .load(std::sync::atomic::Ordering::Acquire)
+                & bit
+                != 0
     }
 
     /// Returns the value of `name`, in insertion order.
@@ -13392,16 +13493,14 @@ pub(crate) fn class_metaclass(class: i64) -> i64 {
 /// cached native class it names.
 pub(crate) fn is_subclass_of(subclass: i64, ancestor: i64) -> bool {
     let subclass = builtin_type_class(subclass).unwrap_or(subclass);
-    let ancestor = builtin_type_class(ancestor).unwrap_or(ancestor);
-    if as_class(subclass).is_none() {
+    let Some(state) = as_class(subclass) else {
         return false;
-    }
+    };
     if subclass == ancestor {
         return true;
     }
-    as_class(subclass)
-        .map(|state| state.mro.contains(&ancestor))
-        .unwrap_or(false)
+    let ancestor = builtin_type_class(ancestor).unwrap_or(ancestor);
+    subclass == ancestor || state.mro.contains(&ancestor)
 }
 
 /// Tag of the nearest native exception class in `class`'s ancestry.
@@ -13964,8 +14063,11 @@ pub(crate) fn instance_remove_slot_attr(instance: i64, name: &str) -> Option<i64
 
 /// Whether `instance` stores slot `name` under the hidden key because its
 /// class also gives instances a `__dict__`.
+#[inline]
 pub(crate) fn instance_slot_is_hidden(instance: i64, name: &str) -> bool {
-    instance_class_value(instance).is_some_and(|class| slot_is_hidden(class, name))
+    // Reserved names are never declared as slots.
+    !name.starts_with('\0')
+        && instance_class_value(instance).is_some_and(|class| slot_is_hidden(class, name))
 }
 
 #[inline]
@@ -14023,6 +14125,7 @@ pub(crate) fn instance_set_container_payload(instance: i64, payload: i64) {
 /// The payload lives in a reserved NUL-prefixed instance attribute, invisible
 /// to `__dict__` and traced by the collector like any other instance edge.
 /// `None` for every value that does not carry one.
+#[inline]
 pub(crate) fn container_payload(v: i64) -> Option<i64> {
     if !is_heap(v) {
         return None;
@@ -14033,7 +14136,20 @@ pub(crate) fn container_payload(v: i64) -> Option<i64> {
     if obj.kind != KIND_INSTANCE {
         return None;
     }
-    instance_attr(v, CONTAINER_PAYLOAD_ATTR)
+    instance_container_payload(v)
+}
+
+/// [`container_payload`] of an instance. Kept out of line so that the kind
+/// check above stays inline in every container access.
+#[inline(never)]
+fn instance_container_payload(v: i64) -> Option<i64> {
+    // Type checks ask every instance they meet; only a table that may hold the
+    // payload is searched. The reserved name is never a declared slot.
+    let attrs = instance_attributes(v)?;
+    if !attrs.may_hold_reserved(CONTAINER_PAYLOAD_BIT) {
+        return None;
+    }
+    attrs.get(CONTAINER_PAYLOAD_ATTR)
 }
 
 /// Container payload of `v` when it is a builtin-container subclass instance
@@ -16644,8 +16760,12 @@ fn compute_mro(bases: &[i64]) -> Option<Vec<i64>> {
 /// function value because it must stay callable, while `type(x)` and class
 /// bodies use the cached native class of the same name. Type checks accept
 /// either spelling as the class it names.
+#[inline(always)]
 pub(crate) fn builtin_type_class(v: i64) -> Option<i64> {
-    let function = as_function(v)?;
+    builtin_function_class(as_function(v)?)
+}
+
+fn builtin_function_class(function: &FunctionObj) -> Option<i64> {
     match &function.body {
         FunctionBody::Builtin(builtin) if is_builtin_type(builtin) => {
             Some(native_class(builtin.name()))
@@ -22408,6 +22528,7 @@ const DICT_METHODS_MARKER: &str = "\u{0}hydro_dict_methods";
 /// Reserved instance attribute holding the native container payload of a
 /// `tuple`/`list`/`set`/`frozenset` subclass instance.
 const CONTAINER_PAYLOAD_ATTR: &str = "\u{0}hydro_container_payload";
+const CONTAINER_PAYLOAD_BIT: u64 = reserved_name_bit(CONTAINER_PAYLOAD_ATTR);
 /// Reserved instance attribute holding the native scalar payload of an
 /// `int`/`str`/`bytes`/`float`/`bool` subclass instance.
 const SCALAR_PAYLOAD_ATTR: &str = "\u{0}hydro_scalar_payload";
@@ -26089,6 +26210,27 @@ pub(crate) fn format_float(f: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_run_stops_at_line_breaks_and_non_ascii() {
+        let long = "x".repeat(40);
+        for (tail, expected) in [("", 40), ("\n", 40), ("\r", 40), ("ä", 40), ("yz", 42)] {
+            let text = format!("{long}{tail}");
+            assert_eq!(ascii_run(text.as_bytes(), usize::MAX).len(), expected);
+            assert_eq!(ascii_run(text.as_bytes(), 17).len(), 17);
+        }
+        assert_eq!(ascii_run(b"\nabc", 10), "");
+    }
+
+    #[test]
+    fn count_chars_bytes_matches_the_char_count() {
+        for text in ["", "abc", "äöü", "€😀"] {
+            for repeat in [1, 85, 86, 255, 256, 1000] {
+                let text = text.repeat(repeat);
+                assert_eq!(count_chars_bytes(text.as_bytes()), text.chars().count());
+            }
+        }
+    }
 
     #[test]
     fn every_payload_block_covers_the_speculative_float_load() {

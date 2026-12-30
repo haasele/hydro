@@ -34,8 +34,22 @@ initial state of the first runnable core.
   `docs/PERFORMANCE.md`.
 - `await f(...)` runs the body of a coroutine function directly on the awaiting
   coroutine's stack instead of creating a coroutine and switching to it.
+- Floats need one heap cell instead of two, instances keep up to eight
+  attributes inline (six before), and a collection scans the stacks of many
+  suspended coroutines in linear instead of quadratic time.
+- `pickle` finds a program's functions by a cached lookup, `lru_cache` keeps an
+  index that grows with the cache, and UTF-8 is validated with `simdutf8`.
 
 ### Fixed
+- `signal.set_wakeup_fd` exists. Without it, a forked child of a program that
+  imports `asyncio` printed "Exception ignored in: <function on_fork>".
+- `time.monotonic` uses the system clock, so its values can be compared between
+  processes. Before, every process counted from its own start.
+- `str.rsplit(None, n)` splits from the right; it split from the left before.
+- `str.split()` and `str.strip()` treat `\x1c` to `\x1f` as whitespace.
+- `str.capitalize` lowers a final sigma like `str.lower` does.
+- The callback of a weak reference that is collected together with its target can
+  hash the reference. `WeakSet` removals printed "weak reference object is dead".
 - A program now ends like in CPython, also after an uncaught exception or
   `SystemExit`: `threading._register_atexit` callbacks run, non-daemon threads
   are joined, then `atexit` callbacks run and the output is flushed. Before,

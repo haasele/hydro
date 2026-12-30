@@ -25,7 +25,7 @@ use crate::{exc, process, serialize};
 struct Registry {
     /// Python-visible name to wrapper entry point and exact positional arity.
     by_name: HashMap<Arc<str>, (usize, usize)>,
-    by_entry: HashMap<usize, Arc<str>>,
+    by_entry: crate::heap::AddressMap<Arc<str>>,
 }
 
 static FUNCTIONS: LazyLock<Mutex<Registry>> = LazyLock::new(Mutex::default);

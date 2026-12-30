@@ -93,6 +93,13 @@ pub(crate) fn set_new(argc: usize, argv: *const i64) -> i64 {
 /// The result is allocated before the loop, so the collector traces every
 /// element that has already been inserted.
 pub(crate) fn set_from(iterable: i64) -> i64 {
+    if let Some(data) = SetData::from_plain(iterable) {
+        // The iterable keeps the elements alive until the set exists.
+        let roots = crate::heap::root_values(&[iterable]);
+        let result = value::set_from_data(data);
+        crate::heap::release_roots(roots);
+        return result;
+    }
     let iterator = crate::iter::iter_of(iterable);
     if exc::pending() {
         return NONE;
@@ -543,6 +550,29 @@ pub(crate) struct DictData {
     dead_count: usize,
 }
 
+/// Largest element count a set reserves room for before it is filled.
+const MAX_PRESIZED_SET: usize = 1 << 20;
+
+/// Whether `item` hashes and compares without running user code.
+#[inline]
+fn is_plain_element(item: i64) -> bool {
+    value::is_int(item) || value::is_special(item) || value::plain_str_view(item).is_some()
+}
+
+/// `hash(item)` of a small `int` or an exact `str`, without the allocation
+/// that a hash beyond the immediate `int` range costs.
+#[inline]
+fn plain_hash(item: i64) -> Option<u64> {
+    if value::is_int(item) {
+        return Some(py_hash_int(item >> 3) as u64);
+    }
+    if value::is_special(item) {
+        let tagged = crate::builtins::hash(item);
+        return value::as_integer(tagged).map(|hash| hash as u64);
+    }
+    value::plain_str_view(item).map(|text| py_hash_bytes(text.bytes) as u64)
+}
+
 #[inline]
 fn slot_of(hash: u64, mask: usize) -> usize {
     (hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask
@@ -981,18 +1011,50 @@ impl SetData {
             .map(|(_, (&item, &hash))| (item, hash))
     }
 
+    /// The distinct elements of an exact `range`, `list` or `tuple` whose
+    /// elements hash and compare without running user code or allocating.
+    fn from_plain(iterable: i64) -> Option<SetData> {
+        if let Some((start, stop, step)) = value::as_range(iterable) {
+            let length = usize::try_from(value::range_len(start, stop, step)).ok()?;
+            // Every element lies between `start` and `stop`.
+            value::encode_int(start)?;
+            value::encode_int(stop)?;
+            let mut data = SetData::with_capacity(length.min(MAX_PRESIZED_SET));
+            let mut next = start;
+            for _ in 0..length {
+                if let Some(item) = value::encode_int(next) {
+                    data.push_hashed(item, py_hash_int(next) as u64);
+                }
+                next = next.wrapping_add(step);
+            }
+            return Some(data);
+        }
+        // Another thread could change a list while it is read here.
+        if value::as_instance(iterable).is_some() || crate::heap::shared_mode() {
+            return None;
+        }
+        let items = value::as_list(iterable).or_else(|| value::as_tuple(iterable))?;
+        if !items.iter().all(|&item| is_plain_element(item)) {
+            return None;
+        }
+        // Duplicates are common, so the table grows with the set instead of
+        // being sized for the whole sequence.
+        let mut data = SetData::with_capacity(0);
+        for &item in items {
+            let hash = plain_hash(item)?;
+            if data.find_hashed(hash, item).is_none() {
+                data.push_hashed(item, hash);
+            }
+        }
+        Some(data)
+    }
+
     /// Set algebra on the stored hashes, for operands whose elements compare
     /// without running user code; `None` leaves the operation to the generic
     /// element-by-element path.
     fn plain_operation(op: SetOp, left: &SetData, right: &SetData) -> Option<SetData> {
-        let plain = |data: &SetData| {
-            data.indexed
-                && data.items.iter().all(|&item| {
-                    value::is_int(item)
-                        || value::is_special(item)
-                        || value::plain_str_view(item).is_some()
-                })
-        };
+        let plain =
+            |data: &SetData| data.indexed && data.items.iter().all(|&item| is_plain_element(item));
         if !plain(left) || !plain(right) {
             return None;
         }
@@ -1001,7 +1063,8 @@ impl SetData {
         let mut result = SetData::with_capacity(match op {
             SetOp::And => left.live.min(right.live),
             SetOp::Or => left.live.max(right.live),
-            SetOp::Sub | SetOp::Xor => 0,
+            SetOp::Sub => left.live,
+            SetOp::Xor => 0,
         });
         let mut extend = |items: &mut dyn Iterator<Item = (i64, u64)>| {
             for (item, hash) in items {
@@ -1090,7 +1153,7 @@ impl SetData {
                 return None;
             }
             let position = entry as usize - 1;
-            if self.hashes[position] == hash && equals(self.items[position], target) {
+            if self.hashes[position] == hash && key_equals(self.items[position], target) {
                 return Some(position);
             }
             slot = (slot + 1) & mask;
@@ -1392,6 +1455,9 @@ impl SetData {
 /// public hash keeps such a key in the same bucket as the object it compares
 /// equal to, which is what CPython guarantees.
 fn set_element_hash(v: i64) -> u64 {
+    if let Some(hash) = plain_hash(v) {
+        return hash;
+    }
     let tagged = crate::builtins::hash(v);
     value::as_integer(tagged).map_or(0, |hash| hash as u64)
 }
@@ -2458,7 +2524,7 @@ pub(crate) fn set_discard_weak_target(set: i64, target: i64) -> i64 {
     let hash = set_element_hash(target);
     if let Some(mut data) = value::set_data_mut(set) {
         if let Some(position) = data.find_weak_target(hash, target) {
-            data.remove(position);
+            crate::heap::weakref_disarm(data.remove(position));
         }
     }
     NONE

@@ -164,6 +164,9 @@ fn fast_order_less(a: i64, b: i64, kind: HeapKind) -> Option<bool> {
     if let (Some(left), Some(right)) = (plain_integer(left), plain_integer(right)) {
         return Some(left < right);
     }
+    if let (Some(left), Some(right)) = (value::as_plain_float(left), value::as_plain_float(right)) {
+        return Some(left < right);
+    }
     match fast_cmp(left, right, 0) {
         FastCmp::Ordered(Ordering::Less) => Some(true),
         FastCmp::Ordered(_) | FastCmp::Unordered => Some(false),

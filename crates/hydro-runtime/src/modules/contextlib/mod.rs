@@ -2101,6 +2101,7 @@ fn same_exception(a: i64, b: i64) -> bool {
         && left.tag == right.tag
         && left.msg == right.msg
         && left.args == right.args
+        && left.arg_values == right.arg_values
 }
 
 /// Payload equality including `StopIteration`.
@@ -2116,7 +2117,10 @@ fn same_exception_payload(a: i64, b: i64) -> bool {
     let (Some(left), Some(right)) = (value::exception_data(a), value::exception_data(b)) else {
         return false;
     };
-    left.tag == right.tag && left.msg == right.msg && left.args == right.args
+    left.tag == right.tag
+        && left.msg == right.msg
+        && left.args == right.args
+        && left.arg_values == right.arg_values
 }
 
 // -------------------------------------------------------------------------

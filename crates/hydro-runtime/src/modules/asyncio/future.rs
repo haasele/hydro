@@ -1575,7 +1575,7 @@ extern "C" fn future_iter_entry(argv: *const i64) -> i64 {
     future_iter_new(unsafe { *argv })
 }
 
-extern "C" fn future_del_entry(argv: *const i64) -> i64 {
+pub(super) extern "C" fn future_del_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     future_finalize_internal(unsafe { *argv })
 }

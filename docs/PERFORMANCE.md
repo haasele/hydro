@@ -6,6 +6,49 @@ wall-clock runs are medians unless stated otherwise. Callgrind instruction count
 are deterministic and are the primary before/after comparison; wall time moves
 with host load and Turbo frequency.
 
+## Runtime hot paths (2026-12-30)
+
+Speed relative to CPython 3.14 (above 1 is faster), `tea build` with the release
+build, best of two `--quick` runs of each program, taken in turn on a desktop.
+"Before" is the state after "Direct await"; both columns were measured in this
+run, so "before" differs a little from the table there.
+
+| Benchmark group | before | after |
+|---|---:|---:|
+| CPU | 1.53 | 1.57 |
+| strings | 1.33 | 1.91 |
+| data structures | 1.03 | 1.15 |
+| objects | 0.70 | 0.83 |
+| serialization | 0.89 | 0.92 |
+| I/O | 0.55 | 0.59 |
+| async | 0.38 | 0.56 |
+| concurrency | 0.71 | 0.89 |
+| all 53 programs | 0.82 | 0.99 |
+
+27 of the 53 programs are at least as fast as CPython. The async generator is
+about 15 % slower than before (still 1.25), confirmed with more runs.
+
+What changed, with the program that shows it most:
+
+1. `split`/`strip`/`replace` and UTF-8 work on bytes and vectors (0.41 to 1.21,
+   0.74 to 1.76).
+2. A raise keeps the arguments and renders the message on demand (0.54 to 1.11).
+3. A fiber switch jumps instead of returning, which the return predictor always
+   missed (`sleep(0)`: 0.71 to 1.29).
+4. `pickle` caches the lookup of program functions (process pool: 0.19 to 0.52).
+5. Collections no longer scan the stacks of suspended fibers quadratically, and
+   idle task finalizers are skipped (`Queue`: 0.15 to 0.35).
+6. A float is one heap cell; instances hold eight attributes inline.
+
+What is left: a Python call costs about 950 instructions, 350 of them for the
+frame record, garbage collector roots, line and scope. That limits every program
+made of many small calls (methods, `lru_cache`, `asyncio`). Task and future
+attributes are in a locked table, and `complex` values are heap objects
+(Mandelbrot 0.53). `pathlib` (0.26) and `run_in_executor` (0.28) are the slowest.
+
+`container_payload` must stay split: when its instance branch was part of it, the
+release build stopped inlining the kind check and `dict` access lost a quarter.
+
 ## Direct await (2026-12-30)
 
 Same benchmark and method as in the next section, but the runs were not pinned

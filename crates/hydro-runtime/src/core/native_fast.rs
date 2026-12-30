@@ -220,6 +220,36 @@ fn resolve_plan(obj: i64, key: ReceiverKey, bytes: &[u8]) -> Option<(NativeFastH
                         0,
                         0,
                     )),
+                    b"capitalize" => Some((
+                        crate::core::methods::native_str_capitalize as NativeFastHandler,
+                        0,
+                        0,
+                    )),
+                    b"split" => Some((
+                        crate::core::methods::native_str_split as NativeFastHandler,
+                        0,
+                        2,
+                    )),
+                    b"strip" => Some((
+                        crate::core::methods::native_str_strip as NativeFastHandler,
+                        0,
+                        1,
+                    )),
+                    b"lstrip" => Some((
+                        crate::core::methods::native_str_lstrip as NativeFastHandler,
+                        0,
+                        1,
+                    )),
+                    b"rstrip" => Some((
+                        crate::core::methods::native_str_rstrip as NativeFastHandler,
+                        0,
+                        1,
+                    )),
+                    b"replace" => Some((
+                        crate::core::methods::native_str_replace as NativeFastHandler,
+                        2,
+                        2,
+                    )),
                     b"encode" => Some((
                         crate::core::methods::native_str_encode as NativeFastHandler,
                         0,

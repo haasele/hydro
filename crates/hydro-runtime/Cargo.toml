@@ -11,6 +11,9 @@ crate-type = ["rlib", "staticlib"]
 [dependencies]
 libc = "0.2"
 libm = "0.2"
+# UTF-8 validation of non-ASCII text; std validates byte by byte there and was
+# half of `bytes.decode`. Chooses AVX2/SSE4.2/NEON at run time.
+simdutf8 = "0.1.5"
 regex = "1"
 # Fallback engine for `re` patterns whose backreferences cannot be expanded
 # into finite `regex`-crate variants (backtracking backreferences/lookaround).
