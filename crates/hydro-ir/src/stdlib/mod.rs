@@ -2,6 +2,9 @@
 //! checking) and the runtime (arity/type validation and native function
 //! objects). Keeping one table avoids signature drift.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use crate::Type;
 
 pub struct FunctionSpec {
@@ -101,7 +104,14 @@ include!(concat!(env!("OUT_DIR"), "/modules_generated.rs"));
 pub use specs::_struct::_STRUCT_FUNCTIONS;
 
 pub fn module(name: &str) -> Option<&'static ModuleSpec> {
-    MODULES.iter().copied().find(|module| module.name == name)
+    // The runtime resolves native functions by module and function name.
+    static BY_NAME: LazyLock<HashMap<&'static str, &'static ModuleSpec>> = LazyLock::new(|| {
+        MODULES
+            .iter()
+            .map(|&module| (module.name, module))
+            .collect()
+    });
+    BY_NAME.get(name).copied()
 }
 
 pub fn function(module: &str, name: &str) -> Option<&'static FunctionSpec> {

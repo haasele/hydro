@@ -474,16 +474,64 @@ pub(super) fn main_function_known(name: &str) -> bool {
         return false;
     }
     let leaf = name.rsplit('.').next().unwrap_or(name);
-    let cached = crate::core::globals::function_cache_values()
+    cached_main_function(name, leaf).is_some() || crate::spawn::lookup(leaf).is_some()
+}
+
+/// Whether `value` is the `__main__` function pickled as `name`.
+fn is_main_function(value: i64, name: &str, leaf: &str) -> bool {
+    if value::as_function(value).is_none() {
+        return false;
+    }
+    let qualname = value::function_qualname(value);
+    (qualname == name || qualname == leaf)
+        && value::function_module(value).and_then(value::as_str) == Some("__main__")
+}
+
+/// Functions found by [`cached_main_function`] at one version of the globals.
+struct MainFunctions {
+    version: u64,
+    by_name: HashMap<String, i64>,
+}
+
+static MAIN_FUNCTIONS: Mutex<Option<MainFunctions>> = Mutex::new(None);
+
+/// Finds the `__main__` function `name` in the process function cache.
+///
+/// The cache holds every function the program evaluated, so a hit is
+/// remembered until the globals change: a process pool looks up the same
+/// function for each task.
+fn cached_main_function(name: &str, leaf: &str) -> Option<i64> {
+    let version = crate::core::globals::version();
+    let remembered = lock_main_functions()
+        .as_ref()
+        .filter(|known| known.version == version)
+        .and_then(|known| known.by_name.get(name).copied());
+    // The program may have renamed the function in the meantime.
+    if let Some(value) = remembered.filter(|value| is_main_function(*value, name, leaf)) {
+        return Some(value);
+    }
+    let found = crate::core::globals::function_cache_values()
         .into_iter()
-        .filter(|value| value::as_function(*value).is_some())
-        .any(|value| {
-            (value::function_qualname(value) == name || value::function_qualname(value) == leaf)
-                && value::function_module(value)
-                    .and_then(value::as_str)
-                    .is_some_and(|module| module == "__main__")
-        });
-    cached || crate::spawn::lookup(leaf).is_some()
+        .find(|value| is_main_function(*value, name, leaf))?;
+    let mut known = lock_main_functions();
+    match known.as_mut().filter(|known| known.version == version) {
+        Some(known) => {
+            known.by_name.insert(name.to_string(), found);
+        }
+        None => {
+            *known = Some(MainFunctions {
+                version,
+                by_name: HashMap::from([(name.to_string(), found)]),
+            });
+        }
+    }
+    Some(found)
+}
+
+fn lock_main_functions() -> MutexGuard<'static, Option<MainFunctions>> {
+    MAIN_FUNCTIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn resolve_global(module: &str, name: &str, proto: i64) -> Result<i64, ()> {
@@ -500,19 +548,8 @@ fn resolve_main_function(name: &str) -> Option<i64> {
         return None;
     }
     let leaf = name.rsplit('.').next().unwrap_or(name);
-    for value in crate::core::globals::function_cache_values() {
-        if value::as_function(value).is_none() {
-            continue;
-        }
-        if value::function_qualname(value) != name && value::function_qualname(value) != leaf {
-            continue;
-        }
-        let Some(module) = value::function_module(value) else {
-            continue;
-        };
-        if value::as_str(module) == Some("__main__") {
-            return Some(value);
-        }
+    if let Some(function) = cached_main_function(name, leaf) {
+        return Some(function);
     }
     // A `def` first evaluated after the workers forked is absent from the
     // inherited function cache, but its wrapper is registered at program start.
