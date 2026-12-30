@@ -6,20 +6,37 @@ use super::*;
 mod specs;
 use specs::function_spec;
 
-/// Epoch for `perf_counter`/`monotonic` (and their `_ns` variants), relative
-/// to the first time-module call in this process.
-static CLOCK_BASE: OnceLock<Instant> = OnceLock::new();
+/// Reading of the system's monotonic clock. As in CPython it counts from a
+/// fixed point in the past that all processes share, so a worker's readings
+/// compare with its parent's.
+#[cfg(unix)]
+fn monotonic_clock() -> Duration {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid, writable `timespec`. The call cannot fail for
+    // this clock, which POSIX systems with threads must provide.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    Duration::new(
+        u64::try_from(now.tv_sec).unwrap_or(0),
+        u32::try_from(now.tv_nsec).unwrap_or(0),
+    )
+}
 
-fn clock_base() -> &'static Instant {
-    CLOCK_BASE.get_or_init(Instant::now)
+/// Time since the first reading in this process.
+#[cfg(not(unix))]
+fn monotonic_clock() -> Duration {
+    static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(Instant::now).elapsed()
 }
 
 fn monotonic_seconds() -> f64 {
-    clock_base().elapsed().as_secs_f64()
+    monotonic_clock().as_secs_f64()
 }
 
 fn monotonic_nanos() -> i64 {
-    nanos_value(clock_base().elapsed().as_nanos())
+    nanos_value(monotonic_clock().as_nanos())
 }
 
 fn wall_clock() -> Duration {

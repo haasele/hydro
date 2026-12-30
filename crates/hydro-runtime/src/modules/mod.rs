@@ -23,7 +23,7 @@ use std::collections::{HashSet, VecDeque};
 use std::ffi::{CStr, CString, OsStr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -147,6 +147,8 @@ struct NativeCacheEntry {
     /// Interned from `FunctionSpec::name`; never allocated per call.
     function: &'static str,
     spec: &'static stdlib::FunctionSpec,
+    /// The module's entry points, resolved with the spec.
+    definition: Option<&'static ModuleDef>,
 }
 
 /// Set-associativity of the resolved-native cache. Sixteen sets of four
@@ -196,10 +198,10 @@ impl NativeCache {
         &mut self,
         module_ptr: usize,
         module_len: usize,
-        module: &str,
+        module: &[u8],
         function_ptr: usize,
         function_len: usize,
-        function: &str,
+        function: &[u8],
     ) -> Option<NativeCacheEntry> {
         let set = Self::set_for(module_ptr, module_len, function_ptr, function_len);
         let entry = self.entries[set].iter().flatten().copied().find(|entry| {
@@ -207,8 +209,8 @@ impl NativeCache {
                 && entry.module_len == module_len
                 && entry.function_ptr == function_ptr
                 && entry.function_len == function_len
-                && entry.module.as_bytes() == module.as_bytes()
-                && entry.function.as_bytes() == function.as_bytes()
+                && entry.module.as_bytes() == module
+                && entry.function.as_bytes() == function
         });
         #[cfg(test)]
         if entry.is_some() {
@@ -457,10 +459,10 @@ fn native_spec(
         if let Some(entry) = cache.lookup(
             module_ptr,
             module_len,
-            module,
+            module.as_bytes(),
             function_ptr,
             function_len,
-            function,
+            function.as_bytes(),
         ) {
             return Some((entry.module, entry.function, entry.spec));
         }
@@ -473,6 +475,7 @@ fn native_spec(
             module: resolved.0,
             function: resolved.1,
             spec: resolved.2,
+            definition: definition_of(resolved.0),
         });
         Some(resolved)
     });
@@ -535,6 +538,39 @@ fn override_call_kw(
     ))
 }
 
+/// The cached resolution of a call site's names, checked by content because a
+/// recycled buffer may hold another name.
+fn cached_native(
+    module_ptr: *const u8,
+    module_len: usize,
+    function_ptr: *const u8,
+    function_len: usize,
+) -> Option<NativeCacheEntry> {
+    if module_ptr.is_null() || function_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: ABI contract: both name buffers are readable for their length.
+    let (module, function) = unsafe {
+        (
+            std::slice::from_raw_parts(module_ptr, module_len),
+            std::slice::from_raw_parts(function_ptr, function_len),
+        )
+    };
+    NATIVE_CACHE
+        .try_with(|cache| {
+            cache.borrow_mut().lookup(
+                module_ptr as usize,
+                module_len,
+                module,
+                function_ptr as usize,
+                function_len,
+                function,
+            )
+        })
+        .ok()
+        .flatten()
+}
+
 /// `hydro_module_call`: direct `module.function(args...)` call.
 pub(crate) fn module_call(
     module_ptr: *const u8,
@@ -544,6 +580,12 @@ pub(crate) fn module_call(
     argc: usize,
     argv: *const i64,
 ) -> i64 {
+    if let Some(entry) = cached_native(module_ptr, module_len, function_ptr, function_len) {
+        if let Some(result) = override_call(entry.module, entry.function, argc, argv) {
+            return result;
+        }
+        return call_resolved(&entry, argc, argv);
+    }
     if let (Some(module), Some(function)) = (
         name_str(module_ptr, module_len),
         name_str(function_ptr, function_len),
@@ -1202,6 +1244,31 @@ fn call_native_at(
     ) else {
         return missing_attribute(module, function);
     };
+    call_resolved(
+        &NativeCacheEntry {
+            module_ptr,
+            module_len,
+            function_ptr,
+            function_len,
+            module: module_name,
+            function: function_name,
+            spec,
+            definition: definition_of(module_name),
+        },
+        argc,
+        argv,
+    )
+}
+
+/// Checks the arity of a resolved native call and runs it.
+fn call_resolved(entry: &NativeCacheEntry, argc: usize, argv: *const i64) -> i64 {
+    let NativeCacheEntry {
+        module: module_name,
+        function: function_name,
+        spec,
+        definition,
+        ..
+    } = *entry;
     if argc < spec.min_args || argc > spec.max_args {
         let detail = if spec.max_args == usize::MAX {
             format!("at least {} arguments", spec.min_args)
@@ -1233,10 +1300,10 @@ fn call_native_at(
     // through the `tp_call` slot of a type, so the builtin type spellings
     // dispatched here (`builtins.list`, `builtins.object`, ...) stay silent.
     if native_name_is_type(module_name, function_name) {
-        return dispatch(module_name, function_name, args);
+        return dispatch_to(definition, module_name, function_name, args);
     }
     trace::c_call_event(NONE);
-    let result = dispatch(module_name, function_name, args);
+    let result = dispatch_to(definition, module_name, function_name, args);
     if exc::pending() {
         trace::c_exception_event(NONE);
     } else {
@@ -1468,13 +1535,26 @@ fn dispatch_kw(module: &str, function: &str, args: &[i64], keywords: Vec<(String
     )
 }
 
-/// Materialises an iterable into a list, keeping the growing list rooted so
-/// elements stay traceable while later steps allocate.
+/// Positional dispatch of a native function by its module's name.
 fn dispatch(module: &str, function: &str, args: &[i64]) -> i64 {
+    dispatch_to(definition_of(module), module, function, args)
+}
+
+/// The entry points of the module that implements `module`.
+fn definition_of(module: &str) -> Option<&'static ModuleDef> {
+    registry::lookup(alias_target(module).unwrap_or(module))
+}
+
+/// Directory-owned modules own their positional dispatch; the registry is the
+/// only source of per-module arms.
+fn dispatch_to(
+    definition: Option<&'static ModuleDef>,
+    module: &str,
+    function: &str,
+    args: &[i64],
+) -> i64 {
     let module = alias_target(module).unwrap_or(module);
-    // Directory-owned modules own their positional dispatch; the registry is
-    // the only source of per-module arms.
-    if let Some(definition) = registry::lookup(module) {
+    if let Some(definition) = definition {
         if let Some(call) = definition.call_module {
             return call(module, function, args);
         }
