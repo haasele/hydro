@@ -269,7 +269,9 @@ async def streams_and_servers():
     await closing_server.wait_closed()
 
     with tempfile.TemporaryDirectory() as directory:
-        path = os.path.join(directory, "sock")
+        # A socket address holds 108 bytes; the directory of a deep checkout may
+        # need more, its path from here never does.
+        path = os.path.relpath(os.path.join(directory, "sock"))
 
         async def unix_handle(reader, writer):
             data = await reader.readline()
