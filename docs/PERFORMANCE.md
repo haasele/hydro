@@ -6,6 +6,81 @@ wall-clock runs are medians unless stated otherwise. Callgrind instruction count
 are deterministic and are the primary before/after comparison; wall time moves
 with host load and Turbo frequency.
 
+## asyncio, locks and native state (2026-12-31)
+
+Same benchmark and method as in the next section: speed relative to CPython
+3.14, release build, best of two runs. "before" is the state before the native
+stack change, so the group totals include the next section.
+
+| Benchmark | before | after |
+|---|---:|---:|
+| gather, 10k tasks | 0.48 | 1.15 |
+| Queue producer/consumer | 0.36 | 0.75 |
+| Event ping-pong | 0.55 | 0.99 |
+| Lock, 100 tasks | 0.70 | 0.98 |
+| 2000 parallel timers | 0.32 | 0.54 |
+| `run_in_executor` | 0.30 | 0.39 |
+| `sleep(0)` switches | 1.23 | 0.99 |
+| async, all | 0.56 | 0.80 |
+| concurrency, all | 0.96 | 1.29 |
+| all 53 programs | 0.99 | 1.14 |
+
+1. Futures, tasks and `deque` keep their state in native fields that are read by
+   index instead of in attributes with reserved names.
+2. Method call sites cache `__enter__` and `__exit__`; native locks have direct
+   handlers. `with lock:` went from about 1070 ns to 140 ns (perf profile).
+3. `WaitSignal` skips the kernel when no thread waits; `std`'s `Condvar` enters
+   it for every notification.
+4. A collection no longer scans the 890 KiB of thread-local storage at the top of
+   a spawned thread's stack, and most of it starts as zero pages.
+5. Classes of native values, ABC registrations and builtins are remembered per
+   thread instead of being looked up under a process lock.
+
+What is left: an executor job still costs several cache-missing method calls,
+a timer compares `TimerHandle` objects in `heapq` through Python, and a sleeping
+task owns a fiber although it runs no Python code.
+
+## Activations on the native stack (2026-12-30)
+
+Same benchmark and method as in the next section; "before" is its "after",
+measured again in this run.
+
+| Benchmark group | before | after |
+|---|---:|---:|
+| CPU | 1.64 | 1.76 |
+| strings | 1.90 | 1.85 |
+| data structures | 1.26 | 1.29 |
+| objects | 0.81 | 0.97 |
+| serialization | 0.90 | 0.95 |
+| I/O | 0.62 | 0.63 |
+| async | 0.56 | 0.60 |
+| concurrency | 0.98 | 1.21 |
+| all 53 programs | 1.01 | 1.09 |
+
+One call, in nanoseconds (one million calls, one run each):
+
+| Call | CPython | before | after |
+|---|---:|---:|---:|
+| function | 38.4 | 14.8 | 8.1 |
+| method | 39.2 | 34.3 | 17.3 |
+| property | 23.3 | 36.8 | 15.2 |
+| function value | 38.7 | 24.6 | 16.2 |
+| callback from `map` | 45.3 | 43.1 | 37.8 |
+| new instance | 62.0 | 55.0 | 48.9 |
+
+1. A generated function keeps its activation record (roots, line, metadata) in
+   its own stack frame and links it with a few stores. The runtime is called
+   only for the recursion limit, a trace hook, an exception or an observed frame.
+2. Publishing the current line is one store.
+3. Call sites cache the wrapper of a method, and of a property getter, that never
+   asks how it was called (no nested definition, no `super()`), and enter it
+   without announcing the function value and class. Property reads used to be
+   cached per object and are now cached per class.
+
+What is left: such a method call still passes through the runtime once to check
+the cache, and calls from the runtime (`map`, `sort` keys, `lru_cache`) still
+announce every call.
+
 ## Runtime hot paths (2026-12-30)
 
 Speed relative to CPython 3.14 (above 1 is faster), `tea build` with the release

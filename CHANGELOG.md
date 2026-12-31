@@ -32,6 +32,13 @@ initial state of the first runnable core.
 
 - Attribute, method and global reads are cached per call site; see
   `docs/PERFORMANCE.md`.
+- Function activations live on the native stack, and method calls and property
+  reads enter the function directly; see `docs/PERFORMANCE.md`.
+- `with` statements cache `__enter__` and `__exit__` per call site and reach
+  locks and conditions directly; releasing a lock, putting into a queue and
+  leaving a blocking call enter the kernel only when a thread waits.
+- `asyncio` futures and tasks keep their state in native fields, and a collection
+  no longer scans a thread's thread-local storage; see `docs/PERFORMANCE.md`.
 - `await f(...)` runs the body of a coroutine function directly on the awaiting
   coroutine's stack instead of creating a coroutine and switching to it.
 - Floats need one heap cell instead of two, instances keep up to eight
@@ -41,6 +48,41 @@ initial state of the first runnable core.
   index that grows with the cache, and UTF-8 is validated with `simdutf8`.
 
 ### Fixed
+- `pickle.dumps` could write wrong data: its memo recognised an object by its
+  address without keeping it alive, so a temporary from `__reduce__` or
+  `__getstate__` that was collected during the dump passed its place to the next
+  object at that address.
+- Threads get 8 MiB of stack instead of 2 MiB, of which thread-local storage
+  took nearly half; ordinary calls could fail with `RecursionError`.
+- `repr`, comparisons, `json`, `dataclasses.asdict` and `astuple` work for deeply
+  nested values. They stopped after 32 to 128 levels, `json.dumps` with a wrong
+  "Circular reference detected".
+- Memory that was never freed: the state of `zlib`, `bz2`, `lzma`, `zstd`,
+  `pyexpat`, `mmap`, `dbm` and `mimetypes` objects, of finished threads, of
+  frames of ended functions, and of functions defined inside functions.
+- The collector counts memory outside the heap (`bytearray`, codecs, large
+  lists), so a program that drops large buffers in a loop stays small.
+- Defining a function creates a new function object every time, also in a loop,
+  with its own attributes, defaults and `__code__`; code objects and
+  `types.FunctionType` work on them.
+- Exceptions keep arbitrary attributes in `__dict__`, `vars()` and `dir()` show
+  them, and arguments are converted with `str`/`repr` only when the text is
+  needed. Before, the return value of every generator was converted once.
+- `asyncio.sleep` returns a coroutine;
+  `iscoroutinefunction` is true for it and for the methods of `asyncio.Lock` and
+  `Event`; awaiting a finished coroutine raises CPython's error; cancelled and
+  timed-out waiters of `Lock` and `Event` are handed over as in CPython.
+- `sys.set_asyncgen_hooks` hooks run, and `anext(it, default)` returns the
+  default.
+- `socket.send`, `sendall` and `sendto` accept every bytes-like object.
+- An instance of a user class can be the default of a parameter.
+- `deque.maxlen` is a read-only property of the class.
+- `threading.Condition` is a class that can be subclassed, `with lock as x`
+  binds `True`, and leaving a `with` on an `RLock` the caller does not hold
+  reports CPython's message.
+- Deep recursion with a raised `sys.setrecursionlimit` raises `RecursionError`
+  when the native stack runs out instead of crashing.
+- `frame.f_lineno` of a finished call reports the line of its `return`.
 - `signal.set_wakeup_fd` exists. Without it, a forked child of a program that
   imports `asyncio` printed "Exception ignored in: <function on_fork>".
 - `time.monotonic` uses the system clock, so its values can be compared between

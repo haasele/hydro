@@ -1219,11 +1219,12 @@ collector as an interim**:
   uses a deterministic non-cryptographic SplitMix64 hasher: its keys are
   runtime-owned aligned heap addresses, never adversarial bytes, so SipHash
   seeding is unnecessary while equality still compares the full address.
-- Roots: **precise shadow frames** plus a conservative fallback. Generated
-  code registers every frame with `hydro_gc_frame_push` (all slots `None`-filled,
-  scanned prefix narrowed with `hydro_gc_frame_used`) and every caller-owned
-  value array with `hydro_gc_scope_push`; the collector marks those slots
-  exactly. A mutator publishes its thread-local frame/range set at each
+- Roots: **precise shadow frames** plus a conservative fallback. A
+  generated function links an activation record in its own native stack frame
+  (`exc::Activation`; it names the `None`-filled root slots and holds the current
+  line), and generated code registers every caller-owned value array with
+  `hydro_gc_scope_push`; the collector marks those slots exactly. A resume of a
+  suspended fiber waits while a concurrent marker reads the fiber's records. A mutator publishes its thread-local frame/range set at each
   safepoint slow path and before `blocking_enter` parks, so a shared
   collection snapshots every stopped thread's roots (`snapshot_all`); the
   local collector reads them directly (`snapshot_current`). A frame is dropped
@@ -1263,7 +1264,9 @@ collector as an interim**:
   the store. Thread registrations, precise frames, exception state, fibers,
   contextvars and the asyncio loop remain per-thread.
 - Conservative fallback (mixed mode): native stack scan (per-thread cached
-  `pthread_getattr_np` bounds), a register dump (x86_64/aarch64) and the
+  `pthread_getattr_np` bounds without the thread-local storage that glibc puts
+  at the top of a spawned thread's stack; no thread-local may be the only
+  owner of a value), a register dump (x86_64/aarch64) and the
   pending exception.
 - **Fiber roots:** While a generator/coroutine fiber runs, the thread stack
   points to the fiber stack; `stack_bounds` derives the active bounds from
@@ -1301,12 +1304,18 @@ collector as an interim**:
   sweep also runs concurrently after the rescan (white partition briefly
   under the heap lock, `Box` release outside, new allocations stay
   protected).
+- **Native fields:** `class_reserve_native_fields` gives the instances of a
+  runtime class traced slots that are read by index and that Python cannot see
+  (`asyncio` futures and tasks, `deque`). Runtime state belongs there, not in
+  attributes with reserved names.
 - **Insertion barriers** per new edge (list/dict/set/queue/instance attr)
   mark the new child if the parent is already BLACK;
   container mutation and marker are serialized by a graph lock per payload. In
   local mode the lock is omitted.
 - Trigger on growth since the last collection: `live + threshold`, not on
-  absolute object count. **The threshold is self-tuning by default.** It
+  absolute object count. Growth of the memory that objects own outside the heap
+  (`gc/external.rs`: large Rust allocations, fiber stacks, codec state) triggers
+  a collection as well. **The threshold is self-tuning by default.** It
   starts at 10000 and, after every completed collection, the controller
   compares the collection's total work (pause + mark + sweep; the whole
   cycle in shared mode) with the wall time since the previous completed
