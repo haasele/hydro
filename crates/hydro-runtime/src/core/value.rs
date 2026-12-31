@@ -25232,7 +25232,13 @@ fn function_value_text(function: &FunctionObj) -> String {
 /// Containers use Python's `repr` (which equals `str` for lists/dicts/tuples):
 /// `[1, 'a']`, `{'k': 1}`, `(1, 'a')`.
 pub(crate) fn to_string(v: i64) -> String {
-    let Some(_budget) = ReprDepthGuard::enter() else {
+    if !crate::fiber::may_nest() {
+        if !crate::exc::pending() {
+            crate::exc::raise_with_message(
+                crate::exc::RECURSION_ERROR,
+                "maximum recursion depth exceeded while getting the repr of an object",
+            );
+        }
         return "...".to_string();
     };
     if is_int(v) {
@@ -25507,56 +25513,6 @@ pub(crate) fn repr(v: i64) -> String {
     repr_depth(v)
 }
 
-// Nesting of `repr` rendering in flight on this thread.
-//
-// CPython bounds a `repr` by `sys.getrecursionlimit()` and reports
-// `RecursionError` past it, so the native renderer charges one unit per level
-// against the same limit. The counter has to be thread-local and outlive one
-// call: a `repr` that crosses a user `__repr__`/`__str__` (a `UserList` holding
-// another `UserList`) re-enters the renderer from Python, and only the outer
-// frames still on the stack bound that recursion.
-thread_local! {
-    static REPR_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// One level of the per-thread `repr` recursion budget.
-///
-/// Dropping the guard releases the level, so every normal return — including
-/// the placeholder rendered after a `RecursionError` — restores the budget.
-struct ReprDepthGuard;
-
-impl ReprDepthGuard {
-    /// Charges one level. `None` means the recursion limit is reached: a
-    /// `RecursionError` is left pending and the caller renders `...`.
-    fn enter() -> Option<ReprDepthGuard> {
-        let depth = REPR_DEPTH.with(|cell| {
-            let next = cell.get() + 1;
-            cell.set(next);
-            next
-        });
-        // Rust renderer frames are much larger than CPython's; cap the native
-        // recursion well below the Python limit so a deep graph raises
-        // RecursionError instead of overflowing the host stack.
-        if depth <= crate::modules::recursion_limit().min(128) {
-            return Some(ReprDepthGuard);
-        }
-        REPR_DEPTH.with(|cell| cell.set(depth - 1));
-        if !crate::exc::pending() {
-            crate::exc::raise_with_message(
-                crate::exc::RECURSION_ERROR,
-                "maximum recursion depth exceeded while getting the repr of an object",
-            );
-        }
-        None
-    }
-}
-
-impl Drop for ReprDepthGuard {
-    fn drop(&mut self) {
-        REPR_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
-    }
-}
-
 // Heap objects currently being rendered by `repr_depth` on this thread.
 //
 // The recursion budget alone is insufficient for the cyclic graphs Python
@@ -25635,7 +25591,13 @@ fn factory_repr(factory: i64) -> String {
 }
 
 fn repr_depth(v: i64) -> String {
-    let Some(_budget) = ReprDepthGuard::enter() else {
+    if !crate::fiber::may_nest() {
+        if !crate::exc::pending() {
+            crate::exc::raise_with_message(
+                crate::exc::RECURSION_ERROR,
+                "maximum recursion depth exceeded while getting the repr of an object",
+            );
+        }
         return "...".to_string();
     };
     if let Some(state) = as_ext_object(v) {

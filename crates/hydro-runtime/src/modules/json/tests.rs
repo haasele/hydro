@@ -236,17 +236,20 @@ fn json_dumps_errors_and_guards() {
     // Depth guard.
     exc::init();
     let mut deep = value::list_new(Vec::new());
-    for _ in 0..MAX_JSON_DEPTH + 2 {
+    for _ in 0..200_000 {
         deep = value::list_new(vec![deep]);
     }
     assert_eq!(call("json", "dumps", &[deep]), NONE);
-    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
-    assert_eq!(message(), "Circular reference detected");
+    assert_eq!(exc::pending_tag(), exc::RECURSION_ERROR as i64);
+    assert_eq!(
+        message(),
+        "maximum recursion depth exceeded while encoding a JSON object"
+    );
 
-    // A chain just below the limit still serializes.
+    // Ordinary nesting serializes.
     exc::init();
     let mut ok = value::list_new(Vec::new());
-    for _ in 0..MAX_JSON_DEPTH - 1 {
+    for _ in 0..500 {
         ok = value::list_new(vec![ok]);
     }
     let text = dumps(ok);
@@ -413,10 +416,13 @@ fn json_loads_errors() {
     case("tru", "Expecting value");
 
     exc::init();
-    let deep = "[".repeat(MAX_JSON_DEPTH + 5) + &"]".repeat(MAX_JSON_DEPTH + 5);
+    let deep = "[".repeat(200_000) + &"]".repeat(200_000);
     assert_eq!(call("json", "loads", &[string(&deep)]), NONE);
-    assert_eq!(exc::pending_tag(), VALUE_ERROR as i64);
-    assert_eq!(decode_msg(), "Maximum nesting depth exceeded");
+    assert_eq!(exc::pending_tag(), exc::RECURSION_ERROR as i64);
+    assert_eq!(
+        message(),
+        "maximum recursion depth exceeded while decoding a JSON document"
+    );
 
     exc::init();
     assert_eq!(call("json", "loads", &[int(5)]), NONE);

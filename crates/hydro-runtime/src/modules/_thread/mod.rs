@@ -109,6 +109,12 @@ fn thread_call(function: &str, args: &[i64]) -> i64 {
     }
 }
 
+/// Native stack of a Python thread: the usual `ulimit -s`, which CPython's
+/// threads get, too. The static thread-local storage takes nearly 1 MiB of it
+/// and `fiber::STACK_RESERVE` stays free, so a smaller one would fail ordinary
+/// calls with `RecursionError`. Untouched pages cost no memory.
+const NATIVE_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 /// Smallest stack size `_thread.stack_size` accepts: CPython's
 /// `_PyOS_MIN_STACK_SIZE + SYSTEM_PAGE_SIZE` (32 KiB on the platforms Hydro
 /// supports). `threading.stack_size` enforces the same minimum on the shared
@@ -272,13 +278,11 @@ pub(crate) fn spawn_thread(
     // thread (the collector proper waits on the GC registration table).
     heap::enter_thread();
     let (registered_tx, registered_rx) = std::sync::mpsc::channel::<()>();
-    let mut builder = std::thread::Builder::new().name(format!("hydro-thread-{id}"));
-    // `threading.stack_size(size)` selects the stack size of every thread
-    // created after the call; `0` keeps the platform default.
+    // `threading.stack_size(size)` can only ask for more than the default.
     let requested_stack = THREAD_STACK_SIZE.load(Ordering::Acquire);
-    if requested_stack > 0 {
-        builder = builder.stack_size(requested_stack as usize);
-    }
+    let builder = std::thread::Builder::new()
+        .name(format!("hydro-thread-{id}"))
+        .stack_size(NATIVE_STACK_SIZE.max(usize::try_from(requested_stack).unwrap_or(0)));
     let finished_flag = finished.clone();
     let spawned = builder.spawn(move || {
         heap::register_thread(id, roots);

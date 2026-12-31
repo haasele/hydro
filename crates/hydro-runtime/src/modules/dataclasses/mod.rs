@@ -349,10 +349,6 @@ fn dataclasses_replace(instance: i64, changes: Vec<(String, i64)>) -> i64 {
     }
 }
 
-/// Nesting depth [`asdict_inner`] accepts before reporting `RecursionError`
-/// (CPython raises it from the interpreter's recursion limit).
-const MAX_ASDICT_DEPTH: usize = 64;
-
 /// `dataclasses.asdict(obj, *, dict_factory=dict)`: recursively converts a
 /// dataclass instance to a mapping.
 ///
@@ -407,7 +403,7 @@ fn dataclasses_asdict(args: &[i64], keywords: &[(String, i64)]) -> i64 {
         );
     }
     let roots = heap::root_values(&[object]);
-    let result = asdict_inner(object, dict_factory, 0);
+    let result = asdict_inner(object, dict_factory);
     heap::release_roots(roots);
     result
 }
@@ -448,32 +444,32 @@ fn dataclasses_astuple(args: &[i64], keywords: &[(String, i64)]) -> i64 {
         );
     }
     let roots = heap::root_values(&[object]);
-    let result = astuple_inner(object, 0);
+    let result = astuple_inner(object);
     heap::release_roots(roots);
     result
 }
 
-fn astuple_inner(item: i64, depth: usize) -> i64 {
-    if depth > MAX_ASDICT_DEPTH {
+fn astuple_inner(item: i64) -> i64 {
+    if !crate::fiber::may_nest() {
         return exc::raise_with_message(RECURSION_ERROR, "maximum recursion depth exceeded");
     }
     if dataclasses_is_instance(item) {
-        return astuple_dataclass(item, depth);
+        return astuple_dataclass(item);
     }
     if let Some(items) = value::as_tuple(item) {
         let items = items.to_vec();
-        return astuple_sequence(&items, true, depth);
+        return astuple_sequence(&items, true);
     }
     if let Some(items) = value::as_list(item) {
         let items = items.to_vec();
-        return astuple_sequence(&items, false, depth);
+        return astuple_sequence(&items, false);
     }
     if let Some(pairs) = value::as_dict(item) {
         let pairs = pairs.to_vec();
         let accumulator = value::dict_new(Vec::new());
         let roots = heap::root_values(&[accumulator]);
         for (key, value) in pairs {
-            let converted = astuple_inner(value, depth + 1);
+            let converted = astuple_inner(value);
             if exc::pending() {
                 heap::release_roots(roots);
                 return NONE;
@@ -486,11 +482,11 @@ fn astuple_inner(item: i64, depth: usize) -> i64 {
     item
 }
 
-fn astuple_sequence(items: &[i64], as_tuple: bool, depth: usize) -> i64 {
+fn astuple_sequence(items: &[i64], as_tuple: bool) -> i64 {
     let accumulator = value::list_new(Vec::with_capacity(items.len()));
     let roots = heap::root_values(&[accumulator]);
     for item in items {
-        let converted = astuple_inner(*item, depth + 1);
+        let converted = astuple_inner(*item);
         if exc::pending() {
             heap::release_roots(roots);
             return NONE;
@@ -506,7 +502,7 @@ fn astuple_sequence(items: &[i64], as_tuple: bool, depth: usize) -> i64 {
     result
 }
 
-fn astuple_dataclass(instance: i64, depth: usize) -> i64 {
+fn astuple_dataclass(instance: i64) -> i64 {
     let fields = dataclasses_fields(instance);
     if exc::pending() {
         return NONE;
@@ -534,7 +530,7 @@ fn astuple_dataclass(instance: i64, depth: usize) -> i64 {
             return NONE;
         }
         let raw_roots = heap::root_values(&[raw]);
-        let converted = astuple_inner(raw, depth + 1);
+        let converted = astuple_inner(raw);
         heap::release_roots(raw_roots);
         if exc::pending() {
             heap::release_roots(roots);
@@ -559,24 +555,24 @@ fn dataclasses_is_instance(object: i64) -> bool {
     value::class_lookup(class, "__dataclass_fields__").is_some()
 }
 
-fn asdict_inner(item: i64, dict_factory: Option<i64>, depth: usize) -> i64 {
-    if depth > MAX_ASDICT_DEPTH {
+fn asdict_inner(item: i64, dict_factory: Option<i64>) -> i64 {
+    if !crate::fiber::may_nest() {
         return exc::raise_with_message(RECURSION_ERROR, "maximum recursion depth exceeded");
     }
     if dataclasses_is_instance(item) {
-        return asdict_dataclass(item, dict_factory, depth);
+        return asdict_dataclass(item, dict_factory);
     }
     if let Some(items) = value::as_tuple(item) {
         let items = items.to_vec();
-        return asdict_sequence(&items, true, dict_factory, depth);
+        return asdict_sequence(&items, true, dict_factory);
     }
     if let Some(items) = value::as_list(item) {
         let items = items.to_vec();
-        return asdict_sequence(&items, false, dict_factory, depth);
+        return asdict_sequence(&items, false, dict_factory);
     }
     if let Some(pairs) = value::as_dict(item) {
         let pairs = pairs.to_vec();
-        return asdict_mapping(&pairs, dict_factory, depth);
+        return asdict_mapping(&pairs, dict_factory);
     }
     item
 }
@@ -584,11 +580,11 @@ fn asdict_inner(item: i64, dict_factory: Option<i64>, depth: usize) -> i64 {
 /// Converts a list/tuple, preserving the concrete type (`list` stays a list,
 /// `tuple` a tuple). A rooted list accumulator keeps already-converted
 /// elements reachable while later siblings allocate.
-fn asdict_sequence(items: &[i64], as_tuple: bool, dict_factory: Option<i64>, depth: usize) -> i64 {
+fn asdict_sequence(items: &[i64], as_tuple: bool, dict_factory: Option<i64>) -> i64 {
     let accumulator = value::list_new(Vec::with_capacity(items.len()));
     let roots = heap::root_values(&[accumulator]);
     for item in items {
-        let converted = asdict_inner(*item, dict_factory, depth + 1);
+        let converted = asdict_inner(*item, dict_factory);
         if exc::pending() {
             heap::release_roots(roots);
             return NONE;
@@ -609,17 +605,17 @@ fn asdict_sequence(items: &[i64], as_tuple: bool, dict_factory: Option<i64>, dep
 }
 
 /// Converts a dict's keys and values recursively, preserving insertion order.
-fn asdict_mapping(pairs: &[(i64, i64)], dict_factory: Option<i64>, depth: usize) -> i64 {
+fn asdict_mapping(pairs: &[(i64, i64)], dict_factory: Option<i64>) -> i64 {
     let accumulator = value::dict_new(Vec::new());
     let roots = heap::root_values(&[accumulator]);
     for (key, item) in pairs {
-        let key = asdict_inner(*key, dict_factory, depth + 1);
+        let key = asdict_inner(*key, dict_factory);
         if exc::pending() {
             heap::release_roots(roots);
             return NONE;
         }
         let key_roots = heap::root_values(&[key]);
-        let item = asdict_inner(*item, dict_factory, depth + 1);
+        let item = asdict_inner(*item, dict_factory);
         if exc::pending() {
             heap::release_roots(key_roots);
             heap::release_roots(roots);
@@ -639,7 +635,7 @@ fn asdict_mapping(pairs: &[(i64, i64)], dict_factory: Option<i64>, depth: usize)
 /// Converts one dataclass instance: one `(name, value)` pair per metadata
 /// field, then `dict_factory(pairs)` (or a plain dict when no factory was
 /// given).
-fn asdict_dataclass(instance: i64, dict_factory: Option<i64>, depth: usize) -> i64 {
+fn asdict_dataclass(instance: i64, dict_factory: Option<i64>) -> i64 {
     let fields = dataclasses_fields(instance);
     if exc::pending() {
         return NONE;
@@ -670,7 +666,7 @@ fn asdict_dataclass(instance: i64, dict_factory: Option<i64>, depth: usize) -> i
             return NONE;
         }
         let raw_roots = heap::root_values(&[raw]);
-        let converted = asdict_inner(raw, dict_factory, depth + 1);
+        let converted = asdict_inner(raw, dict_factory);
         heap::release_roots(raw_roots);
         if exc::pending() {
             heap::release_roots(roots);

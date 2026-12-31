@@ -1471,6 +1471,14 @@ pub(crate) fn stack_has_room(need: usize) -> bool {
     stack_headroom().map(|left| left >= need).unwrap_or(true)
 }
 
+/// Whether native code that recurses over nested values may go one level deeper.
+/// CPython 3.14 bounds such recursion by the C stack, not by
+/// `sys.getrecursionlimit()`; the caller raises `RecursionError` on `false`.
+#[inline]
+pub(crate) fn may_nest() -> bool {
+    stack_has_room(2 * STACK_RESERVE)
+}
+
 /// Switches the cached stack bounds to `ptr`'s private fiber stack and returns
 /// the previous state for [`restore_stack_bounds`].
 ///

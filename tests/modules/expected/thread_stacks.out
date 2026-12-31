@@ -1,0 +1,17 @@
+direct 900
+key 150
+generator 20100
+objects 361 True
+maximum recursion depth exceeded
+was 0
+small 20 [((.))]
+was 65536
+small 20 [((.))]
+was 262144
+small 20 [((.))]
+repr 1201
+too deep
+repr 1801
+too deep
+repr 3001
+too deep

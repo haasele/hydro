@@ -1,0 +1,16 @@
+eq list 480
+eq tuple 480
+eq dict 480
+eq object 480
+eq dataclass 480
+lt list 480
+lt tuple 480
+hash 480
+json 480
+json dict 480
+pickle 480
+pickle tuple 480
+pickle object 480
+asdict 480
+repr dc 480
+str % 480

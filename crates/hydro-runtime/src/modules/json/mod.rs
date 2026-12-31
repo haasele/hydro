@@ -10,10 +10,12 @@
 use super::ModuleDef;
 use super::*;
 
-/// Maximum container nesting accepted by both the serializer and the parser.
-/// Bounds recursion on the native stack; cycles and over-deep documents are
-/// reported instead of overflowing.
-const MAX_JSON_DEPTH: usize = 128;
+fn nesting_error(action: &str) -> i64 {
+    exc::raise_with_message(
+        RECURSION_ERROR,
+        &format!("maximum recursion depth exceeded while {action}"),
+    )
+}
 
 fn serialize_error(v: i64) -> i64 {
     exc::raise_with_message(
@@ -630,8 +632,11 @@ fn dumps_value(
         return Ok(());
     }
     if let Some(items) = value::as_list(v).or_else(|| value::as_tuple(v)) {
-        if depth >= MAX_JSON_DEPTH || stack.contains(&v) {
+        if stack.contains(&v) {
             return Err(circular_error());
+        }
+        if !crate::fiber::may_nest() {
+            return Err(nesting_error("encoding a JSON object"));
         }
         stack.push(v);
         out.push('[');
@@ -660,8 +665,11 @@ fn dumps_value(
         return Ok(());
     }
     if let Some(pairs) = value::as_dict(v) {
-        if depth >= MAX_JSON_DEPTH || stack.contains(&v) {
+        if stack.contains(&v) {
             return Err(circular_error());
+        }
+        if !crate::fiber::may_nest() {
+            return Err(nesting_error("encoding a JSON object"));
         }
         if options.sort_keys {
             // Render the keys once; `sort_keys` then only reorders this table.
@@ -992,7 +1000,7 @@ impl JsonParser {
         if self.byte().is_none() {
             return Err(self.error("Expecting value"));
         }
-        let result = self.parse_value(0)?;
+        let result = self.parse_value()?;
         self.skip_whitespace();
         if self.pos < self.bytes().len() {
             return Err(self.error("Extra data"));
@@ -1000,11 +1008,11 @@ impl JsonParser {
         Ok(result)
     }
 
-    fn parse_value(&mut self, depth: usize) -> Result<i64, i64> {
+    fn parse_value(&mut self) -> Result<i64, i64> {
         self.skip_whitespace();
         match self.byte() {
-            Some(b'{') => self.parse_object(depth),
-            Some(b'[') => self.parse_array(depth),
+            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
             Some(b'"') => {
                 let text = self.parse_string()?;
                 Ok(value::str_alloc(text))
@@ -1050,9 +1058,9 @@ impl JsonParser {
         Ok(value::float_new(fallback))
     }
 
-    fn parse_array(&mut self, depth: usize) -> Result<i64, i64> {
-        if depth >= MAX_JSON_DEPTH {
-            return Err(self.error("Maximum nesting depth exceeded"));
+    fn parse_array(&mut self) -> Result<i64, i64> {
+        if !crate::fiber::may_nest() {
+            return Err(nesting_error("decoding a JSON document"));
         }
         self.pos += 1; // '['
         let array = value::list_new(Vec::new());
@@ -1062,7 +1070,7 @@ impl JsonParser {
             return Ok(array);
         }
         loop {
-            let item = self.parse_value(depth + 1)?;
+            let item = self.parse_value()?;
             if let Some(mut items) = value::list_items_mut(array) {
                 items.push(item);
                 crate::heap::write_barrier_edge(array, item);
@@ -1089,9 +1097,9 @@ impl JsonParser {
         }
     }
 
-    fn parse_object(&mut self, depth: usize) -> Result<i64, i64> {
-        if depth >= MAX_JSON_DEPTH {
-            return Err(self.error("Maximum nesting depth exceeded"));
+    fn parse_object(&mut self) -> Result<i64, i64> {
+        if !crate::fiber::may_nest() {
+            return Err(nesting_error("decoding a JSON document"));
         }
         self.pos += 1; // '{'
         let object = value::dict_new(Vec::new());
@@ -1120,7 +1128,7 @@ impl JsonParser {
                 return Err(self.error("Expecting ':' delimiter"));
             }
             self.pos += 1;
-            let item = self.parse_value(depth + 1)?;
+            let item = self.parse_value()?;
             if let Some(mut pairs) = value::dict_pairs_mut(object) {
                 crate::container::dict_insert_barrier(object, &mut pairs, key, item);
             }

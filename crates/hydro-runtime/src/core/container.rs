@@ -5244,30 +5244,6 @@ fn range_equals(left: &value::RangeBounds, right: &value::RangeBounds) -> bool {
     left_len == BigInt::from(1) || left.step() == right.step()
 }
 
-/// Python `==` for the value subset (numeric cross-type equality, string
-/// contents, deep list equality, order-insensitive dict equality and the
-/// `__eq__` of user-class instances).
-pub(crate) fn equals(a: i64, b: i64) -> bool {
-    equals_depth(a, b, 0)
-}
-
-/// Maximum nesting of user-`__eq__` dispatches in one comparison.
-///
-/// A Python-level `__eq__` re-enters [`equals`] with a fresh container depth,
-/// so the recursion budget of [`equals_depth`] cannot bound it and the native
-/// call stack would overflow; an unconverged comparison is reported as unequal
-/// instead.
-const MAX_EQ_DEPTH: usize = 32;
-
-thread_local! {
-    /// Nested user-`__eq__` dispatches in flight. A class that compares its
-    /// operands recursively re-enters this path with a fresh `depth`, so the
-    /// container limit cannot bound it and the native call stack would
-    /// overflow. Treat an unconverged comparison as unequal, like
-    /// [`MAX_EQ_DEPTH`].
-    static INSTANCE_EQ_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 /// `a == b` for user-class instances: `a.__eq__(b)`, then the reflected
 /// `b.__eq__(a)`, exactly like a direct `==`. `None` means neither side
 /// defines equality, so the caller keeps its identity fallback (which has
@@ -5277,7 +5253,7 @@ fn instance_equality(a: i64, b: i64) -> Option<bool> {
     if value::as_instance(a).is_none() && value::as_instance(b).is_none() {
         return None;
     }
-    if INSTANCE_EQ_DEPTH.with(|depth| depth.get()) >= MAX_EQ_DEPTH {
+    if !crate::fiber::may_nest() {
         // CPython runs out of C stack here and raises `RecursionError`; an
         // unconverged comparison must surface the same error instead of
         // silently reporting "unequal" (test_richcmp.test_recursion).
@@ -5289,9 +5265,7 @@ fn instance_equality(a: i64, b: i64) -> Option<bool> {
         }
         return Some(false);
     }
-    INSTANCE_EQ_DEPTH.with(|depth| depth.set(depth.get() + 1));
     let result = crate::ops::instance_comparison(crate::ops::OP_EQ, a, b);
-    INSTANCE_EQ_DEPTH.with(|depth| depth.set(depth.get() - 1));
     match result {
         Some(result) if !exc::pending() => Some(value::truthy(result)),
         Some(_) => Some(false),
@@ -5299,7 +5273,10 @@ fn instance_equality(a: i64, b: i64) -> Option<bool> {
     }
 }
 
-fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
+/// Python `==` for the value subset (numeric cross-type equality, string
+/// contents, deep list equality, order-insensitive dict equality and the
+/// `__eq__` of user-class instances).
+pub(crate) fn equals(a: i64, b: i64) -> bool {
     // CPython's `PyObject_RichCompareBool` starts every `==` with an identity
     // test: two references to the same object are equal even when the value is
     // not reflexive (`nan in [nan]` is True for the very same NaN object).
@@ -5611,10 +5588,8 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
             }
         }
     }
-    if depth >= crate::modules::recursion_limit().min(128) {
-        // CPython follows nested containers to its recursion limit and raises
-        // `RecursionError` there; the native loop is charged the same budget so
-        // a deeply nested (or cyclic, non-converging) comparison reports the
+    if !crate::fiber::may_nest() {
+        // A deeply nested (or cyclic, non-converging) comparison reports the
         // error instead of overflowing the native stack.
         if !exc::pending() {
             exc::raise_with_message(
@@ -5659,7 +5634,7 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
             };
             // CPython's `list_richcompare_impl` skips identical items without
             // consulting `__eq__`.
-            if left != right && !equals_depth(left, right, depth + 1) {
+            if left != right && !equals(left, right) {
                 if exc::pending() {
                     return false;
                 }
@@ -5678,11 +5653,7 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
         && (kind_b == Some(value::KIND_TUPLE) || b_reserved)
     {
         if let (Some(xs), Some(ys)) = (value::as_tuple(a), value::as_tuple(b)) {
-            return xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys.iter())
-                    .all(|(x, y)| equals_depth(*x, *y, depth + 1));
+            return xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| equals(*x, *y));
         }
     }
     if (kind_a == Some(value::KIND_SET) || a_reserved)
@@ -5694,7 +5665,7 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
             return xs.len() == ys.len()
                 && xs
                     .live_items()
-                    .all(|x| ys.live_items().any(|y| equals_depth(x, y, depth + 1)));
+                    .all(|x| ys.live_items().any(|y| equals(x, y)));
         }
     }
     // Plain dicts carry a hash index: compare through it so equality of two
@@ -5706,7 +5677,7 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
             return xs.len() == ys.len()
                 && xs.live_entries().all(|(key, val)| {
                     ys.find(key)
-                        .map(|pos| equals_depth(val, ys.entries()[pos].1, depth + 1))
+                        .map(|pos| equals(val, ys.entries()[pos].1))
                         .unwrap_or(false)
                 });
         }
@@ -5729,7 +5700,7 @@ fn equals_depth(a: i64, b: i64, depth: usize) -> bool {
             return xs.len() == ys.len()
                 && xs.iter().all(|(key, val)| {
                     dict_find(ys, *key)
-                        .map(|pos| equals_depth(*val, ys[pos].1, depth + 1))
+                        .map(|pos| equals(*val, ys[pos].1))
                         .unwrap_or(false)
                 });
         }

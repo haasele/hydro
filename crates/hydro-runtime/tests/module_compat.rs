@@ -487,7 +487,9 @@ module_test!(
     lazy_exception_arguments_matches_cpython,
     "lazy_exception_arguments"
 );
+module_test!(deep_nesting_matches_cpython, "deep_nesting");
 module_test!(pickle_memo_matches_cpython, "pickle_memo");
+module_test!(thread_stacks_matches_cpython, "thread_stacks");
 
 #[test]
 fn thread_local_gc_threshold_matches_cpython() {

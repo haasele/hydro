@@ -3071,28 +3071,10 @@ fn compare(op: u32, a: i64, b: i64) -> i64 {
     )
 }
 
-thread_local! {
-    /// Nesting depth of sequence ordering. Equality has its own container
-    /// depth guard, but ordering recurses through [`sequence_order`] and
-    /// [`binop`] without passing a depth, so a self-referential pair of lists
-    /// would exhaust the native stack instead of reporting CPython's
-    /// `RecursionError`.
-    static ORDER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-struct OrderDepthGuard;
-
-impl Drop for OrderDepthGuard {
-    fn drop(&mut self) {
-        ORDER_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    }
-}
-
 /// Lexicographic ordering of two Python sequences. Equality is recursive;
 /// incomparable element types propagate the normal TypeError.
 fn sequence_order(a: &[i64], b: &[i64]) -> Option<Ordering> {
-    let limit = crate::modules::recursion_limit().min(64);
-    if ORDER_DEPTH.with(|depth| depth.get()) >= limit {
+    if !crate::fiber::may_nest() {
         if !exc::pending() {
             exc::raise_with_message(
                 exc::RECURSION_ERROR,
@@ -3101,8 +3083,6 @@ fn sequence_order(a: &[i64], b: &[i64]) -> Option<Ordering> {
         }
         return None;
     }
-    ORDER_DEPTH.with(|depth| depth.set(depth.get() + 1));
-    let _guard = OrderDepthGuard;
     let common = a.len().min(b.len());
     for index in 0..common {
         let equal = container::equals(a[index], b[index]);
