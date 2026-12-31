@@ -265,6 +265,7 @@ fn resolve_plan(obj: i64, key: ReceiverKey, bytes: &[u8]) -> Option<(NativeFastH
                     )),
                     _ => None,
                 },
+                value::KIND_LOCK => crate::core::methods::native_lock_plan(bytes),
                 value::KIND_BYTEARRAY => match bytes {
                     b"extend" => Some((
                         crate::core::methods::native_bytearray_extend as NativeFastHandler,
@@ -296,7 +297,7 @@ pub(crate) fn site_plan(obj: i64, bytes: &[u8]) -> Option<(i64, NativeFastHandle
         let (handler, min_args, max_args) = crate::modules::random::native_plan(bytes)?;
         return Some((key, handler, min_args, max_args));
     }
-    if !value::is_plain_builtin(obj) {
+    if !value::is_plain_builtin(obj) && value::as_lock(obj).is_none() {
         return None;
     }
     let (handler, min_args, max_args) = resolve_plan(obj, receiver_key(obj)?, bytes)?;

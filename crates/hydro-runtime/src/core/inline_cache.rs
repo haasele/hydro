@@ -263,6 +263,12 @@ fn cacheable_name(bytes: &[u8]) -> bool {
     !bytes.starts_with(b"__") && bytes[0] != 0
 }
 
+/// Method calls additionally cache the context-manager protocol: every `with`
+/// statement calls these two, and they follow the ordinary method lookup.
+fn cacheable_method_name(bytes: &[u8]) -> bool {
+    cacheable_name(bytes) || matches!(bytes, b"__enter__" | b"__exit__")
+}
+
 /// `obj.name`, filling `cache` for the inlined read.
 ///
 /// # Safety
@@ -542,7 +548,7 @@ unsafe fn call_method_miss(
     // SAFETY: forwarded from the caller.
     if let (Some(cache), Some(bytes)) = (unsafe { site(cache) }, unsafe { name_bytes(name, len) }) {
         let epoch = value::class_epoch();
-        if cache.may_fill() && cacheable_name(bytes) && (argc == 0 || !argv.is_null()) {
+        if cache.may_fill() && cacheable_method_name(bytes) && (argc == 0 || !argv.is_null()) {
             if let Some((key, handler, min_args, max_args)) = native_fast::site_plan(obj, bytes) {
                 if cache.accepts(key) {
                     let shape = NATIVE_SITE | u64::from(max_args) << 8 | u64::from(min_args);
@@ -555,7 +561,7 @@ unsafe fn call_method_miss(
             if cache.may_fill()
                 && argc < MAX_METHOD_ARGS
                 && (argc == 0 || !argv.is_null())
-                && cacheable_name(bytes)
+                && cacheable_method_name(bytes)
                 && cache.accepts(state.class)
             {
                 if let Some(plan) = methods::cacheable_method(obj, state, bytes, name as usize) {

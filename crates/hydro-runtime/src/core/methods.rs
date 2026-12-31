@@ -8680,6 +8680,9 @@ fn plain_method_receiver_non_instance(obj: i64, bytes: &[u8]) -> bool {
     if value::as_random(obj).is_some() {
         return crate::modules::random::method_bytes_known(bytes);
     }
+    if value::as_lock(obj).is_some() {
+        return native_lock_plan(bytes).is_some();
+    }
     if is_special_receiver_name(bytes) {
         return false;
     }
@@ -21656,6 +21659,39 @@ fn check_set_hashable(item: i64) -> Option<i64> {
 /// collector (via `heap::blocking_enter`/`blocking_leave`), so its live
 /// values stay scannable and the collector never waits on an unaccounted
 /// thread.
+/// Handlers of the lock operations that every `with lock:` runs. They answer
+/// `None` for a call that has to report an error; [`lock_method`] does that.
+pub(crate) fn native_lock_plan(
+    bytes: &[u8],
+) -> Option<(crate::core::native_fast::NativeFastHandler, u8, u8)> {
+    fn acquire(obj: i64, _args: &[i64]) -> Option<i64> {
+        Some(value::bool_value(value::as_lock(obj)?.acquire(true)))
+    }
+    fn release(obj: i64, _args: &[i64]) -> Option<i64> {
+        value::as_lock(obj)?.release().then_some(NONE)
+    }
+    match bytes {
+        b"__enter__" | b"acquire" => Some((acquire, 0, 0)),
+        b"__exit__" => Some((release, 3, 3)),
+        b"release" => Some((release, 0, 0)),
+        _ => None,
+    }
+}
+
+/// Releases `lock`, or raises CPython's message for a lock the caller does not
+/// hold.
+fn release_lock(lock: &value::LockState) -> i64 {
+    if lock.release() {
+        return NONE;
+    }
+    let message = if lock.is_reentrant() {
+        "cannot release un-acquired lock"
+    } else {
+        "release unlocked lock"
+    };
+    exc::raise_with_message(RUNTIME_ERROR, message)
+}
+
 fn lock_method(obj: i64, method: &str, args: &[i64]) -> i64 {
     let Some(lock) = value::as_lock(obj) else {
         return attribute_error(obj, method);
@@ -21665,17 +21701,13 @@ fn lock_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("lock", method, args.len(), 0, 0) {
                 return err;
             }
-            lock.acquire(true);
-            obj
+            value::bool_value(lock.acquire(true))
         }
         "__exit__" => {
             if let Some(err) = check_arity("lock", method, args.len(), 3, 3) {
                 return err;
             }
-            if !lock.release() {
-                return exc::raise_with_message(RUNTIME_ERROR, "release unlocked lock");
-            }
-            NONE
+            release_lock(lock)
         }
         "acquire" => {
             if let Some(err) = check_arity("lock", method, args.len(), 0, 2) {
@@ -21715,16 +21747,7 @@ fn lock_method(obj: i64, method: &str, args: &[i64]) -> i64 {
             if let Some(err) = check_arity("lock", method, args.len(), 0, 0) {
                 return err;
             }
-            if lock.release() {
-                NONE
-            } else {
-                let message = if lock.is_reentrant() {
-                    "cannot release un-acquired lock"
-                } else {
-                    "release unlocked lock"
-                };
-                exc::raise_with_message(RUNTIME_ERROR, message)
-            }
+            release_lock(lock)
         }
         "locked" => {
             if let Some(err) = check_arity("lock", method, args.len(), 0, 0) {

@@ -1,0 +1,28 @@
+True True None False
+True None
+release RuntimeError release unlocked lock
+exit RuntimeError release unlocked lock
+True False None
+True True None False
+True None
+release RuntimeError cannot release un-acquired lock
+exit RuntimeError cannot release un-acquired lock
+True True None
+1000
+enter
+1
+['enter', ('exit', 3)]
+condition release RuntimeError cannot release un-acquired lock
+condition exit RuntimeError cannot release un-acquired lock
+notify RuntimeError cannot notify on un-acquired lock
+False
+inside bool
+['a', 'swapped b', 'a', 'swapped b', 'a', 'swapped b']
+patched swapped b
+no exit TypeError 'Manager' object does not support the context manager protocol (missed __exit__ method)
+20000
+4500
+3000 True
+True
+False False False
+semaphore ValueError can't specify timeout for non-blocking acquire

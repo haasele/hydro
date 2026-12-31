@@ -17,6 +17,7 @@
 //! visible to every thread; there is no GIL, so concurrent mutation of the
 //! same list/dict requires a user lock.
 
+use crate::core::wait_signal::WaitSignal;
 use std::alloc::Layout;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -26,7 +27,7 @@ use std::hash::Hasher as _;
 use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use num_bigint::{BigInt, Sign};
@@ -1059,7 +1060,7 @@ impl LockInner {
 /// Plain locks stay binary and non-reentrant.
 pub(crate) struct LockState {
     inner: Mutex<LockInner>,
-    released: Condvar,
+    released: WaitSignal,
     reentrant: bool,
 }
 
@@ -1067,7 +1068,7 @@ impl LockState {
     fn new_inner(reentrant: bool) -> LockState {
         LockState {
             inner: Mutex::new(LockInner::unlocked()),
-            released: Condvar::new(),
+            released: WaitSignal::new(),
             reentrant,
         }
     }
@@ -1543,14 +1544,14 @@ impl ThreadState {
 /// thread parks for the collector while it sleeps on the condition variable.
 pub(crate) struct EventState {
     flag: Mutex<bool>,
-    changed: Condvar,
+    changed: WaitSignal,
 }
 
 impl EventState {
     fn new() -> EventState {
         EventState {
             flag: Mutex::new(false),
-            changed: Condvar::new(),
+            changed: WaitSignal::new(),
         }
     }
 
@@ -1647,11 +1648,11 @@ pub(crate) struct QueueState {
     kind: QueueKind,
     maxsize: usize,
     items: Mutex<VecDeque<i64>>,
-    not_empty: Condvar,
-    not_full: Condvar,
+    not_empty: WaitSignal,
+    not_full: WaitSignal,
     /// Items put but not yet marked done (`Queue.task_done`/`Queue.join`).
     unfinished: Mutex<usize>,
-    all_tasks_done: Condvar,
+    all_tasks_done: WaitSignal,
     /// Tagged value of the owning queue object, installed right after the
     /// allocation. A queue push publishes an insertion barrier for the new
     /// item so a black queue's item is marked without re-tracing the queue.
@@ -1668,10 +1669,10 @@ impl QueueState {
             kind,
             maxsize,
             items: Mutex::new(VecDeque::new()),
-            not_empty: Condvar::new(),
-            not_full: Condvar::new(),
+            not_empty: WaitSignal::new(),
+            not_full: WaitSignal::new(),
             unfinished: Mutex::new(0),
-            all_tasks_done: Condvar::new(),
+            all_tasks_done: WaitSignal::new(),
             owner: AtomicI64::new(0),
         }
     }

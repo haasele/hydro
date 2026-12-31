@@ -20,3 +20,4 @@ pub(crate) mod sort;
 pub(crate) mod template;
 pub(crate) mod trace;
 pub(crate) mod value;
+pub(crate) mod wait_signal;

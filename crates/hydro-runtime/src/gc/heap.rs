@@ -146,11 +146,12 @@
 //! Stack words are read with inline assembly because they may be
 //! uninitialized; those invariants are documented where they occur.
 
+use crate::core::wait_signal::WaitSignal;
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::exc;
@@ -3141,7 +3142,7 @@ static THREAD_GC: LazyLock<Mutex<HashMap<i64, Arc<ThreadGc>>>> =
 
 /// Signalled whenever a thread parks/unparks, registers or exits, and when a
 /// collection starts or ends.
-static GC_CONDVAR: LazyLock<Condvar> = LazyLock::new(Condvar::new);
+static GC_CONDVAR: WaitSignal = WaitSignal::new();
 
 /// Set while a collection is stopping the world. Checked by the safepoint
 /// fast path (acquire) and by every waiting loop.

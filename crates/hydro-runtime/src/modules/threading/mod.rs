@@ -1,5 +1,6 @@
 //! `threading`: threads, locks, barriers, semaphores and introspection.
 
+use crate::core::wait_signal::WaitSignal;
 use super::ModuleDef;
 use super::*;
 
@@ -915,7 +916,7 @@ struct BarrierState {
     parties: usize,
     timeout: Option<Duration>,
     inner: Mutex<BarrierInner>,
-    changed: Condvar,
+    changed: WaitSignal,
 }
 
 impl BarrierState {
@@ -924,7 +925,7 @@ impl BarrierState {
             parties,
             timeout,
             inner: Mutex::new(BarrierInner { state: 0, count: 0 }),
-            changed: Condvar::new(),
+            changed: WaitSignal::new(),
         }
     }
 
@@ -1426,7 +1427,7 @@ fn barrier_broken(args: &[i64]) -> i64 {
 /// counter above that value.
 struct SemaphoreState {
     value: Mutex<i64>,
-    changed: Condvar,
+    changed: WaitSignal,
     initial: Option<i64>,
 }
 
@@ -1600,7 +1601,7 @@ fn semaphore_init(args: &[i64], bounded: bool) -> i64 {
     }
     let id = semaphore_register(SemaphoreState {
         value: Mutex::new(value),
-        changed: Condvar::new(),
+        changed: WaitSignal::new(),
         initial: if bounded { Some(value) } else { None },
     });
     value::instance_setattr(instance, "_hydro_semaphore_id".to_string(), id);
@@ -1702,6 +1703,13 @@ fn semaphore_acquire(args: &[i64]) -> i64 {
             VALUE_ERROR,
             "can't specify timeout for non-blocking acquire",
         );
+    }
+    // Only a call that has to wait parks for the collector.
+    if semaphore_acquire_step(&state, false, None) {
+        return value::TRUE;
+    }
+    if !blocking || timeout.is_some_and(|timeout| timeout.is_zero()) {
+        return value::FALSE;
     }
     heap::blocking_enter();
     let acquired = semaphore_acquire_step(&state, blocking, timeout);
@@ -1827,7 +1835,46 @@ const CONDITION_LOCK: &str = "_lock";
 const CONDITION_WAITERS: &str = "_waiters";
 
 fn condition_native(name: &'static str, arity: usize) -> i64 {
-    value::native_function_new("threading", name, arity)
+    let function = value::native_function_new("threading", name, arity);
+    match name {
+        "_condition_release" => fixed_entry(function, &["self"], condition_release_entry),
+        "_condition_enter" => fixed_entry(function, &["self"], condition_enter_entry),
+        "_condition_exit" => fixed_entry(function, EXIT_PARAMETERS, condition_exit_entry),
+        _ => {}
+    }
+    function
+}
+
+const EXIT_PARAMETERS: &[&str] = &["self", "exc_type", "exc", "tb"];
+
+/// Gives a native method exactly `parameters` and an entry of its own, so a
+/// call site reaches it without the module dispatcher.
+fn fixed_entry(function: i64, parameters: &[&str], entry: extern "C" fn(*const i64) -> i64) {
+    let signature = parameters
+        .iter()
+        .map(|name| value::ParamMeta {
+            name: name.to_string(),
+            kind: hydro_ir::ParamKind::Positional,
+            default: None,
+        })
+        .collect();
+    value::function_set_signature(function, signature);
+    value::function_set_full_entry(function, entry as *const () as usize);
+}
+
+extern "C" fn condition_release_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self]`.
+    condition_release(&[unsafe { *argv }])
+}
+
+extern "C" fn condition_enter_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self]`.
+    condition_enter(&[unsafe { *argv }])
+}
+
+extern "C" fn condition_exit_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes one value per name in `EXIT_PARAMETERS`.
+    condition_exit(unsafe { std::slice::from_raw_parts(argv, EXIT_PARAMETERS.len()) })
 }
 
 /// The cached `threading.Condition` class.
@@ -1871,6 +1918,16 @@ fn condition_class() -> i64 {
 
 /// Calls `lock.<name>(*args)` on any lock-like object.
 fn condition_lock_call(lock: i64, name: &str, args: &[i64]) -> i64 {
+    if value::as_lock(lock).is_some() {
+        let plan = crate::core::methods::native_lock_plan(name.as_bytes());
+        if let Some((handler, min, max)) = plan {
+            if (usize::from(min)..=usize::from(max)).contains(&args.len()) {
+                if let Some(result) = handler(lock, args) {
+                    return result;
+                }
+            }
+        }
+    }
     crate::core::methods::call(lock, name.as_ptr(), name.len(), args.len(), args.as_ptr())
 }
 
@@ -2476,6 +2533,7 @@ fn threading_getattr(name: &str) -> Option<i64> {
         // the same module dispatch and construct through it.
         "Thread" => Some(thread_class()),
         "Barrier" => Some(barrier_class()),
+        "Condition" => Some(condition_class()),
         "Semaphore" => Some(semaphore_class(false)),
         "BoundedSemaphore" => Some(semaphore_class(true)),
         // CPython's `threading.Lock` is `_thread.LockType`, whose `__name__` is
