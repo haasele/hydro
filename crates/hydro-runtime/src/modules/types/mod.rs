@@ -2658,6 +2658,36 @@ fn function_type_new(args: &[i64]) -> i64 {
     function_type_from(code, globals_namespace, name, argdefs, closure, kwdefaults)
 }
 
+/// The code object form: the body the code was taken from, on new globals.
+fn function_from_code_object(
+    code: i64,
+    globals_namespace: i64,
+    name: i64,
+    argdefs: i64,
+    closure: i64,
+    kwdefaults: i64,
+) -> i64 {
+    if closure != NONE || value::code_freevars(code).unwrap_or(0) != 0 {
+        return exc::raise_with_message(
+            NOT_IMPLEMENTED_ERROR,
+            "types.FunctionType() cannot bind a closure to a code object",
+        );
+    }
+    let name = value::as_str(name).map(str::to_string);
+    let Some(function) = value::function_from_code(code, globals_namespace, name) else {
+        return exc::raise_with_message(
+            NOT_IMPLEMENTED_ERROR,
+            "types.FunctionType() requires the code object of a Hydro function",
+        );
+    };
+    let roots = crate::heap::root_values(&[function]);
+    // CPython takes the defaults from the call, never from the code object.
+    value::function_set_defaults(function, argdefs);
+    value::function_set_kwdefaults(function, kwdefaults);
+    crate::heap::release_roots(roots);
+    function
+}
+
 fn function_type_from(
     code: i64,
     globals_namespace: i64,
@@ -2686,6 +2716,9 @@ fn function_type_from(
                 value::type_name(name)
             ),
         );
+    }
+    if value::as_code(code).is_some() {
+        return function_from_code_object(code, globals_namespace, name, argdefs, closure, kwdefaults);
     }
     if value::as_function(code).is_none() {
         return exc::raise_with_message(

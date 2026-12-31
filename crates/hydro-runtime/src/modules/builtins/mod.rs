@@ -1060,6 +1060,8 @@ fn dir(args: &[i64]) -> i64 {
         names.push("__class__".to_string());
         names.push("__dict__".to_string());
         names.extend(pairs.iter().map(|(name, _)| name.clone()));
+    } else if value::exception_data(object).is_some() {
+        return core_builtins::dir_value(object);
     } else if matches!(
         value::type_name(object),
         "NoneType" | "NotImplementedType"
@@ -1149,6 +1151,8 @@ fn vars(args: &[i64]) -> i64 {
         );
         pairs.extend(state.attrs.iter().cloned());
         pairs
+    } else if value::exception_data(object).is_some() {
+        return crate::core::methods::getattr(object, b"__dict__".as_ptr(), 8);
     } else if value::function_has_attributes(object) {
         // Function values have a real `__dict__`; `vars(f)` is that live
         // mapping, like CPython, not a snapshot.

@@ -166,11 +166,12 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
         hydro_set_file,
         hydro_set_line,
         hydro_frame_enter,
-        hydro_frame_enter_full,
+        hydro_frame_stack,
+        hydro_frame_enter_slow,
+        hydro_frame_leave_slow,
         hydro_frame_bind,
         hydro_safepoint,
         hydro_frame_leave,
-        hydro_frame_leave_pop,
         hydro_gc_frame_push,
         hydro_gc_frame_push_sp,
         hydro_gc_frame_pop,
@@ -217,6 +218,10 @@ fn register_runtime_symbols(builder: &mut JITBuilder) {
     builder.symbol(
         "HYDRO_TRACE_LINE_ACTIVE",
         std::ptr::addr_of!(hydro_runtime::abi::HYDRO_TRACE_LINE_ACTIVE) as *const u8,
+    );
+    builder.symbol(
+        "HYDRO_FRAME_LIMIT",
+        std::ptr::addr_of!(hydro_runtime::abi::HYDRO_FRAME_LIMIT) as *const u8,
     );
     builder.symbol(
         "HYDRO_ATTRIBUTE_OVERRIDES",

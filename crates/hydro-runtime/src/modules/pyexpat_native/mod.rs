@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_long, c_uint, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use hydro_ir::MethodKind;
 
@@ -140,6 +140,7 @@ lazy_c_lib! {
     ["libexpat.so.1", "libexpat.so"];
     fn XML_ParserCreate(encoding: *const c_char) -> XmlParser;
     fn XML_ParserCreateNS(encoding: *const c_char, separator: c_char) -> XmlParser;
+    fn XML_ParserFree(parser: XmlParser);
     fn XML_ExternalEntityParserCreate(
         parser: XmlParser,
         context: *const c_char,
@@ -318,6 +319,40 @@ const ERROR_NAMES: [&str; 45] = [
 // Parser registry
 // -------------------------------------------------------------------------
 
+/// A libexpat parser, freed when its last owner goes.
+struct ExpatParser {
+    /// Raw `XML_Parser` address (see [`ParserEntry::parser`]).
+    address: usize,
+    /// An external entity parser uses state of the parser it came from, which
+    /// must therefore be freed after it (fields drop after `Drop::drop`).
+    _parent: Option<Arc<ExpatParser>>,
+}
+
+impl Drop for ExpatParser {
+    fn drop(&mut self) {
+        // SAFETY: the address came from a libexpat constructor and this is its
+        // only owner; the registry entry naming it is gone already.
+        unsafe { XML_ParserFree(self.address as XmlParser) };
+    }
+}
+
+/// What an `xmlparser` instance owns: its parser and the registry entry that
+/// lets callbacks find the instance.
+struct ParserHandle {
+    handle: u64,
+    parser: Arc<ExpatParser>,
+}
+
+impl value::NativePayload for ParserHandle {
+    const ATTRIBUTE: &'static str = HANDLE_ATTR;
+}
+
+impl Drop for ParserHandle {
+    fn drop(&mut self) {
+        registry().remove(&self.handle);
+    }
+}
+
 struct ParserEntry {
     /// Raw `XML_Parser` address, stored as an integer so the registry (and
     /// the static `Mutex` around it) stays `Send`: `*mut c_void` is not
@@ -443,17 +478,12 @@ unsafe fn c_str_required(pointer: *const c_char) -> i64 {
     value::str_alloc(c_str(pointer).unwrap_or_default())
 }
 
+fn parser_handle(instance: i64) -> Result<Arc<Mutex<ParserHandle>>, i64> {
+    value::payload_of(instance).ok_or_else(|| runtime_error("parser is not initialized"))
+}
+
 fn handle_for(instance: i64) -> Result<u64, i64> {
-    let Some(raw) = value::instance_attr(instance, HANDLE_ATTR) else {
-        return Err(runtime_error("parser is not initialized"));
-    };
-    let Some(number) = value::as_integer(raw) else {
-        return Err(runtime_error("parser is not initialized"));
-    };
-    if number <= 0 {
-        return Err(runtime_error("parser is not initialized"));
-    }
-    Ok(number as u64)
+    parser_handle(instance).map(|parser| value::lock_payload(&parser).handle)
 }
 
 // -------------------------------------------------------------------------
@@ -1474,11 +1504,11 @@ fn parser_class() -> i64 {
     })
 }
 
-fn register_parser(instance: i64, parser: XmlParser) -> Result<(), i64> {
+/// Hands `parser` to `instance`, which the caller keeps rooted.
+fn register_parser(instance: i64, parser: XmlParser, parent: Option<Arc<ExpatParser>>) {
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::SeqCst);
-    value::instance_setattr(instance, HANDLE_ATTR.to_string(), int_value(handle as i64));
-    // SAFETY: `parser` is a fresh parser owned by the registry; the callback
-    // user data is a non-null integer handle that is never dereferenced.
+    // SAFETY: `parser` is a fresh parser; the callback user data is a non-null
+    // integer handle that is never dereferenced.
     unsafe {
         XML_SetUserData(parser, handle as usize as *mut c_void);
         install_handlers(parser);
@@ -1491,7 +1521,16 @@ fn register_parser(instance: i64, parser: XmlParser) -> Result<(), i64> {
             pending: Vec::new(),
         },
     );
-    Ok(())
+    value::attach_payload(
+        instance,
+        ParserHandle {
+            handle,
+            parser: Arc::new(ExpatParser {
+                address: parser as usize,
+                _parent: parent,
+            }),
+        },
+    );
 }
 
 fn create_parser(
@@ -1549,12 +1588,9 @@ fn create_parser(
         REPARSE_DEFERRAL_ATTR.to_string(),
         bool_value(reparse_deferral_default()),
     );
-    let result = register_parser(instance, parser);
+    register_parser(instance, parser, None);
     heap::release_roots(roots);
-    match result {
-        Ok(()) => instance,
-        Err(err) => err,
-    }
+    instance
 }
 
 fn parser_create_from_args(args: &[i64]) -> i64 {
@@ -1784,13 +1820,11 @@ fn get_base_method(args: &[i64]) -> i64 {
 
 fn external_entity_parser_create(args: &[i64]) -> i64 {
     let instance = argument(args, 0);
-    let handle = match handle_for(instance) {
-        Ok(handle) => handle,
+    let owner = match parser_handle(instance) {
+        Ok(handle) => value::lock_payload(&handle).parser.clone(),
         Err(err) => return err,
     };
-    let Some(parent) = parser_pointer(handle) else {
-        return runtime_error("parser is not initialized");
-    };
+    let parent = owner.address as XmlParser;
     let context = match argument(args, 1) {
         NONE => None,
         value_arg => match value::as_str(value_arg) {
@@ -1868,12 +1902,9 @@ fn external_entity_parser_create(args: &[i64]) -> i64 {
             value::instance_setattr(child, flag_name.to_string(), flag_value);
         }
     }
-    let result = register_parser(child, parser);
+    register_parser(child, parser, Some(owner));
     heap::release_roots(roots);
-    match result {
-        Ok(()) => child,
-        Err(err) => err,
-    }
+    child
 }
 
 fn set_param_entity_parsing(args: &[i64]) -> i64 {

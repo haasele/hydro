@@ -4213,6 +4213,8 @@ fn store_unit(unit: Unit) -> i64 {
         nlocals: 0,
         varnames: Vec::new(),
         source: Some(unit.source.clone()),
+        freevars: None,
+        body: None,
     });
     let root = heap::root_values(std::slice::from_ref(&code));
     let mut units = units_lock();
@@ -4503,7 +4505,18 @@ struct Interp {
     /// CPython-style frame name reported for raises in this activation
     /// (`<module>`, `<lambda>`, a function name).
     frame_name: String,
+    _location: LocationGuard,
     roots: Roots,
+}
+
+/// Ends the source position that an interpreter publishes: the caller's own
+/// position counts again.
+struct LocationGuard(exc::Location);
+
+impl Drop for LocationGuard {
+    fn drop(&mut self) {
+        exc::restore_location(self.0);
+    }
 }
 
 impl Interp {
@@ -4541,6 +4554,7 @@ impl Interp {
             templates,
             source: Arc::new(String::new()),
             frame_name: "<module>".to_string(),
+            _location: LocationGuard(exc::save_location()),
             cells,
             roots,
         }

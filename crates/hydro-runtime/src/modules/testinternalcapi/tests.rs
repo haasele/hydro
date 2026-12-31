@@ -200,6 +200,8 @@ fn code_var_counts_follow_the_code_object_metadata() {
             "kwargs".to_string(),
         ],
         source: None,
+        freevars: None,
+        body: None,
     });
     let counts_value = get_code_var_counts(&[code]);
     assert!(!exc::pending());
@@ -251,6 +253,8 @@ fn code_helpers_are_conservative_without_an_instruction_stream() {
         nlocals: 0,
         varnames: Vec::new(),
         source: None,
+        freevars: None,
+        body: None,
     });
     assert_eq!(code_returns_only_none(&[code]), value::FALSE);
     assert_eq!(verify_stateless_code(&[code]), NONE);

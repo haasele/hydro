@@ -427,6 +427,12 @@ fn reference_hash(args: &[i64]) -> i64 {
     }
 }
 
+/// The hash of `reference` when its `class` is `ReferenceType` itself, so no
+/// subclass can have replaced `__hash__`.
+pub(crate) fn exact_reference_hash(class: i64, reference: i64) -> Option<i64> {
+    (class == reference_class()).then(|| reference_hash(&[reference]))
+}
+
 /// `ReferenceType.__repr__(self)`.
 fn reference_repr(args: &[i64]) -> i64 {
     let Some(&reference) = args.first() else {

@@ -1,0 +1,14 @@
+handed False True False
+lock ok True
+handed False True False
+lock ok True
+next in line [1, 3] False [True, False, True, False]
+order aabbcc
+leftovers unset]> locked]>
+closed False True
+semaphore ok True
+queue [True, True] item
+condition 2 0 False
+condition timeout False
+collected True
+RuntimeError  is bound to a different event loop

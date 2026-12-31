@@ -250,6 +250,13 @@ pub(crate) const FUNCTION_FLAG_HAS_CAPTURES: u32 = 512;
 pub(crate) const FUNCTION_FLAG_HAS_VARARG: u32 = 1024;
 /// Function flag: the signature has a `**kwargs` parameter.
 pub(crate) const FUNCTION_FLAG_HAS_KWARG: u32 = 2048;
+/// Function flag: the body neither creates functions or classes nor uses
+/// zero-argument `super()`, so it never asks which function value or class it
+/// was called through.
+pub const FUNCTION_FLAG_SELF_CONTAINED: u32 = 4096;
+/// Function flag: `__code__` was assigned, so the body is not the one the
+/// function was created with.
+pub(crate) const FUNCTION_FLAG_CODE_ASSIGNED: u32 = 8192;
 /// Bit offset of the visible parameter count packed into `FunctionObj::flags`.
 /// Only meaningful together with [`FUNCTION_FLAG_SLOT_BINDABLE`] (counts fit
 /// in 8 bits) or as an upper bound for longer signatures.
@@ -287,7 +294,9 @@ pub(crate) struct HydroObj {
     /// fields below). Kept beside `class` in the header's existing padding so
     /// the field offsets stay stable for codegen.
     pub(crate) fast_flags: u8,
-    pub(crate) _pad: u8,
+    /// `1` when the payload is a [`NativeInstance`], an instance followed by
+    /// native fields.
+    pub(crate) has_native_fields: u8,
     /// Payload block; the concrete type is determined by `kind`.
     pub(crate) data: *mut u8,
     /// Codegen fast-view cache: for `KIND_LIST` and `KIND_TUPLE`, the element
@@ -503,6 +512,14 @@ struct DefiningClassCache {
     class: Option<i64>,
 }
 
+/// Namespace a runtime-constructed function resolves against
+/// (`types.FunctionType(code, globals)` / `type(f)(code, globals)`).
+struct RuntimeNamespace {
+    globals: i64,
+    /// `__builtins__` mapping, when one is known.
+    builtins: Option<i64>,
+}
+
 pub(crate) struct FunctionMetadataState {
     /// Assigned `__name__`; `None` reports the definition name.
     pub(crate) name: Option<String>,
@@ -535,14 +552,12 @@ pub(crate) struct FunctionMetadataState {
     /// stored. The dictionary is a live object, so `f.__dict__[...] = value`
     /// and `f.__dict__.update(...)` behave like CPython's function dictionary.
     pub(crate) dict: i64,
-    /// An assigned `__code__`. Code objects are immutable native metadata
-    /// with no Hydro children; the value is also rooted when cached so the
-    /// metadata slot (which the collector does not trace through this tuple)
-    /// cannot be collected.
+    /// An assigned or materialised `__code__`.
     pub(crate) code: Option<i64>,
-    /// An assigned `__type_params__` tuple. Like [`Self::code`], the tuple is
-    /// rooted when stored.
+    /// An assigned `__type_params__` tuple.
     pub(crate) type_params: Option<i64>,
+    /// Namespace of a function built from a code object.
+    namespace: Option<Box<RuntimeNamespace>>,
     /// Memoised defining class for a bound method call. Boxed so the
     /// function value stays in the smaller size class when the cache is empty.
     defining_class: Option<Box<DefiningClassCache>>,
@@ -579,6 +594,7 @@ impl FunctionMetadata {
                 dict: NONE,
                 code: None,
                 type_params: None,
+                namespace: None,
                 defining_class: None,
             }),
             kwdefaults_present: AtomicBool::new(false),
@@ -617,30 +633,23 @@ impl FunctionMetadata {
 
     /// Copies the collector's GC edges: the values are read under the metadata
     /// lock, so a concurrent assignment cannot tear them.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn trace_edges(
-        &self,
-    ) -> (
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-        i64,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-    ) {
+    pub(crate) fn trace_edges(&self) -> [Option<i64>; 12] {
         let state = self.lock();
-        (
+        let namespace = state.namespace.as_deref();
+        [
             state.doc,
             state.module,
             state.annotations,
             state.kwdefaults,
-            state.dict,
+            Some(state.dict),
             state.name_value,
             state.qualname_value,
             state.defining_class.as_ref().and_then(|cache| cache.class),
-        )
+            state.code,
+            state.type_params,
+            namespace.map(|namespace| namespace.globals),
+            namespace.and_then(|namespace| namespace.builtins),
+        ]
     }
 }
 
@@ -7380,11 +7389,14 @@ pub(crate) struct AttrShape {
     lock: Mutex<()>,
     len: AtomicU8,
     names: [AtomicPtr<ShapeEntry>; INLINE_ATTR_SLOTS],
+    /// Whether instances carry native fields ([`NativeInstance`]).
+    native_fields: AtomicBool,
 }
 
 impl AttrShape {
-    fn new() -> AttrShape {
+    fn new(native_fields: bool) -> AttrShape {
         AttrShape {
+            native_fields: AtomicBool::new(native_fields),
             lock: Mutex::new(()),
             len: AtomicU8::new(0),
             names: std::array::from_fn(|_| AtomicPtr::new(ptr::null_mut())),
@@ -9669,6 +9681,90 @@ pub(crate) struct InstanceState {
     pub(crate) attrs: Attributes,
 }
 
+/// Native fields of one instance, see [`NativeInstance`].
+pub(crate) const NATIVE_FIELD_COUNT: usize = 26;
+
+type NativeFields = [AtomicI64; NATIVE_FIELD_COUNT];
+
+/// Content of a native field that was never set or was removed.
+const NATIVE_FIELD_EMPTY: i64 = crate::core::globals::SLOT_MISSING;
+
+/// Payload of an instance whose class asked for native fields
+/// ([`class_reserve_native_fields`]): state the runtime reads and writes by
+/// index, without the attribute table and invisible to Python. The module that
+/// owns the class gives the indices their meaning. Every reader of an ordinary
+/// instance sees the [`InstanceState`] in front.
+#[repr(C)]
+pub(crate) struct NativeInstance {
+    instance: InstanceState,
+    fields: NativeFields,
+}
+
+impl HydroObj {
+    /// The native fields of an instance that has them.
+    #[inline]
+    pub(crate) fn native_fields(&self) -> Option<&NativeFields> {
+        if self.has_native_fields == 0 {
+            return None;
+        }
+        // SAFETY: only `allocate_native_instance` sets the flag, on a cell
+        // whose payload is a `NativeInstance`.
+        Some(unsafe { &(*(self.data as *const NativeInstance)).fields })
+    }
+}
+
+#[inline]
+fn native_fields(v: i64) -> Option<&'static NativeFields> {
+    if !is_heap(v) {
+        return None;
+    }
+    // SAFETY: heap tag checked; object rooted (collector frees only
+    // unreachable objects).
+    unsafe { as_obj(v) }?.native_fields()
+}
+
+/// Whether `v` is an instance with native fields.
+#[inline]
+pub(crate) fn has_native_fields(v: i64) -> bool {
+    native_fields(v).is_some()
+}
+
+/// Reads native field `index` of `instance`; `None` when it is not set.
+#[inline]
+pub(crate) fn native_field(instance: i64, index: usize) -> Option<i64> {
+    let value = native_fields(instance)?[index].load(std::sync::atomic::Ordering::Acquire);
+    (value != NATIVE_FIELD_EMPTY).then_some(value)
+}
+
+/// Stores native field `index` of `instance`; nothing happens for an instance
+/// without native fields.
+#[inline]
+pub(crate) fn set_native_field(instance: i64, index: usize, value: i64) {
+    if let Some(fields) = native_fields(instance) {
+        fields[index].store(value, std::sync::atomic::Ordering::Release);
+        crate::heap::write_barrier_edge(instance, value);
+    }
+}
+
+/// Removes native field `index` of `instance`.
+#[inline]
+pub(crate) fn clear_native_field(instance: i64, index: usize) {
+    if let Some(fields) = native_fields(instance) {
+        fields[index].store(NATIVE_FIELD_EMPTY, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Gives every future instance of `class` and of its later subclasses native
+/// fields.
+pub(crate) fn class_reserve_native_fields(class: i64) {
+    if let Some(state) = as_class(class) {
+        state
+            .shape
+            .native_fields
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Payload of a `memoryview` value.
 ///
 /// The view never copies the exporter: `buffer` is the `bytes`/`bytearray`
@@ -10614,10 +10710,7 @@ pub(crate) enum ObjData {
     /// to the extension; Hydro never dereferences or frees it, and the
     /// destructor is not stored here, matching the documented slice
     /// limitation (see [`crate::capi`]).
-    Capsule {
-        ptr: usize,
-        name: Option<String>,
-    },
+    Capsule(CapsuleData),
     /// Opaque extension object/type handle. Owns one CPython reference.
     ExtObject(ExtObjectData),
     /// Module value (`<module 'name'>`); holds no Hydro values.
@@ -10859,6 +10952,21 @@ impl RangeBounds {
 pub(crate) struct CapsuleData {
     pub(crate) ptr: usize,
     pub(crate) name: Option<String>,
+    /// Releases what `ptr` names once the capsule is collected.
+    pub(crate) release: Option<fn(usize)>,
+    /// Memory behind `ptr` that was announced to the collector.
+    external: u64,
+}
+
+impl Drop for CapsuleData {
+    fn drop(&mut self) {
+        if let Some(release) = self.release {
+            release(self.ptr);
+        }
+        if self.external != 0 {
+            crate::gc::external::remove(self.external);
+        }
+    }
 }
 
 /// Payload of an opaque extension handle ([`KIND_EXT_OBJECT`]).
@@ -10891,11 +10999,22 @@ pub(crate) struct FrameState {
     pub(crate) data: std::sync::Arc<crate::exc::FrameData>,
 }
 
+impl Drop for FrameState {
+    /// The record may outlive its collected frame object and must not hand it
+    /// out again.
+    fn drop(&mut self) {
+        *self
+            .data
+            .object
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = (0, NONE);
+    }
+}
+
 /// Payload of a code object ([`KIND_CODE`]).
 ///
 /// Materialised on demand for `function.__code__` from the function's attached
-/// signature, and for `frame.f_code` from the activation record. Immutable
-/// native metadata: it holds only native strings, so it has no Hydro children.
+/// signature, and for `frame.f_code` from the activation record. Immutable.
 /// The generator `__name__`/`__qualname__` setters derive an updated copy and
 /// attach it to the fiber, which is why the payload is cloneable.
 #[derive(Clone)]
@@ -10922,6 +11041,25 @@ pub(crate) struct CodeState {
     /// Source text retained for runtime-compiled module code objects so
     /// `marshal` can round-trip `.pyc` files.
     pub(crate) source: Option<String>,
+    /// Free-variable names, known for the code of a function value.
+    pub(crate) freevars: Option<Vec<String>>,
+    /// Executable body of the function the code was materialised from.
+    pub(crate) body: Option<Box<CodeBodySnapshot>>,
+}
+
+impl CodeState {
+    /// Marks the values the recorded body refers to.
+    pub(crate) fn trace(&self, mark: fn(i64)) {
+        let Some(body) = &self.body else {
+            return;
+        };
+        code_body_values(&body.body).into_iter().for_each(mark);
+        body.signature
+            .iter()
+            .filter_map(|param| param.default)
+            .chain(body.builtins)
+            .for_each(mark);
+    }
 }
 
 /// Borrowed payload of a heap object, selected by [`HydroObj::kind`].
@@ -10986,6 +11124,8 @@ pub(crate) enum ObjDataRef<'a> {
     Capsule {
         ptr: usize,
         name: Option<&'a String>,
+        /// Whether the capsule releases `ptr` ([`attach_payload`]).
+        owned: bool,
     },
     ExtObject(&'a ExtObjectData),
     Module(&'a ModuleState),
@@ -11200,6 +11340,7 @@ impl HydroObj {
                     ObjDataRef::Capsule {
                         ptr: capsule.ptr,
                         name: capsule.name.as_ref(),
+                        owned: capsule.release.is_some(),
                     }
                 }
                 KIND_EXT_OBJECT => ObjDataRef::ExtObject(&*(payload as *const ExtObjectData)),
@@ -11478,10 +11619,10 @@ pub(crate) unsafe fn write_payload(kind: u32, data: ObjData, dst: *mut u8) {
                         )
                     };
                 }
-                ObjData::Capsule { ptr: capsule_ptr, name } => {
+                ObjData::Capsule(capsule) => {
                     assert_eq!(kind, KIND_CAPSULE, "object kind {kind} is not a capsule");
                     unsafe {
-                        ptr::write($dst as *mut CapsuleData, CapsuleData { ptr: capsule_ptr, name })
+                        ptr::write($dst as *mut CapsuleData, capsule)
                     };
                 }
             }
@@ -12772,6 +12913,8 @@ pub(crate) fn function_code_state(function: i64) -> CodeState {
         nlocals,
         varnames,
         source: None,
+        freevars: None,
+        body: None,
     }
 }
 
@@ -13585,12 +13728,26 @@ pub(crate) fn class_defines_slot(class: i64, name: &str) -> bool {
 /// The cached native `object` ancestor's `has_dict` bit is not a CPython
 /// instance dictionary, so it is ignored.
 pub(crate) fn class_has_instance_dict(class: i64) -> bool {
-    class_mro_iter(class, |ancestor| {
+    const SLOTS: usize = 64;
+    thread_local! {
+        /// `(class epoch, class, answer)`: attribute writes ask every time.
+        static ANSWERS: [Cell<(u64, i64, bool)>; SLOTS] =
+            const { [const { Cell::new((0, 0, false)) }; SLOTS] };
+    }
+    let epoch = class_epoch();
+    let index = ((class as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
+    let (known_epoch, known, answer) = ANSWERS.with(|answers| answers[index].get());
+    if known == class && known_epoch == epoch {
+        return answer;
+    }
+    let answer = class_mro_iter(class, |ancestor| {
         !is_object_class(ancestor)
             && as_class(ancestor)
                 .map(|state| state.has_dict)
                 .unwrap_or(true)
-    })
+    });
+    ANSWERS.with(|answers| answers[index].set((epoch, class, answer)));
+    answer
 }
 
 /// Whether instances of `class` may store hidden slot attributes.
@@ -13995,8 +14152,10 @@ pub(crate) fn function_defining_class(function: i64, owner: i64, method: &str) -
 /// `obj.__dict__` is the instance dictionary instead of a snapshot. Reserved
 /// runtime attributes stay in the table and never enter the mapping.
 pub(crate) fn instance_dict(instance: i64) -> Option<i64> {
-    let attrs = instance_attributes(instance)?;
-    attrs.ensure_live_dict(instance)
+    match instance_attributes(instance) {
+        Some(attrs) => attrs.ensure_live_dict(instance),
+        None => crate::exc::exception_dict(instance),
+    }
 }
 
 /// Replaces `instance.__dict__` with `mapping` (`obj.__dict__ = mapping`).
@@ -14660,7 +14819,81 @@ pub(crate) fn ext_objects_identical(a: i64, b: i64) -> Option<bool> {
 /// `ptr` is owned by the extension and is never dereferenced or freed by Hydro;
 /// capsules carry no Hydro children and have no destructor.
 pub(crate) fn capsule_new(ptr: usize, name: Option<String>) -> i64 {
-    alloc(KIND_CAPSULE, ObjData::Capsule { ptr, name })
+    alloc(
+        KIND_CAPSULE,
+        ObjData::Capsule(CapsuleData {
+            external: 0,
+            ptr,
+            name,
+            release: None,
+        }),
+    )
+}
+
+/// Native state a module attaches to one of its instances.
+///
+/// It lives as long as the instance. The collector drops it while sweeping, so
+/// its `Drop` must not touch the Hydro heap nor take a lock that is ever held
+/// across a Hydro allocation.
+pub(crate) trait NativePayload: Send + 'static {
+    /// Name of the attribute that holds the state, unique per payload type.
+    const ATTRIBUTE: &'static str;
+
+    /// Roughly how much memory a C library allocated for the state. Garbage
+    /// with much of it makes the collector run earlier.
+    fn external_bytes(&self) -> u64 {
+        0
+    }
+}
+
+/// Hands `payload` to `instance`, replacing an earlier one.
+pub(crate) fn attach_payload<T: NativePayload>(instance: i64, payload: T) {
+    fn release<T>(ptr: usize) {
+        // SAFETY: `ptr` is the reference the capsule was created with, and a
+        // capsule releases it once.
+        drop(unsafe { Arc::from_raw(ptr as *const Mutex<T>) });
+    }
+    let roots = crate::heap::root_values(&[instance]);
+    let external = payload.external_bytes();
+    crate::gc::external::add(external);
+    let capsule = alloc(
+        KIND_CAPSULE,
+        ObjData::Capsule(CapsuleData {
+            external,
+            ptr: Arc::into_raw(Arc::new(Mutex::new(payload))) as usize,
+            name: Some(T::ATTRIBUTE.to_string()),
+            release: Some(release::<T>),
+        }),
+    );
+    instance_setattr(instance, T::ATTRIBUTE.to_string(), capsule);
+    crate::heap::release_roots(roots);
+}
+
+/// The state [`attach_payload`] stored on `instance`. The caller keeps the
+/// instance alive; the returned reference outlives a replacement.
+pub(crate) fn payload_of<T: NativePayload>(instance: i64) -> Option<Arc<Mutex<T>>> {
+    let capsule = instance_attr(instance, T::ATTRIBUTE).filter(|&value| is_heap(value))?;
+    // SAFETY: heap tag checked; the instance keeps the capsule alive.
+    let ObjDataRef::Capsule { ptr, name, owned } = unsafe { as_obj(capsule) }?.data_ref() else {
+        return None;
+    };
+    if !owned || name.map(String::as_str) != Some(T::ATTRIBUTE) {
+        return None;
+    }
+    let ptr = ptr as *const Mutex<T>;
+    // SAFETY: only `attach_payload::<T>` makes a releasing capsule of this
+    // name, and the capsule holds one reference.
+    Some(unsafe {
+        Arc::increment_strong_count(ptr);
+        Arc::from_raw(ptr)
+    })
+}
+
+/// Locks a payload; a panic elsewhere must not make the object unusable.
+pub(crate) fn lock_payload<T>(payload: &Mutex<T>) -> MutexGuard<'_, T> {
+    payload
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Returns a capsule's pointer and name, or `None` for other values.
@@ -14674,7 +14907,7 @@ pub(crate) fn as_capsule(v: i64) -> Option<(usize, Option<&'static str>)> {
         return None;
     }
     match obj.data_ref() {
-        ObjDataRef::Capsule { ptr, name } => Some((ptr, name.map(String::as_str))),
+        ObjDataRef::Capsule { ptr, name, .. } => Some((ptr, name.map(String::as_str))),
         _ => None,
     }
 }
@@ -15517,14 +15750,16 @@ struct ConstSite {
 }
 
 thread_local! {
+    // A text or bytes site never has the null address as its key, so those two
+    // tables start as zero bytes; `0.0` does have the bit pattern 0.
     /// Per-thread front cache of the literal table: a literal evaluated in a
     /// loop resolves with one array probe instead of a lock and a hash.
     static FLOAT_SITES: Cell<[ConstSite; CONST_SITES]> =
         const { Cell::new([ConstSite { key: 0, len: 0, value: 0, generation: u64::MAX }; CONST_SITES]) };
     static STR_SITES: Cell<[ConstSite; CONST_SITES]> =
-        const { Cell::new([ConstSite { key: 0, len: 0, value: 0, generation: u64::MAX }; CONST_SITES]) };
+        const { Cell::new([ConstSite { key: 0, len: 0, value: 0, generation: 0 }; CONST_SITES]) };
     static BYTES_SITES: Cell<[ConstSite; CONST_SITES]> =
-        const { Cell::new([ConstSite { key: 0, len: 0, value: 0, generation: u64::MAX }; CONST_SITES]) };
+        const { Cell::new([ConstSite { key: 0, len: 0, value: 0, generation: 0 }; CONST_SITES]) };
 }
 
 /// The interned `float` for the literal `f` (compared by bit pattern, so
@@ -18347,6 +18582,14 @@ fn allocate_class(
     let marker_bits = mro.iter().copied().fold(own_markers, |bits, ancestor| {
         bits | as_class(ancestor).map_or(0, |state| class_attr_markers(&state.attrs))
     });
+    let native_fields = mro.iter().copied().any(|ancestor| {
+        as_class(ancestor).is_some_and(|state| {
+            state
+                .shape
+                .native_fields
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
+    });
     let mut method_positions = NameMap::with_capacity_and_hasher(methods.len(), Default::default());
     for (position, (name, _, _)) in methods.iter().enumerate() {
         method_positions.entry(name.clone()).or_insert(position);
@@ -18369,7 +18612,7 @@ fn allocate_class(
             definition_order,
             attr_positions,
             overlay: Attributes::new(),
-            shape: AttrShape::new(),
+            shape: AttrShape::new(native_fields),
             deleted: Mutex::new(Vec::new()),
             has_deleted: AtomicBool::new(false),
             slots,
@@ -18554,13 +18797,24 @@ pub(crate) fn extension_module_value(name: String, path: String) -> i64 {
 /// the given inline attribute `shape`.
 #[inline]
 pub(crate) fn instance_new_with_shape(class: i64, shape: *mut AttrShape) -> i64 {
-    alloc_typed(
-        KIND_INSTANCE,
-        InstanceState {
-            class,
-            attrs: Attributes::new_inline(shape),
-        },
-    )
+    let instance = InstanceState {
+        class,
+        attrs: Attributes::new_inline(shape),
+    };
+    // SAFETY: a non-null shape belongs to `class`, which the caller keeps
+    // alive.
+    let native_fields = unsafe { shape.as_ref() }.is_some_and(|shape| {
+        shape
+            .native_fields
+            .load(std::sync::atomic::Ordering::Relaxed)
+    });
+    if native_fields {
+        return crate::heap::allocate_native_instance(NativeInstance {
+            instance,
+            fields: [const { AtomicI64::new(NATIVE_FIELD_EMPTY) }; NATIVE_FIELD_COUNT],
+        });
+    }
+    alloc_typed(KIND_INSTANCE, instance)
 }
 
 /// Allocates an instance of `class` with an empty attribute table, binding
@@ -19279,10 +19533,8 @@ pub(crate) fn function_new(wrapper: usize, arity: usize, name: String) -> i64 {
 ///
 /// Generated code evaluates the value at the `def` statement, so the current
 /// source line is that definition's line; it is recorded as the code object's
-/// `co_firstlineno`. Separate evaluations allocate separate objects; their
-/// attribute and annotation storage is shared by generated wrapper entry (see
-/// [`shared_function_attr_dict`]), so `mock.patch.object`-style writes stay
-/// visible through every reference.
+/// `co_firstlineno`. Every run of the statement allocates a new object;
+/// later references load it from the function cache.
 pub(crate) fn function_new_with_flags(
     wrapper: usize,
     arity: usize,
@@ -20244,81 +20496,6 @@ pub(crate) fn function_set_module(function: i64, module: i64) -> bool {
     true
 }
 
-/// Attribute dictionaries shared by every evaluation of the same generated
-/// function value.
-///
-/// A `FunctionRef` expression materialises a fresh `FunctionObj` each time it
-/// is evaluated, so an attribute assigned through one reference
-/// (`patch.object = ...`) would otherwise be invisible to the next one.
-/// CPython has one function object per definition whose `__dict__` persists;
-/// keying the dictionary by the generated wrapper reproduces that without
-/// sharing the function's parameter metadata. Closures are excluded: every
-/// closure instance is a distinct function object.
-static SHARED_FUNCTION_ATTRS: LazyLock<Mutex<HashMap<usize, i64>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn shared_function_entry(function: i64) -> Option<usize> {
-    let func = as_function(function)?;
-    let FunctionBody::Wrapper { entry, captures } = &func.body else {
-        return None;
-    };
-    if captures.is_empty()
-        && !func
-            .metadata
-            .lock()
-            .definition_qualname
-            .as_deref()
-            .is_some_and(|qualname| qualname.contains("<locals>"))
-    {
-        Some(*entry)
-    } else {
-        None
-    }
-}
-
-/// Reads the existing shared attribute dictionary without creating one.
-fn shared_function_attr_dict_existing(function: i64) -> Option<i64> {
-    let entry = shared_function_entry(function)?;
-    SHARED_FUNCTION_ATTRS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&entry)
-        .copied()
-}
-
-/// The shared attribute dictionary for a non-closure generated function,
-/// created on first use and rooted for the life of the program run.
-fn shared_function_attr_dict(function: i64) -> Option<i64> {
-    let entry = shared_function_entry(function)?;
-    {
-        let shared = SHARED_FUNCTION_ATTRS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(dictionary) = shared.get(&entry) {
-            return Some(*dictionary);
-        }
-    }
-    let dictionary = dict_new(Vec::new());
-    // Root before publishing: a collection may run before the map insert.
-    crate::heap::add_global_root(dictionary);
-    let mut shared = SHARED_FUNCTION_ATTRS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(existing) = shared.get(&entry) {
-        return Some(*existing);
-    }
-    shared.insert(entry, dictionary);
-    Some(dictionary)
-}
-
-/// Drops the shared function attribute dictionaries at program reset.
-pub(crate) fn clear_shared_function_attributes() {
-    SHARED_FUNCTION_ATTRS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clear();
-}
-
 /// Reads `name` from a function's attribute dictionary.
 ///
 /// Builtin type spellings (`int`, `tuple`, `dict`, `object`, ...) additionally
@@ -20385,14 +20562,6 @@ pub(crate) fn function_attribute(function: i64, name: &str) -> Option<i64> {
     {
         return Some(FALSE);
     }
-    if let Some(dictionary) = shared_function_attr_dict_existing(function) {
-        if let Some(value) = dict_data(dictionary)?
-            .live_entries()
-            .find_map(|(key, item)| (as_str(key) == Some(name)).then_some(item))
-        {
-            return Some(value);
-        }
-    }
     let dictionary = func.metadata.lock().dict;
     if dictionary == NONE {
         return None;
@@ -20447,8 +20616,7 @@ pub(crate) fn function_attribute_names(function: i64) -> Vec<String> {
         }
     }
     let mut names = Vec::new();
-    let shared = shared_function_attr_dict_existing(function);
-    let dictionary = shared.unwrap_or_else(|| func.metadata.lock().dict);
+    let dictionary = func.metadata.lock().dict;
     if dictionary == NONE {
         return names;
     }
@@ -20467,9 +20635,6 @@ pub(crate) fn function_attribute_names(function: i64) -> Vec<String> {
 /// The live function attribute dictionary (`__dict__`), created on first
 /// access so `f.__dict__[...] = value` and `f.__dict__.update(...)` persist.
 pub(crate) fn function_dict(function: i64) -> Option<i64> {
-    if let Some(dictionary) = shared_function_attr_dict(function) {
-        return Some(dictionary);
-    }
     let func = as_function(function)?;
     let existing = func.metadata.lock().dict;
     if existing != NONE {
@@ -20544,16 +20709,8 @@ pub(crate) fn function_setattr(function: i64, name: &str, new_value: i64) -> boo
             if dict_data(new_value).is_none() {
                 return false;
             }
-            if let Some(entry) = shared_function_entry(function) {
-                crate::heap::add_global_root(new_value);
-                SHARED_FUNCTION_ATTRS
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(entry, new_value);
-            } else {
-                func.metadata.lock().dict = new_value;
-                crate::heap::write_barrier_edge(function, new_value);
-            }
+            func.metadata.lock().dict = new_value;
+            crate::heap::write_barrier_edge(function, new_value);
             true
         }
         _ => {
@@ -20779,46 +20936,16 @@ pub(crate) fn function_freevar_names(function: i64) -> Vec<String> {
     names
 }
 
-thread_local! {
-    /// Free-variable names of materialised function code objects, keyed by the
-    /// code object's address and tagged with the heap generation that owns it.
-    static CODE_FREEVARS: RefCell<HashMap<usize, (u64, Vec<String>)>> =
-        RefCell::new(HashMap::new());
-}
-
-/// Records the free-variable names of a materialised function code object.
-pub(crate) fn code_note_freevars(code: i64, names: Vec<String>) {
-    let key = (code & !TAG_MASK) as usize;
-    let generation = crate::heap::generation();
-    CODE_FREEVARS.with(|map| {
-        map.borrow_mut().insert(key, (generation, names));
-    });
-}
-
 /// The recorded free-variable count of a code object.
 pub(crate) fn code_freevars(code: i64) -> Option<usize> {
-    let key = (code & !TAG_MASK) as usize;
-    let generation = crate::heap::generation();
-    CODE_FREEVARS.with(|map| {
-        map.borrow()
-            .get(&key)
-            .filter(|(owner, _)| *owner == generation)
-            .map(|(_, names)| names.len())
-    })
+    as_code(code)?.freevars.as_ref().map(Vec::len)
 }
 
-/// The recorded free-variable names of a code object (empty when unrecorded or
-/// stale for the current heap generation).
+/// The recorded free-variable names of a code object (empty when unrecorded).
 pub(crate) fn code_freevar_names(code: i64) -> Vec<String> {
-    let key = (code & !TAG_MASK) as usize;
-    let generation = crate::heap::generation();
-    CODE_FREEVARS.with(|map| {
-        map.borrow()
-            .get(&key)
-            .filter(|(owner, _)| *owner == generation)
-            .map(|(_, names)| names.clone())
-            .unwrap_or_default()
-    })
+    as_code(code)
+        .and_then(|state| state.freevars.clone())
+        .unwrap_or_default()
 }
 
 /// Executable state a code object was materialised from.
@@ -20829,7 +20956,7 @@ pub(crate) fn code_freevar_names(code: i64) -> Vec<String> {
 /// the executable body (entry/token, captures, signature and flags) while the
 /// destination keeps its own `__name__`/`__doc__`/`__dict__`.
 #[derive(Clone)]
-struct CodeBodySnapshot {
+pub(crate) struct CodeBodySnapshot {
     body: FunctionBody,
     arity: usize,
     full_entry: usize,
@@ -20840,13 +20967,6 @@ struct CodeBodySnapshot {
     /// `FunctionType(code, globals)` construction inherits it when `globals`
     /// carries no explicit binding (CPython's bpo-42990 rule).
     builtins: Option<i64>,
-}
-
-thread_local! {
-    /// Executable-body snapshots of materialised code objects, keyed by the
-    /// code object's address and tagged with the owning heap generation.
-    static CODE_BODIES: RefCell<HashMap<usize, (u64, CodeBodySnapshot)>> =
-        RefCell::new(HashMap::new());
 }
 
 /// Hydro values owned by a function body (traced GC edges).
@@ -20890,91 +21010,40 @@ fn code_body_values(body: &FunctionBody) -> Vec<i64> {
     }
 }
 
-/// Records the executable body of a freshly materialised code object.
-fn note_code_body(code: i64, function: i64, func: &FunctionObj) {
+/// The executable body the code object of `function` records.
+fn function_body_snapshot(function: i64, func: &FunctionObj) -> Option<Box<CodeBodySnapshot>> {
     if !matches!(
         &func.body,
         FunctionBody::Wrapper { .. } | FunctionBody::Host { .. } | FunctionBody::Exec { .. }
     ) {
-        return;
+        return None;
     }
-    // The snapshot lives outside the collector's graph, so every Hydro value
-    // it clones must be rooted for as long as it can be installed on another
-    // function.
-    for value in code_body_values(&func.body) {
-        crate::heap::add_global_root(value);
-    }
-    for param in &func.signature {
-        if let Some(default) = param.default {
-            crate::heap::add_global_root(default);
-        }
-    }
-    let builtins = crate::core::methods::function_builtins_of(function);
-    crate::heap::add_global_root(builtins);
-    let snapshot = CodeBodySnapshot {
+    Some(Box::new(CodeBodySnapshot {
         body: func.body.clone(),
         arity: func.arity,
         full_entry: func.full_entry,
         flags: func.flags,
         signature: func.signature.clone(),
         params: func.params.clone(),
-        builtins: Some(builtins),
-    };
-    let key = (code & !TAG_MASK) as usize;
-    let generation = crate::heap::generation();
-    CODE_BODIES.with(|map| {
-        map.borrow_mut().insert(key, (generation, snapshot));
-    });
+        builtins: Some(crate::core::methods::function_builtins_of(function)),
+    }))
 }
 
-/// The executable body a code object was materialised from, if still owned by
-/// the current heap generation.
+/// The executable body a code object was materialised from.
 fn code_body_snapshot(code: i64) -> Option<CodeBodySnapshot> {
-    let key = (code & !TAG_MASK) as usize;
-    let generation = crate::heap::generation();
-    CODE_BODIES.with(|map| {
-        map.borrow()
-            .get(&key)
-            .filter(|(owner, _)| *owner == generation)
-            .map(|(_, snapshot)| snapshot.clone())
-    })
-}
-
-thread_local! {
-    /// Namespace a runtime-constructed function resolves against
-    /// (`types.FunctionType(code, globals)` / `type(f)(code, globals)`), keyed
-    /// by the function object's address and tagged with the owning heap
-    /// generation. The mappings are installed as process roots, so the side
-    /// table (outside the collector's graph) cannot leave a dangling value.
-    static RUNTIME_GLOBALS: RefCell<HashMap<usize, (u64, i64)>> =
-        RefCell::new(HashMap::new());
-    /// `__builtins__` mapping recorded for a runtime-constructed function.
-    static RUNTIME_BUILTINS: RefCell<HashMap<usize, (u64, i64)>> =
-        RefCell::new(HashMap::new());
+    as_code(code)?.body.as_deref().cloned()
 }
 
 /// The namespace recorded for a runtime-constructed function.
 pub(crate) fn function_runtime_globals(function: i64) -> Option<i64> {
-    let key = (function & !TAG_MASK) as usize;
-    let generation = crate::heap::generation();
-    RUNTIME_GLOBALS.with(|map| {
-        map.borrow()
-            .get(&key)
-            .filter(|(owner, _)| *owner == generation)
-            .map(|(_, globals)| *globals)
-    })
+    let state = as_function(function)?.metadata.lock();
+    state.namespace.as_ref().map(|namespace| namespace.globals)
 }
 
 /// The `__builtins__` mapping recorded for a runtime-constructed function.
 pub(crate) fn function_runtime_builtins(function: i64) -> Option<i64> {
-    let key = (function & !TAG_MASK) as usize;
-    let generation = crate::heap::generation();
-    RUNTIME_BUILTINS.with(|map| {
-        map.borrow()
-            .get(&key)
-            .filter(|(owner, _)| *owner == generation)
-            .map(|(_, builtins)| *builtins)
-    })
+    let state = as_function(function)?.metadata.lock();
+    state.namespace.as_ref()?.builtins
 }
 
 /// Builds a function from a materialised code object and a live globals
@@ -21014,6 +21083,11 @@ pub(crate) fn function_from_code(code: i64, globals: i64, name: Option<String>) 
     });
     let inherited_builtins = explicit_builtins.or(builtins);
     let function_name = name.unwrap_or_else(|| state.name.clone());
+    let metadata = FunctionMetadata::new();
+    metadata.lock().namespace = Some(Box::new(RuntimeNamespace {
+        globals,
+        builtins: inherited_builtins,
+    }));
     let mut func = FunctionObj {
         body,
         arity,
@@ -21022,24 +21096,11 @@ pub(crate) fn function_from_code(code: i64, globals: i64, name: Option<String>) 
         full_entry,
         signature,
         def_line: 0,
-        metadata: FunctionMetadata::new(),
+        metadata,
         params,
     };
     refresh_call_shape_flags(&mut func, None);
-    let function = alloc(KIND_FUNCTION, ObjData::Function(func));
-    crate::heap::add_global_root(globals);
-    let key = (function & !TAG_MASK) as usize;
-    let generation = crate::heap::generation();
-    RUNTIME_GLOBALS.with(|map| {
-        map.borrow_mut().insert(key, (generation, globals));
-    });
-    if let Some(builtins) = inherited_builtins {
-        crate::heap::add_global_root(builtins);
-        RUNTIME_BUILTINS.with(|map| {
-            map.borrow_mut().insert(key, (generation, builtins));
-        });
-    }
-    Some(function)
+    Some(alloc(KIND_FUNCTION, ObjData::Function(func)))
 }
 
 /// Source line of the statement that created `function` (CPython's
@@ -21050,8 +21111,8 @@ pub(crate) fn function_definition_line(function: i64) -> u32 {
 }
 
 /// `function.__code__`: the assigned code object, or the metadata
-/// materialised from the attached signature (created once and rooted, so
-/// repeated reads are identical and the untouched metadata slot stays safe).
+/// materialised from the attached signature (created once, so repeated reads
+/// are identical).
 pub(crate) fn function_code_value(function: i64) -> i64 {
     let Some(func) = as_function(function) else {
         return NONE;
@@ -21059,10 +21120,11 @@ pub(crate) fn function_code_value(function: i64) -> i64 {
     if let Some(code) = func.metadata.lock().code {
         return code;
     }
-    let code = code_new(function_code_state(function));
-    code_note_freevars(code, function_freevar_names(function));
-    crate::heap::add_thread_root(code);
-    note_code_body(code, function, func);
+    let mut state = function_code_state(function);
+    state.freevars = Some(function_freevar_names(function));
+    state.body = function_body_snapshot(function, func);
+    let code = code_new(state);
+    crate::heap::write_barrier_edge(function, code);
     func.metadata.lock().code = Some(code);
     code
 }
@@ -21090,17 +21152,24 @@ pub(crate) fn function_set_code(function: i64, code: i64) -> bool {
         return false;
     };
     if let Some(snapshot) = code_body_snapshot(code) {
-        let _graph = crate::heap::graph_lock();
+        // Defaults belong to the function; the snapshot carries those of the
+        // function the code came from.
+        let defaults = function_defaults(function);
+        let roots = crate::heap::root_values(&[defaults]);
+        let graph = crate::heap::graph_lock();
         target.body = snapshot.body;
         target.arity = snapshot.arity;
         target.full_entry = snapshot.full_entry;
-        target.flags = snapshot.flags;
+        target.flags = snapshot.flags | FUNCTION_FLAG_CODE_ASSIGNED;
         target.signature = snapshot.signature;
         target.params = snapshot.params;
         let assigned = target.metadata.kwdefaults_fast();
         refresh_call_shape_flags(target, assigned);
+        drop(graph);
+        function_set_defaults(function, defaults);
+        crate::heap::release_roots(roots);
     }
-    crate::heap::add_thread_root(code);
+    crate::heap::write_barrier_edge(function, code);
     target.metadata.lock().code = Some(code);
     true
 }
@@ -21128,7 +21197,7 @@ pub(crate) fn function_set_type_params(function: i64, params: i64) -> bool {
     let Some(func) = as_function(function) else {
         return false;
     };
-    crate::heap::add_thread_root(params);
+    crate::heap::write_barrier_edge(function, params);
     func.metadata.lock().type_params = Some(params);
     true
 }
@@ -21141,17 +21210,10 @@ pub(crate) fn function_delattr(function: i64, name: &str) -> bool {
     let Some(func) = as_function(function) else {
         return false;
     };
-    // A generated non-closure function stores its attributes in the shared
-    // per-entry dictionary (so they survive re-evaluating the function
-    // reference), exactly where `function_setattr` writes them. Prefer that
-    // dictionary, then fall back to the per-object metadata dictionary.
-    let dictionary = shared_function_attr_dict_existing(function).or_else(|| {
-        let dictionary = func.metadata.lock().dict;
-        (dictionary != NONE).then_some(dictionary)
-    });
-    let Some(dictionary) = dictionary else {
+    let dictionary = func.metadata.lock().dict;
+    if dictionary == NONE {
         return false;
-    };
+    }
     let key = str_alloc(name.to_string());
     let roots = crate::heap::root_values(&[key]);
     let removed = dict_pairs_mut(dictionary)
@@ -22240,13 +22302,124 @@ fn lock_shared_type_metadata() -> MutexGuard<'static, [Option<i64>; 3]> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Advances after every change of either native class cache.
+static TYPE_CLASS_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn type_classes_changed() {
+    TYPE_CLASS_VERSION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+fn type_class_version() -> u64 {
+    TYPE_CLASS_VERSION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Longest class name [`TYPE_CLASS_FRONT`] keeps.
+const TYPE_CLASS_FRONT_NAME: usize = 24;
+const TYPE_CLASS_FRONT_SLOTS: usize = 64;
+
+/// Per-thread copy of one cache entry. Every type check asks for a native class
+/// by name; with a shared heap each question took the process-wide lock.
+#[derive(Clone, Copy)]
+struct TypeClassFront {
+    /// [`TYPE_CLASS_VERSION`] the entry was read under; 0 for an empty slot.
+    version: u64,
+    /// Class epoch in which [`native_class`] last validated the class. No
+    /// object is freed within one epoch.
+    valid_epoch: u64,
+    entry: CachedClass,
+    len: u8,
+    name: [u8; TYPE_CLASS_FRONT_NAME],
+}
+
+const EMPTY_TYPE_CLASS_FRONT: TypeClassFront = TypeClassFront {
+    version: 0,
+    valid_epoch: 0,
+    entry: CachedClass {
+        generation: 0,
+        class: 0,
+    },
+    len: 0,
+    name: [0; TYPE_CLASS_FRONT_NAME],
+};
+
+/// Per-thread answer of [`is_cached_type_class`].
+#[derive(Clone, Copy)]
+struct TypeClassAnswer {
+    version: u64,
+    epoch: u64,
+    class: i64,
+    cached: bool,
+}
+
+const EMPTY_TYPE_CLASS_ANSWER: TypeClassAnswer = TypeClassAnswer {
+    version: 0,
+    epoch: 0,
+    class: 0,
+    cached: false,
+};
+
+thread_local! {
+    static TYPE_CLASS_FRONT: [Cell<TypeClassFront>; TYPE_CLASS_FRONT_SLOTS] =
+        const { [const { Cell::new(EMPTY_TYPE_CLASS_FRONT) }; TYPE_CLASS_FRONT_SLOTS] };
+    static TYPE_CLASS_ANSWERS: [Cell<TypeClassAnswer>; TYPE_CLASS_FRONT_SLOTS] =
+        const { [const { Cell::new(EMPTY_TYPE_CLASS_ANSWER) }; TYPE_CLASS_FRONT_SLOTS] };
+}
+
+#[inline]
+fn type_class_front_index(name: &[u8]) -> Option<usize> {
+    let (&first, &last) = (name.first()?, name.last()?);
+    (name.len() <= TYPE_CLASS_FRONT_NAME).then(|| {
+        (usize::from(first) ^ usize::from(last) << 2 ^ name.len() << 3)
+            & (TYPE_CLASS_FRONT_SLOTS - 1)
+    })
+}
+
+/// The front entry for `name`, if it still equals the cache.
+#[inline]
+fn type_class_front(name: &str) -> Option<TypeClassFront> {
+    let name = name.as_bytes();
+    let index = type_class_front_index(name)?;
+    let slot = TYPE_CLASS_FRONT.with(|front| front[index].get());
+    (slot.version == type_class_version()
+        && usize::from(slot.len) == name.len()
+        && &slot.name[..name.len()] == name)
+        .then_some(slot)
+}
+
+/// Remembers that `name` was validated as a live class in the current epoch.
+fn mark_type_class_valid(name: &str) {
+    let Some(mut slot) = type_class_front(name) else {
+        return;
+    };
+    slot.valid_epoch = class_epoch();
+    if let Some(index) = type_class_front_index(name.as_bytes()) {
+        TYPE_CLASS_FRONT.with(|front| front[index].set(slot));
+    }
+}
+
 /// Reads one cached native-class entry from the active heap's cache.
 fn cached_type_class_entry(name: &str) -> Option<CachedClass> {
-    if crate::heap::is_shared() {
+    if let Some(slot) = type_class_front(name) {
+        return Some(slot.entry);
+    }
+    // Read before the entry: a change in between leaves a stale version.
+    let version = type_class_version();
+    let entry = if crate::heap::is_shared() {
         lock_shared_type_classes().get(name).copied()
     } else {
         TYPE_CLASS_CACHE.with(|cache| cache.borrow().get(name).copied())
+    }?;
+    if let Some(index) = type_class_front_index(name.as_bytes()) {
+        let mut slot = TypeClassFront {
+            version,
+            entry,
+            len: name.len() as u8,
+            ..EMPTY_TYPE_CLASS_FRONT
+        };
+        slot.name[..name.len()].copy_from_slice(name.as_bytes());
+        TYPE_CLASS_FRONT.with(|front| front[index].set(slot));
     }
+    Some(entry)
 }
 
 /// Removes one cached native-class entry from the active heap's cache.
@@ -22256,6 +22429,7 @@ fn remove_type_class_entry(name: &str) {
     } else {
         TYPE_CLASS_CACHE.with(|cache| cache.borrow_mut().remove(name));
     }
+    type_classes_changed();
 }
 
 /// Publishes the main thread's cached classes into the process-wide cache when
@@ -22280,6 +22454,7 @@ pub(crate) fn on_heap_shared() {
             });
         }
     }
+    type_classes_changed();
     let slots = TYPE_METADATA.with(|metadata| {
         let mut metadata = metadata.borrow_mut();
         let slots = *metadata;
@@ -22334,6 +22509,7 @@ pub(crate) fn clear_type_class_cache() {
     ENUMERATE_CLASS_CACHE.with(|cached| cached.set((0, 0)));
     ENUMERATE_STATE_CACHE.with(|cached| cached.set(ENUMERATE_STATE_CACHE_EMPTY));
     lock_shared_type_classes().clear();
+    type_classes_changed();
     *lock_shared_type_metadata() = [None; 3];
 }
 
@@ -22347,6 +22523,11 @@ pub(crate) fn clear_type_class_cache() {
 /// has already removed.
 pub(crate) fn native_class(name: &str) -> i64 {
     let generation = crate::heap::generation();
+    if let Some(front) = type_class_front(name) {
+        if front.entry.generation == generation && front.valid_epoch == class_epoch() {
+            return front.entry.class;
+        }
+    }
     let cached = cached_type_class_entry(name);
     if let Some(CachedClass {
         generation: cached_generation,
@@ -22357,6 +22538,7 @@ pub(crate) fn native_class(name: &str) -> i64 {
             if !crate::heap::is_shared() {
                 crate::heap::add_thread_root(class);
             }
+            mark_type_class_valid(name);
             return class;
         }
         remove_type_class_entry(name);
@@ -22499,6 +22681,7 @@ pub(crate) fn native_class(name: &str) -> i64 {
                 .insert(name.to_string(), CachedClass { generation, class })
         });
     }
+    type_classes_changed();
     class
 }
 
@@ -24407,13 +24590,28 @@ pub(crate) fn is_type_class(v: i64) -> bool {
 /// Whether `class` is one of the cached native classes created by `type()` for
 /// primitives (or the cached `object`/`type` classes).
 pub(crate) fn is_cached_type_class(class: i64) -> bool {
-    if crate::heap::is_shared() {
+    let (version, epoch) = (type_class_version(), class_epoch());
+    let index = ((class as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
+    let slot = TYPE_CLASS_ANSWERS.with(|answers| answers[index].get());
+    if slot.class == class && slot.version == version && slot.epoch == epoch {
+        return slot.cached;
+    }
+    let cached = if crate::heap::is_shared() {
         lock_shared_type_classes()
             .values()
             .any(|cached| cached.class == class)
     } else {
         TYPE_CLASS_CACHE.with(|cache| cache.borrow().values().any(|cached| cached.class == class))
-    }
+    };
+    TYPE_CLASS_ANSWERS.with(|answers| {
+        answers[index].set(TypeClassAnswer {
+            version,
+            epoch,
+            class,
+            cached,
+        })
+    });
+    cached
 }
 
 /// Whether `v` is the cached `functools.partial` class, i.e. what `type()`
@@ -25240,7 +25438,7 @@ pub(crate) fn to_string(v: i64) -> String {
             );
         }
         return "...".to_string();
-    };
+    }
     if is_int(v) {
         return (v >> 3).to_string();
     }
@@ -25599,7 +25797,7 @@ fn repr_depth(v: i64) -> String {
             );
         }
         return "...".to_string();
-    };
+    }
     if let Some(state) = as_ext_object(v) {
         // The extension owns `__repr__`; a raising implementation leaves its
         // exception pending and yields the conventional address rendering.

@@ -1,0 +1,30 @@
+live 1 middle ['caller', 'delta', 'frame']
+after return leaf 2
+parent kept middle x
+depth 400 400
+limit True
+limit True
+limit True
+recovered 400 400
+lowered limit
+restored 400
+raised limit survived
+raised limit survived
+traceback [('through', 0), ('fail', -6)]
+frame locals {'kind': 'boom', 'values': [1, 2, 3]}
+generator traceback ['<module>', 'generator', 'fail']
+coroutine traceback 4 fail
+trace 10
+[('traced', 'call', False), ('traced', 'line', 4), ('helper', 'call', False), ('helper', 'line', 0), ('helper', 'return', 0), ('traced', 'line', 5), ('helper', 'call', False), ('helper', 'line', 0), ('helper', 'return', 0), ('traced', 'line', 6), ('traced', 'return', 6)]
+profile [('traced', 'call'), ('helper', 'call'), ('helper', 'return'), ('helper', 'call'), ('helper', 'return'), ('traced', 'return'), ('walk', 'call'), ('walk', 'call'), ('walk', 'return'), ('walk', 'return')]
+line after exec 2
+many objects [(0, 0), (1, 2), (4, 4), (9, 6)]
+override [(9, 6), (10, 106), (9, 6), (10, 106)]
+super below a direct call [100, 105, 110]
+names [('Shape.make.<locals>.local', 'Local'), ('Shape.make.<locals>.local', 'Local')]
+patched [(4, 4), (4, 4), ('new area', 'patched'), ('new area', 'own')]
+raises [('AttributeError', 'bad'), ('KeyError', 'broken')]
+raises [('AttributeError', 'bad'), ('KeyError', 'broken')]
+raises [('AttributeError', 'bad'), ('KeyError', 'broken')]
+large objects [(190, 7), (190, 7)]
+collected [] [[[39], [38]], [[39], [38]]]

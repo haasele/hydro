@@ -1,0 +1,52 @@
+caught R
+R
+made
+repr called
+StopIteration(R())
+str called
+R
+caught
+later
+repr called
+ValueError(R())
+ValueError made
+repr called
+ValueError(R())
+str called
+R
+1 R
+KeyError made
+repr called
+KeyError(R())
+repr called
+R()
+1 R
+StopIteration made
+repr called
+StopIteration(R())
+str called
+R
+1 R
+SystemExit made
+repr called
+SystemExit(R())
+str called
+R
+1 R
+RuntimeError made
+repr called
+RuntimeError(R())
+str called
+R
+1 R
+AssertionError made
+repr called
+AssertionError(R())
+str called
+R
+1 R
+[1, 2] ValueError([1, 2]) ([1, 2],)
+False
+True True False
+True True False
+True True False True False

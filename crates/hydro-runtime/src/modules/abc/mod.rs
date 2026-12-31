@@ -167,15 +167,13 @@ pub(crate) fn is_virtual_subclass_after_hook(subclass: i64, ancestor: i64) -> bo
     if !class_subclass_operand(subclass) || value::as_class(ancestor).is_none() {
         return false;
     }
-    if VIRTUAL_EDGES.load(Ordering::Relaxed) != 0 {
-        if let Some(edges) = virtual_edges() {
-            if edges.as_chunks::<2>().0.iter().any(|&[abc, target]| {
-                registered_under(abc, ancestor) && edge_matches_subclass(subclass, target)
-            }) {
-                return true;
-            }
+    if VIRTUAL_EDGES.load(Ordering::Relaxed) != 0
+        && registered_targets(ancestor)
+            .iter()
+            .any(|&target| edge_matches_subclass(subclass, target))
+        {
+            return true;
         }
-    }
     subclasses_subclass(subclass, ancestor)
 }
 
@@ -347,19 +345,66 @@ pub(crate) fn is_virtual_instance(value: i64, ancestor: i64) -> bool {
     if VIRTUAL_EDGES.load(Ordering::Relaxed) == 0 {
         return false;
     }
-    let Some(edges) = virtual_edges() else {
+    let targets = registered_targets(ancestor);
+    if targets.is_empty() {
         return false;
-    };
+    }
     let actual = value::type_name(value);
-    edges.as_chunks::<2>().0.iter().any(|&[abc, target]| {
-        if !registered_under(abc, ancestor) {
-            return false;
-        }
-        match native_type_target(target) {
-            Some(name) => actual == name || (actual == "bool" && name == "int"),
-            None => edge_matches_instance(value, target),
-        }
+    targets.iter().any(|&target| match native_type_target(target) {
+        Some(name) => actual == name || (actual == "bool" && name == "int"),
+        None => edge_matches_instance(value, target),
     })
+}
+
+/// Every class registered with `ancestor` or with an ABC that counts for it
+/// ([`registered_under`]).
+///
+/// Most classes a program checks against have none, yet each check asked every
+/// recorded edge. The list is memoised per thread under the same conditions as
+/// [`registered_under`]; the classes in it are kept alive by the edge list.
+fn registered_targets(ancestor: i64) -> std::rc::Rc<[i64]> {
+    const SLOTS: usize = 64;
+    struct Slot {
+        ancestor: i64,
+        epoch: u64,
+        edges: usize,
+        targets: std::rc::Rc<[i64]>,
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<[Option<Slot>; SLOTS]> =
+            const { std::cell::RefCell::new([const { None }; SLOTS]) };
+    }
+    let epoch = value::class_epoch();
+    let edges = VIRTUAL_EDGES.load(Ordering::Relaxed);
+    let index = ((ancestor as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
+    let hit = CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let slot = cache[index].as_ref()?;
+        (slot.ancestor == ancestor && slot.epoch == epoch && slot.edges == edges)
+            .then(|| slot.targets.clone())
+    });
+    if let Some(targets) = hit {
+        return targets;
+    }
+    let targets: std::rc::Rc<[i64]> = virtual_edges()
+        .unwrap_or_default()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter(|&&[abc, _]| registered_under(abc, ancestor))
+        .map(|&[_, target]| target)
+        .collect();
+    if value::class_epoch() == epoch {
+        CACHE.with(|cache| {
+            cache.borrow_mut()[index] = Some(Slot {
+                ancestor,
+                epoch,
+                edges,
+                targets: targets.clone(),
+            });
+        });
+    }
+    targets
 }
 
 /// Whether an edge recorded for `abc` counts for `ancestor`: the edge's ABC

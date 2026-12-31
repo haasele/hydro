@@ -1,0 +1,149 @@
+run sleep0 None
+run sleep0 value v
+run sleep v
+run int TypeError: An asyncio.Future, a coroutine or an awaitable is required
+run function TypeError: An asyncio.Future, a coroutine or an awaitable is required
+nested run RuntimeError: asyncio.run() cannot be called from a running event loop
+sleep iscoroutine True True
+sleep await 5
+sleep twice cannot reuse already awaited coroutine
+sleep distinct True None None
+sleep task 7
+sleep gather [1, 2, 3]
+sleep wait_for 8
+sleep negative n
+sleep bad ValueError
+sleep bad TypeError
+sleep bad TypeError
+sleep closed cannot reuse already awaited coroutine
+sleeps done None
+coro 3
+coro twice cannot reuse already awaited coroutine
+task twice 1 1
+reuse done None
+order a0 b0 c0 soon past later0 a1 b1 c1 a2 b2 c2
+timer order [1, 3, 2, 0]
+handles True False True
+timer cancel [0, 1, 3, 5]
+order done None
+cancel True 1 False
+cancel result kept [('cancelled', ('why',))] False False
+cancel before start True
+cancelled ('early',) True True
+result ()
+exception ()
+cancel passes on True True
+shield True shielded
+uncancel (2, 1, 0)
+swallow 3
+cancellation done None
+timeout True CancelledError 0
+timeout none None
+rescheduled False True
+wait_for TimeoutError() CancelledError
+wait_for ok 9
+wait_for error 'k'
+wait_for zero TimeoutError
+nested timeout outer
+timeouts done None
+gather empty []
+gather mixed [1, 2, ValueError('x')]
+gather error first False
+gather sibling slow
+gather same ['same', 'same']
+gather cancel False
+wait first [2] 2
+wait all [0, 1, 2] 0
+wait timeout 0 1
+as_completed [1, 2, 3]
+as_completed async [1, 2, 3]
+wait coroutine Passing coroutines is forbidden, use tasks explicitly.
+groups done None
+group name named
+group 3
+except* value (ValueError('one'),) ['cancelled']
+except* key (KeyError('two'),)
+group body unhandled errors in a TaskGroup (1 sub-exception) (RuntimeError('body'),) ['cancelled', 'cancelled']
+group closed  is finished
+task_groups done None
+removed 2
+future False 4 [('a', 4)]
+future later [('a', 4)] <Future finished result=4>
+invalid invalid state
+invalid invalid state
+invalid Result is not set.
+invalid Exception is not set.
+exception class ValueError()
+cancel future True False True
+cancelled future ('m',)
+wrapped True True
+task repr <Task pending name='n'  n value
+set_name '12'
+task set Task does not support set_result operation
+task set Task does not support set_exception operation
+task done <Task finished name='12'  None
+futures done None
+identity True [1] 2 ('c', 1)
+frames ['raises', 'fail']
+attribute 5
+finally ValueError
+after ValueError
+outside None
+isolation ['KeyError', None]
+raises done None
+handler ['Exception', 'Task'] ["ValueError('callback')", "KeyError('lost')"]
+reported done None
+context ('parent', 'child') parent ('parent', 'child') child
+context arg ('other', 'child') child
+context callback ['child']
+contexts done None
+lock aabbcc False
+release Lock is not acquired.
+lock cancel set() True True True locked, waiters:1]>
+semaphore [0, 2] False
+bounded BoundedSemaphore released too many times
+event [True, True, True] False
+condition [(0, 1), (1, 2)]
+barrier [0, 1] 0
+queue [0, 1, 2, 3, 4] True
+priority [1, 2, 3]
+full 1
+empty False
+queue after cancel x
+task_done task_done() called too many times
+primitives done None
+agen [0, 1, 2, 3, 4] [1, 3]
+aclose ['closed', 'closed', 'closed']
+athrow 'in' ['closed', 'closed', 'closed', 'closed']
+anext default end
+generators done None
+asyncgens shut down ['closed', 'closed', 'closed', 'closed', 'closed']
+to_thread True
+to_thread context carried
+executor error invalid literal for int() with base 10: 'x'
+threadsafe True
+run_coroutine_threadsafe 6
+many 1225
+threads done None
+loop 2 False False
+stop [1, 2]
+closed Event loop is closed
+closed Event loop is closed
+no loop no running event loop
+runner 1 2 False
+left over (2, True) ['cleaned']
+system exit SystemExit: 3
+loops done None
+eager True ['ran'] 1
+eager later False 2
+eager done None
+stream b'ONE\nTWO\n'
+io done ConnectionResetError: [Errno 104] Connection reset by peer
+awaitable (1, 'wrapped') [(2, 'wrapped')]
+ensure (3, 'wrapped')
+bad await TypeError __await__() returned non-iterator of type 'int' False
+bad await RuntimeError Task got bad yield: 5 True
+self await Task cannot await on itself:
+protocol done None
+deep 300
+many 1999000

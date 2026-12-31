@@ -1,10 +1,12 @@
 use std::os::raw::c_uchar;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use num_traits::ToPrimitive;
 
 use crate::core::inline_cache;
 use crate::gc::roots;
+use crate::modules::sys;
 use crate::{builtins, container, exc, fiber, format, heap, iter, methods, modules, ops, value};
 
 // Codegen data symbols
@@ -22,7 +24,7 @@ pub use crate::core::globals::{HYDRO_ATTRIBUTE_OVERRIDES, OVERRIDE_BUILTINS, OVE
 
 /// Current class epoch, compared by the inlined attribute caches.
 #[doc(hidden)]
-pub use crate::core::value::HYDRO_CLASS_EPOCH;
+pub use crate::core::value::{FUNCTION_FLAG_SELF_CONTAINED, HYDRO_CLASS_EPOCH};
 
 #[doc(hidden)]
 pub use crate::core::globals::{GlobalSlot, GLOBAL_SLOT_VIEW_OFFSET, SLOT_MISSING};
@@ -39,6 +41,24 @@ pub use crate::core::inline_cache::{SiteCache, SITE_CACHE_SIZE};
 /// calls that can raise or observe `f_lineno`.
 #[no_mangle]
 pub static HYDRO_TRACE_LINE_ACTIVE: AtomicU64 = AtomicU64::new(0);
+
+/// Call depth up to which a generated function enters and leaves its
+/// activation inline: the recursion limit, or `0` while any trace or profile
+/// hook is installed. One comparison thus covers both.
+#[no_mangle]
+pub static HYDRO_FRAME_LIMIT: AtomicU64 = AtomicU64::new(sys::DEFAULT_RECURSION_LIMIT as u64);
+
+/// Recomputes [`HYDRO_FRAME_LIMIT`] after one of its inputs changed.
+pub(crate) fn refresh_frame_limit() {
+    static UPDATE: Mutex<()> = Mutex::new(());
+    let _update = UPDATE.lock().unwrap_or_else(|error| error.into_inner());
+    let limit = if trace_line_active() {
+        0
+    } else {
+        sys::recursion_limit() as u64
+    };
+    HYDRO_FRAME_LIMIT.store(limit, Ordering::Relaxed);
+}
 
 /// Returns whether any thread has a line trace active (used by tests/diagnostics).
 #[inline(always)]
@@ -66,6 +86,7 @@ pub(crate) fn adjust_trace_line_active(delta: i64) {
             }
         }
     }
+    refresh_frame_limit();
 }
 
 // Constants (tagged representation, see ARCHITECTURE §3.1)
@@ -884,7 +905,8 @@ pub extern "C" fn hydro_function_set_module(
 /// the name loads that same object, so `f is f` holds and attribute writes
 /// persist. Codegen asks this cache before creating a value. `wrapper` is the
 /// generated entry point (`i64` function address); a cached value produced by
-/// a different wrapper (a recompiled program) is not reused. Returns `None`
+/// a different wrapper (a recompiled program) is not reused, unless the
+/// program gave the function another body through `__code__`. Returns `None`
 /// when the key has no usable entry.
 #[no_mangle]
 pub extern "C" fn hydro_function_cache_get(
@@ -903,6 +925,7 @@ pub extern "C" fn hydro_function_cache_get(
     };
     match &function.body {
         value::FunctionBody::Wrapper { entry, .. } if *entry == wrapper as usize => cached,
+        _ if function.flags & value::FUNCTION_FLAG_CODE_ASSIGNED != 0 => cached,
         _ => value::NONE,
     }
 }
@@ -2655,30 +2678,40 @@ pub extern "C" fn hydro_frame_leave() {
     exc::frame_leave();
 }
 
-/// Fused generated-code frame entry: the generated function has already
-/// initialised every slot of `base` and stored its parameters there, so this
-/// registers the already-initialised precise shadow frame (without clearing
-/// the slots) and pushes/binds the activation from the static frame metadata
-/// blob in one runtime call. Returns the root token; bit 63 is set when the
-/// recursion limit was hit and the caller must still unwind through
-/// [`hydro_frame_leave_pop`] with the same token.
+/// The activation list of the running context. It stays the same for the whole
+/// run of a generated function, which links its own [`exc::Activation`] into it.
 #[no_mangle]
-pub extern "C" fn hydro_frame_enter_full(
-    meta: *const c_uchar,
-    base: *mut i64,
-    capacity: usize,
-    sp: usize,
-    stack_high: usize,
-) -> usize {
-    exc::frame_enter_full(meta, base, capacity, sp, stack_high)
+pub extern "C" fn hydro_frame_stack() -> *mut exc::FrameStack {
+    exc::current_frame_stack()
 }
 
-/// Fused generated-code frame exit: runs the activation leave semantics and
-/// unregisters the precise shadow frame identified by `token` (ignoring the
-/// high recursion-limit bit). Must match [`hydro_frame_enter_full`].
+/// Entry of a generated function whose depth exceeds [`HYDRO_FRAME_LIMIT`].
+/// Returns `0`, or `1` with a pending `RecursionError` and nothing linked.
+///
+/// # Safety
+///
+/// `stack` comes from [`hydro_frame_stack`]; `activation` is the caller's
+/// filled record.
 #[no_mangle]
-pub extern "C" fn hydro_frame_leave_pop(token: usize) {
-    exc::frame_leave_pop(token);
+pub unsafe extern "C" fn hydro_frame_enter_slow(
+    stack: *mut exc::FrameStack,
+    activation: *mut exc::Activation,
+) -> i64 {
+    // SAFETY: caller contract.
+    i64::from(!unsafe { exc::frame_enter_slow(stack, activation) })
+}
+
+/// Exit of a generated function that unwinds an exception, runs under a trace
+/// hook or whose activation was observed.
+///
+/// # Safety
+///
+/// `stack` comes from [`hydro_frame_stack`] and the caller's activation is its
+/// innermost one.
+#[no_mangle]
+pub unsafe extern "C" fn hydro_frame_leave_slow(stack: *mut exc::FrameStack) {
+    // SAFETY: caller contract.
+    unsafe { exc::frame_leave_slow(stack) };
 }
 
 /// Binds the innermost activation to its live locals and code metadata.
@@ -2890,7 +2923,7 @@ pub extern "C" fn hydro_gc_collect() -> i64 {
 /// blocking operation, so native wrappers need not emit it themselves.
 #[no_mangle]
 pub extern "C" fn hydro_safepoint() {
-    heap::safepoint()
+    heap::program_safepoint()
 }
 
 /// Number of live heap objects registered for this thread, or for the

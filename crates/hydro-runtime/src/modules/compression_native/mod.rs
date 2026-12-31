@@ -42,10 +42,9 @@
 
 use super::ModuleDef;
 
-use std::collections::HashMap;
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::ptr;
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use num_bigint::BigInt;
 
@@ -581,52 +580,27 @@ enum Codec {
     LzmaDecompressor(LzmaDecompressorState),
 }
 
-// SAFETY: an entry is only touched while the registry mutex is held, so the
-// raw library pointers never cross threads unsynchronised.
+// SAFETY: a codec is only touched while its payload mutex is held, so the raw
+// library pointers never cross threads unsynchronised.
 unsafe impl Send for Codec {}
 
-struct Registry {
-    next_handle: u64,
-    codecs: HashMap<u64, Codec>,
-}
+impl value::NativePayload for Codec {
+    const ATTRIBUTE: &'static str = STREAM_ATTR;
 
-static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
-    Mutex::new(Registry {
-        next_handle: 1,
-        codecs: HashMap::new(),
-    })
-});
-
-fn registry() -> MutexGuard<'static, Registry> {
-    REGISTRY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Stores `codec` and returns its handle.
-fn register(codec: Codec) -> u64 {
-    let mut registry = registry();
-    let handle = registry.next_handle;
-    registry.next_handle = handle.wrapping_add(1).max(1);
-    registry.codecs.insert(handle, codec);
-    handle
-}
-
-/// Reads the registry handle stored on a codec instance.
-fn handle_of(instance: i64) -> Result<u64, i64> {
-    match value::instance_attr(instance, STREAM_ATTR).and_then(value::as_integer) {
-        Some(handle) if handle > 0 => Ok(handle as u64),
-        _ => Err(inconsistent_state()),
+    fn external_bytes(&self) -> u64 {
+        // The memory the bzip2 and xz manuals give for the default levels.
+        match self {
+            Codec::Bz2Compressor(_) => 7_600_000,
+            Codec::Bz2Decompressor(_) => 3_700_000,
+            Codec::LzmaCompressor(_) => 94 << 20,
+            Codec::LzmaDecompressor(_) => 9 << 20,
+        }
     }
 }
 
-/// Attaches `handle` to a freshly created instance.
-fn attach_handle(instance: i64, handle: u64) {
-    value::instance_setattr(
-        instance,
-        STREAM_ATTR.to_string(),
-        int_constant(handle as i64),
-    );
+/// The codec stored on an instance.
+fn codec_of(instance: i64) -> Result<Arc<Mutex<Codec>>, i64> {
+    value::payload_of(instance).ok_or_else(inconsistent_state)
 }
 
 // -------------------------------------------------------------------------
@@ -1469,11 +1443,10 @@ fn init_bz2_compressor(instance: i64, compresslevel: i64) -> Result<(), i64> {
     // select libbzip2's default memory handling.
     let status = unsafe { BZ2_bzCompressInit(&mut *stream, level as c_int, 0, 0) };
     catch_bz2(status)?;
-    let handle = register(Codec::Bz2Compressor(Bz2CompressorState {
+    value::attach_payload(instance, Codec::Bz2Compressor(Bz2CompressorState {
         stream,
         flushed: false,
     }));
-    attach_handle(instance, handle);
     Ok(())
 }
 
@@ -1482,7 +1455,7 @@ fn init_bz2_decompressor(instance: i64) -> Result<(), i64> {
     // SAFETY: `stream` is a fresh zeroed `bz_stream`.
     let status = unsafe { BZ2_bzDecompressInit(&mut *stream, 0, 0) };
     catch_bz2(status)?;
-    let handle = register(Codec::Bz2Decompressor(Bz2DecompressorState {
+    value::attach_payload(instance, Codec::Bz2Decompressor(Bz2DecompressorState {
         stream,
         eof: false,
         needs_input: true,
@@ -1490,7 +1463,6 @@ fn init_bz2_decompressor(instance: i64) -> Result<(), i64> {
         unused: Vec::new(),
         input: Vec::new(),
     }));
-    attach_handle(instance, handle);
     store_bz2_attributes(instance, false, Vec::new(), true);
     Ok(())
 }
@@ -1645,11 +1617,10 @@ fn init_lzma_compressor(
     };
     let mut stream = new_lzma_stream();
     init_lzma_encoder(&mut stream, format, check, preset, filters)?;
-    let handle = register(Codec::LzmaCompressor(LzmaCompressorState {
+    value::attach_payload(instance, Codec::LzmaCompressor(LzmaCompressorState {
         stream,
         flushed: false,
     }));
-    attach_handle(instance, handle);
     Ok(())
 }
 
@@ -1676,7 +1647,7 @@ fn init_lzma_decompressor(
     }
     let mut stream = new_lzma_stream();
     let check = init_lzma_decoder(&mut stream, format, memlimit, filters)?;
-    let handle = register(Codec::LzmaDecompressor(LzmaDecompressorState {
+    value::attach_payload(instance, Codec::LzmaDecompressor(LzmaDecompressorState {
         stream,
         check,
         eof: false,
@@ -1684,7 +1655,6 @@ fn init_lzma_decompressor(
         unused: Vec::new(),
         input: Vec::new(),
     }));
-    attach_handle(instance, handle);
     store_lzma_attributes(instance, check, false, Vec::new(), true);
     Ok(())
 }
@@ -1776,14 +1746,14 @@ fn bz2_compress_method(args: &[i64]) -> i64 {
         Ok(data) => data,
         Err(error) => return error,
     };
-    let handle = match handle_of(instance) {
-        Ok(handle) => handle,
+    let codec = match codec_of(instance) {
+        Ok(codec) => codec,
         Err(error) => return error,
     };
-    let mut registry = registry();
+    let mut codec = value::lock_payload(&codec);
     let mut out = Vec::new();
-    let outcome = match registry.codecs.get_mut(&handle) {
-        Some(Codec::Bz2Compressor(state)) => {
+    let outcome = match &mut *codec {
+        Codec::Bz2Compressor(state) => {
             if state.flushed {
                 Err(value_error("Compressor has been flushed"))
             } else {
@@ -1792,7 +1762,7 @@ fn bz2_compress_method(args: &[i64]) -> i64 {
         }
         _ => Err(inconsistent_state()),
     };
-    drop(registry);
+    drop(codec);
     match outcome {
         Ok(()) => value::bytes_new(out),
         Err(error) => error,
@@ -1801,14 +1771,14 @@ fn bz2_compress_method(args: &[i64]) -> i64 {
 
 fn bz2_flush_method(args: &[i64]) -> i64 {
     let instance = argument(args, 0);
-    let handle = match handle_of(instance) {
-        Ok(handle) => handle,
+    let codec = match codec_of(instance) {
+        Ok(codec) => codec,
         Err(error) => return error,
     };
-    let mut registry = registry();
+    let mut codec = value::lock_payload(&codec);
     let mut out = Vec::new();
-    let outcome = match registry.codecs.get_mut(&handle) {
-        Some(Codec::Bz2Compressor(state)) => {
+    let outcome = match &mut *codec {
+        Codec::Bz2Compressor(state) => {
             if state.flushed {
                 Err(value_error("Repeated call to flush()"))
             } else {
@@ -1818,7 +1788,7 @@ fn bz2_flush_method(args: &[i64]) -> i64 {
         }
         _ => Err(inconsistent_state()),
     };
-    drop(registry);
+    drop(codec);
     match outcome {
         Ok(()) => value::bytes_new(out),
         Err(error) => error,
@@ -1837,9 +1807,9 @@ fn bz2_decompress_method(args: &[i64]) -> i64 {
     };
     // `BZ2Decompressor.__new__(BZ2Decompressor)` leaves the stream
     // uninitialised; CPython's empty-input call still returns b''.
-    let handle = match value::instance_attr(instance, STREAM_ATTR).and_then(value::as_integer) {
-        Some(handle) if handle > 0 => handle as u64,
-        _ => {
+    let codec = match value::payload_of::<Codec>(instance) {
+        Some(codec) => codec,
+        None => {
             if data.is_empty() && max_length < 0 {
                 return value::bytes_new(Vec::new());
             }
@@ -1847,10 +1817,10 @@ fn bz2_decompress_method(args: &[i64]) -> i64 {
         }
     };
     let (outcome, snapshot) = {
-        let mut registry = registry();
+        let mut codec = value::lock_payload(&codec);
         let mut out = Vec::new();
-        match registry.codecs.get_mut(&handle) {
-            Some(Codec::Bz2Decompressor(state)) => {
+        match &mut *codec {
+            Codec::Bz2Decompressor(state) => {
                 let outcome = if state.eof {
                     Err(eof_error("End of stream already reached"))
                 } else if state.failed {
@@ -1889,14 +1859,14 @@ fn lzma_compress_method(args: &[i64]) -> i64 {
         Ok(data) => data,
         Err(error) => return error,
     };
-    let handle = match handle_of(instance) {
-        Ok(handle) => handle,
+    let codec = match codec_of(instance) {
+        Ok(codec) => codec,
         Err(error) => return error,
     };
-    let mut registry = registry();
+    let mut codec = value::lock_payload(&codec);
     let mut out = Vec::new();
-    let outcome = match registry.codecs.get_mut(&handle) {
-        Some(Codec::LzmaCompressor(state)) => {
+    let outcome = match &mut *codec {
+        Codec::LzmaCompressor(state) => {
             if state.flushed {
                 Err(value_error("Compressor has been flushed"))
             } else {
@@ -1905,7 +1875,7 @@ fn lzma_compress_method(args: &[i64]) -> i64 {
         }
         _ => Err(inconsistent_state()),
     };
-    drop(registry);
+    drop(codec);
     match outcome {
         Ok(()) => value::bytes_new(out),
         Err(error) => error,
@@ -1914,14 +1884,14 @@ fn lzma_compress_method(args: &[i64]) -> i64 {
 
 fn lzma_flush_method(args: &[i64]) -> i64 {
     let instance = argument(args, 0);
-    let handle = match handle_of(instance) {
-        Ok(handle) => handle,
+    let codec = match codec_of(instance) {
+        Ok(codec) => codec,
         Err(error) => return error,
     };
-    let mut registry = registry();
+    let mut codec = value::lock_payload(&codec);
     let mut out = Vec::new();
-    let outcome = match registry.codecs.get_mut(&handle) {
-        Some(Codec::LzmaCompressor(state)) => {
+    let outcome = match &mut *codec {
+        Codec::LzmaCompressor(state) => {
             if state.flushed {
                 Err(value_error("Repeated call to flush()"))
             } else {
@@ -1931,7 +1901,7 @@ fn lzma_flush_method(args: &[i64]) -> i64 {
         }
         _ => Err(inconsistent_state()),
     };
-    drop(registry);
+    drop(codec);
     match outcome {
         Ok(()) => value::bytes_new(out),
         Err(error) => error,
@@ -1950,9 +1920,9 @@ fn lzma_decompress_method(args: &[i64]) -> i64 {
     };
     // `LZMADecompressor.__new__(LZMADecompressor)` leaves the stream
     // uninitialised; CPython's empty-input call still returns b''.
-    let handle = match value::instance_attr(instance, STREAM_ATTR).and_then(value::as_integer) {
-        Some(handle) if handle > 0 => handle as u64,
-        _ => {
+    let codec = match value::payload_of::<Codec>(instance) {
+        Some(codec) => codec,
+        None => {
             if data.is_empty() && max_length < 0 {
                 return value::bytes_new(Vec::new());
             }
@@ -1960,10 +1930,10 @@ fn lzma_decompress_method(args: &[i64]) -> i64 {
         }
     };
     let (outcome, snapshot) = {
-        let mut registry = registry();
+        let mut codec = value::lock_payload(&codec);
         let mut out = Vec::new();
-        match registry.codecs.get_mut(&handle) {
-            Some(Codec::LzmaDecompressor(state)) => {
+        match &mut *codec {
+            Codec::LzmaDecompressor(state) => {
                 let outcome = if state.eof {
                     Err(eof_error("Already at end of stream"))
                 } else {

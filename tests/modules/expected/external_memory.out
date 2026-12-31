@@ -1,0 +1,4 @@
+bytearray bounded True
+list bounded True
+bytes bounded True
+compressobj bounded True

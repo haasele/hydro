@@ -1,0 +1,11 @@
+asyncgen_hooks(firstiter=None, finalizer=None)
+[]
+['numbers']
+['numbers']
+['numbers'] []
+['numbers'] ['closed']
+['closed', 'slow closed']
+['slow closed']
+True True
+asyncgen_hooks(firstiter=None, finalizer=None)
+an error occurred during closing of asynchronous generator  ValueError('in close')

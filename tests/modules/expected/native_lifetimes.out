@@ -1,0 +1,17 @@
+zlib.compressobj True
+zlib.decompressobj True
+bz2 True
+lzma True
+expat True
+mimetypes True
+mmap True
+(b'ab', b'copy')
+['inner'] 1 0
+joined threads True
+unjoined threads True
+late False
+closure True
+('factor',) ('value', 'offset') scale
+3 7 name
+True True
+globals True

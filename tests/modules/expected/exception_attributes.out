@@ -1,0 +1,35 @@
+fn arg 5
+direct 5
+local 5 True 5
+builtin 5
+5 (None, None, None)
+bare 5 True
+gen 1
+stop 1
+tuple 5
+os 5 2
+base 5
+5 {'y': 5} {'y': 5} True True
+5 {'y': 5} {'y': 5} True True
+False
+{}
+'ValueError' object has no attribute 'zz'
+'ValueError' object has no attribute 'zz'
+{'__notes__': ['n']}
+n {}
+4 {}
+2 {'a': 1, 'b': 2}
+3 False
+{}
+__dict__ must be set to a dictionary, not a 'int'
+True ('v',)
+[1]
+['x'] {'__notes__': ['x']}
+False
+['x', 'y'] ['ValueError: 1\n', 'x\n', 'y\n']
+False
+['gn'] ['gn'] False
+['__class__', 'x']
+['__class__', 'args']
+['__class__', 'args']
+[]

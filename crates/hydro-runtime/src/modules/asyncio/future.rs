@@ -16,33 +16,9 @@ use crate::heap;
 use crate::value::{self, FALSE, NONE, TRUE};
 use hydro_ir::{MethodKind, ParamKind};
 
-/// Hidden instance-state attribute names. A leading NUL cannot occur in a
-/// Python identifier, so Python code cannot observe or mutate them.
-pub(crate) const FUT_STATE: &str = "\0aio_state";
-pub(crate) const FUT_RESULT: &str = "\0aio_result";
-pub(crate) const FUT_EXCEPTION: &str = "\0aio_exception";
-pub(crate) const FUT_EXCEPTION_TB: &str = "\0aio_exception_tb";
-pub(crate) const FUT_LOOP: &str = "\0aio_loop";
-pub(crate) const FUT_CALLBACKS: &str = "\0aio_callbacks";
-/// Fast single-callback storage: one pending `(fn, context)` pair kept in two
-/// hidden attributes avoids allocating a callback list for the common case.
-/// When a second callback is added the pair is promoted into `FUT_CALLBACKS`
-/// and these attributes are removed.
-pub(crate) const FUT_CALLBACK_FN: &str = "\0aio_callback_fn";
-pub(crate) const FUT_CALLBACK_CTX: &str = "\0aio_callback_ctx";
-pub(crate) const FUT_SOURCE_TB: &str = "\0aio_source_tb";
-pub(crate) const FUT_CANCEL_MSG: &str = "\0aio_cancel_msg";
-pub(crate) const FUT_CANCELLED_EXC: &str = "\0aio_cancelled_exc";
-pub(crate) const FUT_LOG_TB: &str = "\0aio_log_tb";
-pub(crate) const FUT_BLOCKING: &str = "\0aio_blocking";
-pub(crate) const FUT_AWAITED_BY: &str = "\0aio_awaited_by";
-pub(crate) const FUT_TASK_WAITER: &str = "\0aio_task_waiter";
+use super::state::{self, Field};
 
-/// Hidden state of a `FutureIter`: the future it is iterating, or `NONE` once
-/// the iterator has been cleared/closed.
-const FUTURE_ITER_FUTURE: &str = "\0aio_iter_future";
-
-/// Tagged integer values of [`FUT_STATE`].
+/// Tagged integer values of [`Field::State`].
 pub(crate) const FUTURE_PENDING: i64 = 0;
 pub(crate) const FUTURE_CANCELLED: i64 = 1;
 pub(crate) const FUTURE_FINISHED: i64 = 2;
@@ -140,9 +116,9 @@ impl Drop for StackRootGuard {
 }
 
 fn clear_single_callback_attrs(obj: i64) {
-    if value::instance_attr(obj, FUT_CALLBACK_FN).is_some() {
-        let _ = value::instance_remove_attr(obj, FUT_CALLBACK_FN);
-        let _ = value::instance_remove_attr(obj, FUT_CALLBACK_CTX);
+    if state::get(obj, Field::CallbackFn).is_some() {
+        state::remove(obj, Field::CallbackFn);
+        state::remove(obj, Field::CallbackCtx);
     }
 }
 
@@ -399,16 +375,16 @@ fn future_make_cancelled_error(obj: i64) -> i64 {
 // -------------------------------------------------------------------------
 
 pub(crate) fn future_alive(obj: i64) -> bool {
-    value::instance_attr(obj, FUT_LOOP).is_some_and(|loop_value| loop_value != NONE)
+    state::get(obj, Field::Loop).is_some_and(|loop_value| loop_value != NONE)
 }
 
-/// Reads `FUT_LOOP` and `FUT_STATE` under one attribute-table lock.
+/// Reads `Field::Loop` and `Field::State` under one attribute-table lock.
 ///
 /// Returns `(loop_value, state)`; a future without a live loop reports state
 /// `-1`, matching [`future_state`].
 pub(crate) fn future_state_and_loop(obj: i64) -> (i64, i64) {
     let mut out = [None, None];
-    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_STATE], &mut out);
+    state::get_all(obj, &[Field::Loop, Field::State], &mut out);
     let loop_value = out[0].unwrap_or(NONE);
     if loop_value == NONE {
         return (NONE, -1);
@@ -419,11 +395,11 @@ pub(crate) fn future_state_and_loop(obj: i64) -> (i64, i64) {
     (loop_value, state)
 }
 
-/// Reads `FUT_LOOP` and `FUT_BLOCKING` under one lock; the boolean reports
+/// Reads `Field::Loop` and `Field::Blocking` under one lock; the boolean reports
 /// `future_blocking_get(obj) == TRUE`.
 pub(crate) fn future_loop_and_blocking(obj: i64) -> (i64, bool) {
     let mut out = [None, None];
-    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_BLOCKING], &mut out);
+    state::get_all(obj, &[Field::Loop, Field::Blocking], &mut out);
     let loop_value = out[0].unwrap_or(NONE);
     let alive = out[0].is_some_and(|item| item != NONE);
     (loop_value, alive && out[1] == Some(TRUE))
@@ -434,61 +410,69 @@ pub(crate) fn future_state(obj: i64) -> i64 {
 }
 
 pub(crate) fn future_result_value(obj: i64) -> i64 {
-    value::instance_attr(obj, FUT_RESULT).unwrap_or(NONE)
+    state::get(obj, Field::Result).unwrap_or(NONE)
 }
 
 pub(crate) fn future_exception_value(obj: i64) -> i64 {
-    value::instance_attr(obj, FUT_EXCEPTION).unwrap_or(NONE)
+    state::get(obj, Field::Exception).unwrap_or(NONE)
 }
 
 pub(crate) fn future_loop_value(obj: i64) -> i64 {
-    value::instance_attr(obj, FUT_LOOP).unwrap_or(NONE)
+    state::get(obj, Field::Loop).unwrap_or(NONE)
 }
 
 pub(crate) fn future_cancel_message(obj: i64) -> i64 {
-    value::instance_attr(obj, FUT_CANCEL_MSG).unwrap_or(NONE)
+    state::get(obj, Field::CancelMsg).unwrap_or(NONE)
 }
 
 pub(crate) fn future_cancelled_exc_take(obj: i64) -> i64 {
-    let stored = value::instance_attr(obj, FUT_CANCELLED_EXC).unwrap_or(NONE);
+    let stored = state::get(obj, Field::CancelledExc).unwrap_or(NONE);
     if stored != NONE {
-        value::instance_setattr_str(obj, FUT_CANCELLED_EXC, NONE);
+        state::set(obj, Field::CancelledExc, NONE);
     }
     stored
 }
 
 /// Setter backing `_cancel_message` (stores any value verbatim).
 pub(crate) fn future_set_cancel_message(obj: i64, value: i64) -> i64 {
-    value::instance_setattr_str(obj, FUT_CANCEL_MSG, value);
+    state::set(obj, Field::CancelMsg, value);
     NONE
+}
+
+/// Whether an `await` already yielded this future to its task.
+#[inline]
+pub(crate) fn future_is_blocking(obj: i64) -> bool {
+    state::get(obj, Field::Blocking) == Some(TRUE)
+}
+
+#[inline]
+pub(crate) fn future_mark_blocking(obj: i64) {
+    state::set(obj, Field::Blocking, TRUE);
 }
 
 pub(crate) fn future_init_internal(obj: i64, loop_arg: i64) -> i64 {
     let root_buf = [obj, loop_arg, NONE, NONE];
     let _roots = StackRootGuard::push(&root_buf);
-    // Only the loop and the state are stored eagerly. Every other hidden
-    // attribute reads as its default (`None`/`False`) while absent, so a fresh
-    // future carries two attributes instead of twelve (each store costs a
-    // name allocation and a lock, and more than eight make the table build a
-    // name index per object). A repeated `__init__` removes whatever the
-    // earlier life left behind first.
-    if value::instance_has_reserved_attrs(obj) {
-        for name in [
-            FUT_RESULT,
-            FUT_EXCEPTION,
-            FUT_EXCEPTION_TB,
-            FUT_CALLBACKS,
-            FUT_CALLBACK_FN,
-            FUT_CALLBACK_CTX,
-            FUT_SOURCE_TB,
-            FUT_CANCEL_MSG,
-            FUT_CANCELLED_EXC,
-            FUT_LOG_TB,
-            FUT_BLOCKING,
-            FUT_AWAITED_BY,
-            FUT_TASK_WAITER,
+    // Every field but the loop and the state reads as its default
+    // (`None`/`False`) until it is set. A repeated `__init__` removes whatever
+    // the earlier life left behind first.
+    if state::get(obj, Field::State).is_some() {
+        for field in [
+            Field::Result,
+            Field::Exception,
+            Field::ExceptionTb,
+            Field::Callbacks,
+            Field::CallbackFn,
+            Field::CallbackCtx,
+            Field::SourceTb,
+            Field::CancelMsg,
+            Field::CancelledExc,
+            Field::LogTb,
+            Field::Blocking,
+            Field::AwaitedBy,
+            Field::TaskWaiter,
         ] {
-            value::instance_remove_attr(obj, name);
+            state::remove(obj, field);
         }
     }
     let loop_value = if loop_arg == NONE {
@@ -501,11 +485,11 @@ pub(crate) fn future_init_internal(obj: i64, loop_arg: i64) -> i64 {
         loop_arg
     };
     _roots.put(1, loop_value);
-    value::instance_set_attrs_str(
+    state::set_all(
         obj,
         &[
-            (FUT_STATE, tagged_int(FUTURE_PENDING)),
-            (FUT_LOOP, loop_value),
+            (Field::State, tagged_int(FUTURE_PENDING)),
+            (Field::Loop, loop_value),
         ],
     );
 
@@ -544,35 +528,10 @@ pub(crate) fn future_init_internal(obj: i64, loop_arg: i64) -> i64 {
             exc::clear();
         } else {
             _roots.put(3, captured);
-            value::instance_setattr_str(obj, FUT_SOURCE_TB, captured);
+            state::set(obj, Field::SourceTb, captured);
         }
     }
     NONE
-}
-
-/// Resets a private waiter Future back to pending for reuse by another
-/// internal wait. The Future is not exposed to Python code (`Lock` keeps it
-/// only in its waiter queue); all public fields return their pending defaults.
-pub(crate) fn future_reset_pending_for_reuse(obj: i64, loop_value: i64) -> bool {
-    if !is_exact_future(obj) {
-        return false;
-    }
-    clear_single_callback_attrs(obj);
-    value::instance_set_attrs_str(
-        obj,
-        &[
-            (FUT_STATE, tagged_int(FUTURE_PENDING)),
-            (FUT_LOOP, loop_value),
-            (FUT_RESULT, NONE),
-            (FUT_EXCEPTION, NONE),
-            (FUT_CALLBACKS, NONE),
-            (FUT_AWAITED_BY, NONE),
-            (FUT_TASK_WAITER, NONE),
-            (FUT_LOG_TB, FALSE),
-            (FUT_BLOCKING, FALSE),
-        ],
-    );
-    !exc::pending()
 }
 
 /// Attaches an exact Task as the Future's wakeup waiter without allocating a
@@ -582,14 +541,14 @@ pub(crate) fn future_add_task_waiter_internal(obj: i64, task: i64) -> i64 {
     let root_buf = [obj, task];
     let _roots = StackRootGuard::push(&root_buf);
     let mut out = [None, None, None, None, None];
-    value::instance_get_attrs(
+    state::get_all(
         obj,
         &[
-            FUT_LOOP,
-            FUT_STATE,
-            FUT_CALLBACKS,
-            FUT_TASK_WAITER,
-            FUT_CALLBACK_FN,
+            Field::Loop,
+            Field::State,
+            Field::Callbacks,
+            Field::TaskWaiter,
+            Field::CallbackFn,
         ],
         &mut out,
     );
@@ -604,18 +563,18 @@ pub(crate) fn future_add_task_waiter_internal(obj: i64, task: i64) -> i64 {
     {
         return FALSE;
     }
-    value::instance_setattr_str(obj, FUT_TASK_WAITER, task);
+    state::set(obj, Field::TaskWaiter, task);
     TRUE
 }
 
 pub(crate) fn future_finalize_internal(obj: i64) -> i64 {
     let mut out = [None, None, None];
-    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_LOG_TB, FUT_EXCEPTION], &mut out);
+    state::get_all(obj, &[Field::Loop, Field::LogTb, Field::Exception], &mut out);
     let loop_value = out[0].unwrap_or(NONE);
     if loop_value == NONE || out[1] != Some(TRUE) {
         return NONE;
     }
-    value::instance_setattr_str(obj, FUT_LOG_TB, FALSE);
+    state::set(obj, Field::LogTb, FALSE);
     let exception = out[2].unwrap_or(NONE);
     if exception == NONE {
         return NONE;
@@ -652,7 +611,7 @@ pub(crate) fn future_finalize_internal(obj: i64) -> i64 {
         (exception_key, exception),
         (future_key, obj),
     ];
-    let source_tb = value::instance_attr(obj, FUT_SOURCE_TB).unwrap_or(NONE);
+    let source_tb = state::get(obj, Field::SourceTb).unwrap_or(NONE);
     if source_tb != NONE {
         let source_key = value::str_alloc("source_traceback".to_string());
         heap::push_scoped_root(source_key);
@@ -680,9 +639,9 @@ pub(crate) fn future_finalize_internal(obj: i64) -> i64 {
 }
 
 pub(crate) fn future_make_cancelled_error_internal(obj: i64) -> i64 {
-    let stored = value::instance_attr(obj, FUT_CANCELLED_EXC).unwrap_or(NONE);
+    let stored = state::get(obj, Field::CancelledExc).unwrap_or(NONE);
     if stored != NONE {
-        value::instance_setattr_str(obj, FUT_CANCELLED_EXC, NONE);
+        state::set(obj, Field::CancelledExc, NONE);
         return stored;
     }
     let root_buf = [obj];
@@ -693,12 +652,12 @@ pub(crate) fn future_make_cancelled_error_internal(obj: i64) -> i64 {
 fn future_cancel_pending(obj: i64, msg: i64) -> i64 {
     let root_buf = [obj, msg];
     let _roots = StackRootGuard::push(&root_buf);
-    value::instance_set_attrs_str(
+    state::set_all(
         obj,
         &[
-            (FUT_LOG_TB, FALSE),
-            (FUT_STATE, tagged_int(FUTURE_CANCELLED)),
-            (FUT_CANCEL_MSG, msg),
+            (Field::LogTb, FALSE),
+            (Field::State, tagged_int(FUTURE_CANCELLED)),
+            (Field::CancelMsg, msg),
         ],
     );
     future_schedule_callbacks_internal(obj);
@@ -710,7 +669,7 @@ fn future_cancel_pending(obj: i64, msg: i64) -> i64 {
 
 pub(crate) fn future_cancel_internal(obj: i64, msg: i64) -> i64 {
     if future_state(obj) != FUTURE_PENDING {
-        value::instance_setattr_str(obj, FUT_LOG_TB, FALSE);
+        state::set(obj, Field::LogTb, FALSE);
         return FALSE;
     }
     future_cancel_pending(obj, msg)
@@ -719,11 +678,11 @@ pub(crate) fn future_cancel_internal(obj: i64, msg: i64) -> i64 {
 fn future_set_result_pending(obj: i64, result: i64) -> i64 {
     let root_buf = [obj, result];
     let _roots = StackRootGuard::push(&root_buf);
-    value::instance_set_attrs_str(
+    state::set_all(
         obj,
         &[
-            (FUT_RESULT, result),
-            (FUT_STATE, tagged_int(FUTURE_FINISHED)),
+            (Field::Result, result),
+            (Field::State, tagged_int(FUTURE_FINISHED)),
         ],
     );
     future_schedule_callbacks_internal(obj);
@@ -801,32 +760,71 @@ fn future_set_exception_pending(obj: i64, exception: i64) -> i64 {
     if traceback != NONE {
         _roots.put(4, traceback);
     }
-    value::instance_set_attrs_str(
+    state::set_all(
         obj,
         &[
-            (FUT_EXCEPTION, exception_value),
-            (FUT_EXCEPTION_TB, traceback),
-            (FUT_STATE, tagged_int(FUTURE_FINISHED)),
+            (Field::Exception, exception_value),
+            (Field::ExceptionTb, traceback),
+            (Field::State, tagged_int(FUTURE_FINISHED)),
         ],
     );
     future_schedule_callbacks_internal(obj);
     if exc::pending() {
         return NONE;
     }
-    value::instance_setattr_str(obj, FUT_LOG_TB, TRUE);
+    state::set(obj, Field::LogTb, TRUE);
     NONE
 }
 
+/// Whether `obj.result()` is the native method, so that its outcome can be
+/// read directly. True for subclasses that leave it alone (gather's future).
+pub(crate) fn has_stock_result(obj: i64) -> bool {
+    if is_exact_future(obj) || super::task::is_exact_task(obj) {
+        return true;
+    }
+    let method = |class| match value::class_lookup(class, "result") {
+        Some(value::ClassEntry::Method(_, function)) => Some(function),
+        _ => None,
+    };
+    is_future_instance(obj)
+        && value::instance_class_value(obj)
+            .and_then(method)
+            .is_some_and(|own| method(future_class()) == Some(own))
+}
+
+/// What a finished future delivers.
+pub(crate) enum Outcome {
+    Value(i64),
+    /// The stored exception, not raised yet: a caller that throws it into a
+    /// coroutine must not leave its own frame in the traceback.
+    Error(i64),
+    /// The future has no outcome; the reason is pending.
+    Unavailable,
+}
+
 pub(crate) fn future_get_result_internal(obj: i64) -> i64 {
+    match future_outcome(obj) {
+        Outcome::Value(result) => result,
+        Outcome::Error(error) => {
+            let root_buf = [error];
+            let _roots = StackRootGuard::push(&root_buf);
+            exc::raise_value(error)
+        }
+        Outcome::Unavailable => NONE,
+    }
+}
+
+pub(crate) fn future_outcome(obj: i64) -> Outcome {
     let mut out = [None, None, None, None, None];
-    value::instance_get_attrs(
+    state::get_all(
         obj,
-        &[FUT_LOOP, FUT_STATE, FUT_RESULT, FUT_EXCEPTION, FUT_EXCEPTION_TB],
+        &[Field::Loop, Field::State, Field::Result, Field::Exception, Field::ExceptionTb],
         &mut out,
     );
     let loop_value = out[0].unwrap_or(NONE);
     if loop_value == NONE {
-        return raise_invalid_state("Future object is not initialized.");
+        raise_invalid_state("Future object is not initialized.");
+        return Outcome::Unavailable;
     }
     let state = out[1]
         .and_then(value::as_integer)
@@ -834,33 +832,30 @@ pub(crate) fn future_get_result_internal(obj: i64) -> i64 {
     if state == FUTURE_CANCELLED {
         let error = future_make_cancelled_error_internal(obj);
         if exc::pending() {
-            return NONE;
+            return Outcome::Unavailable;
         }
-        let root_buf = [obj, error];
-        let _roots = StackRootGuard::push(&root_buf);
-        return exc::raise_value(error);
+        return Outcome::Error(error);
     }
     if state != FUTURE_FINISHED {
-        return raise_invalid_state("Result is not set.");
+        raise_invalid_state("Result is not set.");
+        return Outcome::Unavailable;
     }
-    value::instance_setattr_str(obj, FUT_LOG_TB, FALSE);
+    state::set(obj, Field::LogTb, FALSE);
     let exception = out[3].unwrap_or(NONE);
     if exception != NONE {
         let traceback = out[4].unwrap_or(NONE);
         if value::exception_data(exception).is_some() {
             exc::set_exception_traceback(exception, traceback);
         }
-        value::instance_setattr_str(obj, FUT_EXCEPTION_TB, NONE);
-        let root_buf = [exception];
-        let _roots = StackRootGuard::push(&root_buf);
-        return exc::raise_value(exception);
+        state::set(obj, Field::ExceptionTb, NONE);
+        return Outcome::Error(exception);
     }
-    out[2].unwrap_or(NONE)
+    Outcome::Value(out[2].unwrap_or(NONE))
 }
 
 pub(crate) fn future_get_exception_internal(obj: i64) -> i64 {
     let mut out = [None, None, None];
-    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_STATE, FUT_EXCEPTION], &mut out);
+    state::get_all(obj, &[Field::Loop, Field::State, Field::Exception], &mut out);
     let loop_value = out[0].unwrap_or(NONE);
     if loop_value == NONE {
         return raise_invalid_state("Future object is not initialized.");
@@ -882,7 +877,7 @@ pub(crate) fn future_get_exception_internal(obj: i64) -> i64 {
     }
     let exception = out[2].unwrap_or(NONE);
     if exception != NONE {
-        value::instance_setattr_str(obj, FUT_LOG_TB, FALSE);
+        state::set(obj, Field::LogTb, FALSE);
         return exception;
     }
     NONE
@@ -892,9 +887,9 @@ pub(crate) fn future_add_done_callback_internal(obj: i64, fn_val: i64, context: 
     let root_buf = [obj, fn_val, context, NONE];
     let _roots = StackRootGuard::push(&root_buf);
     let mut out = [None, None, None, None, None];
-    value::instance_get_attrs(
+    state::get_all(
         obj,
-        &[FUT_LOOP, FUT_STATE, FUT_CALLBACKS, FUT_CALLBACK_FN, FUT_CALLBACK_CTX],
+        &[Field::Loop, Field::State, Field::Callbacks, Field::CallbackFn, Field::CallbackCtx],
         &mut out,
     );
     let loop_value = out[0].unwrap_or(NONE);
@@ -933,15 +928,15 @@ pub(crate) fn future_add_done_callback_internal(obj: i64, fn_val: i64, context: 
         let old_ctx = out[4].unwrap_or(NONE);
         let list = value::list_new(vec![old_fn, old_ctx, fn_val, context_value]);
         _roots.put(3, list);
-        value::instance_setattr_str(obj, FUT_CALLBACKS, list);
+        state::set(obj, Field::Callbacks, list);
         clear_single_callback_attrs(obj);
         NONE
     } else {
-        value::instance_set_attrs_str(
+        state::set_all(
             obj,
             &[
-                (FUT_CALLBACK_FN, fn_val),
-                (FUT_CALLBACK_CTX, context_value),
+                (Field::CallbackFn, fn_val),
+                (Field::CallbackCtx, context_value),
             ],
         );
         NONE
@@ -952,14 +947,14 @@ pub(crate) fn future_remove_done_callback_internal(obj: i64, fn_val: i64) -> i64
     let root_buf = [obj, fn_val, NONE, NONE, NONE];
     let _roots = StackRootGuard::push(&root_buf);
     let mut out = [None, None, None, None, None];
-    value::instance_get_attrs(
+    state::get_all(
         obj,
         &[
-            FUT_LOOP,
-            FUT_CALLBACKS,
-            FUT_TASK_WAITER,
-            FUT_CALLBACK_FN,
-            FUT_CALLBACK_CTX,
+            Field::Loop,
+            Field::Callbacks,
+            Field::TaskWaiter,
+            Field::CallbackFn,
+            Field::CallbackCtx,
         ],
         &mut out,
     );
@@ -971,7 +966,7 @@ pub(crate) fn future_remove_done_callback_internal(obj: i64, fn_val: i64) -> i64
     if task_waiter != NONE {
         if let Some(receiver) = super::task::wakeup_callback_task(fn_val) {
             if crate::core::ops::identical(receiver, task_waiter) {
-                value::instance_setattr_str(obj, FUT_TASK_WAITER, NONE);
+                state::set(obj, Field::TaskWaiter, NONE);
                 removed = 1;
             }
         }
@@ -998,7 +993,7 @@ pub(crate) fn future_remove_done_callback_internal(obj: i64, fn_val: i64) -> i64
             removed += 1;
             // Mirror the list path: the snapshot decision overwrites any
             // re-entrant mutation the equality hook performed.
-            value::instance_setattr_str(obj, FUT_CALLBACKS, NONE);
+            state::set(obj, Field::Callbacks, NONE);
             clear_single_callback_attrs(obj);
             return tagged_int(removed);
         }
@@ -1007,7 +1002,7 @@ pub(crate) fn future_remove_done_callback_internal(obj: i64, fn_val: i64) -> i64
         }
         let list = value::list_new(vec![single_fn, single_ctx]);
         _roots.put(2, list);
-        value::instance_setattr_str(obj, FUT_CALLBACKS, list);
+        state::set(obj, Field::Callbacks, list);
         clear_single_callback_attrs(obj);
         return tagged_int(removed);
     }
@@ -1048,11 +1043,11 @@ pub(crate) fn future_remove_done_callback_internal(obj: i64, fn_val: i64) -> i64
         return tagged_int(0);
     }
     if kept.is_empty() {
-        value::instance_setattr_str(obj, FUT_CALLBACKS, NONE);
+        state::set(obj, Field::Callbacks, NONE);
     } else {
         let list = value::list_new(kept);
         _roots.put(2, list);
-        value::instance_setattr_str(obj, FUT_CALLBACKS, list);
+        state::set(obj, Field::Callbacks, list);
     }
     tagged_int(removed)
 }
@@ -1063,15 +1058,15 @@ pub(crate) fn future_schedule_callbacks_internal(obj: i64) -> i64 {
     super::task::task_unregister_if_task(obj);
 
     let mut out = [None, None, None, None, None, None];
-    value::instance_get_attrs(
+    state::get_all(
         obj,
         &[
-            FUT_CALLBACKS,
-            FUT_LOOP,
-            FUT_TASK_WAITER,
-            FUT_CALLBACK_FN,
-            FUT_CALLBACK_CTX,
-            FUT_STATE,
+            Field::Callbacks,
+            Field::Loop,
+            Field::TaskWaiter,
+            Field::CallbackFn,
+            Field::CallbackCtx,
+            Field::State,
         ],
         &mut out,
     );
@@ -1090,14 +1085,14 @@ pub(crate) fn future_schedule_callbacks_internal(obj: i64) -> i64 {
     _roots.put(4, single_ctx);
     _roots.put(5, callbacks);
     if task_waiter != NONE {
-        value::instance_setattr_str(obj, FUT_TASK_WAITER, NONE);
+        state::set(obj, Field::TaskWaiter, NONE);
         let _ = super::task::schedule_task_wakeup(loop_value, task_waiter, obj);
         if exc::pending() {
             return NONE;
         }
     }
     if callbacks != NONE {
-        value::instance_setattr_str(obj, FUT_CALLBACKS, NONE);
+        state::set(obj, Field::Callbacks, NONE);
         let mut step_handle_reused = false;
         if let Some(items) = value::as_list(callbacks) {
             let mut index = 0;
@@ -1154,9 +1149,9 @@ pub(crate) fn future_awaited_by_add_internal(fut: i64, waiter: i64) -> i64 {
     if !is_future_instance(fut) || !is_future_instance(waiter) {
         return NONE;
     }
-    let current = value::instance_attr(fut, FUT_AWAITED_BY).unwrap_or(NONE);
+    let current = state::get(fut, Field::AwaitedBy).unwrap_or(NONE);
     if current == NONE {
-        value::instance_setattr_str(fut, FUT_AWAITED_BY, waiter);
+        state::set(fut, Field::AwaitedBy, waiter);
         return NONE;
     }
     if value::is_plain_set(current) {
@@ -1168,7 +1163,7 @@ pub(crate) fn future_awaited_by_add_internal(fut: i64, waiter: i64) -> i64 {
         return NONE;
     }
     _roots.put(2, set);
-    value::instance_setattr_str(fut, FUT_AWAITED_BY, set);
+    state::set(fut, Field::AwaitedBy, set);
     NONE
 }
 
@@ -1178,12 +1173,12 @@ pub(crate) fn future_awaited_by_discard_internal(fut: i64, waiter: i64) -> i64 {
     if !is_future_instance(fut) || !is_future_instance(waiter) {
         return NONE;
     }
-    let current = value::instance_attr(fut, FUT_AWAITED_BY).unwrap_or(NONE);
+    let current = state::get(fut, Field::AwaitedBy).unwrap_or(NONE);
     if current == NONE {
         return NONE;
     }
     if current == waiter {
-        value::instance_setattr_str(fut, FUT_AWAITED_BY, NONE);
+        state::set(fut, Field::AwaitedBy, NONE);
         return NONE;
     }
     if value::is_plain_set(current) {
@@ -1201,7 +1196,7 @@ pub(crate) fn future_awaited_by_discard_internal(fut: i64, waiter: i64) -> i64 {
 }
 
 pub(crate) fn future_awaited_by_get(obj: i64) -> i64 {
-    let current = value::instance_attr(obj, FUT_AWAITED_BY).unwrap_or(NONE);
+    let current = state::get(obj, Field::AwaitedBy).unwrap_or(NONE);
     if current == NONE {
         return NONE;
     }
@@ -1232,13 +1227,13 @@ pub(crate) fn future_blocking_set(obj: i64, value: i64) -> i64 {
     if exc::pending() {
         return NONE;
     }
-    value::instance_setattr_str(obj, FUT_BLOCKING, if is_true { TRUE } else { FALSE });
+    state::set(obj, Field::Blocking, if is_true { TRUE } else { FALSE });
     NONE
 }
 
 pub(crate) fn future_log_traceback_get(obj: i64) -> i64 {
     let mut out = [None, None];
-    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_LOG_TB], &mut out);
+    state::get_all(obj, &[Field::Loop, Field::LogTb], &mut out);
     if !out[0].is_some_and(|item| item != NONE) {
         return exc::raise_with_message(RUNTIME_ERROR, "Future object is not initialized.");
     }
@@ -1259,7 +1254,7 @@ pub(crate) fn future_log_traceback_set(obj: i64, value: i64) -> i64 {
     if is_true {
         return exc::raise_with_message(VALUE_ERROR, "_log_traceback can only be set to False");
     }
-    value::instance_setattr_str(obj, FUT_LOG_TB, FALSE);
+    state::set(obj, Field::LogTb, FALSE);
     NONE
 }
 
@@ -1450,6 +1445,7 @@ pub(crate) fn future_class() -> i64 {
 
     let class = value::class_new_full("Future".to_string(), NONE, methods, attrs);
     if class != NONE && !exc::pending() {
+        value::class_reserve_native_fields(class);
         globals::registry_set(FUTURE_KEY, class);
         FUTURE_CLASS_CACHE.with(|cell| cell.set((heap::generation(), class)));
     }
@@ -1477,7 +1473,7 @@ extern "C" fn future_cancel_entry(argv: *const i64) -> i64 {
         return NONE;
     }
     if state != FUTURE_PENDING {
-        value::instance_setattr_str(obj, FUT_LOG_TB, FALSE);
+        state::set(obj, Field::LogTb, FALSE);
         return FALSE;
     }
     future_cancel_pending(obj, msg)
@@ -1630,7 +1626,7 @@ extern "C" fn future_result_get_entry(argv: *const i64) -> i64 {
     // SAFETY: the property binder passes `[self]`.
     let obj = unsafe { *argv };
     let mut out = [None, None];
-    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_RESULT], &mut out);
+    state::get_all(obj, &[Field::Loop, Field::Result], &mut out);
     if !out[0].is_some_and(|item| item != NONE) {
         return exc::raise_with_message(RUNTIME_ERROR, "Future object is not initialized.");
     }
@@ -1641,7 +1637,7 @@ extern "C" fn future_exception_get_entry(argv: *const i64) -> i64 {
     // SAFETY: the property binder passes `[self]`.
     let obj = unsafe { *argv };
     let mut out = [None, None];
-    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_EXCEPTION], &mut out);
+    state::get_all(obj, &[Field::Loop, Field::Exception], &mut out);
     if !out[0].is_some_and(|item| item != NONE) {
         return exc::raise_with_message(RUNTIME_ERROR, "Future object is not initialized.");
     }
@@ -1651,49 +1647,53 @@ extern "C" fn future_exception_get_entry(argv: *const i64) -> i64 {
 extern "C" fn future_loop_get_entry(argv: *const i64) -> i64 {
     // SAFETY: the property binder passes `[self]`.
     let obj = unsafe { *argv };
-    value::instance_attr(obj, FUT_LOOP).unwrap_or(NONE)
+    state::get(obj, Field::Loop).unwrap_or(NONE)
 }
 
 extern "C" fn future_callbacks_get_entry(argv: *const i64) -> i64 {
     // SAFETY: the property binder passes `[self]`.
     let obj = unsafe { *argv };
-    let mut out = [None, None, None, None];
-    value::instance_get_attrs(
+    let mut out = [None, None, None, None, None];
+    state::get_all(
         obj,
-        &[FUT_LOOP, FUT_CALLBACKS, FUT_CALLBACK_FN, FUT_CALLBACK_CTX],
+        &[
+            Field::Loop,
+            Field::Callbacks,
+            Field::CallbackFn,
+            Field::CallbackCtx,
+            Field::TaskWaiter,
+        ],
         &mut out,
     );
     if !out[0].is_some_and(|item| item != NONE) {
         return exc::raise_with_message(RUNTIME_ERROR, "Future object is not initialized.");
     }
-    let callbacks = out[1].unwrap_or(NONE);
-    if callbacks == NONE {
-        let Some(single_fn) = out[2] else {
-            return NONE;
-        };
-        let single_ctx = out[3].unwrap_or(NONE);
-        let root_buf = [obj, single_fn, single_ctx, NONE];
-        let _roots = StackRootGuard::push(&root_buf);
-        let tuple = value::tuple_new(vec![single_fn, single_ctx]);
-        _roots.put(3, tuple);
-        return value::list_new(vec![tuple]);
+    let mark = heap::root_values(&[obj]);
+    // Callback and context alternate, in the order they will run.
+    let mut callbacks = Vec::new();
+    if let Some(task) = out[4].filter(|&task| task != NONE) {
+        callbacks.extend(super::task::wakeup_and_context(task));
     }
-    let root_buf = [obj, callbacks];
-    let _roots = StackRootGuard::push(&root_buf);
-    let Some(items) = value::as_list(callbacks) else {
-        return NONE;
+    match out[1].and_then(value::as_list) {
+        Some(items) => callbacks.extend_from_slice(items),
+        None => callbacks.extend(out[2].map(|function| [function, out[3].unwrap_or(NONE)]).into_iter().flatten()),
+    }
+    let extra = heap::root_values(&callbacks);
+    let pairs: Vec<i64> = callbacks
+        .as_chunks::<2>().0.iter()
+        .map(|pair| {
+            let pair = value::tuple_new(pair.to_vec());
+            heap::push_scoped_root(pair);
+            pair
+        })
+        .collect();
+    let result = if pairs.is_empty() {
+        NONE
+    } else {
+        value::list_new(pairs)
     };
-    let mut tuples = Vec::with_capacity(items.len() / 2);
-    let mut index = 0;
-    let tuple_mark = heap::root_values(&[]);
-    while index + 1 < items.len() {
-        let tuple = value::tuple_new(vec![items[index], items[index + 1]]);
-        heap::push_scoped_root(tuple);
-        tuples.push(tuple);
-        index += 2;
-    }
-    let result = value::list_new(tuples);
-    heap::release_roots(tuple_mark);
+    heap::release_roots(extra);
+    heap::release_roots(mark);
     result
 }
 
@@ -1712,7 +1712,7 @@ extern "C" fn future_source_traceback_get_entry(argv: *const i64) -> i64 {
     // SAFETY: the property binder passes `[self]`.
     let obj = unsafe { *argv };
     let mut out = [None, None];
-    value::instance_get_attrs(obj, &[FUT_LOOP, FUT_SOURCE_TB], &mut out);
+    state::get_all(obj, &[Field::Loop, Field::SourceTb], &mut out);
     if !out[0].is_some_and(|item| item != NONE) {
         return NONE;
     }
@@ -1721,7 +1721,7 @@ extern "C" fn future_source_traceback_get_entry(argv: *const i64) -> i64 {
 
 extern "C" fn future_cancel_message_get_entry(argv: *const i64) -> i64 {
     // SAFETY: the property binder passes `[self]`.
-    value::instance_attr(unsafe { *argv }, FUT_CANCEL_MSG).unwrap_or(NONE)
+    state::get(unsafe { *argv }, Field::CancelMsg).unwrap_or(NONE)
 }
 
 extern "C" fn future_cancel_message_set_entry(argv: *const i64) -> i64 {
@@ -1793,6 +1793,7 @@ fn future_iter_class() -> i64 {
     )];
     let class = value::class_new_full("FutureIter".to_string(), NONE, methods, attrs);
     if class != NONE && !exc::pending() {
+        value::class_reserve_native_fields(class);
         globals::registry_set(FUTURE_ITER_KEY, class);
     }
     class
@@ -1813,12 +1814,12 @@ fn future_iter_new(fut: i64) -> i64 {
     heap::push_scoped_root(class);
     let iterator = value::instance_new(class);
     heap::push_scoped_root(iterator);
-    value::instance_setattr_str(iterator, FUTURE_ITER_FUTURE, fut);
+    state::set(iterator, Field::IterFuture, fut);
     iterator
 }
 
 fn future_iter_future(iterator: i64) -> i64 {
-    value::instance_attr(iterator, FUTURE_ITER_FUTURE).unwrap_or(NONE)
+    state::get(iterator, Field::IterFuture).unwrap_or(NONE)
 }
 
 fn future_iter_step(iterator: i64) -> i64 {
@@ -1830,7 +1831,7 @@ fn future_iter_step(iterator: i64) -> i64 {
     let state = future_state(future);
     if state == FUTURE_PENDING {
         if future_blocking_get(future) != TRUE {
-            value::instance_setattr_str(future, FUT_BLOCKING, TRUE);
+            state::set(future, Field::Blocking, TRUE);
             return future;
         }
         return exc::raise_with_message(RUNTIME_ERROR, "await wasn't used with future");
@@ -1860,7 +1861,7 @@ extern "C" fn future_iter_send_entry(argv: *const i64) -> i64 {
 extern "C" fn future_iter_close_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     let iterator = unsafe { *argv };
-    value::instance_setattr_str(iterator, FUTURE_ITER_FUTURE, NONE);
+    state::set(iterator, Field::IterFuture, NONE);
     NONE
 }
 
@@ -1975,7 +1976,7 @@ fn future_iter_throw(iterator: i64, args: i64) -> i64 {
         );
     }
 
-    value::instance_setattr_str(iterator, FUTURE_ITER_FUTURE, NONE);
+    state::set(iterator, Field::IterFuture, NONE);
     exc::raise_value(exception_value)
 }
 

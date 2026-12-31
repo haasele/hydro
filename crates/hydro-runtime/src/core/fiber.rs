@@ -369,21 +369,20 @@ struct AlignedStack {
     len: usize,
 }
 
-/// Bytes currently held by live fiber stacks, process-wide.
-///
-/// Fiber stacks are 1 MiB each and are not heap objects, so the collector's
-/// object-count threshold alone would let thousands of abandoned generators
-/// pin gigabytes before a collection. The allocation policy adds this counter
-/// to its trigger (see `HeapState::collection_due`).
-static LIVE_STACK_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Memory a suspended fiber is expected to hold. A stack reserves 1 MiB of
+/// address space, but only the pages its frames touched are resident; counting
+/// the reservation made 2000 sleeping tasks look like 2 GB of garbage.
+const RESIDENT_STACK_BYTES: u64 = 16 * 1024;
 /// Number of live fiber stacks, process-wide.
 static LIVE_STACKS: AtomicU64 = AtomicU64::new(0);
 /// Unraisable reports emitted by finalizers ("Exception ignored in: ...").
 static UNRAISABLE_REPORTS: AtomicU64 = AtomicU64::new(0);
 
-/// Bytes held by all live fiber stacks.
+/// Bytes the collector charges for all live fiber stacks. Stacks are not heap
+/// objects, so the object count alone would let abandoned generators pile up
+/// (see `HeapState::collection_due`).
 pub(crate) fn live_stack_bytes() -> u64 {
-    LIVE_STACK_BYTES.load(Ordering::Relaxed)
+    live_stack_count() * RESIDENT_STACK_BYTES
 }
 
 /// Number of fiber stacks currently allocated.
@@ -500,20 +499,34 @@ fn return_stack_to_pool_or_unmap(address: usize) {
     unsafe { libc::munmap(address as *mut libc::c_void, FIBER_STACK_SIZE) };
 }
 
+/// Upper bound for the frames between the top of a fiber stack and its body
+/// (about 750 bytes in a debug build).
+const ENTRY_FRAMES_SIZE: usize = 1024;
+
 impl AlignedStack {
     fn new(size: usize) -> Option<AlignedStack> {
-        // A pooled stack still holds the words of its previous owner below the
-        // new frames. That is harmless: the collector scans a suspended
-        // fiber only from its saved stack pointer upwards, and the generated
-        // frames are precise, so stale words never become roots.
+        // A pooled stack still holds the words of its previous owner. The
+        // collector scans a suspended fiber from its saved stack pointer
+        // upwards, and the runtime's own entry frames up there have slots they
+        // never write: a stale handle in one kept the previous generator alive,
+        // and a group of abandoned generators kept each other alive forever.
+        // Generated frames are precise, so clearing the entry frames is enough.
         if size == FIBER_STACK_SIZE {
             let mut address = take_cached_stack();
             if address == 0 {
                 address = lock_stack_pool().pop().unwrap_or(0);
             }
             if address != 0 {
-                LIVE_STACK_BYTES.fetch_add(size as u64, Ordering::Relaxed);
                 LIVE_STACKS.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: the pool only holds unused mappings of
+                // `FIBER_STACK_SIZE` bytes, and the range is their upper end.
+                unsafe {
+                    std::ptr::write_bytes(
+                        (address + size - ENTRY_FRAMES_SIZE) as *mut u8,
+                        0,
+                        ENTRY_FRAMES_SIZE,
+                    );
+                }
                 return Some(AlignedStack {
                     ptr: address as *mut u8,
                     len: size,
@@ -550,7 +563,6 @@ impl AlignedStack {
             libc::madvise(ptr, size, libc::MADV_NOHUGEPAGE);
         }
         let ptr = ptr.cast::<u8>();
-        LIVE_STACK_BYTES.fetch_add(size as u64, Ordering::Relaxed);
         LIVE_STACKS.fetch_add(1, Ordering::Relaxed);
         Some(AlignedStack { ptr, len: size })
     }
@@ -600,7 +612,6 @@ impl AlignedStack {
             // `release` runs at most once per allocation.
             unsafe { libc::munmap(self.ptr.cast(), self.len) };
         }
-        LIVE_STACK_BYTES.fetch_sub(self.len as u64, Ordering::Relaxed);
         LIVE_STACKS.fetch_sub(1, Ordering::Relaxed);
         self.ptr = std::ptr::null_mut();
         self.len = 0;
@@ -639,6 +650,10 @@ pub(crate) struct FiberState {
     /// the owning thread's published snapshot may read it. A suspended fiber
     /// (active == false) has a stable set that `trace` can mark directly.
     active: AtomicBool,
+    /// Set by the concurrent marker while it walks the suspended body's
+    /// activations, which live on the fiber's own stack: a resume waits for it
+    /// (see [`FiberState::activate`]).
+    scanning: AtomicBool,
     /// Value passed to `hydro_yield` at the last suspension.
     pub(crate) yielded: i64,
     /// Active `yield from` delegate (`gi_yieldfrom`), or `NONE` when the
@@ -664,6 +679,13 @@ pub(crate) struct FiberState {
     pub(crate) error: i64,
     /// The body has been resumed at least once.
     pub(crate) started: bool,
+    /// An async generator that has met [`asyncgen_hooks`] on its first use.
+    hooked: bool,
+    /// The `finalizer` hook this async generator took over, or `NONE`. The
+    /// collector calls it once instead of closing the generator.
+    finalizer: i64,
+    /// The `finalizer` hook ran; closing the generator is its business now.
+    finalizer_called: bool,
     /// The fiber is a generator-based coroutine: `@types.coroutine` marked the
     /// defining function (CPython's `CO_ITERABLE_COROUTINE`). Only such a
     /// generator may be awaited; a plain generator is an iterator, not an
@@ -872,9 +894,13 @@ impl FiberState {
             done: false,
             running: false,
             active: AtomicBool::new(false),
+            scanning: AtomicBool::new(false),
             yielded: NONE,
             yieldfrom: NONE,
             code: NONE,
+            hooked: false,
+            finalizer: NONE,
+            finalizer_called: false,
             origin: None,
             origin_object: NONE,
             result: NONE,
@@ -946,6 +972,7 @@ impl FiberState {
                 return false;
             };
             let (lo, hi) = (stack.low(), stack.high());
+            self.saved_frames.set_stack_low(stack.low());
             self.stack = stack;
             self.ctx = ctx;
             self.caller_ctx = caller_ctx;
@@ -1025,6 +1052,22 @@ impl FiberState {
         self.release_finished_storage();
     }
 
+    /// Claims the fiber's activations and roots for the body about to run.
+    ///
+    /// Marking starts with every thread stopped, so a resume that sees no
+    /// marking cannot race with a marker.
+    #[inline(always)]
+    fn activate(&self) {
+        if crate::heap::marking() {
+            self.active.store(true, Ordering::SeqCst);
+            while self.scanning.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
+        } else {
+            self.active.store(true, Ordering::Release);
+        }
+    }
+
     /// Detaches every `gi_frame` record exposed for this suspended fiber.
     ///
     /// The fibers' precise slots die with its stack, so the records must stop
@@ -1080,6 +1123,7 @@ impl FiberState {
                 .unwrap_or_else(|| "<hydro>".to_string()),
             first_line: std::sync::atomic::AtomicU32::new(first_line),
             line: std::sync::atomic::AtomicU32::new(first_line),
+            live_line: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             flags: std::sync::atomic::AtomicU32::new(CO_OPTIMIZED | CO_NEWLOCALS | kind_flag),
             argcount: std::sync::atomic::AtomicUsize::new(0),
             trace: std::sync::Mutex::new(NONE),
@@ -1169,6 +1213,7 @@ impl FiberState {
         mark(self.unstarted_frame);
         mark(self.code);
         mark(self.origin_object);
+        mark(self.finalizer);
         mark(self.result);
         mark(self.error);
         mark(self.sent);
@@ -1187,9 +1232,14 @@ impl FiberState {
                 mark(task);
             }
         }
-        if !self.active.load(Ordering::Acquire) {
+        self.scanning.store(true, Ordering::SeqCst);
+        if !self.active.load(Ordering::SeqCst) {
+            let mut generated = Vec::new();
+            self.saved_frames.append_roots(&mut generated);
+            roots::mark_precise(&generated, &[], mark);
             roots::mark_precise(self.saved_roots.frames(), self.saved_roots.ranges(), mark);
         }
+        self.scanning.store(false, Ordering::Release);
     }
 }
 
@@ -1464,6 +1514,12 @@ pub(crate) fn stack_headroom() -> Option<usize> {
     headroom_with(sp)
 }
 
+/// Lowest stack pointer that leaves [`STACK_RESERVE`] free in the running
+/// context, or 0 when its bounds are unknown.
+pub(crate) fn stack_limit() -> usize {
+    cached_stack_bounds().map_or(0, |(low, _)| low + STACK_RESERVE)
+}
+
 /// Whether at least `need` bytes of native stack remain in this context.
 /// Unknown bounds count as room: the depth counter still bounds the chain.
 #[inline]
@@ -1641,7 +1697,7 @@ unsafe fn finish_switch(ptr: *mut FiberState) {
         // records point at this stack, so detach them before clearing.
         (*ptr).yieldfrom = NONE;
         (*ptr).clear_exposed_frames();
-        (*ptr).saved_frames.clear();
+        (*ptr).saved_frames.abandon();
         // The context must never be resumed once the body returned. Save the
         // fiber's (dead) continuation into its own slot and switch to the
         // resumer (`caller_ctx`).
@@ -1824,7 +1880,7 @@ unsafe fn resume_generator_fast_bounds(ptr: *mut FiberState, value: i64) -> bool
         let previous_frames = exc::switch_frame_stack(&mut (*ptr).saved_frames);
         // From here the body mutates `saved_roots`; the concurrent marker must
         // use the owner thread's published snapshot instead of reading it.
-        (*ptr).active.store(true, Ordering::Release);
+        (*ptr).activate();
         switch_to_fiber(ptr);
         CURRENT.with(|cell| cell.set(outer));
         exc::restore_frame_stack(previous_frames);
@@ -1911,7 +1967,7 @@ pub(crate) unsafe fn resume_raw_slow(ptr: *mut FiberState, value: i64) -> bool {
         // activations are its own records at this point; the resumer link is
         // installed below only afterwards.
         if (*ptr).started && hooks_active_fast() {
-            let data = exc::top_frame_in(&mut (*ptr).saved_frames);
+            let data = exc::top_frame_in(&(*ptr).saved_frames);
             crate::core::trace::call_event_for(data);
         }
         // The fiber's stack and register contexts are lifetime roots
@@ -1999,7 +2055,7 @@ pub(crate) unsafe fn resume_raw_slow(ptr: *mut FiberState, value: i64) -> bool {
         };
         // From here the body mutates `saved_roots`; the concurrent marker must
         // use the owner thread's published snapshot instead of reading it.
-        (*ptr).active.store(true, Ordering::Release);
+        (*ptr).activate();
         // Resume: save the caller's continuation into `caller_ctx` and switch
         // to the fiber's `ctx` (the trampoline entry on first resume, the
         // suspension point afterwards).
@@ -2250,6 +2306,8 @@ pub(crate) fn code_value(value: i64) -> i64 {
             nlocals: 0,
             varnames: Vec::new(),
             source: None,
+            freevars: None,
+            body: None,
         });
         // The fiber now owns the only reference; storing it makes the edge
         // visible to the collector (`trace`) before any later allocation.
@@ -3359,17 +3417,100 @@ fn close_value_inner(generator: i64, collect_dropped: bool) -> i64 {
     }
 }
 
-/// Whether an unreachable generator still owes its `finally` blocks a run.
+/// The `sys.set_asyncgen_hooks` callables of one thread, or `NONE`.
+#[derive(Clone, Copy)]
+pub(crate) struct AsyncGenHooks {
+    pub(crate) firstiter: i64,
+    pub(crate) finalizer: i64,
+}
+
+/// The installed hooks and the persistent root slots that keep them alive.
+#[derive(Clone, Copy)]
+struct InstalledHooks {
+    generation: u64,
+    hooks: AsyncGenHooks,
+    slots: [usize; 2],
+}
+
+thread_local! {
+    static ASYNCGEN_HOOKS: std::cell::Cell<Option<InstalledHooks>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The calling thread's async-generator hooks.
+pub(crate) fn asyncgen_hooks() -> AsyncGenHooks {
+    ASYNCGEN_HOOKS
+        .with(std::cell::Cell::get)
+        .filter(|installed| installed.generation == crate::heap::generation())
+        .map_or(
+            AsyncGenHooks {
+                firstiter: NONE,
+                finalizer: NONE,
+            },
+            |installed| installed.hooks,
+        )
+}
+
+/// Installs the calling thread's hooks; `None` keeps the current one.
+pub(crate) fn set_asyncgen_hooks(firstiter: Option<i64>, finalizer: Option<i64>) {
+    let current = asyncgen_hooks();
+    let hooks = AsyncGenHooks {
+        firstiter: firstiter.unwrap_or(current.firstiter),
+        finalizer: finalizer.unwrap_or(current.finalizer),
+    };
+    let slots = [hooks.firstiter, hooks.finalizer].map(crate::heap::add_persistent_root);
+    let previous = ASYNCGEN_HOOKS.with(|cell| {
+        cell.replace(Some(InstalledHooks {
+            generation: crate::heap::generation(),
+            hooks,
+            slots,
+        }))
+    });
+    if let Some(previous) = previous.filter(|p| p.generation == crate::heap::generation()) {
+        let [firstiter, finalizer] = previous.slots;
+        crate::heap::release_persistent_root(finalizer, previous.hooks.finalizer);
+        crate::heap::release_persistent_root(firstiter, previous.hooks.firstiter);
+    }
+}
+
+/// First use of an async generator: it takes over the `finalizer` hook and is
+/// announced to `firstiter` (asyncio registers it with the running loop).
+/// Returns `false` with a pending exception when the hook raised.
+pub(crate) fn meet_asyncgen_hooks(agen: i64) -> bool {
+    let Some(ptr) = fiber_ptr(agen) else {
+        return true;
+    };
+    // SAFETY: `fiber_ptr` returned a live fiber payload owned by this thread.
+    if unsafe { std::mem::replace(&mut (*ptr).hooked, true) } {
+        return true;
+    }
+    let hooks = asyncgen_hooks();
+    if hooks.finalizer != NONE {
+        // SAFETY: as above.
+        unsafe { (*ptr).finalizer = hooks.finalizer };
+        crate::heap::write_barrier_edge(agen, hooks.finalizer);
+    }
+    if hooks.firstiter != NONE {
+        let _ = crate::builtins::call(hooks.firstiter, 1, &agen);
+    }
+    !exc::pending()
+}
+
+/// Whether an unreachable fiber still owes its `finally` blocks a run.
 ///
-/// The collector calls this on a candidate before finalizing it: a generator
-/// whose body started and has not finished must be closed (CPython's
-/// `_PyGen_Finalize`), while a never-started or finished fiber has nothing to
-/// run. Coroutines and async generators are not finalized this way.
+/// The collector calls this on a candidate before finalizing it: a fiber whose
+/// body started and has not finished must be closed (CPython's
+/// `_PyGen_Finalize`), while a never-started or finished one has nothing to
+/// run. Suspended coroutines are left to their event loop.
 pub(crate) fn needs_finalization(value: i64) -> bool {
     let Some(fiber) = value::as_fiber(value) else {
         return false;
     };
-    fiber.kind == FiberKind::Generator && fiber.started && !fiber.done && !fiber.running
+    fiber.kind != FiberKind::Coroutine
+        && fiber.started
+        && !fiber.done
+        && !fiber.running
+        && !fiber.finalizer_called
 }
 
 /// Runs `close()` semantics for a generator the collector found unreachable.
@@ -3386,7 +3527,21 @@ pub(crate) fn finalize_unreachable(value: i64) -> bool {
     // A collector-driven close never runs another collection: it is already
     // inside the finalizer drain (and might be running inside one).
     let _scope = CloseScope::enter();
-    close_value_inner(value, false);
+    let finalizer = fiber_ptr(value).map_or(NONE, |ptr| {
+        // SAFETY: `fiber_ptr` returned a live fiber payload owned by this
+        // thread.
+        unsafe {
+            (*ptr).finalizer_called = (*ptr).finalizer != NONE;
+            std::mem::replace(&mut (*ptr).finalizer, NONE)
+        }
+    });
+    if finalizer == NONE {
+        close_value_inner(value, false);
+    } else {
+        let roots = crate::heap::root_values(&[finalizer]);
+        let _ = crate::builtins::call(finalizer, 1, &value);
+        crate::heap::release_roots(roots);
+    }
     if exc::pending() {
         let error = exc::pending_value();
         let _ = exc::clear();
@@ -4397,16 +4552,16 @@ fn await_exact_future_inner(value: i64) -> i64 {
         if state == future::FUTURE_PENDING {
             // `future_state` only reports pending for a live future (it
             // returns -1 when the loop is absent), so reading/setting the
-            // blocking marker is a plain reserved-attribute access. This
+            // blocking marker is a plain field access. This
             // avoids the extra loop lookup, root scope and liveness re-check
             // of `future_blocking_get`/`future_blocking_set`.
-            if value::instance_attr(value, future::FUT_BLOCKING) == Some(value::TRUE) {
+            if future::future_is_blocking(value) {
                 // `FutureIter` refuses to yield the same future twice: the
                 // Task must have cleared the blocking marker when it registered
                 // the done callback.
                 return exc::raise_with_message(RUNTIME_ERROR, "await wasn't used with future");
             }
-            value::instance_setattr_str(value, future::FUT_BLOCKING, value::TRUE);
+            future::future_mark_blocking(value);
             // The suspension point: `await_yield` stores the future as the
             // awaitable's yielded item and returns the value sent back in
             // (ignored by `FutureIter`) or raises an injected exception.
@@ -4467,9 +4622,6 @@ pub(crate) fn await_value(value: i64) -> i64 {
                 || crate::modules::asyncio::task::is_exact_task(value);
             if is_exact {
                 return await_exact_future(value);
-            }
-            if crate::modules::asyncio::is_hydro_sleep_awaitable(value) {
-                return crate::modules::asyncio::await_hydro_sleep(value);
             }
             if crate::modules::asyncio::stream_await::is_stream_wait_awaitable(value) {
                 return crate::modules::asyncio::stream_await::await_stream_wait(value);
@@ -4540,6 +4692,9 @@ pub(crate) fn await_value(value: i64) -> i64 {
     // executing it twice.
     if unsafe { (*ptr).owned } {
         return await_scheduled_task(value, ptr);
+    }
+    if unsafe { (*ptr).done } {
+        return exc::raise_with_message(RUNTIME_ERROR, "cannot reuse already awaited coroutine");
     }
     note_self_handle(ptr, value);
     let Some(_depth) = AwaitDepthGuard::enter() else {
@@ -4893,6 +5048,20 @@ mod tests {
         let kept = current_ptr().is_some_and(|ptr| unsafe { (*ptr).args.len() == 1 });
         yield_value(value::encode_int(if kept { 1 } else { 0 }).expect("representable"));
         NONE
+    }
+
+    #[test]
+    fn pooled_stack_forgets_the_entry_frames_of_its_previous_owner() {
+        let stack = AlignedStack::new(FIBER_STACK_SIZE).expect("stack");
+        let low = stack.low();
+        let word = (stack.high() - 0xd0) as *mut usize;
+        // SAFETY: the word lies inside the mapping this test owns.
+        unsafe { word.write(0x5a5a) };
+        drop(stack);
+        let reused = AlignedStack::new(FIBER_STACK_SIZE).expect("stack");
+        assert_eq!(reused.low(), low, "the thread cache returns the last stack");
+        // SAFETY: as above; the mapping is owned again.
+        assert_eq!(unsafe { word.read() }, 0);
     }
 
     #[test]

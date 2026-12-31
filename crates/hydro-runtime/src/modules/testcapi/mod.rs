@@ -47,6 +47,8 @@ pub(crate) fn set_vectorcall_override(function: i64) {
     };
     if overrides.insert(function) {
         VECTORCALL_OVERRIDE_COUNT.store(overrides.len(), Ordering::Release);
+        // Call sites skip the override check once they cached a method.
+        value::bump_class_epoch();
     }
 }
 

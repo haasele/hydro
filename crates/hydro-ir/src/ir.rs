@@ -839,6 +839,11 @@ pub struct LocalInfo {
     pub ty: Type,
 }
 
+/// Name prefix of the hidden local that receives the function a decorated or
+/// conditional module-level `def` creates. Assigning a function reference to
+/// it is the definition itself, not a later use of the function.
+pub const DEFINITION_TEMP: &str = "$define";
+
 /// A function. The module body is a function too (see [`Program`]).
 #[derive(Clone, Debug)]
 pub struct Function {

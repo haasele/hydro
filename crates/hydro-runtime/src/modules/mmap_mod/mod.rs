@@ -37,9 +37,7 @@
 //! On non-Unix hosts the constructor raises `OSError` instead of pretending
 //! to map memory.
 
-use std::collections::HashMap;
 use std::os::raw::c_int;
-use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use super::ModuleDef;
 use crate::core::container;
@@ -415,8 +413,8 @@ struct Mapping {
     trackfd: bool,
 }
 
-// SAFETY: the raw pointer is never handed outside the registry: every access
-// happens while the registry mutex is held.
+// SAFETY: every access through the raw pointer happens while the payload mutex
+// is held.
 unsafe impl Send for Mapping {}
 
 impl Mapping {
@@ -456,42 +454,11 @@ impl Drop for Mapping {
     }
 }
 
-struct Registry {
-    next_handle: u64,
-    mappings: HashMap<u64, Mapping>,
-}
+/// The mapping of one instance, `None` once closed.
+struct Slot(Option<Mapping>);
 
-static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
-    Mutex::new(Registry {
-        next_handle: 1,
-        mappings: HashMap::new(),
-    })
-});
-
-/// Locks the mapping registry.
-fn registry() -> MutexGuard<'static, Registry> {
-    REGISTRY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn register(mapping: Mapping) -> u64 {
-    let mut registry = registry();
-    let handle = registry.next_handle;
-    registry.next_handle = handle.wrapping_add(1).max(1);
-    registry.mappings.insert(handle, mapping);
-    handle
-}
-
-fn handle_of(instance: i64) -> Result<u64, i64> {
-    match value::instance_attr(instance, HANDLE_ATTR).and_then(value::as_integer) {
-        Some(handle) if handle > 0 => Ok(handle as u64),
-        _ => Err(closed_error()),
-    }
-}
-
-fn attach_handle(instance: i64, handle: u64) {
-    value::instance_setattr(instance, HANDLE_ATTR.to_string(), encode_int(handle as i64));
+impl value::NativePayload for Slot {
+    const ATTRIBUTE: &'static str = HANDLE_ATTR;
 }
 
 /// Runs `body` on the live mapping of `instance`. A closed mapping raises
@@ -500,9 +467,9 @@ fn with_mapping<R>(
     instance: i64,
     body: impl FnOnce(&mut Mapping) -> Result<R, i64>,
 ) -> Result<R, i64> {
-    let handle = handle_of(instance)?;
-    let mut registry = registry();
-    match registry.mappings.get_mut(&handle) {
+    let slot = value::payload_of::<Slot>(instance).ok_or_else(closed_error)?;
+    let mut slot = value::lock_payload(&slot);
+    match &mut slot.0 {
         Some(mapping) if mapping.valid() => body(mapping),
         _ => Err(closed_error()),
     }
@@ -510,10 +477,8 @@ fn with_mapping<R>(
 
 /// Builds an instance and installs its mapping.
 fn instance_with(mapping: Mapping) -> i64 {
-    let handle = register(mapping);
-    let class = mmap_class();
-    let instance = value::instance_new(class);
-    attach_handle(instance, handle);
+    let instance = value::instance_new(mmap_class());
+    value::attach_payload(instance, Slot(Some(mapping)));
     value::instance_setattr(instance, "closed".to_string(), value::FALSE);
     instance
 }
@@ -691,17 +656,11 @@ fn mapping_from_args(args: &[i64]) -> Result<Mapping, i64> {
 
 fn close_method(args: &[i64]) -> i64 {
     let instance = argument(args, 0);
-    let Some(handle) = value::instance_attr(instance, HANDLE_ATTR).and_then(value::as_integer)
-    else {
+    let Some(slot) = value::payload_of::<Slot>(instance) else {
         return NONE;
     };
-    if handle <= 0 {
-        return NONE;
-    }
-    {
-        let mut registry = registry();
-        registry.mappings.remove(&(handle as u64));
-    }
+    let mapping = value::lock_payload(&slot).0.take();
+    drop(mapping);
     value::instance_setattr(instance, "closed".to_string(), value::TRUE);
     NONE
 }
@@ -1381,22 +1340,19 @@ fn access_name(access: i32) -> &'static str {
 
 fn repr_method(args: &[i64]) -> i64 {
     let instance = argument(args, 0);
-    let text = match value::instance_attr(instance, HANDLE_ATTR).and_then(value::as_integer) {
-        Some(handle) if handle > 0 => {
-            let registry = registry();
-            match registry.mappings.get(&(handle as u64)) {
-                Some(mapping) if mapping.valid() => format!(
-                    "<mmap.mmap closed=False, access={}, length={}, pos={}, offset={}>",
-                    access_name(mapping.access),
-                    mapping.len,
-                    mapping.pos,
-                    mapping.offset
-                ),
-                _ => "<mmap.mmap closed=True>".to_string(),
-            }
-        }
+    let slot = value::payload_of::<Slot>(instance);
+    let slot = slot.as_deref().map(value::lock_payload);
+    let text = match slot.as_ref().and_then(|slot| slot.0.as_ref()) {
+        Some(mapping) if mapping.valid() => format!(
+            "<mmap.mmap closed=False, access={}, length={}, pos={}, offset={}>",
+            access_name(mapping.access),
+            mapping.len,
+            mapping.pos,
+            mapping.offset
+        ),
         _ => "<mmap.mmap closed=True>".to_string(),
     };
+    drop(slot);
     value::str_alloc(text)
 }
 
@@ -1414,8 +1370,7 @@ fn init_method(args: &[i64]) -> i64 {
     let rest = if args.len() > 1 { &args[1..] } else { &[][..] };
     match mapping_from_args(rest) {
         Ok(mapping) => {
-            let handle = register(mapping);
-            attach_handle(instance, handle);
+            value::attach_payload(instance, Slot(Some(mapping)));
             value::instance_setattr(instance, "closed".to_string(), value::FALSE);
             NONE
         }

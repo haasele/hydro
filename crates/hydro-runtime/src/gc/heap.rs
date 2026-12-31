@@ -189,16 +189,14 @@ const DEFAULT_TARGET_OVERHEAD_PERCENT: u32 = 5;
 /// bursts would otherwise swing the threshold on noise.
 const MIN_ADAPTIVE_INTERVAL_US: u64 = 1_000;
 
-/// Minimum additional fiber-stack bytes allocated since the last collection
-/// that make the next allocation collect.
+/// Minimum growth of [`super::external::bytes`] since the last collection that
+/// makes the next allocation collect.
 ///
-/// Fiber stacks are 1 MiB each; without this trigger the object-count
-/// threshold alone would let thousands of abandoned generators pin gigabytes
-/// before the collector ever runs. The stack trigger is growth-based: once
-/// the live stack set itself exceeds this floor, the next collection waits
-/// for the live bytes to double since the previous collection, so a large
-/// live set is not rescanned after every small batch of newly created stacks.
-const FIBER_STACK_TRIGGER_BYTES: u64 = 64 * 1024 * 1024;
+/// Large buffers and the 1 MiB stacks of fibers are not heap objects; without
+/// this trigger the object count alone would let garbage pin gigabytes before
+/// the collector ever runs. The step grows with the live amount, so a large
+/// live set is not rescanned after every small addition.
+const EXTERNAL_TRIGGER_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Fixed-point scale of the adaptive adjustment factor.
 const FACTOR_SCALE: u128 = 1_000;
@@ -697,13 +695,13 @@ struct HeapState {
     last_collection_objects: usize,
     /// Fiber-stack bytes that were still live at the end of the last
     /// collection (hysteresis base for the stack-pressure trigger).
-    last_collection_stack_bytes: u64,
+    last_collection_external_bytes: u64,
     /// Cached object-count limit for [`HeapState::collection_due_after_one`]:
     /// `last_collection_objects.saturating_add(threshold)`.
     object_limit: usize,
     /// Cached stack-pressure limit for [`HeapState::collection_due_after_one`]:
-    /// `last_collection_stack_bytes` plus the growth allowance below.
-    stack_limit: u64,
+    /// `last_collection_external_bytes` plus the growth allowance below.
+    external_limit: u64,
     /// Collect before every allocation (`HYDRO_GC_STRESS=1`).
     stress: bool,
 }
@@ -715,17 +713,18 @@ impl HeapState {
     }
 
     #[inline]
-    fn stack_growth(base: u64) -> u64 {
+    fn external_growth(base: u64) -> u64 {
         // At least the 64 MiB floor, and at most a 25% step above a large
         // live baseline: geometric without letting a retained baseline double
         // enough to overshoot a bounded collection ceiling.
-        (base / 4).max(FIBER_STACK_TRIGGER_BYTES)
+        (base / 4).max(EXTERNAL_TRIGGER_BYTES)
     }
 
     #[inline]
-    fn refresh_stack_limit(&mut self) {
-        let base = self.last_collection_stack_bytes;
-        self.stack_limit = base.saturating_add(Self::stack_growth(base));
+    fn refresh_external_limit(&mut self) {
+        let base = self.last_collection_external_bytes;
+        self.external_limit = base.saturating_add(Self::external_growth(base));
+        EXTERNAL_PRESSURE.store(false, Ordering::Relaxed);
     }
 
     fn new() -> HeapState {
@@ -742,9 +741,9 @@ impl HeapState {
             adaptive_samples: 0,
             last_collection_at: None,
             last_collection_objects: 0,
-            last_collection_stack_bytes: 0,
+            last_collection_external_bytes: 0,
             object_limit: config.threshold,
-            stack_limit: FIBER_STACK_TRIGGER_BYTES,
+            external_limit: EXTERNAL_TRIGGER_BYTES,
             stress: config.stress,
         }
     }
@@ -800,21 +799,36 @@ impl HeapState {
     /// the trigger meaningful when the live set itself is larger than the
     /// configured threshold; `HYDRO_GC_STRESS` still collects every time.
     ///
-    /// Fiber stacks are 1 MiB each and are not heap objects, so the object
-    /// count alone would let thousands of abandoned generators pin gigabytes
-    /// before a collection. The trigger therefore also fires on fiber-stack
-    /// growth since the last collection. The live bytes observed at that
+    /// The object count says nothing about what the objects own, so the trigger
+    /// also fires on growth of [`super::external::bytes`] (large buffers, fiber
+    /// stacks) since the last collection. The live bytes observed at that
     /// collection are the base; the growth allowance is at least the fixed
     /// 64 MiB floor and at least 25% of a larger live baseline, so collection
     /// sizes stay geometric without a retained baseline doubling enough to
-    /// overshoot the bounded-stack ceiling.
+    /// overshoot a bounded memory ceiling.
     #[inline]
-    fn collection_due(&self) -> bool {
-        let stack_base = self.last_collection_stack_bytes;
-        let stack_growth = Self::stack_growth(stack_base);
+    fn collection_due(&mut self) -> bool {
         self.stress
             || self.objects.len() > self.last_collection_objects.saturating_add(self.threshold)
-            || crate::core::fiber::live_stack_bytes() > stack_base.saturating_add(stack_growth)
+            || self.external_overdue()
+    }
+
+    /// External growth alone first asks for a collection at the next safepoint
+    /// of generated code ([`collect_under_pressure`]): one that an allocation
+    /// starts has to keep the last [`RECENT_ROOTS`] objects, and those may be
+    /// what holds the memory. Only when another step is used up before such a
+    /// safepoint does the allocation collect itself.
+    fn external_overdue(&mut self) -> bool {
+        let bytes = super::external::bytes();
+        if bytes <= self.external_limit {
+            return false;
+        }
+        if EXTERNAL_PRESSURE.swap(true, Ordering::Relaxed) {
+            return true;
+        }
+        self.external_limit =
+            bytes.saturating_add(Self::external_growth(self.last_collection_external_bytes));
+        false
     }
 
     /// Whether [`HeapState::collection_due`] would be true after registering
@@ -825,7 +839,7 @@ impl HeapState {
     fn collection_due_after_one(&self) -> bool {
         self.stress
             || self.objects.len() >= self.object_limit
-            || crate::core::fiber::live_stack_bytes() > self.stack_limit
+            || super::external::bytes() > self.external_limit
     }
 
     /// Releases every registered object and clears the registry.
@@ -846,8 +860,8 @@ impl HeapState {
         self.objects.clear();
         self.addresses.clear();
         self.last_collection_objects = 0;
-        self.last_collection_stack_bytes = crate::core::fiber::live_stack_bytes();
-        self.refresh_stack_limit();
+        self.last_collection_external_bytes = super::external::bytes();
+        self.refresh_external_limit();
         self.objects.shrink_to_fit();
         self.addresses.shrink_to_fit();
         self.refresh_config();
@@ -1002,6 +1016,13 @@ fn holds_graph_lock() -> bool {
 /// Set while a shared-mode collection is marking. Allocations are born grey
 /// and container mutations publish insertion barriers only while this is set.
 static MARKING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a shared collection is marking. A thread that was stopped for the
+/// start of the marking observes it on its next check.
+#[inline(always)]
+pub(crate) fn marking() -> bool {
+    MARKING.load(Ordering::Acquire)
+}
 
 // Weak references
 //
@@ -1285,6 +1306,13 @@ fn mark_frame_record(data: &crate::core::exc::FrameData) {
         if trace != crate::value::NONE {
             mark_value(trace);
         }
+        // Whoever can reach the record can ask for its frame object again and
+        // must get the same one.
+        let (_, frame) = *data
+            .object
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        mark_value(frame);
         current = data.parent.as_deref();
     }
 }
@@ -2289,23 +2317,23 @@ pub(crate) fn run_pending_finalizers() -> bool {
         // stack-pressure trigger on the storage that is actually still live,
         // so the next collection does not wait for another window on top of
         // stacks this drain already freed.
-        rebase_stack_trigger();
+        rebase_external_trigger();
     }
     true
 }
 
-/// Rebases the stack-pressure trigger on the current live fiber stacks.
-fn rebase_stack_trigger() {
-    let live = crate::core::fiber::live_stack_bytes();
+/// Rebases the external-memory trigger on what is currently held.
+fn rebase_external_trigger() {
+    let live = super::external::bytes();
     if shared() {
         let mut heap = lock_global();
-        heap.last_collection_stack_bytes = live;
-        heap.refresh_stack_limit();
+        heap.last_collection_external_bytes = live;
+        heap.refresh_external_limit();
     } else {
         HEAP.with(|cell| {
             let mut heap = cell.borrow_mut();
-            heap.last_collection_stack_bytes = live;
-            heap.refresh_stack_limit();
+            heap.last_collection_external_bytes = live;
+            heap.refresh_external_limit();
         });
     }
 }
@@ -3390,6 +3418,32 @@ pub(crate) fn safepoint() {
     safepoint_callbacks();
 }
 
+/// Set when memory outside the heap has grown enough for a collection, see
+/// [`HeapState::external_overdue`].
+static EXTERNAL_PRESSURE: AtomicBool = AtomicBool::new(false);
+
+/// [`safepoint`] of generated code, which is also a point where the program
+/// could call `gc.collect()`.
+#[inline(always)]
+pub(crate) fn program_safepoint() {
+    if EXTERNAL_PRESSURE.load(Ordering::Relaxed) {
+        collect_under_pressure();
+    }
+    safepoint();
+}
+
+#[cold]
+#[inline(never)]
+fn collect_under_pressure() {
+    // The collector clears the flag once it has the new baseline. Clearing it
+    // here as well keeps a request alive for at most one attempt when another
+    // thread is already collecting.
+    EXTERNAL_PRESSURE.store(false, Ordering::Relaxed);
+    if !holds_graph_lock() && !exc::pending() && !RUNNING_FINALIZERS.with(Cell::get) {
+        let _ = collect();
+    }
+}
+
 /// Runs queued weakref callbacks and finalizers off the safepoint fast path,
 /// then parks if a collection was requested while they ran.
 #[cold]
@@ -3918,15 +3972,15 @@ pub(crate) fn release_persistent_root(slot: usize, value: i64) {
 
 /// Process-wide roots owned by thread-independent runtime state.
 ///
-/// Module globals and module attribute overrides (`crate::core::globals`) live
-/// in Rust maps the collector cannot scan. Unlike a thread registration, they
-/// outlive the thread that created them and are visible from every thread, so
-/// the values they reference need a root that no thread exit removes. Every
-/// collection marks this list; [`clear_global_roots`] drops it at program
-/// start.
+/// Interned literals, built-in classes and similar caches live in Rust maps the
+/// collector cannot scan. Unlike a thread registration, they outlive the thread
+/// that created them and are visible from every thread, so the values they
+/// reference need a root that no thread exit removes. Every collection marks
+/// this list; [`clear_global_roots`] drops it at program start.
 ///
-/// Retention is conservative, like [`add_thread_root`]: a replaced value stays
-/// rooted until the runtime resets.
+/// The list only grows. A value that can be replaced (a module global, a
+/// thread's object) must not go here: [`mark_global_roots`] reads those from
+/// the tables that own them.
 static GLOBAL_ROOTS: LazyLock<Mutex<Vec<i64>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// Locks the process-wide root list, ignoring poisoning (the list stays a
@@ -3940,9 +3994,8 @@ fn lock_global_roots() -> MutexGuard<'static, Vec<i64>> {
 /// Roots `value` for the rest of the run, independent of any thread
 /// registration.
 ///
-/// Called by the module-global store: a global set by one thread must stay
-/// reachable after that thread exits and be marked by a collection running on
-/// any other thread. The root is removed only by [`clear_global_roots`].
+/// The root is removed only by [`clear_global_roots`], so this is for values
+/// that are created once.
 /// Takes no heap lock, so it is safe from inside allocation paths.
 pub(crate) fn add_global_root(value: i64) {
     lock_global_roots().push(value);
@@ -3963,13 +4016,20 @@ fn mark_global_roots(addresses: &AddressSet) {
     for &root in roots.iter() {
         mark_word(root as usize, addresses);
     }
+    drop(roots);
+    crate::core::globals::for_each_value(|value| mark_word(value as usize, addresses));
+    crate::modules::threading::for_each_thread_object(|value| {
+        mark_word(value as usize, addresses);
+    });
 }
 
 /// Whether `value` is currently installed as a process-wide root; test-only
 /// support for the module-global reset assertion.
 #[cfg(test)]
 pub(crate) fn global_root_contains(value: i64) -> bool {
-    lock_global_roots().contains(&value)
+    let mut found = lock_global_roots().contains(&value);
+    crate::core::globals::for_each_value(|bound| found |= bound == value);
+    found
 }
 
 /// Locks the shared heap, ignoring poisoning: a panic in user code must not
@@ -4209,6 +4269,12 @@ pub(crate) fn allocate(kind: u32, data: ObjData) -> i64 {
 #[inline]
 pub(crate) fn allocate_typed<T>(kind: u32, value: T) -> i64 {
     allocate_via(move |pool| pool.allocate_typed(kind, value))
+}
+
+/// Allocates an instance with native fields, see
+/// [`ObjectPool::allocate_native_instance`].
+pub(crate) fn allocate_native_instance(value: crate::value::NativeInstance) -> i64 {
+    allocate_via(move |pool| pool.allocate_native_instance(value))
 }
 
 /// Allocates a plain `KIND_FLOAT` object.
@@ -5170,6 +5236,9 @@ fn push_fiber_root_extents(objects: &[*mut HydroObj], extents: &mut Vec<(usize, 
                 fiber.saved_roots.ranges(),
                 extents,
             );
+            let mut generated = Vec::new();
+            fiber.saved_frames.append_roots(&mut generated);
+            push_root_extents(&generated, &[], extents);
         }
     }
 }
@@ -5540,9 +5609,9 @@ fn collect_shared(extra_root: Option<i64>) -> i64 {
         // Keep the stack baseline at the collection peak while the white
         // payloads are dropped so allocations during the drop do not keep
         // retrying a collection this collector already owns.
-        heap.last_collection_stack_bytes = crate::core::fiber::live_stack_bytes();
+        heap.last_collection_external_bytes = super::external::bytes();
         heap.refresh_object_limit();
-        heap.refresh_stack_limit();
+        heap.refresh_external_limit();
         // Colours are no longer a liveness signal from here on.
         WEAK_PARTITIONED.store(true, Ordering::SeqCst);
         whites
@@ -5584,8 +5653,8 @@ fn collect_shared(extra_root: Option<i64>) -> i64 {
         // The white fiber stacks were only released when the payloads were
         // dropped above, so record the true live baseline here rather than
         // while the doomed stacks still counted toward `live_stack_bytes`.
-        heap.last_collection_stack_bytes = crate::core::fiber::live_stack_bytes();
-        heap.refresh_stack_limit();
+        heap.last_collection_external_bytes = super::external::bytes();
+        heap.refresh_external_limit();
         MARKING.store(false, Ordering::SeqCst);
         WEAK_FROZEN.store(false, Ordering::SeqCst);
         WEAK_PARTITIONED.store(false, Ordering::SeqCst);
@@ -5742,6 +5811,7 @@ pub(crate) fn leave_thread() {
         // values owned by the thread's Rust closure), the permanent
         // out-of-stack roots and the persistent roots are released here.
         drop(registry);
+        crate::modules::threading::forget_thread(gc.id);
         gc.roots
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -6027,9 +6097,9 @@ fn collect_state(heap: &mut HeapState, extra_root: Option<i64>) -> usize {
     crate::value::bump_class_epoch();
     let sweep_time = sweep_start.elapsed();
     heap.last_collection_objects = heap.objects.len();
-    heap.last_collection_stack_bytes = crate::core::fiber::live_stack_bytes();
+    heap.last_collection_external_bytes = super::external::bytes();
     heap.refresh_object_limit();
-    heap.refresh_stack_limit();
+    heap.refresh_external_limit();
     // Local mode has no separate stop-the-world window: the whole collection
     // runs with the only thread stopped, so `pause` is the total time.
     let finished = Instant::now();
@@ -6348,6 +6418,9 @@ unsafe fn trace(addr: usize) {
             };
             mark_value(state.class);
             state.attrs.trace_values(&mut mark_value);
+            for field in obj.native_fields().into_iter().flatten() {
+                mark_value(field.load(Ordering::Acquire));
+            }
             // A weak reference holds its callback as a strong edge even if a
             // user overwrote `__callback__`; the side table is authoritative.
             mark_weakref_callback(addr);
@@ -6494,39 +6567,8 @@ unsafe fn trace(addr: usize) {
                     // GC edges, like CPython's function slots and `__dict__`.
                     // The snapshot is taken under the metadata lock, so a
                     // concurrent assignment cannot tear a value.
-                    let (
-                        doc,
-                        module,
-                        annotations,
-                        kwdefaults,
-                        dictionary,
-                        name_value,
-                        qualname_value,
-                        defining_class,
-                    ) = function.metadata.trace_edges();
-                    if let Some(doc) = doc {
-                        mark_value(doc);
-                    }
-                    if let Some(module) = module {
-                        mark_value(module);
-                    }
-                    if let Some(annotations) = annotations {
-                        mark_value(annotations);
-                    }
-                    if let Some(kwdefaults) = kwdefaults {
-                        mark_value(kwdefaults);
-                    }
-                    if let Some(name_value) = name_value {
-                        mark_value(name_value);
-                    }
-                    if let Some(qualname_value) = qualname_value {
-                        mark_value(qualname_value);
-                    }
-                    if let Some(defining_class) = defining_class {
-                        mark_value(defining_class);
-                    }
-                    if dictionary != crate::value::NONE {
-                        mark_value(dictionary);
+                    for edge in function.metadata.trace_edges().into_iter().flatten() {
+                        mark_value(edge);
                     }
                     match &function.body {
                         FunctionBody::Wrapper { captures, .. } => {
@@ -6622,6 +6664,7 @@ unsafe fn trace(addr: usize) {
                 // a per-frame trace callback) are traced through the frame that
                 // exposes them. A throwaway traceback therefore no longer
                 // pins the snapshot with a process-wide global root.
+                ObjDataRef::Code(state) => state.trace(mark_value),
                 ObjDataRef::Frame(state) => {
                     // A retained frame keeps its whole `f_back` chain alive
                     // through the `parent` links, including the ended callers'
@@ -6653,7 +6696,6 @@ unsafe fn trace(addr: usize) {
                 | ObjDataRef::Module(_)
                 | ObjDataRef::StdStream(_)
                 | ObjDataRef::BigInt(_)
-                | ObjDataRef::Code(_)
                 | ObjDataRef::MemIo(_)
                 | ObjDataRef::Complex(_) => {}
                 // A string accumulator is traced with its own kind above,
@@ -7073,8 +7115,39 @@ fn native_stack_bounds_slow() -> Option<(usize, usize)> {
             return None;
         }
         let low = addr as usize;
-        Some((low, low.saturating_add(size)))
+        let high = low.saturating_add(size);
+        // glibc places the static TLS block of a spawned thread at the top of
+        // its stack mapping, above every frame. It holds the per-thread caches,
+        // hundreds of KiB of words that are no roots.
+        let tls = executable_tls_block();
+        Some((low, if low < tls && tls < high { tls } else { high }))
     }
+}
+
+/// Address of the calling thread's instance of the main executable's TLS
+/// segment, or 0 when there is none.
+#[cfg(target_os = "linux")]
+fn executable_tls_block() -> usize {
+    unsafe extern "C" fn first_object(
+        info: *mut libc::dl_phdr_info,
+        _size: usize,
+        block: *mut libc::c_void,
+    ) -> libc::c_int {
+        // SAFETY: the loader passes a live descriptor, and `block` is the
+        // `usize` below. The main executable is always reported first.
+        unsafe { *block.cast::<usize>() = (*info).dlpi_tls_data as usize };
+        1
+    }
+    let mut block = 0usize;
+    // SAFETY: the callback matches the expected signature and only writes to
+    // `block`, which outlives the call.
+    unsafe { libc::dl_iterate_phdr(Some(first_object), (&raw mut block).cast()) };
+    block
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn executable_tls_block() -> usize {
+    0
 }
 
 #[cfg(not(unix))]
@@ -8185,6 +8258,73 @@ mod tests {
         heap.record_collection_timing(10_000, start + Duration::from_millis(20));
         assert_eq!(heap.adaptive_samples, 1);
         assert_eq!(heap.threshold, 30_000);
+    }
+
+    #[test]
+    fn external_growth_asks_for_a_safepoint_before_it_collects() {
+        let mut heap = HeapState::new();
+        heap.stress = false;
+        let held = super::super::external::bytes();
+        heap.last_collection_external_bytes = held;
+        heap.refresh_external_limit();
+        assert!(!heap.collection_due());
+        super::super::external::add(EXTERNAL_TRIGGER_BYTES * 2);
+        assert!(!heap.collection_due());
+        assert!(EXTERNAL_PRESSURE.load(Ordering::Relaxed));
+        assert!(!heap.collection_due());
+        super::super::external::add(EXTERNAL_TRIGGER_BYTES * 2);
+        assert!(heap.collection_due());
+        super::super::external::remove(EXTERNAL_TRIGGER_BYTES * 4);
+        heap.refresh_external_limit();
+        assert!(!EXTERNAL_PRESSURE.load(Ordering::Relaxed));
+        assert!(!heap.collection_due());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn thread_stack_bounds_leave_out_thread_local_storage() {
+        thread_local! {
+            static SLOT: Cell<usize> = const { Cell::new(0) };
+        }
+        std::thread::spawn(|| {
+            let marker = 0usize;
+            let here = (&raw const marker) as usize;
+            let slot = SLOT.with(|slot| slot as *const Cell<usize> as usize);
+            let (low, high) = super::native_stack_bounds().expect("stack bounds");
+            assert!(low < here && here < high);
+            assert!(!(low..high).contains(&slot));
+        })
+        .join()
+        .expect("probe thread");
+    }
+
+    /// Every byte of the initialised TLS image is copied for each new thread.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn thread_local_tables_start_as_zero_pages() {
+        unsafe extern "C" fn image_size(
+            info: *mut libc::dl_phdr_info,
+            _size: usize,
+            total: *mut libc::c_void,
+        ) -> libc::c_int {
+            // SAFETY: the loader passes a live descriptor with `dlpi_phnum`
+            // headers, and `total` is the `usize` below.
+            unsafe {
+                let info = &*info;
+                let headers =
+                    std::slice::from_raw_parts(info.dlpi_phdr, usize::from(info.dlpi_phnum));
+                *total.cast::<usize>() = headers
+                    .iter()
+                    .filter(|header| header.p_type == libc::PT_TLS)
+                    .map(|header| header.p_filesz as usize)
+                    .sum();
+            }
+            1
+        }
+        let mut bytes = 0usize;
+        // SAFETY: as in `executable_tls_block`.
+        unsafe { libc::dl_iterate_phdr(Some(image_size), (&raw mut bytes).cast()) };
+        assert!(bytes < 64 * 1024, "{bytes} bytes are copied per thread");
     }
 
     #[test]

@@ -1,0 +1,12 @@
+send 2 b'ab'
+sendall None b'ab'
+send 2 b'cd'
+sendall None b'cd'
+send 2 b'ef'
+sendall None b'ef'
+send 2 b'hi'
+sendall None b'hi'
+send 2 b'mn'
+sendall None b'mn'
+3
+7

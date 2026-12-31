@@ -6409,6 +6409,10 @@ const PLAIN_RECEIVER_SLOTS: usize = 1024;
 /// replacing a slot never allocates for the common identifiers.
 const INLINE_NAME: usize = 24;
 
+// The empty entries of the per-thread tables below are all zero bytes on
+// purpose: the tables then sit in the zero-initialised part of the TLS segment,
+// so starting a thread neither copies nor touches their pages.
+
 #[derive(Clone, Copy)]
 enum GetPlan {
     Missing,
@@ -6419,8 +6423,8 @@ enum GetPlan {
 
 #[derive(Clone, Copy)]
 enum SetPlan {
-    DataDescriptor,
     Slow,
+    DataDescriptor,
     Write,
     SlotWrite,
     Denied,
@@ -6588,7 +6592,7 @@ const EMPTY_INSTANCE_ATTR_SLOT: InstanceAttrSlot = InstanceAttrSlot {
     valid: false,
     present: false,
     has_value: false,
-    value: NONE,
+    value: 0,
 };
 
 const PLAIN_GET_VALUE: u8 = 0;
@@ -6628,7 +6632,7 @@ const EMPTY_PLAIN_GET_SLOT: PlainGetSlot = PlainGetSlot {
     class: 0,
     instance: 0,
     attrs_generation: 0,
-    payload: NONE,
+    payload: 0,
     accessor_entry: 0,
     name_bytes: [0; INLINE_NAME],
     name_len: 0,
@@ -6678,7 +6682,7 @@ const EMPTY_PLAIN_METHOD_CALL_SLOT: PlainMethodCallSlot = PlainMethodCallSlot {
     name_len: 0,
     flags: 0,
     plan: EMPTY_METHOD_DISPATCH_PLAN,
-    shadow_value: NONE,
+    shadow_value: 0,
 };
 
 /// Compact method-receiver predicate cache keyed by
@@ -8899,6 +8903,8 @@ pub(crate) struct CacheableMethod {
     /// Shape length at lookup time: a longer shape may hold an instance
     /// attribute that shadows the method.
     pub(crate) shape_len: usize,
+    /// See [`self_contained_wrapper`].
+    pub(crate) direct: usize,
 }
 
 /// Resolves `obj.<bytes>(...)` to a plain generated method that no instance
@@ -8958,7 +8964,36 @@ pub(crate) fn cacheable_method(
         arity,
         defining: defining.unwrap_or(NONE),
         shape_len,
+        direct: self_contained_wrapper(function).unwrap_or(0),
     })
+}
+
+/// Wrapper of a plain generated function that call sites may enter without
+/// announcing the function value and its defining class.
+fn self_contained_wrapper(function: i64) -> Option<usize> {
+    let flags = value::as_function(function)?.flags;
+    if flags & value::FUNCTION_FLAG_SELF_CONTAINED == 0
+        || modules::testcapi::vectorcall_overrides_active()
+    {
+        return None;
+    }
+    direct_generated_entry(function, None).map(|(entry, _)| entry)
+}
+
+/// Getter wrapper an attribute-read cache may call for `obj.<bytes>`: the
+/// class is plain and the name is a property.
+pub(crate) fn cacheable_getter(
+    obj: i64,
+    state: &value::InstanceState,
+    bytes: &[u8],
+    raw_name_ptr: usize,
+) -> Option<usize> {
+    let (plan, plain, getter, _) = get_plan_plain_bytes(state.class, bytes, raw_name_ptr)?;
+    let property = plain && getter != 0 && matches!(plan, GetPlan::DataDescriptor(_));
+    if !property || instance_has_special_payload_attrs(obj, &state.attrs) {
+        return None;
+    }
+    self_contained_wrapper(getter)
 }
 
 pub(crate) fn getattr(obj: i64, name: *const u8, name_len: usize) -> i64 {
@@ -11336,12 +11371,6 @@ fn getattr_named(obj: i64, attr: &str) -> i64 {
             }
             return class;
         }
-        if attr == "maxlen"
-            && value::class_lookup(class, attr).is_none()
-            && crate::modules::collections::deque_instance(obj)
-        {
-            return crate::modules::collections::deque_maxlen_attr(obj);
-        }
         let entry = value::class_lookup(class, attr);
         // 1. A data descriptor wins over the instance dictionary.
         if let Some(entry) = entry.as_ref().filter(|entry| is_data_descriptor(entry)) {
@@ -12613,15 +12642,6 @@ fn setattr_named(obj: i64, attr: &str, new_value: i64) -> i64 {
         return NONE;
     }
     if let Some(class) = value::instance_class_value(obj) {
-        // `collections.deque.maxlen` is a read-only native getset slot, not an
-        // instance-dict entry. A class-level attr on a subclass keeps normal
-        // precedence.
-        if attr == "maxlen"
-            && value::class_lookup(class, attr).is_none()
-            && crate::modules::collections::deque_instance(obj)
-        {
-            return crate::modules::collections::deque_maxlen_readonly();
-        }
         // `__class__` is a data descriptor on every object: assignment rebinds
         // the instance's class (CPython's `compatible_for_assignment` rules)
         // or reports `TypeError`, and never lands in the instance dictionary.
@@ -13153,13 +13173,6 @@ fn delete_attr_named(obj: i64, attr: &str) -> i64 {
         return attribute_error(obj, attr);
     }
     if let Some(class) = value::instance_class_value(obj) {
-        // `del d.maxlen` on a deque hits the read-only native getset slot.
-        if attr == "maxlen"
-            && value::class_lookup(class, attr).is_none()
-            && crate::modules::collections::deque_instance(obj)
-        {
-            return crate::modules::collections::deque_maxlen_readonly();
-        }
         // `del obj.__class__` names a data descriptor's getset; CPython
         // reports `TypeError` rather than `AttributeError` for it.
         if attr == "__class__" {
@@ -24167,6 +24180,9 @@ pub(crate) fn asyncgen_method_awaitable(
     inject: i64,
     closing: bool,
 ) -> i64 {
+    if !crate::fiber::meet_asyncgen_hooks(generator) {
+        return NONE;
+    }
     let asend = matches!(method, "anext" | "asend");
     let kind = match method {
         "anext" => AGEN_KIND_ANEXT,
@@ -24702,6 +24718,10 @@ fn hydro_anext_await(obj: i64) -> i64 {
     if let Some(fiber) = value::as_fiber(obj) {
         if fiber.kind == crate::fiber::FiberKind::AsyncGenerator {
             let roots = crate::heap::root_values(&[obj]);
+            if !crate::fiber::meet_asyncgen_hooks(obj) {
+                crate::heap::release_roots(roots);
+                return NONE;
+            }
             let state = AgenStateRef {
                 container: 0,
                 state: AGEN_METHOD_INIT,
@@ -25347,6 +25367,8 @@ fn code_replace(code: i64, args: &[i64], changes: &[(String, i64)]) -> i64 {
         nlocals: state.nlocals,
         varnames: state.varnames.clone(),
         source: state.source.clone(),
+        freevars: state.freevars.clone(),
+        body: state.body.clone(),
     };
     let text = |field: &str, item: i64| -> Option<String> {
         match value::as_str(item) {
@@ -25500,7 +25522,6 @@ mod tests {
         let _heap_guard = crate::heap::heap_reset_test_guard();
         crate::exc::init();
         crate::heap::reset();
-        value::clear_shared_function_attributes();
     }
 
     fn invoke(obj: i64, name: &str, args: &[i64]) -> i64 {
@@ -31795,6 +31816,8 @@ mod tests {
             nlocals: 2,
             varnames: vec!["a".to_string(), "b".to_string()],
             source: None,
+            freevars: None,
+            body: None,
         });
 
         // `co_lines()` is a method returning an iterable of ranges (empty for
@@ -32039,30 +32062,31 @@ mod tests {
     }
 
     #[test]
-    fn compiled_function_references_share_attributes_across_allocations() {
+    fn every_function_object_has_its_own_attributes() {
         reset();
-        // The bare allocator hands back a fresh object per call; codegen makes
-        // repeated reads of one `def` resolve to a single value through the
-        // process cache (`hydro_function_cache_get`/`_put`). Attribute storage
-        // is shared by wrapper entry either way, so a write through one
-        // reference stays visible through the next.
+        // Two runs of one `def` create two functions. Later references to the
+        // name load the same object through the function cache, so attributes
+        // stay visible there without sharing them between objects.
         let entry = first_argument as *const () as usize;
         let first = value::function_new_with_flags(entry, 1, "basic".to_string(), 0);
         let second = value::function_new_with_flags(entry, 1, "basic".to_string(), 0);
+        let roots = crate::heap::root_values(&[first, second]);
+        assert_ne!(first, second);
+        assert_eq!(setattr(first, b"n".as_ptr(), 1, int(1)), NONE);
+        assert_eq!(setattr(second, b"n".as_ptr(), 1, int(2)), NONE);
+        assert!(!crate::exc::pending(), "{}", message());
+        assert_eq!(getattr(first, b"n".as_ptr(), 1), int(1));
+        assert_eq!(getattr(second, b"n".as_ptr(), 1), int(2));
         assert_ne!(
-            first, second,
-            "each allocation creates a distinct function object"
+            getattr(first, b"__dict__".as_ptr(), 8),
+            getattr(second, b"__dict__".as_ptr(), 8)
         );
 
-        let events = list(&[int(1)]);
-        let roots = crate::heap::root_values(&[events]);
-        assert_eq!(setattr(first, b"events".as_ptr(), 6, events), NONE);
-        assert!(!crate::exc::pending(), "{}", message());
-        assert_eq!(getattr(second, b"events".as_ptr(), 6), events);
-        assert_eq!(
-            getattr(second, b"__dict__".as_ptr(), 8),
-            getattr(first, b"__dict__".as_ptr(), 8)
-        );
+        let key = "\0hydro.fn\0test\x001";
+        let put = crate::abi::hydro_function_cache_put(key.as_ptr(), key.len(), first);
+        assert_eq!(put, first);
+        let cached = crate::abi::hydro_function_cache_get(key.as_ptr(), key.len(), entry as i64);
+        assert_eq!(cached, first);
         crate::heap::release_roots(roots);
     }
 
@@ -32402,26 +32426,6 @@ mod tests {
         setattr(plain, b"__code__".as_ptr(), 8, code);
         assert!(!crate::exc::pending(), "{}", message());
         assert_eq!(getattr(plain, b"__code__".as_ptr(), 8), code);
-    }
-    #[test]
-    fn function_attributes_persist_across_function_ref_evaluations() {
-        reset();
-        // Every `FunctionRef` evaluation materialises a new FunctionObj, so
-        // the attribute dictionary has to be keyed by the generated wrapper:
-        // `mock.patch.object = ...` must be visible through the next
-        // evaluation of `mock.patch`.
-        let entry = 0x00d1_57ab_usize;
-        let first = value::function_new(entry, 0, "probe".to_string());
-        let second = value::function_new(entry, 0, "probe".to_string());
-        assert_ne!(first, second);
-        setattr(first, b"object".as_ptr(), 6, int(42));
-        assert!(!crate::exc::pending(), "{}", message());
-        assert_eq!(getattr(second, b"object".as_ptr(), 6), int(42));
-
-        // `__dict__` is the same dictionary for every reference.
-        let left = value::function_dict(first).expect("first function dictionary");
-        let right = value::function_dict(second).expect("second function dictionary");
-        assert_eq!(left, right);
     }
 
     /// A native function installed as a class attribute binds its receiver

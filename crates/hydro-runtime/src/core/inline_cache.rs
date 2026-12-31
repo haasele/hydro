@@ -52,10 +52,15 @@ pub struct SiteCache {
     /// Method sites: arity in the low 32 bits, shape length above.
     shape: AtomicU64,
     changes: AtomicUsize,
+    /// Wrapper of a generated method or property getter that can be called
+    /// without announcing the call first (see
+    /// [`value::FUNCTION_FLAG_SELF_CONTAINED`]), or 0. A property uses the
+    /// generic half of its attribute site.
+    direct: AtomicUsize,
 }
 
 /// Size of the zeroed data object codegen reserves per site.
-pub const SITE_CACHE_SIZE: usize = 56;
+pub const SITE_CACHE_SIZE: usize = 64;
 
 const _: () = assert!(std::mem::size_of::<SiteCache>() == SITE_CACHE_SIZE);
 const _: () = assert!(std::mem::offset_of!(SiteCache, class) == 0);
@@ -88,9 +93,29 @@ impl SiteCache {
     /// Position to try in the generic table of an instance of `class`.
     #[inline(always)]
     fn generic_hint(&self, class: i64) -> Option<usize> {
-        (self.defining.load(Ordering::Acquire) == class
-            && self.shape.load(Ordering::Relaxed) == value::class_epoch())
-        .then(|| self.entry.load(Ordering::Relaxed))
+        self.generic_matches(class)
+            .then(|| self.entry.load(Ordering::Relaxed))
+    }
+
+    #[inline(always)]
+    fn generic_matches(&self, class: i64) -> bool {
+        self.defining.load(Ordering::Acquire) == class
+            && self.shape.load(Ordering::Relaxed) == value::class_epoch()
+    }
+
+    /// Remembers the getter of property `obj.name` for `class`.
+    fn publish_getter(&self, class: i64, epoch: u64, wrapper: usize) {
+        if crate::heap::is_shared() {
+            if self.defining.load(Ordering::Acquire) == class
+                && self.direct.load(Ordering::Relaxed) == wrapper
+            {
+                self.shape.store(epoch, Ordering::Release);
+            }
+            return;
+        }
+        self.direct.store(wrapper, Ordering::Relaxed);
+        self.shape.store(epoch, Ordering::Relaxed);
+        self.defining.store(class, Ordering::Release);
     }
 
     /// Remembers where an attribute site finds its value. `payload` translates
@@ -120,13 +145,16 @@ impl SiteCache {
             }
             methods::CacheableSlot::Generic(position) => {
                 if shared {
-                    if self.defining.load(Ordering::Acquire) == class {
+                    if self.defining.load(Ordering::Acquire) == class
+                        && self.direct.load(Ordering::Relaxed) == 0
+                    {
                         // Only a hint: readers verify the name.
                         self.entry.store(position, Ordering::Relaxed);
                         self.shape.store(epoch, Ordering::Release);
                     }
                     return;
                 }
+                self.direct.store(0, Ordering::Relaxed);
                 self.entry.store(position, Ordering::Relaxed);
                 self.shape.store(epoch, Ordering::Relaxed);
                 self.defining.store(class, Ordering::Release);
@@ -178,6 +206,7 @@ impl SiteCache {
         handler(obj, args)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish(
         &self,
         class: i64,
@@ -186,13 +215,15 @@ impl SiteCache {
         entry: usize,
         defining: i64,
         shape: u64,
+        direct: usize,
     ) {
         if crate::heap::is_shared() {
             let same = self.class.load(Ordering::Acquire) == class
                 && self.payload.load(Ordering::Relaxed) == payload
                 && self.entry.load(Ordering::Relaxed) == entry
                 && self.defining.load(Ordering::Relaxed) == defining
-                && self.shape.load(Ordering::Relaxed) == shape;
+                && self.shape.load(Ordering::Relaxed) == shape
+                && self.direct.load(Ordering::Relaxed) == direct;
             if same {
                 self.epoch.store(epoch, Ordering::Release);
             }
@@ -202,6 +233,7 @@ impl SiteCache {
         self.entry.store(entry, Ordering::Relaxed);
         self.defining.store(defining, Ordering::Relaxed);
         self.shape.store(shape, Ordering::Relaxed);
+        self.direct.store(direct, Ordering::Relaxed);
         self.epoch.store(epoch, Ordering::Relaxed);
         self.class.store(class, Ordering::Release);
     }
@@ -243,7 +275,12 @@ pub(crate) unsafe fn getattr(
 ) -> i64 {
     // SAFETY: forwarded from the caller.
     if let (Some(site), Some(state)) = (unsafe { site(cache) }, value::as_instance(obj)) {
-        if let Some(position) = site.generic_hint(state.class) {
+        if site.generic_matches(state.class) {
+            let getter = site.direct.load(Ordering::Relaxed);
+            if getter != 0 {
+                return builtins::call_wrapper(getter, &[obj]);
+            }
+            let position = site.entry.load(Ordering::Relaxed);
             // SAFETY: forwarded from the caller.
             if let Some(value) = unsafe { name_bytes(name, len) }
                 .and_then(|bytes| state.attrs.load_cached_position(position, bytes))
@@ -269,7 +306,11 @@ pub(crate) unsafe fn getattr(
     if let Some(state) = value::as_instance(obj) {
         if !exc::pending() && cacheable_name(bytes) && cache.accepts_slot(state.class) {
             let epoch = value::class_epoch();
-            if let Some(slot) = methods::cacheable_read_slot(obj, state, bytes, name as usize) {
+            if let Some(getter) = methods::cacheable_getter(obj, state, bytes, name as usize) {
+                cache.publish_getter(state.class, epoch, getter);
+            } else if let Some(slot) =
+                methods::cacheable_read_slot(obj, state, bytes, name as usize)
+            {
                 cache.publish_slot(state.class, epoch, slot, |slot| {
                     value::instance_slot_offset(slot) as i64
                 });
@@ -420,11 +461,15 @@ pub(crate) unsafe fn call_method(
                         args,
                     );
                 }
+                let direct = site.direct.load(Ordering::Relaxed);
                 let mut buffer = [NONE; MAX_METHOD_ARGS];
                 buffer[0] = obj;
                 for (index, slot) in buffer[1..=argc].iter_mut().enumerate() {
                     // SAFETY: `argv` holds `argc` readable values.
                     *slot = unsafe { *argv.add(index) };
+                }
+                if direct != 0 {
+                    return builtins::call_wrapper(direct, &buffer);
                 }
                 let defining = site.defining.load(Ordering::Relaxed);
                 let _guard = methods::DefiningClassGuard::enter(defining);
@@ -501,7 +546,7 @@ unsafe fn call_method_miss(
             if let Some((key, handler, min_args, max_args)) = native_fast::site_plan(obj, bytes) {
                 if cache.accepts(key) {
                     let shape = NATIVE_SITE | u64::from(max_args) << 8 | u64::from(min_args);
-                    cache.publish(key, epoch, 0, handler as usize, 0, shape);
+                    cache.publish(key, epoch, 0, handler as usize, 0, shape, 0);
                 }
                 return methods::call(obj, name, len, argc, argv);
             }
@@ -523,6 +568,7 @@ unsafe fn call_method_miss(
                             plan.entry,
                             plan.defining,
                             shape,
+                            plan.direct,
                         );
                     }
                 } else {

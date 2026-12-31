@@ -1,9 +1,8 @@
 //! Native `_asyncio._HydroLock` / `_asyncio._HydroEvent` synchronization
 //! primitives.
 //!
-//! The state lives in NUL-prefixed instance attributes, so the collector traces
-//! the waiter lists and cached completed futures like any other instance
-//! attribute. Native methods return exact `_asyncio.Future` instances for
+//! The state lives in the instance attributes CPython uses as well; only the
+//! completed future a lock hands out again sits in a native field. Native methods return exact `_asyncio.Future` instances for
 //! immediate completion and for pending waiters; `Lock.acquire()` returns a
 //! coroutine fiber so `asyncio.create_task(lock.acquire())` keeps working.
 
@@ -16,15 +15,14 @@ use crate::heap;
 use crate::value::{self, FALSE, NONE, TRUE};
 use hydro_ir::{MethodKind, ParamKind};
 
-/// Hidden instance-state attribute names.
+/// Instance attributes that hold the state.
 const LOCK_LOCKED: &str = "_locked";
 const LOCK_WAITERS: &str = "_waiters";
-const LOCK_DONE_TRUE: &str = "\0hydro_lock_done_true";
-const LOCK_DONE_NONE: &str = "\0hydro_lock_done_none";
+/// Native field with the completed future of `release`-side awaitables.
+const LOCK_DONE_FIELD: usize = 0;
 
 const EVENT_VALUE: &str = "_value";
 const EVENT_WAITERS: &str = "_waiters";
-const EVENT_DONE_TRUE: &str = "\0hydro_event_done_true";
 
 const LOCK_KEY: &str = "asyncio._asyncio.HydroLock.class";
 const EVENT_KEY: &str = "asyncio._asyncio.HydroEvent.class";
@@ -111,6 +109,7 @@ pub(crate) fn lock_class() -> i64 {
     if class != NONE && !exc::pending() {
         let class_buf = [class];
         let _class_roots = super::future::StackRootGuard::push(&class_buf);
+        value::class_reserve_native_fields(class);
         globals::registry_set(LOCK_KEY, class);
         LOCK_CLASS_CACHE.with(|cell| cell.set((heap::generation(), class)));
     }
@@ -224,7 +223,7 @@ fn current_loop() -> i64 {
 /// Allocates a pending `_asyncio.Future` attached to `loop_value` (or the
 /// default loop when `loop_value == NONE`). Returns `NONE` with a pending
 /// exception on failure.
-fn pending_future_new(loop_value: i64) -> i64 {
+pub(super) fn pending_future_new(loop_value: i64) -> i64 {
     let class = super::future::future_class();
     let root_buf = [class, loop_value, NONE];
     let _roots = super::future::StackRootGuard::push(&root_buf);
@@ -242,37 +241,12 @@ fn pending_future_new(loop_value: i64) -> i64 {
     }
 }
 
-fn pending_future(loop_value: i64, reuse: bool) -> i64 {
-    if !reuse {
-        return pending_future_new(loop_value);
-    }
-    let task = super::task::running_task_state();
-    if task != NONE && super::task::is_exact_task(task) {
-        let cached = value::instance_attr(task, super::task::TASK_REUSABLE_FUTURE).unwrap_or(NONE);
-        if cached != NONE {
-            if super::future::future_loop_value(cached) == loop_value
-                && super::future::future_reset_pending_for_reuse(cached, loop_value)
-            {
-                return cached;
-            }
-        } else {
-            let created = pending_future_new(loop_value);
-            if created != NONE && !exc::pending() {
-                value::instance_setattr_str(task, super::task::TASK_REUSABLE_FUTURE, created);
-            }
-            return created;
-        }
-    }
-    pending_future_new(loop_value)
-}
-
-/// Returns the cached completed future stored on `owner` under `key`, creating
+/// Returns the completed future (result `None`) stored on `lock`, creating
 /// and storing it on first use (or when the cached future belongs to a
 /// different loop).
-fn completed_future(owner: i64, key: &str, result: i64) -> i64 {
+fn completed_future(lock: i64) -> i64 {
     let loop_value = current_loop();
-    let existing = value::instance_attr(owner, key).unwrap_or(NONE);
-    if existing != NONE {
+    if let Some(existing) = value::native_field(lock, LOCK_DONE_FIELD) {
         let (future_loop, state) = super::future::future_state_and_loop(existing);
         if state == super::future::FUTURE_FINISHED
             && (loop_value == NONE || future_loop == loop_value)
@@ -281,24 +255,24 @@ fn completed_future(owner: i64, key: &str, result: i64) -> i64 {
         }
     }
     let class = super::future::future_class();
-    let root_buf = [owner, class, loop_value, result, NONE];
+    let root_buf = [lock, class, loop_value, NONE];
     let _roots = super::future::StackRootGuard::push(&root_buf);
     let future = value::instance_new(class);
     if future == NONE {
         return NONE;
     }
-    _roots.put(4, future);
+    _roots.put(3, future);
     let init = super::future::future_init_internal(future, loop_value);
     let _ = init;
     if exc::pending() {
         return NONE;
     }
-    let set = super::future::future_set_result_internal(future, result);
+    let set = super::future::future_set_result_internal(future, NONE);
     let _ = set;
     if exc::pending() {
         return NONE;
     }
-    value::instance_setattr_str(owner, key, future);
+    value::set_native_field(lock, LOCK_DONE_FIELD, future);
     future
 }
 
@@ -318,50 +292,51 @@ fn ensure_waiters(obj: i64, key: &str) -> i64 {
 // Lock
 // -------------------------------------------------------------------------
 
-fn waiter_parts(entry: i64) -> (i64, i64) {
-    match value::as_tuple(entry) {
-        Some(items) if items.len() == 2 => (items[0], items[1]),
-        _ => (NONE, NONE),
-    }
+fn future_pending(future: i64) -> bool {
+    super::future::future_state(future) == super::future::FUTURE_PENDING
 }
 
-fn waiter_live(entry: i64) -> bool {
-    let (future, _) = waiter_parts(entry);
-    future != NONE && super::future::future_state(future) == super::future::FUTURE_PENDING
-}
-
-/// Reports whether any live waiter remains in the lock waiter list. The empty
-/// fast path (uncontended locks) never allocates.
-fn lock_has_live_waiter(waiters: i64) -> bool {
-    let Some(items) = value::list_items_mut(waiters) else {
-        return false;
-    };
-    if items.is_empty() {
-        return false;
-    }
-    items.iter().any(|&entry| waiter_live(entry))
-}
-
-/// Pops dead waiters from the front and returns the first live entry, or
-/// `NONE`. No heap allocation/user code happens while the list guard is held.
-fn pop_first_live_waiter(waiters: i64) -> i64 {
-    loop {
-        let entry = match value::list_items_mut(waiters) {
-            Some(mut items) => {
-                if items.is_empty() {
-                    return NONE;
-                }
-                items.remove(0)
+/// Appends a new pending future to `waiters` and suspends the running
+/// coroutine on it, like CPython's
+/// `try: await fut finally: self._waiters.remove(fut)`. An error is pending
+/// afterwards when the wait was cancelled.
+fn wait_in(owner: i64, key: &str) {
+    let loop_value = current_loop();
+    match value::instance_attr(owner, "_loop").unwrap_or(NONE) {
+        NONE => value::instance_setattr_str(owner, "_loop", loop_value),
+        bound if bound != loop_value => {
+            let owner = value::repr(owner);
+            if !exc::pending() {
+                exc::raise_with_message(
+                    RUNTIME_ERROR,
+                    &format!("{owner} is bound to a different event loop"),
+                );
             }
-            None => return NONE,
-        };
-        let entry_buf = [entry];
-        let _root = super::future::StackRootGuard::push(&entry_buf);
-        let live = waiter_live(entry);
-        if live {
-            return entry;
+            return;
+        }
+        _ => {}
+    }
+    let future = pending_future_new(loop_value);
+    if future == NONE || exc::pending() {
+        return;
+    }
+    let future_buf = [owner, future];
+    let _future_roots = super::future::StackRootGuard::push(&future_buf);
+    let _ = crate::container::list_append(ensure_waiters(owner, key), future);
+    let _ = fiber::await_value(future);
+    if let Some(mut items) = value::instance_attr(owner, key).and_then(value::list_items_mut) {
+        if let Some(position) = items.iter().position(|&item| item == future) {
+            items.remove(position);
         }
     }
+}
+
+/// A coroutine running the native `entry` on `[owner]`.
+fn native_coroutine(entry: extern "C" fn(*const i64) -> i64, name: &str, owner: i64) -> i64 {
+    let owner_buf = [owner];
+    let _root = super::future::StackRootGuard::push(&owner_buf);
+    value::fiber_coroutine_new(entry as *const () as usize, name.to_string(), vec![owner])
+        .unwrap_or_else(|| exc::raise_with_message(RUNTIME_ERROR, "could not allocate coroutine"))
 }
 
 fn lock_init_inner(obj: i64) -> i64 {
@@ -373,48 +348,58 @@ fn lock_init_inner(obj: i64) -> i64 {
         &[
             (LOCK_LOCKED, FALSE),
             (LOCK_WAITERS, waiters),
-            (LOCK_DONE_TRUE, NONE),
-            (LOCK_DONE_NONE, NONE),
         ],
     );
     NONE
 }
 
-/// Returns an exact future resolving `result` when the lock is immediately
-/// available, or a pending future after queueing a FIFO waiter.
-fn lock_acquire_future(lock: i64, result: i64, reuse: bool) -> i64 {
-    let root_buf = [lock, result];
-    let _roots = super::future::StackRootGuard::push(&root_buf);
-    lock_acquire_future_inner(lock, result, reuse)
+/// Takes the lock when nobody holds it and nobody is waiting for it.
+fn lock_try_acquire(lock: i64) -> bool {
+    if value::instance_attr(lock, LOCK_LOCKED) == Some(TRUE) {
+        return false;
+    }
+    let contended = value::as_list(ensure_waiters(lock, LOCK_WAITERS)).is_some_and(|items| {
+        items
+            .iter()
+            .any(|&waiter| super::future::future_state(waiter) != super::future::FUTURE_CANCELLED)
+    });
+    if !contended {
+        value::instance_setattr_str(lock, LOCK_LOCKED, TRUE);
+    }
+    !contended
 }
 
-fn lock_acquire_future_inner(lock: i64, result: i64, reuse: bool) -> i64 {
-    let locked = value::instance_attr(lock, LOCK_LOCKED) == Some(TRUE);
-    let waiters = ensure_waiters(lock, LOCK_WAITERS);
-    if !locked && !lock_has_live_waiter(waiters) {
+/// `Lock.acquire`'s body. A release only wakes the first waiter; the lock is
+/// taken when the woken coroutine runs. One that is cancelled in between
+/// passes the wake-up on, so the lock is never left to a dead waiter.
+fn lock_acquire(lock: i64) {
+    if lock_try_acquire(lock) {
+        return;
+    }
+    wait_in(lock, LOCK_WAITERS);
+    if !exc::pending() {
         value::instance_setattr_str(lock, LOCK_LOCKED, TRUE);
-        let key = if result == TRUE {
-            LOCK_DONE_TRUE
-        } else {
-            LOCK_DONE_NONE
-        };
-        return completed_future(lock, key, result);
+        return;
     }
-    let loop_value = current_loop();
-    let future = pending_future(loop_value, reuse);
-    if future == NONE || exc::pending() {
-        return NONE;
+    if value::instance_attr(lock, LOCK_LOCKED) != Some(TRUE) {
+        let error = exc::take_pending_value();
+        let error_buf = [lock, error];
+        let _roots = super::future::StackRootGuard::push(&error_buf);
+        lock_wake_first(lock);
+        if exc::pending() {
+            exc::clear();
+        }
+        exc::restore_pending_value(error);
     }
-    let future_buf = [future];
-    let _future_roots = super::future::StackRootGuard::push(&future_buf);
-    let entry = value::tuple_new(vec![future, result]);
-    if entry == NONE {
-        return NONE;
+}
+
+fn lock_wake_first(lock: i64) {
+    let first = value::instance_attr(lock, LOCK_WAITERS)
+        .and_then(value::as_list)
+        .and_then(|items| items.first().copied());
+    if let Some(future) = first.filter(|&future| future_pending(future)) {
+        let _ = super::future::future_set_result_internal(future, TRUE);
     }
-    let entry_buf = [entry];
-    let _entry_roots = super::future::StackRootGuard::push(&entry_buf);
-    let _ = crate::container::list_append(waiters, entry);
-    future
 }
 
 fn lock_release_inner(lock: i64) -> i64 {
@@ -422,18 +407,7 @@ fn lock_release_inner(lock: i64) -> i64 {
         return exc::raise_with_message(RUNTIME_ERROR, "Lock is not acquired.");
     }
     value::instance_setattr_str(lock, LOCK_LOCKED, FALSE);
-    let waiters = ensure_waiters(lock, LOCK_WAITERS);
-    let picked = pop_first_live_waiter(waiters);
-    if picked == NONE {
-        return NONE;
-    }
-    let picked_buf = [picked];
-    let _root = super::future::StackRootGuard::push(&picked_buf);
-    let (future, result) = waiter_parts(picked);
-    if future != NONE {
-        value::instance_setattr_str(lock, LOCK_LOCKED, TRUE);
-        let _ = super::future::future_set_result_internal(future, result);
-    }
+    lock_wake_first(lock);
     NONE
 }
 
@@ -455,36 +429,35 @@ extern "C" fn lock_init_entry(argv: *const i64) -> i64 {
 }
 
 extern "C" fn lock_acquire_entry(argv: *const i64) -> i64 {
-    // SAFETY: the binder passes `[self]`. `asyncio.create_task(lock.acquire())`
-    // expects a coroutine, matching the pure-Python `async def acquire`.
-    let lock = unsafe { *argv };
-    let lock_buf = [lock];
-    let _root = super::future::StackRootGuard::push(&lock_buf);
-    let coroutine = value::fiber_coroutine_new(
-        lock_acquire_coro_entry as *const () as usize,
-        "Lock.acquire".to_string(),
-        vec![lock],
-    );
-    match coroutine {
-        Some(coroutine) => coroutine,
-        None => exc::raise_with_message(RUNTIME_ERROR, "could not allocate coroutine"),
-    }
+    // SAFETY: the binder passes `[self]`.
+    native_coroutine(lock_acquire_coro_entry, "Lock.acquire", unsafe { *argv })
 }
 
 extern "C" fn lock_acquire_coro_entry(argv: *const i64) -> i64 {
     // SAFETY: the fiber argument buffer holds `[self]`.
-    let lock = unsafe { *argv };
-    let future = lock_acquire_future(lock, TRUE, false);
+    lock_acquire(unsafe { *argv });
     if exc::pending() {
-        return NONE;
+        NONE
+    } else {
+        TRUE
     }
-    fiber::await_value(future)
 }
 
 extern "C" fn lock_aenter_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     let lock = unsafe { *argv };
-    lock_acquire_future(lock, NONE, true)
+    let lock_buf = [lock];
+    let _root = super::future::StackRootGuard::push(&lock_buf);
+    if lock_try_acquire(lock) {
+        return completed_future(lock);
+    }
+    native_coroutine(lock_aenter_coro_entry, "Lock.__aenter__", lock)
+}
+
+extern "C" fn lock_aenter_coro_entry(argv: *const i64) -> i64 {
+    // SAFETY: the fiber argument buffer holds `[self]`.
+    lock_acquire(unsafe { *argv });
+    NONE
 }
 
 extern "C" fn lock_aexit_entry(argv: *const i64) -> i64 {
@@ -497,7 +470,7 @@ extern "C" fn lock_aexit_entry(argv: *const i64) -> i64 {
     if exc::pending() {
         return NONE;
     }
-    completed_future(lock, LOCK_DONE_NONE, NONE)
+    completed_future(lock)
 }
 
 extern "C" fn lock_release_entry(argv: *const i64) -> i64 {
@@ -538,32 +511,21 @@ fn event_init_inner(obj: i64) -> i64 {
         &[
             (EVENT_VALUE, FALSE),
             (EVENT_WAITERS, waiters),
-            (EVENT_DONE_TRUE, NONE),
         ],
     );
     NONE
 }
 
-fn event_wait_inner(obj: i64) -> i64 {
-    if value::instance_attr(obj, EVENT_VALUE) == Some(TRUE) {
-        return completed_future(obj, EVENT_DONE_TRUE, TRUE);
+extern "C" fn event_wait_coro_entry(argv: *const i64) -> i64 {
+    // SAFETY: the fiber argument buffer holds `[self]`.
+    let event = unsafe { *argv };
+    if value::instance_attr(event, EVENT_VALUE) != Some(TRUE) {
+        wait_in(event, EVENT_WAITERS);
+        if exc::pending() {
+            return NONE;
+        }
     }
-    let waiters = ensure_waiters(obj, EVENT_WAITERS);
-    let loop_value = current_loop();
-    let future = pending_future(loop_value, false);
-    if future == NONE || exc::pending() {
-        return NONE;
-    }
-    let future_buf = [future];
-    let _future_roots = super::future::StackRootGuard::push(&future_buf);
-    let _ = crate::container::list_append(waiters, future);
-    future
-}
-
-fn event_wait(obj: i64) -> i64 {
-    let obj_buf = [obj];
-    let _root = super::future::StackRootGuard::push(&obj_buf);
-    event_wait_inner(obj)
+    TRUE
 }
 
 fn event_set_inner(obj: i64) -> i64 {
@@ -619,7 +581,7 @@ extern "C" fn event_init_entry(argv: *const i64) -> i64 {
 
 extern "C" fn event_wait_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
-    event_wait(unsafe { *argv })
+    native_coroutine(event_wait_coro_entry, "Event.wait", unsafe { *argv })
 }
 
 extern "C" fn event_set_entry(argv: *const i64) -> i64 {

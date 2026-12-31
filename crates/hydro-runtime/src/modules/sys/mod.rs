@@ -447,9 +447,11 @@ fn getattr(name: &str) -> Option<i64> {
 
 /// `sys.get_asyncgen_hooks()`: the installed async-generator lifecycle hooks.
 fn sys_get_asyncgen_hooks() -> i64 {
-    let firstiter = globals::registry_get("sys.asyncgen_hooks.firstiter").unwrap_or(NONE);
-    let finalizer = globals::registry_get("sys.asyncgen_hooks.finalizer").unwrap_or(NONE);
-    structseq_new(&ASYNCGEN_HOOKS_LAYOUT, vec![firstiter, finalizer])
+    let hooks = crate::core::fiber::asyncgen_hooks();
+    structseq_new(
+        &ASYNCGEN_HOOKS_LAYOUT,
+        vec![hooks.firstiter, hooks.finalizer],
+    )
 }
 
 /// `sys.set_asyncgen_hooks(firstiter=None, finalizer=None)`: installs the
@@ -502,12 +504,7 @@ fn sys_set_asyncgen_hooks(args: &[i64], keywords: &[(String, i64)]) -> i64 {
             }
         }
     }
-    if let Some(item) = firstiter {
-        globals::registry_set("sys.asyncgen_hooks.firstiter", item);
-    }
-    if let Some(item) = finalizer {
-        globals::registry_set("sys.asyncgen_hooks.finalizer", item);
-    }
+    crate::core::fiber::set_asyncgen_hooks(firstiter, finalizer);
     NONE
 }
 
@@ -522,16 +519,6 @@ fn call_kw(function: &str, args: &[i64], keywords: &[(String, i64)]) -> i64 {
         ),
     }
 }
-
-/// Struct-sequence layout for `sys.get_asyncgen_hooks()`.
-static ASYNCGEN_HOOKS_LAYOUT: StructSeqLayout = StructSeqLayout {
-    name: "sys.asyncgen_hooks",
-    module: "sys",
-    type_name: "asyncgen_hooks",
-    sequence: &["firstiter", "finalizer"],
-    unnamed: 0,
-    extras: &[],
-};
 
 /// Entry points consumed by the shared dispatchers through the generated
 /// registry (`crate::modules::registry`).
@@ -1742,7 +1729,7 @@ fn sys_meta_path() -> i64 {
 }
 
 /// CPython's default recursion limit.
-const DEFAULT_RECURSION_LIMIT: usize = 1000;
+pub(crate) const DEFAULT_RECURSION_LIMIT: usize = 1000;
 
 /// Process-wide recursion limit, read by `sys.getrecursionlimit` and written
 /// by `sys.setrecursionlimit`. It is a real process-global setting (repeated
@@ -1805,6 +1792,7 @@ fn sys_setrecursionlimit(args: &[i64]) -> i64 {
         );
     }
     RECURSION_LIMIT.store(limit, Ordering::Relaxed);
+    crate::abi::refresh_frame_limit();
     NONE
 }
 

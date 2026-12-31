@@ -2109,6 +2109,9 @@ fn is_coroutine_function(obj: i64) -> bool {
     if value::function_attribute(target, COROUTINE_FUNCTION_MARKER).is_some_and(value::truthy) {
         return true;
     }
+    if let Some(FunctionBody::Native { module, name }) = function_body(target) {
+        return crate::modules::asyncio::is_native_coroutine_function(module, name);
+    }
     if !is_user_function(target) {
         return false;
     }

@@ -7,12 +7,9 @@
 //! one thread binds a module global, every other thread sees it, exactly as it
 //! would through a shared CPython module object.
 //!
-//! Values are owned by Rust memory the collector cannot scan, so every stored
-//! value is also installed as a process-wide root
-//! ([`heap::add_global_root`]). Unlike a thread root, a global root survives
-//! the exit of the thread that stored the value and is marked by a collection
-//! running on any thread. Conservative retention is enough for this slice:
-//! replaced values stay rooted until the runtime resets.
+//! The collector reads the values straight from the store, whichever thread
+//! runs it. A global therefore survives the exit of the thread that stored it,
+//! and a replaced or deleted value is released.
 //!
 //! Module attribute assignments (`module.name = value`) need a per-module
 //! shadow of the native spec, which lives in a reserved pseudo-module of the
@@ -68,9 +65,9 @@ pub const SLOT_MISSING: i64 = 0b111;
 ///
 /// Slots are leaked and never freed, so a read site may cache a `&'static`
 /// reference to one (CPython's `LOAD_GLOBAL` caches the dict entry the same
-/// way). Rebinding stores into the slot; `del` and a reset store
-/// [`SLOT_MISSING`] and drop the slot from the map, so a cached reference
-/// notices the change and falls back to the map.
+/// way). Rebinding stores into the slot. `del` stores [`SLOT_MISSING`] and
+/// keeps the slot for a later binding of the name; a reset also drops it from
+/// the map. A cached reference notices either and falls back to the map.
 ///
 /// Generated code reads `value` and `has_view` through a cached pointer.
 #[repr(C)]
@@ -101,6 +98,24 @@ struct AgreedView {
     value: std::sync::atomic::AtomicI64,
 }
 
+/// Every slot in [`GLOBALS`], for the collector: a binding is what keeps a
+/// global's value alive, so replacing or deleting it releases the old value.
+/// A leaf lock; nothing that can reach a safepoint runs while it is held.
+static SLOTS: Mutex<Vec<&'static GlobalSlot>> = Mutex::new(Vec::new());
+
+fn lock_slots() -> MutexGuard<'static, Vec<&'static GlobalSlot>> {
+    SLOTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Calls `visit` with every bound value of the store.
+pub(crate) fn for_each_value(mut visit: impl FnMut(i64)) {
+    for value in lock_slots().iter().filter_map(|slot| slot.get()) {
+        visit(value);
+    }
+}
+
 const _: () = assert!(std::mem::offset_of!(GlobalSlot, value) == 0);
 
 /// Offset of the view flag inside a [`GlobalSlot`], read by generated code.
@@ -108,7 +123,7 @@ pub const GLOBAL_SLOT_VIEW_OFFSET: usize = std::mem::offset_of!(GlobalSlot, has_
 
 impl GlobalSlot {
     fn new(module: &str, name: &str, value: i64) -> &'static GlobalSlot {
-        Box::leak(Box::new(GlobalSlot {
+        let slot: &'static GlobalSlot = Box::leak(Box::new(GlobalSlot {
             value: std::sync::atomic::AtomicI64::new(value),
             module: module.into(),
             name: name.into(),
@@ -119,7 +134,9 @@ impl GlobalSlot {
                 position: std::sync::atomic::AtomicUsize::new(0),
                 value: std::sync::atomic::AtomicI64::new(SLOT_MISSING),
             },
-        }))
+        }));
+        lock_slots().push(slot);
+        slot
     }
 
     /// Whether `module` has a materialised `globals()` view.
@@ -574,12 +591,13 @@ fn key(module: &str, name: &str) -> String {
 
 /// `module.name = value`: inserts or replaces the global.
 pub(crate) fn set(module: &str, name: &str, value: i64) {
-    // Root first, publish second: a collection running on another thread must
-    // never observe the map entry before the value is marked reachable.
-    heap::add_global_root(value);
     let user_module = is_user_module(module);
     if user_module && view_active() {
+        // Updating the view allocates, and a collection only finds the value
+        // through its slot once it is stored there.
+        let roots = heap::root_values(&[value]);
         with_view_lock(|| set_binding(module, name, value, user_module, true));
+        heap::release_roots(roots);
     } else {
         // With no live view anywhere, the store update needs no view lock: a
         // racing view creation snapshots the store under this same lock and
@@ -608,10 +626,7 @@ fn set_binding(module: &str, name: &str, value: i64, user_module: bool, locked_v
     let is_new = {
         let mut globals = write_globals();
         let is_new = match globals.get(&store_key) {
-            Some(slot) => {
-                slot.value.store(value, Ordering::Release);
-                false
-            }
+            Some(slot) => slot.value.swap(value, Ordering::AcqRel) == SLOT_MISSING,
             None => {
                 let slot = GlobalSlot::new(module, name, value);
                 // A view can be materialised while this `set` was in flight
@@ -733,6 +748,7 @@ pub(crate) fn reset() {
                 slot.has_view.store(false, Ordering::Release);
             }
             globals.clear();
+            lock_slots().clear();
             bump_version();
         }
         write_order().clear();
@@ -748,13 +764,11 @@ pub(crate) fn reset() {
         user_modules.seen.clear();
     }
     USER_MODULE_COUNT.store(0, Ordering::Release);
-    // Function attribute dictionaries are keyed by generated wrapper; the
-    // wrappers belong to the program being dropped.
-    crate::value::clear_shared_function_attributes();
     // Deque class/epoch caches point at the program's class objects; drop them
     // before the roots below disappear.
     crate::modules::collections::clear_deque_cache();
     crate::modules::io::clear_memio_cache();
+    crate::modules::threading::forget_all_threads();
     // The lru_cache wrapper class cache is likewise generation-guarded; clear
     // it before the old heap disappears.
     crate::modules::functools::clear_lru_cache();
@@ -922,13 +936,15 @@ fn remove_binding(module: &str, name: &str, user_module: bool) -> bool {
         false
     };
     let store_key = key(module, name);
-    let removed = match write_globals().remove(&store_key) {
-        Some(slot) => {
-            slot.value.store(SLOT_MISSING, Ordering::Release);
+    let removed = {
+        let globals = write_globals();
+        let removed = globals
+            .get(&store_key)
+            .is_some_and(|slot| slot.value.swap(SLOT_MISSING, Ordering::AcqRel) != SLOT_MISSING);
+        if removed {
             bump_version();
-            true
         }
-        None => false,
+        removed
     };
     if removed {
         if let Some(order) = write_order().get_mut(module) {
@@ -942,7 +958,7 @@ fn remove_binding(module: &str, name: &str, user_module: bool) -> bool {
 }
 
 /// Reads `name` from a materialised `globals()` dict without allocating.
-fn view_entry_value(dict: i64, name: &str) -> Option<i64> {
+pub(crate) fn view_entry_value(dict: i64, name: &str) -> Option<i64> {
     crate::value::dict_data(dict)?.get_str(name)
 }
 
@@ -1712,10 +1728,20 @@ mod tests {
         reset();
         let rooted = int(1_234_567_890_123);
         set("rooted", "value", rooted);
-        // Storing a global installs the value as a process-wide root: the
-        // collector must keep it alive after the writing thread exits.
+        // The collector must keep a global alive after the writing thread
+        // exits, and only for as long as it is bound.
         assert!(heap::global_root_contains(rooted));
         assert_eq!(get("rooted", "value"), rooted);
+
+        let replacement = int(1_234_567_890_124);
+        set("rooted", "value", replacement);
+        assert!(!heap::global_root_contains(rooted));
+        assert!(remove("rooted", "value"));
+        assert!(!heap::global_root_contains(replacement));
+        assert_eq!(try_get("rooted", "value"), None);
+        set("rooted", "value", rooted);
+        assert_eq!(get("rooted", "value"), rooted);
+        assert_eq!(entries("rooted"), vec![("value".to_string(), rooted)]);
 
         // A fresh program run drops the globals and the roots together.
         reset();

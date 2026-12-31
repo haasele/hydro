@@ -10,10 +10,8 @@ use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::mem::MaybeUninit;
-use std::ops::{Deref, DerefMut};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use crate::value::{self, NONE};
@@ -1717,14 +1715,13 @@ pub(crate) fn exception_value_from_call(
             return raise_with_message(TYPE_ERROR, &message);
         }
     }
-    // The common single-string constructor (`ValueError("x")`) keeps only
+    // The common single-argument constructor (`ValueError("x")`) keeps only
     // the original tagged argument and renders `str()`/`repr()`/`args`
     // lazily on observation. OSError (structured members), groups
     // (message+exceptions), the SyntaxError family (source-position
-    // keywords), non-string and multi-argument constructors keep the
-    // pre-rendered payload fields.
-    let lazy_arguments = (values.len() == 1 && value::as_str(values[0]).is_some())
-        || (values.is_empty() && keywords.is_empty());
+    // keywords) and multi-argument constructors keep the pre-rendered payload
+    // fields.
+    let lazy_arguments = values.len() == 1 || (values.is_empty() && keywords.is_empty());
     if !is_os_error_tag(tag) && !is_syntax_tag(tag) && lazy_arguments {
         return exception_value_with_arguments(
             tag,
@@ -2086,15 +2083,21 @@ fn args_are_lazy(data: &ExcData) -> bool {
         && !data.arg_values.is_empty()
 }
 
-/// The lazily rendered `str`/`repr` strings of a constructor payload.
-fn lazy_argument_strings(data: &ExcData) -> (Vec<String>, Vec<String>) {
-    let mut args = Vec::with_capacity(data.arg_values.len());
-    let mut reprs = Vec::with_capacity(data.arg_values.len());
-    for &value in &data.arg_values {
-        args.push(value::to_string(value));
-        reprs.push(value::repr(value));
+/// [`message_from_args`] for a payload whose arguments are not rendered yet.
+/// Each argument is converted once, the way the message needs it.
+fn lazy_message(data: &ExcData) -> String {
+    match (data.arg_values.len(), data.arg_values.get(0)) {
+        (1, Some(&value)) if data.tag != KEY_ERROR => value::to_string(value),
+        (1, Some(&value)) => value::repr(value),
+        _ => {
+            let reprs: Vec<String> = data
+                .arg_values
+                .iter()
+                .map(|&value| value::repr(value))
+                .collect();
+            tuple_repr_from(&reprs)
+        }
     }
-    (args, reprs)
 }
 
 /// The stored `str()` forms of an exception's positional arguments, including
@@ -2206,34 +2209,50 @@ fn untag_meta(meta: *const FrameMeta) -> *const FrameMeta {
     (meta as usize & !META_OWNED_BIT) as *const FrameMeta
 }
 
-/// One running (or suspended) activation as recorded by `hydro_frame_enter`.
+/// One running (or suspended) Python call.
 ///
-/// The compact record stores a pointer to its code metadata; the raw pointers
-/// are only read while the activation is on a thread's or a fiber's activation
-/// stack, and point at blobs in the generated function's stack frame (or the
-/// interpreter's live metadata), which outlive the activation. Nothing here is
-/// allocated on the common path: the record is a fixed-size value pushed onto
-/// a vector, and the optional `FrameData` only appears when introspection
-/// (`sys._getframe`, frame objects, `inspect.currentframe`) asks for it.
+/// Generated code keeps this record in its own native stack frame, right below
+/// its garbage collector slots, and links it into the current [`FrameStack`]
+/// with a few stores; no list has to grow and no runtime call is needed. The
+/// interpreter and native helpers use a boxed record instead
+/// ([`ACTIVATION_BOXED`]).
 ///
-/// The record deliberately has no `Drop` impl: owned fields are released in
-/// place by `teardown`/`take_cached_and_teardown`, so popping the stack never
-/// copies the whole record into drop glue.
-pub(crate) struct Activation {
+/// The layout is shared with `hydro-codegen` (`lower/frame.rs`); `meta` points
+/// at a static blob that outlives the activation. Introspection data only
+/// exists in `observed`, once something asked for it.
+#[repr(C)]
+pub struct Activation {
+    /// The calling activation of the same context (thread or fiber).
+    prev: *mut Activation,
     /// Static metadata blob, or an owned `Box<FrameMeta>` tagged with
     /// [`META_OWNED_BIT`] for the legacy/unbound paths.
     meta: *const FrameMeta,
-    /// Source file active at entry; an interned pointer, never refcounted.
-    file: SourceFile,
-    /// Precise slot array, valid while the activation runs.
+    /// Precise slot array: the locals first, then temporaries.
     base: *mut i64,
+    /// Number of slots the collector scans at `base`; zero for boxed records,
+    /// whose slots their owner registers itself.
+    capacity: usize,
+    /// Native extent of the generated frame, skipped by the conservative scan.
+    sp: usize,
+    stack_high: usize,
+    observed: Option<Box<Observed>>,
+    /// Line of the statement being executed.
     line: u32,
-    /// Introspection record, built on first observation and then shared with
-    /// every frame object materialised for this activation.
+    flags: u32,
+}
+
+/// Set in [`Activation::flags`] when the record is a `Box` to free on leave.
+const ACTIVATION_BOXED: u32 = 1;
+
+/// What introspection has asked for about one activation.
+#[derive(Default)]
+struct Observed {
+    /// Introspection record, shared with every frame object materialised for
+    /// this activation.
     cached: Option<Arc<FrameData>>,
-    /// Decoded function name, cached on first observation so repeated raises
-    /// in one activation never decode the ABI bytes or allocate again.
-    cached_name: Option<SharedString>,
+    /// Decoded function name, so that repeated raises in one activation do not
+    /// decode the metadata again.
+    name: Option<SharedString>,
 }
 
 impl Activation {
@@ -2328,70 +2347,57 @@ impl Activation {
         unsafe { ptr::addr_of!((*self.meta_raw()).first_line).read_unaligned() }
     }
 
-    /// Writes a fresh activation directly into its uninitialised stack slot,
-    /// avoiding a temporary struct and copy on the hot entry path.
+    #[inline]
+    fn cached(&self) -> Option<&Arc<FrameData>> {
+        self.observed.as_ref()?.cached.as_ref()
+    }
+
+    /// The introspection record, built on first use with `parent` as caller.
+    fn frame_data(&mut self, parent: impl FnOnce() -> Option<Arc<FrameData>>) -> Arc<FrameData> {
+        if let Some(cached) = self.cached() {
+            return cached.clone();
+        }
+        let data = Arc::new(self.materialize(parent()));
+        self.observed.get_or_insert_default().cached = Some(data.clone());
+        data
+    }
+
+    /// Ends the record: detaches its introspection data and frees what it
+    /// owns. A boxed record is gone afterwards.
     ///
     /// # Safety
     ///
-    /// `slot` must point at uninitialised, properly aligned storage for one
-    /// `Activation`, and every field must be initialised before it is read or
-    /// dropped.
-    #[inline]
-    unsafe fn write_uninit(
-        slot: *mut Activation,
-        meta: *const FrameMeta,
-        file: SourceFile,
-        base: *mut i64,
-        line: u32,
-    ) {
-        // SAFETY: the caller guarantees uninitialised storage; each field is
-        // written exactly once before the record is published.
-        unsafe {
-            ptr::addr_of_mut!((*slot).meta).write(meta);
-            ptr::addr_of_mut!((*slot).file).write(file);
-            ptr::addr_of_mut!((*slot).base).write(base);
-            ptr::addr_of_mut!((*slot).line).write(line);
-            ptr::addr_of_mut!((*slot).cached).write(None);
-            ptr::addr_of_mut!((*slot).cached_name).write(None);
+    /// `activation` must be initialised, unlinked and not used again.
+    unsafe fn finish(activation: *mut Activation) -> Option<Arc<FrameData>> {
+        // SAFETY: caller contract.
+        let this = unsafe { &mut *activation };
+        let cached = this.observed.take().and_then(|observed| observed.cached);
+        if let Some(data) = &cached {
+            data.end_line(this.line);
         }
-    }
-
-    /// Destroys the record's owned fields in place without moving the whole
-    /// activation.
-    #[inline]
-    fn teardown(&mut self) {
-        self.cached = None;
-        self.teardown_after_cached();
-    }
-
-    /// Takes the cached introspection record and destroys the remaining owned
-    /// fields in place, leaving only copy fields behind.
-    #[inline]
-    fn take_cached_and_teardown(&mut self) -> Option<Arc<FrameData>> {
-        let cached = self.cached.take();
-        self.teardown_after_cached();
+        if this.meta_is_owned() {
+            free_owned_meta(this.meta_owned_mut());
+        }
+        if this.flags & ACTIVATION_BOXED != 0 {
+            // SAFETY: the flag is only set on records from `Box::into_raw`.
+            drop(unsafe { Box::from_raw(activation) });
+        }
         cached
-    }
-
-    /// Releases the optional name and owned metadata box of a record whose
-    /// cached introspection record has already been taken or dropped.
-    #[inline]
-    fn teardown_after_cached(&mut self) {
-        self.cached_name = None;
-        if self.meta_is_owned() {
-            free_owned_meta(self.meta_owned_mut());
-        }
     }
 
     /// The activation's function name as a shared string, decoding the ABI
     /// bytes only the first time an activation is observed.
     fn shared_name(&mut self) -> SharedString {
-        if let Some(name) = &self.cached_name {
+        if let Some(name) = self
+            .observed
+            .as_ref()
+            .and_then(|observed| observed.name.as_ref())
+        {
             return name.clone();
         }
         let (name, name_len) = self.name();
         let name = SharedString::recent(&decode_bytes(name, name_len));
-        self.cached_name = Some(name.clone());
+        self.observed.get_or_insert_default().name = Some(name.clone());
         name
     }
 
@@ -2405,9 +2411,10 @@ impl Activation {
         FrameData {
             name: name.as_str().to_string(),
             module: Mutex::new(decode_bytes(module, module_len)),
-            file: self.file.as_str().to_string(),
+            file: thread_file().as_str().to_string(),
             first_line: AtomicU32::new(self.definition_line()),
             line: AtomicU32::new(self.line),
+            live_line: AtomicPtr::new(&mut self.line),
             flags: AtomicU32::new(self.flags()),
             argcount: AtomicUsize::new(self.params()),
             trace: Mutex::new(NONE),
@@ -2440,244 +2447,146 @@ fn free_owned_meta(meta: *mut FrameMeta) {
     unsafe { drop(Box::from_raw(meta)) };
 }
 
-/// Number of activation records stored inline before spilling to the heap.
-///
-/// Ordinary recursion depths (and a fiber's first resume) fit in this many
-/// records, so the common path never allocates its activation vector.
-const INLINE_FRAMES: usize = 32;
-
-/// Storage for one logical activation stack (a fiber's or the thread's).
-///
-/// Shallow stacks stay in a fixed inline array; pushing past it moves every
-/// record into a preallocated `Vec`, which then remains contiguous so
-/// [`Deref`] can hand out the slice the stack introspection code expects.
-/// `inline_len == SPILLED` marks the (irreversible) switch to heap storage, so
-/// the hot push/pop path needs only one length comparison and no enum match.
-pub(crate) struct FrameStack {
-    inline: [MaybeUninit<Activation>; INLINE_FRAMES],
-    inline_len: usize,
-    heap: Vec<MaybeUninit<Activation>>,
+/// The activations of one context (a thread's own or a fiber's), linked from
+/// the innermost outwards. Generated code updates `top` and `depth` itself.
+#[repr(C)]
+pub struct FrameStack {
+    top: *mut Activation,
+    /// Recursion depth including the contexts below this one.
+    depth: usize,
+    /// `depth` of the context this one was resumed from.
+    base: usize,
+    /// Lowest stack pointer a function may be entered with; `usize::MAX`
+    /// until the first entry looks it up, 0 when the bounds are unknown.
+    stack_limit: usize,
 }
 
-/// Sentinel `inline_len` marking that records live in the stack's heap vector.
-const SPILLED: usize = usize::MAX;
+// Written by generated code: the offsets in codegen's `lower/frame.rs`.
+const _: () = {
+    assert!(std::mem::size_of::<Activation>() == 64);
+    assert!(std::mem::offset_of!(Activation, prev) == 0);
+    assert!(std::mem::offset_of!(Activation, meta) == 8);
+    assert!(std::mem::offset_of!(Activation, base) == 16);
+    assert!(std::mem::offset_of!(Activation, capacity) == 24);
+    assert!(std::mem::offset_of!(Activation, sp) == 32);
+    assert!(std::mem::offset_of!(Activation, stack_high) == 40);
+    assert!(std::mem::offset_of!(Activation, observed) == 48);
+    assert!(std::mem::offset_of!(Activation, line) == 56);
+    assert!(std::mem::offset_of!(Activation, flags) == 60);
+    assert!(std::mem::offset_of!(FrameStack, top) == 0);
+    assert!(std::mem::offset_of!(FrameStack, depth) == 8);
+    assert!(std::mem::offset_of!(FrameStack, stack_limit) == 24);
+};
 
 impl FrameStack {
     pub(crate) const fn new() -> FrameStack {
         FrameStack {
-            inline: [const { MaybeUninit::uninit() }; INLINE_FRAMES],
-            inline_len: 0,
-            heap: Vec::new(),
+            top: ptr::null_mut(),
+            depth: 0,
+            base: 0,
+            stack_limit: usize::MAX,
         }
     }
 
-    /// Moves the full inline records into a preallocated heap vector.
-    #[cold]
-    fn spill_to_heap(&mut self) {
-        // While the thread exits the guard may be gone; the buffer then leaks.
-        let _ = FRAMES_GUARD.try_with(|_| ());
-        let mut heap: Vec<MaybeUninit<Activation>> = Vec::with_capacity(INLINE_FRAMES * 2);
-        for slot in self.inline.iter() {
-            // SAFETY: the caller only spills when all `INLINE_FRAMES` inline
-            // slots are initialised; every record is moved out exactly once
-            // and the inline slots are never dropped as initialised after the
-            // `SPILLED` marker is installed.
-            heap.push(MaybeUninit::new(unsafe { slot.assume_init_read() }));
-        }
-        self.inline_len = SPILLED;
-        self.heap = heap;
-    }
-
-    /// Fast push for the fused entry path. Returns `None` without changing the
-    /// length when the current storage is full, so the caller can take its
-    /// cold path.
-    #[inline(always)]
-    pub(crate) fn push_uninit_fast(&mut self) -> Option<&mut MaybeUninit<Activation>> {
-        if self.inline_len < INLINE_FRAMES {
-            let index = self.inline_len;
-            self.inline_len = index + 1;
-            // SAFETY: the branch guarantees `index < INLINE_FRAMES`.
-            return Some(unsafe { self.inline.get_unchecked_mut(index) });
-        }
-        // One deep call chain moves the records to the heap for good; later
-        // calls must not pay for that.
-        let len = self.heap.len();
-        if self.inline_len == SPILLED && len < self.heap.capacity() {
-            // SAFETY: the element lies within the capacity, and an
-            // uninitialised `MaybeUninit` is a valid element.
-            unsafe {
-                self.heap.set_len(len + 1);
-                return Some(self.heap.get_unchecked_mut(len));
-            }
-        }
-        None
-    }
-
-    /// Returns the uninitialised slot for the next activation, spilling to
-    /// heap storage when the inline array is full.
-    #[inline]
-    pub(crate) fn push_uninit(&mut self) -> Option<&mut MaybeUninit<Activation>> {
-        if self.inline_len < INLINE_FRAMES {
-            let index = self.inline_len;
-            self.inline_len = index + 1;
-            // SAFETY: the branch guarantees `index < INLINE_FRAMES`.
-            return Some(unsafe { self.inline.get_unchecked_mut(index) });
-        }
-        if self.inline_len == INLINE_FRAMES {
-            self.spill_to_heap();
-        }
-        self.heap.push(MaybeUninit::uninit());
-        self.heap.last_mut()
+    /// Sets the limit of a context whose own stack starts at `low`.
+    pub(crate) fn set_stack_low(&mut self, low: usize) {
+        self.stack_limit = low + crate::fiber::STACK_RESERVE;
     }
 
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        if self.inline_len == SPILLED {
-            self.heap.len()
-        } else {
-            self.inline_len
-        }
+        self.depth.wrapping_sub(self.base)
     }
 
     #[inline]
-    pub(crate) fn last(&self) -> Option<&Activation> {
-        if self.inline_len == SPILLED {
-            // SAFETY: every element pushed into the heap storage is written
-            // through its `MaybeUninit` slot before the push is observable.
-            return self
-                .heap
-                .last()
-                .map(|slot| unsafe { slot.assume_init_ref() });
-        }
-        if self.inline_len == 0 {
-            return None;
-        }
-        let index = self.inline_len - 1;
-        // SAFETY: `index < inline_len <= INLINE_FRAMES` and initialised.
-        Some(unsafe { self.inline.get_unchecked(index).assume_init_ref() })
+    fn top(&self) -> Option<&Activation> {
+        // SAFETY: linked activations stay valid until they are unlinked.
+        unsafe { self.top.as_ref() }
     }
 
     #[inline]
-    pub(crate) fn last_mut(&mut self) -> Option<&mut Activation> {
-        if self.inline_len == SPILLED {
-            // SAFETY: as in `last`; `&mut self` guarantees exclusivity.
-            return self
-                .heap
-                .last_mut()
-                .map(|slot| unsafe { slot.assume_init_mut() });
-        }
-        if self.inline_len == 0 {
-            return None;
-        }
-        let index = self.inline_len - 1;
-        // SAFETY: `index < inline_len <= INLINE_FRAMES` and initialised.
-        Some(unsafe { self.inline.get_unchecked_mut(index).assume_init_mut() })
+    fn top_mut(&mut self) -> Option<&mut Activation> {
+        // SAFETY: as in `top`; `&mut self` guarantees exclusivity.
+        unsafe { self.top.as_mut() }
     }
 
-    /// Pops the innermost activation in place, returning its cached
-    /// introspection record while destroying the remaining fields without
-    /// moving the whole record. The outer `None` means the stack was empty.
+    /// Makes `activation` the innermost one.
     #[inline]
-    pub(crate) fn pop_take_cached(&mut self) -> Option<Option<Arc<FrameData>>> {
-        if self.inline_len == SPILLED {
-            let len = self.heap.len();
-            if len == 0 {
+    fn link(&mut self, activation: *mut Activation) {
+        // SAFETY: the caller passes an initialised record that outlives its
+        // place in the list.
+        unsafe { (*activation).prev = self.top };
+        self.top = activation;
+        self.depth = self.depth.wrapping_add(1);
+    }
+
+    /// Unlinks the innermost activation, or returns null.
+    #[inline]
+    fn unlink(&mut self) -> *mut Activation {
+        let top = self.top;
+        if !top.is_null() {
+            // SAFETY: a linked activation is valid.
+            self.top = unsafe { (*top).prev };
+            self.depth = self.depth.wrapping_sub(1);
+        }
+        top
+    }
+
+    /// The linked activations, innermost first.
+    fn records(&self) -> impl Iterator<Item = *mut Activation> {
+        let mut next = self.top;
+        std::iter::from_fn(move || {
+            let current = next;
+            if current.is_null() {
                 return None;
             }
-            // SAFETY: every heap element is initialised; the last one is
-            // removed from the length before its fields are torn down.
-            let cached = unsafe {
-                let slot = self.heap.as_mut_ptr().add(len - 1);
-                self.heap.set_len(len - 1);
-                (*slot).assume_init_mut().take_cached_and_teardown()
-            };
-            return Some(cached);
-        }
-        let len = self.inline_len;
-        if len == 0 {
-            return None;
-        }
-        let index = len - 1;
-        self.inline_len = index;
-        // SAFETY: the slot at the decremented index was the last initialised
-        // entry; it is torn down in place exactly once.
-        let cached = unsafe {
-            self.inline
-                .get_unchecked_mut(index)
-                .assume_init_mut()
-                .take_cached_and_teardown()
-        };
-        Some(cached)
+            // SAFETY: a linked activation is valid, and so is its caller.
+            next = unsafe { (*current).prev };
+            Some(current)
+        })
     }
 
+    /// Ends every activation. Their storage must still be intact, which holds
+    /// for the stack of a suspended fiber.
     pub(crate) fn clear(&mut self) {
-        if self.inline_len == SPILLED {
-            for slot in self.heap.iter_mut() {
-                // SAFETY: every element in heap storage is initialised.
-                unsafe { slot.assume_init_mut().teardown() };
+        loop {
+            let activation = self.unlink();
+            if activation.is_null() {
+                break;
             }
-            self.heap.clear();
-            return;
+            // SAFETY: the record was linked until now and is not used again.
+            drop(unsafe { Activation::finish(activation) });
         }
-        let count = self.inline_len;
-        for slot in self.inline.iter_mut().take(count) {
-            // SAFETY: the first `count` inline slots are initialised.
-            unsafe { slot.assume_init_mut().teardown() };
+    }
+
+    /// Forgets the activations of a body that returned without leaving them;
+    /// their storage may be overwritten already.
+    pub(crate) fn abandon(&mut self) {
+        debug_assert!(self.top.is_null(), "a finished fiber left activations");
+        self.top = ptr::null_mut();
+        self.depth = self.base;
+    }
+
+    /// Appends the root descriptors of the generated activations.
+    pub(crate) fn append_roots(&self, frames: &mut Vec<crate::gc::roots::RootFrame>) {
+        for record in self.records() {
+            // SAFETY: as in `records`.
+            let record = unsafe { &*record };
+            if record.sp != 0 {
+                frames.push(crate::gc::roots::RootFrame::generated(
+                    record.base,
+                    record.capacity,
+                    record.sp,
+                    record.stack_high,
+                ));
+            }
         }
-        self.inline_len = 0;
     }
 }
 
 impl Default for FrameStack {
     fn default() -> FrameStack {
         FrameStack::new()
-    }
-}
-
-impl Deref for FrameStack {
-    type Target = [Activation];
-
-    #[inline]
-    fn deref(&self) -> &[Activation] {
-        if self.inline_len == SPILLED {
-            // SAFETY: every element in heap storage is initialised.
-            return unsafe {
-                std::slice::from_raw_parts(self.heap.as_ptr().cast::<Activation>(), self.heap.len())
-            };
-        }
-        // SAFETY: `MaybeUninit<Activation>` has the same layout as
-        // `Activation` and the first `inline_len` slots are initialised.
-        unsafe {
-            std::slice::from_raw_parts(self.inline.as_ptr().cast::<Activation>(), self.inline_len)
-        }
-    }
-}
-
-impl DerefMut for FrameStack {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [Activation] {
-        if self.inline_len == SPILLED {
-            // SAFETY: as in `deref`; `&mut self` guarantees exclusivity.
-            return unsafe {
-                std::slice::from_raw_parts_mut(
-                    self.heap.as_mut_ptr().cast::<Activation>(),
-                    self.heap.len(),
-                )
-            };
-        }
-        // SAFETY: as in `deref`; `&mut self` guarantees exclusivity.
-        unsafe {
-            std::slice::from_raw_parts_mut(
-                self.inline.as_mut_ptr().cast::<Activation>(),
-                self.inline_len,
-            )
-        }
-    }
-}
-
-impl Drop for FrameStack {
-    fn drop(&mut self) {
-        self.clear();
     }
 }
 
@@ -2695,7 +2604,10 @@ pub(crate) struct FrameData {
     pub(crate) module: Mutex<String>,
     pub(crate) file: String,
     pub(crate) first_line: AtomicU32,
+    /// Line of an ended activation; a live one is read through `live_line`.
     pub(crate) line: AtomicU32,
+    /// The running activation's line, which generated code stores to.
+    pub(crate) live_line: AtomicPtr<u32>,
     pub(crate) flags: AtomicU32,
     pub(crate) argcount: AtomicUsize,
     /// `frame.f_trace`: the per-frame trace callback, or `None`. CPython stores
@@ -2726,15 +2638,27 @@ pub(crate) struct FrameData {
     /// frame object still referenced by a retained traceback survives.
     pub(crate) object_root: Mutex<Option<usize>>,
     /// Whether this activation is still on the call stack. Ended records are
-    /// materialised lazily (e.g. `f_back`) and keep the older permanent-root
-    /// behaviour, since no later [`frame_leave`] can release them.
+    /// materialised lazily (e.g. `f_back`) without a root: no later
+    /// [`frame_leave`] could release it.
     pub(crate) live: AtomicBool,
 }
 
 impl FrameData {
     /// Python-visible line of this activation.
     pub(crate) fn current_line(&self) -> u32 {
-        self.line.load(Ordering::Relaxed)
+        let live = self.live_line.load(Ordering::Acquire);
+        if live.is_null() {
+            return self.line.load(Ordering::Relaxed);
+        }
+        // SAFETY: the pointer is cleared by `end_line` before the activation's
+        // storage goes away; generated code writes the word directly.
+        unsafe { ptr::read_volatile(live) }
+    }
+
+    /// Keeps `line` as the final position of the ended activation.
+    fn end_line(&self, line: u32) {
+        self.line.store(line, Ordering::Relaxed);
+        self.live_line.store(ptr::null_mut(), Ordering::Release);
     }
 
     /// Module key observed by `f_globals`; empty for an unbound frame.
@@ -2791,21 +2715,29 @@ struct State {
     saved_handled: Vec<Vec<i64>>,
 }
 
-/// The active source location and synthetic interpreter frame name.
-struct Location {
+/// The thread's source location outside of generated activations.
+#[derive(Clone, Copy)]
+pub(crate) struct Location {
+    /// The program's source file.
     file: SourceFile,
+    /// Line reported without an activation.
     line: u32,
-    /// Synthetic frame name for raises with no generated activation (the
-    /// runtime-compiled interpreter). Generated code overrides it through the
-    /// activation stack.
-    frame: SourceFile,
+    /// Position of `exec`/`compile` code, which has no activation of its own.
+    /// It counts while `synthetic_top` is still the innermost activation.
+    synthetic_file: SourceFile,
+    synthetic_frame: SourceFile,
+    synthetic_line: u32,
+    synthetic_top: *mut Activation,
 }
 
 impl Location {
     const EMPTY: Location = Location {
         file: SourceFile::EMPTY,
         line: 0,
-        frame: SourceFile::EMPTY,
+        synthetic_file: SourceFile::EMPTY,
+        synthetic_frame: SourceFile::EMPTY,
+        synthetic_line: 0,
+        synthetic_top: ptr::null_mut(),
     };
 }
 
@@ -2816,10 +2748,8 @@ impl Location {
 /// `saved_frames` selected; the location remains thread-level.
 struct FrameSlot {
     /// The thread's main-context activation stack, accessed only by the
-    /// owning thread through `FRAMES`, one operation at a time. Without a
-    /// destructor the slot is plain TLS storage that every call reads
-    /// directly; `FRAMES_GUARD` frees a spilled stack at thread exit.
-    frames: UnsafeCell<std::mem::ManuallyDrop<FrameStack>>,
+    /// owning thread through `FRAMES`, one operation at a time.
+    frames: UnsafeCell<FrameStack>,
     /// The thread's published source location; independent of fiber selection.
     location: UnsafeCell<Location>,
 }
@@ -2828,29 +2758,16 @@ impl FrameSlot {
     /// The main context's activation stack.
     #[inline(always)]
     fn main_frames(&self) -> *mut FrameStack {
-        // `ManuallyDrop<T>` has the layout of `T`.
-        self.frames.get().cast()
-    }
-}
-
-/// Frees the heap storage of the exiting thread's main activation stack.
-struct FramesGuard;
-
-impl Drop for FramesGuard {
-    fn drop(&mut self) {
-        // SAFETY: the thread runs its destructors, so no Python frame and no
-        // borrow of the stack is left; an empty stack stays behind.
-        FRAMES.with(|slot| unsafe { *slot.main_frames() = FrameStack::new() });
+        self.frames.get()
     }
 }
 
 thread_local! {
     /// Touched when an activation stack spills to the heap.
-    static FRAMES_GUARD: FramesGuard = const { FramesGuard };
     static STATE: RefCell<State> = RefCell::new(State::default());
     static FRAMES: FrameSlot = const {
         FrameSlot {
-            frames: UnsafeCell::new(std::mem::ManuallyDrop::new(FrameStack::new())),
+            frames: UnsafeCell::new(FrameStack::new()),
             location: UnsafeCell::new(Location::EMPTY),
         }
     };
@@ -3004,7 +2921,22 @@ fn active_frames() -> *mut FrameStack {
 /// [`crate::gc::roots::switch_to`].
 #[inline(always)]
 pub(crate) fn switch_frame_stack(stack: &mut FrameStack) -> *mut FrameStack {
+    // SAFETY: the selected stack belongs to this thread.
+    let below = unsafe { (*current_frame_stack()).depth };
+    stack.depth = below.wrapping_add(stack.len());
+    stack.base = below;
     ACTIVE_FRAMES.with(|slot| slot.replace(stack as *mut FrameStack))
+}
+
+/// The activation list generated code links its frames into.
+#[inline(always)]
+pub(crate) fn current_frame_stack() -> *mut FrameStack {
+    let active = active_frames();
+    if active.is_null() {
+        FRAMES.with(FrameSlot::main_frames)
+    } else {
+        active
+    }
 }
 
 /// Restores the active frame stack selected before [`switch_frame_stack`].
@@ -3013,111 +2945,61 @@ pub(crate) fn restore_frame_stack(previous: *mut FrameStack) {
     ACTIVE_FRAMES.with(|slot| slot.set(previous));
 }
 
-/// Depth of the current frame chain, excluding the main stack read separately.
-/// The caller already holds the `FRAMES` slot.
+/// Visits the activations of the current logical stack, innermost first, until
+/// `visit` returns `false`.
 ///
-/// `active` is null for the main context; otherwise the selected fiber stack.
-/// The fiber chain is walked through `frame_owner`, exactly like
-/// [`frame_depth`], and `main_len` is added when the selected fiber is
-/// running (the thread's own activations sit at the bottom of its chain).
-#[inline]
-unsafe fn chain_depth_before_push(main_len: usize, active: *mut FrameStack) -> usize {
-    if active.is_null() {
-        return main_len;
-    }
-    let Some(start) = crate::fiber::current_ptr() else {
-        // SAFETY: `active` is a live frame stack selected by this thread.
-        return unsafe { (*active).len() };
-    };
-    // SAFETY: `start` names a live fiber owned by the calling thread.
-    unsafe {
-        if !(*start).running {
-            return (*start).saved_frames.len();
-        }
-        let mut total = main_len;
-        let mut node = start;
-        loop {
-            total += (*node).saved_frames.len();
-            let owner = (*node).frame_owner;
-            if owner.is_null() {
-                break;
+/// Each running fiber has its own list and links to its resumer through
+/// `frame_owner`; the thread's own activations sit at the bottom. A suspended
+/// fiber that is introspected in isolation exposes only its own records.
+/// `visit` must not link or unlink activations.
+fn visit_chain(mut visit: impl FnMut(*mut Activation) -> bool) {
+    let active = active_frames();
+    let mut with_main = true;
+    if !active.is_null() {
+        // SAFETY: `active` names the live list selected by this thread, and
+        // `current_ptr` a live fiber whose resumers stay alive while it runs.
+        unsafe {
+            match crate::fiber::current_ptr() {
+                None => {
+                    with_main = false;
+                    if !(*active).records().all(&mut visit) {
+                        return;
+                    }
+                }
+                Some(start) => {
+                    with_main = (*start).running;
+                    let mut node = start;
+                    while !node.is_null() {
+                        if !(*node).saved_frames.records().all(&mut visit) {
+                            return;
+                        }
+                        node = (*node).frame_owner;
+                    }
+                }
             }
-            node = owner;
         }
-        total
+    }
+    if with_main {
+        // SAFETY: the main list belongs to this thread.
+        FRAMES.with(|slot| unsafe { (*slot.main_frames()).records().all(visit) });
     }
 }
 
-/// Visits every activation on the current logical frame stack, bottom-first
-/// as mutable pointers.
-///
-/// Each running fiber keeps its own activation vector and links to its resumer
-/// through `frame_owner`; while a fiber runs, the thread's own activations sit
-/// at the very bottom (they were not moved out). Collecting the vectors here
-/// keeps the common top-of-stack operations allocation-free while letting the
-/// rare introspection paths (`f_back`, `sys._getframe(depth)`, tracebacks,
-/// origin capture) walk across fiber boundaries exactly like the old spliced
-/// vector did. The pointers stay valid for the duration of `f`: the closure
-/// only mutates cached `FrameData` slots, never pushes or pops activations.
-fn with_chain_ptrs<R>(f: impl FnOnce(&mut [*mut Activation]) -> R) -> R {
-    let mut ptrs: Vec<*mut Activation> = Vec::new();
-    FRAMES.with(|slot| {
-        let active = active_frames();
-        if active.is_null() {
-            // SAFETY: the main frame stack is owned by this thread; the
-            // pointers stay valid while no push/pop runs (the closure only
-            // inspects or caches records).
-            let frames = unsafe { &mut *slot.main_frames() };
-            for activation in frames.iter_mut() {
-                ptrs.push(activation as *mut Activation);
-            }
-            return;
+/// Root descriptors of every generated activation running on this thread.
+pub(crate) fn append_running_roots(frames: &mut Vec<crate::gc::roots::RootFrame>) {
+    visit_chain(|record| {
+        // SAFETY: visited records are linked and valid.
+        let record = unsafe { &*record };
+        if record.sp != 0 {
+            frames.push(crate::gc::roots::RootFrame::generated(
+                record.base,
+                record.capacity,
+                record.sp,
+                record.stack_high,
+            ));
         }
-        // SAFETY: `active` names the selected fiber's `saved_frames` inside a
-        // live boxed `FiberState`; only the owning thread executes its Python
-        // code. A suspended fiber introspected through `suspended_frame` also
-        // has `CURRENT` installed, so the same chain walk yields only its
-        // own records when it is not running.
-        unsafe {
-            let start = crate::fiber::current_ptr();
-            let Some(start) = start else {
-                let frames = &mut *active;
-                for activation in frames.iter_mut() {
-                    ptrs.push(activation as *mut Activation);
-                }
-                return;
-            };
-            let running = (*start).running;
-            let mut node = start;
-            let mut fiber_vecs: Vec<*mut FrameStack> = Vec::new();
-            loop {
-                fiber_vecs.push(&mut (*node).saved_frames as *mut FrameStack);
-                let owner = (*node).frame_owner;
-                if owner.is_null() {
-                    break;
-                }
-                node = owner;
-            }
-            // A running fiber's chain continues into the resumer's
-            // activations: the parent fiber's own vector, and finally the
-            // thread state when the outermost fiber was resumed directly from
-            // the thread stack. A suspended fiber introspected in isolation
-            // exposes only its own records.
-            if running {
-                let frames = &mut *slot.main_frames();
-                for activation in frames.iter_mut() {
-                    ptrs.push(activation as *mut Activation);
-                }
-            }
-            for vec_ptr in fiber_vecs.iter().rev() {
-                let frames = &mut **vec_ptr;
-                for activation in frames.iter_mut() {
-                    ptrs.push(activation as *mut Activation);
-                }
-            }
-        }
+        true
     });
-    f(&mut ptrs)
 }
 
 /// Number of activations on the running frame chain: CPython's recursion depth
@@ -3189,93 +3071,101 @@ pub(crate) fn set_file_ptr(ptr: *const u8, len: usize) {
         if location.file.as_str() != &*source {
             location.file = SourceFile::from(&*source);
         }
-        // A generated frame is authoritative again; drop any interpreter
-        // name published by an earlier `exec` on this thread.
-        location.frame = SourceFile::EMPTY;
+        location.synthetic_frame = SourceFile::EMPTY;
     });
 }
 
-/// Publishes a location for interpreter-executed code.
-///
-/// Unlike [`set_line`] this never touches the running activation: the
-/// interpreter's statements are not generated frames, so an enclosing compiled
-/// frame keeps its own line and the synthetic name stays authoritative until
-/// generated code reports a line again (see [`set_line`]).
-pub(crate) fn set_synthetic_location(file: &str, frame: &str, line: u32) {
+/// The program's source file as published on this thread.
+fn thread_file() -> SourceFile {
+    with_location(|location| location.file)
+}
+
+/// The current `(file, line)`, and the frame name when `exec` code runs.
+#[inline]
+fn published_location() -> (SourceFile, u32, SourceFile) {
+    let top = with_frames(|frames| frames.top().map(|top| (ptr::from_ref(top), top.line)));
     with_location(|location| {
-        if location.file.as_str() != file {
-            location.file = SourceFile::from(file);
+        let innermost = top.map_or(ptr::null(), |(record, _)| record);
+        if !location.synthetic_frame.is_empty()
+            && ptr::eq(location.synthetic_top.cast_const(), innermost)
+        {
+            return (
+                location.synthetic_file,
+                location.synthetic_line,
+                location.synthetic_frame,
+            );
         }
-        if location.frame.as_str() != frame {
-            location.frame = SourceFile::from(frame);
+        let line = top.map_or(location.line, |(_, line)| line);
+        (location.file, line, SourceFile::EMPTY)
+    })
+}
+
+/// The location state to restore once `exec` code has finished.
+pub(crate) fn save_location() -> Location {
+    with_location(|location| *location)
+}
+
+pub(crate) fn restore_location(saved: Location) {
+    with_location(|location| *location = saved);
+}
+
+/// Publishes the position of interpreter-executed code.
+///
+/// The interpreter's statements are not activations, so an enclosing compiled
+/// frame keeps its own line. The position is authoritative until a call links
+/// an activation above it, or [`restore_location`] ends it.
+pub(crate) fn set_synthetic_location(file: &str, frame: &str, line: u32) {
+    let top = with_frames(|frames| frames.top);
+    with_location(|location| {
+        if location.synthetic_file.as_str() != file {
+            location.synthetic_file = SourceFile::from(file);
         }
-        location.line = line;
+        if location.synthetic_frame.as_str() != frame {
+            location.synthetic_frame = SourceFile::from(frame);
+        }
+        location.synthetic_line = line;
+        location.synthetic_top = top;
     });
 }
 
-#[inline(always)]
+/// Reports `line` through the runtime: the interpreter does so for every
+/// statement, generated code only while a trace hook is installed (it stores
+/// the line into its activation otherwise).
 pub(crate) fn set_line(line: u32) {
-    // Generated code is about to run: the activation name and source file are
-    // authoritative again, so an interpreter `exec` visited earlier cannot
-    // leak its synthetic location into later generated frames. Both the active
-    // activation and the published location live in one thread-local slot, so
-    // the update uses a single TLS lookup. The fields are written
-    // unconditionally (rather than compare-then-store) to keep the hot path
-    // branch-free; the cached location is on the same cache line.
-    FRAMES.with(|slot| {
-        let active = active_frames();
-        // SAFETY: `frames` names the active stack owned by this thread; no
-        // fiber switch or stack mutation runs inside the updates below.
-        let frames = if active.is_null() {
-            unsafe { &mut *slot.main_frames() }
-        } else {
-            unsafe { &mut *active }
-        };
-        // SAFETY: the location cell is owned by this thread and independent of
-        // the selected fiber stack.
-        let location = unsafe { &mut *slot.location.get() };
-        location.frame = SourceFile::EMPTY;
-        location.line = line;
-        if let Some(activation) = frames.last_mut() {
-            activation.line = line;
-            if let Some(cached) = &activation.cached {
-                cached.line.store(line, Ordering::Relaxed);
-            }
-            location.file = activation.file;
+    let linked = with_frames(|frames| {
+        frames
+            .top_mut()
+            .map(|activation| activation.line = line)
+            .is_some()
+    });
+    with_location(|location| {
+        location.synthetic_frame = SourceFile::EMPTY;
+        if !linked {
+            location.line = line;
         }
     });
-    // Generated code reports a new source line before executing it, which is
-    // exactly when CPython raises a trace `line` event.
     crate::core::trace::line_event();
 }
 
 /// Current source file and line published by generated code, without the
 /// activation name required by exception materialisation.
 pub(crate) fn current_source_location() -> (String, u32) {
-    with_location(|location| (location.file.as_str().to_string(), location.line))
+    let (file, line, _) = published_location();
+    (file.as_str().to_string(), line)
 }
 
-/// Source line last published for the statement being executed by generated
-/// code or the IR interpreter, or `0` when no line has been reported yet.
+/// Source line of the statement being executed, or `0` before the first one.
 ///
 /// A `def` statement runs with this set to the definition line, so the function
 /// value can record its `co_firstlineno` at creation.
 pub(crate) fn source_line() -> u32 {
-    FRAMES.with(|slot| {
-        // SAFETY: reading the plain old-data `u32` field is a single word read
-        // by the owning thread.
-        unsafe { (*slot.location.get()).line }
-    })
+    published_location().1
 }
 
 /// Maximum number of local slots a frame binding accepts.
 const MAX_FRAME_SLOTS: usize = 1 << 20;
 
-/// High bit marking a fused leave/pop token whose activation hit the recursion
-/// limit (the caller still has a registered precise root to pop).
-const FRAME_POP_BIT: usize = 1usize << 63;
-
-/// Binding metadata carried by `frame_bind`/`hydro_frame_enter_full`.
+/// Binding metadata carried by `frame_bind`.
 #[derive(Clone, Copy)]
 struct BindFields {
     base: *mut i64,
@@ -3299,7 +3189,7 @@ impl BindFields {
     /// happen only if the activation is later materialised; an already
     /// materialised record is refreshed without a lock.
     #[inline]
-    fn apply(&self, activation: &mut Activation, location: &mut Location) {
+    fn apply(&self, activation: &mut Activation) {
         let meta: *mut FrameMeta = if activation.meta_is_owned() {
             activation.meta_owned_mut()
         } else {
@@ -3333,17 +3223,8 @@ impl BindFields {
             // The first body line is the position a freshly entered frame
             // reports until generated code publishes a new source line.
             activation.line = self.first_line;
-            if let Some(cached) = &activation.cached {
-                cached.line.store(self.first_line, Ordering::Relaxed);
-            }
-            if !location.frame.is_empty() {
-                location.frame = SourceFile::EMPTY;
-            }
-            if location.line != self.first_line {
-                location.line = self.first_line;
-            }
         }
-        if let Some(cached) = &activation.cached {
+        if let Some(cached) = activation.cached() {
             cached.first_line.store(self.first_line, Ordering::Relaxed);
             cached.flags.store(self.flags, Ordering::Relaxed);
             cached
@@ -3364,300 +3245,72 @@ fn raise_recursion_error() {
     raise_with_message(RECURSION_ERROR, "maximum recursion depth exceeded");
 }
 
-/// Allocates the name-only owned metadata box for an unbound activation,
-/// preserving the ABI function name when a static blob was supplied.
-#[cold]
-#[inline(never)]
-fn alloc_unbound_meta(meta_raw: *const FrameMeta) -> *const FrameMeta {
-    let (name, name_len) = if meta_raw.is_null() {
-        (ptr::null(), 0)
-    } else {
-        // SAFETY: the codegen contract passes a readable 72-byte metadata
-        // blob; unaligned reads accept any pointer alignment.
-        unsafe {
-            (
-                ptr::addr_of!((*meta_raw).name).read_unaligned(),
-                ptr::addr_of!((*meta_raw).name_len).read_unaligned(),
-            )
-        }
-    };
-    let owned = Box::into_raw(Box::new(FrameMeta {
-        name,
-        name_len,
-        ..FrameMeta::EMPTY
-    }));
-    // SAFETY: `Box::into_raw` returns a unique non-null aligned pointer; the
-    // low bit is clear and the activation's Drop frees the box.
-    tag_owned_meta(owned)
-}
-
-/// Pushes one compact activation, binding it directly to `meta` when supplied
-/// and valid, and enforces the configured recursion limit. Returns whether the
-/// activation exceeded the limit; in that case `RecursionError` was raised
-/// while the caller was still innermost and the failed activation was then
-/// pushed unbound, with no trace `call` event dispatched.
-///
-/// `meta` may be a static metadata blob (low bit clear, null allowed) or an
-/// owned `Box<FrameMeta>` tagged with [`META_OWNED_BIT`]. `bind` is false only
-/// for the legacy [`frame_enter_ptr`] path, which never dispatches a `call`
-/// event.
-#[cold]
-#[inline(never)]
-fn enter_activation(meta: *const FrameMeta, base: *mut i64, bind: bool) -> bool {
-    let limit = crate::modules::recursion_limit();
-    let meta_owned = (meta as usize & META_OWNED_BIT) != 0;
-    let meta_raw = untag_meta(meta);
-    let (slots, first_line) = if meta_raw.is_null() {
-        (0, 0)
-    } else {
-        // SAFETY: the codegen contract passes a readable 72-byte metadata
-        // blob; unaligned reads accept any pointer alignment.
-        unsafe {
-            (
-                ptr::addr_of!((*meta_raw).slots).read_unaligned(),
-                ptr::addr_of!((*meta_raw).first_line).read_unaligned(),
-            )
-        }
-    };
-    let valid_bind =
-        bind && !meta_raw.is_null() && slots <= MAX_FRAME_SLOTS && !(base.is_null() && slots != 0);
-    let outcome = FRAMES.with(|slot| {
-        let active = active_frames();
-        // SAFETY: the main stack is owned by this thread; `active`, when
-        // non-null, names the live fiber stack selected by this thread.
-        let main_len = unsafe { (*slot.main_frames()).len() };
-        let depth = unsafe { chain_depth_before_push(main_len, active) } + 1;
-        // SAFETY: the location cell is owned by this thread and independent of
-        // the selected fiber stack.
-        let location = unsafe { &mut *slot.location.get() };
-        let current_line = location.line;
-        let file = location.file;
-        if depth > limit {
-            return Err((current_line, file));
-        }
-        let bound = valid_bind;
-        let (store_meta, store_base, line) = if bound {
-            (
-                meta_raw,
-                if slots == 0 { ptr::null_mut() } else { base },
-                if first_line != 0 {
-                    first_line
-                } else {
-                    current_line
-                },
-            )
-        } else if meta_owned {
-            // The legacy entry already allocated an owned name-only box; keep
-            // it as the unbound activation's metadata.
-            (meta, ptr::null_mut(), current_line)
-        } else {
-            // Unbound activation: preserve the ABI name but expose no binding
-            // metadata.
-            (alloc_unbound_meta(meta_raw), ptr::null_mut(), current_line)
-        };
-        // SAFETY: `stack` is the active stack owned by this thread and no
-        // other reference exists while the slot is written in place.
-        let stack = if active.is_null() {
-            unsafe { &mut *slot.main_frames() }
-        } else {
-            unsafe { &mut *active }
-        };
-        let Some(slot) = stack.push_uninit() else {
-            return Err((current_line, file));
-        };
-        // SAFETY: the slot is uninitialised storage for one activation; every
-        // field is written before the stack length makes it observable.
-        unsafe {
-            Activation::write_uninit(slot.as_mut_ptr(), store_meta, file, store_base, line);
-        }
-        if bound {
-            // Entering a bound activation publishes its initial line so a
-            // raise before generated code reports one is attributed correctly.
-            if !location.frame.is_empty() {
-                location.frame = SourceFile::EMPTY;
-            }
-            if location.line != line {
-                location.line = line;
-            }
-        }
-        Ok(bound)
-    });
-    match outcome {
-        Ok(bound) => {
-            if bound {
-                // The activation carries its code metadata and live locals, so
-                // a trace/profile callback observes the same
-                // `f_code`/`f_locals` CPython exposes for a `call` event.
-                crate::core::trace::call_event();
-            }
-            false
-        }
-        Err((current_line, file)) => {
-            // Raise while the caller is still innermost: CPython attributes the
-            // RecursionError to the failed call site, not to a synthetic frame.
-            raise_recursion_error();
-            let store_meta = if meta_owned {
-                meta
-            } else {
-                // Unbound activation: preserve the ABI name but expose no
-                // binding metadata.
-                alloc_unbound_meta(meta_raw)
-            };
-            FRAMES.with(|slot| {
-                let active = active_frames();
-                // SAFETY: `stack` is the active stack owned by this thread and
-                // no other reference exists while the slot is written in place.
-                let stack = if active.is_null() {
-                    unsafe { &mut *slot.main_frames() }
-                } else {
-                    unsafe { &mut *active }
-                };
-                let Some(slot) = stack.push_uninit() else {
-                    return;
-                };
-                // SAFETY: the slot is uninitialised storage for one activation;
-                // every field is written before the stack length makes it
-                // observable.
-                unsafe {
-                    Activation::write_uninit(
-                        slot.as_mut_ptr(),
-                        store_meta,
-                        file,
-                        ptr::null_mut(),
-                        current_line,
-                    );
-                }
-            });
-            true
-        }
-    }
-}
-
-/// Pushes one activation. The record captures the current file and line; the
-/// caller link is reconstructed from the activation stack when (and only
-/// when) introspection materialises it, so `f_back` still follows the real
-/// call chain. On a recursion-limit overflow `RecursionError` is raised
-/// before the unbound activation is pushed, and the frame still unwinds
-/// through `frame_leave`; the legacy path allocates an owned name-only
-/// metadata box, while generated frames use static metadata directly.
-#[inline]
+/// Links a boxed activation that carries only a function name; the interpreter
+/// and native helpers bind it with [`frame_bind`] and end it with
+/// [`frame_leave`]. Beyond the recursion limit `RecursionError` is raised
+/// first, while the caller is still innermost.
 pub(crate) fn frame_enter_ptr(ptr: *const u8, len: usize) {
-    // SAFETY: `Box::into_raw` returns a unique non-null aligned pointer; the
-    // low bit is clear and the activation's Drop frees the box.
-    let owned = Box::into_raw(Box::new(FrameMeta {
+    let (_, line, _) = published_location();
+    // SAFETY: the current list belongs to this thread.
+    let depth = unsafe { (*current_frame_stack()).depth };
+    if depth >= crate::modules::recursion_limit() {
+        raise_recursion_error();
+    }
+    let meta = tag_owned_meta(Box::into_raw(Box::new(FrameMeta {
         name: ptr,
         name_len: len,
         ..FrameMeta::EMPTY
+    })));
+    let activation = Box::into_raw(Box::new(Activation {
+        prev: ptr::null_mut(),
+        meta,
+        base: ptr::null_mut(),
+        capacity: 0,
+        sp: 0,
+        stack_high: 0,
+        observed: None,
+        line,
+        flags: ACTIVATION_BOXED,
     }));
-    let _ = enter_activation(tag_owned_meta(owned), ptr::null_mut(), false);
+    with_frames(|frames| frames.link(activation));
 }
 
-/// Fused frame entry: generated code initialises every slot of `base` and
-/// stores its parameters there before calling, so this registers the
-/// already-initialised precise root frame without overwriting it, then pushes
-/// and binds one activation with the static metadata blob, enforcing the
-/// recursion limit and dispatching the trace `call` event on success. Returns
-/// the root token with bit 63 set when the activation hit the recursion limit.
+/// Cold half of a generated function's entry: the recursion limit is reached
+/// or a trace hook is installed. Returns whether the activation was linked;
+/// otherwise `RecursionError` is pending and the function must return.
 ///
-/// The common path (static valid metadata, main-context stack, recursion
-/// limit not reached, no trace hook anywhere) inlines the root registration
-/// and the activation push/write into this function. Malformed metadata,
-/// fiber stacks, recursion-limit failures, hook dispatch and heap spills stay
-/// in the cold slow path, which preserves the legacy behavior exactly.
-#[inline(always)]
-pub(crate) fn frame_enter_full(
-    meta: *const u8,
-    base: *mut i64,
-    capacity: usize,
-    sp: usize,
-    stack_high: usize,
-) -> usize {
-    let token = crate::gc::roots::frame_push_sp_prefilled(base, capacity, sp, stack_high);
-    let meta = meta.cast::<FrameMeta>();
-    if meta.is_null() || (meta as usize & META_OWNED_BIT) != 0 || crate::abi::trace_line_active() {
-        return frame_enter_full_slow(meta, base, token);
+/// # Safety
+///
+/// `stack` must be the current activation list and `activation` a filled
+/// record in the calling function's frame.
+#[cold]
+pub(crate) unsafe fn frame_enter_slow(stack: *mut FrameStack, activation: *mut Activation) -> bool {
+    // SAFETY: caller contract.
+    let (frames, sp) = unsafe { (&mut *stack, (*activation).sp) };
+    if frames.stack_limit == usize::MAX {
+        frames.stack_limit = crate::fiber::stack_limit();
     }
-    // SAFETY: the codegen contract guarantees a readable 72-byte blob for a
-    // non-null static metadata pointer; unaligned reads accept any alignment.
-    let (slots, first_line) = unsafe {
-        (
-            ptr::addr_of!((*meta).slots).read_unaligned(),
-            ptr::addr_of!((*meta).first_line).read_unaligned(),
-        )
-    };
-    if slots > MAX_FRAME_SLOTS || (base.is_null() && slots != 0) {
-        return frame_enter_full_slow(meta, base, token);
+    if frames.depth >= crate::modules::recursion_limit() || sp < frames.stack_limit {
+        // CPython attributes the error to the failed call site.
+        raise_recursion_error();
+        return false;
     }
-    let limit = crate::modules::recursion_limit();
-    let pushed = FRAMES.with(|slot| {
-        let active = active_frames();
-        // SAFETY: the main stack is owned by this thread and accessed only
-        // through `FRAMES` by its owning thread.
-        let main_len = unsafe { (*slot.main_frames()).len() };
-        // SAFETY: a non-null `active` names the live fiber stack selected by
-        // this thread.
-        if unsafe { chain_depth_before_push(main_len, active) } >= limit {
-            return false;
-        }
-        let stack = if active.is_null() {
-            slot.main_frames()
-        } else {
-            active
-        };
-        // SAFETY: the selected stack is owned by this thread and no other
-        // reference to it is alive.
-        let frames = unsafe { &mut *stack };
-        let Some(uninit_slot) = frames.push_uninit_fast() else {
-            return false;
-        };
-        // SAFETY: the location cell is owned by this thread and independent
-        // of the selected fiber stack.
-        let location = unsafe { &mut *slot.location.get() };
-        let line = if first_line != 0 {
-            first_line
-        } else {
-            location.line
-        };
-        let store_base = if slots == 0 { ptr::null_mut() } else { base };
-        // SAFETY: the slot is uninitialised storage for one activation; every
-        // field is written exactly once before the length publishes it.
-        unsafe {
-            Activation::write_uninit(
-                uninit_slot.as_mut_ptr(),
-                meta,
-                location.file,
-                store_base,
-                line,
-            );
-        }
-        // Entering a bound activation publishes its initial line so a raise
-        // before generated code reports one is attributed correctly.
-        if !location.frame.is_empty() {
-            location.frame = SourceFile::EMPTY;
-        }
-        if location.line != line {
-            location.line = line;
-        }
-        true
-    });
-    if pushed {
-        token
-    } else {
-        frame_enter_full_slow(meta, base, token)
-    }
+    frames.link(activation);
+    crate::core::trace::call_event();
+    true
 }
 
-/// Cold frame-entry path: malformed metadata, fiber stacks, recursion-limit
-/// failures, hook dispatch and heap spills all keep the legacy semantics.
+/// Leaves a generated activation when its inline exit does not apply: an
+/// exception unwinds, a trace hook is installed or the frame was observed.
+///
+/// # Safety
+///
+/// `stack` must be the current activation list with the calling function's
+/// record innermost.
 #[cold]
-#[inline(never)]
-fn frame_enter_full_slow(meta: *const FrameMeta, base: *mut i64, token: usize) -> usize {
-    let over_limit = enter_activation(meta, base, true);
-    if over_limit {
-        token | FRAME_POP_BIT
-    } else {
-        token
-    }
+pub(crate) unsafe fn frame_leave_slow(stack: *mut FrameStack) {
+    debug_assert!(ptr::eq(stack, current_frame_stack()));
+    frame_leave();
 }
 
 /// Binds the innermost activation to its live local slots and metadata.
@@ -3697,53 +3350,20 @@ pub(crate) fn frame_bind(
     // Everything is stored as-is; decoding and heap work happen only if the
     // activation is later materialised. An already materialised record (the
     // binding ran after an observation) is refreshed in place without a lock.
-    let bound = FRAMES.with(|slot| {
-        let active = active_frames();
-        // SAFETY: `frames` names the active stack owned by this thread; no
-        // fiber switch or stack mutation runs inside the closure.
-        let frames = if active.is_null() {
-            unsafe { &mut *slot.main_frames() }
-        } else {
-            unsafe { &mut *active }
-        };
-        let Some(activation) = frames.last_mut() else {
-            return false;
-        };
-        // SAFETY: the location cell is owned by this thread and independent of
-        // the selected fiber stack.
-        let location = unsafe { &mut *slot.location.get() };
-        fields.apply(activation, location);
-        true
+    let bound = with_frames(|frames| {
+        frames
+            .top_mut()
+            .map(|activation| fields.apply(activation))
+            .is_some()
     });
+    if bound {
+        with_location(|location| location.synthetic_frame = SourceFile::EMPTY);
+    }
     if bound {
         // The activation now carries its code metadata and its live locals, so
         // a trace/profile callback observes the same `f_code`/`f_locals`
         // CPython exposes for a `call` event.
         crate::core::trace::call_event();
-    }
-}
-
-/// Restores the shared source location from the caller activation, writing
-/// only fields that actually changed.
-#[inline]
-fn sync_caller_location(location: &mut Location, caller: Option<(SourceFile, u32)>) {
-    if !location.frame.is_empty() {
-        location.frame = SourceFile::EMPTY;
-    }
-    match caller {
-        Some((caller_file, caller_line)) => {
-            if !location.file.same(&caller_file) {
-                location.file = caller_file;
-            }
-            if location.line != caller_line {
-                location.line = caller_line;
-            }
-        }
-        None => {
-            if location.line != 0 {
-                location.line = 0;
-            }
-        }
     }
 }
 
@@ -3803,97 +3423,30 @@ fn finish_frame_leave(data: Arc<FrameData>) {
     }
 }
 
-/// Pops the innermost call frame. A frame object may outlive it, so the live
-/// slot view is replaced by a rooted snapshot when any frame object (or a
-/// retained child record) still references the activation.
-///
-/// The hot shell only performs the trace `return` gate, the pending-exception
-/// check, one TLS lookup to pop the compact activation and restore the caller
-/// location, and the `cached == None` early return. Everything involving a
-/// materialised record or a pending exception stays out of line.
-#[inline(always)]
+/// Ends the innermost activation: reports the trace `return` event, records the
+/// traceback entry of an unwinding exception and unlinks the record. A frame
+/// object may outlive it and then keeps a snapshot of the locals.
 pub(crate) fn frame_leave() {
-    // The activation is still on the chain: a return event reports this
-    // frame, including while an exception unwinds through it. `return_event`
-    // checks the global trace-active flag first and dispatches out of line.
+    // The activation is still linked: a return event reports this frame,
+    // including while an exception unwinds through it.
     crate::core::trace::return_event(NONE);
-    // While an exception unwinds, this is the only point that observes each
-    // intermediate frame; prepend its traceback entry before the activation is
-    // popped.
     if pending() {
         record_unwinding_traceback();
     }
-    // One TLS lookup takes the cached introspection record, pops the compact
-    // activation in place and restores the caller's published location from
-    // pointer-sized copies.
-    let cached = FRAMES.with(|slot| {
-        let active = active_frames();
-        // SAFETY: `frames` names the active stack owned by this thread; no
-        // fiber switch or stack mutation runs inside the closure.
-        let frames = if active.is_null() {
-            unsafe { &mut *slot.main_frames() }
-        } else {
-            unsafe { &mut *active }
-        };
-        let cached = frames.pop_take_cached()?;
-        let caller = frames.last().map(|frame| (frame.file, frame.line));
-        // SAFETY: the location cell is owned by this thread and independent of
-        // the selected fiber stack.
-        let location = unsafe { &mut *slot.location.get() };
-        sync_caller_location(location, caller);
-        cached
-    });
-    // The common path never materialised the record: tearing the activation
-    // down in place is all that is left, and its slots are dead with the
-    // caller's storage.
-    if let Some(data) = cached {
-        finish_frame_leave(data);
-    }
-}
-
-/// Pops the unbound activation of a call that exceeded the recursion limit.
-///
-/// [`enter_activation`] raised before pushing it, so the failed frame emits no
-/// trace `return` event and records no traceback entry; its caller's frames
-/// still observe the pending exception while unwinding.
-#[cold]
-#[inline(never)]
-fn frame_leave_failed(token: usize) {
-    let cached = FRAMES.with(|slot| {
-        let active = active_frames();
-        // SAFETY: `frames` names the active stack owned by this thread; no
-        // fiber switch or stack mutation runs inside the closure.
-        let frames = if active.is_null() {
-            unsafe { &mut *slot.main_frames() }
-        } else {
-            unsafe { &mut *active }
-        };
-        let cached = frames.pop_take_cached()?;
-        let caller = frames.last().map(|frame| (frame.file, frame.line));
-        // SAFETY: the location cell is owned by this thread and independent of
-        // the selected fiber stack.
-        let location = unsafe { &mut *slot.location.get() };
-        sync_caller_location(location, caller);
-        cached
-    });
-    if let Some(data) = cached {
-        finish_frame_leave(data);
-    }
-    crate::gc::roots::frame_pop(token);
-}
-
-/// Fused frame exit: runs [`frame_leave`] (trace `return`, unwinding traceback
-/// recording, pop and caller-location restore) and then unregisters the precise
-/// root frame with the token returned by `hydro_frame_enter_full`. An activation
-/// whose recursion check failed is popped silently via [`frame_leave_failed`].
-#[inline(always)]
-pub(crate) fn frame_leave_pop(token: usize) {
-    if (token & FRAME_POP_BIT) != 0 {
-        frame_leave_failed(token & !FRAME_POP_BIT);
+    let activation = with_frames(FrameStack::unlink);
+    if activation.is_null() {
         return;
     }
-    frame_leave();
-    crate::gc::roots::frame_pop(token);
+    // SAFETY: the record was linked until now; its storage lives until the
+    // generated function returns or `finish` frees the box.
+    let (base, capacity) = unsafe { ((*activation).base, (*activation).capacity) };
+    // The snapshot below allocates while it still reads the slots.
+    let roots = crate::gc::roots::scope_push(base, capacity);
+    // SAFETY: as above; the record is not used again.
+    if let Some(data) = unsafe { Activation::finish(activation) } {
+        finish_frame_leave(data);
+    }
+    crate::gc::roots::scope_pop(roots);
 }
 
 /// A live frame's locals read the activation slots; an ended frame returns
@@ -3937,55 +3490,28 @@ fn build_locals_dict(names: &[String], base: *mut i64, slots: usize) -> i64 {
 /// Activation record at `depth` frames above the caller of `sys._getframe`
 /// (`depth == 0` is the innermost running Hydro activation).
 pub(crate) fn frame_at(depth: usize) -> Option<Arc<FrameData>> {
-    // Main-thread frames are the common case: one TLS lookup into the frame
-    // slot without building the fiber-crossing pointer vector.
-    let direct: Result<Option<Arc<FrameData>>, ()> = FRAMES.with(|slot| {
-        if !active_frames().is_null() {
-            return Err(());
-        }
-        // SAFETY: the main frame stack is owned by this thread and accessed
-        // one operation at a time.
-        let frames = unsafe { &mut *slot.main_frames() };
-        let Some(last) = frames.len().checked_sub(1) else {
-            return Ok(None);
-        };
-        let Some(index) = last.checked_sub(depth) else {
-            return Ok(None);
-        };
-        // Materialise bottom-up so every record's `parent` is the caller's
-        // record: observing an inner frame caches the whole `f_back` chain.
-        let mut parent: Option<Arc<FrameData>> = None;
-        for activation in frames[..=index].iter_mut() {
-            if activation.cached.is_none() {
-                let data = activation.materialize(parent.clone());
-                activation.cached = Some(Arc::new(data));
+    // Collect outwards up to the first record that is already materialised:
+    // its caller chain is complete.
+    let mut index = 0;
+    let mut parent = None;
+    let mut missing: Vec<*mut Activation> = Vec::new();
+    visit_chain(|record| {
+        if index >= depth {
+            // SAFETY: visited records are linked and valid.
+            if let Some(cached) = unsafe { (*record).cached() } {
+                parent = Some(cached.clone());
+                return false;
             }
-            parent = activation.cached.clone();
+            missing.push(record);
         }
-        Ok(frames[index].cached.clone())
+        index += 1;
+        true
     });
-    if let Ok(found) = direct {
-        return found;
+    for record in missing.into_iter().rev() {
+        // SAFETY: as above; materialising links and unlinks nothing.
+        parent = Some(unsafe { (*record).frame_data(|| parent) });
     }
-    with_chain_ptrs(|ptrs| {
-        let last = ptrs.len().checked_sub(1)?;
-        let index = last.checked_sub(depth)?;
-        // Materialise bottom-up so every record's `parent` is the caller's
-        // record: observing an inner frame caches the whole `f_back` chain.
-        let mut parent: Option<Arc<FrameData>> = None;
-        for ptr in ptrs[..=index].iter_mut() {
-            // SAFETY: pointers were collected from live activation vectors
-            // that cannot reallocate during materialisation.
-            let activation = unsafe { &mut **ptr };
-            if activation.cached.is_none() {
-                let data = activation.materialize(parent.clone());
-                activation.cached = Some(Arc::new(data));
-            }
-            parent = activation.cached.clone();
-        }
-        // SAFETY: as above; `index` was bounds-checked against the slice.
-        unsafe { (&*ptrs[index]).cached.clone() }
-    })
+    parent
 }
 
 /// Materialises exactly the innermost activation on this thread's chain.
@@ -3995,57 +3521,28 @@ pub(crate) fn frame_at(depth: usize) -> Option<Arc<FrameData>> {
 /// A callback that needs the caller chain still gets it through
 /// `sys._getframe()`/`f_back`, which materialise the parent records on demand.
 pub(crate) fn top_frame() -> Option<Arc<FrameData>> {
-    let direct = FRAMES.with(|slot| {
-        let active = active_frames();
-        if active.is_null() {
-            // SAFETY: the main frame stack is owned by this thread.
-            return Some(top_frame_in(unsafe { &mut *slot.main_frames() }));
-        }
-        // SAFETY: `active` names the live fiber frame stack selected by this
-        // thread; its innermost record cannot reallocate while inspected.
-        let frames = unsafe { &mut *active };
-        let cached_top = frames.last().is_some_and(|frame| frame.cached.is_some());
-        if cached_top || frames.len() >= 2 {
-            return Some(top_frame_in(frames));
-        }
-        None
+    let mut innermost: Vec<*mut Activation> = Vec::with_capacity(2);
+    visit_chain(|record| {
+        innermost.push(record);
+        innermost.len() < 2
     });
-    if let Some(found) = direct {
-        return found;
-    }
-    with_chain_ptrs(|ptrs| {
-        let index = ptrs.len().checked_sub(1)?;
-        // SAFETY: pointers were collected from live activation vectors that
-        // cannot reallocate during materialisation.
-        let activation = unsafe { &mut *ptrs[index] };
-        if activation.cached.is_none() {
-            let parent = if index == 0 {
-                None
-            } else {
-                // SAFETY: as above.
-                unsafe { (&*ptrs[index - 1]).cached.clone() }
-            };
-            let data = activation.materialize(parent);
-            activation.cached = Some(Arc::new(data));
-        }
-        activation.cached.clone()
-    })
+    materialize_top(innermost.first().copied(), innermost.get(1).copied())
 }
 
-/// [`top_frame`] for an explicit activation chain (a suspended fiber's own
-/// records).
-pub(crate) fn top_frame_in(frames: &mut [Activation]) -> Option<Arc<FrameData>> {
-    let index = frames.len().checked_sub(1)?;
-    if frames[index].cached.is_none() {
-        let parent = if index == 0 {
-            None
-        } else {
-            frames[index - 1].cached.clone()
-        };
-        let data = frames[index].materialize(parent);
-        frames[index].cached = Some(Arc::new(data));
-    }
-    frames[index].cached.clone()
+/// [`top_frame`] for an explicit list (a suspended fiber's own records).
+pub(crate) fn top_frame_in(frames: &FrameStack) -> Option<Arc<FrameData>> {
+    let mut records = frames.records();
+    materialize_top(records.next(), records.next())
+}
+
+fn materialize_top(
+    top: Option<*mut Activation>,
+    caller: Option<*mut Activation>,
+) -> Option<Arc<FrameData>> {
+    // SAFETY: both records are linked and valid, and distinct.
+    top.map(|top| unsafe {
+        (*top).frame_data(|| caller.and_then(|caller| (*caller).cached().cloned()))
+    })
 }
 
 /// The `(filename, line, function)` triples of the innermost `limit`
@@ -4055,21 +3552,21 @@ pub(crate) fn top_frame_in(frames: &mut [Activation]) -> Option<Arc<FrameData>> 
 /// name without the module prefix), so origin entries match
 /// `inspect.getframeinfo` output.
 pub(crate) fn origin_frames(limit: usize) -> Vec<(String, u32, String)> {
-    with_chain_ptrs(|ptrs| {
-        ptrs.iter()
-            .rev()
-            .take(limit)
-            .map(|activation| {
-                // SAFETY: pointers were collected from live activation vectors.
-                let activation = unsafe { &**activation };
-                (
-                    activation.file.as_str().to_string(),
-                    activation.line,
-                    origin_function_name(activation),
-                )
-            })
-            .collect()
-    })
+    let file = thread_file();
+    let mut found = Vec::new();
+    visit_chain(|record| {
+        if found.len() < limit {
+            // SAFETY: visited records are linked and valid.
+            let record = unsafe { &*record };
+            found.push((
+                file.as_str().to_string(),
+                record.line,
+                origin_function_name(record),
+            ));
+        }
+        found.len() < limit
+    });
+    found
 }
 
 /// The bare function name of an activation, without materialising it.
@@ -4109,8 +3606,10 @@ pub(crate) fn getframe(depth: usize) -> i64 {
 /// (`object_root`) that [`frame_leave`] releases, so the FrameData↔frame cycle
 /// left by a throwaway traceback (the common case: an exception is caught and
 /// dropped by the same call) is collected instead of leaking a permanent root
-/// per raise. An already-ended record (lazily materialised `f_back`) has no
-/// later leave to release a slot, so it keeps the permanent root it always had.
+/// per raise. An already-ended record (lazily materialised `f_back`, or a
+/// traceback read after its function returned) has no later leave to release a
+/// slot: its frame object lives as long as the record is reachable, and
+/// clears the cache when it is collected.
 pub(crate) fn frame_object(data: Arc<FrameData>) -> i64 {
     let generation = crate::heap::generation();
     if !data.live.load(Ordering::Relaxed) {
@@ -4120,12 +3619,10 @@ pub(crate) fn frame_object(data: Arc<FrameData>) -> i64 {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (cached_generation, cached) = *cache;
         if cached_generation == generation && cached != NONE {
-            crate::heap::add_thread_root(cached);
             return cached;
         }
         drop(cache);
         let frame = value::frame_new(data.clone());
-        crate::heap::add_thread_root(frame);
         *data
             .object
             .lock()
@@ -4175,9 +3672,10 @@ pub(crate) fn current_frame() -> i64 {
 /// the innermost one (`0` is the currently executing activation).
 pub(crate) fn location_at_depth(depth: usize) -> Option<(String, u32, String)> {
     with_frames(|frames| {
-        let index = frames.len().checked_sub(depth + 1)?;
-        let activation = frames.get_mut(index)?;
-        let file = activation.file.as_str().to_string();
+        let record = frames.records().nth(depth)?;
+        // SAFETY: a linked record is valid; nothing else borrows it.
+        let activation = unsafe { &mut *record };
+        let file = thread_file().as_str().to_string();
         let line = activation.line;
         let name = activation.shared_name();
         Some((file, line, name.as_str().to_string()))
@@ -4199,7 +3697,9 @@ pub(crate) fn frame_module_at(depth: usize) -> Option<String> {
 /// though the runtime keeps no compiler-produced qualname on the value.
 pub(crate) fn current_definition_scope() -> Option<String> {
     with_frames(|frames| {
-        for activation in frames.iter().rev() {
+        for record in frames.records() {
+            // SAFETY: a linked record is valid.
+            let activation = unsafe { &*record };
             let (module_ptr, module_len) = activation.module();
             let (name_ptr, name_len) = activation.name();
             let module = decode_bytes(module_ptr, module_len);
@@ -4325,19 +3825,17 @@ pub(crate) fn frame_setattr(frame: i64, name: &str, new_value: i64) -> Option<i6
             // Keep a previously materialised activation in step: the trace
             // event for the relocated line reads this record, and `f_lineno`
             // on the frame object is the same value.
-            with_chain_ptrs(|ptrs| {
-                for ptr in ptrs {
-                    // SAFETY: pointers were collected from live activation
-                    // vectors that cannot reallocate during this scan.
-                    let activation = unsafe { &mut **ptr };
-                    if activation
-                        .cached
-                        .as_ref()
-                        .is_some_and(|cached| Arc::ptr_eq(cached, &state.data))
-                    {
-                        activation.line = line;
-                    }
+            visit_chain(|record| {
+                // SAFETY: visited records are linked and valid; nothing else
+                // borrows them.
+                let activation = unsafe { &mut *record };
+                let found = activation
+                    .cached()
+                    .is_some_and(|cached| Arc::ptr_eq(cached, &state.data));
+                if found {
+                    activation.line = line;
                 }
+                !found
             });
             Some(NONE)
         }
@@ -4398,16 +3896,12 @@ pub(crate) fn frame_clear(frame: i64) -> Option<i64> {
     let state = value::as_frame(frame)?;
     let data = &state.data;
     if data.locals.base.load(Ordering::Relaxed) != 0 {
-        let executing = with_chain_ptrs(|ptrs| {
-            ptrs.iter().any(|activation| {
-                // SAFETY: pointers were collected from live activation
-                // vectors that cannot reallocate during this scan.
-                let activation = unsafe { &**activation };
-                activation
-                    .cached
-                    .as_ref()
-                    .is_some_and(|cached| Arc::ptr_eq(cached, data))
-            })
+        let mut executing = false;
+        visit_chain(|record| {
+            // SAFETY: visited records are linked and valid.
+            executing =
+                unsafe { (*record).cached() }.is_some_and(|cached| Arc::ptr_eq(cached, data));
+            !executing
         });
         let message = if executing {
             "cannot clear an executing frame"
@@ -4460,15 +3954,12 @@ pub(crate) fn current_frames() -> i64 {
 
 // Traceback objects
 
-/// Reserved payload keyword holding an exception's side-table identity.
+/// Reserved payload keyword holding the `__dict__` of a built-in exception.
 ///
-/// Notes and tracebacks live outside the payload (the collector only traces
-/// the payload's `cause`, `context`, `keywords` and `arg_values`), so the side
-/// tables need a key that cannot be observed by a later exception allocated at
-/// the same heap address. The keyword stores a small tagged integer; immediates
-/// need no collector marking even for a user subclass instance whose payload
-/// keywords are not traced.
-const EXC_SIDE_ID_KEY: &str = "$exc_id";
+/// The dictionary appears with the first attribute a program stores, so an
+/// exception without one costs nothing. A user subclass instance keeps its
+/// attributes in its own table instead.
+const EXC_DICT_KEY: &str = "$exc_dict";
 
 /// Reserved payload keyword holding the exception's `__traceback__`.
 ///
@@ -4476,11 +3967,6 @@ const EXC_SIDE_ID_KEY: &str = "$exc_id";
 /// follows the exception's; a side table would need a permanent thread root for
 /// every caught exception and grow without bound.
 const EXC_TRACEBACK_KEY: &str = "$exc_tb";
-
-/// Next exception side id. Global (not thread-local) so ids stay unique when
-/// an exception object is observed from another thread; the side tables are
-/// per-thread, but a foreign id can then never alias a local entry.
-static NEXT_SIDE_ID: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// The cached `traceback` class together with the heap generation it
@@ -4572,25 +4058,82 @@ pub(crate) fn is_traceback(v: i64) -> bool {
         .is_some_and(|class| class.name == "traceback")
 }
 
-/// The side-table identity of `exception`, creating one on first use.
-///
-/// The id is stored as a reserved payload keyword so every side table can
-/// distinguish the live exception from a later one allocated at the same
-/// tagged address. Returns `None` for values that are not exception payloads.
-fn ensure_exception_side_id(exception: i64) -> Option<i64> {
-    if let Some(id) = exception_side_id(exception) {
-        return Some(id);
-    }
-    let next = NEXT_SIDE_ID.fetch_add(1, Ordering::Relaxed);
-    let id = value::encode_int(i64::try_from(next).ok()?)?;
-    let data = exception_data_mut(exception)?;
-    set_exception_keyword(data, EXC_SIDE_ID_KEY, id);
-    Some(id)
+/// The `__dict__` of a built-in exception, if it has one yet.
+fn stored_exception_dict(exception: i64) -> Option<i64> {
+    value::exception_data(exception).and_then(|data| keyword_value(data, EXC_DICT_KEY))
 }
 
-/// The side-table identity of `exception`, if one was ever handed out.
-fn exception_side_id(exception: i64) -> Option<i64> {
-    value::exception_data(exception).and_then(|data| keyword_value(data, EXC_SIDE_ID_KEY))
+/// The `__dict__` of a built-in exception, created on first use. `None` for
+/// every other value; user subclass instances have an attribute table.
+pub(crate) fn exception_dict(exception: i64) -> Option<i64> {
+    if let Some(dictionary) = stored_exception_dict(exception) {
+        return Some(dictionary);
+    }
+    if value::exception_data(exception).is_none() || value::as_exc_instance(exception).is_some() {
+        return None;
+    }
+    let dictionary = value::dict_new(Vec::new());
+    store_exception_dict(exception, dictionary);
+    Some(dictionary)
+}
+
+fn store_exception_dict(exception: i64, dictionary: i64) {
+    if let Some(data) = exception_data_mut(exception) {
+        set_exception_keyword(data, EXC_DICT_KEY, dictionary);
+        crate::heap::write_barrier_edge(exception, dictionary);
+    }
+}
+
+/// What `BaseException` adds to `object`, for `dir()`.
+pub(crate) const EXCEPTION_PROTOCOL_NAMES: &[&str] = &[
+    "__cause__",
+    "__context__",
+    "__dict__",
+    "__setstate__",
+    "__suppress_context__",
+    "__traceback__",
+    "add_note",
+    "args",
+    "with_traceback",
+];
+
+/// Reads an attribute a program stored on `exception`.
+fn stored_attribute(exception: i64, name: &str) -> Option<i64> {
+    if value::as_exc_instance(exception).is_some() {
+        return value::instance_attr(exception, name);
+    }
+    value::dict_data(stored_exception_dict(exception)?)?.get_str(name)
+}
+
+/// Stores an attribute on `exception`, which the caller keeps rooted.
+fn store_attribute(exception: i64, name: &str, item: i64) {
+    let Some(dictionary) = exception_dict(exception) else {
+        value::instance_setattr(exception, name.to_string(), item);
+        return;
+    };
+    let roots = crate::heap::root_values(&[item]);
+    let key = value::str_alloc(name.to_string());
+    crate::heap::push_scoped_root(key);
+    crate::container::dict_set(dictionary, key, item);
+    crate::heap::release_roots(roots);
+}
+
+/// Removes an attribute a program stored; `false` when there was none.
+fn remove_attribute(exception: i64, name: &str) -> bool {
+    if value::as_exc_instance(exception).is_some() {
+        return value::instance_remove_attr(exception, name).is_some();
+    }
+    if stored_attribute(exception, name).is_none() {
+        return false;
+    }
+    let Some(dictionary) = stored_exception_dict(exception) else {
+        return false;
+    };
+    let key = value::str_alloc(name.to_string());
+    let roots = crate::heap::root_values(&[key]);
+    crate::container::delete_subscript(dictionary, key);
+    crate::heap::release_roots(roots);
+    true
 }
 
 /// The explicitly assigned `__traceback__` of `exception`, if any.
@@ -4673,6 +4216,7 @@ fn synthetic_frame_data(
         file: file.as_str().to_string(),
         first_line: AtomicU32::new(first_line),
         line: AtomicU32::new(line),
+        live_line: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         flags: AtomicU32::new(flags),
         argcount: AtomicUsize::new(0),
         trace: Mutex::new(NONE),
@@ -5015,8 +4559,8 @@ fn record_unwinding_traceback() {
 fn current_frame_for_traceback() -> Option<Arc<FrameData>> {
     if let Some(cached) = with_frames(|frames| {
         frames
-            .last()
-            .and_then(|activation| activation.cached.clone())
+            .top()
+            .and_then(|activation| activation.cached().cloned())
     }) {
         return Some(cached);
     }
@@ -5511,6 +5055,8 @@ fn frame_code(data: &Arc<FrameData>) -> i64 {
         nlocals,
         varnames,
         source: None,
+        freevars: None,
+        body: None,
     })
 }
 
@@ -5623,11 +5169,8 @@ pub(crate) fn init() {
     lock_class_cache().clear();
     lock_class_tags().clear();
     clear_class_lookup();
-    // Sessions and notes hold values (and permanent thread roots) from the
-    // heap that is about to be freed.
+    // Sessions hold values from the heap that is about to be freed.
     STAR_SESSIONS.with(|sessions| sessions.borrow_mut().clear());
-    NOTES.with(|notes| notes.borrow_mut().clear());
-    NEXT_SIDE_ID.store(0, Ordering::Relaxed);
     PRESERVED_RERAISE.with(|slot| slot.set(None));
     TRACEBACK_CLASS_CACHE.with(|cache| *cache.borrow_mut() = None);
     value::clear_type_class_cache();
@@ -5643,13 +5186,9 @@ pub(crate) fn init() {
 /// type classes keep their identity and remain valid; clearing those caches
 /// would create parallel classes that no longer match inherited objects.
 pub(crate) fn after_fork_child() {
+    // The child keeps running on a copy of the forking thread's stack, so its
+    // activations stay linked.
     STATE.with(|s| *s.borrow_mut() = State::default());
-    FRAMES.with(|slot| {
-        // SAFETY: as in `init`; the forked child resets its own main stack.
-        unsafe { (*slot.main_frames()).clear() };
-        // SAFETY: as in `init`; the forked child resets its own location.
-        unsafe { *slot.location.get() = Location::EMPTY };
-    });
     crate::core::trace::reset();
     clear_class_lookup();
     PRESERVED_RERAISE.with(|slot| slot.set(None));
@@ -6098,8 +5637,7 @@ pub(crate) fn raise_os_error_with_members(
 pub(crate) fn current_location_shared() -> (SharedString, u32, SharedString) {
     // One fast TLS read for the published file/line/synthetic name, then one
     // frame-stack read for the innermost activation's cached name.
-    let (file, line, synthetic) =
-        with_location(|location| (location.file, location.line, location.frame));
+    let (file, line, synthetic) = published_location();
     // The interpreter's published name wins: while `exec`/`compile` code runs
     // there may still be an enclosing generated activation on the stack, and
     // attributing the raise to that caller would misname the frame (and make
@@ -6109,7 +5647,7 @@ pub(crate) fn current_location_shared() -> (SharedString, u32, SharedString) {
     } else {
         with_frames(|frames| {
             frames
-                .last_mut()
+                .top_mut()
                 .map_or_else(SharedString::default, |activation| {
                     // Reuse the decoded name cached on the activation; the ABI
                     // bytes are decoded only the first time a frame is observed.
@@ -6236,12 +5774,12 @@ pub(crate) fn raise_stop_iteration(result: i64) -> i64 {
     let (file, line, frame) = current_location_shared();
     // `result` only lives on the Rust stack while the payload allocates.
     let start = crate::heap::root_values(&[result]);
-    let text = value::to_string(result);
-    let repr = value::repr(result);
+    // The value is rendered when somebody asks for it (`args_are_lazy`): it may
+    // be large, and its `__repr__` is the program's code.
     let data = ExcData {
         tag: STOP_ITERATION,
         name: tag_name(STOP_ITERATION),
-        msg: text.clone(),
+        msg: String::new(),
         file,
         line,
         frame,
@@ -6253,9 +5791,9 @@ pub(crate) fn raise_stop_iteration(result: i64) -> i64 {
         context: None,
         suppress_context: false,
         exit_code: None,
-        args: vec![text],
+        args: Vec::new(),
         arg_values: ArgValues::from(vec![result]),
-        arg_reprs: vec![repr].into(),
+        arg_reprs: Default::default(),
         keywords: Default::default(),
         object: None,
         traceback_log: TracebackLog::default(),
@@ -6874,8 +6412,7 @@ fn syntax_error_or_message(data: &ExcData) -> String {
     if is_syntax_tag(data.tag) {
         syntax_error_str(data)
     } else if args_are_lazy(data) {
-        let (args, reprs) = lazy_argument_strings(data);
-        message_from_args(data.tag, &args, &reprs)
+        lazy_message(data)
     } else {
         data.msg.clone()
     }
@@ -7748,7 +7285,10 @@ fn same_exception_metadata(left: i64, right: i64) -> bool {
     // CPython compares `__notes__` with `PyObject_RichCompareBool`: a split
     // part owns a shallow copy, so identity would wrongly distinguish it from
     // the group it came from.
-    let notes_match = match (notes_of(left), notes_of(right)) {
+    let notes_match = match (
+        stored_attribute(left, "__notes__"),
+        stored_attribute(right, "__notes__"),
+    ) {
         (None, None) => true,
         (Some(first), Some(second)) => {
             if first == second {
@@ -7869,7 +7409,7 @@ fn group_subset(orig: i64, children: &[i64]) -> Option<i64> {
         // traceback exactly like the original.
         set_exception_traceback(group, traceback);
     }
-    if let Some(notes) = notes_of(orig) {
+    if let Some(notes) = stored_attribute(orig, "__notes__") {
         // CPython shallow-copies a sequence `__notes__` so the parts own
         // independent lists; a non-sequence value (a user error) is ignored
         // rather than reported from `split`.
@@ -7878,7 +7418,7 @@ fn group_subset(orig: i64, children: &[i64]) -> Option<i64> {
             .or_else(|| value::as_tuple(notes).map(|items| items.to_vec()));
         if let Some(items) = items {
             let copy = value::list_new(items);
-            set_notes(group, copy);
+            store_attribute(group, "__notes__", copy);
         }
     }
     crate::heap::release_roots(roots);
@@ -8104,36 +7644,6 @@ pub(crate) fn exception_group_class_getitem(origin: i64, parameters: i64) -> i64
     alias
 }
 
-// `BaseException.__notes__` storage. Hydro's exception payload is immutable,
-// so notes live in a thread-local side table keyed by the exception's
-// [`EXC_SIDE_ID_KEY`] identity; each list is a permanent thread root and the
-// table is cleared by `init`.
-thread_local! {
-    static NOTES: RefCell<HashMap<i64, i64>> = RefCell::new(HashMap::new());
-}
-
-fn notes_of(object: i64) -> Option<i64> {
-    let id = exception_side_id(object)?;
-    NOTES.with(|notes| notes.borrow().get(&id).copied())
-}
-
-fn set_notes(object: i64, list: i64) {
-    let Some(id) = ensure_exception_side_id(object) else {
-        return;
-    };
-    crate::heap::add_thread_root(list);
-    NOTES.with(|notes| {
-        notes.borrow_mut().insert(id, list);
-    });
-}
-
-/// Drops `object`'s notes (CPython's `del e.__notes__`), returning the removed
-/// value when there was one.
-fn remove_notes(object: i64) -> Option<i64> {
-    let id = exception_side_id(object)?;
-    NOTES.with(|notes| notes.borrow_mut().remove(&id))
-}
-
 /// `BaseException.add_note(note)`: appends to `__notes__`, creating the list on
 /// first use.
 fn add_note(object: i64, args: &[i64]) -> i64 {
@@ -8147,11 +7657,11 @@ fn add_note(object: i64, args: &[i64]) -> i64 {
             &format!("note must be a str, not {}", value::type_name(note)),
         );
     }
-    let list = match notes_of(object) {
+    let list = match stored_attribute(object, "__notes__") {
         Some(list) => list,
         None => {
             let list = value::list_new(Vec::new());
-            set_notes(object, list);
+            store_attribute(object, "__notes__", list);
             list
         }
     };
@@ -8610,7 +8120,7 @@ pub(crate) fn exception_attr(object: i64, name: &str) -> Option<i64> {
     // `__notes__` only exists once a note was added; without one CPython
     // reports `AttributeError`, so a missing entry returns `None` here.
     if name == "__notes__" {
-        return notes_of(object);
+        return stored_attribute(object, "__notes__");
     }
     Some(match name {
         "args" => args_tuple(data),
@@ -8693,9 +8203,13 @@ pub(crate) fn exception_attr(object: i64, name: &str) -> Option<i64> {
         {
             unicode_error_member(data, name)?
         }
+        "__dict__" => return exception_dict(object),
         _ => {
             if !exception_keyword_names(data.tag).contains(&name) {
-                return None;
+                if value::as_exc_instance(object).is_some() {
+                    return None;
+                }
+                return stored_attribute(object, name);
             }
             keyword_value(data, name).unwrap_or(NONE)
         }
@@ -8774,7 +8288,7 @@ pub(crate) fn exception_setattr(object: i64, name: &str, new_value: i64) -> Opti
         // `__notes__` is an ordinary writable attribute in CPython (stored in
         // the instance dict); `add_note`/`split` validate it themselves.
         "__notes__" => {
-            set_notes(object, new_value);
+            store_attribute(object, "__notes__", new_value);
             Some(NONE)
         }
         // `message` and `exceptions` are read-only member descriptors on
@@ -8790,9 +8304,17 @@ pub(crate) fn exception_setattr(object: i64, name: &str, new_value: i64) -> Opti
         "value" if tag == STOP_ITERATION => {
             let data = exception_data_mut(object)?;
             if args_are_lazy(data) {
-                let (rendered, reprs) = lazy_argument_strings(data);
-                data.msg = message_from_args(tag, &rendered, &reprs);
-                data.args = rendered;
+                data.args = data
+                    .arg_values
+                    .iter()
+                    .map(|&value| value::to_string(value))
+                    .collect();
+                let reprs: Vec<String> = data
+                    .arg_values
+                    .iter()
+                    .map(|&value| value::repr(value))
+                    .collect();
+                data.msg = message_from_args(tag, &data.args, &reprs);
                 data.arg_reprs = reprs.into();
             }
             // The member starts as `args[0]`; assignment replaces it while
@@ -8887,7 +8409,35 @@ pub(crate) fn exception_setattr(object: i64, name: &str, new_value: i64) -> Opti
             set_exception_keyword(data, name, stored);
             Some(NONE)
         }
-        _ => None,
+        // A user subclass instance goes through its class first.
+        _ if value::as_exc_instance(object).is_some() => None,
+        "__dict__" => {
+            if value::dict_data(new_value).is_none() {
+                return Some(raise_with_message(
+                    TYPE_ERROR,
+                    &format!(
+                        "__dict__ must be set to a dictionary, not a '{}'",
+                        value::type_name(new_value)
+                    ),
+                ));
+            }
+            store_exception_dict(object, new_value);
+            Some(NONE)
+        }
+        _ if exception_keyword_names(tag).contains(&name) => {
+            let data = exception_data_mut(object)?;
+            set_exception_keyword(data, name, new_value);
+            crate::heap::write_barrier_edge(object, new_value);
+            Some(NONE)
+        }
+        // Members and methods of the type itself are not plain attributes.
+        _ if exception_attr(object, name).is_some() && stored_attribute(object, name).is_none() => {
+            None
+        }
+        _ => {
+            store_attribute(object, name, new_value);
+            Some(NONE)
+        }
     }
 }
 
@@ -8926,12 +8476,12 @@ pub(crate) fn exception_delattr(object: i64, name: &str) -> Option<i64> {
     if value::as_frame(object).is_some() {
         return frame_delattr(object, name);
     }
-    if name == "__notes__" {
-        return remove_notes(object).map(|_| NONE);
-    }
     let tag = value::exception_data(object)?.tag;
     if name != "characters_written" || !is_os_error_tag(tag) {
-        return None;
+        if name != "__notes__" && value::as_exc_instance(object).is_some() {
+            return None;
+        }
+        return remove_attribute(object, name).then_some(NONE);
     }
     let was_set = value::exception_data(object)?
         .keywords

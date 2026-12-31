@@ -5760,7 +5760,12 @@ impl DequeState {
     }
 }
 
-/// Hidden instance attribute holding the deque state object. The leading NUL
+/// Native field of a deque instance that holds its state object. The index is
+/// not used by the asyncio classes, so no combination of bases can clash.
+const DEQUE_STATE_FIELD: usize = value::NATIVE_FIELD_COUNT - 1;
+
+/// Where the state lives for a value without native fields, such as an
+/// exception instance whose class also derives from deque. The leading NUL
 /// keeps the name out of every identifier a program can write.
 const DEQUE_STATE_ATTR: &str = "\u{0}deque_state";
 
@@ -5771,37 +5776,6 @@ static DEQUE_CLASS_PTR: AtomicI64 = AtomicI64::new(0);
 /// Per-epoch validation mask for the native deque method table.
 static DEQUE_VALID_EPOCH: AtomicU64 = AtomicU64::new(u64::MAX);
 static DEQUE_VALID_MASK: AtomicU64 = AtomicU64::new(0);
-
-/// Per-thread cache of an exact deque instance's hidden state handle. The
-/// cache entry is invalidated by the heap generation, the class epoch (which
-/// also advances on every collection, so a freed address cannot alias a new
-/// object), and the instance's attribute version (reserved attributes are
-/// stored in the same table, so `setattr`/`delattr` still bump it).
-#[derive(Clone, Copy)]
-struct DequeStateCache {
-    valid: bool,
-    generation: u64,
-    class_epoch: u64,
-    attr_version: u64,
-    obj: i64,
-    present: bool,
-    handle: i64,
-}
-
-const DEQUE_STATE_CACHE_EMPTY: DequeStateCache = DequeStateCache {
-    valid: false,
-    generation: u64::MAX,
-    class_epoch: u64::MAX,
-    attr_version: u64::MAX,
-    obj: 0,
-    present: false,
-    handle: NONE,
-};
-
-thread_local! {
-    static DEQUE_STATE_CACHE: std::cell::Cell<DequeStateCache> =
-        const { std::cell::Cell::new(DEQUE_STATE_CACHE_EMPTY) };
-}
 
 /// Per-thread cache of the exact deque class and its validated method mask.
 /// Both entries are keyed by the heap generation and class epoch, which advance
@@ -5827,65 +5801,19 @@ thread_local! {
         const { std::cell::Cell::new(DEQUE_META_CACHE_EMPTY) };
 }
 
-fn deque_state_handle_exact_at(
-    attrs: &value::Attributes,
-    obj: i64,
-    generation: u64,
-    epoch: u64,
-) -> Option<i64> {
-    let version = attrs.generation();
-    let cached = DEQUE_STATE_CACHE.with(std::cell::Cell::get);
-    if cached.valid
-        && cached.obj == obj
-        && cached.generation == generation
-        && cached.class_epoch == epoch
-        && cached.attr_version == version
-    {
-        return cached.present.then_some(cached.handle);
-    }
-    let handle = attrs.get(DEQUE_STATE_ATTR);
-    if value::class_epoch() == epoch
-        && heap::generation() == generation
-        && attrs.generation() == version
-    {
-        DEQUE_STATE_CACHE.with(|cell| {
-            cell.set(DequeStateCache {
-                valid: true,
-                generation,
-                class_epoch: epoch,
-                attr_version: version,
-                obj,
-                present: handle.is_some(),
-                handle: handle.unwrap_or(NONE),
-            })
-        });
-    }
-    handle
-}
-
-fn deque_state_handle_exact(attrs: &value::Attributes, obj: i64) -> Option<i64> {
-    deque_state_handle_exact_at(attrs, obj, heap::generation(), value::class_epoch())
-}
-
+#[inline]
 fn deque_state_handle(obj: i64) -> Option<i64> {
-    let Some(instance) = value::as_instance(obj) else {
-        return value::instance_attr(obj, DEQUE_STATE_ATTR);
-    };
-    if deque_cached_class() == Some(instance.class) {
-        return deque_state_handle_exact(&instance.attrs, obj);
+    if value::has_native_fields(obj) {
+        return value::native_field(obj, DEQUE_STATE_FIELD);
     }
-    instance.attrs.get(DEQUE_STATE_ATTR)
+    value::instance_attr(obj, DEQUE_STATE_ATTR)
 }
 
-/// Hidden-state lookup using an already-validated exact deque instance frame,
-/// avoiding a repeated `as_instance`/class-cache probe on the hot path.
-fn deque_state_handle_known(
-    obj: i64,
-    exact_instance: Option<&'static value::InstanceState>,
-) -> Option<i64> {
-    match exact_instance {
-        Some(instance) => deque_state_handle_exact(&instance.attrs, obj),
-        None => deque_state_handle(obj),
+fn deque_set_state(obj: i64, state: i64) {
+    if value::has_native_fields(obj) {
+        value::set_native_field(obj, DEQUE_STATE_FIELD, state);
+    } else {
+        value::instance_setattr_str(obj, DEQUE_STATE_ATTR, state);
     }
 }
 
@@ -5939,7 +5867,7 @@ fn deque_create_state_unchecked(obj: i64, incoming: &[i64]) -> Option<i64> {
         version: 0,
     });
     heap::push_scoped_root(state);
-    value::instance_setattr_str(obj, DEQUE_STATE_ATTR, state);
+    deque_set_state(obj, state);
     heap::release_roots(roots);
     Some(state)
 }
@@ -5959,14 +5887,14 @@ fn deque_ensure_state(obj: i64) -> Option<i64> {
         if !deque_instance(obj) {
             return None;
         }
-        if let Some(state) = value::instance_attr(obj, DEQUE_STATE_ATTR) {
+        if let Some(state) = deque_state_handle(obj) {
             return Some(state);
         }
         return deque_create_state(obj, &[]);
     };
     let class = deque_cached_class()?;
     if instance.class == class {
-        if let Some(state) = deque_state_handle_exact(&instance.attrs, obj) {
+        if let Some(state) = deque_state_handle(obj) {
             return Some(state);
         }
         return deque_create_state(obj, &[]);
@@ -5974,7 +5902,7 @@ fn deque_ensure_state(obj: i64) -> Option<i64> {
     if !value::is_subclass_of(instance.class, class) {
         return None;
     }
-    if let Some(state) = instance.attrs.get(DEQUE_STATE_ATTR) {
+    if let Some(state) = deque_state_handle(obj) {
         return Some(state);
     }
     deque_create_state(obj, &[])
@@ -5998,19 +5926,26 @@ fn deque_len(obj: i64) -> usize {
 
 #[cfg(test)]
 fn deque_maxlen(obj: i64) -> i64 {
-    deque_maxlen_attr(obj)
+    deque_state_handle(obj).map_or(NONE, deque_state_maxlen)
 }
 
-/// Public `maxlen` getter reading the native payload state.
-pub(crate) fn deque_maxlen_attr(obj: i64) -> i64 {
+/// `deque.maxlen` getter.
+extern "C" fn deque_maxlen_entry(argv: *const i64) -> i64 {
+    // SAFETY: the binder passes `[self]`.
+    let obj = unsafe { *argv };
     match deque_state_handle(obj) {
         Some(handle) => deque_state_maxlen(handle),
         None => NONE,
     }
 }
 
+/// Setter and deleter of `deque.maxlen`.
+extern "C" fn deque_maxlen_readonly_entry(_argv: *const i64) -> i64 {
+    deque_maxlen_readonly()
+}
+
 /// Raises CPython's read-only `maxlen` error for every deque instance.
-pub(crate) fn deque_maxlen_readonly() -> i64 {
+fn deque_maxlen_readonly() -> i64 {
     exc::raise_with_message(
         ATTRIBUTE_ERROR,
         "attribute 'maxlen' of 'collections.deque' objects is not writable",
@@ -6118,7 +6053,7 @@ fn deque_new(class: i64, items: Vec<i64>, maxlen: i64) -> i64 {
             heap::write_barrier_edge(state, item);
         }
     }
-    value::instance_setattr_str(instance, DEQUE_STATE_ATTR, state);
+    deque_set_state(instance, state);
     heap::release_roots(roots);
     instance
 }
@@ -6168,15 +6103,8 @@ fn deque_collect(source: i64, self_obj: i64, self_state: Option<i64>) -> Result<
 
 /// Pushes `item` on an exact deque instance, resolving the hidden state handle
 /// directly and rooting only when the state must be created.
-fn deque_push_exact_at(
-    obj: i64,
-    instance: &'static value::InstanceState,
-    item: i64,
-    left: bool,
-    generation: u64,
-    epoch: u64,
-) -> bool {
-    if let Some(handle) = deque_state_handle_exact_at(&instance.attrs, obj, generation, epoch) {
+fn deque_push_exact(obj: i64, item: i64, left: bool) -> bool {
+    if let Some(handle) = deque_state_handle(obj) {
         // The existing-state path performs no Hydro heap allocation, so the
         // item does not need a fresh scoped-root entry here.
         if left {
@@ -6199,22 +6127,6 @@ fn deque_push_exact_at(
         heap::release_roots(roots);
         ok
     }
-}
-
-fn deque_push_exact(
-    obj: i64,
-    instance: &'static value::InstanceState,
-    item: i64,
-    left: bool,
-) -> bool {
-    deque_push_exact_at(
-        obj,
-        instance,
-        item,
-        left,
-        heap::generation(),
-        value::class_epoch(),
-    )
 }
 
 fn deque_push_right(state_handle: i64, item: i64) -> bool {
@@ -6336,14 +6248,9 @@ fn deque_push_left(state_handle: i64, item: i64) -> bool {
 }
 
 /// Fast `deque.popleft()` for an exact native deque instance.
-fn deque_popleft_exact(
-    obj: i64,
-    instance: &'static value::InstanceState,
-    generation: u64,
-    epoch: u64,
-) -> i64 {
+fn deque_popleft_exact(obj: i64) -> i64 {
     let Some(state_handle) =
-        deque_state_handle_exact_at(&instance.attrs, obj, generation, epoch)
+        deque_state_handle(obj)
     else {
         return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
     };
@@ -6375,15 +6282,9 @@ fn deque_popleft_exact(
 }
 
 /// Fast `deque.pop([index])` for an exact native deque instance.
-fn deque_pop_exact(
-    obj: i64,
-    instance: &'static value::InstanceState,
-    index: i64,
-    generation: u64,
-    epoch: u64,
-) -> i64 {
+fn deque_pop_exact(obj: i64, index: i64) -> i64 {
     let Some(state_handle) =
-        deque_state_handle_exact_at(&instance.attrs, obj, generation, epoch)
+        deque_state_handle(obj)
     else {
         return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
     };
@@ -6888,7 +6789,7 @@ fn deque_call_known(
             value::str_alloc(text)
         }
         DequeOp::Len => {
-            let length = match deque_state_handle_known(obj, exact_instance) {
+            let length = match deque_state_handle(obj) {
                 Some(handle) => deque_state_len(handle),
                 None => 0,
             };
@@ -7162,7 +7063,7 @@ fn deque_call_known(
                 return type_error("deque.append() missing required argument 'item'");
             };
             let ok = match exact_instance {
-                Some(instance) => deque_push_exact(obj, instance, item, false),
+                Some(_) => deque_push_exact(obj, item, false),
                 None => {
                     let roots = heap::root_values(&[obj, item]);
                     let ok = deque_ensure_state(obj)
@@ -7182,7 +7083,7 @@ fn deque_call_known(
                 return type_error("deque.appendleft() missing required argument 'item'");
             };
             let ok = match exact_instance {
-                Some(instance) => deque_push_exact(obj, instance, item, true),
+                Some(_) => deque_push_exact(obj, item, true),
                 None => {
                     let roots = heap::root_values(&[obj, item]);
                     let ok = deque_ensure_state(obj)
@@ -7216,7 +7117,7 @@ fn deque_call_known(
             }
         }
         DequeOp::PopLeft => {
-            let Some(state_handle) = deque_state_handle_known(obj, exact_instance) else {
+            let Some(state_handle) = deque_state_handle(obj) else {
                 return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
             };
             let Some(mut state) = value::deque_state_mut(state_handle) else {
@@ -7248,7 +7149,7 @@ fn deque_call_known(
         DequeOp::Pop => {
             let index = args.get(1).copied().unwrap_or(NONE);
             let state_handle = match exact_instance {
-                Some(instance) => match deque_state_handle_exact(&instance.attrs, obj) {
+                Some(_) => match deque_state_handle(obj) {
                     Some(state_handle) => state_handle,
                     None => {
                         return exc::raise_with_message(INDEX_ERROR, "pop from an empty deque");
@@ -7306,7 +7207,7 @@ fn deque_call_known(
         }
         DequeOp::Clear => {
             let state_handle = match exact_instance {
-                Some(instance) => deque_state_handle_exact(&instance.attrs, obj),
+                Some(_) => deque_state_handle(obj),
                 None => deque_ensure_state(obj),
             };
             if let Some(state_handle) = state_handle {
@@ -8068,7 +7969,6 @@ pub(crate) fn clear_deque_cache() {
     DEQUE_CLASS_GEN.store(u64::MAX, AtomicOrdering::Release);
     DEQUE_VALID_MASK.store(0, AtomicOrdering::Relaxed);
     DEQUE_VALID_EPOCH.store(u64::MAX, AtomicOrdering::Release);
-    DEQUE_STATE_CACHE.with(|cell| cell.set(DEQUE_STATE_CACHE_EMPTY));
     DEQUE_META_CACHE.with(|cell| cell.set(DEQUE_META_CACHE_EMPTY));
 }
 
@@ -8094,12 +7994,7 @@ pub(crate) fn deque_exact_len(obj: i64) -> Option<i64> {
     if meta.mask & deque_op_bit(DequeOp::Len) == 0 {
         return None;
     }
-    let length = match deque_state_handle_exact_at(
-        &instance.attrs,
-        obj,
-        meta.generation,
-        meta.mask_epoch,
-    ) {
+    let length = match deque_state_handle(obj) {
         Some(handle) => deque_state_len(handle),
         None => 0,
     };
@@ -8123,12 +8018,7 @@ pub(crate) fn deque_exact_truthy_instance(
     }
     // The mask was just validated for the current epoch, so reuse it for the
     // state-handle cache lookup instead of loading the epoch again.
-    let Some(handle) = deque_state_handle_exact_at(
-        &instance.attrs,
-        obj,
-        meta.generation,
-        meta.mask_epoch,
-    ) else {
+    let Some(handle) = deque_state_handle(obj) else {
         return Some(false);
     };
     Some(deque_state_len(handle) != 0)
@@ -8228,10 +8118,8 @@ pub(crate) fn deque_native_plan(
 }
 
 fn deque_push_native(obj: i64, args: &[i64], left: bool) -> Option<i64> {
-    let instance = value::as_instance(obj)?;
     let item = *args.first()?;
-    let (generation, epoch) = (heap::generation(), value::class_epoch());
-    deque_push_exact_at(obj, instance, item, left, generation, epoch).then_some(NONE)
+    deque_push_exact(obj, item, left).then_some(NONE)
 }
 
 fn deque_append_native(obj: i64, args: &[i64]) -> Option<i64> {
@@ -8243,15 +8131,11 @@ fn deque_appendleft_native(obj: i64, args: &[i64]) -> Option<i64> {
 }
 
 fn deque_popleft_native(obj: i64, _args: &[i64]) -> Option<i64> {
-    let instance = value::as_instance(obj)?;
-    let (generation, epoch) = (heap::generation(), value::class_epoch());
-    Some(deque_popleft_exact(obj, instance, generation, epoch))
+    Some(deque_popleft_exact(obj))
 }
 
 fn deque_pop_native(obj: i64, _args: &[i64]) -> Option<i64> {
-    let instance = value::as_instance(obj)?;
-    let (generation, epoch) = (heap::generation(), value::class_epoch());
-    Some(deque_pop_exact(obj, instance, NONE, generation, epoch))
+    Some(deque_pop_exact(obj, NONE))
 }
 
 /// Maps a raw method-name byte slice to its native deque operation without
@@ -8330,8 +8214,6 @@ pub(crate) fn deque_try_call_bytes_known(
         return None;
     }
     let mask = meta.mask;
-    let generation = meta.generation;
-    let epoch = meta.mask_epoch;
     match name {
         b"append"
             if argc == 1
@@ -8340,7 +8222,7 @@ pub(crate) fn deque_try_call_bytes_known(
         {
             // SAFETY: argc is 1 and argv is non-null per the ABI contract.
             let item = unsafe { *argv };
-            let ok = deque_push_exact_at(obj, instance, item, false, generation, epoch);
+            let ok = deque_push_exact(obj, item, false);
             return Some(if ok {
                 NONE
             } else {
@@ -8354,7 +8236,7 @@ pub(crate) fn deque_try_call_bytes_known(
         {
             // SAFETY: argc is 1 and argv is non-null per the ABI contract.
             let item = unsafe { *argv };
-            let ok = deque_push_exact_at(obj, instance, item, true, generation, epoch);
+            let ok = deque_push_exact(obj, item, true);
             return Some(if ok {
                 NONE
             } else {
@@ -8362,7 +8244,7 @@ pub(crate) fn deque_try_call_bytes_known(
             });
         }
         b"popleft" if argc == 0 && mask & deque_op_bit(DequeOp::PopLeft) != 0 => {
-            return Some(deque_popleft_exact(obj, instance, generation, epoch));
+            return Some(deque_popleft_exact(obj));
         }
         b"pop"
             if argc <= 1
@@ -8375,7 +8257,7 @@ pub(crate) fn deque_try_call_bytes_known(
                 // SAFETY: argc is 1 and argv is non-null per the ABI contract.
                 unsafe { *argv }
             };
-            return Some(deque_pop_exact(obj, instance, index, generation, epoch));
+            return Some(deque_pop_exact(obj, index));
         }
         _ => {}
     }
@@ -8698,9 +8580,25 @@ pub(crate) fn deque_class() -> i64 {
     for (name, params, entry) in specs {
         methods.push(deque_method(name, params, entry));
     }
-    let repr_attrs = take_repr(&mut methods);
+    let mut repr_attrs = take_repr(&mut methods);
     let method_values: Vec<i64> = methods.iter().map(|(_, function, _)| *function).collect();
     let method_roots = heap::root_values(&method_values);
+    let maxlen = value::native_function_new("collections", "deque.maxlen", usize::MAX);
+    value::function_set_signature(maxlen, self_only());
+    value::function_set_full_entry(maxlen, deque_maxlen_entry as *const () as usize);
+    let readonly = value::native_function_new("collections", "deque.maxlen", usize::MAX);
+    value::function_set_signature(
+        readonly,
+        vec![
+            deque_param("self", ParamKind::Positional, false),
+            deque_param("value", ParamKind::Positional, true),
+        ],
+    );
+    value::function_set_full_entry(readonly, deque_maxlen_readonly_entry as *const () as usize);
+    repr_attrs.push((
+        "maxlen".to_string(),
+        value::property_new(maxlen, readonly, readonly),
+    ));
     let repr_values: Vec<i64> = repr_attrs.iter().map(|(_, function)| *function).collect();
     let repr_roots = heap::root_values(&repr_values);
     // CPython registers `deque` with `MutableSequence` in
@@ -8708,6 +8606,7 @@ pub(crate) fn deque_class() -> i64 {
     let base = crate::modules::collections_abc::constant("MutableSequence");
     let base_roots = heap::root_values(&[base]);
     let class = value::class_new_full("deque".to_string(), base, methods, repr_attrs);
+    value::class_reserve_native_fields(class);
     let class_roots = heap::root_values(std::slice::from_ref(&class));
     globals::registry_set(KEY, class);
     heap::release_roots(class_roots);

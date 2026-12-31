@@ -6,14 +6,27 @@ use super::*;
 /// Registry of spawned threads that have not been joined yet.
 ///
 /// The lock is held only for map operations. `join` removes its handle and
-/// releases the lock before blocking. Threads that are never joined leave a
-/// finished `JoinHandle` here until the process exits; that is an inert,
-/// small value, and a later `join` still reports a clean result.
-static THREADS: LazyLock<Mutex<HashMap<i64, SpawnedThread>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// releases the lock before blocking. Threads nobody joined are cleared out by
+/// [`reap_finished`].
+static THREADS: LazyLock<Mutex<Threads>> = LazyLock::new(|| {
+    Mutex::new(Threads {
+        spawned: HashMap::new(),
+        reap_at: MIN_REAP,
+    })
+});
+
+/// Table size below which finished threads are not looked for.
+const MIN_REAP: usize = 16;
+
+pub(crate) struct Threads {
+    spawned: HashMap<i64, SpawnedThread>,
+    /// Table size at which the next start looks for finished threads.
+    reap_at: usize,
+}
 
 pub(crate) struct SpawnedThread {
-    handle: JoinHandle<()>,
+    /// `None` once the thread ended and was reaped.
+    handle: Option<JoinHandle<()>>,
     /// A non-daemon `threading.Thread`: the program waits for it at its end.
     /// `_thread.start_new_thread` threads end with the process.
     joined_at_exit: bool,
@@ -23,10 +36,27 @@ pub(crate) struct SpawnedThread {
 
 /// Locks the thread registry, ignoring poisoning (the map stays consistent
 /// because no user code runs under the lock).
-pub(crate) fn lock_registry() -> MutexGuard<'static, HashMap<i64, SpawnedThread>> {
+pub(crate) fn lock_registry() -> MutexGuard<'static, Threads> {
     THREADS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Drops the entries of threads that ended without being joined, which gives
+/// their stacks back to the system. A `threading.Thread` keeps its own
+/// finished flag; `_thread.join(id)` still needs the id, so such an entry only
+/// loses its handle. Called once the table doubled, so a start stays cheap.
+fn reap_finished(threads: &mut Threads) {
+    if threads.spawned.len() < threads.reap_at {
+        return;
+    }
+    threads.spawned.retain(|_, thread| {
+        if thread.handle.as_ref().is_some_and(JoinHandle::is_finished) {
+            thread.handle = None;
+        }
+        thread.handle.is_some() || thread.finished.is_none()
+    });
+    threads.reap_at = (threads.spawned.len() * 2).max(MIN_REAP);
 }
 
 /// Records that a spawned thread has left its closure.
@@ -62,12 +92,12 @@ impl Drop for ThreadExit {
 pub(crate) fn after_fork_child() {
     if let Ok(mut registry) = THREADS.try_lock() {
         // The other threads ended with the fork: `join` returns at once.
-        for thread in registry.values() {
+        for thread in registry.spawned.values() {
             if let Some(finished) = &thread.finished {
                 finished.store(true, Ordering::Release);
             }
         }
-        std::mem::forget(std::mem::take(&mut *registry));
+        std::mem::forget(std::mem::take(&mut registry.spawned));
     }
 }
 
@@ -226,9 +256,8 @@ fn spawn_arity_error(function: i64, argc: usize) -> Option<String> {
 /// registers itself (with the callable and arguments as explicit GC roots)
 /// before running user code, and the returned id keys the join registry.
 /// `finished` is set by the child just before it leaves the runtime, allowing
-/// `Thread.is_alive` to observe termination. `daemon` is published under
-/// `threading.daemon.<id>` so the child's `current_thread()` placeholder
-/// reports the status its `Thread` object carries.
+/// `Thread.is_alive` to observe termination. `daemon` is published for the
+/// child's `current_thread()`, whose placeholder reports it.
 pub(crate) fn spawn_thread(
     function: i64,
     argv: Vec<i64>,
@@ -241,26 +270,20 @@ pub(crate) fn spawn_thread(
     heap::enable_shared();
 
     let id = heap::new_thread_id();
-    // Publish the daemon flag the child reads for `current_thread()`.
-    globals::registry_set(
-        &format!("threading.daemon.{id}"),
-        if daemon { TRUE } else { FALSE },
-    );
     // Publish the real `threading.Thread` object before the child starts so
     // `threading.current_thread()` returns the same object whose attributes
     // and `_state` the parent configured (multiprocessing.Pool relies on it).
-    if let Some(thread_obj) = thread_object {
-        let mut registered = thread_obj;
-        if let Some(thread) = value::as_thread(thread_obj) {
-            thread.id.store(id, Ordering::Release);
-            if let Some(owner) = thread.attr("_owner") {
-                if value::as_thread(owner).is_none() {
-                    registered = owner;
-                }
-            }
-        }
-        globals::registry_set(&format!("threading.thread.{id}"), registered);
-    }
+    let object = thread_object.map(|thread_object| {
+        let Some(thread) = value::as_thread(thread_object) else {
+            return thread_object;
+        };
+        thread.id.store(id, Ordering::Release);
+        thread
+            .attr("_owner")
+            .filter(|&owner| value::as_thread(owner).is_none())
+            .unwrap_or(thread_object)
+    });
+    crate::modules::threading::remember_thread(id, object, daemon);
     let joined_at_exit = thread_object.is_some() && !daemon;
     let argc = argv.len();
     // Stable argument buffer: the boxed slice lives in the closure until the
@@ -307,10 +330,12 @@ pub(crate) fn spawn_thread(
             // its roots). Until then the collector cannot sweep the closure
             // arguments.
             let _ = registered_rx.recv();
-            lock_registry().insert(
+            let mut threads = lock_registry();
+            reap_finished(&mut threads);
+            threads.spawned.insert(
                 id,
                 SpawnedThread {
-                    handle,
+                    handle: Some(handle),
                     joined_at_exit,
                     finished: finished_flag,
                 },
@@ -321,6 +346,7 @@ pub(crate) fn spawn_thread(
             // The child never ran, so only the pre-counted live thread is
             // rolled back; the spawner's own registration stays intact.
             heap::leave_unstarted_thread();
+            crate::modules::threading::forget_thread(id);
             Err("can't start new thread".to_string())
         }
     }
@@ -367,15 +393,18 @@ pub(crate) fn start_new_thread(function: i64, args_value: i64) -> i64 {
 /// Joins a spawned thread by id, parking for the collector while it blocks.
 /// The handle is removed from the registry; a second join is an error.
 pub(crate) fn join_spawned(id: i64) -> Result<(), String> {
-    let handle = lock_registry().remove(&id);
-    let Some(handle) = handle else {
+    let thread = lock_registry().spawned.remove(&id);
+    let Some(thread) = thread else {
         return Err("invalid thread id".to_string());
+    };
+    let Some(handle) = thread.handle else {
+        return Ok(());
     };
     // The registry lock is released; park for the collector while the join
     // blocks, then wait for a running collection before returning to user
     // code.
     heap::blocking_enter();
-    let result = handle.handle.join();
+    let result = handle.join();
     heap::blocking_leave();
     match result {
         Ok(()) => Ok(()),
@@ -389,9 +418,14 @@ pub(crate) fn join_non_daemon() {
     let own = heap::current_thread_id();
     let mut pause = Duration::from_micros(50);
     loop {
-        let running = lock_registry()
-            .iter()
-            .any(|(&id, thread)| thread.joined_at_exit && id != own && !thread.handle.is_finished());
+        let running = lock_registry().spawned.iter().any(|(&id, thread)| {
+            thread.joined_at_exit
+                && id != own
+                && thread
+                    .handle
+                    .as_ref()
+                    .is_some_and(|handle| !handle.is_finished())
+        });
         if !running {
             return;
         }

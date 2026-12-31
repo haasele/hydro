@@ -38,10 +38,9 @@
 //! (a subclass of `Exception`) with CPython's
 //! `Error -N while <action>: <detail>` phrasing. No input can panic.
 
-use std::collections::HashMap;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use super::ModuleDef;
 
@@ -567,52 +566,28 @@ enum Stream {
     Inflate(InflateStream),
 }
 
-// SAFETY: a codec value is only touched while the registry mutex is held, so
-// its raw zlib pointers never cross threads unsynchronised.
+// SAFETY: a codec is only touched while its payload mutex is held, so the raw
+// library pointers never cross threads unsynchronised.
 unsafe impl Send for Stream {}
 
-struct Registry {
-    next_handle: u64,
-    streams: HashMap<u64, Stream>,
-}
+impl value::NativePayload for Stream {
+    const ATTRIBUTE: &'static str = STREAM_ATTR;
 
-static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
-    Mutex::new(Registry {
-        next_handle: 1,
-        streams: HashMap::new(),
-    })
-});
-
-/// Locks the stream registry.
-fn registry() -> MutexGuard<'static, Registry> {
-    REGISTRY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Stores `stream` and returns its handle.
-fn register(stream: Stream) -> u64 {
-    let mut registry = registry();
-    let handle = registry.next_handle;
-    registry.next_handle = handle.wrapping_add(1).max(1);
-    registry.streams.insert(handle, stream);
-    handle
-}
-
-/// Reads the registry handle stored on a codec instance.
-fn handle_of(instance: i64) -> Result<u64, i64> {
-    match value::instance_attr(instance, STREAM_ATTR).and_then(value::as_integer) {
-        Some(handle) if handle > 0 => Ok(handle as u64),
-        _ => Err(zlib_error("Inconsistent stream state")),
+    fn external_bytes(&self) -> u64 {
+        // zconf.h: the default window and memory levels.
+        match self {
+            Stream::Deflate(_) => 268 * 1024,
+            Stream::Inflate(_) => 40 * 1024,
+        }
     }
 }
 
-/// Attaches `handle` to a freshly created instance.
-fn attach_handle(instance: i64, handle: u64) {
-    value::instance_setattr(instance, STREAM_ATTR.to_string(), encode_int(handle as i64));
+/// The codec stored on an instance.
+fn codec_of(instance: i64) -> Result<Arc<Mutex<Stream>>, i64> {
+    value::payload_of(instance).ok_or_else(|| zlib_error("Inconsistent stream state"))
 }
 
-/// Copies the derived `Decompress` state so the registry lock can be released
+/// Copies the derived `Decompress` state so the codec lock can be released
 /// before any heap object is allocated.
 fn attribute_snapshot(state: &InflateStream) -> (Vec<u8>, Vec<u8>, bool) {
     (state.unused.clone(), state.tail.clone(), state.eof)
@@ -1042,13 +1017,11 @@ fn compressobj(args: &[i64]) -> i64 {
             };
         }
     }
-    let handle = register(Stream::Deflate(DeflateStream {
+    let instance = value::instance_new(compress_class());
+    value::attach_payload(instance, Stream::Deflate(DeflateStream {
         stream,
         finished: false,
     }));
-    let class = compress_class();
-    let instance = value::instance_new(class);
-    attach_handle(instance, handle);
     instance
 }
 
@@ -1074,12 +1047,12 @@ fn decompressobj(args: &[i64]) -> i64 {
 /// `DecompressReader` reads `needs_input`, which `zlib.decompressobj()`
 /// instances do not expose in CPython, so it is only installed for that class.
 fn inflate_object(wbits: i64, zdict: Vec<u8>, incremental: bool) -> i64 {
-    let handle = match inflate_state(wbits, zdict) {
-        Ok(handle) => handle,
+    let stream = match inflate_state(wbits, zdict) {
+        Ok(stream) => stream,
         Err(error) => return error,
     };
     let instance = value::instance_new(decompress_class());
-    attach_handle(instance, handle);
+    value::attach_payload(instance, stream);
     // Initial attribute values, matching a fresh `zlib.Decompress`.
     store_attributes(instance, Vec::new(), Vec::new(), false);
     if incremental {
@@ -1088,9 +1061,9 @@ fn inflate_object(wbits: i64, zdict: Vec<u8>, incremental: bool) -> i64 {
     instance
 }
 
-/// Initialises and registers an inflate stream for `wbits`, feeding `zdict` to
+/// Initialises an inflate stream for `wbits`, feeding `zdict` to
 /// raw (`wbits < 0`) streams up front.
-fn inflate_state(wbits: i64, zdict: Vec<u8>) -> Result<u64, i64> {
+fn inflate_state(wbits: i64, zdict: Vec<u8>) -> Result<Stream, i64> {
     let stream = match init_inflate(wbits as c_int) {
         Ok(stream) => stream,
         Err(failure) => {
@@ -1128,7 +1101,7 @@ fn inflate_state(wbits: i64, zdict: Vec<u8>) -> Result<u64, i64> {
             return Err(stream_error(&failure, "preparing to decompress data"));
         }
     }
-    Ok(register(Stream::Inflate(state)))
+    Ok(Stream::Inflate(state))
 }
 
 /// `_ZlibDecompressor.__init__(self, wbits=MAX_WBITS, zdict=b'')`.
@@ -1153,11 +1126,11 @@ fn decompress_init(instance: i64, wbits: i64, zdict: i64) -> i64 {
             Err(error) => return error,
         },
     };
-    let handle = match inflate_state(wbits, zdict) {
-        Ok(handle) => handle,
+    let stream = match inflate_state(wbits, zdict) {
+        Ok(stream) => stream,
         Err(error) => return error,
     };
-    attach_handle(instance, handle);
+    value::attach_payload(instance, stream);
     store_attributes(instance, Vec::new(), Vec::new(), false);
     value::instance_setattr(instance, "needs_input".to_string(), value::TRUE);
     NONE
@@ -1174,13 +1147,13 @@ fn compress_method(args: &[i64]) -> i64 {
         Ok(data) => data,
         Err(error) => return error,
     };
-    let handle = match handle_of(instance) {
-        Ok(handle) => handle,
+    let codec = match codec_of(instance) {
+        Ok(codec) => codec,
         Err(error) => return error,
     };
-    let mut registry = registry();
-    let outcome = match registry.streams.get_mut(&handle) {
-        Some(Stream::Deflate(state)) if !state.finished => {
+    let mut codec = value::lock_payload(&codec);
+    let outcome = match &mut *codec {
+        Stream::Deflate(state) if !state.finished => {
             let mut out = Vec::new();
             match deflate_pump(&mut state.stream, data, Z_NO_FLUSH, &mut out) {
                 Ok(_) => Ok(out),
@@ -1192,7 +1165,7 @@ fn compress_method(args: &[i64]) -> i64 {
             message: "inconsistent stream state".to_string(),
         }),
     };
-    drop(registry);
+    drop(codec);
     match outcome {
         Ok(out) => value::bytes_new(compact_output(out)),
         Err(failure) => stream_error(&failure, "compressing data"),
@@ -1210,13 +1183,13 @@ fn flush_method(args: &[i64]) -> i64 {
         // CPython returns immediately: a no-op flush cannot produce bytes.
         return value::bytes_new(Vec::new());
     }
-    let handle = match handle_of(instance) {
-        Ok(handle) => handle,
+    let codec = match codec_of(instance) {
+        Ok(codec) => codec,
         Err(error) => return error,
     };
-    let mut registry = registry();
-    let outcome = match registry.streams.get_mut(&handle) {
-        Some(Stream::Deflate(state)) if !state.finished => {
+    let mut codec = value::lock_payload(&codec);
+    let outcome = match &mut *codec {
+        Stream::Deflate(state) if !state.finished => {
             if !valid_flush_mode(mode) {
                 Err(Failure {
                     status: Z_STREAM_ERROR,
@@ -1247,7 +1220,7 @@ fn flush_method(args: &[i64]) -> i64 {
             message: "inconsistent stream state".to_string(),
         }),
     };
-    drop(registry);
+    drop(codec);
     match outcome {
         Ok(out) => value::bytes_new(compact_output(out)),
         Err(failure) => stream_error(&failure, "flushing"),
@@ -1257,14 +1230,14 @@ fn flush_method(args: &[i64]) -> i64 {
 /// `Compress.copy()` / `__copy__` / `__deepcopy__`.
 fn copy_method(args: &[i64]) -> i64 {
     let instance = argument(args, 0);
-    let handle = match handle_of(instance) {
-        Ok(handle) => handle,
+    let codec = match codec_of(instance) {
+        Ok(codec) => codec,
         Err(error) => return error,
     };
     let class = value::instance_class_value(instance).unwrap_or_else(compress_class);
-    let mut registry = registry();
-    let outcome: Result<Stream, i64> = match registry.streams.get_mut(&handle) {
-        Some(Stream::Deflate(state)) if !state.finished => {
+    let mut codec = value::lock_payload(&codec);
+    let outcome: Result<Stream, i64> = match &mut *codec {
+        Stream::Deflate(state) if !state.finished => {
             let mut copy = new_stream();
             // SAFETY: both streams are valid; `deflateCopy` duplicates the
             // internal state owned by `state`.
@@ -1287,12 +1260,11 @@ fn copy_method(args: &[i64]) -> i64 {
         }
         _ => Err(value_error("Inconsistent stream state")),
     };
-    drop(registry);
+    drop(codec);
     match outcome {
         Ok(stream) => {
-            let handle = register(stream);
             let instance = value::instance_new(class);
-            attach_handle(instance, handle);
+    value::attach_payload(instance, stream);
             instance
         }
         Err(error) => error,
@@ -1335,15 +1307,15 @@ fn decompress_method(args: &[i64]) -> i64 {
         }
     };
     let buffer_only = is_incremental && max_length == Some(0);
-    let handle = match handle_of(instance) {
-        Ok(handle) => handle,
+    let codec = match codec_of(instance) {
+        Ok(codec) => codec,
         Err(error) => return error,
     };
     let mut eof_raise = false;
     let (outcome, snapshot) = {
-        let mut registry = registry();
-        let outcome = match registry.streams.get_mut(&handle) {
-            Some(Stream::Inflate(state)) => {
+        let mut codec = value::lock_payload(&codec);
+        let outcome = match &mut *codec {
+            Stream::Inflate(state) => {
                 if state.eof && is_incremental {
                     eof_raise = true;
                     Ok(Vec::new())
@@ -1359,8 +1331,8 @@ fn decompress_method(args: &[i64]) -> i64 {
                 message: "inconsistent stream state".to_string(),
             }),
         };
-        let snapshot = match registry.streams.get(&handle) {
-            Some(Stream::Inflate(state)) => Some(attribute_snapshot(state)),
+        let snapshot = match &*codec {
+            Stream::Inflate(state) => Some(attribute_snapshot(state)),
             _ => None,
         };
         (outcome, snapshot)
@@ -1485,21 +1457,21 @@ fn decompress_flush(args: &[i64]) -> i64 {
     if length <= 0 {
         return value_error("length must be greater than zero");
     }
-    let handle = match handle_of(instance) {
-        Ok(handle) => handle,
+    let codec = match codec_of(instance) {
+        Ok(codec) => codec,
         Err(error) => return error,
     };
     let (outcome, snapshot) = {
-        let mut registry = registry();
-        let outcome = match registry.streams.get_mut(&handle) {
-            Some(Stream::Inflate(state)) => flush_inflate(state, length as usize),
+        let mut codec = value::lock_payload(&codec);
+        let outcome = match &mut *codec {
+            Stream::Inflate(state) => flush_inflate(state, length as usize),
             _ => Err(Failure {
                 status: Z_STREAM_ERROR,
                 message: "inconsistent stream state".to_string(),
             }),
         };
-        let snapshot = match registry.streams.get(&handle) {
-            Some(Stream::Inflate(state)) => Some(attribute_snapshot(state)),
+        let snapshot = match &*codec {
+            Stream::Inflate(state) => Some(attribute_snapshot(state)),
             _ => None,
         };
         (outcome, snapshot)
@@ -1599,14 +1571,14 @@ fn flush_inflate(state: &mut InflateStream, hint: usize) -> Result<Vec<u8>, Fail
 /// `Decompress.copy()` / `__copy__` / `__deepcopy__`.
 fn decompress_copy(args: &[i64]) -> i64 {
     let instance = argument(args, 0);
-    let handle = match handle_of(instance) {
-        Ok(handle) => handle,
+    let codec = match codec_of(instance) {
+        Ok(codec) => codec,
         Err(error) => return error,
     };
     let class = value::instance_class_value(instance).unwrap_or_else(decompress_class);
-    let mut registry = registry();
-    let outcome: Result<Stream, i64> = match registry.streams.get_mut(&handle) {
-        Some(Stream::Inflate(state)) if !state.finished => {
+    let mut codec = value::lock_payload(&codec);
+    let outcome: Result<Stream, i64> = match &mut *codec {
+        Stream::Inflate(state) if !state.finished => {
             let mut copy = new_stream();
             // SAFETY: both streams are valid; `inflateCopy` duplicates the
             // internal state owned by `state`.
@@ -1633,16 +1605,15 @@ fn decompress_copy(args: &[i64]) -> i64 {
         }
         _ => Err(value_error("Inconsistent stream state")),
     };
-    drop(registry);
+    drop(codec);
     match outcome {
         Ok(stream) => {
             let snapshot = match &stream {
                 Stream::Inflate(state) => Some(attribute_snapshot(state)),
                 Stream::Deflate(_) => None,
             };
-            let handle = register(stream);
             let instance = value::instance_new(class);
-            attach_handle(instance, handle);
+    value::attach_payload(instance, stream);
             if let Some((unused, tail, eof)) = snapshot {
                 store_attributes(instance, unused, tail, eof);
             }

@@ -4,7 +4,10 @@
 //! locals. Before a function touches the heap it registers the slots that hold
 //! its live tagged values:
 //!
-//! * [`frame_push`]/[`frame_pop`] bracket one function frame. The whole slot
+//! * A generated function links an activation record that names its slots (see
+//!   `exc::Activation`); a snapshot collects those records from the native
+//!   stacks. Nothing is copied on a call.
+//! * [`frame_push`]/[`frame_pop`] bracket one runtime frame. The whole slot
 //!   array is filled with tagged `None` first, so a collection between the
 //!   push and the first store can never see an uninitialised word. A frame
 //!   can shrink the scanned prefix with [`frame_used`].
@@ -84,6 +87,29 @@ pub struct RootFrame {
     pub stack_high: usize,
     /// Push token validated by [`frame_pop`]/[`frame_resize`]/[`frame_used`].
     token: usize,
+}
+
+impl RootFrame {
+    /// Descriptor of an activation that generated code linked itself (see
+    /// `exc::Activation`); it is never pushed, so it has no token.
+    pub(crate) fn generated(
+        base: *mut i64,
+        capacity: usize,
+        sp: usize,
+        stack_high: usize,
+    ) -> RootFrame {
+        let low = base as usize;
+        RootFrame {
+            base,
+            capacity,
+            used: capacity,
+            low,
+            high: low + capacity * std::mem::size_of::<i64>(),
+            sp,
+            stack_high,
+            token: 0,
+        }
+    }
 }
 
 /// One registered array of tagged values owned by the caller (`argv`, a
@@ -516,26 +542,6 @@ pub fn frame_push_sp(base: *mut i64, capacity: usize, sp: usize, stack_high: usi
     push_frame_filled(base, capacity, sp, stack_high)
 }
 
-/// Registers a shadow frame plus native stack extent whose slots the caller
-/// has already initialised, without overwriting them with tagged `None`.
-///
-/// Used by fused generated-code frame entry: the generated function stores
-/// its parameters (and `None` for its remaining slots) before calling, so a
-/// collection triggered by the activation's trace `call` event or a recursion
-/// error cannot observe uninitialised slots and must not have them cleared.
-/// Extent validation, token allocation and descriptor registration are
-/// identical to [`frame_push_sp`].
-#[inline(always)]
-pub fn frame_push_sp_prefilled(
-    base: *mut i64,
-    capacity: usize,
-    sp: usize,
-    stack_high: usize,
-) -> usize {
-    let (sp, stack_high) = normalize_extent(sp, stack_high);
-    push_frame_prefilled(base, capacity, sp, stack_high)
-}
-
 /// Validates a generated frame extent, replacing a malformed one with the
 /// disabled `(0, 0)` extent so a scan never dereferences it.
 #[inline(always)]
@@ -557,19 +563,6 @@ fn invalid_extent(sp: usize, stack_high: usize) -> (usize, usize) {
         "hydro_gc_frame_push_sp: invalid frame extent {sp:#x}..{stack_high:#x}"
     );
     (0, 0)
-}
-
-/// Hot prefilled frame registration path (no slot filling).
-#[inline(always)]
-fn push_frame_prefilled(base: *mut i64, capacity: usize, sp: usize, stack_high: usize) -> usize {
-    debug_assert!(
-        !base.is_null() || capacity == 0,
-        "hydro_gc_frame_push: NULL slot array for a non-empty frame"
-    );
-    if base.is_null() {
-        return push_frame_null(base, capacity, sp, stack_high);
-    }
-    with_active(|roots| roots.push_frame_desc(base, capacity, sp, stack_high))
 }
 
 /// Filling frame registration path for Rust-side callers.
@@ -753,6 +746,7 @@ fn append_running_fiber_roots(published: &mut PublishedRoots) {
         published.frames.extend_from_slice(&set.frames);
         published.ranges.extend_from_slice(&set.ranges);
     }
+    crate::exc::append_running_roots(&mut published.frames);
     published.handles.extend_from_slice(&handles);
 }
 

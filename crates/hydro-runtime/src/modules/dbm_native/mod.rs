@@ -122,10 +122,8 @@ use super::ModuleDef;
 
 #[cfg(unix)]
 mod imp {
-    use std::collections::HashMap;
-    use std::ffi::{CStr, CString};
+        use std::ffi::{CStr, CString};
     use std::os::raw::{c_char, c_int, c_void};
-    use std::sync::{LazyLock, Mutex, MutexGuard};
 
     use hydro_ir::MethodKind;
 
@@ -284,46 +282,39 @@ mod imp {
         writable: bool,
     }
 
-    // SAFETY: the pointers are only dereferenced while the registry mutex is
-    // held, and nothing hands them out of the registry.
+    // SAFETY: the pointers are only dereferenced while the payload mutex is
+    // held, and nothing hands them out of it.
     unsafe impl Send for Entry {}
 
-    struct Registry {
-        next_handle: u64,
-        entries: HashMap<u64, Entry>,
+    impl Drop for Entry {
+        fn drop(&mut self) {
+            // SAFETY: the entry owns this open handle and closes it once.
+            unsafe {
+                match self.backend {
+                    Backend::Gdbm(pointer) => {
+                        gdbm_close(pointer);
+                    }
+                    Backend::Ndbm(pointer) => {
+                        dbm_close(pointer);
+                    }
+                }
+            }
+        }
     }
 
-    static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
-        Mutex::new(Registry {
-            next_handle: 1,
-            entries: HashMap::new(),
-        })
-    });
+    /// The database of one instance, `None` once closed.
+    struct Slot(Option<Entry>);
 
-    fn registry() -> MutexGuard<'static, Registry> {
-        REGISTRY
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    impl value::NativePayload for Slot {
+        const ATTRIBUTE: &'static str = HANDLE_ATTR;
     }
 
-    fn register(backend: Backend, writable: bool) -> u64 {
-        let mut registry = registry();
-        let handle = registry.next_handle;
-        registry.next_handle = handle.wrapping_add(1).max(1);
-        registry.entries.insert(
-            handle,
-            Entry {
-                backend,
-                size: None,
-                writable,
-            },
-        );
-        handle
-    }
-
-    fn handle_of(instance: i64) -> Option<u64> {
-        let raw = value::instance_attr(instance, HANDLE_ATTR).and_then(value::as_integer)?;
-        u64::try_from(raw).ok().filter(|handle| *handle != 0)
+    /// Closes the database of `instance`; closing twice does nothing.
+    fn close_db(instance: i64) {
+        if let Some(slot) = value::payload_of::<Slot>(instance) {
+            let entry = value::lock_payload(&slot).0.take();
+            drop(entry);
+        }
     }
 
     /// Runs `body` on the live database behind `instance`.
@@ -333,11 +324,11 @@ mod imp {
         kind: Kind,
         body: impl FnOnce(*mut c_void, &mut Entry) -> Result<R, i64>,
     ) -> Result<R, i64> {
-        let Some(handle) = handle_of(instance) else {
+        let Some(slot) = value::payload_of::<Slot>(instance) else {
             return Err(closed_error(module));
         };
-        let mut registry = registry();
-        let Some(entry) = registry.entries.get_mut(&handle) else {
+        let mut slot = value::lock_payload(&slot);
+        let Some(entry) = &mut slot.0 else {
             return Err(closed_error(module));
         };
         let pointer = match (kind, &entry.backend) {
@@ -785,9 +776,13 @@ mod imp {
     }
 
     fn instance_for(class: i64, backend: Backend, writable: bool) -> i64 {
-        let handle = register(backend, writable);
         let instance = value::instance_new(class);
-        value::instance_setattr(instance, HANDLE_ATTR.to_string(), integer(handle as i64));
+        let entry = Entry {
+            backend,
+            size: None,
+            writable,
+        };
+        value::attach_payload(instance, Slot(Some(entry)));
         instance
     }
 
@@ -890,25 +885,7 @@ mod imp {
     }
 
     fn gdbm_close_method(instance: i64) -> i64 {
-        if let Some(handle) = handle_of(instance) {
-            let entry = registry().entries.remove(&handle);
-            if let Some(entry) = entry {
-                match entry.backend {
-                    Backend::Gdbm(pointer) => {
-                        // SAFETY: the registry owns this open handle.
-                        unsafe {
-                            gdbm_close(pointer);
-                        }
-                    }
-                    Backend::Ndbm(pointer) => {
-                        // SAFETY: as above.
-                        unsafe {
-                            dbm_close(pointer);
-                        }
-                    }
-                }
-            }
-        }
+        close_db(instance);
         NONE
     }
 
@@ -1166,7 +1143,7 @@ mod imp {
     fn gdbm_contains(args: &[i64]) -> i64 {
         let instance = args.first().copied().unwrap_or(NONE);
         // Closed databases are reported before the key type is examined.
-        if handle_of(instance).is_none() {
+        if value::payload_of::<Slot>(instance).is_none() {
             return closed_error(GDBM_MODULE);
         }
         let key_value = args.get(1).copied().unwrap_or(NONE);
@@ -1301,25 +1278,7 @@ mod imp {
     }
 
     fn ndbm_close_method(instance: i64) -> i64 {
-        if let Some(handle) = handle_of(instance) {
-            let entry = registry().entries.remove(&handle);
-            if let Some(entry) = entry {
-                match entry.backend {
-                    Backend::Ndbm(pointer) => {
-                        // SAFETY: the registry owns this open handle.
-                        unsafe {
-                            dbm_close(pointer);
-                        }
-                    }
-                    Backend::Gdbm(pointer) => {
-                        // SAFETY: as above.
-                        unsafe {
-                            gdbm_close(pointer);
-                        }
-                    }
-                }
-            }
-        }
+        close_db(instance);
         NONE
     }
 
@@ -1569,7 +1528,7 @@ mod imp {
 
     fn ndbm_contains(args: &[i64]) -> i64 {
         let instance = args.first().copied().unwrap_or(NONE);
-        if handle_of(instance).is_none() {
+        if value::payload_of::<Slot>(instance).is_none() {
             return closed_error(DBM_MODULE);
         }
         let key_value = args.get(1).copied().unwrap_or(NONE);

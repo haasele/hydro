@@ -366,6 +366,16 @@ pub(crate) fn structseq_init(layout: &'static StructSeqLayout, args: &[i64]) -> 
     NONE
 }
 
+/// Struct-sequence layout for `sys.get_asyncgen_hooks()`.
+pub(crate) static ASYNCGEN_HOOKS_LAYOUT: StructSeqLayout = StructSeqLayout {
+    name: "asyncgen_hooks",
+    module: "sys",
+    type_name: "asyncgen_hooks",
+    sequence: &["firstiter", "finalizer"],
+    unnamed: 0,
+    extras: &[],
+};
+
 /// Maps a struct-sequence instance back to its layout by class name.
 pub(crate) fn structseq_layout_for(instance: i64) -> Option<&'static StructSeqLayout> {
     let class = value::instance_class_value(instance)?;
@@ -376,6 +386,7 @@ pub(crate) fn structseq_layout_for(instance: i64) -> Option<&'static StructSeqLa
         &INT_INFO_LAYOUT,
         &VERSION_INFO_LAYOUT,
         &HYDRO_VERSION_INFO_LAYOUT,
+        &ASYNCGEN_HOOKS_LAYOUT,
     ]
     .into_iter()
     .find(|layout| layout.type_name == name)

@@ -61,7 +61,6 @@ class Handle:
         self._callback = callback
         self._args = args
         self._cancelled = False
-        self._repr = None
         if self._loop.get_debug():
             self._source_traceback = format_helpers.extract_stack(
                 sys._getframe(1))
@@ -82,8 +81,11 @@ class Handle:
         return info
 
     def __repr__(self):
-        if self._repr is not None:
-            return self._repr
+        # Only `cancel()` in debug mode stores it, so a timer handle keeps to
+        # the attributes an instance holds inline.
+        kept = getattr(self, '_repr', None)
+        if kept is not None:
+            return kept
         info = self._repr_info()
         return '<{}>'.format(' '.join(info))
 

@@ -354,6 +354,19 @@ fn ascii_escape(repr: &str) -> String {
 /// value is deterministic per process but implementation-defined and not
 /// reproducible against CPython.
 pub(crate) fn hash(v: i64) -> i64 {
+    // Ordinary objects and weak references to them are most of what sets and
+    // dicts of instances hold. An instance that wraps a builtin value keeps it
+    // in a reserved attribute and takes the long way below.
+    if let Some(instance) = value::as_instance(v) {
+        if !value::instance_has_reserved_attrs(v) {
+            if value::class_hash_is_identity(instance.class) {
+                return ops::int_result((container::identity_hash(v) >> 4) as i64);
+            }
+            if let Some(result) = modules::weakref::exact_reference_hash(instance.class, v) {
+                return result;
+            }
+        }
+    }
     // Native complex values hash by their components, so `complex(2, 0)` lands
     // in the same bucket as `2` and `2.0`.
     if let Some(data) = value::as_complex(v) {
@@ -2399,7 +2412,7 @@ pub(crate) fn aiter(obj: i64) -> i64 {
 }
 
 /// `anext(aiterator[, default])`: calls `__anext__` and returns its awaitable.
-/// A synchronous `StopAsyncIteration` uses the default when one was supplied.
+/// With a default, the awaitable answers `StopAsyncIteration` with it.
 pub(crate) fn anext(obj: i64, default: i64, has_default: bool) -> i64 {
     let result = methods::call(
         obj,
@@ -2419,13 +2432,37 @@ pub(crate) fn anext(obj: i64, default: i64, has_default: bool) -> i64 {
                 ),
             );
         }
-        if has_default && exc::pending_tag() == exc::STOP_ASYNC_ITERATION as i64 {
+        return NONE;
+    }
+    if !has_default {
+        return result;
+    }
+    let roots = crate::heap::root_values(&[result, default]);
+    let wrapper = value::fiber_coroutine_new(
+        anext_default_entry as *const () as usize,
+        "anext".to_string(),
+        vec![result, default],
+    );
+    crate::heap::release_roots(roots);
+    wrapper.unwrap_or_else(|| {
+        exc::raise_with_message(exc::RUNTIME_ERROR, "could not allocate coroutine")
+    })
+}
+
+/// Body of `anext(iterator, default)`: awaits the item and answers an
+/// exhausted iterator with the default.
+extern "C" fn anext_default_entry(argv: *const i64) -> i64 {
+    // SAFETY: the fiber argument buffer holds `[awaitable, default]`.
+    let (awaitable, default) = unsafe { (*argv, *argv.add(1)) };
+    let item = crate::fiber::await_value(awaitable);
+    if exc::pending() {
+        if exc::pending_tag() == exc::STOP_ASYNC_ITERATION as i64 {
             exc::clear();
             return default;
         }
         return NONE;
     }
-    result
+    item
 }
 
 pub(crate) fn sum(iterable: i64, start: i64) -> i64 {
@@ -3128,6 +3165,19 @@ fn invoke_generated_plain_entry_unguarded(
 ) -> i64 {
     let args = if argc == 0 { std::ptr::null() } else { argv };
     invoke_generated_plain_entry_unguarded_argv(function, entry, args)
+}
+
+/// Calls the wrapper of a function that never asks how it was called. The
+/// callee links its own activation, which checks the recursion limit and the
+/// native stack.
+#[inline(always)]
+pub(crate) fn call_wrapper(wrapper: usize, args: &[i64]) -> i64 {
+    debug_assert_ne!(wrapper, 0);
+    // SAFETY: inline caches store the address of a generated
+    // `extern "C" fn(argv) -> i64` whose fixed arity they checked; the module
+    // that contains it stays loaded for the life of the process.
+    let wrapper: extern "C" fn(*const i64) -> i64 = unsafe { std::mem::transmute(wrapper) };
+    wrapper(args.as_ptr())
 }
 
 /// Calls a generated wrapper using a prepared entry point, skipping the
@@ -7792,8 +7842,8 @@ const NO_PLAN: InitPlan = InitPlan {
     plain: false,
     no_init: false,
     kind: MethodKind::Normal,
-    init: NONE,
-    owner: NONE,
+    init: 0,
+    owner: 0,
     fast_entry: 0,
     fast_arity: 0,
     shape: std::ptr::null_mut(),
@@ -8893,6 +8943,9 @@ fn vars_value(object: i64) -> i64 {
         crate::heap::release_roots(roots);
         return namespace;
     }
+    if value::exception_data(object).is_some() {
+        return crate::core::methods::getattr(object, b"__dict__".as_ptr(), 8);
+    }
     if value::function_has_attributes(object) {
         // `vars(f)` is the function's live `__dict__`, like CPython.
         return value::function_dict(object).unwrap_or_else(|| value::dict_new(Vec::new()));
@@ -9962,7 +10015,7 @@ const TYPE_DIR: &[&str] = &[
 /// Builtin values (lists, strings, integers, ...) are not class instances, so
 /// their names come from the documented method table plus the universal
 /// `object` protocol; `[].__dir__()` dispatches here too.
-fn dir_value(object: i64) -> i64 {
+pub(crate) fn dir_value(object: i64) -> i64 {
     let mut names: Vec<String> = Vec::new();
     if let Some(state) = value::as_instance(object) {
         names.push("__class__".to_string());
@@ -9998,7 +10051,6 @@ fn dir_value(object: i64) -> i64 {
             // [`native_class_dir`]).
             names.extend(surface.iter().map(|name| (*name).to_string()));
         } else {
-            names.push("__name__".to_string());
             names.push("__class__".to_string());
             names.push("__dict__".to_string());
             names.extend(
@@ -10007,6 +10059,8 @@ fn dir_value(object: i64) -> i64 {
                     .map(|(name, _)| name),
             );
             collect_class_names_dir(object, &mut names);
+            // These live on the metaclass, which `dir` leaves out.
+            names.retain(|name| name != "__name__" && name != "__qualname__");
         }
     } else if let Some(module) = value::as_module(object) {
         let module_name = module.name().to_string();
@@ -10098,6 +10152,18 @@ fn dir_value(object: i64) -> i64 {
         if matches!(&function.body, FunctionBody::Partial { .. }) {
             names.extend(["func", "args", "keywords"].map(str::to_string));
         }
+    } else if value::exception_data(object).is_some() {
+        collect_class_names_dir(value::type_reference(object), &mut names);
+        let dictionary = crate::core::methods::getattr(object, b"__dict__".as_ptr(), 8);
+        if exc::pending() {
+            return NONE;
+        }
+        if let Some(data) = value::dict_data(dictionary) {
+            names.extend(
+                data.live_entries()
+                    .filter_map(|(key, _)| value::as_str(key).map(str::to_string)),
+            );
+        }
     } else if let Some(surface) = native_class_dir(value::type_reference(object)) {
         // `dir([])`, `dir("")`, ... enumerate the builtin type dictionary,
         // exactly like CPython's instance `__dir__` (`dir(x) == dir(type(x))`).
@@ -10132,6 +10198,15 @@ fn collect_class_names_dir(class: i64, names: &mut Vec<String>) {
         };
         if let Some(surface) = native_class_dir(current) {
             names.extend(surface.iter().map(|name| (*name).to_string()));
+        } else if let Some(tag) = exc::exception_tag_of_class(current) {
+            // The native class object only carries metadata.
+            names.extend(
+                OBJECT_PROTOCOL_NAMES
+                    .iter()
+                    .chain(crate::exc::EXCEPTION_PROTOCOL_NAMES)
+                    .chain(crate::exc::exception_keyword_names(tag))
+                    .map(|name| (*name).to_string()),
+            );
         } else {
             names.extend(
                 value::class_namespace(current)

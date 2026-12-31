@@ -11,8 +11,7 @@
 
 use super::ModuleDef;
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use crate::core::globals;
@@ -112,12 +111,10 @@ impl MimeDb {
 
 static DB: LazyLock<Mutex<MimeDb>> = LazyLock::new(|| Mutex::new(MimeDb::new()));
 
-/// Per-`MimeTypes`-instance datastores, keyed by the `_mime_db` integer the
-/// constructor stores on the instance.
-static INSTANCES: LazyLock<Mutex<HashMap<u64, MimeDb>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+/// A `MimeTypes` instance owns its datastore.
+impl value::NativePayload for MimeDb {
+    const ATTRIBUTE: &'static str = "_mime_db";
+}
 
 /// `mimetypes.inited`: whether `init()` has run.
 static INITED: AtomicBool = AtomicBool::new(false);
@@ -155,12 +152,6 @@ const ALL_NAMES: &[&str] = &[
 
 fn database() -> MutexGuard<'static, MimeDb> {
     DB.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn instances() -> MutexGuard<'static, HashMap<u64, MimeDb>> {
-    INSTANCES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn cached(name: &str) -> Option<i64> {
@@ -787,7 +778,7 @@ pub(crate) fn call(function: &str, args: &[i64]) -> i64 {
             let (extension, lenient, types, _) = parse_cli(&tokens);
             main_results(extension, lenient, &types)
         }
-        // `MimeTypes` instance methods (the class stores its datastore id in
+        // `MimeTypes` instance methods (the class stores its datastore in
         // the `_mime_db` attribute).
         name if name.starts_with("MimeTypes.") => mime_types_method(name, args),
         _ => exc::raise_with_message(
@@ -876,25 +867,10 @@ fn mime_types_class() -> i64 {
     class
 }
 
-/// Allocates a per-instance datastore and returns its id.
-fn new_instance_db() -> u64 {
-    let id = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
-    instances().insert(id, MimeDb::new());
-    id
-}
-
-fn instance_id(instance: i64) -> Option<u64> {
-    let raw = crate::core::methods::getattr(instance, b"_mime_db".as_ptr(), 8);
-    if exc::pending() {
-        return None;
-    }
-    value::as_integer(raw).and_then(|id| u64::try_from(id).ok())
-}
-
 fn with_instance_db<R>(instance: i64, apply: impl FnOnce(&mut MimeDb) -> R) -> Option<R> {
-    let id = instance_id(instance)?;
-    let mut map = instances();
-    map.get_mut(&id).map(apply)
+    let db = value::payload_of::<MimeDb>(instance)?;
+    let mut db = value::lock_payload(&db);
+    Some(apply(&mut db))
 }
 
 fn require_args<'a>(args: &'a [i64], count: usize, name: &str) -> Option<&'a [i64]> {
@@ -918,12 +894,7 @@ fn mime_types_method(function: &str, args: &[i64]) -> i64 {
     let instance = args[0];
     match function {
         "MimeTypes.__init__" => {
-            let id = new_instance_db();
-            value::instance_setattr(
-                instance,
-                "_mime_db".to_string(),
-                crate::ops::int_result(id as i64),
-            );
+            value::attach_payload(instance, MimeDb::new());
             let filenames = args.get(1).copied().unwrap_or(NONE);
             let strict = strict_argument(args, 2);
             for file in string_list(filenames) {

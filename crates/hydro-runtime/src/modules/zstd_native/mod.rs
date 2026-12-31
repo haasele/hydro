@@ -48,10 +48,9 @@
 
 use super::ModuleDef;
 
-use std::collections::HashMap;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_uint, c_ulonglong, c_void};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use hydro_ir::MethodKind;
 
@@ -561,52 +560,25 @@ enum Codec {
     Decompressor(DecompressorState),
 }
 
-// SAFETY: a codec is only touched while the registry mutex is held, so its raw
-// libzstd pointers never cross threads unsynchronised.
+// SAFETY: a codec is only touched while its payload mutex is held, so the raw
+// library pointers never cross threads unsynchronised.
 unsafe impl Send for Codec {}
 
-struct Registry {
-    next_handle: u64,
-    codecs: HashMap<u64, Codec>,
-}
+impl value::NativePayload for Codec {
+    const ATTRIBUTE: &'static str = CODEC_ATTR;
 
-static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
-    Mutex::new(Registry {
-        next_handle: 1,
-        codecs: HashMap::new(),
-    })
-});
-
-fn registry() -> MutexGuard<'static, Registry> {
-    REGISTRY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn register(codec: Codec) -> u64 {
-    let mut registry = registry();
-    let handle = registry.next_handle;
-    registry.next_handle = handle.wrapping_add(1).max(1);
-    registry.codecs.insert(handle, codec);
-    handle
-}
-
-fn handle_of(instance: i64) -> Result<u64, i64> {
-    match value::instance_attr(instance, CODEC_ATTR).and_then(value::as_integer) {
-        Some(handle) if handle > 0 => Ok(handle as u64),
-        _ => Err(exc::raise_with_message(
-            RUNTIME_ERROR,
-            "inconsistent codec state",
-        )),
+    fn external_bytes(&self) -> u64 {
+        // `ZSTD_estimateCCtxSize`/`ZSTD_estimateDCtxSize` at the default level.
+        match self {
+            Codec::Compressor(_) => 1 << 20,
+            Codec::Decompressor(_) => 96 << 10,
+        }
     }
 }
 
-fn attach_handle(instance: i64, handle: u64) {
-    value::instance_setattr(
-        instance,
-        CODEC_ATTR.to_string(),
-        int_constant(handle as i64),
-    );
+/// The codec stored on an instance.
+fn codec_of(instance: i64) -> Result<Arc<Mutex<Codec>>, i64> {
+    value::payload_of(instance).ok_or_else(|| exc::raise_with_message(RUNTIME_ERROR, "inconsistent codec state"))
 }
 
 fn store_compressor_attributes(instance: i64, last_mode: c_int) {
@@ -906,8 +878,7 @@ fn init_compressor(
             }
         }
     }
-    let handle = register(Codec::Compressor(state));
-    attach_handle(instance, handle);
+    value::attach_payload(instance, Codec::Compressor(state));
     store_compressor_attributes(instance, MODE_FLUSH_FRAME);
     Ok(())
 }
@@ -991,14 +962,14 @@ fn compressor_compress(args: &[i64]) -> i64 {
         Ok(data) => data,
         Err(error) => return error,
     };
-    let handle = match handle_of(instance) {
-        Ok(handle) => handle,
+    let codec = match codec_of(instance) {
+        Ok(codec) => codec,
         Err(error) => return error,
     };
     let outcome = {
-        let mut registry = registry();
-        match registry.codecs.get_mut(&handle) {
-            Some(Codec::Compressor(state)) => {
+        let mut codec = value::lock_payload(&codec);
+        match &mut *codec {
+            Codec::Compressor(state) => {
                 let outcome = compress_pump(state, &data, mode);
                 state.last_mode = mode;
                 outcome.map(|out| (out, state.last_mode))
@@ -1044,14 +1015,14 @@ fn compressor_flush(args: &[i64]) -> i64 {
         );
     }
     let mode = mode as c_int;
-    let handle = match handle_of(instance) {
-        Ok(handle) => handle,
+    let codec = match codec_of(instance) {
+        Ok(codec) => codec,
         Err(error) => return error,
     };
     let outcome = {
-        let mut registry = registry();
-        match registry.codecs.get_mut(&handle) {
-            Some(Codec::Compressor(state)) => {
+        let mut codec = value::lock_payload(&codec);
+        match &mut *codec {
+            Codec::Compressor(state) => {
                 let outcome = compress_pump(state, &[], mode);
                 state.last_mode = mode;
                 outcome.map(|out| (out, state.last_mode))
@@ -1094,12 +1065,12 @@ fn compressor_set_pledged(args: &[i64]) -> i64 {
             "size argument should be a positive int less than 18446744073709551614",
         );
     }
-    let handle = match handle_of(instance) {
-        Ok(handle) => handle,
+    let codec = match codec_of(instance) {
+        Ok(codec) => codec,
         Err(error) => return error,
     };
-    let mut registry = registry();
-    let Some(Codec::Compressor(state)) = registry.codecs.get_mut(&handle) else {
+    let mut codec = value::lock_payload(&codec);
+    let Codec::Compressor(state) = &mut *codec else {
         return exc::raise_with_message(RUNTIME_ERROR, "inconsistent codec state");
     };
     if state.last_mode != MODE_FLUSH_FRAME {
@@ -1107,7 +1078,7 @@ fn compressor_set_pledged(args: &[i64]) -> i64 {
             "set_pledged_input_size() method must be called when last_mode == FLUSH_FRAME",
         );
     }
-    // SAFETY: the context is live and owned by the registry entry.
+    // SAFETY: the context is live and owned by the codec.
     let status = unsafe { ZSTD_CCtx_setPledgedSrcSize(state.context, size as c_ulonglong) };
     if zstd_is_error(status) {
         return zstd_error(&format!(
@@ -1251,8 +1222,7 @@ fn init_decompressor(instance: i64, dict_arg: i64, options_arg: i64) -> Result<(
             }
         }
     }
-    let handle = register(Codec::Decompressor(state));
-    attach_handle(instance, handle);
+    value::attach_payload(instance, Codec::Decompressor(state));
     store_decompressor_attributes(instance, false, true, Vec::new());
     Ok(())
 }
@@ -1389,14 +1359,14 @@ fn decompressor_decompress(args: &[i64]) -> i64 {
         Ok(data) => data,
         Err(error) => return error,
     };
-    let handle = match handle_of(instance) {
-        Ok(handle) => handle,
+    let codec = match codec_of(instance) {
+        Ok(codec) => codec,
         Err(error) => return error,
     };
     let outcome = {
-        let mut registry = registry();
-        match registry.codecs.get_mut(&handle) {
-            Some(Codec::Decompressor(state)) => decompress_pump(state, &data, max_length),
+        let mut codec = value::lock_payload(&codec);
+        match &mut *codec {
+            Codec::Decompressor(state) => decompress_pump(state, &data, max_length),
             _ => Err(exc::raise_with_message(
                 RUNTIME_ERROR,
                 "inconsistent codec state",

@@ -6773,16 +6773,30 @@ fn tls_write_all(tls: &mut TlsStream, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// The bytes a send call transmits: borrowed from `bytes` and `bytearray`,
+/// copied into `copy` for any other object with a contiguous buffer.
+fn sent_bytes(data: i64, copy: &mut Option<Vec<u8>>) -> Result<&[u8], i64> {
+    if let Some(bytes) = value::as_bytes(data) {
+        return Ok(bytes);
+    }
+    match crate::core::methods::bytes_like_bytes(data)? {
+        Some(bytes) => Ok(copy.insert(bytes)),
+        None => Err(type_error(&format!(
+            "a bytes-like object is required, not '{}'",
+            value::type_name(data)
+        ))),
+    }
+}
+
 fn send(state: &SocketState, args: &[i64]) -> i64 {
     let flags = match flags_value(args) {
         Ok(flags) => flags,
         Err(err) => return err,
     };
-    let Some(data) = value::as_bytes(args[0]) else {
-        return type_error(&format!(
-            "a bytes-like object is required, not '{}'",
-            value::type_name(args[0])
-        ));
+    let mut copy = None;
+    let data = match sent_bytes(args[0], &mut copy) {
+        Ok(data) => data,
+        Err(err) => return err,
     };
     #[cfg(unix)]
     {
@@ -6928,11 +6942,10 @@ fn send_all(state: &SocketState, args: &[i64]) -> i64 {
         Ok(flags) => flags,
         Err(err) => return err,
     };
-    let Some(data) = value::as_bytes(args[0]) else {
-        return type_error(&format!(
-            "a bytes-like object is required, not '{}'",
-            value::type_name(args[0])
-        ));
+    let mut copy = None;
+    let data = match sent_bytes(args[0], &mut copy) {
+        Ok(data) => data,
+        Err(err) => return err,
     };
     #[cfg(unix)]
     {
@@ -7163,11 +7176,10 @@ fn send_to(state: &SocketState, args: &[i64]) -> i64 {
         };
         (flags, args[2])
     };
-    let Some(data) = value::as_bytes(args[0]) else {
-        return type_error(&format!(
-            "a bytes-like object is required, not '{}'",
-            value::type_name(args[0])
-        ));
+    let mut copy = None;
+    let data = match sent_bytes(args[0], &mut copy) {
+        Ok(data) => data,
+        Err(err) => return err,
     };
     {
         let inner = state.lock();

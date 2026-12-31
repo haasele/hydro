@@ -25,20 +25,7 @@ use crate::ops;
 use crate::value::{self, FALSE, NONE, TRUE};
 
 use super::future;
-
-// Hidden Task instance attributes. They are NUL-prefixed so no Python code can
-// name or observe them; `value::instance_setattr` stores them in the traced
-// attribute table like ordinary attributes.
-pub(crate) const TASK_MUST_CANCEL: &str = "\0aio_must_cancel";
-pub(crate) const TASK_LOG_DESTROY_PENDING: &str = "\0aio_log_destroy_pending";
-pub(crate) const TASK_NUM_CANCELS: &str = "\0aio_num_cancels";
-pub(crate) const TASK_FUT_WAITER: &str = "\0aio_fut_waiter";
-pub(crate) const TASK_CORO: &str = "\0aio_coro";
-pub(crate) const TASK_NAME: &str = "\0aio_name";
-pub(crate) const TASK_CONTEXT: &str = "\0aio_context";
-const TASK_CALLBACK: &str = "\0aio_callback";
-pub(crate) const TASK_STEP_HANDLE: &str = "\0aio_step_handle";
-pub(crate) const TASK_REUSABLE_FUTURE: &str = "\0aio_reusable_future";
+use super::state::{self, Field};
 
 const TASK_CLASS_KEY: &str = "asyncio._asyncio.Task";
 const SCHEDULED_TASKS_KEY: &str = "asyncio._asyncio.scheduled_tasks";
@@ -215,16 +202,16 @@ fn kw_only_parameter(name: &str, default: i64) -> value::ParamMeta {
     param(name, ParamKind::KwOnly, Some(default))
 }
 
-fn attr_or(obj: i64, name: &str, default: i64) -> i64 {
-    value::instance_attr(obj, name).unwrap_or(default)
+fn attr_or(obj: i64, field: Field, default: i64) -> i64 {
+    state::get(obj, field).unwrap_or(default)
 }
 
-fn attr_true(obj: i64, name: &str) -> bool {
-    value::instance_attr(obj, name) == Some(TRUE)
+fn attr_true(obj: i64, field: Field) -> bool {
+    state::get(obj, field) == Some(TRUE)
 }
 
-fn set_attr(obj: i64, name: &str, item: i64) {
-    value::instance_setattr_str(obj, name, item);
+fn set_attr(obj: i64, field: Field, item: i64) {
+    state::set(obj, field, item);
 }
 
 fn int_value(n: i64) -> i64 {
@@ -325,7 +312,7 @@ pub(crate) fn wakeup_callback_task(callback: i64) -> Option<i64> {
     if !is_exact_task(receiver) {
         return None;
     }
-    let cached_cb = value::instance_attr(receiver, TASK_CALLBACK).unwrap_or(NONE);
+    let cached_cb = state::get(receiver, Field::Callback).unwrap_or(NONE);
     if cached_cb == NONE || !ops::identical(cached_cb, callback) {
         return None;
     }
@@ -350,7 +337,7 @@ pub(crate) fn schedule_task_wakeup(loop_value: i64, task: i64, future_value: i64
     if is_exact_task(task) {
         let callback = task_cached_callback(task, "__wakeup");
         _roots.put(3, callback);
-        let context = value::instance_attr(task, TASK_CONTEXT).unwrap_or(NONE);
+        let context = state::get(task, Field::Context).unwrap_or(NONE);
         _roots.put(4, context);
         if let Some(result) =
             super::schedule_cached_wakeup_handle(loop_value, task, callback, context)
@@ -367,9 +354,18 @@ pub(crate) fn schedule_task_wakeup(loop_value: i64, task: i64, future_value: i64
     super::schedule_soon(loop_value, callback, future_value, NONE)
 }
 
+/// The `(callback, context)` pair a future reports for the task that waits on
+/// it without a materialised callback list.
+pub(crate) fn wakeup_and_context(task: i64) -> [i64; 2] {
+    let context = state::get(task, Field::Context).unwrap_or(NONE);
+    let callback = methods::getattr(task, b"__wakeup".as_ptr(), b"__wakeup".len());
+    heap::push_scoped_root(callback);
+    [callback, context]
+}
+
 fn task_cached_callback(task: i64, method: &str) -> i64 {
     if is_exact_task(task) {
-        if let Some(callback) = value::instance_attr(task, TASK_CALLBACK) {
+        if let Some(callback) = state::get(task, Field::Callback) {
             if callback != NONE {
                 return callback;
             }
@@ -386,7 +382,7 @@ fn task_cached_callback(task: i64, method: &str) -> i64 {
         };
         let root_buf = [task, callback];
         let _roots = future::StackRootGuard::push(&root_buf);
-        value::instance_setattr_str(task, TASK_CALLBACK, callback);
+        state::set(task, Field::Callback, callback);
         callback
     } else {
         bound_self_method(task, method)
@@ -412,7 +408,7 @@ pub(crate) fn try_reuse_step_handle_for_done_callback(
     if context == NONE || !is_exact_task(completed_task) {
         return None;
     }
-    let cached = value::instance_attr(completed_task, TASK_STEP_HANDLE).unwrap_or(NONE);
+    let cached = state::get(completed_task, Field::StepHandle).unwrap_or(NONE);
     if cached == NONE {
         return None;
     }
@@ -426,7 +422,7 @@ pub(crate) fn try_reuse_step_handle_for_done_callback(
     let args = value::tuple_new(vec![completed_task]);
     if args == NONE {
         value::instance_setattr_str(cached, "_cancelled", TRUE);
-        let _ = value::instance_remove_attr(completed_task, TASK_STEP_HANDLE);
+        state::remove(completed_task, Field::StepHandle);
         return None;
     }
     _roots.put(1, args);
@@ -438,10 +434,10 @@ pub(crate) fn try_reuse_step_handle_for_done_callback(
             ("_context", context),
             ("_cancelled", FALSE),
             ("_source_traceback", NONE),
-            ("_repr", NONE),
+
         ],
     );
-    let _ = value::instance_remove_attr(completed_task, TASK_STEP_HANDLE);
+    state::remove(completed_task, Field::StepHandle);
     Some(cached)
 }
 
@@ -794,12 +790,12 @@ fn cached_weakset_state(key: &str) -> WeakSetCacheState {
         let exact_weakset =
             instance.is_some_and(|s| weakset_class != NONE && s.class == weakset_class);
         let data_set = if exact_weakset {
-            attr_or(state.container, "data", NONE)
+            value::instance_attr(state.container, "data").unwrap_or(NONE)
         } else {
             NONE
         };
         let remove_fn = if exact_weakset {
-            attr_or(state.container, "_remove", NONE)
+            value::instance_attr(state.container, "_remove").unwrap_or(NONE)
         } else {
             NONE
         };
@@ -977,12 +973,6 @@ pub(crate) fn is_exact_task(obj: i64) -> bool {
     value::as_instance(obj).is_some_and(|state| {
         cached_task_class().is_some_and(|task_class| state.class == task_class)
     })
-}
-
-/// Whether `obj` is the stdlib asyncio.tasks._HydroSleepAwaitable instance
-/// accepted by Task.__init__ in addition to true coroutine fibers.
-fn is_hydro_sleep_awaitable(obj: i64) -> bool {
-    super::is_hydro_sleep_awaitable_subclass(obj)
 }
 
 // -------------------------------------------------------------------------
@@ -1471,20 +1461,19 @@ fn task_init_impl(
     let _roots = future::StackRootGuard::push(&slots);
     // A second `__init__` starts from a clean task; a first one stores only
     // the non-default fields below (absent reads as `False`/`0`/`None`).
-    if value::instance_has_reserved_attrs(task) {
-        for name in [
-            TASK_MUST_CANCEL,
-            TASK_LOG_DESTROY_PENDING,
-            TASK_NUM_CANCELS,
-            TASK_FUT_WAITER,
-            TASK_CORO,
-            TASK_CONTEXT,
-            TASK_NAME,
-            TASK_CALLBACK,
-            TASK_STEP_HANDLE,
-            TASK_REUSABLE_FUTURE,
+    if state::get(task, Field::State).is_some() {
+        for field in [
+            Field::MustCancel,
+            Field::LogDestroyPending,
+            Field::NumCancels,
+            Field::FutWaiter,
+            Field::Coro,
+            Field::Context,
+            Field::Name,
+            Field::Callback,
+            Field::StepHandle,
         ] {
-            value::instance_remove_attr(task, name);
+            state::remove(task, field);
         }
     }
     let loop_value = if loop_arg == NONE {
@@ -1512,7 +1501,7 @@ fn task_init_impl(
             return NONE;
         }
         value::truthy(result)
-            || is_hydro_sleep_awaitable(coro)
+            || is_coroutine_like(coro)
             || super::stream_await::is_stream_awaitable_subclass(coro)
     };
     if !is_coroutine {
@@ -1520,7 +1509,7 @@ fn task_init_impl(
         if exc::pending() {
             exc::clear();
         }
-        set_attr(task, TASK_LOG_DESTROY_PENDING, FALSE);
+        set_attr(task, Field::LogDestroyPending, FALSE);
         return exc::raise_with_message(TYPE_ERROR, &message);
     }
 
@@ -1548,13 +1537,13 @@ fn task_init_impl(
         value::str_alloc(text)
     };
     _roots.put(6, name_value);
-    value::instance_set_attrs_str(
+    state::set_all(
         task,
         &[
-            (TASK_CONTEXT, context_value),
-            (TASK_LOG_DESTROY_PENDING, TRUE),
-            (TASK_CORO, coro),
-            (TASK_NAME, name_value),
+            (Field::Context, context_value),
+            (Field::LogDestroyPending, TRUE),
+            (Field::Coro, coro),
+            (Field::Name, name_value),
         ],
     );
 
@@ -1610,7 +1599,7 @@ fn task_call_step_soon_with(task: i64, arg: i64, loop_value: i64, context: i64) 
 
 fn task_call_step_soon(task: i64, arg: i64) -> i64 {
     let mut out = [None, None];
-    value::instance_get_attrs(task, &[future::FUT_LOOP, TASK_CONTEXT], &mut out);
+    state::get_all(task, &[Field::Loop, Field::Context], &mut out);
     let loop_value = out[0].unwrap_or(NONE);
     let context = out[1].unwrap_or(NONE);
     task_call_step_soon_with(task, arg, loop_value, context)
@@ -1618,7 +1607,7 @@ fn task_call_step_soon(task: i64, arg: i64) -> i64 {
 
 fn task_eager_start(task: i64) -> i64 {
     let mut out = [None, None];
-    value::instance_get_attrs(task, &[future::FUT_LOOP, TASK_CONTEXT], &mut out);
+    state::get_all(task, &[Field::Loop, Field::Context], &mut out);
     let loop_value = out[0].unwrap_or(NONE);
     let start = heap::root_values(&[task, loop_value]);
     let previous = swap_current_task_state(loop_value, task, false);
@@ -1667,7 +1656,7 @@ fn task_eager_start(task: i64) -> i64 {
         exc::clear();
     }
     if future::future_state(task) != 0 {
-        set_attr(task, TASK_CORO, NONE);
+        set_attr(task, Field::Coro, NONE);
         let _ = unregister_eager_task_internal(task);
     }
     if let Some(exception) = pending_exception {
@@ -1695,15 +1684,15 @@ extern "C" fn task_eager_step_entry(argv: *const i64) -> i64 {
 
 fn task_step_attrs(task: i64) -> [Option<i64>; 6] {
     let mut attrs = [None, None, None, None, None, None];
-    value::instance_get_attrs(
+    state::get_all(
         task,
         &[
-            future::FUT_LOOP,
-            future::FUT_STATE,
-            TASK_MUST_CANCEL,
-            TASK_FUT_WAITER,
-            TASK_CORO,
-            TASK_CONTEXT,
+            Field::Loop,
+            Field::State,
+            Field::MustCancel,
+            Field::FutWaiter,
+            Field::Coro,
+            Field::Context,
         ],
         &mut attrs,
     );
@@ -1813,15 +1802,15 @@ fn task_step_impl_inner(task: i64, exc_value: i64, attrs: [Option<i64>; 6]) -> i
             exc_value = new_exception;
         }
         if waiter_dirty {
-            value::instance_set_attrs_str(
+            state::set_all(
                 task,
-                &[(TASK_MUST_CANCEL, FALSE), (TASK_FUT_WAITER, NONE)],
+                &[(Field::MustCancel, FALSE), (Field::FutWaiter, NONE)],
             );
         } else {
-            set_attr(task, TASK_MUST_CANCEL, FALSE);
+            set_attr(task, Field::MustCancel, FALSE);
         }
     } else if waiter_dirty {
-        set_attr(task, TASK_FUT_WAITER, NONE);
+        set_attr(task, Field::FutWaiter, NONE);
     }
 
     if coro == NONE {
@@ -1872,7 +1861,7 @@ fn task_step_impl_inner(task: i64, exc_value: i64, attrs: [Option<i64>; 6]) -> i
             let error = exc::take_pending_value();
             heap::push_scoped_root(error);
             if is_cancelled_error_value(error) {
-                value::instance_setattr_str(task, future::FUT_CANCELLED_EXC, error);
+                state::set(task, Field::CancelledExc, error);
                 let outcome = future::future_cancel_internal(task, NONE);
                 return if exc::pending() { NONE } else { outcome };
             }
@@ -1894,8 +1883,8 @@ fn task_step_impl_inner(task: i64, exc_value: i64, attrs: [Option<i64>; 6]) -> i
 fn finish_task_result(task: i64, result_value: i64) -> i64 {
     let root_buf = [result_value];
     let _roots = future::StackRootGuard::push(&root_buf);
-    let outcome = if attr_true(task, TASK_MUST_CANCEL) {
-        set_attr(task, TASK_MUST_CANCEL, FALSE);
+    let outcome = if attr_true(task, Field::MustCancel) {
+        set_attr(task, Field::MustCancel, FALSE);
         let msg = future::future_cancel_message(task);
         future::future_cancel_internal(task, msg)
     } else {
@@ -1952,7 +1941,7 @@ fn task_step_handle_result_inner(
             return NONE;
         }
         let _ = added;
-        value::instance_setattr_str(result, future::FUT_BLOCKING, FALSE);
+        state::set(result, Field::Blocking, FALSE);
         let attached = future::future_add_task_waiter_internal(result, task);
         if exc::pending() {
             return NONE;
@@ -1967,7 +1956,7 @@ fn task_step_handle_result_inner(
             }
             let _ = callback;
         }
-        set_attr(task, TASK_FUT_WAITER, result);
+        set_attr(task, Field::FutWaiter, result);
         return maybe_cancel_waiter(task, result);
     }
     if result == NONE {
@@ -2045,7 +2034,7 @@ fn task_step_handle_result_inner(
         if exc::pending() {
             return NONE;
         }
-        set_attr(task, TASK_FUT_WAITER, result);
+        set_attr(task, Field::FutWaiter, result);
         return maybe_cancel_waiter(task, result);
     }
 
@@ -2062,7 +2051,7 @@ fn task_step_handle_result_inner(
 }
 
 fn maybe_cancel_waiter(task: i64, waiter: i64) -> i64 {
-    if !attr_true(task, TASK_MUST_CANCEL) {
+    if !attr_true(task, Field::MustCancel) {
         return NONE;
     }
     let msg = future::future_cancel_message(task);
@@ -2078,7 +2067,7 @@ fn maybe_cancel_waiter(task: i64, waiter: i64) -> i64 {
         return NONE;
     }
     if value::truthy(cancelled) {
-        set_attr(task, TASK_MUST_CANCEL, FALSE);
+        set_attr(task, Field::MustCancel, FALSE);
     }
     NONE
 }
@@ -2142,7 +2131,7 @@ pub(crate) fn dispatch_task(task: i64, future_obj: i64) -> i64 {
     if future_obj != NONE {
         return task_wakeup_impl(task, future_obj);
     }
-    let waiter = value::instance_attr(task, TASK_FUT_WAITER).unwrap_or(NONE);
+    let waiter = state::get(task, Field::FutWaiter).unwrap_or(NONE);
     if waiter != NONE {
         task_wakeup_impl(task, waiter)
     } else {
@@ -2151,39 +2140,36 @@ pub(crate) fn dispatch_task(task: i64, future_obj: i64) -> i64 {
 }
 
 fn task_wakeup_impl(task: i64, future_obj: i64) -> i64 {
-    let exception = {
-        let root_buf = [task, future_obj];
-        let _roots = future::StackRootGuard::push(&root_buf);
-        if future::is_future_instance(future_obj) {
-            let discarded = future::future_awaited_by_discard_internal(future_obj, task);
-            if exc::pending() {
-                return NONE;
-            }
-            let _ = discarded;
-        }
-        let fast = future::is_exact_future(future_obj) || is_exact_task(future_obj);
-        if fast {
-            let _ = future::future_get_result_internal(future_obj);
-        } else {
-            let _ = methods::call(
-                future_obj,
-                b"result".as_ptr(),
-                b"result".len(),
-                0,
-                std::ptr::null(),
-            );
-        }
+    let root_buf = [task, future_obj, NONE];
+    let roots = future::StackRootGuard::push(&root_buf);
+    if future::is_future_instance(future_obj) {
+        let _ = future::future_awaited_by_discard_internal(future_obj, task);
         if exc::pending() {
-            Some(exc::take_pending_value())
+            return NONE;
+        }
+    }
+    let error = if future::has_stock_result(future_obj) {
+        match future::future_outcome(future_obj) {
+            future::Outcome::Value(_) => NONE,
+            future::Outcome::Error(error) => error,
+            future::Outcome::Unavailable => exc::take_pending_value(),
+        }
+    } else {
+        let _ = methods::call(
+            future_obj,
+            b"result".as_ptr(),
+            b"result".len(),
+            0,
+            std::ptr::null(),
+        );
+        if exc::pending() {
+            exc::take_pending_value()
         } else {
-            None
+            NONE
         }
     };
-    if let Some(exception) = exception {
-        task_step_public(task, exception)
-    } else {
-        task_step_public(task, NONE)
-    }
+    roots.put(2, error);
+    task_step_public(task, error)
 }
 
 // -------------------------------------------------------------------------
@@ -2201,13 +2187,13 @@ fn task_cancel_impl(task: i64, msg: i64) -> i64 {
     let _roots = future::StackRootGuard::push(&root_buf);
     let _ = future::future_log_traceback_set(task, FALSE);
     let mut out = [None, None, None, None];
-    value::instance_get_attrs(
+    state::get_all(
         task,
         &[
-            future::FUT_LOOP,
-            future::FUT_STATE,
-            TASK_NUM_CANCELS,
-            TASK_FUT_WAITER,
+            Field::Loop,
+            Field::State,
+            Field::NumCancels,
+            Field::FutWaiter,
         ],
         &mut out,
     );
@@ -2226,7 +2212,7 @@ fn task_cancel_impl(task: i64, msg: i64) -> i64 {
         .and_then(value::as_integer)
         .unwrap_or(0)
         .saturating_add(1);
-    set_attr(task, TASK_NUM_CANCELS, int_value(count));
+    set_attr(task, Field::NumCancels, int_value(count));
     let waiter = out[3].unwrap_or(NONE);
     if waiter != NONE {
         let args = [msg];
@@ -2244,11 +2230,11 @@ fn task_cancel_impl(task: i64, msg: i64) -> i64 {
             return TRUE;
         }
     }
-    value::instance_set_attrs_str(
+    state::set_all(
         task,
         &[
-            (TASK_MUST_CANCEL, TRUE),
-            (future::FUT_CANCEL_MSG, msg),
+            (Field::MustCancel, TRUE),
+            (Field::CancelMsg, msg),
         ],
     );
     if exc::pending() {
@@ -2261,7 +2247,7 @@ fn task_cancel_impl(task: i64, msg: i64) -> i64 {
 extern "C" fn task_cancelling_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     let task = unsafe { *argv };
-    let count = value::instance_attr(task, TASK_NUM_CANCELS)
+    let count = state::get(task, Field::NumCancels)
         .and_then(value::as_integer)
         .unwrap_or(0);
     int_value(count)
@@ -2270,15 +2256,15 @@ extern "C" fn task_cancelling_entry(argv: *const i64) -> i64 {
 extern "C" fn task_uncancel_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     let task = unsafe { *argv };
-    let mut count = value::instance_attr(task, TASK_NUM_CANCELS)
+    let mut count = state::get(task, Field::NumCancels)
         .and_then(value::as_integer)
         .unwrap_or(0);
     if count > 0 && count - 1 == 0 {
-        value::instance_set_attrs_str(
+        state::set_all(
             task,
             &[
-                (TASK_MUST_CANCEL, FALSE),
-                (TASK_NUM_CANCELS, int_value(0)),
+                (Field::MustCancel, FALSE),
+                (Field::NumCancels, int_value(0)),
             ],
         );
         return int_value(0);
@@ -2286,7 +2272,7 @@ extern "C" fn task_uncancel_entry(argv: *const i64) -> i64 {
     if count > 0 {
         count -= 1;
     }
-    set_attr(task, TASK_NUM_CANCELS, int_value(count));
+    set_attr(task, Field::NumCancels, int_value(count));
     int_value(count)
 }
 
@@ -2342,13 +2328,13 @@ fn task_delegate(name: &'static str, task: i64, limit: i64, file: i64) -> i64 {
 extern "C" fn task_get_coro_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     let task = unsafe { *argv };
-    attr_or(task, TASK_CORO, NONE)
+    attr_or(task, Field::Coro, NONE)
 }
 
 extern "C" fn task_get_context_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     let task = unsafe { *argv };
-    attr_or(task, TASK_CONTEXT, NONE)
+    attr_or(task, Field::Context, NONE)
 }
 
 extern "C" fn task_get_name_entry(argv: *const i64) -> i64 {
@@ -2360,7 +2346,7 @@ extern "C" fn task_get_name_entry(argv: *const i64) -> i64 {
 fn task_get_name_impl(task: i64) -> i64 {
     let root_buf = [task, NONE];
     let _root = future::StackRootGuard::push(&root_buf);
-    let stored = attr_or(task, TASK_NAME, NONE);
+    let stored = attr_or(task, Field::Name, NONE);
     if stored == NONE {
         return NONE;
     }
@@ -2368,7 +2354,7 @@ fn task_get_name_impl(task: i64) -> i64 {
         let counter = value::as_integer(stored).unwrap_or(0);
         let name = value::str_alloc(format!("Task-{counter}"));
         _root.put(1, name);
-        set_attr(task, TASK_NAME, name);
+        set_attr(task, Field::Name, name);
         return name;
     }
     stored
@@ -2394,7 +2380,7 @@ fn task_set_name_impl(task: i64, item: i64) -> i64 {
         _root.put(2, name);
         name
     };
-    set_attr(task, TASK_NAME, name);
+    set_attr(task, Field::Name, name);
     NONE
 }
 
@@ -2402,6 +2388,16 @@ extern "C" fn task_repr_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     let task = unsafe { *argv };
     task_repr_impl(task)
+}
+
+/// `isinstance(value, collections.abc.Coroutine)`: the class has the methods,
+/// as the awaitables of async generators do.
+fn is_coroutine_like(value: i64) -> bool {
+    value::instance_class_value(value).is_some_and(|class| {
+        ["__await__", "send", "throw", "close"]
+            .iter()
+            .all(|method| value::class_lookup(class, method).is_some())
+    })
 }
 
 fn task_repr_impl(task: i64) -> i64 {
@@ -2449,9 +2445,9 @@ pub(crate) fn finalizer_is_idle(method: i64, instance: i64) -> bool {
         return false;
     }
     let mut out = [None, None, None];
-    value::instance_get_attrs(
+    state::get_all(
         instance,
-        &[future::FUT_LOG_TB, future::FUT_STATE, TASK_LOG_DESTROY_PENDING],
+        &[Field::LogTb, Field::State, Field::LogDestroyPending],
         &mut out,
     );
     let [log_traceback, state, log_destroy] = out;
@@ -2470,9 +2466,9 @@ extern "C" fn task_del_entry(argv: *const i64) -> i64 {
 fn task_finalize_impl(task: i64) -> i64 {
     let start = heap::root_values(&[task]);
     let mut out = [None, None, None];
-    value::instance_get_attrs(
+    state::get_all(
         task,
-        &[future::FUT_LOOP, future::FUT_STATE, TASK_LOG_DESTROY_PENDING],
+        &[Field::Loop, Field::State, Field::LogDestroyPending],
         &mut out,
     );
     let loop_value = out[0].unwrap_or(NONE);
@@ -2493,7 +2489,7 @@ fn task_finalize_impl(task: i64) -> i64 {
             let task_key = value::str_alloc("task".to_string());
             heap::push_scoped_root(task_key);
             let mut pairs = vec![(message_key, message), (task_key, task)];
-            if let Some(source) = value::instance_attr(task, future::FUT_SOURCE_TB) {
+            if let Some(source) = state::get(task, Field::SourceTb) {
                 if source != NONE {
                     let source_key = value::str_alloc("source_traceback".to_string());
                     heap::push_scoped_root(source_key);
@@ -2529,32 +2525,32 @@ fn task_finalize_impl(task: i64) -> i64 {
 extern "C" fn task_log_destroy_pending_get_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     let task = unsafe { *argv };
-    value::bool_value(attr_true(task, TASK_LOG_DESTROY_PENDING))
+    value::bool_value(attr_true(task, Field::LogDestroyPending))
 }
 
 extern "C" fn task_log_destroy_pending_set_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self, value]`.
     let (task, item) = unsafe { (*argv, *argv.add(1)) };
-    set_attr(task, TASK_LOG_DESTROY_PENDING, value::bool_value(value::truthy(item)));
+    set_attr(task, Field::LogDestroyPending, value::bool_value(value::truthy(item)));
     NONE
 }
 
 extern "C" fn task_must_cancel_get_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     let task = unsafe { *argv };
-    value::bool_value(attr_true(task, TASK_MUST_CANCEL))
+    value::bool_value(attr_true(task, Field::MustCancel))
 }
 
 extern "C" fn task_coro_get_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     let task = unsafe { *argv };
-    attr_or(task, TASK_CORO, NONE)
+    attr_or(task, Field::Coro, NONE)
 }
 
 extern "C" fn task_fut_waiter_get_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[self]`.
     let task = unsafe { *argv };
-    attr_or(task, TASK_FUT_WAITER, NONE)
+    attr_or(task, Field::FutWaiter, NONE)
 }
 
 extern "C" fn task_class_getitem_entry(argv: *const i64) -> i64 {

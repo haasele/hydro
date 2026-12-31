@@ -494,6 +494,25 @@ impl ObjectPool {
         })
     }
 
+    /// Allocates an instance with native fields behind its ordinary payload.
+    /// The block goes back to the size class recorded in its header, and the
+    /// fields need no drop, so the cell is released like any instance.
+    pub(crate) fn allocate_native_instance(
+        &mut self,
+        value: crate::value::NativeInstance,
+    ) -> *mut HydroObj {
+        let layout = Layout::new::<crate::value::NativeInstance>();
+        const { assert!(size_of::<crate::value::NativeInstance>() <= MAX_CLASS_SIZE) };
+        // SAFETY: the block holds `layout.size()` bytes at the payload
+        // alignment; `ptr::write` initialises it without reading.
+        let header = self.allocate_with(crate::value::KIND_INSTANCE, layout, |payload| unsafe {
+            ptr::write(payload as *mut crate::value::NativeInstance, value)
+        });
+        // SAFETY: the header was initialised above and is not published yet.
+        unsafe { (*header).has_native_fields = 1 };
+        header
+    }
+
     /// Pops the last cell from a ready list without checking or growing it.
     ///
     /// # Safety
@@ -591,7 +610,7 @@ impl ObjectPool {
                     marked: AtomicU8::new(WHITE),
                     class: INLINE_PAYLOAD,
                     fast_flags: 0,
-                    _pad: 0,
+                    has_native_fields: 0,
                     data: payload,
                     fast_ptr: ptr::null_mut(),
                     fast_len: 0,
@@ -698,7 +717,7 @@ impl ObjectPool {
                     marked: AtomicU8::new(WHITE),
                     class: STR_SIZE_CLASS,
                     fast_flags: fields.flags,
-                    _pad: 0,
+                    has_native_fields: 0,
                     data: payload,
                     fast_ptr: fields.ptr,
                     fast_len: fields.len,
@@ -743,7 +762,7 @@ impl ObjectPool {
                     marked: AtomicU8::new(WHITE),
                     class,
                     fast_flags: 0,
-                    _pad: 0,
+                    has_native_fields: 0,
                     data: payload,
                     fast_ptr: ptr::null_mut(),
                     fast_len: 0,

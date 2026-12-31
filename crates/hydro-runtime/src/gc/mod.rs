@@ -15,5 +15,6 @@
 //! run outside every GC lock from a safepoint or `gc.collect()`; raising
 //! callbacks are reported and cleared.
 
+pub(crate) mod external;
 pub mod heap;
 pub mod roots;

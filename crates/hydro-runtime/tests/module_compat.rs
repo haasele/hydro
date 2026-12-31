@@ -479,10 +479,22 @@ module_test!(await_direct_matches_cpython, "await_direct");
 module_test!(program_exit_matches_cpython, "program_exit");
 module_test!(process_exit_matches_cpython, "process_exit");
 module_test!(hot_paths_matches_cpython, "hot_paths");
+module_test!(native_frames_matches_cpython, "native_frames");
+module_test!(asyncgen_hooks_matches_cpython, "asyncgen_hooks");
+module_test!(asyncio_behaviour_matches_cpython, "asyncio_behaviour");
+module_test!(asyncio_handover_matches_cpython, "asyncio_handover");
+module_test!(exception_attributes_matches_cpython, "exception_attributes");
+module_test!(external_memory_matches_cpython, "external_memory");
+module_test!(function_definitions_matches_cpython, "function_definitions");
+module_test!(native_lifetimes_matches_cpython, "native_lifetimes");
+module_test!(object_lifetimes_matches_cpython, "object_lifetimes");
+module_test!(socket_buffers_matches_cpython, "socket_buffers");
+module_test!(asyncio_sleep_matches_cpython, "asyncio_sleep");
 module_test!(
     coroutine_function_checks_matches_cpython,
     "coroutine_function_checks"
 );
+module_test!(deque_objects_matches_cpython, "deque_objects");
 module_test!(
     lazy_exception_arguments_matches_cpython,
     "lazy_exception_arguments"

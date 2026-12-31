@@ -1,0 +1,28 @@
+module loop True
+global stmt True
+class attr True
+globals() True
+module attr True
+del True
+func attr True
+func True
+ctxvar True
+class True
+a True
+b True
+c True
+d True
+e True
+module True
+module called True
+direct True True
+direct_fail True True
+task True True
+task_fail True True
+gather True True
+gather_exc True True
+gather_fail True True
+wait_for True True
+wait True True
+timeout True True
+group True True

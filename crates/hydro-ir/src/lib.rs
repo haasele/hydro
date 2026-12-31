@@ -37,7 +37,7 @@ pub use crate::compat::{PYTHON_ABI_TAG, PYTHON_VERSION, PYTHON_VERSION_STRING};
 pub use crate::ir::{
     ClassAttr, ClassMethod, CompClause, CompTarget, DeleteTarget, Expr, ExprKind, Function,
     Handler, LocalInfo, MethodKind, Param, ParamKind, Program, Stmt, StmtKind,
-    TemplateInterpolation, UnpackTarget,
+    TemplateInterpolation, UnpackTarget, DEFINITION_TEMP,
 };
 pub use crate::model::{
     BinOp, BoolOp, Builtin, Callee, Const, ExcKind, FunctionId, LocalId, Type, UnOp,

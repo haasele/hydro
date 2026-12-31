@@ -16,7 +16,7 @@ def note(*items):
 def child(number):
     atexit.register(note, "child atexit", number)
     threading.Thread(
-        target=lambda: (time.sleep(0.1), note("child thread", number))
+        target=lambda: (time.sleep(0.5), note("child thread", number))
     ).start()
     note("child main", number)
     if number == 2:

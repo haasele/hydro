@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use hydro_ir::stdlib::{self, ConstantSpec, FunctionSpec, ModuleSpec};
 use hydro_ir::{
     BinOp, Builtin, Callee, Const, ExcKind, FunctionId, LocalId, MethodKind, ParamKind, Type,
+    DEFINITION_TEMP,
 };
 use hydro_ir::{PYTHON_ABI_TAG, PYTHON_VERSION_STRING};
 use rustpython_parser::ast::{self, Ranged};
@@ -5248,7 +5249,7 @@ impl<'a> Lowerer<'a> {
         then_body.extend(signature.setup);
         let decorators = self.runtime_function_decorators(decl.decorators);
         let temps = self.lower_decorator_temps(&decorators, fs, &mut then_body);
-        let (target, target_ref) = self.hidden_temp(fs, "$condeff", Type::Any);
+        let (target, target_ref) = self.hidden_temp(fs, DEFINITION_TEMP, Type::Any);
         then_body.push(HStmt {
             kind: HStmtKind::Assign {
                 target,
@@ -19686,7 +19687,7 @@ impl<'a> Lowerer<'a> {
         out.extend(signature.setup);
         let decorators = self.runtime_function_decorators(decl.decorators);
         let temps = self.lower_decorator_temps(&decorators, fs, out);
-        let (function_temp, function_temp_ref) = self.hidden_temp(fs, "$decor", Type::Any);
+        let (function_temp, function_temp_ref) = self.hidden_temp(fs, DEFINITION_TEMP, Type::Any);
         out.push(HStmt {
             kind: HStmtKind::Assign {
                 target: function_temp,
@@ -30200,9 +30201,11 @@ impl<'a> Lowerer<'a> {
         line: u32,
         col: u32,
     ) -> Option<HExpr> {
-        let _ = (fs, line, col);
+        let _ = (line, col);
         let (line, col) = self.span(name_expr.range);
-        if fs.is_module {
+        // The defaults of a module-level `def` are lowered in a module scope
+        // without locals; there the class is read from the global table.
+        if fs.is_module && !(self.in_default_expr && fs.lookup(name).is_none()) {
             let local = fs.lookup(name)?;
             return Some(HExpr {
                 kind: HExprKind::Local(local),

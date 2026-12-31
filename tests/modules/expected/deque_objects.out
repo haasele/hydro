@@ -1,0 +1,18 @@
+deque([2, 3, 4], maxlen=3) 3 True 3
+D([0, 1, 2]) 1 {'tag': 1} tag True
+D([0, 1, 2]) deque([2, 3, 4], maxlen=3) deque([2, 3, 4], maxlen=3)
+0 2 [1] [1]
+pop from an empty deque
+deque([]) 0 False
+deque([1])
+deque([9]) None
+False deque([])
+deque([[...]])
+499500
+False 0 1
+attribute 'maxlen' of 'collections.deque' objects is not writable
+attribute 'maxlen' of 'collections.deque' objects is not writable
+attribute 'maxlen' of 'collections.deque' objects is not writable
+attribute 'maxlen' of 'collections.deque' objects is not writable
+7 2 True True
+['_locked', '_waiters'] ['_value', '_waiters']

@@ -71,7 +71,10 @@ use crate::iter;
 use crate::value::{self, FALSE, NONE, TRUE};
 use hydro_ir::MethodKind;
 
+use self::state::Field;
+
 pub(crate) mod future;
+mod state;
 pub(crate) mod stream_await;
 pub(crate) mod sync;
 pub(crate) mod task;
@@ -531,7 +534,7 @@ fn fast_schedule_handle(
             ("_args", args_value),
             ("_cancelled", FALSE),
             ("_source_traceback", NONE),
-            ("_repr", NONE),
+
         ],
     );
     let result = append_ready_item(ready, ready_is_list, handle);
@@ -575,7 +578,7 @@ pub(crate) fn schedule_cached_task_step(
     };
     let ready = state.ready;
     let ready_is_list = state.ready_kind == 1;
-    let cached = value::instance_attr(task, task::TASK_STEP_HANDLE).unwrap_or(NONE);
+    let cached = state::get(task, Field::StepHandle).unwrap_or(NONE);
     if cached != NONE {
         loop_fast_store(cache);
         let slots = [loop_obj, task, ready, cached];
@@ -628,10 +631,10 @@ pub(crate) fn schedule_cached_task_step(
             ("_args", args_value),
             ("_cancelled", FALSE),
             ("_source_traceback", NONE),
-            ("_repr", NONE),
+
         ],
     );
-    value::instance_setattr_str(task, task::TASK_STEP_HANDLE, handle);
+    state::set(task, Field::StepHandle, handle);
     let _ = append_ready_item(ready, ready_is_list, handle);
     if exc::pending() {
         return Some(NONE);
@@ -659,7 +662,7 @@ pub(crate) fn schedule_cached_wakeup_handle(
     };
     let ready = state.ready;
     let ready_is_list = state.ready_kind == 1;
-    let cached = value::instance_attr(task, task::TASK_STEP_HANDLE).unwrap_or(NONE);
+    let cached = state::get(task, Field::StepHandle).unwrap_or(NONE);
     if cached != NONE {
         loop_fast_store(cache);
         let slots = [loop_obj, task, ready, cached];
@@ -719,10 +722,10 @@ pub(crate) fn schedule_cached_wakeup_handle(
             ("_args", args_value),
             ("_cancelled", FALSE),
             ("_source_traceback", NONE),
-            ("_repr", NONE),
+
         ],
     );
-    value::instance_setattr_str(task, task::TASK_STEP_HANDLE, handle);
+    state::set(task, Field::StepHandle, handle);
     let _ = append_ready_item(ready, ready_is_list, handle);
     if exc::pending() {
         return Some(NONE);
@@ -1787,80 +1790,22 @@ fn sleep(args: &[i64]) -> i64 {
 const HYDRO_SLEEP_FN_KEY: &str = "asyncio._asyncio.fn._hydro_sleep";
 
 thread_local! {
-    static HYDRO_SLEEP_CLASS_CACHE: Cell<(u64, i64)> = const { Cell::new((u64::MAX, NONE)) };
     static SLEEP_RESULT_CALLBACK_CACHE: Cell<(u64, i64)> = const { Cell::new((u64::MAX, NONE)) };
-    static ZERO_SLEEP_AWAITABLE: Cell<(u64, i64)> = const { Cell::new((u64::MAX, NONE)) };
 }
 
-/// Shared immutable awaitable returned by `asyncio.sleep(0)` with the default
-/// result. The native await path recognizes it by identity and yields without
-/// mutating any per-await state, so a sleep(0) round trip allocates no heap
-/// object. Other delays, explicit results and non-zero invalid values keep the
-/// ordinary stateful `_HydroSleepAwaitable` instance.
-fn zero_sleep_awaitable() -> Option<i64> {
-    let generation = crate::heap::generation();
-    let (cached_generation, cached) = ZERO_SLEEP_AWAITABLE.with(Cell::get);
-    if cached_generation == generation && cached != NONE {
-        return Some(cached);
-    }
-    let class = hydro_sleep_class()?;
-    let obj = value::instance_new(class);
-    if obj == NONE || exc::pending() {
-        return None;
-    }
-    let roots = crate::heap::root_values(&[obj]);
-    value::instance_set_attrs_str(
-        obj,
-        &[("delay", crate::ops::int_result(0)), ("result", NONE)],
-    );
-    if exc::pending() {
-        crate::heap::release_roots(roots);
-        return None;
-    }
-    crate::heap::add_thread_root(obj);
-    ZERO_SLEEP_AWAITABLE.with(|cell| cell.set((generation, obj)));
-    crate::heap::release_roots(roots);
-    Some(obj)
-}
-
-fn is_zero_sleep_awaitable(obj: i64) -> bool {
-    let generation = crate::heap::generation();
-    let (cached_generation, cached) = ZERO_SLEEP_AWAITABLE.with(Cell::get);
-    cached_generation == generation && cached != NONE && cached == obj
-}
-
-fn hydro_sleep_class() -> Option<i64> {
-    let generation = crate::heap::generation();
-    let (cached_generation, cached) = HYDRO_SLEEP_CLASS_CACHE.with(Cell::get);
-    if cached_generation == generation && cached != NONE {
-        return Some(cached);
-    }
-    let class = globals::lookup("asyncio.tasks", "_HydroSleepAwaitable")?;
-    if class == NONE || value::as_class(class).is_none() {
-        return None;
-    }
-    crate::heap::add_thread_root(class);
-    HYDRO_SLEEP_CLASS_CACHE.with(|cell| cell.set((generation, class)));
-    Some(class)
-}
-
-/// Whether `obj` is an exact `asyncio.tasks._HydroSleepAwaitable` instance.
-pub(crate) fn is_hydro_sleep_awaitable(obj: i64) -> bool {
-    let Some(state) = value::as_instance(obj) else {
-        return false;
-    };
-    hydro_sleep_class().is_some_and(|class| state.class == class)
-}
-
-/// Whether `obj` is a `_HydroSleepAwaitable` instance or subclass instance.
-pub(crate) fn is_hydro_sleep_awaitable_subclass(obj: i64) -> bool {
-    let Some(state) = value::as_instance(obj) else {
-        return false;
-    };
-    let Some(class) = hydro_sleep_class() else {
-        return false;
-    };
-    value::is_subclass_of(state.class, class)
+/// Whether a native function stands in for an `async def` of CPython's asyncio.
+pub(crate) fn is_native_coroutine_function(module: &str, name: &str) -> bool {
+    matches!(
+        (module, name),
+        ("asyncio.tasks", "sleep")
+            | (
+                "_asyncio",
+                "_asyncio_lock_acquire"
+                    | "_asyncio_lock_aenter"
+                    | "_asyncio_lock_aexit"
+                    | "_asyncio_event_wait"
+            )
+    )
 }
 
 fn hydro_sleep_function() -> i64 {
@@ -1889,42 +1834,24 @@ fn hydro_sleep_function() -> i64 {
     function
 }
 
+/// `asyncio.sleep(delay, result=None)`: the coroutine; nothing runs before it
+/// is awaited.
 extern "C" fn hydro_sleep_new_entry(argv: *const i64) -> i64 {
     // SAFETY: the binder passes `[delay, result]`.
-    let (delay, result) = unsafe { (*argv, *argv.add(1)) };
-    hydro_sleep_new(delay, result)
+    let args = unsafe { [*argv, *argv.add(1)] };
+    let _root = future::StackRootGuard::push(&args);
+    value::fiber_coroutine_new(
+        sleep_body_entry as *const () as usize,
+        "sleep".to_string(),
+        args.to_vec(),
+    )
+    .unwrap_or_else(|| exc::raise_with_message(RUNTIME_ERROR, "could not allocate coroutine"))
 }
 
-fn hydro_sleep_new(delay: i64, result: i64) -> i64 {
-    if result == NONE {
-        let is_zero = match value::as_integer(delay) {
-            Some(0) => true,
-            _ => value::as_float(delay).is_some_and(|seconds| seconds == 0.0),
-        };
-        if is_zero {
-            if let Some(singleton) = zero_sleep_awaitable() {
-                return singleton;
-            }
-        }
-    }
-    let mark = crate::heap::root_values(&[delay, result]);
-    let Some(class) = hydro_sleep_class() else {
-        crate::heap::release_roots(mark);
-        return exc::raise_with_message(
-            ATTRIBUTE_ERROR,
-            "module 'asyncio.tasks' has no attribute '_HydroSleepAwaitable'",
-        );
-    };
-    let obj = value::instance_new(class);
-    if obj == NONE || exc::pending() {
-        crate::heap::release_roots(mark);
-        return if exc::pending() { NONE } else { obj };
-    }
-    crate::heap::push_scoped_root(obj);
-    value::instance_set_attrs_str(obj, &[("delay", delay), ("result", result)]);
-    let outcome = if exc::pending() { NONE } else { obj };
-    crate::heap::release_roots(mark);
-    outcome
+extern "C" fn sleep_body_entry(argv: *const i64) -> i64 {
+    // SAFETY: the fiber argument buffer holds `[delay, result]`.
+    let (delay, result) = unsafe { (*argv, *argv.add(1)) };
+    sleep_body(delay, result)
 }
 
 fn sleep_result_callback() -> i64 {
@@ -1955,10 +1882,6 @@ fn sleep_running_loop() -> i64 {
     task::running_loop_state()
 }
 
-fn set_sleep_state(obj: i64, state: i64) {
-    value::instance_setattr_str(obj, "_state", crate::ops::int_result(state));
-}
-
 /// Cancels a sleep timer without clobbering an already pending exception.
 fn cancel_sleep_timer(timer: i64) {
     if timer == NONE {
@@ -1986,154 +1909,55 @@ fn cancel_sleep_timer(timer: i64) {
     }
 }
 
-fn await_hydro_sleep_inner(obj: i64) -> i64 {
-    let mut attrs = [None; 5];
-    value::instance_get_attrs(
-        obj,
-        &["delay", "result", "_state", "_future", "_timer"],
-        &mut attrs,
-    );
-    let delay = attrs[0].unwrap_or(NONE);
-    let result_value = attrs[1].unwrap_or(NONE);
-    let state = attrs[2].and_then(value::as_integer).unwrap_or(0);
-    let future_value = attrs[3].unwrap_or(NONE);
-    let timer_value = attrs[4].unwrap_or(NONE);
-    match state {
-        0 => {
-            let seconds = match crate::modules::number(delay) {
-                Ok(seconds) => seconds,
-                Err(err) => {
-                    set_sleep_state(obj, 2);
-                    return err;
-                }
-            };
-            if seconds <= 0.0 {
-                let _ = fiber::await_yield(NONE);
-                if exc::pending() {
-                    set_sleep_state(obj, 2);
-                    return NONE;
-                }
-                set_sleep_state(obj, 2);
-                return result_value;
-            }
-            if seconds.is_nan() {
-                set_sleep_state(obj, 2);
-                return exc::raise_with_message(VALUE_ERROR, "Invalid delay: NaN (not a number)");
-            }
-            if !seconds.is_finite() {
-                set_sleep_state(obj, 2);
-                return exc::raise_with_message(OVERFLOW_ERROR, "sleep length is too large");
-            }
-            let loop_value = sleep_running_loop();
-            if loop_value == NONE {
-                set_sleep_state(obj, 2);
-                return exc::raise_with_message(RUNTIME_ERROR, "no running event loop");
-            }
-            let setup_mark = crate::heap::root_values(&[loop_value]);
-            let class = future::future_class();
-            if class == NONE || exc::pending() {
-                set_sleep_state(obj, 2);
-                crate::heap::release_roots(setup_mark);
-                return if exc::pending() {
-                    NONE
-                } else {
-                    exc::raise_with_message(RUNTIME_ERROR, "could not create Future")
-                };
-            }
-            crate::heap::push_scoped_root(class);
-            let fut = value::instance_new(class);
-            if fut == NONE || exc::pending() {
-                set_sleep_state(obj, 2);
-                crate::heap::release_roots(setup_mark);
-                return if exc::pending() {
-                    NONE
-                } else {
-                    exc::raise_with_message(RUNTIME_ERROR, "could not create Future")
-                };
-            }
-            crate::heap::push_scoped_root(fut);
-            let _ = future::future_init_internal(fut, loop_value);
-            if exc::pending() {
-                set_sleep_state(obj, 2);
-                crate::heap::release_roots(setup_mark);
-                return NONE;
-            }
-            let callback = sleep_result_callback();
-            if callback == NONE {
-                set_sleep_state(obj, 2);
-                crate::heap::release_roots(setup_mark);
-                return exc::raise_with_message(
-                    ATTRIBUTE_ERROR,
-                    "module 'asyncio.futures' has no attribute '_set_result_unless_cancelled'",
-                );
-            }
-            let args = [delay, callback, fut, result_value];
-            let timer = methods::call(loop_value, b"call_later".as_ptr(), 10, 4, args.as_ptr());
-            if exc::pending() {
-                set_sleep_state(obj, 2);
-                crate::heap::release_roots(setup_mark);
-                return NONE;
-            }
-            crate::heap::push_scoped_root(timer);
-            value::instance_set_attrs_str(
-                obj,
-                &[
-                    ("_future", fut),
-                    ("_timer", timer),
-                    ("_state", crate::ops::int_result(1)),
-                ],
-            );
-            future::future_blocking_set(fut, TRUE);
-            if exc::pending() {
-                set_sleep_state(obj, 2);
-                crate::heap::release_roots(setup_mark);
-                return NONE;
-            }
-            crate::heap::release_roots(setup_mark);
-            let _ = fiber::await_yield(fut);
-            if exc::pending() {
-                cancel_sleep_timer(timer);
-                set_sleep_state(obj, 2);
-                return NONE;
-            }
-            let outcome = future::future_get_result_internal(fut);
-            if exc::pending() {
-                cancel_sleep_timer(timer);
-                set_sleep_state(obj, 2);
-                return NONE;
-            }
-            let outcome_token = crate::heap::root_values(&[outcome]);
-            cancel_sleep_timer(timer);
-            set_sleep_state(obj, 2);
-            let failed = exc::pending();
-            crate::heap::release_roots(outcome_token);
-            if failed {
-                return NONE;
-            }
-            outcome
-        }
-        1 => {
-            set_sleep_state(obj, 2);
-            let outcome = if future_value != NONE {
-                future::future_get_result_internal(future_value)
-            } else {
-                result_value
-            };
-            if exc::pending() {
-                cancel_sleep_timer(timer_value);
-                return NONE;
-            }
-            let outcome_token = crate::heap::root_values(&[outcome]);
-            cancel_sleep_timer(timer_value);
-            let failed = exc::pending();
-            crate::heap::release_roots(outcome_token);
-            if failed {
-                return NONE;
-            }
-            outcome
-        }
-        _ => exc::raise_with_message(RUNTIME_ERROR, "cannot reuse already awaited coroutine"),
+fn sleep_body(delay: i64, result: i64) -> i64 {
+    let mut slots = [NONE; 5];
+    slots[0] = delay;
+    slots[1] = result;
+    let roots = future::StackRootGuard::push(&slots);
+    let seconds = match crate::modules::number(delay) {
+        Ok(seconds) => seconds,
+        Err(err) => return err,
+    };
+    if seconds <= 0.0 {
+        let _ = fiber::await_yield(NONE);
+        return if exc::pending() { NONE } else { result };
     }
+    if seconds.is_nan() {
+        return exc::raise_with_message(VALUE_ERROR, "Invalid delay: NaN (not a number)");
+    }
+    if !seconds.is_finite() {
+        return exc::raise_with_message(OVERFLOW_ERROR, "sleep length is too large");
+    }
+    let loop_value = sleep_running_loop();
+    if loop_value == NONE {
+        return exc::raise_with_message(RUNTIME_ERROR, "no running event loop");
+    }
+    roots.put(2, loop_value);
+    let waiter = sync::pending_future_new(loop_value);
+    if exc::pending() {
+        return NONE;
+    }
+    roots.put(3, waiter);
+    let callback = sleep_result_callback();
+    if callback == NONE {
+        return exc::raise_with_message(
+            ATTRIBUTE_ERROR,
+            "module 'asyncio.futures' has no attribute '_set_result_unless_cancelled'",
+        );
+    }
+    let args = [delay, callback, waiter, result];
+    let timer = methods::call(loop_value, b"call_later".as_ptr(), 10, 4, args.as_ptr());
+    if exc::pending() {
+        return NONE;
+    }
+    roots.put(4, timer);
+    let outcome = fiber::await_value(waiter);
+    if exc::pending() {
+        // The timer already ran when the wait ended normally.
+        cancel_sleep_timer(timer);
+        return NONE;
+    }
+    outcome
 }
 
 const DEQUE_POPLEFT_FN_KEY: &str = "asyncio._asyncio.fn._hydro_deque_popleft";
@@ -2542,7 +2366,7 @@ fn gather_schedule(
                 return NONE;
             }
             roots.put(6, created);
-            value::instance_setattr_str(created, task::TASK_LOG_DESTROY_PENDING, FALSE);
+            state::set(created, Field::LogDestroyPending, FALSE);
             if exc::pending() {
                 return NONE;
             }
@@ -4285,19 +4109,6 @@ extern "C" fn deque_popleft_entry(argv: *const i64) -> i64 {
     methods::call(ready, b"popleft".as_ptr(), 7, 0, std::ptr::null())
 }
 
-/// Natively awaits a `_HydroSleepAwaitable` without entering its Python
-/// `__await__`/`send` protocol.
-pub(crate) fn await_hydro_sleep(obj: i64) -> i64 {
-    if is_zero_sleep_awaitable(obj) {
-        let _ = fiber::await_yield(NONE);
-        return NONE;
-    }
-    let start = crate::heap::root_values(&[obj]);
-    let outcome = await_hydro_sleep_inner(obj);
-    crate::heap::release_roots(start);
-    outcome
-}
-
 /// Drives `tasks` to completion (or until one fails) outside a fiber.
 ///
 /// Used by `asyncio.gather` outside a fiber and by `hydro_await` when a
@@ -5412,10 +5223,7 @@ fn is_coroutine(args: &[i64]) -> i64 {
     let Some(&obj) = args.first() else {
         return result;
     };
-    value::bool_value(
-        is_hydro_sleep_awaitable_subclass(obj)
-            || stream_await::is_stream_awaitable_subclass(obj),
-    )
+    value::bool_value(stream_await::is_stream_awaitable_subclass(obj))
 }
 
 /// Module-aware dispatch for the `asyncio` tree.

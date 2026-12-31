@@ -1,0 +1,22 @@
+sleep True True
+True True True sleep
+False
+None
+stop x
+cannot reuse already awaited coroutine
+0
+-1
+0.001
+ValueError Invalid delay: NaN (not a number)
+True
+task
+wf
+1
+cancelled True
+[]
+[0, 1, 2]
+True
+cannot reuse already awaited coroutine
+TimerHandle True <TimerHandle
+<TimerHandle cancelled
+no running event loop

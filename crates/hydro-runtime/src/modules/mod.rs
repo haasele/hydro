@@ -782,13 +782,8 @@ fn module_get_named(module: &str, name: &str) -> i64 {
     // spec table as the source of truth.
     if module == "builtins" {
         if let Some(dict) = globals::registry_get("module.dict:builtins") {
-            if let Some(pairs) = value::as_dict(dict) {
-                if let Some((_, item)) = pairs
-                    .iter()
-                    .find(|(key, _)| value::as_str(*key) == Some(name))
-                {
-                    return *item;
-                }
+            if let Some(item) = globals::view_entry_value(dict, name) {
+                return item;
             }
         }
     }

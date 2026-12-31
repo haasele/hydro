@@ -5,7 +5,9 @@
 //! implementation and the target flags. All runtime entry points are declared
 //! as imports with the exact signatures from `docs/ARCHITECTURE.md` §3.
 
-use std::collections::{BTreeSet, HashMap};
+mod frame;
+
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -370,6 +372,8 @@ struct Runtime {
     /// Exported data symbols read directly by generated fast paths.
     char_cache: DataId,
     trace_line_active: DataId,
+    /// Depth up to which activations are entered and left inline.
+    frame_limit: DataId,
     attribute_overrides: DataId,
     class_epoch: DataId,
     str_new: FuncId,
@@ -556,9 +560,10 @@ struct Runtime {
     set_line: FuncId,
     /// Fused frame entry/exit helpers used by generated function prologues
     /// and epilogues.
-    frame_enter_full: FuncId,
+    frame_stack: FuncId,
+    frame_enter_slow: FuncId,
     safepoint: FuncId,
-    frame_leave_pop: FuncId,
+    frame_leave_slow: FuncId,
     /// Precise shadow frame for locals/return/temporaries. The `_sp` variant
     /// also records the exact native stack extent of the generated frame so
     /// the conservative scan can skip its (possibly stale) spill slots.
@@ -622,11 +627,13 @@ impl Runtime {
         let i32t = types::I32;
         let char_cache = declare_data_symbol(module, "HYDRO_CHAR_CACHE")?;
         let trace_line_active = declare_data_symbol(module, "HYDRO_TRACE_LINE_ACTIVE")?;
+        let frame_limit = declare_data_symbol(module, "HYDRO_FRAME_LIMIT")?;
         let attribute_overrides = declare_data_symbol(module, "HYDRO_ATTRIBUTE_OVERRIDES")?;
         let class_epoch = declare_data_symbol(module, "HYDRO_CLASS_EPOCH")?;
         Ok(Runtime {
             char_cache,
             trace_line_active,
+            frame_limit,
             attribute_overrides,
             class_epoch,
             str_new: declare_runtime(module, "hydro_str_new", &[ptr, ptr], Some(i64t))?,
@@ -1226,22 +1233,19 @@ impl Runtime {
             )?,
             set_file: declare_runtime(module, "hydro_set_file", &[ptr, ptr], None)?,
             set_line: declare_runtime(module, "hydro_set_line", &[i32t], None)?,
-            // Fused frame entry: `(meta, base, capacity, sp, stack_high) -> token`.
-            // Registers the caller-prefilled precise root frame, pushes the
-            // activation and binds its metadata; bit 63 of the token flags a
-            // recursion-limit error.
-            frame_enter_full: declare_runtime(
+            // The running context's activation list, and the cold halves of
+            // entering and leaving an activation (see `frame.rs`).
+            frame_stack: declare_runtime(module, "hydro_frame_stack", &[], Some(ptr))?,
+            frame_enter_slow: declare_runtime(
                 module,
-                "hydro_frame_enter_full",
-                &[ptr, ptr, ptr, ptr, ptr],
-                Some(ptr),
+                "hydro_frame_enter_slow",
+                &[ptr, ptr],
+                Some(i64t),
             )?,
+            frame_leave_slow: declare_runtime(module, "hydro_frame_leave_slow", &[ptr], None)?,
             // Cooperative GC safepoint: no arguments, no result. AOT resolves
             // it by name; the JIT binds it in `backend::jit::register_runtime_symbols`.
             safepoint: declare_runtime(module, "hydro_safepoint", &[], None)?,
-            // Fused frame leave: `(token)`, masks the error bit and runs the
-            // activation leave before unregistering the precise root frame.
-            frame_leave_pop: declare_runtime(module, "hydro_frame_leave_pop", &[ptr], None)?,
             // Precise roots: `frame_push_sp(base, capacity, sp, stack_high)`
             // zero-fills the shadow frame and records the generated frame's
             // native stack extent, `frame_pop(token)` unregisters it, and
@@ -1495,7 +1499,7 @@ pub(crate) fn lower_program_with_cold<M: Module>(
         )?;
     }
 
-    let definition_lines = function_definition_lines(program);
+    let definitions = function_definitions(program);
     for index in body_order(program, options) {
         let function = &program.functions[index];
         lower_function(
@@ -1503,10 +1507,7 @@ pub(crate) fn lower_program_with_cold<M: Module>(
             program,
             function,
             index as FunctionId,
-            definition_lines
-                .get(&(index as FunctionId))
-                .copied()
-                .unwrap_or(0),
+            &definitions,
             &symbols,
             &wrappers,
             &full_wrappers,
@@ -1532,7 +1533,7 @@ pub(crate) fn lower_program_with_cold<M: Module>(
             program,
             function,
             callee_id,
-            definition_lines.get(&callee_id).copied().unwrap_or(0),
+            &definitions,
             &symbols,
             &wrappers,
             &full_wrappers,
@@ -1625,6 +1626,25 @@ fn marker_definition_line(function: &Function) -> u32 {
     }
 }
 
+/// What one pass over the program learns about its function definitions.
+#[derive(Default)]
+struct Definitions {
+    /// See [`function_definitions`].
+    lines: HashMap<FunctionId, u32>,
+    /// Functions whose body creates functions or classes, or uses `super()`:
+    /// they read the function value and class they were called through.
+    scoped: HashSet<FunctionId>,
+    /// Function whose body is being walked.
+    current: FunctionId,
+}
+
+impl Definitions {
+    fn record(&mut self, function: FunctionId, line: u32) {
+        self.scoped.insert(self.current);
+        self.lines.entry(function).or_insert(line);
+    }
+}
+
 /// Source line of the statement that creates each function value.
 ///
 /// The runtime records a function object's `__code__.co_firstlineno` from the
@@ -1637,8 +1657,8 @@ fn marker_definition_line(function: &Function) -> u32 {
 /// first line of the lowered body. Module bodies, deferred-import initializers
 /// and synthesized helpers have no definition entry; module bodies use
 /// CPython's line 1 and the others keep their first nonzero statement line.
-fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
-    fn walk_unpack_target(target: &UnpackTarget, lines: &mut HashMap<FunctionId, u32>) {
+fn function_definitions(program: &Program) -> Definitions {
+    fn walk_unpack_target(target: &UnpackTarget, lines: &mut Definitions) {
         match target {
             UnpackTarget::Attr { object, .. } => walk_expr(object, lines),
             UnpackTarget::Subscript { object, index } => {
@@ -1655,7 +1675,7 @@ fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
         }
     }
 
-    fn walk_comp_clause(clause: &CompClause, lines: &mut HashMap<FunctionId, u32>) {
+    fn walk_comp_clause(clause: &CompClause, lines: &mut Definitions) {
         if let CompTarget::Unpack(targets) = &clause.target {
             for target in targets {
                 walk_unpack_target(target, lines);
@@ -1667,7 +1687,7 @@ fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
         }
     }
 
-    fn walk_delete_target(target: &DeleteTarget, lines: &mut HashMap<FunctionId, u32>) {
+    fn walk_delete_target(target: &DeleteTarget, lines: &mut Definitions) {
         match target {
             DeleteTarget::Attr { object, .. } => walk_expr(object, lines),
             DeleteTarget::Subscript { object, index } => {
@@ -1689,11 +1709,11 @@ fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
         }
     }
 
-    fn walk_expr(expr: &Expr, lines: &mut HashMap<FunctionId, u32>) {
+    fn walk_expr(expr: &Expr, lines: &mut Definitions) {
         match &expr.kind {
             ExprKind::FunctionRef(id) => {
                 if expr.line != 0 {
-                    lines.entry(*id).or_insert(expr.line);
+                    lines.record(*id, expr.line);
                 }
             }
             ExprKind::CellSet { value, .. }
@@ -1778,12 +1798,15 @@ fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
             }
             ExprKind::MethodCall {
                 object,
+                method,
                 args,
                 star,
                 keywords,
                 double_star,
-                ..
             } => {
+                if method.starts_with("$super") {
+                    lines.scoped.insert(lines.current);
+                }
                 walk_expr(object, lines);
                 for arg in args {
                     walk_expr(arg, lines);
@@ -1876,11 +1899,11 @@ fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
         }
     }
 
-    fn walk(program: &Program, stmts: &[Stmt], lines: &mut HashMap<FunctionId, u32>) {
+    fn walk(program: &Program, stmts: &[Stmt], lines: &mut Definitions) {
         for stmt in stmts {
             match &stmt.kind {
                 StmtKind::Closure { function, .. } => {
-                    lines.entry(*function).or_insert(stmt.line);
+                    lines.record(*function, stmt.line);
                 }
                 StmtKind::ClassDef {
                     bases,
@@ -1897,7 +1920,7 @@ fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
                             .map(|first| first.line)
                             .filter(|line| *line != 0)
                             .unwrap_or(stmt.line);
-                        lines.entry(method.function).or_insert(line);
+                        lines.record(method.function, line);
                     }
                     for base in bases {
                         walk_expr(base, lines);
@@ -2041,16 +2064,18 @@ fn function_definition_lines(program: &Program) -> HashMap<FunctionId, u32> {
             }
         }
     }
-    let mut lines = HashMap::new();
+    let mut lines = Definitions::default();
     // Module bodies own the module-level `def` statements, so inspect them
     // first; dependency order keeps defining modules ahead of importers.
-    for function in &program.functions {
+    for (id, function) in program.functions.iter().enumerate() {
         if is_module_body_name(&function.name) {
+            lines.current = id as FunctionId;
             walk(program, &function.body, &mut lines);
         }
     }
-    for function in &program.functions {
+    for (id, function) in program.functions.iter().enumerate() {
         if !is_module_body_name(&function.name) {
+            lines.current = id as FunctionId;
             walk(program, &function.body, &mut lines);
         }
     }
@@ -2093,7 +2118,7 @@ fn lower_function<M: Module>(
     program: &Program,
     function: &Function,
     index: FunctionId,
-    definition_line: u32,
+    definitions: &Definitions,
     symbols: &HashMap<FunctionId, FuncId>,
     wrappers: &HashMap<FunctionId, FuncId>,
     full_wrappers: &HashMap<FunctionId, FuncId>,
@@ -2104,6 +2129,7 @@ fn lower_function<M: Module>(
     variant: Option<(usize, FuncId)>,
 ) -> Result<(), CodegenError> {
     let ptr_ty = module.target_config().pointer_type();
+    let definition_line = definitions.lines.get(&index).copied().unwrap_or(0);
     let (func_id, signature, variant_arity) = match variant {
         Some((arity, id)) => {
             let mut param_types = vec![types::I64; function.params.len()];
@@ -2208,6 +2234,7 @@ fn lower_function<M: Module>(
             frame_meta,
             first_exec_line,
             definition_line,
+            definitions,
             variant_arity,
             builder,
             ptr_ty,
@@ -2243,6 +2270,7 @@ fn lower_function<M: Module>(
             frame_meta,
             first_exec_line,
             definition_line,
+            definitions,
             variant_arity,
             builder,
             ptr_ty,
@@ -4200,8 +4228,7 @@ struct Lower<'a, 'b, M: Module> {
     name: &'a str,
     /// Module globals key of this function (see `Program::module_of`).
     module_name: &'a str,
-    /// First executable source line of this body; matches the frame metadata
-    /// `first_line` published by `hydro_frame_enter_full`.
+    /// First executable source line of this body, as in the frame metadata.
     first_line: u32,
     /// Definition line (`co_firstlineno`) carried by the synthetic Pass marker.
     definition_line: u32,
@@ -4215,6 +4242,7 @@ struct Lower<'a, 'b, M: Module> {
     runtime: &'a Runtime,
     /// Program-wide read-only byte constants (names, module keys, literals).
     static_data: &'a mut StaticData,
+    definitions: &'a Definitions,
     /// Static frame metadata blob for this function's activation.
     frame_meta: DataId,
     builder: FunctionBuilder<'b>,
@@ -4265,14 +4293,10 @@ struct Lower<'a, 'b, M: Module> {
     /// write addresses it with a small offset instead of materialising and
     /// spilling a separate stack address per slot.
     root_base: Option<Value>,
-    /// Token returned by `hydro_frame_enter_full`; valid until the epilogue.
-    root_token: Variable,
-    /// Last line number reported to the runtime. Loops execute the same
-    /// static statement repeatedly; comparing against this cache avoids a
-    /// TLS/runtime call per iteration. Starts at the function's first
-    /// executable line, which `hydro_frame_enter_full` already published, so
-    /// the first statement sync needs no runtime call when it is unchanged.
-    line_cache: Variable,
+    /// The function's activation record (see `frame.rs`).
+    frame_slot: StackSlot,
+    /// The activation list the record is linked into.
+    frame_stack: Variable,
     /// Last line published as a trace `line` event. Starts at zero instead of
     /// the frame's first line so the first statement still reports its line
     /// event when a `sys.settrace` hook is active, matching CPython.
@@ -4353,6 +4377,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         frame_meta: DataId,
         first_line: u32,
         definition_line: u32,
+        definitions: &'a Definitions,
         variant_arity: Option<usize>,
         mut builder: FunctionBuilder<'b>,
         ptr_ty: ir::Type,
@@ -4363,8 +4388,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let ret_var = Variable::from_u32(locals as u32);
         let safepoint_counter = Variable::from_u32(locals as u32 + 1);
         let handler_base = Variable::from_u32(locals as u32 + 2);
-        let line_cache = Variable::from_u32(locals as u32 + 3);
-        let root_token = Variable::from_u32(locals as u32 + 4);
+        let frame_stack = Variable::from_u32(locals as u32 + 4);
         let char_cache_var = Variable::from_u32(locals as u32 + 5);
         let trace_line_cache = Variable::from_u32(locals as u32 + 7);
         let current_handler_depth = if needs_handler_unwind {
@@ -4390,6 +4414,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             bytes,
             3,
         ));
+        let frame_slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            frame::RECORD_SIZE,
+            3,
+        ));
 
         Ok(Lower {
             module,
@@ -4409,6 +4438,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             variants,
             runtime,
             static_data,
+            definitions,
             frame_meta,
             builder,
             ptr_ty,
@@ -4431,8 +4461,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             variant_out_ptr: None,
             root_slot,
             root_base: None,
-            root_token,
-            line_cache,
+            frame_slot,
+            frame_stack,
             trace_line_cache,
             current_line: 0,
             root_capacity: capacity,
@@ -4470,11 +4500,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.exc_epilogue = Some(exc_epilogue);
 
         // Declare the prologue variables before any slot stores.
-        self.builder.declare_var(self.root_token, self.ptr_ty);
+        self.builder.declare_var(self.frame_stack, self.ptr_ty);
         // All locals start out as None; parameters overwrite their slots.
         self.builder.declare_var(self.ret_var, types::I64);
         self.builder.declare_var(self.safepoint_counter, types::I64);
-        self.builder.declare_var(self.line_cache, types::I64);
         self.builder.declare_var(self.trace_line_cache, types::I64);
         self.builder.declare_var(self.char_cache_var, self.ptr_ty);
         for index in 0..self.locals.len() {
@@ -4500,11 +4529,6 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         self.define_var_zeroed(self.ret_var, none)?;
         let zero = self.builder.ins().iconst(types::I64, 0);
         self.builder.def_var(self.safepoint_counter, zero);
-        let first_line = self
-            .builder
-            .ins()
-            .iconst(types::I64, i64::from(self.first_line));
-        self.builder.def_var(self.line_cache, first_line);
         self.builder.def_var(self.trace_line_cache, zero);
         let char_cache = self.data_addr(self.runtime.char_cache);
         self.builder.def_var(self.char_cache_var, char_cache);
@@ -4551,42 +4575,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.call_void(id, &[]);
         }
 
-        // Fused frame entry: register the prefilled precise shadow frame, push
-        // the activation and bind its static metadata in one helper call.
-        // The helper enforces the recursion limit and dispatches the trace
-        // `call` event with all locals and parameters already published.
-        let capacity = self
-            .builder
-            .ins()
-            .iconst(self.ptr_ty, self.root_capacity as i64);
-        let base = self
-            .root_base
-            .ok_or_else(|| CodegenError::new("internal error: root slot base not initialised"))?;
-        let (sp, stack_high) = self.native_frame_extent();
-        let meta = self.data_addr(self.frame_meta);
-        let token = self.call_rt_nosync(
-            self.runtime.frame_enter_full,
-            &[meta, base, capacity, sp, stack_high],
-        )?;
-        self.builder.def_var(self.root_token, token);
-
-        // The fused entry helper enforces the recursion limit. On failure it
-        // reports a pending RecursionError and sets bit 63 of the token; the
-        // activation is unbound, and the exception epilogue leaves it without
-        // recording a fake traceback entry and returns the error sentinel.
-        // `current_line` is still zero here, so this branch adds no line
-        // publication.
-        let token = self.builder.use_var(self.root_token);
-        let error_flag = self.builder.ins().band_imm(token, i64::MIN);
-        let failed = self.builder.ins().icmp_imm(IntCC::NotEqual, error_flag, 0);
-        let exceptional = self.builder.create_block();
-        let ready = self.builder.create_block();
-        self.builder
-            .ins()
-            .brif(failed, exceptional, &[], ready, &[]);
-        self.switch_to(exceptional);
-        self.emit_jump_exc_target(ExcTarget::Function)?;
-        self.switch_to(ready);
+        self.emit_frame_enter()?;
         // Every function (including the module body) polls once on entry so a
         // thread that just started running can park before touching the heap.
         self.emit_safepoint();
@@ -4620,19 +4609,13 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         }
         self.builder.switch_to_block(epilogue);
         self.terminated = false;
-        // Leave the activation while its precise frame is still registered:
-        // ending a frame may materialise a locals snapshot, and the values it
-        // copies must stay rooted during that allocation. The shadow frame is
-        // unregistered afterwards, before the epilogue returns.
-        let token = self.builder.use_var(self.root_token);
-        self.call_void(self.runtime.frame_leave_pop, &[token]);
+        self.emit_frame_leave();
         let result = self.builder.use_var(self.ret_var);
         self.builder.ins().return_(&[result]);
 
         self.builder.switch_to_block(exc_epilogue);
         self.terminated = false;
-        let token = self.builder.use_var(self.root_token);
-        self.call_void(self.runtime.frame_leave_pop, &[token]);
+        self.emit_frame_unwind();
         let result = self.builder.ins().iconst(types::I64, YIELD_ERROR_TAG);
         self.builder.ins().return_(&[result]);
         self.terminated = true;
@@ -4681,8 +4664,11 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
     /// exists when the function value is created (a non-literal
     /// `default_expr`). A dynamic wrapper cannot embed such a default, so the
     /// runtime binder must bind it from the attached signature.
-    fn function_flags(&mut self, function: &Function) -> Value {
-        let flags = function_flags_bits(function);
+    fn function_flags(&mut self, id: FunctionId, function: &Function) -> Value {
+        let mut flags = function_flags_bits(function);
+        if !self.definitions.scoped.contains(&id) {
+            flags |= hydro_runtime::abi::FUNCTION_FLAG_SELF_CONTAINED;
+        }
         self.builder.ins().iconst(types::I32, i64::from(flags))
     }
 
@@ -6264,11 +6250,9 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         Ok(())
     }
 
-    /// Emits a runtime `hydro_set_line` call when `line` differs from the
-    /// cached line in `cache` (the caches are Cranelift variables, so repeated
-    /// statements on one line pay only a compare).
-    fn emit_set_line_cached(&mut self, cache: Variable, line: u32) -> Result<(), CodegenError> {
-        let cached = self.builder.use_var(cache);
+    /// Reports `line` as a trace event unless it was the last one reported.
+    fn emit_traced_line(&mut self, line: u32) {
+        let cached = self.builder.use_var(self.trace_line_cache);
         let changed = self
             .builder
             .ins()
@@ -6280,21 +6264,18 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let value = self.builder.ins().iconst(types::I32, i64::from(line));
         self.call_void(self.runtime.set_line, &[value]);
         let line_value = self.builder.ins().iconst(types::I64, i64::from(line));
-        self.builder.def_var(self.line_cache, line_value);
         self.builder.def_var(self.trace_line_cache, line_value);
         self.jump(after);
         self.switch_to(after);
-        Ok(())
     }
 
-    /// Publishes the current statement line unconditionally (subject to the
-    /// line cache) before a runtime call that may raise or read `f_lineno`.
+    /// Publishes the current statement line before a runtime call that may
+    /// raise or read `f_lineno`: one store into the activation.
     fn sync_line(&mut self) -> Result<(), CodegenError> {
-        if self.terminated || self.current_line == 0 {
-            return Ok(());
+        if !self.terminated && self.current_line != 0 {
+            self.emit_store_line(self.current_line);
         }
-        let cache = self.line_cache;
-        self.emit_set_line_cached(cache, self.current_line)
+        Ok(())
     }
 
     /// Emits the statement's line only when a `sys.settrace` or `sys.setprofile`
@@ -6316,8 +6297,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let after = self.builder.create_block();
         self.builder.ins().brif(is_active, call, &[], after, &[]);
         self.switch_to(call);
-        let cache = self.trace_line_cache;
-        self.emit_set_line_cached(cache, line)?;
+        self.emit_traced_line(line);
         if !self.terminated {
             self.jump(after);
         }
@@ -6665,12 +6645,23 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             self.emit_trace_line(stmt.line)?;
         }
         match &stmt.kind {
+            // A docstring or any other bare literal has no effect.
+            StmtKind::Expr(Expr {
+                kind: ExprKind::Const(_),
+                ..
+            }) => {}
             StmtKind::Expr(expr) => {
                 self.lower_expr(expr)?;
             }
             StmtKind::Assign { target, value } => {
                 let var = self.local_var(*target)?;
-                let value = self.lower_expr(value)?;
+                let defines = self.locals[*target as usize]
+                    .name
+                    .starts_with(hydro_ir::DEFINITION_TEMP);
+                let value = match &value.kind {
+                    ExprKind::FunctionRef(id) if defines => self.lower_function_ref(*id, true)?,
+                    _ => self.lower_expr(value)?,
+                };
                 self.define_var(var, value)?;
             }
             StmtKind::CellInit { target, value } => {
@@ -7050,7 +7041,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                     .ins()
                     .iconst(self.ptr_ty, captures.len() as i64);
                 let captures_ptr = self.builder.ins().stack_addr(self.ptr_ty, captures_slot, 0);
-                let flags = self.function_flags(func);
+                let flags = self.function_flags(*function, func);
                 let id = self.runtime.closure_new;
                 let captures_scope = self.open_scope(captures_ptr, captures.len())?;
                 let closure = self.call_rt(
@@ -7134,7 +7125,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                         .unwrap_or(self.current_line);
                     let saved_line = self.current_line;
                     self.current_line = method_line;
-                    let function = self.lower_function_ref(method.function)?;
+                    let function = self.lower_function_ref(method.function, false)?;
                     self.current_line = saved_line;
                     self.scratch_push(function)?;
                     self.builder
@@ -7361,6 +7352,8 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 }
             }
             StmtKind::Return(value) => {
+                // A frame object that outlives the call reports this line.
+                self.sync_line()?;
                 let mut handled_multi_return = false;
                 if let Some(arity) = self.variant_arity {
                     let matching_items = match value {
@@ -11101,7 +11094,10 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
                 keywords,
                 double_star.as_deref(),
             ),
-            ExprKind::FunctionRef(id) => self.lower_function_ref(*id),
+            ExprKind::FunctionRef(id) => {
+                let defines = self.is_lambda_with_defaults(*id);
+                self.lower_function_ref(*id, defines)
+            }
             ExprKind::BuiltinRef(builtin) => self.lower_builtin_ref(*builtin),
             ExprKind::ExceptionClass(kind) => {
                 let tag = self.builder.ins().iconst(types::I32, kind.tag() as i64);
@@ -13467,7 +13463,12 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         let module_args = self.module_name_args(module)?;
         let name_args = self.module_name_args(name)?;
         let mark = self.scratch_mark();
-        let value = self.lower_expr(value)?;
+        let value = match &value.kind {
+            ExprKind::FunctionRef(id) if self.is_definition_of(module, name, value) => {
+                self.lower_function_ref(*id, true)?
+            }
+            _ => self.lower_expr(value)?,
+        };
         self.scratch_push(value)?;
         let id = self.runtime.global_set;
         let result = self.call_rt(
@@ -13850,9 +13851,36 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         }
     }
 
+    /// Whether `value` is the function of a `def name` statement that binds
+    /// `module.name`, rather than a later reference to it or an import.
+    fn is_definition_of(&self, module: &str, name: &str, value: &Expr) -> bool {
+        let ExprKind::FunctionRef(id) = &value.kind else {
+            return false;
+        };
+        let function = self.program.functions.get(*id as usize);
+        function.is_some_and(|function| function.name == name)
+            && self.program.module_of(*id) == module
+    }
+
+    /// Whether function `id` is a lambda whose defaults are evaluated where it
+    /// appears. A lambda cannot be referenced from anywhere else.
+    fn is_lambda_with_defaults(&self, id: FunctionId) -> bool {
+        let function = self.program.functions.get(id as usize);
+        function.is_some_and(|function| {
+            Self::value_name(&function.name) == "<lambda>"
+                && function
+                    .params
+                    .iter()
+                    .any(|param| param.default_expr.is_some())
+        })
+    }
+
     /// Lower a reference to a program function to a first-class function
     /// value via `hydro_function_new(wrapper, arity, name, name_len, flags)`.
-    fn lower_function_ref(&mut self, id: FunctionId) -> Result<Value, CodegenError> {
+    ///
+    /// `defines` marks the place where the definition itself runs: it creates
+    /// a new function with newly evaluated defaults each time, as in a loop.
+    fn lower_function_ref(&mut self, id: FunctionId, defines: bool) -> Result<Value, CodegenError> {
         let program = self.program;
         let function = program
             .functions
@@ -13877,7 +13905,7 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
             .ins()
             .iconst(self.ptr_ty, function.call_arity() as i64);
         let (name, name_len) = self.static_bytes(Self::value_name(&function.name).as_bytes())?;
-        let flags = self.function_flags(function);
+        let flags = self.function_flags(id, function);
         // A `def` creates one function object in CPython; every later
         // reference to the name loads that same object. Consult the process
         // cache first so `f is f` holds, attribute writes persist and default
@@ -13886,10 +13914,14 @@ impl<'a, 'b, M: Module> Lower<'a, 'b, M> {
         // recompiled program from reusing a stale value.
         let key = format!("\0hydro.fn\0{}\0{}", self.program.source_name, id);
         let (key_ptr, key_len) = self.static_bytes(key.as_bytes())?;
-        let cached = self.call_rt(
-            self.runtime.function_cache_get,
-            &[key_ptr, key_len, wrapper_address],
-        )?;
+        let cached = if defines {
+            self.none()
+        } else {
+            self.call_rt(
+                self.runtime.function_cache_get,
+                &[key_ptr, key_len, wrapper_address],
+            )?
+        };
         let result_var = self.temp_var()?;
         let cached_block = self.builder.create_block();
         let create_block = self.builder.create_block();
@@ -16593,11 +16625,11 @@ mod tests {
             1,
         ));
         let object = crate::compile_object(&program).expect("module call must lower");
-        // The prologue registers the precise root frame, pushes and binds the
-        // activation through the fused helper, and the epilogue relies on the
-        // fused leave helper to pop both.
-        assert!(runtime_call_sites(&object, "hydro_frame_enter_full") > 0);
-        assert!(runtime_call_sites(&object, "hydro_frame_leave_pop") > 0);
+        // The function links its own activation; only the cold halves call the
+        // runtime.
+        assert!(runtime_call_sites(&object, "hydro_frame_stack") > 0);
+        assert!(runtime_call_sites(&object, "hydro_frame_enter_slow") > 0);
+        assert!(runtime_call_sites(&object, "hydro_frame_leave_slow") > 0);
         // The module-call argument buffer must be a registered GC scope.
         assert!(runtime_call_sites(&object, "hydro_gc_scope_push") > 0);
         assert!(runtime_call_sites(&object, "hydro_gc_scope_pop") > 0);

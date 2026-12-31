@@ -141,47 +141,89 @@ fn threading_call(function: &str, args: &[i64]) -> i64 {
     }
 }
 
-/// Serialises creation of the per-ident `Thread` objects.
-static THREAD_OBJECTS_LOCK: Mutex<()> = Mutex::new(());
+/// What `current_thread()` knows about a live thread.
+struct LiveThread {
+    /// The `threading.Thread` object, once one is known.
+    object: Option<i64>,
+    daemon: bool,
+}
 
-/// Returns (creating on first use) the `Thread` object registered for `ident`.
-///
-/// The object is a real native `threading.Thread` (its `ident` attribute is
-/// the requested id) and is cached in the rooted module registry, so repeated
-/// `current_thread()` calls in one thread return the same object. The main
-/// thread (id 1) is named `MainThread`, worker placeholders `Thread-<id>`.
-/// The daemon flag comes from the registry entry `spawn_thread` publishes, so
-/// `current_thread().daemon` matches the `Thread` object that was started.
-/// Limitation: a `threading.Thread` object started by user code is not the
-/// same object as its worker's placeholder, because the native `start` path
-/// lives in `core::methods` and does not hand the object to the child.
-fn threading_thread_for_ident(ident: i64) -> i64 {
-    let key = format!("threading.thread.{ident}");
-    let _guard = THREAD_OBJECTS_LOCK
+/// The live threads by ident. An entry appears when the thread is spawned (or
+/// first asks for its object) and goes when it leaves the runtime. The
+/// collector reads the table, so nothing may allocate while it is locked.
+static LIVE_THREADS: LazyLock<Mutex<HashMap<i64, LiveThread>>> = LazyLock::new(Mutex::default);
+
+fn lock_live_threads() -> MutexGuard<'static, HashMap<i64, LiveThread>> {
+    LIVE_THREADS
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(thread) = globals::registry_get(&key) {
-        return thread;
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Returns (creating on first use) the `Thread` object of `ident`.
+///
+/// A thread started through `threading.Thread` has the object it was started
+/// with. Others get a placeholder, named `MainThread` for the main thread
+/// (id 1) and `Thread-<id>` otherwise, which is kept while the thread lives so
+/// that repeated `current_thread()` calls return the same object.
+fn threading_thread_for_ident(ident: i64) -> i64 {
+    let (known, daemon) = match lock_live_threads().get(&ident) {
+        Some(thread) => (thread.object, thread.daemon),
+        None => (None, false),
+    };
+    if let Some(object) = known {
+        return object;
     }
     let name = if ident == 1 {
         "MainThread".to_string()
     } else {
         format!("Thread-{ident}")
     };
-    let daemon = globals::registry_get(&format!("threading.daemon.{ident}")) == Some(TRUE);
-    let thread = value::thread_new_with_daemon(NONE, Vec::new(), name, daemon);
-    if let Some(state) = value::as_thread(thread) {
+    let object = value::thread_new_with_daemon(NONE, Vec::new(), name, daemon);
+    if let Some(state) = value::as_thread(object) {
         state.id.store(ident, Ordering::Release);
     }
-    globals::registry_set(&key, thread);
-    thread
+    let mut threads = lock_live_threads();
+    if ident == 1 || ident == heap::current_thread_id() {
+        threads.entry(ident).or_insert(LiveThread {
+            object: None,
+            daemon,
+        });
+    }
+    match threads.get_mut(&ident) {
+        Some(thread) => *thread.object.get_or_insert(object),
+        None => object,
+    }
+}
+
+/// Announces a thread that is about to start.
+pub(crate) fn remember_thread(ident: i64, object: Option<i64>, daemon: bool) {
+    lock_live_threads().insert(ident, LiveThread { object, daemon });
+}
+
+/// Drops what is known about a thread that has ended or could not start.
+pub(crate) fn forget_thread(ident: i64) {
+    lock_live_threads().remove(&ident);
+}
+
+/// Forgets every thread (a fresh program run).
+pub(crate) fn forget_all_threads() {
+    lock_live_threads().clear();
+}
+
+/// Calls `visit` with the `Thread` object of every live thread.
+pub(crate) fn for_each_thread_object(mut visit: impl FnMut(i64)) {
+    for object in lock_live_threads().values().filter_map(|t| t.object) {
+        visit(object);
+    }
 }
 
 /// `Thread.daemon` inherited by a thread created with an omitted `daemon`
 /// argument: CPython's `Thread.__init__` copies `current_thread().daemon`.
 fn current_thread_daemon() -> bool {
     let ident = heap::current_thread_id();
-    globals::registry_get(&format!("threading.daemon.{ident}")) == Some(TRUE)
+    lock_live_threads()
+        .get(&ident)
+        .is_some_and(|thread| thread.daemon)
 }
 
 /// `threading.current_thread()`: the `Thread` object for the running thread.
