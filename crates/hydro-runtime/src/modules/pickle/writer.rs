@@ -392,6 +392,10 @@ struct Writer {
     copyreg_table: Option<i64>,
     memo_dict: Option<i64>,
     memo_entries: IdentityMap,
+    /// List of the memoized objects when there is no `memo_dict`. The memo is
+    /// keyed by address, so a reduce value or a state dictionary that is
+    /// collected during the dump would hand its slot to the next object there.
+    memo_keep: i64,
     memo_next: i64,
     latin1_name: Option<i64>,
     codecs_encode: Option<i64>,
@@ -407,6 +411,13 @@ impl Writer {
         instance: Option<i64>,
         memo_dict: Option<i64>,
     ) -> Result<Self, ()> {
+        let memo_keep = if memo_dict.is_none() {
+            value::list_new(Vec::new())
+        } else {
+            NONE
+        };
+        // Every caller releases its own marker after the dump.
+        crate::heap::push_scoped_root(memo_keep);
         let mut writer = Writer {
             sink,
             proto,
@@ -428,6 +439,7 @@ impl Writer {
             copyreg_table: None,
             memo_dict,
             memo_entries: IdentityMap::new(),
+            memo_keep,
             memo_next: 0,
             latin1_name: None,
             codecs_encode: None,
@@ -663,6 +675,9 @@ impl Writer {
             if pending() {
                 return Err(());
             }
+        } else if let Some(mut kept) = value::list_items_mut(self.memo_keep) {
+            kept.push(obj);
+            crate::heap::write_barrier_edge(self.memo_keep, obj);
         }
         self.emit_memo_put(idx)
     }

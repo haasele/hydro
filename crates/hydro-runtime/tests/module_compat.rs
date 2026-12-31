@@ -479,6 +479,15 @@ module_test!(await_direct_matches_cpython, "await_direct");
 module_test!(program_exit_matches_cpython, "program_exit");
 module_test!(process_exit_matches_cpython, "process_exit");
 module_test!(hot_paths_matches_cpython, "hot_paths");
+module_test!(
+    coroutine_function_checks_matches_cpython,
+    "coroutine_function_checks"
+);
+module_test!(
+    lazy_exception_arguments_matches_cpython,
+    "lazy_exception_arguments"
+);
+module_test!(pickle_memo_matches_cpython, "pickle_memo");
 
 #[test]
 fn thread_local_gc_threshold_matches_cpython() {
